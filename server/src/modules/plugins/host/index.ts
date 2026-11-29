@@ -1,10 +1,11 @@
 /**
- * PluginHost — loads and activates official plugins at server startup.
+ * PluginHost — activates official operation packages at server startup.
  *
  * Bundled official plugin source lives under plugins/official/*, is compiled
  * into dist/official-plugins/*, and loaded into BUILT_IN_PLUGINS at startup.
- * Package install state and schema are created only by the installer.
- * Remote package download is not implemented.
+ * Only manifest-based operation packages are activated; a package without an
+ * operation manifest is refused. Package install state and schema are created
+ * only by the offline installer. Remote package download is not implemented.
  *
  * Usage (in server startup):
  *   const host = new PluginHost(BUILT_IN_PLUGINS)
@@ -50,7 +51,8 @@ export class PluginHost {
 
   /**
    * Activate all plugins. Called once during registerServerRoutes, after
-   * SERVER_MODULES are mounted. Routes are registered directly via ctx.fastify.
+   * SERVER_MODULES are mounted. Operations are reached through the action
+   * catalog; `fastify` only carries the shutdown hook.
    *
    * Plugins must register routes and contributions synchronously in activate().
    * Async initialization belongs behind lazy route/handler setup, not in the
@@ -60,30 +62,27 @@ export class PluginHost {
     if (this._activated) return;
     const operations:OperationRegistration[]=[];
     const ids=new Set<string>();
-    for(const plugin of this._plugins){if(ids.has(plugin.id))throw new Error("Duplicate plugin");ids.add(plugin.id);if(plugin.operationManifest)validateOperationPlugin(plugin);}
+    for(const plugin of this._plugins){
+      if(ids.has(plugin.id))throw new Error("Duplicate plugin");ids.add(plugin.id);
+      if(!plugin.operationManifest)throw new Error(`plugin ${plugin.id} is not an operation package`);
+      validateOperationPlugin(plugin);
+    }
 
-    const normalized=this._plugins.map(p=>p.operationManifest?{...p,operationManifest:validateOperationPlugin(p)}:p);
+    const normalized=this._plugins.map(p=>({...p,operationManifest:validateOperationPlugin(p)}));
     const topology=pluginOrder(normalized);
     this._pending=topology.pending;
     for (const plugin of topology.ordered) {
-      const ctx = new PluginHostContextImpl(plugin, fastify, config);
-      let background:PluginBackground|undefined;
-      if(plugin.operationManifest){
-        background=new PluginBackground(config,plugin);
-        this.backgrounds.set(plugin.id,background);
-        Object.assign(ctx,{lifecycle:background.port});
-        // Operation packages have no raw HTTP route or legacy job/proposal registration escape.
-        Object.assign(ctx,{fastify:Object.freeze({}),http:Object.freeze({}),jobs:Object.freeze({}),scheduler:Object.freeze({}),proposals:Object.freeze({})});
-      }
+      const ctx = new PluginHostContextImpl(plugin);
+      const background=new PluginBackground(config,plugin);
+      this.backgrounds.set(plugin.id,background);
+      Object.assign(ctx,{lifecycle:background.port});
       const result = plugin.activate(ctx);
       assertSynchronousActivation(plugin.id, result);
-      if(plugin.operationManifest){
-        background!.validate();
-        operations.push(...composePluginOperations(config,plugin,ctx.operationExecutors,background));
-        ctx.getContributions().jobHandlers.push(...[...background!.jobs].map(([jobType,handler])=>({jobType,handler})));
-        ctx.getContributions().schedulerTasks.push(...background!.tasks);
-        ctx.getContributions().proposalAppliers.push(...pluginProposalContributions(config,plugin,background!));
-      }
+      background.validate();
+      operations.push(...composePluginOperations(config,plugin,ctx.operationExecutors,background));
+      ctx.getContributions().jobHandlers.push(...[...background.jobs].map(([jobType,handler])=>({jobType,handler})));
+      ctx.getContributions().schedulerTasks.push(...background.tasks);
+      ctx.getContributions().proposalAppliers.push(...pluginProposalContributions(config,plugin,background));
       this._contributions.push(ctx.getContributions());
     }
     const release=installOperationContributions(config,normalized,operations);

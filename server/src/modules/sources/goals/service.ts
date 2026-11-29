@@ -200,7 +200,13 @@ export class SourceGoalService {
   }
   return goalTransaction(this.db,async db=>{
    await requireGoal(db,identity,id,true);const latest=(await db.query('SELECT result_json FROM source_goal_previews WHERE id=$1 FOR UPDATE',[previewId])).rows[0];
-   const merged=contributions.map(c=>{const done=latest.result_json.contributions?.find((x:{source_connection_id:string;run_id?:string;status:string})=>x.source_connection_id===c.source_connection_id&&x.run_id&&x.status!=='queued');return done??c;});
+   type CompletedContribution={source_connection_id:string;run_id?:string;status:string};
+   const completedBySource=new Map<unknown,CompletedContribution>();
+   const previous:CompletedContribution[]|undefined=latest.result_json.contributions;
+   for(const entry of previous??[]){
+    if(entry.run_id&&entry.status!=='queued'&&!completedBySource.has(entry.source_connection_id))completedBySource.set(entry.source_connection_id,entry);
+   }
+   const merged=contributions.map(entry=>completedBySource.get(entry.source_connection_id)??entry);
    const ready=merged.length===plan.sources.length&&merged.every(c=>c.status==='succeeded');const pending=merged.some(c=>c.status==='queued');
    const result={version_id:versionId,contributions:merged,limitations:plan.limitations,complete:ready,observed_at:new Date().toISOString()};
    const stored=await db.query(`UPDATE source_goal_previews SET status=$2,result_json=$3 WHERE id=$1 AND EXISTS(SELECT 1 FROM source_goals WHERE id=source_goal_previews.goal_id AND (status NOT IN ('paused','deleted') OR status='paused' AND compatibility_json->>'execution_mode'='manual')) RETURNING id`,[previewId,pending?'running':ready?'ready':'partial',result]);if(!stored.rows[0])throw new HttpError(409,'Goal stopped before preview storage');

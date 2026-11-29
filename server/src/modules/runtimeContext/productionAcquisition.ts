@@ -1,3 +1,4 @@
+import { projectBriefConversationProjection } from "../projects/briefConversationProjection.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { retrievalItemProjects } from "./envelopeAuthority.js";
 import type {
@@ -11,6 +12,10 @@ import { instructionInRunRequest } from "./runRequest.js";
 import { createHash } from "node:crypto";
 import { hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
 import { selectedSkillInstruction } from "../skills/selectedSkills.js";
+import { loadRoleSystemResources, roleSystemSkillInstruction } from "./roleSystemResources.js";
+import {
+  UNAVAILABLE_DATA_PACK_VERSION, dataPackDeliveryVersion, renderDataPack, renderHeldDataPack, renderUnavailableDataPack,
+} from "../dataPacks/catalog.js";
 import type { Pool } from "../../db/pool.js";
 import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
@@ -166,7 +171,7 @@ class PgAuthorityProvider implements RuntimeContextAuthorityPort {
 
 class PgDirectProvider implements RuntimeContextChannelProvider {
   private readonly context: PgRuntimeContextAcquisitionRepository;
-  constructor(private readonly db: Pool, _config?: ServerConfig) {
+  constructor(private readonly db: Pool, private readonly config?: ServerConfig) {
     this.context = new PgRuntimeContextAcquisitionRepository(db);
   }
 
@@ -322,6 +327,12 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       // in server-owned provenance only; never serialize them into prompt text.
       text: JSON.stringify(projectBriefConversationProjection(project.brief)),
     }));
+    // Role system resources: the Data Pack is standing reference data (sent
+    // again when its version changes, otherwise referenced by version on every
+    // turn); the Skill is per-turn like a selection, so the Host materializes
+    // its files on every turn.
+    const roleResources = await this.loadRoleSystemResourceItems(run, request, authority);
+    standing.push(...roleResources.dataPacks);
     const researchMatrix = await this.loadProjectResearchMatrix(run, request, authority);
     if (researchMatrix) items.push(researchMatrix);
     if (mode === "execution") {
@@ -355,9 +366,14 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     const skillItems = await this.loadRuntimeSkillItems(run, request, authority);
     // Canonical message selections are delivered for this turn, including
     // continuations, under the live library bindings.
-    const perTurnSkills = skillItems;
+    // Preserve both authorization sources when an explicit selection also
+    // supplies an autonomous Skill. The renderer sends the original once.
+    const perTurnSkills = [...skillItems, ...roleResources.skills];
     const held = await this.standingAlreadyHeld(run, standing, mode);
-    return [...items, ...(held ? [] : standing), ...perTurnSkills];
+    // Every turn records the Data Pack version it relies on: the full pack when
+    // standing items are sent, its version reference when the resumed session
+    // already holds them, and a notice for a declared pack that is unavailable.
+    return [...items, ...(held ? roleResources.heldDataPacks : standing), ...roleResources.unavailableDataPacks, ...perTurnSkills];
   }
 
   /**
@@ -498,6 +514,52 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     });
   }
 
+  /**
+   * The Skills and Data Packs the Agent's Role declared, under the controlled
+   * reference rules of `roleSystemResources.ts`. Withheld, like the Agent's own
+   * instruction, from an isolated cross-Project use.
+   */
+  private async loadRoleSystemResourceItems(
+    run: RunContextRecord,
+    request: RuntimeContextPlanningRequest,
+    authority: RuntimeContextAuthoritySnapshot,
+  ): Promise<{ skills: ContextItem[]; dataPacks: ContextItem[]; heldDataPacks: ContextItem[]; unavailableDataPacks: ContextItem[] }> {
+    const none = { skills: [], dataPacks: [], heldDataPacks: [], unavailableDataPacks: [] };
+    const agentId = authority.controlSnapshot.agent_id;
+    if (!agentId || !run.agent_version_id) return none;
+    if (await usesIsolatedAgentContext(this.db, request.identity.spaceId, agentId, authority.controlSnapshot.project_id)) {
+      return none;
+    }
+    const resources = await loadRoleSystemResources(this.db, { spaceId: run.space_id, runId: run.id, agentId, config: this.config });
+    if (resources.refused) {
+      console.warn(`[runtime-context] Role system resources withheld: run=${run.id} ${resources.refused}`);
+      return none;
+    }
+    if (resources.unavailable.length) {
+      console.warn(`[runtime-context] Role system resources unavailable: run=${run.id} ${resources.unavailable.join(",")}`);
+    }
+    const skills = run.runtime_key ? resources.skills.map(skill => normalizeOwned({ authority, request,
+      sourceRef: { type: "role_system_skill", id: skill.content.skill_package_id, version: `${skill.content.package_hash}:${run.id}` },
+      selection: "required", semanticRole: "delegated_instruction", trust: "system_approved",
+      text: roleSystemSkillInstruction(skill.content), structuredPayload: { skill_package: skill.content, builtin_key: skill.key },
+    })) : [];
+    const packItem = (id: string, version: string, delivery: "full" | "held" | "unavailable", text: string,
+      pack?: { content_version: string; content_sha256: string }) => normalizeOwned({ authority, request,
+      sourceRef: { type: "system_data_pack", id, version },
+      selection: "required", semanticRole: "reference_data", trust: "domain_approved", sensitivity: "normal",
+      text,
+      structuredPayload: { data_pack: { id, delivery, ...(pack ? { content_version: pack.content_version, content_sha256: pack.content_sha256 } : {}) } },
+      conflictKey: `system_data_pack:${id}`,
+    });
+    return {
+      skills,
+      dataPacks: resources.data_packs.map(pack => packItem(pack.id, dataPackDeliveryVersion(pack), "full", renderDataPack(pack), pack)),
+      heldDataPacks: resources.data_packs.map(pack => packItem(pack.id, dataPackDeliveryVersion(pack), "held", renderHeldDataPack(pack), pack)),
+      unavailableDataPacks: resources.unavailable_data_packs.map(id =>
+        packItem(id, UNAVAILABLE_DATA_PACK_VERSION, "unavailable", renderUnavailableDataPack(id))),
+    };
+  }
+
   private async loadRuntimeSkillItems(
     run: RunContextRecord,
     request: RuntimeContextPlanningRequest,
@@ -558,38 +620,7 @@ export async function loadAuthorizedCurrentContextMessage(
   )).rows[0];
 }
 
-const PROJECT_BRIEF_CONVERSATION_FIELDS = [
-  "goal",
-  "scope_included",
-  "scope_excluded",
-  "success_definition",
-  "constraints",
-  "assumptions",
-  "current_focus",
-  "confirmed_decisions",
-  "workspace_identity",
-  "workspace_boundary",
-  "source_refs",
-] as const;
-
-/** Semantic Project Brief view safe to place in model-visible context text. */
-export function projectBriefConversationProjection(
-  brief: Record<string, unknown>,
-): Record<string, unknown> {
-  const projected: Record<string, unknown> = {};
-  for (const field of PROJECT_BRIEF_CONVERSATION_FIELDS) {
-    const value = brief[field];
-    if (hasConversationValue(value)) projected[field] = value;
-  }
-  return projected;
-}
-
-function hasConversationValue(value: unknown): boolean {
-  if (value === null || value === undefined || value === "") return false;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length > 0;
-  return true;
-}
+export { projectBriefConversationProjection } from "../projects/briefConversationProjection.js";
 
 class PgExplicitProvider implements RuntimeContextChannelProvider {
   constructor(private readonly db: Pool) {}
@@ -975,7 +1006,9 @@ class RuntimeContextRetrievalEngine {
     for (const item of input.items) {
       const resourceType = contentResourceTypeForRetrievalObject(item.object_type);
       if (!resourceType) continue;
-      grouped.set(resourceType, [...(grouped.get(resourceType) ?? []), item.object_id]);
+      const resourceIds = grouped.get(resourceType);
+      if (resourceIds) resourceIds.push(item.object_id);
+      else grouped.set(resourceType, [item.object_id]);
     }
     const audit = new ContentAccessAuditService(this.db);
     for (const [resourceType, resourceIds] of grouped) {

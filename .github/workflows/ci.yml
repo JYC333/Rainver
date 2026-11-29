@@ -8,6 +8,11 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      browser_layouts:
+        description: Run browser layouts and journeys using locked ACP dependencies
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,7 +42,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Resolve current stable ACP candidates
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.browser_layouts)
         run: |
           pnpm --filter @rainver/host-adapters --filter @rainver/host-daemon update @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp --latest --ignore-scripts
           pnpm --filter @rainver/server update @agentclientprotocol/sdk --latest --ignore-scripts
@@ -45,6 +50,9 @@ jobs:
 
       - name: Build protocol
         run: pnpm --filter @rainver/protocol build
+
+      - name: Typecheck protocol contracts and tests
+        run: pnpm --filter @rainver/protocol typecheck
 
       # Loads the real package configs; the web config imports the built
       # protocol, which must already include any resolved ACP candidates.
@@ -98,10 +106,13 @@ jobs:
       - name: Test reader-document
         run: pnpm --filter @rainver/reader-document test
 
+      - name: Typecheck Host daemon
+        run: pnpm --filter @rainver/host-daemon typecheck
+
       # Real locked ACP packages, isolated native-process fixtures, no inference
       # or account credentials. A version bump must preserve config contracts.
-      - name: Test ACP adapter contracts and shutdown
-        run: pnpm --filter @rainver/host-daemon exec vitest run test/acpConformance.test.ts test/acpCleanup.test.ts
+      - name: Test ACP adapter contracts and Host reconnect behavior
+        run: pnpm --filter @rainver/host-daemon exec vitest run test/acpConformance.test.ts test/acpCleanup.test.ts test/reconnectableFrameSink.test.ts
 
       - name: Test deployer boundary
         run: python3 -m unittest discover -s deployer -p 'test_*.py'
@@ -121,33 +132,39 @@ jobs:
       - name: Server schema baseline is in sync
         run: pnpm --filter @rainver/server schema:check
 
-      # Two server cases drive real Chromium: the plugin platform against a
-      # Vite dev server, and Task Detail against this commit's web build through
-      # `vite preview` (it refuses a build whose recorded inputs no longer
-      # match the checkout, apps/web/buildInputs.ts). Playwright
-      # Core downloads no browser on install, so both are prepared here, the
-      # same two commands a local full server run needs (COMMANDS.md, Server).
-      - name: Install Chromium for the server's browser cases
-        run: pnpm --filter @rainver/web exec playwright-core install --with-deps chromium
-
-      - name: Build web for the server's browser cases
+      # The Server suite drives the plugin platform and two Applications flows
+      # through Vite dev, and Task Detail through a build checked against
+      # the checkout (apps/web/buildInputs.ts). Web also tests that build.
+      # Playwright Core downloads no browser on install.
+      - name: Build web for browser cases
+        id: web_build
         run: pnpm --filter @rainver/web build
 
+      - name: Install Chromium for Web and Server browser cases
+        id: chromium
+        run: pnpm --filter @rainver/web exec playwright-core install --with-deps chromium
+
+      - name: Test PWA reconnect, browser account lifecycle and Project notifications
+        run: pnpm --filter @rainver/web test:browser
+
+      # Keep the Chromium failure on this job while collecting the remaining results.
       - name: Test server
+        if: ${{ !cancelled() && steps.web_build.outcome == 'success' }}
         env:
           REQUIRE_TEST_POSTGRES: "true"
           TESTCONTAINERS_REUSE_ENABLE: "false"
         run: pnpm --filter @rainver/server test
 
       - name: Typecheck web
+        if: ${{ !cancelled() && steps.web_build.outcome == 'success' }}
         run: pnpm --filter @rainver/web typecheck
 
       - name: Test web
+        if: ${{ !cancelled() && steps.web_build.outcome == 'success' }}
         run: pnpm --filter @rainver/web test
 
       - name: Check browser layouts and journeys
-        if: github.event_name == 'workflow_dispatch'
-        continue-on-error: true
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.browser_layouts && steps.web_build.outcome == 'success' && steps.chromium.outcome == 'success' }}
         run: pnpm --filter @rainver/web test:layout
 
   # Production deploys pull these images instead of building on the host, so

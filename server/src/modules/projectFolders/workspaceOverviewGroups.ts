@@ -62,7 +62,11 @@ export async function listAgentWorkspaceGroups(db:Queryable,identity:{spaceId:st
  const members=(await db.query<Row>(`${scopedSql(`${GROUP_KEY}=ANY($4::text[])`)} ORDER BY scoped.activity_at DESC,scoped.id DESC`,[identity.spaceId,projectId,identity.userId,keys])).rows;
  const batches=await visibleBatches(db,identity,projectId,members.map(m=>m.id));
  const byGroup=new Map<string,Row[]>();
- for(const m of members)byGroup.set(m.group_key,[...(byGroup.get(m.group_key)??[]),m]);
+ for(const member of members){
+  const rows=byGroup.get(member.group_key);
+  if(rows)rows.push(member);
+  else byGroup.set(member.group_key,[member]);
+ }
  const items=page.flatMap(g=>{const rows=byGroup.get(g.group_key);return rows?.length?[groupFor(g.group_key,rows,batches)]:[];});
  return {items,next_cursor:groups.length>input.limit&&last?encodeGroupCursor(last.activity_key,last.group_key):null};
 }

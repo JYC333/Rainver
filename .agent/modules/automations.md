@@ -74,6 +74,12 @@ Automations are the user-facing objects that fire runs on demand (manual) or on
 a cron schedule. Every automation-origin run goes through the same
 enforce/preflight/policy path as a manual run.
 
+Project attention receives an explicit audience from its caller. Personal
+Pulse uses the Activity read policy and resolves authorized destinations.
+Shared Room snapshots omit operational alerts matched by the canonical Activity
+owner-only predicate, including Gmail matches, PhD opportunity updates and PhD
+application reminders, before those snapshots are used in prompts.
+
 Scheduled fire failures emit a deduplicated, owner-private `operational_alert` Activity
 record so unattended failures appear in Activity Inbox. Alert persistence is best-effort
 and never replaces schedule advancement or the originating failure state.
@@ -95,7 +101,8 @@ continue to require their own explicit pre-authorization.
   fires; archiving revokes. Credential spend reads the grant live, through the
   `automation_runs` row that links the fire to its Run, every time a key is
   spent — so revoking a grant stops a Run queued before the revocation.
-- Cron due state in `scheduler_tasks` for `task_type='automation'`.
+- Cron due state in `scheduler_tasks` for `task_type='automation'`. Lists fetch
+  schedule state for the selected Automation rows in one query.
 
 ## Trigger model
 

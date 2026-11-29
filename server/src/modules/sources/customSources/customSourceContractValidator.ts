@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { lstat, realpath } from "node:fs/promises";
 import * as protocol from "@rainver/protocol";
 import { resolve } from "node:path";
@@ -87,7 +88,7 @@ export async function validateCustomSourceHandlerOutput(
 
   for (const [itemIndex, item] of output.items.entries()) {
     if (seenExternalIds.has(item.external_id)) {
-      errors.push(`items[${itemIndex}]: duplicate external_id ${JSON.stringify(item.external_id)}`);
+      errors.push(`items[${itemIndex}]: duplicate external_id ${JSON.stringify(excerptHead(item.external_id, 128))}`);
     }
     seenExternalIds.add(item.external_id);
 
@@ -102,7 +103,7 @@ export async function validateCustomSourceHandlerOutput(
       const label = `items[${itemIndex}].snapshots[${snapshotIndex}]`;
       const relPath = snapshot.file_path;
       if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || relPath.includes("..")) {
-        errors.push(`${label}: file_path must be a safe relative path, got ${JSON.stringify(relPath)}`);
+        errors.push(`${label}: file_path must be a safe relative path, got ${JSON.stringify(excerptHead(relPath, 128))}`);
         continue;
       }
       const absolutePath = resolve(input.sandboxFilesRoot, relPath);

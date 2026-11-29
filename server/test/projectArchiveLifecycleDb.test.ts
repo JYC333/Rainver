@@ -1,3 +1,9 @@
+import { PgSchedulerTaskStore } from "../src/modules/scheduler/taskStore.js";
+import { MONITORING_TASK } from "../src/modules/sources/monitoring/schedule.js";
+import { enqueueDueMonitoring } from "../src/modules/sources/monitoring/heartbeat.js";
+import { ProjectSourceBindingService } from "../src/modules/projects/projectSourceBindingService.js";
+import { ProjectMonitoringService } from "../src/modules/projects/monitoring/service.js";
+import type { ProjectMonitoringConfig } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -199,6 +205,65 @@ describe("Project archive lifecycle (real Postgres)", () => {
       [SPACE, PROJECT],
     );
     expect(stillStopped.rows[0]).toEqual({ automation: "paused", workflow: "paused", operation: "cancelled" });
+  });
+
+  it.each(["archive", "status update"])("pauses monitoring through %s until explicitly resumed", async (entry) => {
+    if (!db.available) return;
+    const repository = new PgProjectRepository(db.pool);
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const slot = "2020-01-01T00:00:00.000Z";
+    const store = new PgSchedulerTaskStore(db.pool);
+    await store.upsert({
+      taskType: MONITORING_TASK, taskKey: PROJECT, scopeType: "space", scopeId: SPACE,
+      spaceId: SPACE, userId: OWNER, status: "active", nextRunAt: slot,
+      stateJson: {}, metadataJson: { blocked_reason: "monitoring_blocked", retry_after: slot },
+    });
+    const version = randomUUID();
+    const limits = { candidates: 2, pages: 1, source_requests: 1, model_runs: 1 };
+    const monitoring: ProjectMonitoringConfig = {
+      objective: "Fixture monitoring", include: [], exclude: [], source_channel_id: CHANNEL,
+      from: "2019-12-01T00:00:00.000Z", to: slot, total_candidates: 2,
+      batch: limits, daily: limits, recommendation_count: 1, language: "en", timezone: "UTC",
+      evidence_depth: "abstract", agent_id: AGENT,
+      schedule: { recent_window_candidates: 1, digest_time: "00:00", collection_time: "01:00", stop_time: "02:00" },
+    };
+    await db.pool.query(
+      `INSERT INTO project_information_monitoring_versions
+         (id, space_id, project_id, version, config_json, config_hash, source_channel_id, created_by_user_id, created_at)
+       VALUES ($1,$2,$3,1,$4,$5,$6,$7,now())`,
+      [version, SPACE, PROJECT, JSON.stringify(monitoring), "0".repeat(64), CHANNEL, OWNER],
+    );
+    await db.pool.query(
+      "UPDATE projects SET information_monitoring_paused=0, active_information_monitoring_version_id=$2 WHERE id=$1",
+      [PROJECT, version],
+    );
+
+    if (entry === "archive") await repository.archive(identity, PROJECT);
+    else await repository.update(identity, PROJECT, { status: "archived" });
+
+    const assertPaused = async () => {
+      const { rows } = await db.pool.query("SELECT information_monitoring_paused FROM projects WHERE id=$1", [PROJECT]);
+      expect(rows[0]?.information_monitoring_paused).toBe(1);
+      const task = await store.get(MONITORING_TASK, PROJECT);
+      expect(task?.status).toBe("paused");
+      expect(new Date(String(task?.next_run_at)).toISOString()).toBe(slot);
+      expect(task?.metadata_json).toEqual({ blocked_reason: null });
+      await expect(enqueueDueMonitoring(db.pool, CONFIG)).resolves.toBe(0);
+    };
+    await assertPaused();
+
+    await repository.update(identity, PROJECT, { status: "active" });
+    const { rows } = await db.pool.query<{ id: string }>(
+      "SELECT id FROM project_source_bindings WHERE project_id=$1", [PROJECT],
+    );
+    await new ProjectSourceBindingService(db.pool).updateBinding(identity, rows[0]!.id, { status: "active" }, PROJECT);
+    await assertPaused();
+    expect((await db.pool.query("SELECT id FROM project_operations WHERE progress_json->>'purpose'='information_monitoring'")).rows).toHaveLength(0);
+    expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='project_information_monitoring'")).rows).toHaveLength(0);
+    await new ProjectMonitoringService(db.pool, CONFIG).setPaused(identity, PROJECT, version, false);
+    const resumed = await store.get(MONITORING_TASK, PROJECT);
+    expect(resumed?.status).toBe("active");
+    expect(new Date(String(resumed?.next_run_at)).toISOString()).toBe(slot);
   });
 
   it("serializes archive with a research advanceOperation without deadlock", async () => {

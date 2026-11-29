@@ -60,12 +60,80 @@ import type {
   UsageTimeseriesResponse,
   UsageView,
 } from '@rainver/protocol'
+import { AGENT_WRITE_BASIS_CHANGED } from '@rainver/protocol'
 
 // ── Agents ────────────────────────────────────────────────────────────────
+/**
+ * Asked once a command's receipt has arrived, right before its read back is
+ * sent: `false` sends no read (the page that sent the command was left). The
+ * detail page's write coordinator also takes the commit's place in its read
+ * order here, so the read back is ordered by when it started.
+ */
+export type BeforeReadBack=()=>boolean
+
+/**
+ * The read that follows a committed command. Its failure is not the write's:
+ * the error carries `commandSaved: true`, so a caller reports a stale view and
+ * retries only the read, never the write.
+ */
+async function readAfterCommand<T>(read:()=>Promise<T>,receipt:Record<string,unknown>={},beforeRead?:BeforeReadBack):Promise<T>{
+  if(beforeRead&&!beforeRead())throw Object.assign(new Error('The page that sent this command was left; its read back was not sent'),{readBackSkipped:true,receipt})
+  try{return await read()}
+  catch(error){throw Object.assign(error instanceof Error?error:new Error(String(error)),{commandSaved:true,receipt})}
+}
+
+/** Whether an Agent command committed and only the following read failed. */
+export function commandSavedReadFailed(error:unknown):boolean{
+  return (error as {commandSaved?:unknown}|null)?.commandSaved===true
+}
+
+/**
+ * Whether an Agent definition or Runtime Profile command was refused because
+ * its `expected` basis moved (nothing written; reread), as opposed to a
+ * business-rule 409 whose own message says what to do.
+ */
+export function writeBasisChanged(error:unknown):boolean{
+  const refused=error as {status?:unknown;payload?:{error?:{metadata?:{code?:unknown}}}}|null
+  if(refused?.status!==409)return false
+  const metadata=refused.payload?.error?.metadata
+  return metadata?.code===AGENT_WRITE_BASIS_CHANGED
+}
+
+/** The Profile a committed Profile command named, when only its read back failed. */
+export function committedProfileId(error:unknown):string|null{
+  if(!commandSavedReadFailed(error))return null
+  const id=(error as {receipt?:{profile_id?:unknown}}).receipt?.profile_id
+  return typeof id==='string'?id:null
+}
+
+/**
+ * The Agent read after a definition command, with the version that command's
+ * own transaction created (from its receipt): a later read may already show
+ * another write's version as current.
+ */
+export type AgentDefinitionWriteOut=AgentOut&{created_version_id?:string}
+
+/** The version a committed definition command created, whether or not its read back succeeded. */
+export function committedVersionId(result:unknown,error:unknown):string|null{
+  const id=commandSavedReadFailed(error)
+    ?(error as {receipt?:{created_version_id?:unknown}}).receipt?.created_version_id
+    :(result as {created_version_id?:unknown}|null|undefined)?.created_version_id
+  return typeof id==='string'?id:null
+}
+
+/** A receipt stored before receipts named their version replays without it; the caller then confirms by the current version moving. */
+async function definitionWrite(receipt:{agent_id:string;space_id:string;created_version_id?:string},beforeRead?:BeforeReadBack):Promise<AgentDefinitionWriteOut>{
+  const created=receipt.created_version_id?{created_version_id:receipt.created_version_id}:{}
+  const agent=await readAfterCommand(()=>get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`,{spaceId:receipt.space_id}),created,beforeRead)
+  return {...agent,...created}
+}
+
 /** Current Profile view after a Profile command; the receipt carries only identities. */
-async function runtimeProfile(receipt:{agent_id:string;profile_id:string;space_id:string}):Promise<AgentRuntimeProfileOut>{
-  const profiles=await get<AgentRuntimeProfileOut[]>(`/agents/${encodeURIComponent(receipt.agent_id)}/runtime-profiles`,{spaceId:receipt.space_id})
-  const profile=profiles.find(row=>row.id===receipt.profile_id);if(!profile)throw new Error('Runtime profile no longer available');return profile
+async function runtimeProfile(receipt:{agent_id:string;profile_id:string;space_id:string},beforeRead?:BeforeReadBack):Promise<AgentRuntimeProfileOut>{
+  return readAfterCommand(async()=>{
+    const profiles=await get<AgentRuntimeProfileOut[]>(`/agents/${encodeURIComponent(receipt.agent_id)}/runtime-profiles`,{spaceId:receipt.space_id})
+    const profile=profiles.find(row=>row.id===receipt.profile_id);if(!profile)throw new Error('Runtime profile no longer available');return profile
+  },{profile_id:receipt.profile_id},beforeRead)
 }
 
 export const agentsApi = {
@@ -87,15 +155,13 @@ export const agentsApi = {
     const receipt = await commandReceipt('agent.create', data, key)
     return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
   },
-  update: async (agentId: string, data: AgentUpdateBody, key: string = crypto.randomUUID()) => {
+  update: async (agentId: string, data: AgentUpdateBody, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) => {
     const receipt = await commandReceipt('agent.update', { ...data, agent_id: agentId }, key)
-    return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
+    return readAfterCommand(() => get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id }), {}, beforeRead)
   },
   // Config edit: appends a new immutable AgentVersion and repoints current_version_id.
-  updateConfig: async (agentId: string, data: AgentConfigUpdateBody, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('agent.config.update', { ...data, agent_id: agentId }, key)
-    return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
-  },
+  updateConfig: async (agentId: string, data: AgentConfigUpdateBody, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) =>
+    definitionWrite(await commandReceipt('agent.config.update', { ...data, agent_id: agentId }, key), beforeRead),
   listRuntimeProfiles: (agentId: string, options: RequestOptions = {}) =>
     get<AgentRuntimeProfileOut[]>(`/agents/${agentId}/runtime-profiles`, options),
   getSpaceRuntimeDefault: () => get<SpaceAgentRuntimeDefaultOut | null>('/agents/runtime-default'),
@@ -105,8 +171,8 @@ export const agentsApi = {
     if (!value) throw new Error('Runtime default no longer available')
     return value
   },
-  createRuntimeProfile: async (agentId: string, data: AgentRuntimeProfileCreateBody, key: string = crypto.randomUUID()) =>
-    runtimeProfile(await commandReceipt('agent.runtime_profile.create', { ...data, agent_id: agentId }, key)),
+  createRuntimeProfile: async (agentId: string, data: AgentRuntimeProfileCreateBody, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) =>
+    runtimeProfile(await commandReceipt('agent.runtime_profile.create', { ...data, agent_id: agentId }, key), beforeRead),
   resolveHostRuntimeProfile: async (agentId: string, data: {
     execution_host_id: string
     workspace_location_id: string | null
@@ -114,8 +180,8 @@ export const agentsApi = {
     runtime_key: string
     runtime_installation: string
   }, key: string = crypto.randomUUID()) => runtimeProfile(await commandReceipt('agent.runtime_profile.ensure_host', { ...data, agent_id: agentId }, key)),
-  updateRuntimeProfile: async (agentId: string, profileId: string, data: AgentRuntimeProfileUpdateBody, key: string = crypto.randomUUID()) =>
-    runtimeProfile(await commandReceipt('agent.runtime_profile.update', { ...data, agent_id: agentId, profile_id: profileId }, key)),
+  updateRuntimeProfile: async (agentId: string, profileId: string, data: AgentRuntimeProfileUpdateBody, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) =>
+    runtimeProfile(await commandReceipt('agent.runtime_profile.update', { ...data, agent_id: agentId, profile_id: profileId }, key), beforeRead),
   currentVersion: (agentId: string) => get<AgentVersionOut>(`/agents/${agentId}/current-version`),
   conversationBackends: (
     agentId: string,
@@ -142,18 +208,19 @@ export const agentsApi = {
     }
   },
   // Assistant preferences (soft UI/context layer — never edits prompt or hard policy).
-  getAssistantSettings: () => get<SpaceAssistantSettingsOut>('/agents/default-assistant/settings'),
-  updateAssistantSettings: async (data: SpaceAssistantSettingsUpdate, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('agent.assistant_settings.update', data, key)
-    return get<SpaceAssistantSettingsOut>(`/agents/default-assistant/settings${receipt.project_id ? `?project_id=${encodeURIComponent(receipt.project_id)}` : ''}`, { spaceId: receipt.space_id })
+  // `projectId` names a Project's Assistant; without it, the Space's own.
+  getAssistantSettings: (projectId?: string | null) =>
+    get<SpaceAssistantSettingsOut>(`/agents/default-assistant/settings${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`),
+  updateAssistantSettings: async (data: SpaceAssistantSettingsUpdate, projectId?: string | null, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) => {
+    const receipt = await commandReceipt('agent.assistant_settings.update', projectId ? { ...data, project_id: projectId } : data, key)
+    return readAfterCommand(() => get<SpaceAssistantSettingsOut>(`/agents/default-assistant/settings${receipt.project_id ? `?project_id=${encodeURIComponent(receipt.project_id)}` : ''}`, { spaceId: receipt.space_id }), {}, beforeRead)
   },
   listVersions: (agentId: string) => get<AgentVersionOut[]>(`/agents/${agentId}/versions`),
   getVersion: (agentId: string, versionId: string, options?: RequestOptions) =>
     get<AgentVersionOut>(`/agents/${agentId}/versions/${versionId}`, options),
-  restoreVersion: async (agentId: string, versionId: string, key: string = crypto.randomUUID()) => {
-    const receipt = await commandReceipt('agent.version.restore', { agent_id: agentId, version_id: versionId }, key)
-    return get<AgentOut>(`/agents/${encodeURIComponent(receipt.agent_id)}`, { spaceId: receipt.space_id })
-  },
+  // `version_id` is the restored source; the receipt's `created_version_id` is the new version it appended.
+  restoreVersion: async (agentId: string, versionId: string, key: string = crypto.randomUUID(), beforeRead?: BeforeReadBack) =>
+    definitionWrite(await commandReceipt('agent.version.restore', { agent_id: agentId, version_id: versionId }, key), beforeRead),
   listProposals: (agentId: string, status = 'pending') =>
     get<Proposal[]>(`/agents/${agentId}/proposals?status=${encodeURIComponent(status)}`),
   createRun: async (agentId: string, body: RunCreateBody = {}, key: string = crypto.randomUUID()) => {
@@ -175,6 +242,7 @@ export const agentsApi = {
     options: RequestOptions & {
       onAccepted?: (accepted: ChatTurnAccepted) => void
       onTurn?: (turn: RunTurn) => void
+      onInterrupted?: (consecutive: number) => void
     } = {},
   ) => postChatTurn(agentId, body, options),
   // A same-key replay returns the same receipt; the transport no longer reports a separate `reused` flag.

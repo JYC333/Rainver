@@ -39,27 +39,37 @@ export async function composeProjectReading(db:Queryable,spaceId:string,projectI
   const seed=(await tx.query<ThemeRound & {slot_key:string}>('SELECT * FROM project_reading_rounds WHERE space_id=$1 AND project_id=$2 AND id=$3',[spaceId,projectId,roundId])).rows[0];
   if(!seed)return null;
   const day=seed.execution_json.edition,targets=seed.execution_json.project_targets;
-  const rounds=(await tx.query<ThemeRound>('SELECT * FROM project_reading_rounds WHERE space_id=$1 AND project_id=$2 AND slot_key=$3 ORDER BY goal_id',[spaceId,projectId,seed.slot_key])).rows.filter(r=>targets.some(t=>t.goal_id===r.goal_id&&t.version_id===r.version_id));
+  const targetKeys=new Set(targets.map(t=>JSON.stringify([t.goal_id,t.version_id])));
+  const rounds=(await tx.query<ThemeRound>('SELECT * FROM project_reading_rounds WHERE space_id=$1 AND project_id=$2 AND slot_key=$3 ORDER BY goal_id',[spaceId,projectId,seed.slot_key])).rows.filter(r=>targetKeys.has(JSON.stringify([r.goal_id,r.version_id])));
   if(rounds.length!==targets.length||rounds.some(r=>r.status!=='complete'))return null;
   const old=(await tx.query<Composition>(`SELECT c.*,c.edition_date::text AS edition_date FROM project_reading_compositions c WHERE c.space_id=$1 AND c.project_id=$2 AND c.edition_date=$3::date ORDER BY c.revision DESC LIMIT 1`,[spaceId,projectId,day.date])).rows[0];
-  const active=(await tx.query<{id:string}>("SELECT id FROM source_goals WHERE space_id=$1 AND project_id=$2 AND status<>'deleted'",[spaceId,projectId])).rows.map(g=>g.id);
-  const sections=(old?.sections_json??[]).filter(s=>active.includes(s.goal_id));
+  const active=new Set((await tx.query<{id:string}>("SELECT id FROM source_goals WHERE space_id=$1 AND project_id=$2 AND status<>'deleted'",[spaceId,projectId])).rows.map(g=>g.id));
+  const sections=(old?.sections_json??[]).filter(s=>active.has(s.goal_id));
+  const sectionIndexes=new Map<string,number>();
+  for(const [index,section] of sections.entries()){
+   if(!sectionIndexes.has(section.goal_id))sectionIndexes.set(section.goal_id,index);
+  }
   const repository=new PgBriefingRepository(tx);
   let hasNewAnalysis=false;
   for(const round of rounds){
-   if(!active.includes(round.goal_id)||!round.briefing_id)continue;
+   if(!active.has(round.goal_id)||!round.briefing_id)continue;
    const row=await repository.get(spaceId,round.briefing_id);
    // A no-new/empty check has no new body. Its previous report remains in its
    // original edition; it cannot become today's first version by being copied.
    if(!row||row.project_id!==projectId||row.scope_key!==`following:${round.goal_id}`||row.status!=='ready'||!row.result_json?.topic)continue;
-   const index=sections.findIndex(s=>s.goal_id===round.goal_id),previous=sections[index];
+   const index=sectionIndexes.get(round.goal_id);
+   const previous=index===undefined?undefined:sections[index];
    if(previous&&(previous.sequence>=round.sequence||previous.briefing_id===row.id))continue;
    const purpose=row.context_json.find(c=>c.source.type==='goal_version')?.source.id;
    if(!purpose)continue;
    const shown=await projectBriefing(tx,repository,topicScope(spaceId,projectId,round.goal_id),row);
    if(shown.visibility!=='visible')continue;
    const next:Section={goal_id:round.goal_id,purpose_version_id:purpose,round_id:round.id,sequence:round.sequence,briefing_id:row.id,published_at:new Date(row.completed_at??row.created_at).toISOString()};
-   if(index<0){if(sections.length>=100)throw new HttpError(409,'Project composition supports at most 100 themes');sections.push(next);}else sections[index]=next;
+   if(index===undefined){
+    if(sections.length>=100)throw new HttpError(409,'Project composition supports at most 100 themes');
+    sectionIndexes.set(round.goal_id,sections.length);
+    sections.push(next);
+   }else sections[index]=next;
    hasNewAnalysis=true;
   }
   if(!hasNewAnalysis)return old?.id??null;

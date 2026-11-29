@@ -1,3 +1,5 @@
+import {phdSearchDirection, phdSearchPreset} from './searchPreset.js';
+import {batchSchema, linkedOpportunitySchema, opportunitySchema, searchSchema, searchOutcome} from './discovery.js';
 import {z} from 'zod';
 import type {PluginOperationManifest} from '@rainver/protocol';
 import {APPLICATION_TRACKS, CONTACT_CHANNELS, CONTACT_DIRECTIONS, CONTACT_LINKS_MAX, CONTACT_RESPONSES, CONTACT_ROLES, DEADLINE_KINDS, DECISION_STATUSES, EXTERNAL_RESULT_STATUSES, FUNDING_LINKS_MAX, FUNDING_SUBMISSIONS, LIBRARY_KINDS, MAIL_FACT_CONFLICTS, MAIL_FACT_OUTCOMES, MATERIAL_KINDS, MATERIAL_STATUSES, PROGRESS_STATUSES} from './domain.js';
@@ -23,7 +25,15 @@ const ReferenceInput = z.object({type: z.enum(['artifact', 'task']), id}).strict
 
 const Day = z.string();
 const Stamp = z.string();
+const HistoryValue = z.union([z.string(), z.boolean()]).nullable();
+export const HistoryEntry = z.object({
+  id, application_id: id, track: z.string(), institution: z.string(), program: z.string(), occurred_at: Stamp,
+  actor_kind: z.string(), actor_id: z.string(), source: z.enum(['user', 'assistant', 'proposal', 'automatic']), operation: z.string(),
+  changes: z.array(z.object({area: z.string(), field: z.string(), before: HistoryValue, after: HistoryValue}).strict()),
+}).strict();
+export type HistoryEntry = z.infer<typeof HistoryEntry>;
 const SourceOut = z.object({label: z.string().nullable(), url: z.string().nullable()}).strict();
+const UpcomingDeadline = z.object({kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict();
 const DeadlineOut = z.object({id: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, task_id: z.string().nullable()}).strict();
 const Version = z.number().int().positive();
 const GenerationRowOut = z.object({
@@ -52,7 +62,7 @@ const ApplicationRow = z.object({
   /** Funding track: `separate` or `automatic`; null for a program application. */
   submission: z.string().nullable(),
   status: z.string(), result_note: z.string().nullable(), source: SourceOut.nullable(), archived: z.boolean(), revision: z.number().int(), updated_at: Stamp,
-  next_deadline: z.object({kind: z.string(), label: z.string().nullable(), due_on: Day}).strict().nullable(),
+  next_deadline: UpcomingDeadline.nullable(),
   deadlines: z.number().int(), materials: z.object({done: z.number().int(), total: z.number().int()}).strict(),
   /** A program application's funding records (ids). */
   funding_ids: z.array(z.string()),
@@ -106,7 +116,40 @@ const MailFactOut = z.object({
 }).strict();
 const ContactLinks = z.array(id).max(CONTACT_LINKS_MAX);
 
+const frequency = z.enum(['daily', 'weekly']);
+const timezone = z.string().trim().min(1).max(100);
+const scheduleReadiness = z.enum(['ready', 'agent_unavailable', 'runtime_unavailable', 'scheduler_disabled', 'instance_updating']);
+const scheduleView = z.object({
+  batch_id: id.nullable(), frequency, timezone,
+  revision: id.optional(), scope_kind: z.enum(['specific', 'exploratory']).nullable().optional(),
+  source_preset: z.literal(phdSearchPreset.id).nullable().optional(), immediate_pending: z.boolean().optional(),
+  failure_reason: z.enum(['enqueue_failed', 'round_ended_without_batch', 'search_limited', 'previous_round_stalled', 'authority_lost', 'runtime_unavailable']).nullable().optional(),
+  criteria: z.array(z.string()),
+  last_success: z.object({at: z.string().nullable(), batch_id: id, new_count: z.number().int().nullable(), coverage_gaps: z.number().int().nullable()}).strict().nullable(),
+  consecutive_failures: z.number().int(), auto_paused: z.boolean(),
+  status: z.enum(['active', 'paused', 'archived']),
+  next_run_at: z.string().nullable(), outcome: z.enum(['queued', 'saved', 'failed', 'unavailable']).nullable(),
+}).strict().nullable();
+
 export const inputs = {
+  'opportunity.list': z.object({...project}).strict(),
+  'opportunity.prepare_outreach': z.object({
+    ...project, opportunity_id: id, batch_id: id.optional(), batch_result_index: z.number().int().min(0).max(29).optional(), task_language: z.enum(['en', 'zh-CN']).optional(),
+  }).strict(),
+  'opportunity_search.list': z.object({...project}).strict(),
+  'opportunity_search.get': z.object({...project, batch_id: id}).strict(),
+  'opportunity_search.save': searchSchema.extend(project),
+  'opportunity_schedule.draft': phdSearchDirection.extend(project),
+  'opportunity_schedule.get': z.object(project).strict(),
+  'opportunity_schedule.readiness': z.object(project).strict(),
+  'opportunity_schedule.configure': z.object({...project, schedule: z.object({batch_id: id, frequency, timezone}).strict().nullable()}).strict(),
+  'opportunity_schedule.preset': z.object(project).strict(),
+  'opportunity_schedule.confirm': z.object({
+    ...project, expected_revision: id.nullable(), ...phdSearchDirection.shape, source_preset: z.literal(phdSearchPreset.id), frequency, timezone,
+  }).strict(),
+  'opportunity_schedule.control': z.object({
+    ...project, expected_revision: id, action: z.enum(['pause', 'resume', 'run_now']),
+  }).strict(),
   'application.list': z.object({...project, include_archived: z.boolean().optional(), track: z.enum(APPLICATION_TRACKS).optional()}).strict(),
   'application.get': z.object({...project, application_id: id}).strict(),
   'application.share': z.object({...project, application_ids: z.array(id).min(1).max(100)}).strict(),
@@ -120,8 +163,8 @@ export const inputs = {
     applies_to: z.array(id).max(FUNDING_LINKS_MAX).optional(),
   }).strict(),
   'application.update': z.object({
-    ...project, application_id: id, revision: z.number().int().positive(), institution: text(200).optional(), program: text(200).optional(), department: optionalText(200), intake: optionalText(100),
-    notes: optionalText(4000), source: SourceSchema.nullable().optional(), archived: z.boolean().optional(),
+    ...project, application_id: id, revision: z.number().int().positive(), institution: text(240).optional(), program: text(300).optional(), department: optionalText(200), intake: optionalText(120),
+    notes: optionalText(4000), source: SourceSchema.extend({label: optionalText(300)}).nullable().optional(), archived: z.boolean().optional(),
     /** Funding track only; `automatic` needs an empty checklist. */
     submission: z.enum(FUNDING_SUBMISSIONS).optional(),
   }).strict(),
@@ -167,9 +210,27 @@ export const inputs = {
 export type ApplicationsOperation = keyof typeof inputs;
 
 export const outputs = {
+  'opportunity.list': z.object({items: z.array(linkedOpportunitySchema)}).strict(),
+  'opportunity.prepare_outreach': z.object({application_id: id, created: z.boolean()}).strict(),
+  'opportunity_search.list': z.object({items: z.array(batchSchema.omit({results: true}).extend({result_count: z.number().int()}))}).strict(),
+  'opportunity_search.get': batchSchema,
+  'opportunity_schedule.draft': z.object({href: z.string()}).strict(),
+  'opportunity_schedule.get': scheduleView,
+  'opportunity_schedule.readiness': scheduleReadiness,
+  'opportunity_schedule.configure': scheduleView,
+  'opportunity_search.save': z.object({batch_id: id, href: z.string(), created: z.number().int(), existing: z.number().int(), outcome: searchOutcome.optional(), coverage_gaps: z.number().int().optional()}).strict(),
+  'opportunity_schedule.preset': z.object({id: z.literal(phdSearchPreset.id), sources: z.array(z.string())}).strict(),
+  'opportunity_schedule.confirm': scheduleView,
+  'opportunity_schedule.control': scheduleView,
   'application.list': z.object({items: z.array(ApplicationRow)}).strict(),
   'application.get': z.object({
     application: ApplicationRow.extend({notes: z.string().nullable(), created_at: Stamp}).strict(), deadlines: z.array(DeadlineOut), materials: z.array(MaterialOut),
+    history: z.array(HistoryEntry),
+    outreach: z.object({
+      opportunity: opportunitySchema,
+      current_opportunity: opportunitySchema.nullable(),
+      task: z.object({id, title: z.string().nullable(), status: z.string()}).strict().nullable(),
+    }).strict().optional(),
     /** The same funding records the funding page lists, for a program application; empty for funding. */
     funding: z.array(ApplicationRow),
     /** The program applications a funding record applies to; empty for a program application. */
@@ -181,7 +242,8 @@ export const outputs = {
     materials: z.object({done: z.number().int(), total: z.number().int()}).strict(),
     /** Funding records (track `funding`), not archived. */
     funding: z.object({total: z.number().int(), open: z.number().int()}).strict(),
-    upcoming: z.array(z.object({application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day}).strict()),
+    recent_changes: z.array(HistoryEntry),
+    upcoming: z.array(z.object({application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict()),
   }).strict(),
   'application.create': z.object({application_id: z.string(), revision: z.number().int(), task_ids: z.array(z.string())}).strict(),
   'application.share': z.object({application_ids: z.array(id)}).strict(),
@@ -237,6 +299,18 @@ export const outputs = {
 export const STATUS_PROPOSAL_TYPE = `plugin.${PLUGIN_ID}.application.decide`;
 type Spec = {title: string; description: string; kind?: 'query'; proposal?: true; data_class?: 'personal'; person_only?: true};
 const specs: Record<ApplicationsOperation, Spec> = {
+  'opportunity.list': {kind: 'query', title: 'List PhD opportunities', description: 'List saved Project opportunities with public-source evidence and match ranking'},
+  'opportunity.prepare_outreach': {person_only: true, title: 'Prepare PhD outreach', description: 'Open or create the application and its undated Project Task for a saved opportunity'},
+  'opportunity_search.list': {kind: 'query', title: 'List PhD opportunity searches', description: 'List recent saved search batches, actual public search criteria and sources used'},
+  'opportunity_search.get': {kind: 'query', title: 'Read a PhD opportunity search', description: 'Read a search returned by the batch list and preview its original results and evidence'},
+  'opportunity_schedule.readiness': {kind: 'query', person_only: true, title: 'Check PhD search readiness', description: 'Check the scheduler and eligible unattended execution profile'},
+  'opportunity_schedule.draft': {kind: 'query', title: 'Preview a PhD search plan', description: 'Return a review link for public search criteria that are safe for everyone in this conversation. Use after discussing a recurring search direction. The person confirms on Opportunities. This does not save or start a plan.'},
+  'opportunity_schedule.get': {kind: 'query', person_only: true, title: 'Read your PhD search schedule', description: 'Read your confirmed recurring search for this Project'},
+  'opportunity_schedule.configure': {person_only: true, title: 'Confirm or pause recurring PhD search', description: 'Freeze the chosen batch criteria and schedule, or pause with a null schedule'},
+  'opportunity_schedule.preset': {kind: 'query', person_only: true, title: 'Read the PhD source preset', description: 'Public discovery entry points, with the United Kingdom first and Europe supplementary'},
+  'opportunity_schedule.confirm': {person_only: true, title: 'Confirm managed PhD search', description: 'Confirm public search criteria and cadence, and request the first round'},
+  'opportunity_schedule.control': {person_only: true, title: 'Control managed PhD search', description: 'Pause, resume, or request an immediate PhD search round'},
+  'opportunity_search.save': {title: 'Save a PhD opportunity search', description: 'Save a search round with actual criteria, sources and evidence safe to share in this Project. Keep the canonical institution, position reference and recruitment round for repeat results. Include only candidates with a known round. Pass the original evidence references returned by project.reading.read for checked pages and each excerpt. Zero matches require original coverage; report limitations honestly. Do not include identities, private eligibility facts, private sources, or email.'},
   'application.list': {kind: 'query', title: 'List applications', description: 'List program applications (track phd) and funding records (track funding) visible in this Project with next deadline, checklist progress and funding links; filter by track'},
   'application.get': {kind: 'query', title: 'Read an application', description: 'Read one program application or funding record with its deadlines, material checklist and linked funding or program applications; referenced core objects are resolved for the readers'},
   'application.summary': {kind: 'query', title: 'Summarize applications', description: 'Program application counts by status and checklist completion, funding counts and the next upcoming deadlines'},
@@ -288,6 +362,9 @@ const manifest: PluginOperationManifest = {
   project_binding: 'required',
   entities: [
     {name: 'application'},
+    {name: 'opportunity', exemption: 'Opportunity records are written atomically with opportunity_search.save'},
+    {name: 'opportunity_search'},
+    {name: 'opportunity_schedule', exemption: 'One recurring search per person and Project, read with opportunity_schedule.get'},
     {name: 'funding', exemption: 'Funding records are applications of track funding, read with application.list / get'},
     {name: 'library'},
     {name: 'deadline', exemption: 'Deadlines are read with their application (application.get / summary)'},
@@ -297,11 +374,14 @@ const manifest: PluginOperationManifest = {
     // External facts the owner's Gmail application updates recorded (ADR 0034): the owner's own rows, read with mail_fact.list.
     {name: 'mail_fact'},
   ],
-  migrations: ['0000_phd_application_baseline'],
+  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy'],
   core_ports: ['tasks.create', 'references.resolve', 'notes.read', 'notes.draft'],
   proposalTypes: [{id: STATUS_PROPOSAL_TYPE, operation: `plugin.${PLUGIN_ID}.application.propose_status`, payload_schema: inputs['application.propose_status']}],
   web: {entries: [
-    {id: 'board', title: 'PhD Application', icon: 'graduation-cap', placements: ['project.area']},
+    {id: 'opportunities', title: 'Opportunities', icon: 'graduation-cap', placements: ['project.area']},
+    {id: 'board', project_documents: 'notes', title: 'Applications', icon: 'graduation-cap', placements: ['project.area']},
+    {id: 'materials', project_documents: 'materials', title: 'Materials', icon: 'graduation-cap', placements: ['project.area']},
+    {id: 'contacts', title: 'Contacts', icon: 'graduation-cap', placements: ['project.area']},
     {id: 'summary', title: 'PhD Application', icon: 'graduation-cap', placements: ['project.overview.card']},
   ]},
   operations: (Object.keys(specs) as ApplicationsOperation[]).map(key => {

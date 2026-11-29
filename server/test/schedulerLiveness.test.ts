@@ -237,6 +237,115 @@ describe("SchedulerRegistry liveness", () => {
     hang.resolve();
   });
 
+  it.each([true, false])("stops during the first pass (awaitRunOnStart=%s)", async (awaitRunOnStart) => {
+    vi.useFakeTimers();
+    const hang = deferred();
+    const registry = new SchedulerRegistry(silentLog);
+    const stopped = vi.fn();
+    const run = vi.fn(() => {
+      void registry.stop().then(stopped);
+      return hang.promise;
+    });
+    registry.register({ name: "startup", intervalSeconds: 1, awaitRunOnStart, run });
+    const started = vi.fn();
+    const start = registry.start().then(started);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(started).toHaveBeenCalledTimes(1);
+      expect(stopped).toHaveBeenCalledTimes(1);
+      hang.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      hang.resolve();
+      await start;
+      await registry.stop();
+    }
+  });
+
+  it("delivers only the latest outstanding failure once an alert finishes", async () => {
+    vi.useFakeTimers();
+    const first = deferred();
+    const onTaskError = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+    const registry = new SchedulerRegistry(silentLog, onTaskError);
+    registry.register({ name: "failing", intervalSeconds: 1, run: async () => { throw new Error("failure"); } });
+    try {
+      await registry.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(registry.statuses()[0]?.consecutive_failures).toBe(3);
+      expect(onTaskError).toHaveBeenCalledTimes(1);
+      first.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onTaskError).toHaveBeenCalledTimes(2);
+      expect(onTaskError).toHaveBeenLastCalledWith(expect.objectContaining({
+        reference: registry.statuses()[0]?.last_error_reference,
+      }));
+    } finally {
+      first.resolve();
+      await registry.stop();
+    }
+  });
+
+  it("does not deliver a failure queued at shutdown after restarting", async () => {
+    vi.useFakeTimers();
+    const first = deferred();
+    const onTaskError = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+    const log = { ...silentLog, error: vi.fn() };
+    const registry = new SchedulerRegistry(log, onTaskError);
+    const run = vi.fn().mockRejectedValue(new Error("failure"));
+    registry.register({ name: "failing", intervalSeconds: 1, run });
+    try {
+      await registry.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onTaskError).toHaveBeenCalledTimes(1);
+
+      // Begin shutdown after the next failure is recorded and before it is queued.
+      log.error.mockImplementationOnce(() => { void registry.stop(); });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(registry.statuses()[0]?.consecutive_failures).toBe(2);
+      await registry.stop();
+      await registry.start();
+
+      first.resolve();
+      await Promise.resolve();
+      expect(onTaskError).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onTaskError).toHaveBeenCalledTimes(2);
+    } finally {
+      first.resolve();
+      await registry.stop();
+    }
+  });
+
+  it("recovers from a synchronous throw while its alert delivery is outstanding", async () => {
+    vi.useFakeTimers();
+    const alert = deferred();
+    const onTaskError = vi.fn(() => alert.promise);
+    const run = vi.fn()
+      .mockImplementationOnce(() => { throw new Error("synchronous failure"); })
+      .mockRejectedValueOnce(new Error("second failure"))
+      .mockResolvedValue(undefined);
+    const registry = new SchedulerRegistry(silentLog, onTaskError);
+    registry.register({ name: "recovers", intervalSeconds: 1, run });
+    try {
+      await registry.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(registry.statuses()[0]).toMatchObject({ state: "idle", health: "failing" });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(onTaskError).toHaveBeenCalledTimes(1);
+      expect(registry.statuses()[0]).toMatchObject({ state: "idle", health: "ok" });
+      alert.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onTaskError).toHaveBeenCalledTimes(1);
+    } finally {
+      alert.resolve();
+      await registry.stop();
+    }
+  });
+
   it("lets a finished pass's outcome be collected while the scheduler keeps running", async () => {
     // A pass raced against a stop signal that only resolves at shutdown; each
     // pass left its race chained to that signal for the life of the process.

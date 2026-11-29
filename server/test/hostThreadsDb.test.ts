@@ -2,7 +2,7 @@ import { PgProjectAgentRepository } from "../src/modules/projects/projectAgents.
 import {canonicalRunOutput} from '../src/modules/runs/orchestrationResults.js';
 import type {LaunchWorkspace,HostLaunchWorkspaceAccess} from '@rainver/protocol';
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedRun, seedSpaceOwnerProject, seedSpaceMember } from "./support/domainSeeds.js";
@@ -1088,7 +1088,7 @@ describe("admitting a Run onto a Task thread", () => {
     await new PostRunFinalizationService(repository).finalize(row.id, SPACE);
     expect((await repository.getLatestRunFinalization(SPACE, row.id))?.settled_at).toBeTruthy();
     await repository.appendRunEvent({ space_id: SPACE, run_id: row.id, event_type: "chat_completed", status: "succeeded" });
-    expect(await repository.listUnsettledFinalizations()).toContainEqual({ run_id: row.id, space_id: SPACE });
+    expect(await repository.listUnsettledFinalizations()).toContainEqual(expect.objectContaining({ run_id: row.id, space_id: SPACE }));
 
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
     await new PostRunFinalizationService(repository, undefined, undefined, undefined, runSettlement(config, db.pool)).finalize(row.id, SPACE);
@@ -1942,7 +1942,8 @@ describe('durable workspace integration',()=>{
   if(!db.available)return ctx.skip();
   const {run,w}=await integration(),group=randomUUID(),launch=randomUUID(),message=randomUUID(),calls:string[]=[];
   await db.pool.query("UPDATE runs SET status='queued' WHERE id=$1",[run.id]);
-  expect(await new PgRunRepository(db.pool).markRunRunning({space_id:SPACE,run_id:run.id,started_at:new Date().toISOString()})).not.toBeNull();
+  await new PgRoomRepository(db.pool).addAgentMember({space_id:SPACE,room_id:roomId,agent_id:AGENT,role:'member'});
+  expect(await new PgRunRepository(db.pool).claimRunExecution({space_id:SPACE,run_id:run.id,started_at:new Date().toISOString()})).toMatchObject({outcome:'started'});
   await db.pool.query(`INSERT INTO messages(id,space_id,session_id,user_id,role,content,path_depth,branch_path,created_at) VALUES($1,$2,$3,$4,'user','Finish delegated work',0,'/',now())`,[message,SPACE,CONVERSATION,OWNER]);
   await db.pool.query(`INSERT INTO agent_run_groups(id,space_id,manager_user_id,room_id,project_id,session_id,trigger_message_id,title,goal,status,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,'Parked parent','Finish delegated work','active',now(),now())`,[group,SPACE,OWNER,roomId,PROJECT,CONVERSATION,message]);
   await db.pool.query(`UPDATE runs SET status='waiting_for_dependency',run_group_id=$2,output_json=output_json||'{"waiting_for_results":{"status":"waiting"}}' WHERE id=$1`,[run.id,group]);
@@ -2690,7 +2691,7 @@ describe('durable workspace integration',()=>{
   expect(results).toHaveLength(1);expect(results[0]).toMatchObject({verifier_type:'output_schema',status:'failed'});
  });
 
- it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
+ it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w,mergeId}=await integration(),config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json || '{"execution_workspaces":{"version":2},"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
@@ -2711,9 +2712,13 @@ describe('durable workspace integration',()=>{
   }
   if(mode==='tainted')await db.pool.query("UPDATE runs SET has_context_taint=true WHERE id=$1",[run.id]);
   const {sharedHostConnectionRegistry:hosts}=await import('../src/modules/hosts/connectionRegistry.js'),old=hosts.requestTaskBranch,oldCommand=hosts.runHostCommand,actions:string[]=[];
-  let publishes=0;
+  const busyTarget=mode.startsWith('busy_target');
+  let publishes=0,inspectError:string|null=null;
+  const publishRequests:string[]=[];
+  const {tryWithDedicatedSessionAdvisoryLock}=await import('../src/db/advisoryLock.js');
   hosts.requestTaskBranch=async(_host,type,raw):Promise<any>=>{
    const f=raw as any;actions.push(f.action);
+   if(type==='execution_workspace_command'&&inspectError)return {ok:false,error:inspectError};
    if(type==='execution_workspace_command')return {ok:true,commit:'b'.repeat(40),error:null,launch_info:{...w.ref,branch:'rainver/workspace',start_commit:'a'.repeat(40),target_ref:'refs/heads/dev',workspace_location_id:LOCATION,launch_sequence:1}};
    expect(f.run_id).toBe(run.id);expect(f.workspace.execution_workspace.id).toBe(w.workspace.id);
    if(historical&&f.workspace.execution_workspace.integration_id===historical.mergeId){
@@ -2734,9 +2739,20 @@ describe('durable workspace integration',()=>{
    const strategy=mode==='frozen_chain'?'fast_forward':mode==='old_retry'?undefined:'rebase';
    if(['native_prepare','native_publish'].includes(f.action))expect(f.publication_strategy).toBe(strategy);
    const publication=strategy&&outcome!=='conflict'?{publication:{strategy,chain_tip:'c'.repeat(40),chain_length:strategy==='rebase'?1:9}}:{};
+   if(busyTarget&&f.action==='native_publish')return {ok:false,outcome:null,main_branch:'dev',candidate_commit:'c'.repeat(40),onto_commit:'a'.repeat(40),conflicted_files:[],error:'location_busy'};
+   if(busyTarget&&f.action==='native_inspect')return {ok:false,outcome:null,main_branch:'dev',candidate_commit:null,onto_commit:null,conflicted_files:[],error:'native_publication_not_adopted'};
    // The publish lands, but its receipt is a non-temporary failure; only the Host journal knows.
    if(mode==='lost_receipt'&&f.action==='native_publish')return {ok:false,outcome:null,main_branch:'dev',candidate_commit:null,onto_commit:null,conflicted_files:[],error:'native_publish_receipt_lost'};
-   if(mode==='lost_receipt'&&f.action==='native_inspect')return {ok:true,outcome:'merged',main_branch:'dev',candidate_commit:'c'.repeat(40),onto_commit:'a'.repeat(40),conflicted_files:[],error:null};
+   if(mode==='lost_receipt'&&f.action==='native_inspect'){
+    const competingWriter=await tryWithDedicatedSessionAdvisoryLock(db.pool,`code-patch-folder:${FOLDER}`,async()=>undefined);
+    expect(competingWriter).toEqual({acquired:false});
+    return {ok:true,outcome:'merged',main_branch:'dev',candidate_commit:'c'.repeat(40),onto_commit:'a'.repeat(40),conflicted_files:[],error:null};
+   }
+   if(mode==='transient_inspect'&&f.action==='native_publish'){
+    publishRequests.push(f.operation_id);
+    // The first dispatch lands on the Host but the response times out.
+    if(publishRequests.length===1)return {ok:false,error:'host_timeout'};
+   }
    return {ok:true,outcome,candidate_commit:'c'.repeat(40),onto_commit:'a'.repeat(40),conflicted_files:outcome==='conflict'?['README.md']:[],error:null,...(outcome==='rebased'&&strategy==='rebase'?{source_commit:'c'.repeat(40),base_commit:'a'.repeat(40)}:{}),...publication};
   };
   // Only the pin of an explicit commit runs as a Host command (before the Host uses it); checks never do.
@@ -2787,7 +2803,154 @@ describe('durable workspace integration',()=>{
     expect(await closeEndedNativeWorkspaceRequests(db.pool,w.workspace.id)).toBe(1);expect(await closeEndedNativeWorkspaceRequests(db.pool,w.workspace.id)).toBe(0);
     expect((await db.pool.query('SELECT state FROM workspace_change_sets WHERE id=$1',[w.changeSetId])).rows[0].state).toBe('blocked');return;
    }
-   await complete('publish');if(mode==='lost_receipt')expect(actions.filter(action=>action==='native_publish')).toHaveLength(1);if(mode==='target_moved'){expect(current.progress.status).toBe('target_moved');await complete('prepare');await complete('checkpoint');await complete('publish');}
+   if(mode==='transient_inspect'){
+    const {registerExecutionWorkspaceJobs}=await import('../src/modules/hosts/executionWorkspaceJobs.js');
+    const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
+    const registry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(registry,config,hosts);
+    inspectError='host_offline';
+    const firstAction=actions.length;
+    await complete('publish');
+    const pending={state:'integrating',progress:{status:'pending',error:null}};
+    expect(current).toMatchObject(pending);
+    expect(actions.slice(firstAction)).toEqual(['inspect']);
+    const requestId=current.progress.request_id;
+    const job={job_type:'execution_workspace_native_integrate',job_id:randomUUID(),space_id:SPACE,user_id:OWNER,attempts:1,max_attempts:8,worker_id:'recovery',payload:{change_set_id:w.changeSetId,request_id:requestId}};
+    const handle=registry.get('execution_workspace_native_integrate')!;
+    const ageJob=async(seconds:number)=>expect((await db.pool.query(`UPDATE jobs SET created_at=clock_timestamp()-$2::int*interval '1 second'
+      WHERE job_type='execution_workspace_native_integrate' AND payload_json->>'request_id'=$1`,[requestId,seconds])).rowCount).toBe(1);
+    await ageJob(0);
+    inspectError=null;
+    await expect(handle(job)).rejects.toMatchObject({name:'JobDeferredError',message:'host_timeout',retryAfterMs:1000});
+    expect(publishRequests).toEqual([requestId]);
+    inspectError='host_timeout';
+    for(const [age,delay] of [[15,3000],[60,10000],[3600,30000]] as const){
+     await ageJob(age);
+     await expect(handle(job)).rejects.toMatchObject({name:'JobDeferredError',message:'host_timeout',retryAfterMs:delay});
+    }
+    expect(await read()).toMatchObject(pending);
+    expect((await row(current.integration_id)).status).toBe('verifying');
+    expect(publishRequests).toEqual([requestId]);
+    inspectError=null;
+    await handle(job);
+    current=await read();
+    expect(publishRequests).toEqual([requestId,requestId]);
+    expect(actions.slice(firstAction)).toEqual(['inspect','inspect','native_publish','inspect','inspect','inspect','inspect','native_publish']);
+   }else await complete('publish');
+   if(mode==='lost_receipt')expect(actions.filter(action=>action==='native_publish')).toHaveLength(1);if(mode==='target_moved'){expect(current.progress.status).toBe('target_moved');await complete('prepare');await complete('checkpoint');await complete('publish');}
+   if(busyTarget){
+    const candidate='c'.repeat(40);
+    expect(current).toMatchObject({state:'integrating',progress:{status:'waiting_for_target',commit:candidate,error:'location_busy'}});
+    const m=await row(current.integration_id);
+    expect(current.integration_revision).toBe(m.revision);
+    expect(m).toMatchObject({status:'queued',merged_commit:null,detail_json:{publication:{chain_tip:candidate},previous_detail:{verification:{checked_commit:candidate}}}});
+    const oldSession=randomUUID(),oldRun=randomUUID();
+    if(mode==='busy_target'){
+     await db.pool.query("INSERT INTO sessions(id,space_id,project_id,room_id,status,created_at,updated_at) VALUES($1,$2,$3,$4,'active',now(),now())",[oldSession,SPACE,PROJECT,roomId]);
+     await seedRun(db.pool,{id:oldRun,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
+     await db.pool.query("UPDATE runs SET status='succeeded',project_id=$2,session_id=$3 WHERE id=$1",[oldRun,PROJECT,oldSession]);
+     await db.pool.query("UPDATE workspace_change_sets SET originating_run_id=$2 WHERE id=$1",[w.changeSetId,oldRun]);
+    }
+    const {executeWorkspaceRunReply}=await import('../src/modules/runs/workspaceRunReply.js');
+    if(live.execution_kind!=='agent')throw new Error('Expected an Agent Run');
+    const events:any[]=[];
+    const reply=await executeWorkspaceRunReply({run:live,prompt:'合并',model:null,resume_session_id:'same-session',thread_event_sink:d=>{events.push(...d)}},HOST,LOCATION,{config,db:db.pool},async input=>{
+     await input.thread_event_sink?.([{event_type:'assistant_text',text:'已合入 dev。'}]);
+     return {runtime_key:'codex_cli',adapter_kind:'local_cli',success:true,output_text:'已合入 dev。',exit_code:0};
+    });
+    expect(reply).toMatchObject({success:true,output_text:expect.stringContaining('自动重试合并')});
+    expect(events).not.toContainEqual({event_type:'assistant_text',text:'已合入 dev。'});
+    expect(current.actions).toContainEqual(expect.objectContaining({operation:'workspace.change.complete',action:'publish',available:false,blocker:'request_pending'}));
+
+    const {processNativeWorkspaceRequest,closeEndedNativeWorkspaceRequests}=await import('../src/modules/hosts/workspaceNativeIntegration.js');
+    await processNativeWorkspaceRequest(db.pool,config,w.changeSetId,SPACE,current.progress.request_id,hosts);
+    expect(actions.filter(action=>action==='native_publish')).toHaveLength(1);
+    const jobs=(await db.pool.query("SELECT id,status FROM jobs WHERE job_type='task_merge' AND payload_json->>'merge_id'=$1",[m.id])).rows;
+    expect(jobs).toEqual([{id:expect.any(String),status:'pending'}]);
+    const jobId=jobs[0].id;
+    const {registerTaskMergeHandler}=await import('../src/modules/hosts/taskMerges.js');
+    const {JobHandlerRegistry}=await import('../src/modules/jobs/handlerRegistry.js');
+    const {JobWorker}=await import('../src/modules/jobs/worker.js');
+    const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
+    const verify=vi.fn(async()=>({status:'passed' as const,checks:[]}));
+    const registry=new JobHandlerRegistry();
+    registerTaskMergeHandler(registry,config,{hosts,verify});
+    const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'test-native-handoff',['task_merge']);
+    const due=()=>db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[jobId]);
+    const jobState=async()=>(await db.pool.query('SELECT status,attempts FROM jobs WHERE id=$1',[jobId])).rows[0];
+
+    const moved=mode==='busy_target_moved',cancelled=mode==='busy_target_cancelled',changedTree=mode==='busy_target_tree_changed';
+    const onto=(moved?'f':'a').repeat(40),prepared='e'.repeat(40);
+    const controlled:string[]=[];
+    let checkoutBusy=true;
+    hosts.requestTaskBranch=async(_host,type,raw):Promise<any>=>{
+     expect(type).toBe('workspace_integration');
+     if(!('action' in raw)||typeof raw.action!=='string')throw new Error('Expected an integration action');
+     const {action}=raw;controlled.push(action);
+     expect(['prepare','seal','finish','preserve']).toContain(action);
+     if(action==='finish'){
+      expect(raw).toMatchObject({onto_commit:onto,candidate_commit:prepared,publication_strategy:'rebase',publication_chain_tip:candidate});
+      if(checkoutBusy)return {ok:false,outcome:null,candidate_commit:null,onto_commit:null,conflicted_files:[],error:'location_busy'};
+      if(mode==='busy_target_moved_at_finish')return {ok:true,outcome:'main_moved',candidate_commit:null,onto_commit:null,conflicted_files:[],error:null};
+     }
+     return {ok:true,outcome:action==='finish'?'merged':action==='seal'?'sealed':'rebased',candidate_commit:action==='finish'?candidate:prepared,onto_commit:onto,conflicted_files:[],error:null};
+    };
+    const readTree=vi.fn(async(_host,frame:any)=>{
+     expect(frame.command).toEqual(['git','rev-parse',`${candidate}^{tree}`,`${prepared}^{tree}`]);
+     return {ok:true,exit_code:0,timed_out:false,stdout:`${'d'.repeat(40)}\n${(changedTree?'f':'d').repeat(40)}\n`,stderr:'',error:null};
+    });
+    hosts.runHostCommand=readTree;
+    await worker.processOne();
+    expect(await jobState()).toEqual({status:'pending',attempts:0});
+    expect(controlled).toEqual([]);
+    await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1",[run.id,cancelled?'cancelled':'succeeded']);
+    expect(await closeEndedNativeWorkspaceRequests(db.pool,w.workspace.id)).toBe(0);
+    if(mode==='busy_target_no_session')await db.pool.query("UPDATE runs SET session_id=NULL WHERE id=$1",[run.id]);
+    if(!cancelled){
+     // Completion and its source checkpoint may settle independently.
+     await due();await worker.processOne();
+     expect(await jobState()).toEqual({status:'pending',attempts:0});
+     expect(controlled).toEqual([]);
+     await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved' WHERE run_id=$1",[run.id]);
+    }
+
+    await due();await worker.processOne();
+    if(!moved&&!cancelled&&!changedTree){
+     expect(await jobState()).toEqual({status:'pending',attempts:0});
+     expect(controlled).toEqual(['prepare','seal','finish']);
+     expect(await row(m.id)).toMatchObject({status:'verifying',merged_commit:null});
+     checkoutBusy=false;await due();await worker.processOne();
+     expect(controlled.filter(action=>action==='prepare')).toHaveLength(1);
+    }
+    expect((await jobState()).status).toBe('completed');
+    expect(verify).not.toHaveBeenCalled();
+    if(cancelled)expect(controlled).toEqual([]);
+    if(moved||changedTree)expect(controlled).not.toContain('finish');
+    expect(readTree).toHaveBeenCalledTimes(cancelled||moved?0:changedTree?1:2);
+    const failure=cancelled?'integration_current_run_ended':changedTree?'native_publication_checked_tree_changed':moved||mode==='busy_target_moved_at_finish'?'native_publication_fast_forward_target_moved':null;
+    const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
+    const final=await engine.execute('workspace.change.get',{change_set_id:w.changeSetId},sessionActor({spaceId:SPACE,userId:OWNER}),randomUUID(),undefined);
+    expect(final.http_status,JSON.stringify(final.body)).toBe(200);
+    expect(final.body).toMatchObject({data:{state:failure?'blocked':'integrated',progress:{status:failure?'failed':'merged',commit:candidate,error:failure}}});
+    expect(await row(m.id)).toMatchObject({merged_commit:failure?null:candidate});
+    const inbox=async()=>(await db.pool.query(
+     "SELECT title,content,visibility,owner_user_id,source_run_id,status,occurred_at,updated_at FROM activity_records WHERE space_id=$1 AND payload_json->>'alert_kind'='workspace_integration_completed'",
+     [SPACE],
+    )).rows;
+    if(failure)expect(await inbox()).toEqual([]);
+    else{
+     const expected={title:'Automatic merge completed',content:'Changes integrated into dev. Verification passed.',visibility:'private',owner_user_id:OWNER,source_run_id:run.id};
+     expect(await inbox()).toEqual([{...expected,status:'raw',occurred_at:expect.any(Date),updated_at:expect.any(Date)}]);
+     expect((await db.pool.query(
+      "SELECT session_id,metadata_json->'execution_details'->>'run_id' AS run_id FROM messages WHERE space_id=$1 AND metadata_json->>'execution_event_key'=$2",
+      [SPACE,`${m.id}:${m.attempt_id}:integrated`],
+     )).rows).toEqual(mode==='busy_target_no_session'?[]:[{session_id:CONVERSATION,run_id:run.id}]);
+     await db.pool.query("UPDATE activity_records SET status='archived', occurred_at='2020-01-01T00:00:00Z', updated_at='2020-01-02T00:00:00Z' WHERE space_id=$1 AND payload_json->>'alert_kind'='workspace_integration_completed'",[SPACE]);
+     const {postWorkspaceIntegrationNotice}=await import('../src/modules/projectFolders/workspaceIntegrationNotices.js');
+     await postWorkspaceIntegrationNotice(db.pool,m.id,m.attempt_id,'integrated');
+     expect(await inbox()).toEqual([{...expected,status:'archived',occurred_at:new Date('2020-01-01'),updated_at:new Date('2020-01-02')}]);
+    }
+    return;
+   }
    expect(current).toMatchObject({state:'integrated',progress:{status:'merged'},lifecycle:{operation_id:expect.any(String),phase:'complete',source_retained:true}});expect((await db.pool.query('SELECT count(*)::int AS n FROM runs')).rows[0].n).toBe(1);
    if(historical){
     // The same recorded delta published by the bound batch adopts the historical one; a different one stays a reported failure.
@@ -3408,7 +3571,7 @@ describe('durable workspace integration',()=>{
   }
   expect(actions).toEqual(['preserve','inspect']);
  });
- it('retains a blocked cleanup manifest instead of reporting reclaimed resources',async ctx=>{
+ it('retains a blocked cleanup manifest for an uncaptured nested repository',async ctx=>{
   if(!db.available)return ctx.skip();
   const {enqueueWorkspaceCleanup,advanceWorkspaceCleanup}=await import('../src/modules/hosts/workspaceCleanup.js');
   const {w,run}=await integration(),hosts=await host(),workspace=(await db.pool.query('SELECT * FROM execution_workspaces WHERE id=$1',[w.workspace.id])).rows[0];
@@ -3416,9 +3579,11 @@ describe('durable workspace integration',()=>{
   await db.pool.query("UPDATE task_merges SET status='failed' WHERE workspace_id=$1",[w.workspace.id]);
   await enqueueWorkspaceCleanup(db.pool,workspace,{id:workspace.id,generation:1},'b'.repeat(40),true,OWNER);
   const manifest=(await db.pool.query('SELECT cleanup_json FROM execution_workspaces WHERE id=$1',[workspace.id])).rows[0].cleanup_json['source-g1'];
-  hosts.requestTaskBranch=async(_host,_type,frame):Promise<any>=>(frame as any).action==='inspect'?{ok:true,commit:'b'.repeat(40),inventory:{active:false}}:{ok:false,branch:'owned',commit:'c'.repeat(40),cleanup_state:'blocked',error:'workspace_generation_moved'};
+  hosts.requestTaskBranch=async(_host,_type,frame):Promise<any>=>(frame as any).action==='inspect'
+   ?{ok:true,commit:'b'.repeat(40),inventory:{active:false}}
+   :{ok:false,branch:'owned',commit:'b'.repeat(40),cleanup_state:'blocked',error:'workspace_uncaptured_nested'};
   expect(await advanceWorkspaceCleanup(db.pool,workspace.id,'source-g1',manifest.operation_id,OWNER,hosts)).toEqual({cleanup_state:'blocked'});
   const result=(await db.pool.query('SELECT cleanup_state,cleanup_json FROM execution_workspaces WHERE id=$1',[workspace.id])).rows[0];
-  expect(result.cleanup_state).toBe('blocked');expect(result.cleanup_json['source-g1'].error).toBe('workspace_generation_moved');
+  expect(result.cleanup_state).toBe('blocked');expect(result.cleanup_json['source-g1'].error).toBe('workspace_uncaptured_nested');
  });
 });

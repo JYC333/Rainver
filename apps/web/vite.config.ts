@@ -82,14 +82,7 @@ function pwaPlugins(): PluginOption[] {
         }],
         runtimeCaching: [
           { urlPattern: /\/version\.json(?:\?|$)/, handler: 'NetworkOnly' },
-          // POST/PATCH/DELETE mutations must never be served from cache.
-          // Some operations (quota PTY refresh, workspace console runs) take
-          // 20-30 s; the timeout below would cause a null response and a
-          // TypeError in the client — so use NetworkOnly for all writes.
-          {
-            urlPattern: ({ request }) => request.method !== 'GET',
-            handler: 'NetworkOnly',
-          },
+          // Workbox routes default to GET. Writes pass straight to the network.
           // Authenticated GET bodies must never land in Cache Storage: the
           // cache key is not per-user, and a later visitor (or an offline
           // reopen after logout) would otherwise read the previous session.

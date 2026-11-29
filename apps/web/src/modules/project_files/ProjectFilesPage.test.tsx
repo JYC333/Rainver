@@ -123,7 +123,10 @@ describe('Project Files & Code Area', () => {
     vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
     vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, path = '.', offset = 0) => {
       if (path === '.') return { name: 'Source', path: '.', type: 'dir', children: [{ name: '.agent', path: '.agent', type: 'dir' }, { name: 'README.md', path: 'README.md', type: 'file' }] }
-      if (offset) return { name: '.agent', path, type: 'dir', children: [{ name: 'last.md', path: '.agent/last.md', type: 'file' }] }
+      if (offset) return { name: '.agent', path, type: 'dir', children: [
+        { name: 'last.md', path: '.agent/last.md', type: 'file' },
+        { name: 'duplicate.md', path: '.agent/guide.md', type: 'file' },
+      ] }
       return { name: '.agent', path, type: 'dir', children: [{ name: 'guide.md', path: '.agent/guide.md', type: 'file' }, { name: 'deep', path: '.agent/deep', type: 'dir' }], next_offset: 500 }
     })
     renderPage()
@@ -137,8 +140,10 @@ describe('Project Files & Code Area', () => {
     expect(await screen.findByText('guide.md')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'deep' })).toHaveAttribute('aria-expanded', 'false')
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
-    expect(await screen.findByText('last.md')).toBeInTheDocument()
-    expect(screen.getByText('guide.md')).toBeInTheDocument()
+    const last = await screen.findByText('last.md')
+    const guide = screen.getByText('guide.md')
+    expect(guide.compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.queryByText('duplicate.md')).not.toBeInTheDocument()
     expect(screen.queryByText('Load more')).not.toBeInTheDocument()
     const calls = vi.mocked(projectFoldersApi.tree).mock.calls.length
     fireEvent.click(directory)
@@ -764,7 +769,7 @@ describe('Project Files & Code Area', () => {
     expect(screen.queryByText('first')).not.toBeInTheDocument()
   })
 
-  it('keeps the shown file bound to its draft when the next file fails to load', async () => {
+  it('keeps the shown file bound to its draft and history when the next file fails to load', async () => {
     vi.mocked(projectFoldersApi.list).mockResolvedValue({
       items: [folder('folder-1', 'Source')], total: 1, limit: 200, offset: 0,
     })
@@ -784,6 +789,12 @@ describe('Project Files & Code Area', () => {
       source_encoding: 'utf8', preserve_bom: false, line_ending_mode: 'lf', created_at: '', updated_at: '', expires_at: '',
     } : null) as never)
 
+    vi.mocked(projectFoldersApi.fileRevisions).mockResolvedValueOnce([{
+      id: 'first-revision', project_folder_id: 'folder-1', workspace_location_id: 'location-1',
+      path: 'first.txt', before_exists: true, after_exists: true, after_sha256: 'b'.repeat(64),
+      created_at: '', expires_at: '', status: 'available',
+    }])
+
     try {
       renderPage()
       fireEvent.click(await screen.findByRole('button', { name: /first\.txt/ }))
@@ -797,12 +808,14 @@ describe('Project Files & Code Area', () => {
       expect(screen.getByRole('tab', { name: 'first.txt' })).toHaveAttribute('aria-selected', 'true')
       expect(screen.queryByRole('tab', { name: 'second.txt' })).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: /Discard/ })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'History' }))
+      expect(await screen.findByRole('button', { name: /previous content/ })).toBeVisible()
     } finally {
       vi.mocked(projectFoldersApi.draft).mockResolvedValue(null)
     }
   })
 
-  it('reuses cached content when returning to an already opened file', async () => {
+  it.each([false, true])('reuses cached content on return (Host offline: %s)', async offline => {
     const revalidation = deferred<{ path: string; content: string; size: number; line_count: number }>()
     vi.mocked(projectFoldersApi.list).mockResolvedValue({
       items: [folder('folder-1', 'Source')], total: 1, limit: 200, offset: 0,
@@ -819,6 +832,11 @@ describe('Project Files & Code Area', () => {
       .mockResolvedValueOnce({ path: 'second.txt', content: 'second\n', size: 7, line_count: 2 })
       .mockReturnValueOnce(revalidation.promise as never)
 
+    if (offline) {
+      vi.mocked(projectFoldersApi.draft).mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce({
+        id: 'saved-draft', relative_path: 'first.txt', content: 'saved draft while offline', version: 1,
+      } as never)
+    }
     renderPage()
 
     fireEvent.click(await screen.findByRole('button', { name: /first\.txt/ }))
@@ -830,8 +848,13 @@ describe('Project Files & Code Area', () => {
     expect(screen.getByText('first')).toBeInTheDocument()
     expect(projectFoldersApi.file).toHaveBeenCalledTimes(3)
 
-    revalidation.resolve({ path: 'first.txt', content: 'first refreshed\n', size: 16, line_count: 2 })
-    expect(await screen.findByText('first refreshed')).toBeInTheDocument()
+    if (offline) {
+      revalidation.reject(new Error('Host offline'))
+      expect(await screen.findByText('saved draft while offline')).toBeInTheDocument()
+    } else {
+      revalidation.resolve({ path: 'first.txt', content: 'first refreshed\n', size: 16, line_count: 2 })
+      expect(await screen.findByText('first refreshed')).toBeInTheDocument()
+    }
   })
 
   it.each(['double click', 'middle click', 'context menu'] as const)('reuses one preview and keeps files opened with %s', async mode => {
@@ -1123,7 +1146,10 @@ describe('Project Files & Code Area', () => {
     vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
     vi.mocked(projectFoldersApi.file).mockResolvedValue({ path: 'README.md', content: 'before\n', size: 7, line_count: 2, sha256: originalHash, encoding: 'utf8', writable: true, line_ending_mode: 'lf' })
     vi.mocked(projectFoldersApi.fileRevisions).mockResolvedValue([revision])
-    vi.mocked(projectFoldersApi.previewRevision).mockResolvedValue({ revision, content: 'before\n' })
+    let rejectPreview!: (error: Error) => void
+    vi.mocked(projectFoldersApi.previewRevision)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPreview = reject }))
+      .mockResolvedValue({ revision, content: 'before\n' })
     vi.mocked(projectFoldersApi.restoreRevisionAsDraft).mockResolvedValue({
       id: 'draft-1', space_id: 'space-1', project_id: 'project-1', project_folder_id: 'folder-1', workspace_location_id: 'location-1', owner_user_id: 'user-1',
       target_kind: 'existing', relative_path: 'README.md', base_exists: true, base_sha256: originalHash, content: 'before\n', content_sha256: 'c'.repeat(64), byte_size: 7, version: 1,
@@ -1135,6 +1161,11 @@ describe('Project Files & Code Area', () => {
     expect(await screen.findByText('before')).toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'File content' })).toHaveAttribute('contenteditable', 'true')
     expect(screen.queryByRole('button', { name: 'Rollback' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'History' }))
+    fireEvent.click(await screen.findByRole('button', { name: /previous content/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    await act(async () => rejectPreview(new Error('obsolete revision preview')))
+    expect((await import('sonner')).toast.error).not.toHaveBeenCalledWith('obsolete revision preview')
     fireEvent.click(screen.getByRole('button', { name: 'History' }))
     fireEvent.click(await screen.findByRole('button', { name: /previous content/ }))
     expect(await screen.findByText('Restore as draft')).toBeInTheDocument()

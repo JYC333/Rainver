@@ -13,11 +13,12 @@
  * Runs.
  */
 
-type ManagedExecutionKind = "source_deep_reading" | "reading_method_generation" | "reading_method_trial" | "source_goal" | "source_post_processing" | "source_annotation" | "project_research" | "information_briefing" | "gmail_digest";
+type ManagedExecutionKind = "source_deep_reading" | "reading_method_generation" | "reading_method_trial" | "source_goal" | "source_post_processing" | "source_annotation" | "project_research" | "information_briefing" | "gmail_digest" | "phd_search";
 export type CredentialSetupKind =
   | "source_post_processing"
   | "daily_report"
   | "imported_session_extraction"
+  | "voice_transcript_cleanup"
   | "conversation_title"
   | "retrieval_embedding"
   | "research_pipeline";
@@ -38,6 +39,7 @@ const PRE_AUTHORIZED_ORIGIN: Readonly<Partial<Record<ManagedExecutionKind | Cred
   daily_report: "job",
   imported_session_extraction: "job",
   conversation_title: "job",
+  voice_transcript_cleanup: "job",
   retrieval_embedding: "job",
   research_pipeline: "job",
 };
@@ -114,7 +116,7 @@ export function isManagedFailFastRun(input: ManagedRunPolicyInput): boolean {
     || ((input.trigger_origin === "job" || input.trigger_origin === "manual") && policy.managed_execution === "information_briefing")
     || (input.trigger_origin === "system" && (policy.managed_execution === "project_research" || policy.managed_execution === "source_goal"))
     // A digest delivery owns its failure: its ledger records it and retries the same window.
-    || (input.trigger_origin === "automation" && policy.managed_execution === "gmail_digest")
+    || (input.trigger_origin === "automation" && (policy.managed_execution === "gmail_digest" || policy.managed_execution === "phd_search"))
   );
 }
 
@@ -131,7 +133,7 @@ export function credentialPolicyMetadata(
 
 function isManagedExecutionKind(value: unknown): value is ManagedExecutionKind {
   return value === "source_deep_reading" || value === "reading_method_generation" || value === "reading_method_trial" || value === "source_goal" || value === "source_post_processing" || value === "source_annotation" || value === "project_research"
-    || value === "information_briefing" || value === "gmail_digest";
+    || value === "information_briefing" || value === "gmail_digest" || value === "phd_search";
 }
 
 function isPreAuthorizableKind(value: unknown): value is ManagedExecutionKind | CredentialSetupKind {

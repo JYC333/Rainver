@@ -17,7 +17,7 @@ import type {
   RunTurn,
   RunVerificationResult,
 } from '../types/api'
-import { streamTurnParts } from './conversation'
+import { followTurn, streamTurnParts } from './conversation'
 import { commandReceipt, operationAt } from './operations'
 import type { RequestOptions } from './transport'
 import { get, request } from './transport'
@@ -124,6 +124,11 @@ export const runsApi = {
     id: string,
     options: { spaceId?: string; signal?: AbortSignal; onTurn: (turn: RunTurn) => void },
   ) => streamTurnParts(id, options),
+  /** The live turn to its end, reconnecting when the stream drops. See `followTurn`. */
+  followTurn: (
+    id: string,
+    options: { spaceId?: string; signal?: AbortSignal; onTurn: (turn: RunTurn) => void; onInterrupted?: (consecutive: number) => void },
+  ) => followTurn(id, options),
 }
 
 async function decideAuthorizationRequest(id:string,decision:'approve'|'reject',options:RequestOptions):Promise<AuthorizationRequest>{

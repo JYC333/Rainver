@@ -43,7 +43,9 @@ export function groupThreadsForNavigator(threads: InquiryThread[]): ThreadGroup[
   const byGroup = new Map<ThreadGroupId, InquiryThread[]>()
   for (const thread of threads) {
     const id = groupIdFor(thread)
-    byGroup.set(id, [...(byGroup.get(id) ?? []), thread])
+    const group = byGroup.get(id)
+    if (group) group.push(thread)
+    else byGroup.set(id, [thread])
   }
   return GROUP_ORDER
     .map(group => ({
@@ -85,11 +87,14 @@ interface ThreadTreeRow { thread: InquiryThread; depth: number }
 
 export function flattenThreadTree(threads: InquiryThread[]): ThreadTreeRow[] {
   const children = new Map<string | null, InquiryThread[]>()
+  const threadIds = new Set(threads.map(thread => thread.id))
   for (const thread of threads) {
-    const key = thread.primary_parent_id && threads.some(candidate => candidate.id === thread.primary_parent_id)
+    const key = thread.primary_parent_id && threadIds.has(thread.primary_parent_id)
       ? thread.primary_parent_id
       : null
-    children.set(key, [...(children.get(key) ?? []), thread])
+    const siblings = children.get(key)
+    if (siblings) siblings.push(thread)
+    else children.set(key, [thread])
   }
   const rows: ThreadTreeRow[] = []
   const visit = (parent: string | null, depth: number) => {

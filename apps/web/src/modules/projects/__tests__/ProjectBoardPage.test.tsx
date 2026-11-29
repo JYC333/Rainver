@@ -112,6 +112,95 @@ beforeEach(() => {
   vi.mocked(tasksApi.moveToColumn).mockResolvedValue({status:'succeeded',data:{}} as never)
 })
 
+it.each([false, true])('handles a quiet refresh failure ahead of the initial read (access refused: %s)', async refused => {
+  let finishInitial!: (value: ProjectBoard) => void
+  vi.mocked(projectsApi.getBoard)
+    .mockImplementationOnce(() => new Promise(resolve => { finishInitial = resolve }))
+    .mockRejectedValueOnce(refused ? new ApiRequestError('Not allowed', 403) : new Error('temporary network failure'))
+  renderBoard()
+  fireEvent.focus(window)
+  await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+  await act(async () => finishInitial(board))
+  if (refused) {
+    expect(screen.queryByText('Draft the protocol')).not.toBeInTheDocument()
+    expect(screen.getByText('Board unavailable')).toBeVisible()
+  } else {
+    expect(screen.getByText('Draft the protocol')).toBeVisible()
+  }
+})
+
+it('blocks column changes while a card move is pending', async () => {
+  let finishMove!: () => void
+  vi.mocked(tasksApi.moveToColumn).mockImplementationOnce(() =>
+    new Promise(resolve => { finishMove = () => resolve({ status: 'succeeded', data: {} } as never) }))
+  const renamed = { ...board, columns: board.columns.map(column => column.key === 'ready' ? { ...column, label: 'Backlog' } : column) }
+  vi.mocked(projectsApi.configureBoard).mockResolvedValue(renamed)
+  renderBoard()
+  await screen.findByTestId('board-card-task-ready')
+  drop('task-ready', 'in_progress')
+  act(() => dnd.onDragEnd?.({ active: { id: 'ready', data: { current: { type: 'column', key: 'ready' } } }, over: { id: 'done' } }))
+  fireEvent.click(screen.getByRole('button', { name: 'Rename column Ready' }))
+  fireEvent.change(screen.getByLabelText('Column name'), { target: { value: 'Backlog' } })
+  fireEvent.blur(screen.getByLabelText('Column name'))
+  expect(projectsApi.configureBoard).not.toHaveBeenCalled()
+  await act(async () => finishMove())
+})
+
+it('protects a pending card move from older reads and duplicate drags', async () => {
+  let finishOlder!: (value: ProjectBoard) => void
+  let finishMove!: () => void
+  vi.mocked(projectsApi.getBoard)
+    .mockResolvedValueOnce(board)
+    .mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+    .mockRejectedValueOnce(new Error('temporary network failure'))
+  vi.mocked(tasksApi.moveToColumn).mockImplementationOnce(() =>
+    new Promise(resolve => { finishMove = () => resolve({ status: 'succeeded', data: {} } as never) }))
+  renderBoard()
+  await screen.findByTestId('board-card-task-ready')
+  fireEvent.focus(window)
+  await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+  drop('task-ready', 'in_progress')
+  drop('task-ready', 'waiting_for_review')
+  expect(tasksApi.moveToColumn).toHaveBeenCalledTimes(1)
+  await act(async () => finishOlder(board))
+  const expectMoved = () => expect(screen.getByTestId('board-column-in_progress'))
+    .toContainElement(screen.getByTestId('board-card-task-ready'))
+  expectMoved()
+  await act(async () => finishMove())
+  await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(3))
+  expectMoved()
+})
+
+it('does not undo a committed move with a read started before the write', async () => {
+  let finishOlder!: (value: ProjectBoard) => void
+  vi.mocked(projectsApi.getBoard)
+    .mockResolvedValueOnce(board)
+    .mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+    .mockRejectedValueOnce(new Error('temporary network failure'))
+  renderBoard()
+  await screen.findByTestId('board-card-task-ready')
+  fireEvent.focus(window)
+  await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+  drop('task-ready', 'in_progress')
+  await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(3))
+  await act(async () => finishOlder(board))
+  expect(screen.getByTestId('board-column-in_progress')).toContainElement(screen.getByTestId('board-card-task-ready'))
+})
+
+it('keeps a newer live Board read when the initial response arrives last', async () => {
+  let finishInitial!: (value: ProjectBoard) => void
+  vi.mocked(projectsApi.getBoard)
+    .mockImplementationOnce(() => new Promise(resolve => { finishInitial = resolve }))
+    .mockResolvedValueOnce({ ...board, cards: [{ ...board.cards[0]!, title: 'Updated protocol' }] })
+  renderBoard()
+  fireEvent.focus(window)
+  expect(await screen.findByText('Updated protocol')).toBeVisible()
+  await act(async () => finishInitial(board))
+  expect(screen.getByText('Updated protocol')).toBeVisible()
+  expect(screen.queryByText('Draft the protocol')).not.toBeInTheDocument()
+})
+
+
 describe('Project Board', () => {
   it('re-reads the Board on a Project event and foreground return without a skeleton',async()=>{
     let changed:(frame:{type:'changed'})=>void=()=>{}

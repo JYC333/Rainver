@@ -44,6 +44,7 @@ export * from "./networkProfiles.js";
 export * from "./hosts.js";
 export * from "./acp.js";
 export * from "./hostWire.js";
+export * from "./developmentVerification.js";
 export * from "./hostRunTools.js";
 export * from "./ordinaryTools.js";
 export * from "./ordinaryToolAccounts.js";
@@ -302,6 +303,7 @@ export * from './activityOperations.js';
 
 export * from './graphOperations.js';
 export * from './focusOperations.js';
+export * from './calendar.js';
 export * from './learningOperations.js';
 
 export * from './personalMemoryGrantOperations.js';
@@ -309,3 +311,5 @@ export * from './pluginDataAccessOperations.js';
 export * from './pluginProjectBindings.js';
 
 export * from './accountWorkspaceOperations.js';
+
+export * from "./notifications.js";

@@ -378,6 +378,8 @@ export interface RunTerminalUpdate {
 
 export interface RunAttemptRecord {
   launch_id: string | null;
+  /** Host recorded on the dispatch, when selected for execution control. */
+  launch_host_id?: string | null;
   id: string;
   space_id: string;
   run_id: string;

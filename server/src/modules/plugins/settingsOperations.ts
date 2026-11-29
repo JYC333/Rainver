@@ -1,16 +1,14 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
 import type {OperationResponse,RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
-import {HttpError,type Queryable} from '../routeUtils/common.js';
+import {type Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden} from '../systemActions/operations/errors.js';
 import {isInstanceAdminIn,isSpaceOwnerOrAdminIn} from '../routeUtils/access.js';
-import {admitSystemCommand,SystemCommandRefusal,type SystemCommandKindHandler} from '../systemCommands/intents.js';
+import {SystemCommandRefusal,type SystemCommandKindHandler} from '../systemCommands/intents.js';
 import {classifySettingsError,settingsPolicyContext,user} from '../systemCommands/operationSupport.js';
 import {pluginServiceFor} from './service.js';
 import {getOfficialPlugin} from './registry.js';
-import {installOfficialPlugin} from './installer.js';
-import {BUILT_IN_PLUGINS} from './builtInPlugins.js';
 import {
   applyOperationPluginEnabledIn,aroundOperationPluginTransition,authorizedPluginTransition,hasOperationPluginEffects,
   type OperationPluginTransition,
@@ -19,10 +17,8 @@ import {
 /**
  * Official plugin lifecycle commands (`plugin.*`). Scope is the descriptor's
  * (B53): a Space plugin is written by a Space owner or admin, a user plugin
- * only by that user. Installation is the instance admin's: its plugin-owned
- * migrations are multi-statement DDL, so it is a system command whose worker
- * runs them in its own transaction together with the intent's settlement
- * (`plugin_install`, never an unknown outcome). Enable/disable of an operation
+ * only by that user. Installation is offline only (`offline.ts`): no command
+ * installs a package. Enable/disable of an operation
  * package keeps its process-local effects outside every transaction
  * (`aroundOperationPluginTransition`), the DB half runs in the operation and
  * a disable's local cleanup follows its commit.
@@ -38,7 +34,7 @@ export async function assertPluginWritable(db:Queryable,config:ServerConfig,plug
   if(!descriptor)throw hidden();
   if(descriptor.scope==='space'&&!await isSpaceOwnerOrAdminIn(db,spaceId,userId))throw hidden();
 }
-async function assertInstallable(db:Queryable,config:ServerConfig,pluginId:string,spaceId:string,userId:string):Promise<void>{
+async function assertInstanceAdmin(db:Queryable,config:ServerConfig,pluginId:string,spaceId:string,userId:string):Promise<void>{
   await assertPluginWritable(db,config,pluginId,spaceId,userId);
   if(!await isInstanceAdminIn(db,config,userId))throw hidden();
 }
@@ -54,32 +50,16 @@ export function pluginSettingsOperationRegistrations(definitions:ReadonlyMap<str
     },
     policyContext:settingsPolicyContext,
     async execute(db,raw,a){
-      const i=raw as Input,u=user(a),service=pluginServiceFor(config);
-      if(id==='official_plugin.settings.update')return json(await service.patchSettings(db,i.plugin_id,a.space_id,u,i.settings!));
-      const enabled=id==='official_plugin.enable';
-      if(hasOperationPluginEffects(config,i.plugin_id)){
-        // Only the retained URL's `around` step may give this command its local transition.
-        const transition=transitions.getStore();
-        if(!transition)throw hidden();
-        return json(await applyOperationPluginEnabledIn(db,config,i.plugin_id,a.space_id,u,enabled,transition,i.settings));
-      }
-      return json(enabled?await service.enablePlugin(db,i.plugin_id,a.space_id,u,{settings:i.settings}):await service.disablePlugin(db,i.plugin_id,a.space_id,u));
+      const i=raw as Input,u=user(a);
+      if(id==='official_plugin.settings.update')return json(await pluginServiceFor(config).patchSettings(db,i.plugin_id,a.space_id,u,i.settings!));
+      // Only the retained URL's `around` step may give this command its local transition.
+      const transition=transitions.getStore();
+      if(!transition)throw hidden();
+      return json(await applyOperationPluginEnabledIn(db,config,i.plugin_id,a.space_id,u,id==='official_plugin.enable',transition,i.settings));
     },
     classifyError:error=>classifySettingsError(error,'plugins'),
   }));
-  const install:OperationRegistration={
-    definition:definitions.get('official_plugin.install')!,successStatus:202,
-    async resolve(_db,raw){const i=raw as Input;return {authority:`plugin:${i.plugin_id}`,targets:{plugin_id:i.plugin_id},resourceType:'plugin',resourceId:i.plugin_id};},
-    async authorize(db,raw,a){await assertInstallable(db,config,(raw as Input).plugin_id,a.space_id,user(a));},
-    async authorizeResult(db,_raw,a){if(!await isInstanceAdminIn(db,config,user(a)))throw hidden();},
-    policyContext:settingsPolicyContext,
-    async execute(db,raw,a){
-      const pluginId=(raw as Input).plugin_id;
-      return admitSystemCommand(db,{spaceId:a.space_id,userId:user(a),kind:'plugin_install',scope:{plugin_id:pluginId},frozen:{plugin_id:pluginId,operation_id:'official_plugin.install'}});
-    },
-    classifyError:error=>classifySettingsError(error,'plugins'),
-  };
-  return [...direct,install];
+  return direct;
 }
 
 /**
@@ -107,21 +87,17 @@ export function pluginTransitionAround(config:ServerConfig,enabled:boolean){
   };
 }
 
-/** `plugin_install`: the migrations and the settlement are one worker transaction. */
+/**
+ * `plugin_install` intents admitted before online installation was removed
+ * stay readable (the kind is kept) and settle as a definite refusal, never an
+ * install: every official package installs offline.
+ */
 export const PLUGIN_SYSTEM_COMMAND_HANDLERS={
   plugin_install:{
     policy:'official_plugin.manage',resourceType:'plugin',resourceId:intent=>String(intent.frozen_json.plugin_id??''),repeatable:true,
-    authorize:(db,config,intent)=>assertInstallable(db,config,String(intent.frozen_json.plugin_id??''),intent.space_id,intent.user_id),
-    async atomic(db,config,intent){
-      const pluginId=String(intent.frozen_json.plugin_id);
-      // A migration the installer refuses (checksum drift, an earlier failure, an operation package)
-      // is a definite outcome: the transaction rolls back and the command fails, it is not retried.
-      const installed=await installOfficialPlugin(db,pluginId,BUILT_IN_PLUGINS,{actorUserId:intent.user_id,source:'official'}).catch(error=>{
-        if(error instanceof HttpError&&(error.statusCode===409||error.statusCode===422))throw new SystemCommandRefusal(error.statusCode,error.message,{code:'plugin_install_refused'});
-        throw error;
-      });
-      const item=await pluginServiceFor(config).getPlugin(db,pluginId,intent.space_id,intent.user_id);
-      return json({install:installed,item}) as Record<string,unknown>;
+    authorize:(db,config,intent)=>assertInstanceAdmin(db,config,String(intent.frozen_json.plugin_id??''),intent.space_id,intent.user_id),
+    async atomic(){
+      throw new SystemCommandRefusal(409,'Official plugins are installed offline by the instance administrator',{code:'plugin_install_refused'});
     },
   },
 } satisfies Record<string,SystemCommandKindHandler>;

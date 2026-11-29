@@ -24,11 +24,18 @@ export function settledTurn(
   // only when the complete trace agrees with the saved reply; a partial trace,
   // a pause notice or an appended question must still use the canonical message.
   const recordedParts = streamed.parts.filter(part => part.type !== 'text' || !part.streamed)
-  const recordedText = recordedParts.flatMap(part => part.type === 'text' ? [part.text] : []).join('')
-  const lastReply = [...recordedParts].reverse().find(part => part.type === 'text')
+  let recordedText = ''
+  let lastReply: string | undefined
+  for (const part of recordedParts) {
+    if (part.type !== 'text') continue
+    recordedText += part.text
+    lastReply = part.text
+  }
+  const recordedReply = recordedText.trim()
+  const savedReply = text.trim()
   const preserveSegments = streamed.source === 'host_thread_events'
-    && recordedText.trim().length > 0 && (recordedText.trim() === text.trim()
-      || (lastReply?.type === 'text' && lastReply.text.trim() === text.trim()))
+    && recordedReply.length > 0
+    && (recordedReply === savedReply || lastReply?.trim() === savedReply)
   const steps = streamed.parts.filter(part => part.type !== 'text')
   // Steps keep their stream positions (a host turn interleaves text with
   // them), so the reply takes the first index above every kept step rather

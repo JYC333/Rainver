@@ -1,3 +1,6 @@
+import { ORDINARY_EXTRACTION_JOB_SQL } from "../extractionJobScope.js";
+import { parseStructuredReaderContent } from "../contentParsing.js";
+import { excerptHead } from "../../../text.js";
 import {SourceProcessingInputError} from './commandErrors.js';
 import { randomUUID, createHash } from "node:crypto";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
@@ -440,6 +443,14 @@ interface BriefingArtifactRow {
   metadata_json: unknown;
 }
 
+function firstBriefingArtifact(ids: readonly string[], artifacts: ReadonlyMap<string, BriefingArtifactRow>): BriefingArtifactRow | undefined {
+  for (const id of ids) {
+    const artifact = artifacts.get(id);
+    if (artifact) return artifact;
+  }
+  return undefined;
+}
+
 interface DailyBriefingActivityRunRow {
   run_id: string;
   source_channel_id: string;
@@ -592,8 +603,8 @@ export class PgSourcePostProcessingRepository {
         ORDER BY created_at DESC, id DESC`,
       [spaceId, connectionId],
     );
-    const rows = await Promise.all(result.rows.map((row) => this.withSchedule(row)));
-    return rows.map(ruleOut);
+    const tasks = await this.scheduler.getByKeys(SOURCE_POST_PROCESSING_TASK_TYPE, result.rows.map(row => row.id));
+    return result.rows.map(row => ruleOut({ ...row, next_run_at: tasks.get(row.id)?.next_run_at ?? null }));
   }
 
   async listActiveRulesForSource(
@@ -969,7 +980,7 @@ export class PgSourcePostProcessingRepository {
         counts.maybe += runCounts.maybe;
         counts.not_relevant += runCounts.not_relevant;
       }
-      const digest = bucket.artifact_ids.map((id) => digestById.get(id)).find((row): row is BriefingArtifactRow => Boolean(row));
+      const digest = firstBriefingArtifact(bucket.artifact_ids, digestById);
       return {
         source_channel_id: bucket.source_channel_id,
         connection_name: bucket.connection_name,
@@ -1195,7 +1206,11 @@ export class PgSourcePostProcessingRepository {
               agent_run_id = COALESCE($4, agent_run_id),
               output_artifact_ids_json = $5::jsonb,
               output_proposal_ids_json = $6::jsonb,
-              output_job_ids_json = $7::jsonb,
+              output_job_ids_json = COALESCE((
+                SELECT jsonb_agg(DISTINCT value ORDER BY value)
+                  FROM jsonb_array_elements_text(COALESCE(output_job_ids_json, '[]'::jsonb) || $7::jsonb) AS ids(value)
+                 WHERE value <> ''
+              ), '[]'::jsonb),
               retrieval_context_json = COALESCE($8::jsonb, retrieval_context_json),
               item_decisions_json = COALESCE($9::jsonb, item_decisions_json),
               summary = $10,
@@ -1315,7 +1330,7 @@ export class PgSourcePostProcessingRepository {
       counts[row.relevance] = Number(row.count);
     }
     const digestById = new Map(digestArtifacts.rows.map((row) => [row.id, row]));
-    const digest = artifactIds.map((id) => digestById.get(id)).find((row): row is BriefingArtifactRow => Boolean(row));
+    const digest = firstBriefingArtifact(artifactIds, digestById);
     // A pointer, not a copy (B24A): the counts and where to read, never the
     // digest text. The briefing is read in Library under the connection's
     // own gate, which is re-checked on every open.
@@ -1323,7 +1338,7 @@ export class PgSourcePostProcessingRepository {
       `${decisionCountsSummary(counts)} ${digest ? "A digest was written for this day." : ""} Open the briefing in Library to read it.`.replace(/\s+/g, " ").trim(),
       500,
     );
-    const projectId = dayRuns.map((row) => row.project_id).find((id): id is string => Boolean(id)) ?? run.project_id;
+    const projectId = dayRuns.find((row) => row.project_id)?.project_id ?? run.project_id;
     const payload = {
       briefing_date: run.local_date,
       source_channel_id: run.source_channel_id,
@@ -1712,7 +1727,7 @@ export class PgSourcePostProcessingRepository {
       sourceObjectId: input.item.source_object_id,
       evidenceType: "summary",
       title: input.title,
-      contentExcerpt: input.content.slice(0, 4000),
+      contentExcerpt: excerptHead(input.content, 4000),
       contentHash: sha256(input.content),
       artifactId: input.artifactId,
       sourceUri: input.item.source_uri,
@@ -1772,7 +1787,7 @@ export class PgSourcePostProcessingRepository {
       spaceId: input.spaceId,
       proposalType: "knowledge_create",
       title: input.title,
-      summary: input.summary.slice(0, 1000),
+      summary: excerptHead(input.summary, 1000),
       payload: input.payload,
       rationale: "Source post-processing created a proposal without directly mutating durable knowledge.",
       createdByUserId: input.userId,
@@ -1818,10 +1833,21 @@ export class PgSourcePostProcessingRepository {
     );
   }
 
+  async lockBatchContentStates(spaceId: string, itemIds: string[]): Promise<Map<string, string>> {
+    if (!itemIds.length) return new Map();
+    const result = await this.db.query<{ id: string; content_state: string }>(
+      `SELECT id, content_state FROM source_items
+        WHERE space_id = $1 AND id = ANY($2::varchar[]) AND deleted_at IS NULL
+        ORDER BY id FOR NO KEY UPDATE`,
+      [spaceId, itemIds],
+    );
+    return new Map(result.rows.map((row) => [row.id, row.content_state]));
+  }
+
   async loadExtractedTextSnippets(spaceId: string, itemIds: string[], maxChars: number): Promise<Map<string, string>> {
     if (!itemIds.length) return new Map();
-    const result = await this.db.query<{ id: string; content: string | null }>(
-      `SELECT ii.id, a.content
+    const result = await this.db.query<{ id: string; content: string; canonical_format: string | null }>(
+      `SELECT ii.id, a.content, a.canonical_format
          FROM source_items ii
          JOIN artifacts a
            ON a.space_id = ii.space_id
@@ -1835,34 +1861,44 @@ export class PgSourcePostProcessingRepository {
     );
     const snippets = new Map<string, string>();
     for (const row of result.rows) {
-      const text = row.content?.trim();
-      if (text) snippets.set(row.id, text.slice(0, maxChars));
+      const content = row.canonical_format === "reader_document_json"
+        ? parseStructuredReaderContent(row.content)?.plain_text
+        : row.content;
+      const text = content?.trim();
+      if (text) snippets.set(row.id, excerptHead(text, maxChars));
     }
     return snippets;
   }
 
-  async queueFullTextExtractionForItems(input: {
+  async queueFullTextExtractionForItems(
+    input: Parameters<PgSourcePostProcessingRepository["queueFullTextExtractionWithCoverage"]>[0],
+  ): Promise<string[]> {
+    return (await this.queueFullTextExtractionWithCoverage(input)).jobIds;
+  }
+
+  async queueFullTextExtractionWithCoverage(input: {
     spaceId: string;
     connection: SourceConnectionRow;
     itemIds: string[];
     metadata: Record<string, unknown>;
-  }): Promise<string[]> {
-    if (!input.itemIds.length) return [];
+    requireAll?: boolean;
+  }): Promise<{ jobIds: string[]; unqueuedItemCount: number }> {
+    if (!input.itemIds.length) return { jobIds: [], unqueuedItemCount: 0 };
     const governance = normalizeSourceConnectionReadGovernance(input.connection);
     enforceSourceRetentionPolicy(governance.policy, "full_text");
     const now = new Date().toISOString();
     const result = await this.db.query<{ id: string; source_item_id: string }>(
       `WITH existing AS (
-         UPDATE extraction_jobs ej
+         UPDATE extraction_jobs
             SET metadata_json = CASE
               WHEN $5::jsonb ? 'source_post_processing_followups' THEN
-                (COALESCE(ej.metadata_json, '{}'::jsonb) || ($5::jsonb - 'source_post_processing_followups'))
+                (COALESCE(extraction_jobs.metadata_json, '{}'::jsonb) || ($5::jsonb - 'source_post_processing_followups'))
                 || jsonb_build_object(
                   'source_post_processing_followups',
                   COALESCE(
                     CASE
-                      WHEN jsonb_typeof(ej.metadata_json->'source_post_processing_followups') = 'array'
-                      THEN ej.metadata_json->'source_post_processing_followups'
+                      WHEN jsonb_typeof(extraction_jobs.metadata_json->'source_post_processing_followups') = 'array'
+                      THEN extraction_jobs.metadata_json->'source_post_processing_followups'
                     END,
                     '[]'::jsonb
                   )
@@ -1874,14 +1910,15 @@ export class PgSourcePostProcessingRepository {
                     '[]'::jsonb
                   )
                 )
-              ELSE COALESCE(ej.metadata_json, '{}'::jsonb) || $5::jsonb
+              ELSE COALESCE(extraction_jobs.metadata_json, '{}'::jsonb) || $5::jsonb
             END
-          WHERE ej.space_id = $1
-            AND ej.source_item_id::text = ANY($2::text[])
-            AND ej.job_type = 'extract_text'
-            AND ej.status IN ('pending', 'running')
-            AND NOT COALESCE(ej.metadata_json ? 'deep_project',false)
-          RETURNING ej.id, ej.source_item_id
+          WHERE extraction_jobs.space_id = $1
+            AND extraction_jobs.source_item_id::text = ANY($2::text[])
+            AND extraction_jobs.job_type = 'extract_text'
+            AND extraction_jobs.status IN ('pending', 'running')
+            AND NOT COALESCE(extraction_jobs.metadata_json ? 'deep_project',false)
+            AND ${ORDINARY_EXTRACTION_JOB_SQL}
+          RETURNING extraction_jobs.id, extraction_jobs.source_item_id
        ), eligible AS (
          SELECT ii.id
            FROM source_items ii
@@ -1891,6 +1928,15 @@ export class PgSourcePostProcessingRepository {
             AND ii.content_state <> 'content_saved'
             AND NOT EXISTS (
               SELECT 1 FROM existing ex WHERE ex.source_item_id = ii.id
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM extraction_jobs material_job
+               WHERE material_job.space_id = ii.space_id
+                 AND material_job.source_item_id = ii.id
+                 AND material_job.job_type = 'extract_text'
+                 AND material_job.status IN ('pending', 'running')
+                 AND material_job.metadata_json->>'material_processing' = 'true'
+                 AND NOT (material_job.metadata_json ? 'deep_project')
             )
        ), updated AS (
          UPDATE source_items ii
@@ -1920,7 +1966,12 @@ export class PgSourcePostProcessingRepository {
         JSON.stringify(input.metadata),
       ],
     );
-    return result.rows.map((row) => row.id);
+    const queuedItems = new Set(result.rows.map((row) => row.source_item_id));
+    const missing = [...new Set(input.itemIds)].filter((id) => !queuedItems.has(id));
+    if (input.requireAll && missing.length) {
+      throw new HttpError(409, `Deep analysis could not queue extracted text for source items: ${missing.join(", ")}.`);
+    }
+    return { jobIds: result.rows.map((row) => row.id), unqueuedItemCount: missing.length };
   }
 
   async appendRunOutputJobIds(spaceId: string, runId: string, jobIds: string[]): Promise<void> {

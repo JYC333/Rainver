@@ -89,13 +89,25 @@ describe('a polled page merged into the held transcript', () => {
     ...extra,
   }) as RoomMessage
 
-  it('takes the server\'s revision of a message it already holds, in place', () => {
+  it('keeps older history and takes the server\'s revision of an overlapping message', () => {
     const merged = mergeMessages(
       [message('m-1'), message('m-2')],
-      [message('m-1', { discussion_id: 'discussion-1' }), message('m-3')],
+      [message('m-2', { discussion_id: 'discussion-1' }), message('m-3')],
     )
     expect(merged.map(item => item.id)).toEqual(['m-1', 'm-2', 'm-3'])
-    expect(merged[0]!.discussion_id).toBe('discussion-1')
+    expect(merged[1]!.discussion_id).toBe('discussion-1')
+  })
+
+  it('places a backfilled reply before the shared page and drops the superseded failure', () => {
+    const request = message('m-original-request')
+    const failed = message('m-failed', { role: 'assistant', run_id: 'run-failed' })
+    const historical = message('m-delegated', { role: 'assistant', run_id: 'run-child' })
+    expect(mergeMessages([request, failed], [historical, request])).toEqual([historical, request])
+  })
+
+  it('starts a new window for a disjoint page so loading older can fill the gap', () => {
+    const latest = [message('m-100'), message('m-101')]
+    expect(mergeMessages([message('m-1')], latest)).toEqual(latest)
   })
 
   it('lists a delegated child Run as live but apart from the recipients', () => {

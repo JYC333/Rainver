@@ -1,9 +1,13 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { toast } from 'sonner'
 import { deploymentApi } from '../../api/client'
+import { clearTabResidue } from '../../lib/sessionResidue'
 import { UpdatePanel } from './UpdatePanel'
 import type { DeploymentJob, DeploymentJobDetail, DeploymentStatus } from '../../types/api'
+
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 vi.mock('../../api/client', () => ({
   deploymentApi: { status: vi.fn(), createJob: vi.fn(), job: vi.fn(), cancelJob: vi.fn() },
@@ -247,6 +251,23 @@ describe('UpdatePanel', () => {
     await waitFor(() => expect(deploymentApi.status).toHaveBeenCalled())
   })
 
+  it.each(['unmount', 'session change'] as const)('drops action feedback after %s', async boundary => {
+    const { unmount } = render(<UpdatePanel />)
+    await screen.findByText('up to date')
+
+    let finish!: (value: DeploymentJob) => void
+    vi.mocked(deploymentApi.createJob).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: /Check for updates/ }))
+    expect(deploymentApi.createJob).toHaveBeenCalledWith('check_update')
+    if (boundary === 'unmount') unmount()
+    else clearTabResidue()
+
+    await act(async () => finish(job({ status: 'queued' })))
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(deploymentApi.status).toHaveBeenCalledTimes(1)
+  })
+
   it('refuses to start an update while the deployer is not reporting', async () => {
     // A queued update defers every unattended Run from the moment it exists, so
     // offering one that nothing will claim would pause scheduled work for the
@@ -284,8 +305,41 @@ describe('UpdatePanel', () => {
     /** One poll interval at a time: a single long advance would schedule past
      * the interval the render inside it creates. */
     async function ticks(count: number) {
-      for (let i = 0; i < count; i += 1) await vi.advanceTimersByTimeAsync(3000)
+      for (let i = 0; i < count; i += 1) await act(() => vi.advanceTimersByTimeAsync(3000))
     }
+
+    it('ignores an old manual refresh error after a newer poll succeeds', async () => {
+      vi.useFakeTimers()
+      const running = job()
+      vi.mocked(deploymentApi.status).mockResolvedValue(status({ active_job: running }))
+      const { unmount } = render(<UpdatePanel />)
+      await act(() => vi.advanceTimersByTimeAsync(0))
+
+      let rejectOld!: (error: Error) => void
+      vi.mocked(deploymentApi.status).mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject }))
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await ticks(1)
+      expect(deploymentApi.status).toHaveBeenCalledTimes(3)
+      await act(async () => rejectOld(new Error('old refresh failure')))
+      expect(toast.error).not.toHaveBeenCalled()
+      unmount()
+    })
+
+    it('does not fetch job details for a superseded status response', async () => {
+      const { unmount } = render(<UpdatePanel />)
+      await screen.findByText('up to date')
+
+      let finishOld!: (value: DeploymentStatus) => void
+      vi.mocked(deploymentApi.status).mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      const refresh = screen.getByRole('button', { name: 'Refresh' })
+      fireEvent.click(refresh)
+      fireEvent.click(refresh)
+      await act(async () => finishOld(status({ active_job: job() })))
+
+      expect(deploymentApi.status).toHaveBeenCalledTimes(3)
+      expect(deploymentApi.job).not.toHaveBeenCalled()
+      unmount()
+    })
 
     it('keeps reading while the job runs, survives the restart it causes, and stops once it settles', async () => {
       const running = job()
@@ -296,7 +350,7 @@ describe('UpdatePanel', () => {
       // by the render that first sees it.
       vi.useFakeTimers()
       const { unmount } = render(<UpdatePanel />)
-      await vi.advanceTimersByTimeAsync(0)
+      await act(() => vi.advanceTimersByTimeAsync(0))
       expect(vi.mocked(deploymentApi.status)).toHaveBeenCalledTimes(1)
 
       // The recreate stage restarts the server this reads from, so a failed
@@ -312,11 +366,24 @@ describe('UpdatePanel', () => {
       vi.mocked(deploymentApi.job).mockResolvedValue(detail(done, []))
       await ticks(1)
       const afterTerminal = vi.mocked(deploymentApi.status).mock.calls.length
-      await ticks(3)
+      await ticks(10)
       expect(vi.mocked(deploymentApi.status).mock.calls.length).toBeGreaterThan(afterTerminal)
 
-      // ...and then stops.
-      await ticks(10)
+      // The immediate heartbeat failed. The regular retry reports the new build.
+      vi.mocked(deploymentApi.status).mockResolvedValue(status({
+        last_job: done,
+        observations: {
+          ...observations,
+          services: observations.services.map(service => service.service === 'server'
+            ? { ...service, digest: 'sha256:9999cccc8888dddd' }
+            : service),
+        },
+      }))
+      await ticks(1)
+      expect(screen.queryByText('1111aaaa2222')).not.toBeInTheDocument()
+
+      // The extra reads are bounded even if the panel remains open.
+      await ticks(6)
       const settled = vi.mocked(deploymentApi.status).mock.calls.length
       await ticks(5)
       expect(vi.mocked(deploymentApi.status).mock.calls.length).toBe(settled)

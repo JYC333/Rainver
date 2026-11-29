@@ -21,7 +21,7 @@ export type HostRequestPayload<T extends HostServerFrame["type"]> = Omit<HostSer
  * machine runs no proxy, and a Run that touched no network has nothing to
  * report.
  */
-export type HostRunCompletion = Pick<HostDaemonFrameOf<"complete">, "exit_code" | "timed_out" | "error" | "egress" | "task_worktree" | "time_zone" | "native_runtime_version" | "execution_workspace" | "execution_workspace_reports">;
+export type HostRunCompletion = Pick<HostDaemonFrameOf<"complete">, "exit_code" | "timed_out" | "error" | "startup_failure" | "eof_reaped" | "egress" | "task_worktree" | "time_zone" | "native_runtime_version" | "execution_workspace" | "execution_workspace_reports">;
 /**
  * A Task branch request (settle, branch delete, the merge steps) and the reply
  * frame that answers it, whole. Prepare and continue share one reply shape.
@@ -128,7 +128,7 @@ interface PendingRun {
    * redelivered in order when it reconnects. Do not drop it: the daemon and
    * the controller would each wait on a message that never arrives.
    */
-  pendingStdin: Array<{ type: "stdin"; value: string } | { type: "stdin_close" }>;
+  pendingStdin: Array<{ type: "stdin"; value: string } | { type: "stdin_close"; launch_id?: string }>;
   /**
    * The daemon queued this launch behind another Run writing the same
    * WorkspaceLocation (`waiting_for_workspace`) and has not started it yet.
@@ -163,6 +163,7 @@ interface AmbientImportResult {
  * a verifier has to be able to say which.
  */
 interface HostCommandOutcome {
+  development_verification?: import("@rainver/protocol").DevelopmentVerificationResult;
   ok: boolean;
   exit_code: number;
   stdout: string;
@@ -523,11 +524,7 @@ export class HostConnectionRegistry {
     pending.graceTimer = null;
     const queued = pending.pendingStdin;
     pending.pendingStdin = [];
-    for (const frame of queued) {
-      sink.send(frame.type === "stdin"
-        ? { type: "stdin", run_id: runId, value: frame.value }
-        : { type: "stdin_close", run_id: runId });
-    }
+    for (const frame of queued) sink.send({ ...frame, run_id: runId });
   }
 
   private awaitReconnectedRun(runId: string, pending: PendingRun): void {
@@ -736,14 +733,16 @@ export class HostConnectionRegistry {
   }
 
   /** Signals the daemon to close the run's child stdin, ending an interactive protocol session's input stream. Queued and redelivered the same way `sendStdin` is if the host is briefly offline. */
-  sendStdinClose(hostId: string, runId: string): boolean {
+  sendStdinClose(hostId: string, runId: string, launchId?: string): boolean {
     const connection = this.connections.get(hostId);
     const pending = this.pending.get(runId);
+    if (launchId && (pending?.hostId !== hostId || pending.launchId !== launchId)) return false;
+    const close = { type: "stdin_close" as const, ...(launchId ? { launch_id: launchId } : {}) };
     if (connection?.sink && !(pending?.hostId === hostId && pending.graceTimer)) {
-      connection.sink.send({ type: "stdin_close", run_id: runId });
+      connection.sink.send({ ...close, run_id: runId });
       return true;
     }
-    if (pending?.hostId === hostId) pending.pendingStdin.push({ type: "stdin_close" });
+    if (pending?.hostId === hostId) pending.pendingStdin.push(close);
     return false;
   }
 

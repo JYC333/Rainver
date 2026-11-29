@@ -1,7 +1,8 @@
+import { excerptHead } from "../../../text.js";
 import type { BriefingHighlight } from "@rainver/protocol";
 import { HttpError, type Queryable } from "../../routeUtils/common.js";
 import { authorizeVersion, visibleResult } from "./authorization.js";
-import type { BriefingScopeAdapter } from "./contract.js";
+import { type BriefingScopeAdapter } from "./contract.js";
 import type { BriefingEgress } from "./execution.js";
 import { PgBriefingRepository, type BriefingRow } from "./repository.js";
 import { highlightDependencies, type ValidatedBriefing } from "./result.js";
@@ -107,5 +108,5 @@ export function renderHighlight(target: AuthorizedHighlight, scopeLabel: string)
 export async function scopeLabelOf(db: Queryable, row: Pick<BriefingRow, "scope_type" | "space_id" | "project_id">): Promise<string> {
   if (row.scope_type === "personal") return "your personal briefing";
   const name = (await db.query<{ name: string }>(`SELECT name FROM projects WHERE space_id = $1 AND id = $2`, [row.space_id, row.project_id])).rows[0]?.name;
-  return `the briefing of the Project "${(name ?? "Project").slice(0, 120)}"`;
+  return `the briefing of the Project "${excerptHead(name ?? "Project", 120)}"`;
 }

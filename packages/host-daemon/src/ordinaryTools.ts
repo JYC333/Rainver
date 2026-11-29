@@ -120,14 +120,20 @@ async function managedCopy(toolId: OrdinaryToolId): Promise<{ manifest: ManagedM
   } catch {
     return null;
   }
-  const copies: Array<{ manifest: ManagedManifest; command: string }> = [];
+  let newest: { manifest: ManagedManifest; command: string } | null = null;
+  let newestInstalledAt = "";
   for (const version of versions) {
     // Staging and set-aside directories are never a copy.
     if (!SAFE_SEGMENT.test(version) || version.endsWith(".installing") || version.endsWith(".replaced")) continue;
     const copy = await readCopy(toolId, version, managedDir(toolId, version));
-    if (copy) copies.push(copy);
+    if (!copy) continue;
+    const installedAt = typeof copy.manifest.installed_at === "string" ? copy.manifest.installed_at : "";
+    if (!newest || installedAt.localeCompare(newestInstalledAt) > 0) {
+      newest = copy;
+      newestInstalledAt = installedAt;
+    }
   }
-  return copies.sort((a, b) => b.manifest.installed_at.localeCompare(a.manifest.installed_at))[0] ?? null;
+  return newest;
 }
 
 /**

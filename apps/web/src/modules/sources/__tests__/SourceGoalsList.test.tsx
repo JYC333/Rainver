@@ -41,9 +41,13 @@ it('shows only version-bound presentation, never raw intent or a mutable draft l
 });
 it('REPORTED: the list names a changed Source and a usage limit the same way the topic does, not as a generic permission',async()=>{
  const src=(over:Record<string,unknown>)=>({binding_id:'b',source_connection_id:'c',status:'paused',health:'needs_permission',error:'source_authority_revoked',failures:0,last_success_at:null,retry_at:null,...over})
- vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[goal('a',{follow_state:{...goal('a').follow_state,phase:'waiting_for_permission',health:'needs_permission',sources:[src({attention:'source_changed',resolvable_by:'you'})]}}),goal('b',{follow_state:{...goal('b').follow_state,phase:'blocked',health:'failing',blocked_reason:'source_native_budget_exhausted',sources:[src({health:'failing',error:'source_native_budget_exhausted',attention:'budget',resolvable_by:'you'})]}})]} as never)
+ vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[goal('a',{follow_state:{...goal('a').follow_state,phase:'waiting_for_permission',health:'needs_permission',sources:[
+  src({binding_id:'budget',attention:'budget',resolvable_by:'you'}),
+  src({binding_id:'first-change',attention:'source_changed',resolvable_by:'you'}),
+  src({binding_id:'second-change',attention:'source_changed',resolvable_by:'topic_owner'}),
+ ]}}),goal('b',{follow_state:{...goal('b').follow_state,phase:'blocked',health:'failing',blocked_reason:'source_native_budget_exhausted',sources:[src({health:'failing',error:'source_native_budget_exhausted',attention:'budget',resolvable_by:'you'})]}})]} as never)
  render(<MemoryRouter><SourceGoalsList/></MemoryRouter>)
- expect(await screen.findByText('Source changed — confirm')).toBeInTheDocument();expect(screen.getByText('Usage limit reached')).toBeInTheDocument();expect(screen.queryByText('Needs permission')).not.toBeInTheDocument()
+ expect(await screen.findByText('Source changed — confirm')).toBeInTheDocument();expect(screen.getByText('Waiting for your confirmation')).toBeInTheDocument();expect(screen.getByText('Usage limit reached')).toBeInTheDocument();expect(screen.queryByText('Needs permission')).not.toBeInTheDocument()
 })
 
 it('drops a late Following response after logout without repainting topic text',async()=>{

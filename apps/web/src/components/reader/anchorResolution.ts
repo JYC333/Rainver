@@ -205,10 +205,15 @@ function firstAtLeast(values: number[], target: number): number {
 export function anchorForSelection(doc: ProseMirrorNode, from: number, to: number, normalizedText: string): CreatedAnchor | null {
   const { map, collapsed } = textIndex(doc)
   // Selection bounds in the Reader's text, then in its collapsed form.
-  let mapStart = map.positions.findIndex(position => position >= from)
+  let mapStart = -1
+  let mapEnd = map.text.length
+  for (let index = 0; index < map.positions.length; index += 1) {
+    const position = map.positions[index]!
+    if (mapStart === -1 && position >= from) mapStart = index
+    if (mapEnd === map.text.length && position >= to) mapEnd = index
+    if (mapStart !== -1 && mapEnd !== map.text.length) break
+  }
   if (mapStart === -1) return null
-  let mapEnd = map.positions.findIndex(position => position >= to)
-  if (mapEnd === -1) mapEnd = map.text.length
   mapStart = Math.min(mapStart, mapEnd)
   let start = firstAtLeast(collapsed.index, mapStart)
   let end = firstAtLeast(collapsed.index, mapEnd)

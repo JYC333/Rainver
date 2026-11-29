@@ -62,15 +62,15 @@ it('queues standing controls with independent event keys and follows the actual 
 });
 it('starts intake with one keyed command and rebuilds the response from receipt-Space reads limited to receipt IDs',async()=>{
  const json=(body:unknown)=>new Response(JSON.stringify(body),{status:200,headers:{'Content-Type':'application/json'}});
- const data={id:'op',project_id:'p',space_id:'receipt-space',workflow_id:'w',source_channel_ids:['c1'],source_binding_ids:['b1']};
+ const data={id:'op',project_id:'p',space_id:'receipt-space',workflow_id:'w',source_channel_ids:['c3','c1'],source_binding_ids:['b3','b1']};
  vi.mocked(fetch).mockImplementation(async(input)=>{const url=String(input);
   if(url.endsWith('/actions/research.intake.start'))return json({status:'succeeded',data});
   if(url.endsWith('/projects/p/operations/op'))return json({id:'op',status:'active'});
   if(url.endsWith('/projects/p/research/workflow'))return json([{id:'other'},{id:'w'}]);
-  if(url.endsWith('/sources/channels'))return json([{id:'c1'},{id:'c2'}]);
-  return json([{id:'b1'},{id:'b2'}]);});
+  if(url.endsWith('/sources/channels'))return json([{id:'c2'},{id:'c1'},{id:'c3'}]);
+  return json([{id:'b2'},{id:'b1'},{id:'b3'}]);});
  const out=await projectResearchApi.startInitialIntake('p',{query_strategy_id:'00000000-0000-4000-8000-000000000000',research_question:'Q',history_mode:'all_available',report_depth:'quick',question_refine_skipped:true} as never,'intake-event');
- expect(out).toMatchObject({workflow:{id:'w'},operation:{id:'op'},source_channels:[{id:'c1'}],source_bindings:[{id:'b1'}],status:'active'});
+ expect(out).toMatchObject({workflow:{id:'w'},operation:{id:'op'},source_channel:{id:'c1'},source_channels:[{id:'c1'},{id:'c3'}],source_binding:{id:'b1'},source_bindings:[{id:'b1'},{id:'b3'}],status:'active'});
  const posts=vi.mocked(fetch).mock.calls.filter(([,init])=>init?.method==='POST');expect(posts).toHaveLength(1);expect(new Headers(posts[0]![1]!.headers).get('Idempotency-Key')).toBe('intake-event');
  for(const [,init] of vi.mocked(fetch).mock.calls.filter(([,init])=>init?.method!=='POST'))expect(new Headers(init!.headers).get('x-rainver-space-id')).toBe('receipt-space');
 });
@@ -83,6 +83,19 @@ it('returns the receipt turn\'s own refinement, not the session latest owned by 
  const result=await projectResearchApi.refineQuestion('project',{thread_id:'thread',research_question:'Q',message:'m',execution:{}},'refine-key');
  expect(result).toMatchObject({recommended_question:'Earlier turn answer',research_context_version_id:'context-a'});
  expect(fetch).toHaveBeenCalledTimes(2);expect(String(vi.mocked(fetch).mock.calls[0]![0])).toBe('/api/v1/actions/research.question.refine');
+});
+it.each([
+ {messages:[{id:'turn-a',status:'failed',processing_events:[
+  {status:'failed',message:'Earlier failure'},
+  {status:'failed',message:'Latest failure'},
+  {status:'completed',message:'Other stage completed'},
+ ]}],expected:'Latest failure'},
+ {messages:[{id:'turn-a',status:'failed'}],expected:'Question assessment did not complete'},
+])('reports the assessment failure as $expected',async({messages,expected})=>{
+ vi.mocked(fetch).mockResolvedValueOnce(response({status:'succeeded',data:{id:'turn-a',thread_id:'thread',project_id:'project',space_id:'receipt-space'}}))
+  .mockResolvedValueOnce(response({messages}));
+ await expect(projectResearchApi.refineQuestion('project',{thread_id:'thread',research_question:'Q',message:'m',execution:{}},'refine-key'))
+  .rejects.toThrow(expected);
 });
 it('sends scanned items and the business update key in the trigger body, separate from the transport key',async()=>{
  vi.mocked(fetch).mockResolvedValueOnce(response({status:'succeeded',data:{id:'operation/1',space_id:'receipt-space',project_id:'project/1'}})).mockResolvedValueOnce(response({id:'operation/1',status:'active'}));

@@ -14,6 +14,7 @@ separate Space-level membership table.
 
 ## Does Not Own
 - User identity lifecycle and authentication (`users` is authored by the auth schema/module)
+- Calendar events ([Calendar](calendar.md)), which use the current Space and membership
 - Memory content (memory module)
 - Agent definitions (agents module)
 

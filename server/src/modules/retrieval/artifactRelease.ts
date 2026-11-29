@@ -156,7 +156,13 @@ async function sessionGroups(tx:Queryable,identity:SpaceUserIdentity,r:Registrie
   if(malformed||refs.some(ref=>!inside(v.domain,ref)))return null;
  }
  const groups=new Map<RetrievalRegistry,Ref[]>();
- for(const [domain,refs] of byDomain){const registry=domains[domain]!;groups.set(registry,[...(groups.get(registry)??[]),...refs.values()]);}
+ for(const [domain,refs] of byDomain){
+  const registry=domains[domain]!;
+  const group=groups.get(registry);
+  if(group){
+   for(const ref of refs.values())group.push(ref);
+  }else groups.set(registry,[...refs.values()]);
+ }
  return [...groups].map(([registry,refs])=>({registry,refs}));
 }
 

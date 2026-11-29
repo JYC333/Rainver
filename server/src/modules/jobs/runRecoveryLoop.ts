@@ -20,21 +20,28 @@ export class RunRecoveryLoop {
 
   start(): void {
     if (this.stopped || this.active || this.timer) return;
-    const startedAt = Date.now();
-    const watchdog = this.stall
-      ? setTimeout(() => this.stall!.report(Date.now() - startedAt), this.stall.afterMs)
-      : null;
-    watchdog?.unref?.();
-    this.active = Promise.resolve().then(() => this.recover())
-      .then(() => { this.lastCompletedAt = new Date(); }, error => this.reportError(error))
-      .finally(() => {
+    this.active = Promise.resolve().then(async () => {
+      if (this.stopped) return;
+      const startedAt = Date.now();
+      const watchdog = this.stall
+        ? setTimeout(() => this.stall!.report(Date.now() - startedAt), this.stall.afterMs)
+        : null;
+      watchdog?.unref?.();
+      try {
+        await this.recover();
+        this.lastCompletedAt = new Date();
+      } catch (error) {
+        this.reportError(error);
+      } finally {
         if (watchdog) clearTimeout(watchdog);
-        this.active = null;
-        if (!this.stopped) {
-          this.timer = setTimeout(() => { this.timer = null; this.start(); }, this.intervalMs);
-          this.timer.unref?.();
-        }
-      });
+      }
+    }).finally(() => {
+      this.active = null;
+      if (!this.stopped) {
+        this.timer = setTimeout(() => { this.timer = null; this.start(); }, this.intervalMs);
+        this.timer.unref?.();
+      }
+    });
   }
 
   async stop(): Promise<void> {

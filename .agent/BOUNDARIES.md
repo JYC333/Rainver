@@ -395,7 +395,7 @@ data, never used for access control, mount resolution, or identity. A Folder
 is logical and may have multiple Locations; no old Folder host/path column may
 be reintroduced.
 
-**B65** — New isolated Conversation/delegation contracts follow [ADR 0029](decisions/0029-isolated-execution-workspaces.md): execution is in a Host-owned worktree; completion intent, Agent checks on an exact saved tree and controlled integration precede its final answer, with independent durable cleanup. Native-session publication is an authorized Operation Core command completed by the active Agent; it does not require another CLI phase or Folder command configuration. A serial delegated writer may continue in its coordinator's conversation workspace under the Host's exclusive worktree lease but never prepares or publishes that batch; a read-only delegated review may read that worktree only through an enforced read-only mount at a frozen, Host-verified commit; parallel or otherwise unproven placements keep isolated forks (ADR 0029, "Delegated workspace placement"). Publication terminal values (`merged`/`no_changes`) establish landing, not temporary-resource release. New landing records carry the existing integration identity into cleanup; only confirmed reclamation completes a temporary lifecycle, and an active publisher never waits for its own cwd to exit. Current lifecycle-managed primary conversation workspaces are retained for reuse. Legacy contracts retain the following behavior.
+**B65** — New isolated Conversation/delegation contracts follow [ADR 0029](decisions/0029-isolated-execution-workspaces.md): execution is in a Host-owned worktree; completion intent, Agent checks on an exact saved tree and controlled integration precede its final answer, with independent durable cleanup. Native-session publication is an authorized Operation Core command issued by the active Agent. A Host-checked publication blocked by the target lease may hand off that exact checked tree, target and plan to the controlled integration Job before the Run ends (ADR 0029). The Job requires successful Run completion and rechecks current authority and Git proof; it cannot start another Agent. A serial delegated writer may continue in its coordinator's conversation workspace under the Host's exclusive worktree lease but never prepares or publishes that batch; a read-only delegated review may read that worktree only through an enforced read-only mount at a frozen, Host-verified commit; parallel or otherwise unproven placements keep isolated forks (ADR 0029, "Delegated workspace placement"). Publication terminal values (`merged`/`no_changes`) establish landing, not temporary-resource release. New landing records carry the existing integration identity into cleanup; only confirmed reclamation completes a temporary lifecycle, and an active publisher never waits for its own cwd to exit. Current lifecycle-managed primary conversation workspaces are retained for reuse. Legacy contracts retain the following behavior.
 
 On an execution host a change lands without a per-change approval.
 A Conversation turn edits its Location in place. A Task Run's change reaches
@@ -468,9 +468,9 @@ session store, and whatever it remembers on its own — belongs to **one Agent i
 one container**, never to the machine. Every host-bound Agent run, bound to a
 ModelProvider or not, runs in a runtime profile keyed
 `agents/<agent_id>/<container_kind>/<container_id>/<adapter>/<provider|ambient>`,
-where the container is the Conversation for a Room turn and for a direct chat
-placed in a Project (that Session), the owner for any other direct chat, and
-the WorkspaceLocation otherwise. Two Agents on one machine, and one
+where the container is the Conversation for a Room turn, a direct chat in a
+Project, or a dedicated personal chat that requires its own private Session.
+Other direct chats are scoped to their owner. Workspace runs use the WorkspaceLocation. Two Agents on one machine, and one
 Agent in two Rooms, share none of it. The machine's login still serves them
 all: it stays in one login home per host × installation, reached through the
 vendor's separate credential-directory selector when declared, otherwise a
@@ -541,7 +541,7 @@ account instead of the subscription this profile was given.
 
 **B37** — `planned: true` modules must have a working stub page (not a blank component, not a 404). The stub must name the feature, state that it is planned, and reference the relevant `.agent/modules/` doc.
 
-**B51** — Official optional modules are gated at the route-handler/contribution level via the plugin guard (`requireOfficialPluginEnabled()` or `ctx.http.pluginGuard()`), not by conditionally registering core server modules. Backend routes for bundled official plugins are mounted by `PluginHost`; behavior is gated by DB-backed plugin enablement state. Plugin job handlers and proposal appliers must fail closed when disabled, and scheduled tasks must fan out only to enabled scopes. Frontend entries with `source: 'official_plugin'` must overlay their `enabled`/`visible` state from `GET /api/v1/plugins/effective`, not from static values.
+**B51** — Official optional modules are gated at the operation/contribution level by DB-backed operation enablement (`operationPluginEnabled`, applied by the operation core and the plugin lifecycle), not by conditionally registering core server modules. `PluginHost` activates only manifest-based operation packages; a plugin has no raw route, database or job-queue port, so its operations are reached through the action catalog. Plugin job handlers and proposal appliers must fail closed when disabled, and scheduled tasks must fan out only to enabled scopes. Frontend entries with `source: 'official_plugin'` must overlay their `enabled`/`visible` state from `GET /api/v1/plugins/effective`, not from static values.
 
 **B52** — The Skill library (`server/src/modules/skills/`) and Official
 Optional Modules (`/api/v1/plugins`) are distinct. Catalog YAML under
@@ -561,6 +561,17 @@ a code contract, not an optional library package.
 ## Runtime Adapter Boundaries
 
 **B38** — The Rainver core is runtime-agnostic. OpenCode, Claude Code, Codex, Cursor, and any other vendor CLI are optional runtime adapters, not the foundation. Core features (memory, knowledge, flashcards, activity capture, proposals) must work without any coding-agent runtime installed. Assistant chat is an `agent` Run and, like every autonomous multi-turn turn, executes through the ACP runtime on an execution host (ADR 0022): it needs a logged-in CLI copy on some host the person can reach — the built-in Server Host's managed OpenCode by default — but depends on no vendor in particular, and the server keeps no in-process Agent loop to fall back to.
+
+**B38A** — The authenticated, active WeChat binding may invoke the managed
+Assistant of its owner's personal Space in the owner's dedicated,
+project-free Session. The connector does not take a caller-supplied Agent or
+Session. This turn uses the personal Assistant with no Agent-specific tool
+permission overrides and runs inside the existing direct conversation tool
+allowance. A change of eligible backend can replace the settled Host thread
+and move its managed execution context while the control-plane Session remains
+the authority for the person's chat history. It cannot transfer a vendor
+session or workspace between Hosts. Room dispatch keeps its own execution
+and access authority.
 
 **B39** — No vendor CLI or external runtime is the source of truth for memory, policy, permissions, or audit records. These always live in the Rainver database regardless of which runtime adapter is active.
 
@@ -688,10 +699,10 @@ a licence for compatibility code: B58 still applies to the application.
 The chain has four explicitly authorized schema-epoch replacements: the ACP
 runtime-authority epoch
 ([ADR 0022](decisions/0022-acp-runtime-authority-and-schema-epoch.md) §5), the
-authentication-foundation epoch
-([ADR 0023](decisions/0023-authentication-foundation-schema-epoch.md)), the
-host-thread-tool-field epoch, and the access, reading and execution integrity
-epoch ([ADR 0024](decisions/0024-access-reading-and-execution-integrity-schema-epoch.md)). A database from before the current
+authentication-foundation epoch, the host-thread-tool-field epoch, and the
+access, reading and execution integrity epoch
+([ADR 0025](decisions/0025-unpublished-migration-squash.md#historical-schema-epochs)).
+A database from before the current
 epoch has no upgrade path or compatible backup restore: it must be recreated
 from the baseline. None of these decisions itself authorizes deleting a
 running database.

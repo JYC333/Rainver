@@ -173,7 +173,11 @@ export async function buildManifest(
   const comparison = previous ? "delta" : "baseline";
 
   const families = new Map<string, BriefingCandidate[]>();
-  for (const row of offered.rows) families.set(row.family_key, [...(families.get(row.family_key) ?? []), row]);
+  for (const row of offered.rows) {
+    const family = families.get(row.family_key);
+    if (family) family.push(row);
+    else families.set(row.family_key, [row]);
+  }
   const known = previous?.known ?? new Map<string, string | null>();
   let mergedDuplicates = 0;
   let unchanged = 0;
@@ -196,8 +200,19 @@ export async function buildManifest(
       staged.push(pending("egress_refused", family, itemIds, group));
       continue;
     }
-    const lead = [...kept].sort((a, b) => Number(isReady(b)) - Number(isReady(a))
-      || b.activity_at.localeCompare(a.activity_at) || a.source_item_id.localeCompare(b.source_item_id))[0]!;
+    let lead = kept[0]!;
+    let leadReady = isReady(lead);
+    for (let index = 1; index < kept.length; index += 1) {
+      const candidate = kept[index]!;
+      const candidateReady = isReady(candidate);
+      const order = Number(leadReady) - Number(candidateReady)
+        || lead.activity_at.localeCompare(candidate.activity_at)
+        || candidate.source_item_id.localeCompare(lead.source_item_id);
+      if (order < 0) {
+        lead = candidate;
+        leadReady = candidateReady;
+      }
+    }
     const deps: BriefingDeps = {
       items: kept.map((row) => ({ id: row.source_item_id, connection_id: row.connection_id, revision: row.content_revision,...(row.original?{original:{snapshot_id:row.original.snapshot_id,artifact_id:row.original.artifact_id,content_hash:row.original.content_hash}}:{}) }))
         .sort((a, b) => a.id.localeCompare(b.id)),
@@ -209,7 +224,10 @@ export async function buildManifest(
       [...new Set(deps.annotations.map((dep) => dep.revision))].sort(),
     ]).slice(0, 32);
     const allSignals = kept.flatMap((row) => row.signals);
-    const changeAt = allSignals.map((signal) => signal.change_at).filter((at): at is string => Boolean(at)).sort().pop() ?? null;
+    let changeAt: string | null = null;
+    for (const { change_at } of allSignals) {
+      if (change_at && (changeAt === null || change_at > changeAt)) changeAt = change_at;
+    }
     const changedSince = Boolean(previous && changeAt && changeAt > previous.cutoff_at);
     const briefed = known.has(family);
     const isUnchanged = briefed && known.get(family) === revision && !changedSince;
@@ -221,19 +239,25 @@ export async function buildManifest(
           : briefed ? "revised"
             : !lead.occurred_at ? "unknown_time"
               : lead.occurred_at > previous.cutoff_at ? "new_publication" : "newly_found";
+    const lenses = new Map<string, BriefingLens>();
+    const texts = new Set<string>();
+    for (const { lens, text } of allSignals) {
+      lenses.set(`${lens.kind}:${lens.label}`, lens);
+      if (text) texts.add(text);
+    }
     staged.push({
       ref_key: null,
-      status: kept.some(isReady) ? "included" : "not_ready",
+      status: leadReady ? "included" : "not_ready",
       delta_class: deltaClass,
       family_key: family,
       revision,
       lead,
       item_ids: itemIds,
       unverified: kept.every((row) => row.unverified),
-      lenses: [...new Map(allSignals.map((signal) => [`${signal.lens.kind}:${signal.lens.label}`, signal.lens])).values()],
-      signals: [...new Set(allSignals.map((signal) => signal.text).filter((text): text is string => Boolean(text)))],
+      lenses: [...lenses.values()],
+      signals: [...texts],
       deps,
-      activity_at: kept.map((row) => row.activity_at).sort().pop() ?? null,
+      activity_at: latestActivityAt(kept),
       block: null,
     });
   }
@@ -307,24 +331,40 @@ export async function buildManifest(
     ...staged.filter((row) => !sentSet.has(row) && row.delta_class !== "background")
       .sort((a, b) => (a.family_key ?? a.item_ids[0]!).localeCompare(b.family_key ?? b.item_ids[0]!)),
   ];
-  const count = (status: ManifestInputStatus) => inputs.filter((row) => row.status === status && !row.withdrawn).length;
+  const counts = new Map<ManifestInputStatus, number>();
+  for (const row of inputs) {
+    if (!row.withdrawn) counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+  }
+  const notReady = counts.get("not_ready") ?? 0;
+  const truncated = (counts.get("truncated") ?? 0) + carryOverflow;
+  const egressRefused = counts.get("egress_refused") ?? 0;
+  const notSharedCount = counts.get("not_shared") ?? 0;
   const coverage: BriefingCoverage = {
     since: previous ? since : null,
     cutoff,
     candidates: families.size,
     included: sent.length,
     merged_duplicates: mergedDuplicates,
-    not_ready: count("not_ready"),
-    truncated: count("truncated") + carryOverflow,
-    egress_refused: count("egress_refused"),
-    not_shared_with_audience: count("not_shared"),
+    not_ready: notReady,
+    truncated,
+    egress_refused: egressRefused,
+    not_shared_with_audience: notSharedCount,
     carried_from_previous: carriedCount,
     unchanged_since_previous: unchanged,
     background: sent.filter((row) => row.delta_class === "background").length,
     context_changed: contextChanged,
-    complete: count("not_ready") + count("truncated") + count("egress_refused") + count("not_shared") + carryOverflow === 0,
+    complete: notReady + truncated + egressRefused + notSharedCount === 0,
   };
-  if(adapter.retainedEgress){const cut=sent.filter(r=>r.lead?.original&&r.lead.original.text.length>[6000,3000,1500][level]!).length;coverage.originals_truncated=cut;if(cut)coverage.complete=false;}
+  if (adapter.retainedEgress) {
+    const { originalChars } = BLOCK_LEVELS[level]!;
+    let cut = 0;
+    for (const { lead } of sent) {
+      const original = lead?.original;
+      if (original && original.text.length > originalChars) cut += 1;
+    }
+    coverage.originals_truncated = cut;
+    if (cut > 0) coverage.complete = false;
+  }
   const previousText = wantBackground ? comparisonText() : null;
   const prompt = renderFrame({
     label: input.label, comparison, cutoff, coverage, context: contextText, previous: previousText,
@@ -359,10 +399,18 @@ function isReady(row: BriefingCandidate): boolean {
   return Boolean(row.original) || Boolean(row.summary) || row.signals.some((signal) => Boolean(signal.text));
 }
 
+function latestActivityAt(rows: readonly BriefingCandidate[]): string | null {
+  let latest: string | null = null;
+  for (const { activity_at } of rows) {
+    if (latest === null || activity_at > latest) latest = activity_at;
+  }
+  return latest;
+}
+
 function pending(status: ManifestInputStatus, family: string | null, itemIds: string[], group: BriefingCandidate[]): ManifestInput {
   return {
     ref_key: null, status, delta_class: null, family_key: family, revision: null, lead: group[0] ?? null,
     item_ids: itemIds, unverified: false, lenses: [], signals: [], deps: EMPTY_DEPS,
-    activity_at: group.map((row) => row.activity_at).sort().pop() ?? null, block: null,
+    activity_at: latestActivityAt(group), block: null,
   };
 }

@@ -183,9 +183,23 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         limit: boundedInt(q.limit, 50, 1, 200),
         offset: boundedInt(q.offset, 0, 0, Number.MAX_SAFE_INTEGER),
       });
-      return reply.send(
-        await Promise.all(runs.map((run) => runToOutWithProvider(repository, run))),
-      );
+      const providers = new Map<string, ReturnType<PgRunRepository["getModelProviderSummary"]>>();
+      const providerFor = (run: VisibleRunRecord) => {
+        if (!run.model_provider_id) return null;
+        const key = JSON.stringify([run.space_id, run.model_provider_id]);
+        const existing = providers.get(key);
+        if (existing) return existing;
+        const pending = repository.getModelProviderSummary(run.space_id, run.model_provider_id);
+        providers.set(key, pending);
+        return pending;
+      };
+      const [remote, summaries] = await Promise.all([
+        resolveRunRemoteness(repository.queryable, runs),
+        Promise.all(runs.map(providerFor)),
+      ]);
+      return reply.send(runs.map((run, index) =>
+        runToOut(run, summaries[index] ?? null, { executes_remotely: remote.has(run.id) }),
+      ));
     } catch (error) {
       return sendRouteError(reply, error);
     }

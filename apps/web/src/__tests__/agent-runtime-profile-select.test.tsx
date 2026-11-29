@@ -1,13 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { AgentOut, AgentVersionOut } from '../types/api'
 
 // The runtime profile form reads the live adapter catalog. An enabled ACP
 // registry agent and OpenCode are selectable. What a runtime supports comes
 // from the catalog row, not from its name. Do not hard-code the runtime list.
-const { getMock, listVersionsMock, listRuntimeProfilesMock, listRuntimeDefinitionsMock, executionTargetsMock, updateRuntimeProfileMock, createRuntimeProfileMock } = vi.hoisted(() => ({
+const { getMock, listVersionsMock, listRuntimeProfilesMock, listRuntimeDefinitionsMock, executionTargetsMock, serverRuntimeProvisioningMock, updateRuntimeProfileMock, createRuntimeProfileMock, installRuntimeMock } = vi.hoisted(() => ({
   getMock: vi.fn(),
+  installRuntimeMock: vi.fn(),
+  serverRuntimeProvisioningMock: vi.fn(),
   listVersionsMock: vi.fn(),
   listRuntimeProfilesMock: vi.fn(),
   listRuntimeDefinitionsMock: vi.fn(),
@@ -15,6 +17,8 @@ const { getMock, listVersionsMock, listRuntimeProfilesMock, listRuntimeDefinitio
   updateRuntimeProfileMock: vi.fn(),
   createRuntimeProfileMock: vi.fn(),
 }))
+const toastMock = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }))
+vi.mock('sonner', () => ({ toast: toastMock }))
 
 vi.mock('../api/client', () => ({
   agentsApi: {
@@ -43,6 +47,8 @@ vi.mock('../api/client', () => ({
     ] })),
     listRuntimeDefinitions: listRuntimeDefinitionsMock,
     executionTargets: executionTargetsMock,
+    serverRuntimeProvisioning: serverRuntimeProvisioningMock,
+    installRuntime: installRuntimeMock,
   },
   providersApi: {
     list: vi.fn(async () => []),
@@ -58,6 +64,7 @@ vi.mock('../contexts/SpaceContext', () => ({
   }),
 }))
 vi.mock('../core/spaceNav', () => ({
+  useSpaceNavigate: () => vi.fn(),
   SpaceLink: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={typeof to === 'string' ? to : '#'}>{children}</a>,
 }))
 vi.mock('../modules/agents/ConfigCards', () => ({
@@ -70,6 +77,7 @@ vi.mock('react-router-dom', async (orig) => ({
   useParams: () => ({ agentId: 'a1' }),
 }))
 
+import { MemoryRouter } from 'react-router-dom'
 import AgentDetailPage from '../modules/agents/AgentDetailPage'
 
 const AGENT: AgentOut = {
@@ -78,7 +86,7 @@ const AGENT: AgentOut = {
   status: 'active', agent_kind: 'standard', current_version_id: 'v1',
   source_role_id: null, source_role_version_id: null, model: null,
   runtime_key: 'opencode',
-  system_prompt: null, created_at: '', updated_at: '', can_manage: true,
+  system_prompt: null, created_at: '', updated_at: '', can_manage: true, can_configure_runtime: true,
 }
 const VERSION = {
   id: 'v1', agent_id: 'a1', space_id: 's1', version_label: 'v1',
@@ -96,10 +104,15 @@ const CATALOG = [
   { runtime_key: 'acp_cursor', display_name: 'Cursor', command: 'acp_cursor', capability_probe: 'acp_cursor', remote_eligible: false, supports_runtime_native: true, supports_model_provider: false, provider_api: null },
 ]
 
+/** Runtime environment is the first Advanced settings section. Radix tabs switch on pointer events, not a synthetic click. */
+async function openAdvancedRuntime() {
+  await userEvent.click(await screen.findByRole('tab', { name: 'Advanced settings' }))
+  expect(await screen.findByRole('tab', { name: 'Runtime environment' })).toHaveAttribute('aria-selected', 'true')
+}
+
 async function openRuntimeTab(selectServerHost = true) {
-  render(<AgentDetailPage />)
-  // Radix tabs switch on pointer events, not a synthetic click.
-  await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+  render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+  await openAdvancedRuntime()
   if (selectServerHost) {
     await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
     await userEvent.click(await screen.findByRole('option', { name: 'Server Runtime · online' }))
@@ -111,6 +124,7 @@ async function openRuntimeTab(selectServerHost = true) {
 
 describe('AgentDetailPage — runtime profile Runtime select', () => {
   beforeEach(() => {
+    Object.values(toastMock).forEach(fn => fn.mockReset())
     getMock.mockResolvedValue(AGENT)
     listVersionsMock.mockResolvedValue([VERSION])
     listRuntimeProfilesMock.mockResolvedValue([])
@@ -119,6 +133,9 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     updateRuntimeProfileMock.mockResolvedValue({})
     createRuntimeProfileMock.mockReset()
     createRuntimeProfileMock.mockResolvedValue({})
+    serverRuntimeProvisioningMock.mockReset()
+    serverRuntimeProvisioningMock.mockResolvedValue({ installation: { state: 'ready', active_version: '1.0.0', desired_version: '1.0.0' } })
+    executionTargetsMock.mockReset()
     executionTargetsMock.mockResolvedValue({ targets: [{
       host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true,
       locations: [], managed_workspace_available: true,
@@ -175,8 +192,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true, runtimes },
     ] })
 
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
     await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
     await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
 
@@ -190,7 +207,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       execution_host_id: 'host-laptop',
       model_provider_id: 'prov-1',
       model_name: 'gpt-4o',
-    })))
+    }), undefined, expect.any(Function)))
   })
 
   it('does not offer ModelProvider mode for a runtime whose contract refuses it', async () => {
@@ -213,8 +230,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
     }])
     listRuntimeDefinitionsMock.mockRejectedValue(new Error('catalog offline'))
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
 
     expect(await screen.findByText(/runtime catalog could not be loaded/i)).toBeInTheDocument()
     expect(screen.getByText(/Switch this Profile back to the runtime native account/)).toBeInTheDocument()
@@ -226,7 +243,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       backend_mode: 'runtime_native',
       model_provider_id: null,
       model_name: null,
-    })))
+    }), undefined, expect.any(Function)))
   })
 
   it('reads the Profile\u2019s own provider binding for the saved backend', async () => {
@@ -237,9 +254,11 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
       workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
     }])
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
-    expect(await screen.findByText(/Saved provider binding: prov-1 · gpt-4o/)).toBeInTheDocument()
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
+    // The binding is read from `provider_binding`; a Provider whose name is not in the view is named generically, never by id.
+    expect(await screen.findByText('Saved provider binding: ModelProvider · gpt-4o')).toBeInTheDocument()
+    expect(screen.queryByText(/prov-1/)).toBeNull()
   })
 
   it('starts a new Profile from the default Profile, not from the one on screen', async () => {
@@ -272,8 +291,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true, runtimes },
     ] })
 
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
     await userEvent.click(await screen.findByRole('button', { name: 'Profile' }))
     await userEvent.click(await screen.findByRole('option', { name: /Laptop · opencode/ }))
     expect(await screen.findByRole('button', { name: 'Execution host' })).toHaveTextContent('Laptop · online')
@@ -292,7 +311,7 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       workspace_mode: 'managed',
       runtime_installation: 'managed:1.0.0',
       is_default: false,
-    })))
+    }), undefined, expect.any(Function)))
     expect(updateRuntimeProfileMock).not.toHaveBeenCalled()
   })
 
@@ -304,8 +323,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
       workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
     }])
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
     const model = await screen.findByPlaceholderText('claude-sonnet-4-6')
     expect(model).toHaveValue('gpt-4o')
     await userEvent.clear(model)
@@ -313,7 +332,136 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
     await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
       model_provider_id: 'prov-1', model_name: 'gpt-4.1',
-    })))
+    }), undefined, expect.any(Function)))
+  })
+
+  describe('a whole-form edit and another session\u2019s save', () => {
+    const saved = {
+      id: 'p1', agent_id: 'a1', name: 'Server default', runtime_key: 'opencode', runtime_config_json: { keep: 'stored' }, runtime_policy_json: {},
+      backend_mode: 'model_provider', model: { provider_id: 'prov-1', provider_name: 'Prov', provider_type: 'openai', model: 'gpt-4o' },
+      provider_binding: { state: 'bound', provider_id: 'prov-1', model: 'gpt-4o' },
+      enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
+      workspace_mode: 'managed', runtime_installation: 'managed:1.0.0', updated_at: '2026-11-26T10:00:00.000Z',
+    }
+
+    it('sends every field it submits as the basis it read, and leaves the option bags as stored', async () => {
+      listRuntimeProfilesMock.mockResolvedValue([saved])
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      const name = await screen.findByDisplayValue('Server default')
+      await userEvent.clear(name)
+      await userEvent.type(name, 'Renamed')
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(1))
+      const [, , body] = updateRuntimeProfileMock.mock.calls[0]!
+      expect(body.name).toBe('Renamed')
+      expect(body.expected).toEqual({
+        name: 'Server default', runtime_key: 'opencode', backend_mode: 'model_provider',
+        execution_host_id: 'host-server', workspace_location_id: null, workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
+        model_provider_id: 'prov-1', model_name: 'gpt-4o', enabled: true, is_default: true,
+      })
+      // Every submitted field has its expected value: none is written blind.
+      const submitted = Object.keys(body).filter(key => key !== 'expected')
+      expect(submitted.filter(key => !(key in body.expected))).toEqual([])
+      expect(body).not.toHaveProperty('runtime_config_json')
+      expect(body).not.toHaveProperty('runtime_policy_json')
+    })
+
+    it('on a 409 reloads to the values the other session saved, and writes nothing over them', async () => {
+      const theirs = { ...saved, name: 'Their name', model: { ...saved.model, model: 'gpt-4.1' }, provider_binding: { ...saved.provider_binding, model: 'gpt-4.1' }, updated_at: '2026-11-26T10:05:00.000Z' }
+      let stored = saved
+      listRuntimeProfilesMock.mockImplementation(async () => [stored])
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      const name = await screen.findByDisplayValue('Server default')
+      await userEvent.clear(name)
+      await userEvent.type(name, 'Mine')
+      // The other session saved first; the server refuses this stale basis.
+      stored = theirs
+      updateRuntimeProfileMock.mockRejectedValueOnce(basisChanged('This Profile changed elsewhere'))
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      expect(await screen.findByDisplayValue('Their name')).toBeInTheDocument()
+      // Said to be reloaded only once the reread showed the saved values.
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('Reloaded with the saved values')))
+      expect(screen.getByPlaceholderText('claude-sonnet-4-6')).toHaveValue('gpt-4.1')
+      expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(1)
+      // A save after the reload is based on what the other session saved.
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(2))
+      expect(updateRuntimeProfileMock.mock.calls[1]![2]).toMatchObject({ name: 'Their name', model_name: 'gpt-4.1', expected: { name: 'Their name', model_name: 'gpt-4.1' } })
+    })
+
+    it('does not claim a reload when the reread after a moved basis fails', async () => {
+      listRuntimeProfilesMock.mockResolvedValue([saved])
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      await screen.findByDisplayValue('Server default')
+      await waitFor(() => expect(listRuntimeProfilesMock).toHaveBeenCalled())
+      const readsBefore = listRuntimeProfilesMock.mock.calls.length
+      listRuntimeProfilesMock.mockRejectedValue(new Error('network down'))
+      updateRuntimeProfileMock.mockRejectedValueOnce(basisChanged('This Profile changed elsewhere'))
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('could not be loaded')))
+      expect(listRuntimeProfilesMock.mock.calls.length).toBeGreaterThan(readsBefore)
+      expect(toastMock.error).not.toHaveBeenCalledWith(expect.stringContaining('Reloaded'))
+    })
+
+    it('when the detail reread after a moved basis fails, keeps editing closed behind a Retry until a read shows the new basis', async () => {
+      const theirs = { ...saved, name: 'Their name', updated_at: '2026-11-26T10:05:00.000Z' }
+      let stored = saved
+      listRuntimeProfilesMock.mockImplementation(async () => [stored])
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      const name = await screen.findByDisplayValue('Server default')
+      await userEvent.clear(name)
+      await userEvent.type(name, 'Mine')
+      stored = theirs
+      getMock.mockRejectedValue(new Error('detail unavailable'))
+      updateRuntimeProfileMock.mockRejectedValueOnce(basisChanged('This Profile changed elsewhere'))
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('could not be loaded')))
+      // A real way back, not only a toast: the old basis cannot be saved again meanwhile.
+      const alert = await waitFor(() => {
+        const found = screen.getAllByRole('alert').find(node => node.textContent?.includes('could not be loaded'))
+        expect(found).toBeDefined()
+        return found!
+      })
+      const retry = within(alert).getByRole('button', { name: 'Retry' })
+      expect(screen.getByRole('button', { name: 'Save runtime profile' })).toBeDisabled()
+      // A Retry whose detail read still fails reopens nothing.
+      await userEvent.click(retry)
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('detail unavailable')))
+      await waitFor(() => expect(retry).toBeEnabled())
+      expect(screen.getByRole('button', { name: 'Save runtime profile' })).toBeDisabled()
+      expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(1)
+      // Once a read shows the saved values, they are shown and editing resumes on them.
+      getMock.mockResolvedValue(AGENT)
+      await userEvent.click(retry)
+      expect(await screen.findByDisplayValue('Their name')).toBeInTheDocument()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Save runtime profile' })).toBeEnabled())
+      expect(screen.queryAllByRole('alert').some(node => node.textContent?.includes('could not be loaded'))).toBe(false)
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledTimes(2))
+      expect(updateRuntimeProfileMock.mock.calls[1]![2]).toMatchObject({ name: 'Their name', expected: { name: 'Their name' } })
+    })
+
+    it('shows a business-rule 409 as the server states it, not as a change made elsewhere', async () => {
+      listRuntimeProfilesMock.mockResolvedValue([saved])
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      await screen.findByDisplayValue('Server default')
+      await waitFor(() => expect(listRuntimeProfilesMock).toHaveBeenCalled())
+      const readsBefore = listRuntimeProfilesMock.mock.calls.length
+      const rule = 'Choose another enabled default runtime profile before disabling or unsetting this profile'
+      updateRuntimeProfileMock.mockRejectedValueOnce(refusal(rule))
+      await userEvent.click(screen.getByRole('checkbox', { name: /Default for this agent/ }))
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining(rule)))
+      expect(toastMock.error).not.toHaveBeenCalledWith(expect.stringContaining('changed elsewhere'))
+      // Nothing moved, so nothing is reread and the edit stays for the person to correct.
+      expect(listRuntimeProfilesMock.mock.calls.length).toBe(readsBefore)
+      expect(screen.getByRole('checkbox', { name: /Default for this agent/ })).not.toBeChecked()
+    })
   })
 
   it('edits the Profile it just created instead of creating it a second time', async () => {
@@ -330,26 +478,34 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       profiles.push(created)
       return created
     })
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
     await userEvent.click(await screen.findByRole('button', { name: 'New profile' }))
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
     await waitFor(() => expect(createRuntimeProfileMock).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Profile' })).toHaveTextContent('New runtime profile'))
 
     await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
-    await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p2', expect.objectContaining({ name: 'New runtime profile' })))
+    await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p2', expect.objectContaining({ name: 'New runtime profile' }), undefined, expect.any(Function)))
     expect(createRuntimeProfileMock).toHaveBeenCalledTimes(1)
   })
 
-  it('drops cancelled overview edits instead of carrying them into the next edit', async () => {
-    render(<AgentDetailPage />)
+  it('drops cancelled name and work guide edits instead of carrying them into the next edit', async () => {
+    getMock.mockResolvedValue({ ...AGENT, system_prompt: 'First paragraph.\n\nSecond paragraph.' })
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
     await userEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-    await userEvent.type(screen.getByPlaceholderText('System prompt (role/identity)'), 'abandoned draft')
+    await userEvent.clear(screen.getByRole('textbox', { name: 'Name' }))
+    await userEvent.type(screen.getByRole('textbox', { name: 'Name' }), 'abandoned')
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     await userEvent.click(screen.getByRole('button', { name: 'Edit' }))
-    expect(screen.getByPlaceholderText('System prompt (role/identity)')).toHaveValue('')
-    expect(screen.getByPlaceholderText('Name')).toHaveValue('My Agent')
+    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveValue('My Agent')
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    await userEvent.click(screen.getByRole('button', { name: 'Edit work guide' }))
+    await userEvent.type(screen.getByRole('textbox', { name: 'Work guide' }), ' abandoned draft')
+    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Edit work guide' }))
+    expect(screen.getByRole('textbox', { name: 'Work guide' })).toHaveValue('First paragraph.\n\nSecond paragraph.')
   })
 
   it('waits for the runtime catalog before saying a runtime refuses ModelProvider mode', async () => {
@@ -367,8 +523,8 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
       workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
     }])
 
-    render(<AgentDetailPage />)
-    await userEvent.click(await screen.findByRole('tab', { name: 'Runtime' }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
     expect(await screen.findByRole('button', { name: 'Backend mode' })).toHaveTextContent('Rainver ModelProvider proxy')
     expect(screen.queryByText(/does not support a Rainver ModelProvider binding/)).toBeNull()
     expect(screen.queryByRole('alert')).toBeNull()
@@ -391,4 +547,471 @@ describe('AgentDetailPage — runtime profile Runtime select', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Runtime' }))
     expect(await screen.findByRole('option', { name: 'acp_kilo (not in runtime catalog)' })).toBeInTheDocument()
   })
+
+  it('drops an unsaved Host choice when the right to change the Profile is lost, so it does not return with that right', async () => {
+    const runtimes = CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }] }))
+    executionTargetsMock.mockResolvedValue({ targets: [
+      { host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+      { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+    ] })
+    // A version read that fails offers a read-only Retry, which rereads the access.
+    listVersionsMock.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
+    await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
+    expect(screen.getByRole('button', { name: 'Execution host' })).toHaveTextContent('Laptop')
+    const retry = async () => {
+      const banner = screen.getAllByRole('alert').find(node => /Version history could not be loaded/.test(node.textContent ?? ''))!
+      await userEvent.click(within(banner).getByRole('button', { name: 'Retry' }))
+    }
+    getMock.mockResolvedValue({ ...AGENT, can_manage: false, can_configure_runtime: false })
+    await retry()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Execution host' })).toBeDisabled())
+    getMock.mockResolvedValue(AGENT)
+    await retry()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Execution host' })).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Execution host' })).toHaveTextContent('Server Runtime')
+    expect(screen.getByRole('button', { name: 'Execution host' })).not.toHaveTextContent('Laptop')
+  })
+
+  for (const draft of ['complete', 'incomplete'] as const) {
+    it(`shows a viewer who just lost the right the saved, unbound target, not an unsaved ${draft} Host choice`, async () => {
+      const runtimes = CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }] }))
+      executionTargetsMock.mockResolvedValue({ targets: [
+        { host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+        // An incomplete choice: the Host has no installed copy of any runtime yet.
+        { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true,
+          runtimes: draft === 'complete' ? runtimes : runtimes.map(runtime => ({ ...runtime, installations: [] })) },
+      ] })
+      // The saved default Profile is bound to no Host.
+      listRuntimeProfilesMock.mockResolvedValue([{
+        id: 'p1', agent_id: 'a1', name: 'Unbound', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+        backend_mode: 'runtime_native', model: null, provider_binding: null,
+        enabled: true, is_default: true, execution_host_id: null, workspace_location_id: null,
+        workspace_mode: 'managed', runtime_installation: null,
+      }])
+      listVersionsMock.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }))
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
+      await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
+      expect(screen.getByRole('button', { name: 'Execution host' })).toHaveTextContent('Laptop')
+      getMock.mockResolvedValue({ ...AGENT, can_manage: false, can_configure_runtime: false })
+      const banner = screen.getAllByRole('alert').find(node => /Version history could not be loaded/.test(node.textContent ?? ''))!
+      await userEvent.click(within(banner).getByRole('button', { name: 'Retry' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Execution host' })).toBeDisabled())
+      // Read-only, and never the Host, folder or runtime just chosen without saving.
+      expect(screen.getByRole('button', { name: 'Execution host' })).not.toHaveTextContent('Laptop')
+      expect(document.body).not.toHaveTextContent('No copy installed')
+    })
+  }
+
+  it('drops an unsaved Host choice on an unbound Profile when a new definition version reseeds the form', async () => {
+    const runtimes = CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }] }))
+    executionTargetsMock.mockResolvedValue({ targets: [
+      { host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+      { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+    ] })
+    listRuntimeProfilesMock.mockResolvedValue([{
+      id: 'p1', agent_id: 'a1', name: 'Unbound', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+      backend_mode: 'runtime_native', model: null, provider_binding: null,
+      enabled: true, is_default: true, execution_host_id: null, workspace_location_id: null,
+      workspace_mode: 'managed', runtime_installation: null,
+    }])
+    listVersionsMock.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }))
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
+    await userEvent.click(await screen.findByRole('button', { name: 'Execution host' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
+    expect(screen.getByRole('button', { name: 'Execution host' })).toHaveTextContent('Laptop')
+    // Still allowed to change it; the definition moved on to a new version.
+    getMock.mockResolvedValue({ ...AGENT, current_version_id: 'v-next' })
+    const banner = screen.getAllByRole('alert').find(node => /Version history could not be loaded/.test(node.textContent ?? ''))!
+    await userEvent.click(within(banner).getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Execution host' })).not.toHaveTextContent('Laptop'))
+    expect(screen.getByRole('button', { name: 'Execution host' })).toBeEnabled()
+  })
+
+  it('mounts the Host picker once per reseed, already with the reseeded Profile\u2019s target', async () => {
+    const runtimes = CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }] }))
+    executionTargetsMock.mockResolvedValue({ targets: [
+      { host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+      { host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true, runtimes },
+    ] })
+    listRuntimeProfilesMock.mockResolvedValue([
+      {
+        id: 'p1', agent_id: 'a1', name: 'Server default', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+        backend_mode: 'runtime_native', model: null, provider_binding: null,
+        enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
+        workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
+      },
+      {
+        id: 'p2', agent_id: 'a1', name: 'Laptop', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+        backend_mode: 'runtime_native', model: null, provider_binding: null,
+        enabled: true, is_default: false, execution_host_id: 'host-laptop', workspace_location_id: null,
+        workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
+      },
+    ])
+    listVersionsMock.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }))
+    // Every mount of the picker reads the execution targets once.
+    const mounts = () => executionTargetsMock.mock.calls.length
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+    const host = () => screen.getByRole('button', { name: 'Execution host' })
+    render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+    await openAdvancedRuntime()
+    await waitFor(() => expect(host()).toHaveTextContent('Server Runtime · online'))
+    await settle()
+    const base = mounts()
+    const provisioningReads = serverRuntimeProvisioningMock.mock.calls.length
+
+    // Switching Profiles: one mount, and it is the Laptop Profile's from its
+    // first render (a mount with the previous Server target would read that
+    // Server Runtime's provisioning).
+    await userEvent.click(screen.getByRole('button', { name: 'Profile' }))
+    await userEvent.click(await screen.findByRole('option', { name: /Laptop · opencode/ }))
+    await waitFor(() => expect(host()).toHaveTextContent('Laptop · online'))
+    await settle()
+    expect(mounts()).toBe(base + 1)
+    expect(serverRuntimeProvisioningMock).toHaveBeenCalledTimes(provisioningReads)
+
+    await userEvent.click(screen.getByRole('button', { name: 'New profile' }))
+    await waitFor(() => expect(host()).toHaveTextContent('Server Runtime · online'))
+    await settle()
+    expect(mounts()).toBe(base + 2)
+
+    // A new definition version reseeds (and remounts) once.
+    getMock.mockResolvedValue({ ...AGENT, current_version_id: 'v-next' })
+    const retryVersions = () => within(screen.getAllByRole('alert').find(node => /Version history could not be loaded/.test(node.textContent ?? ''))!).getByRole('button', { name: 'Retry' })
+    await userEvent.click(retryVersions())
+    await waitFor(() => expect(mounts()).toBe(base + 3))
+    await settle()
+    expect(mounts()).toBe(base + 3)
+
+    // Losing the right reseeds (and remounts) once, to the saved target.
+    getMock.mockResolvedValue({ ...AGENT, current_version_id: 'v-next', can_manage: false, can_configure_runtime: false })
+    await userEvent.click(retryVersions())
+    await waitFor(() => expect(host()).toBeDisabled())
+    await settle()
+    expect(mounts()).toBe(base + 4)
+  })
+
+  describe('an install started by a Host picker that was replaced before it answered', () => {
+    const managed = [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }]
+    const serverTarget = {
+      host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true,
+      runtimes: CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: managed })),
+    }
+    // The Laptop reports Claude Code with no installed copy: choosing it offers Install.
+    const laptopTarget = (installations: Array<{ id: string; version: string; logged_in: boolean }>) => ({
+      host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, locations: [], managed_workspace_available: true,
+      runtimes: [{ runtime_key: 'claude_code', display_name: 'Claude Code', installations }],
+    })
+    // A: proxied OpenCode on the Server Runtime. B: native OpenCode, also there.
+    const PROFILE_A = {
+      id: 'p1', agent_id: 'a1', name: 'Proxied', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+      backend_mode: 'model_provider', model: { provider_id: 'prov-1', model: 'gpt-4o' },
+      provider_binding: { state: 'bound', provider_id: 'prov-1', model: 'gpt-4o' },
+      enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
+      workspace_mode: 'managed', runtime_installation: 'managed:1.0.0', updated_at: 't1',
+    }
+    const PROFILE_B = {
+      ...PROFILE_A, id: 'p2', name: 'Native', backend_mode: 'runtime_native', model: null, provider_binding: null, is_default: false,
+    }
+    const host = () => screen.getByRole('button', { name: 'Execution host' })
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+    const retryVersions = async () => {
+      const banner = screen.getAllByRole('alert').find(node => /Version history could not be loaded/.test(node.textContent ?? ''))!
+      await userEvent.click(within(banner).getByRole('button', { name: 'Retry' }))
+    }
+    const chooseProfile = async (name: RegExp) => {
+      await userEvent.click(screen.getByRole('button', { name: 'Profile' }))
+      await userEvent.click(await screen.findByRole('option', { name }))
+    }
+
+    beforeEach(() => {
+      installRuntimeMock.mockReset()
+      listRuntimeProfilesMock.mockResolvedValue([PROFILE_A, PROFILE_B])
+      executionTargetsMock.mockResolvedValue({ targets: [serverTarget, laptopTarget([])] })
+      // A failed version read offers the read-only Retry that rereads access.
+      listVersionsMock.mockRejectedValue(Object.assign(new Error('unavailable'), { status: 503 }))
+    })
+
+    /** Profile A, an unsaved Laptop choice, and an Install of Claude Code there that has not answered. */
+    async function startInstall() {
+      let answer: ((value: unknown) => void) | null = null
+      installRuntimeMock.mockReturnValue(new Promise(resolve => { answer = resolve }))
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      await waitFor(() => expect(host()).toHaveTextContent('Server Runtime · online'))
+      await userEvent.click(host())
+      await userEvent.click(await screen.findByRole('option', { name: 'Laptop · online' }))
+      await userEvent.click(await screen.findByRole('button', { name: 'Install' }))
+      await waitFor(() => expect(installRuntimeMock).toHaveBeenCalledWith('host-laptop', 'claude_code'))
+      return () => answer!({ host_id: 'host-laptop', runtime_key: 'claude_code', ok: true, error: null, installation: 'native:1' })
+    }
+
+    /** The reseeded Profile's own saved target, runtime and backend, untouched, and what Save sends. */
+    async function expectSavedTarget(profile: { id: string; backend_mode: string }) {
+      expect(host()).toHaveTextContent('Server Runtime')
+      expect(host()).not.toHaveTextContent('Laptop')
+      expect(screen.getByRole('button', { name: 'Runtime' })).toHaveTextContent('OpenCode')
+      expect(screen.getByRole('button', { name: 'Backend mode' })).toHaveTextContent(
+        profile.backend_mode === 'model_provider' ? 'Rainver ModelProvider proxy' : /native/i,
+      )
+      expect(screen.queryByText(/switched back to runtime-native mode/i)).toBeNull()
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', profile.id, expect.objectContaining({
+        runtime_key: 'opencode', backend_mode: profile.backend_mode, execution_host_id: 'host-server',
+        workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
+      }), undefined, expect.anything()))
+    }
+
+    const reseeds = [
+      { name: 'Profile A → B', reseed: async () => { await chooseProfile(/Native · opencode/) }, profile: PROFILE_B },
+      { name: 'Profile A → B → A', reseed: async () => {
+        await chooseProfile(/Native · opencode/)
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Backend mode' })).not.toHaveTextContent('ModelProvider'))
+        await chooseProfile(/Proxied · default/)
+      }, profile: PROFILE_A },
+      { name: 'the right lost, then regained', reseed: async () => {
+        getMock.mockResolvedValue({ ...AGENT, can_manage: false, can_configure_runtime: false })
+        await retryVersions()
+        await waitFor(() => expect(host()).toBeDisabled())
+        getMock.mockResolvedValue(AGENT)
+        await retryVersions()
+        await waitFor(() => expect(host()).toBeEnabled())
+      }, profile: PROFILE_A },
+    ]
+
+    for (const { name, reseed, profile } of reseeds) {
+      it(`answering after ${name} neither rereads nor selects, and leaves the current target, runtime and provider`, async () => {
+        const answer = await startInstall()
+        await reseed()
+        await waitFor(() => expect(host()).toHaveTextContent('Server Runtime'))
+        await settle()
+        const reads = executionTargetsMock.mock.calls.length
+        answer()
+        await settle()
+        expect(executionTargetsMock).toHaveBeenCalledTimes(reads)
+        await expectSavedTarget(profile)
+      })
+
+      it(`a reread that answers after ${name} selects nothing`, async () => {
+        const answer = await startInstall()
+        // The install answers while that picker is live; its reread does not yet.
+        let reread: ((value: unknown) => void) | null = null
+        executionTargetsMock.mockReturnValueOnce(new Promise(resolve => { reread = resolve }))
+        const reads = executionTargetsMock.mock.calls.length
+        answer()
+        await waitFor(() => expect(executionTargetsMock).toHaveBeenCalledTimes(reads + 1))
+        await reseed()
+        await waitFor(() => expect(host()).toHaveTextContent('Server Runtime'))
+        reread!({ targets: [serverTarget, laptopTarget([{ id: 'native:1', version: '2.0.0', logged_in: true }])] })
+        await settle()
+        await expectSavedTarget(profile)
+      })
+    }
+
+    it('a live picker rereads and selects what it installed', async () => {
+      const answer = await startInstall()
+      const reads = executionTargetsMock.mock.calls.length
+      executionTargetsMock.mockResolvedValue({ targets: [serverTarget, laptopTarget([{ id: 'native:1', version: '2.0.0', logged_in: true }])] })
+      answer()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Runtime installation' })).toHaveTextContent('native:1'))
+      expect(executionTargetsMock).toHaveBeenCalledTimes(reads + 1)
+      expect(host()).toHaveTextContent('Laptop')
+      expect(screen.getByRole('button', { name: 'Runtime' })).toHaveTextContent('Claude Code')
+      await userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
+        runtime_key: 'claude_code', backend_mode: 'runtime_native', execution_host_id: 'host-laptop', runtime_installation: 'native:1',
+      }), undefined, expect.anything()))
+    })
+  })
+
+  describe('an install whose receipt or reread answers after a newer choice in the same Host picker', () => {
+    const managed = [{ id: 'managed:1.0.0', version: '1.0.0', logged_in: true }]
+    const serverTarget = {
+      host_id: 'host-server', host_name: 'Server Runtime', host_kind: 'server', host_online: true, locations: [], managed_workspace_available: true,
+      runtimes: CATALOG.map(runtime => ({ runtime_key: runtime.runtime_key, display_name: runtime.display_name, installations: managed })),
+    }
+    // The Laptop has OpenCode but no Claude Code copy, and one Project Folder.
+    const laptopTarget = (claudeCode: Array<{ id: string; version: string; logged_in: boolean }>) => ({
+      host_id: 'host-laptop', host_name: 'Laptop', host_kind: 'remote', host_online: true, managed_workspace_available: true,
+      locations: [{ id: 'loc-1', project_folder_id: 'folder-1', folder_name: 'Repo', display_path: '/repo', execution_ready: true }],
+      runtimes: [
+        { runtime_key: 'claude_code', display_name: 'Claude Code', installations: claudeCode },
+        { runtime_key: 'opencode', display_name: 'OpenCode', installations: [{ id: 'native-oc:1', version: '1.0.0', logged_in: true }] },
+      ],
+    })
+    const PROFILE = {
+      id: 'p1', agent_id: 'a1', name: 'Native', runtime_key: 'opencode', runtime_config_json: {}, runtime_policy_json: {},
+      backend_mode: 'runtime_native', model: null, provider_binding: null,
+      enabled: true, is_default: true, execution_host_id: 'host-server', workspace_location_id: null,
+      workspace_mode: 'managed', runtime_installation: 'managed:1.0.0', updated_at: 't1',
+    }
+    const host = () => screen.getByRole('button', { name: 'Execution host' })
+    const runtime = () => screen.getByRole('button', { name: 'Runtime' })
+    const folder = () => screen.getByRole('button', { name: 'Default Folder (optional)' })
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+    const choose = async (select: string, option: string) => {
+      await waitFor(() => expect(screen.getByRole('button', { name: select })).toBeEnabled())
+      await userEvent.click(screen.getByRole('button', { name: select }))
+      await userEvent.click(await screen.findByRole('option', { name: option }))
+    }
+    const save = () => userEvent.click(screen.getByRole('button', { name: 'Save runtime profile' }))
+
+    beforeEach(() => {
+      installRuntimeMock.mockReset()
+      listRuntimeProfilesMock.mockResolvedValue([PROFILE])
+      executionTargetsMock.mockResolvedValue({ targets: [serverTarget, laptopTarget([])] })
+    })
+
+    /** The Laptop chosen, and an Install of Claude Code there that has not answered. */
+    async function startInstall() {
+      let answer: ((value: unknown) => void) | null = null
+      installRuntimeMock.mockReturnValue(new Promise(resolve => { answer = resolve }))
+      render(<MemoryRouter><AgentDetailPage /></MemoryRouter>)
+      await openAdvancedRuntime()
+      await waitFor(() => expect(host()).toHaveTextContent('Server Runtime · online'))
+      await choose('Execution host', 'Laptop · online')
+      expect(runtime()).toHaveTextContent('Claude Code')
+      expect(folder()).toHaveTextContent('No default Folder')
+      await userEvent.click(await screen.findByRole('button', { name: 'Install' }))
+      await waitFor(() => expect(installRuntimeMock).toHaveBeenCalledWith('host-laptop', 'claude_code'))
+      return () => answer!({ host_id: 'host-laptop', runtime_key: 'claude_code', ok: true, error: null, installation: 'native:1' })
+    }
+
+    /** Runtime → OpenCode on the Laptop, then the proxied backend, which Claude Code would reset. */
+    async function chooseProxiedOpenCode() {
+      await choose('Runtime', 'OpenCode')
+      await choose('Backend mode', 'Rainver ModelProvider proxy')
+    }
+    async function expectProxiedOpenCode() {
+      expect(host()).toHaveTextContent('Laptop')
+      expect(runtime()).toHaveTextContent('OpenCode')
+      expect(screen.getByRole('button', { name: 'Runtime installation' })).toHaveTextContent('native-oc:1')
+      expect(screen.getByRole('button', { name: 'Backend mode' })).toHaveTextContent('Rainver ModelProvider proxy')
+      expect(screen.queryByText(/switched back to runtime-native mode/i)).toBeNull()
+    }
+    async function chooseFolder() { await choose('Default Folder (optional)', 'Use a Project Folder by default') }
+    async function expectFolder() {
+      expect(folder()).toHaveTextContent('Use a Project Folder by default')
+      expect(screen.getByRole('button', { name: 'Execution Location' })).toHaveTextContent('Repo')
+      expect(runtime()).toHaveTextContent('Claude Code')
+      // Nothing was selected for this Folder: there is no Claude Code copy bound to it yet.
+      await save()
+      await settle()
+      expect(updateRuntimeProfileMock).not.toHaveBeenCalled()
+    }
+    /** Away and back to Claude Code: the same runtime again, but a newer choice than the one the Install saw. */
+    async function chooseRuntimeBack() {
+      await choose('Runtime', 'OpenCode')
+      await choose('Runtime', 'Claude Code')
+    }
+    async function expectNothingSelected() {
+      expect(host()).toHaveTextContent('Laptop')
+      expect(runtime()).toHaveTextContent('Claude Code')
+      await save()
+      await settle()
+      expect(updateRuntimeProfileMock).not.toHaveBeenCalled()
+    }
+
+    const choices = [
+      { name: 'a Runtime change', choose: chooseProxiedOpenCode, expect: expectProxiedOpenCode },
+      { name: 'a workspace mode change', choose: chooseFolder, expect: expectFolder },
+      { name: 'a Runtime change and back to the original', choose: chooseRuntimeBack, expect: expectNothingSelected },
+    ]
+
+    it('a receipt after a Host change leaves the newly chosen Host', async () => {
+      const answer = await startInstall()
+      await choose('Execution host', 'Server Runtime · online')
+      answer()
+      await settle()
+      // The Server Runtime's first runtime is chosen with it; the Laptop's new copy is not.
+      expect(host()).toHaveTextContent('Server Runtime')
+      expect(runtime()).toHaveTextContent('Claude Code')
+      await save()
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
+        runtime_key: 'claude_code', execution_host_id: 'host-server', workspace_mode: 'managed', runtime_installation: 'managed:1.0.0',
+      }), undefined, expect.anything()))
+    })
+
+    it('a receipt after a Host change and back to the original Host selects nothing', async () => {
+      const answer = await startInstall()
+      await choose('Execution host', 'Server Runtime · online')
+      await choose('Execution host', 'Laptop · online')
+      answer()
+      await settle()
+      await expectNothingSelected()
+    })
+
+    for (const choice of choices) {
+      it(`a receipt after ${choice.name} selects nothing and keeps the newer choice`, async () => {
+        const answer = await startInstall()
+        await choice.choose()
+        answer()
+        await settle()
+        await choice.expect()
+      })
+
+      it(`a reread that answers after ${choice.name} selects nothing and keeps the newer choice`, async () => {
+        const answer = await startInstall()
+        let reread: ((value: unknown) => void) | null = null
+        executionTargetsMock.mockReturnValueOnce(new Promise(resolve => { reread = resolve }))
+        const reads = executionTargetsMock.mock.calls.length
+        answer()
+        await waitFor(() => expect(executionTargetsMock).toHaveBeenCalledTimes(reads + 1))
+        await choice.choose()
+        reread!({ targets: [serverTarget, laptopTarget([{ id: 'native:1', version: '2.0.0', logged_in: true }])] })
+        await settle()
+        await choice.expect()
+      })
+    }
+
+    // The refreshed list now has the copy, but nothing bound it: it must not look chosen.
+    const awayAndBack = [
+      { name: 'a Host change and back', choose: async () => { await choose('Execution host', 'Server Runtime · online'); await choose('Execution host', 'Laptop · online') } },
+      { name: 'a Runtime change and back', choose: chooseRuntimeBack },
+    ]
+    for (const choice of awayAndBack) {
+      it(`after ${choice.name}, the refreshed copy is listed unselected and saves once chosen`, async () => {
+        const answer = await startInstall()
+        await choice.choose()
+        executionTargetsMock.mockResolvedValue({ targets: [serverTarget, laptopTarget([{ id: 'native:1', version: '2.0.0', logged_in: true }])] })
+        answer()
+        const installation = await screen.findByRole('button', { name: 'Runtime installation' })
+        expect(installation).toHaveTextContent('Choose an installation')
+        expect(installation).not.toHaveTextContent('native:1')
+        await save()
+        await settle()
+        expect(updateRuntimeProfileMock).not.toHaveBeenCalled()
+        await choose('Runtime installation', 'native:1 · 2.0.0 · logged in')
+        expect(installation).toHaveTextContent('native:1')
+        await save()
+        await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
+          runtime_key: 'claude_code', execution_host_id: 'host-laptop', workspace_mode: 'managed', runtime_installation: 'native:1',
+        }), undefined, expect.anything()))
+      })
+    }
+
+    it('without a newer choice the installed copy is still selected', async () => {
+      const answer = await startInstall()
+      executionTargetsMock.mockResolvedValue({ targets: [serverTarget, laptopTarget([{ id: 'native:1', version: '2.0.0', logged_in: true }])] })
+      answer()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Runtime installation' })).toHaveTextContent('native:1'))
+      await save()
+      await waitFor(() => expect(updateRuntimeProfileMock).toHaveBeenCalledWith('a1', 'p1', expect.objectContaining({
+        runtime_key: 'claude_code', execution_host_id: 'host-laptop', workspace_mode: 'managed', runtime_installation: 'native:1',
+      }), undefined, expect.anything()))
+    })
+  })
 })
+
+/** A 409 as the operation core sends it: `metadata.code` names a moved basis; without it, a rule. */
+function refusal(message: string, code?: string) {
+  return Object.assign(new Error(message), { status: 409, code: 'operation_conflict', payload: { error: { code: 'operation_conflict', message, metadata: code ? { code } : {} } } })
+}
+function basisChanged(message: string) {
+  return refusal(message, 'agent_write_basis_changed')
+}

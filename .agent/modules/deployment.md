@@ -5,6 +5,12 @@
 Define the privileged operator deployment boundary without giving the app or an agent
 runtime access to Docker or deployment execution.
 
+The Update panel keeps polling briefly after an observed job finishes. This
+covers the next regular deployer heartbeat if the immediate post-job heartbeat
+fails, so the panel can display the new build. Older reads do not overwrite
+newer status or show delayed errors. Action feedback is scoped to the open
+panel and current session.
+
 ## Current Architecture
 
 ```text
@@ -180,7 +186,7 @@ automation, job, or scheduler path can create one.
 **Internal routes**, internal token only: `POST /internal/deployment/heartbeat`
 records the observation and hands back the queued job (claiming it exactly once),
 `POST /internal/deployment/jobs/:id/events` appends one stage transition, and
-`GET /internal/deployment/drain` reports how many Runs are running. The deployer
+`GET /internal/deployment/drain` counts Runs in `running` or `cancelling`. The deployer
 cannot create a job through any of them.
 
 Two fields on that channel carry identity rather than content. A heartbeat names
@@ -190,6 +196,9 @@ claimed. A stage report names itself (`event_id`, kept across the deployer's
 retries), and `(job_id, event_id)` is unique: a report whose response was lost is
 retried, and without it the append-only audit would grow a duplicate — or refuse a
 retried terminal report because its own first attempt had already ended the job.
+Stage writes serialize on the job row before looking up the event ID. Job details
+read the job and its events in one snapshot, and the status response reads both
+active and last terminal job from the same snapshot.
 
 **Stages** reported by the deployer, in order: `pull`, `drain`, `migrate`,
 `recreate`, `health` — plus `remote_check` for a `check_update` job. Each one but

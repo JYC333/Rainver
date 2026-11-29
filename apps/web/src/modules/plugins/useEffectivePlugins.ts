@@ -129,12 +129,12 @@ registerInMemoryResidue(() => {
  *   const { isEnabled, isVisible, loading } = useEffectivePlugins()
  *   const showDiary = isEnabled('diary')
  */
-export function useEffectivePlugins(): UseEffectivePluginsResult {
+export function useEffectivePlugins(observe = true): UseEffectivePluginsResult {
   const {userId,activeSpaceId,preferredSpaceId}=useSpace()
   const space=activeSpaceId??preferredSpaceId??null
   const key=`${userId}:${space}`
   const scope=useMemo(()=>scopeFor(key,space),[key,space])
-  const listen=useCallback((listener:()=>void)=>subscribe(scope,listener),[scope])
+  const listen=useCallback((listener:()=>void)=>observe ? subscribe(scope,listener) : () => {},[scope,observe])
   const state=useSyncExternalStore(listen,()=>scope.state)
   const refresh=useCallback(()=>{void read(scope,true)},[scope])
   const visiblePlugins=state.plugins

@@ -259,8 +259,9 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(screen.getByRole('button', { name: 'Save default for future Agents' })).toBeEnabled()
   })
 
-  it('applies the MiniMax preset to the add form', async () => {
+  it('uses the MiniMax preset without requiring model overrides', async () => {
     listMock.mockResolvedValue([])
+    createFromPresetMock.mockResolvedValue({ provider: { ...provider, provider_type: 'minimax' } })
     render(<ModelProvidersPage />)
     await screen.findByText(EMPTY)
     fireEvent.click(screen.getByRole('button', { name: /add chat provider/i }))
@@ -270,10 +271,12 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(screen.getAllByDisplayValue('MiniMax').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByDisplayValue('https://api.minimaxi.com/anthropic')).toHaveLength(2)
     expect(screen.getByDisplayValue('https://api.minimaxi.com/v1')).toBeInTheDocument()
-    expect(screen.getByDisplayValue('MiniMax-M3')).toBeInTheDocument()
-    expect(screen.getByDisplayValue(
-      'MiniMax-M3, MiniMax-M2.7, MiniMax-M2.7-highspeed, MiniMax-M2.5, MiniMax-M2.5-highspeed, MiniMax-M2.1, MiniMax-M2.1-highspeed, MiniMax-M2',
-    )).toBeInTheDocument()
+    expect(screen.getByText(/MiniMax models are loaded when selecting a model/)).toBeVisible()
+    fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'minimax-fixture-key' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }))
+    await waitFor(() => expect(createFromPresetMock).toHaveBeenCalledWith(expect.objectContaining({
+      preset_id: 'minimax', default_model: undefined, available_models: undefined,
+    })))
   })
 
   it('opens embedding provider setup with the Cohere preset', async () => {

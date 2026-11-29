@@ -1,4 +1,4 @@
-import {assertDirectSettingsActor} from '../systemActions/operations/actor.js';
+import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import {SESSION_OPERATION_SCHEMAS,SESSION_QUERY_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
@@ -38,15 +38,18 @@ export function sessionOperationRegistrations(definitions:ReadonlyMap<string,Reg
    return {authority:`session:${i.session_id}`,targets:{session_id:i.session_id},resourceType:'session',resourceId:i.session_id!};
   },
   async authorize(db,raw,a){const i=raw as Input,p=person(a);
-   if(id==='conversation.execution.initialize')await assertDirectSettingsActor(db,a);
+   if(id==='conversation.execution.initialize')await assertDirectInstructionActor(db,a);
    if(a.principal.kind==='agent'){
     const run=(await db.query<{session_id:string|null}>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`,[a.run_id,a.space_id])).rows[0];
     if(!run?.session_id || run.session_id!==i.session_id || a.effective_origin!=='manual')throw hidden();
    }
-   if(id==='session.create'){await lockPlacement(db,a,i.project_id);return;}
+   if(id==='session.create'){
+    if(i.metadata&&Object.hasOwn(i.metadata,'wechat_personal'))throw new OperationError('operation_invalid_input',422);
+    await lockPlacement(db,a,i.project_id);return;
+   }
    if(id==='conversation.execution.initialize'||id==='conversation.execution.attachment.mutate'||id==='conversation.execution.preflight'){
     // Room conversations are reached through their Room audience; direct ones are the person's own.
-    if(!await new PgConversationExecutionContextRepository(db as never).getVisibleSession(p,i.session_id!))throw hidden();return;
+    if(!await new PgConversationExecutionContextRepository(db as never).getVisibleSession(p,i.session_id!,{excludeWechatPersonal:true}))throw hidden();return;
    }
    if(!await new PgSessionRepository(db as never).getSession(a.space_id,p.userId,i.session_id!))throw hidden();
   },

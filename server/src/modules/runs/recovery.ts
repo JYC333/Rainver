@@ -20,7 +20,12 @@ interface RecoveryDependencies {
 export class RunRecoveryService {
   private readonly discussions?: RecoveryDependencies["discussions"];
   private readonly experiments?: RecoveryDependencies["experiments"];
+  private cancellationCursor: RecoveryCursor | null = null;
+  private orphanCursor: RecoveryCursor | null = null;
+  private taskCursor: RecoveryCursor | null = null;
+  private waitingReplyCursor: RecoveryCursor | null = null;
   private chatCursor: RecoveryCursor | null = null;
+  private settlementCursor: RecoveryCursor | null = null;
   private experimentCursor: RecoveryCursor | null = null;
 
   constructor(private readonly config: ServerConfig, private readonly runs = PgRunRepository.fromConfig(config), deps: RecoveryDependencies = {}) {
@@ -40,7 +45,10 @@ export class RunRecoveryService {
     const materializer = RunMaterializationService.fromConfig(this.config);
     const steps: Array<[string, () => Promise<void>]> = [
       ["cancellation_intent", async () => {
-        for (const run of await this.runs.listCancellingAgentRuns()) {
+        const limit = 100;
+        const pending = await this.runs.listCancellingAgentRuns(limit, this.cancellationCursor);
+        this.cancellationCursor = nextRecoveryCursor(pending, limit);
+        for (const run of pending) {
           await isolated(log, `cancellation of Run ${run.id}`, () => jobs.ensureRunCancellationJob(run.space_id, run.id));
         }
       }],
@@ -49,7 +57,10 @@ export class RunRecoveryService {
         if (recovered) log?.warn(`[runs] recovered ${recovered} stale preparation(s)`);
       }],
       ["orphaned_finalization", async () => {
-        for (const item of await this.runs.listOrphanedRunIds()) {
+        const limit = 100;
+        const pending = await this.runs.listOrphanedRunIds(limit, this.orphanCursor);
+        this.orphanCursor = nextRecoveryCursor(pending, limit);
+        for (const item of pending) {
           await isolated(log, `orphaned Run ${item.id} finalization`, async () => {
             const run = await this.runs.getRun(item.space_id, item.id);
             if (run) await materializer.finalizeRun(run);
@@ -59,11 +70,16 @@ export class RunRecoveryService {
       ["chat_completion", async () => {
         this.chatCursor = await reconcileTerminalChatRuns(this.config, this.runs, log, materializer, {}, this.chatCursor);
       }],
+      ["waiting_room_reply", async () => {
+        this.waitingReplyCursor = await reconcileWaitingRoomChatReplies(this.config, this.runs, log, {}, this.waitingReplyCursor);
+      }],
       ["room_discussion_advance", async () => {
         await this.discussions?.recoverUnadvancedWaves((groupId, error) => log?.warn(
           `[runs] Room wave ${groupId} recovery failed: ${error instanceof Error ? error.message : String(error)}`));
       }],
-      ["task_finalization", () => reconcileUnfinalizedTaskRuns(this.config, this.runs, log, materializer)],
+      ["task_finalization", async () => {
+        this.taskCursor = await reconcileUnfinalizedTaskRuns(this.config, this.runs, log, materializer, this.taskCursor);
+      }],
       ["experiment_finalization", async () => {
         if (!this.experiments) return;
         const limit = 100;
@@ -78,7 +94,9 @@ export class RunRecoveryService {
           }
         });
       }],
-      ["settlement", () => resumeUnsettledRuns(this.config, this.runs, log, materializer)],
+      ["settlement", async () => {
+        this.settlementCursor = await resumeUnsettledRuns(this.config, this.runs, log, materializer, this.settlementCursor);
+      }],
     ];
     for (const [name, step] of steps) await isolated(log, `recovery step ${name}`, step);
   }
@@ -134,7 +152,18 @@ export async function reconcileTerminalChatRuns(
       );
     }
   }
-  const waitingForReview = await runs.listWaitingRoomChatRunsAwaitingReply();
+  return nextRecoveryCursor(pending, limit);
+}
+
+export async function reconcileWaitingRoomChatReplies(
+  config: ServerConfig,
+  runs: PgRunRepository,
+  log?: RecoveryLogger,
+  finalizerDeps: ChatTurnFinalizerDeps = {},
+  after: RecoveryCursor | null = null,
+): Promise<RecoveryCursor | null> {
+  const limit = 100;
+  const waitingForReview = await runs.listWaitingRoomChatRunsAwaitingReply(limit, after);
   for (const item of waitingForReview) {
     try {
       const run = await runs.getRun(item.space_id, item.id);
@@ -148,7 +177,7 @@ export async function reconcileTerminalChatRuns(
       );
     }
   }
-  return nextRecoveryCursor(pending, limit);
+  return nextRecoveryCursor(waitingForReview, limit);
 }
 
 /**
@@ -164,8 +193,11 @@ export async function reconcileUnfinalizedTaskRuns(
   log?: RecoveryLogger,
   materializer: Pick<RunMaterializationService, "finalizeRun"> =
     RunMaterializationService.fromConfig(config),
-): Promise<void> {
-  for (const item of await runs.listTaskRunsAwaitingFinalization()) {
+  after: RecoveryCursor | null = null,
+): Promise<RecoveryCursor | null> {
+  const limit = 100;
+  const pending = await runs.listTaskRunsAwaitingFinalization(limit, after);
+  for (const item of pending) {
     try {
       const run = await runs.getRun(item.space_id, item.id);
       if (!run) continue;
@@ -182,6 +214,7 @@ export async function reconcileUnfinalizedTaskRuns(
       );
     }
   }
+  return nextRecoveryCursor(pending, limit);
 }
 
 /**
@@ -196,8 +229,11 @@ export async function resumeUnsettledRuns(
   log?: RecoveryLogger,
   materializer: Pick<RunMaterializationService, "finalizeRun"> =
     RunMaterializationService.fromConfig(config),
-): Promise<void> {
-  for (const item of await runs.listUnsettledFinalizations()) {
+  after: RecoveryCursor | null = null,
+): Promise<RecoveryCursor | null> {
+  const limit = 50;
+  const pending = await runs.listUnsettledFinalizations(limit, after);
+  for (const item of pending) {
     try {
       const run = await runs.getRun(item.space_id, item.run_id);
       if (!run) continue;
@@ -208,4 +244,5 @@ export async function resumeUnsettledRuns(
       log?.warn(`[runs] Run ${item.run_id} recovery failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  return nextRecoveryCursor(pending, limit);
 }

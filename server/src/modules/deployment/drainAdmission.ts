@@ -1,6 +1,7 @@
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { DeploymentService } from "./service.js";
+import type { Queryable } from "../routeUtils/common.js";
+import { DeploymentRepository } from "./repository.js";
 
 /**
  * The soft drain (ADR 0020 §4).
@@ -46,7 +47,7 @@ export const UNATTENDED_RUN_JOB_TYPES: readonly string[] = [
 ];
 
 /** True while an `update` job is queued or draining. */
-export async function instanceUpdatePending(config: ServerConfig): Promise<boolean> {
+export async function instanceUpdatePending(config: ServerConfig, db?: Queryable): Promise<boolean> {
   if (!config.databaseUrl) return false;
-  return new DeploymentService(getDbPool(config.databaseUrl), config.rainverEnv).updatePending();
+  return new DeploymentRepository(db ?? getDbPool(config.databaseUrl)).updatePending();
 }

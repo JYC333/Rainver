@@ -41,9 +41,11 @@ described below; the Work Skill is never registered as one.
 ### Builtin package source
 
 `skills/builtinPackages.ts` owns the server-shipped package catalog and startup
-sync. The catalog is intentionally empty (D9); the only sample package lives in
-`server/test/support/builtinSkillFixture.ts`, with no product instructions.
-Packages come from code-owned file bytes and an explicit key/release version.
+sync. It ships one product package, `phd-opportunity-discovery`
+(`skills/builtin/phdOpportunityDiscovery.ts`), a Role system Skill described
+below; the test sample stays in `server/test/support/builtinSkillFixture.ts`.
+Packages come from code-owned file bytes and an explicit key/release version,
+one current release per key.
 `skill_sources.source_type = 'builtin'` is the existing schema's source-kind
 column; no additional `kind` column, table or migration is needed.
 
@@ -77,6 +79,46 @@ the normal scope binding/enable/disable proposal flow. Only an accepted
 `runtime_skill_binding_update` proposal enables it; Runtime Context then uses
 the unchanged original-package selection, authorization and Delivery path.
 Upgrading a shipped version never enables it or repins an existing binding.
+A Role system Skill (below) is the exception: it is Role-internal, so this
+binding flow refuses to enable it and ignores its existing bindings.
+
+### Role system Skills
+
+A builtin Skill can opt into general autonomous use with `autonomous: true`,
+or limit autonomous use to catalog Role keys in `agent_roles`. A Role can
+provide initial keys in `context_policy.system_resources.skills`, and the
+Agent's authorized configurer can add or remove the keys. The Run resolves
+the current shipped release of each key in its pinned AgentVersion. The
+Space's package row must be reviewed and pass the original-byte integrity
+read. This delivery creates no binding or proposal and requires no explicit
+selection. Imported packages continue to use reviewed library bindings.
+
+A package with a nonempty Role allowlist is **Role-internal** (`roleInternalSkillKeys`: every key whose
+catalog entry lists `agent_roles`), and every stored release of its key — the
+current one and earlier rows kept for provenance — is closed to explicit use:
+a binding proposal to enable it, and the apply of one filed earlier, answer
+422 `role_internal_skill` (disabling stays possible); the binding resolver
+(`resolveSkillBindingsForScopes`) ignores any existing binding of it, so the
+`/` and `@` selector, turn admission and selected-Skill delivery
+(`loadSelectedSkills`) never reach it; explicit message admission refuses it
+with `role_internal_skill`; and the library detail marks it `role_internal`,
+so the panel explains it instead of offering scope controls. Ordinary builtin
+and imported packages keep the binding path unchanged. A key that stops being
+Role-internal must stay listed with `agent_roles` while rows of its Role
+releases remain. The planned item is a required `role_system_skill` delegated
+instruction sent on every turn, so Hosts materialize its original files in
+`Delivery.skill_packages` exactly like a selection. It rides beside the person's
+explicit selections, never in their place: a message keeps its limit of four
+selections, a Role declares at most four system Skills, and Delivery carries up
+to eight packages; a package that is also selected explicitly is sent once, as
+the selection. The Gateway's preview-release and Delivery gates both re-resolve
+it under lock (`authorizeRoleSystemResource`) and refuse a changed instruction,
+version, file payload or provenance. A plugin Role's Agent also needs that
+plugin's companion admission at acquisition and at both gates (see Runtime
+Context). Like an Agent's own instruction it is withheld from an isolated
+cross-Project use. It grants no Tool, network or credential
+authority. No one, a Space admin included, can enable it through the library:
+the Role path is its only route to a Run.
 
 ### Open Skill
 
@@ -352,7 +394,8 @@ shape is a separate research-layer plan, not decided by this cleanup.
 ## Ownership and limits
 
 - `skills`: safe imports, builtin source seeding, original files, risk scan,
-  overlays, review and bindings.
+  overlays, review and bindings; Role admission lists for builtin packages.
+- `dataPacks`: read-only system reference data (see Runtime Context).
 - `runtimeContext`: selection acquisition, planning, authorization and Delivery.
 - Host adapters: materialization of authorized original files.
 - `systemActions`: callable registry and permission-enforced dispatch.

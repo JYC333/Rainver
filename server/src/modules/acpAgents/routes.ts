@@ -74,7 +74,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!(await resolveIdentity(context, request, reply))) return reply;
     try {
       const agents = service();
-      const items = await Promise.all((await agents.listEnabled()).map(async (agent) => agentOut(agent, await agents.installedOn(agent.id))));
+      const enabled = await agents.listEnabled();
+      const hosts = await agents.installationHosts(enabled.map(agent => acpAgentRuntimeKey(agent.id)));
+      const items = enabled.map(agent => agentOut(agent, hosts.get(acpAgentRuntimeKey(agent.id))));
       return reply.send({ items });
     } catch (error) {
       return sendError(reply, error);

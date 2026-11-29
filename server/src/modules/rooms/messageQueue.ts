@@ -1,10 +1,11 @@
-import { randomUUID } from "node:crypto";
 import type { QueuedRoomMessage } from "@rainver/protocol";
+import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { isConversationTurnInProgressError } from "../sessions/conversationRuntimeSessionRepository.js";
 import type { AgentGroupMessageRecipientSegment } from "../agentGroups/service.js";
+import { externalConversation } from "./externalConversation.js";
 import { PgRoomRepository } from "./repository.js";
 import { RoomService, type RoomIdentity } from "./service.js";
 
@@ -45,6 +46,7 @@ interface QueuedSendRequest {
   focus_refs: Array<{ type: "task"; id: string }> | null;
   backends: Array<{ agent_id: string; runtime_profile_id: string; session_config?: unknown[] }>;
   discussion_id?: string | null;
+  external_input?: true;
 }
 
 export const ROOM_QUEUED_MESSAGE_RELEASE_JOB = "room_queued_message_release";
@@ -57,12 +59,11 @@ export async function enqueueRoomMessage(
   db: Queryable,
   input: { spaceId: string; roomId: string; sessionId: string; userId: string; content: string; request: QueuedSendRequest },
 ): Promise<QueuedRoomMessage> {
-  const now = new Date().toISOString();
   const result = await db.query<QueuedRow>(
     `INSERT INTO room_queued_messages (id, space_id, room_id, session_id, user_id, content, request_json, status, created_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,'queued',$8,$8)
+     SELECT $1,$2,$3,$4,$5,$6,$7::jsonb,'queued',stamp,stamp FROM (SELECT clock_timestamp() AS stamp) clock
      RETURNING ${COLUMNS}`,
-    [randomUUID(), input.spaceId, input.roomId, input.sessionId, input.userId, input.content, JSON.stringify(input.request), now],
+    [randomUUID(), input.spaceId, input.roomId, input.sessionId, input.userId, input.content, JSON.stringify(input.request)],
   );
   await new PgJobQueueRepository(db).enqueue({
     job_type: ROOM_QUEUED_MESSAGE_RELEASE_JOB,
@@ -72,6 +73,15 @@ export async function enqueueRoomMessage(
     scheduled_at: new Date(Date.now() + RELEASE_JOB_DELAY_MS),
   });
   return queuedOut(result.rows[0]!);
+}
+
+/** Withdraw external inputs that have not reached the Room transcript. */
+export async function withdrawQueuedExternalInputs(db: Queryable, userId: string, ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  await db.query(
+    `UPDATE room_queued_messages SET status='withdrawn', updated_at=now()
+       WHERE id=ANY($1::varchar[]) AND user_id=$2 AND status='queued'`, [ids, userId],
+  );
 }
 
 /** Serializes a conversation's queue with its discussion's advances and with sends that may queue. */
@@ -174,23 +184,32 @@ export class RoomMessageQueue {
 
   private async post(client: Queryable, queued: QueuedRow): Promise<string> {
     const request = queued.request_json as QueuedSendRequest;
+    if (request.external_input) {
+      const actor = await client.query(
+        `SELECT 1 FROM rooms room
+           JOIN projects project ON project.id=room.project_id AND project.space_id=room.space_id
+           JOIN space_memberships membership ON membership.space_id=room.space_id
+           JOIN users person ON person.id=membership.user_id
+          WHERE room.id=$3 AND room.space_id=$2 AND person.id=$1 AND person.status='active'
+            AND membership.status='active' AND project.status='active' AND project.deleted_at IS NULL
+          FOR SHARE OF project,person,membership`,
+        [queued.user_id, queued.space_id, queued.room_id],
+      );
+      if (!actor.rowCount || !(await externalConversation(client, queued.user_id, queued.session_id))) throw new HttpError(403, "The sender no longer has posting access to this Room");
+    }
     const identity = { spaceId: queued.space_id, userId: queued.user_id };
-    const dispatched = await new RoomService(this.config, this.pool).sendMessageInTransaction(
-      client,
-      identity,
-      queued.room_id,
-      queued.session_id,
-      {
-        content: queued.content,
-        discussion_id: request.discussion_id ?? null,
-        recipient_segments: request.recipient_segments ?? null,
-        routing_mode: request.routing_mode ?? "direct",
-        coordination_target_agent_ids: request.coordination_target_agent_ids ?? null,
-        focus_refs: request.focus_refs ?? null,
-        backends: request.backends as never ?? [],
-      },
-    );
-    return dispatched.message.id;
+    const service = new RoomService(this.config, this.pool);
+    const posted = await service.sendMessageInTransaction(client, identity, queued.room_id, queued.session_id, {
+      content: queued.content,
+      discussion_id: request.discussion_id ?? null,
+      recipient_segments: request.recipient_segments ?? null,
+      routing_mode: request.routing_mode ?? "direct",
+      coordination_target_agent_ids: request.coordination_target_agent_ids ?? null,
+      focus_refs: request.focus_refs ?? null,
+      backends: request.backends as never ?? [],
+      ...(request.external_input ? { preserve_content: true as const } : {}),
+    });
+    return posted.message.id;
   }
 }
 

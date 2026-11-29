@@ -916,7 +916,9 @@ Routes (same Space identity and canonical Project ACL):
   composition that same view watched while queued or running, so a retry ends
   with a visible outcome and an already-complete day shows no status line.
 
-Every section is resolved through `projectBriefing` and its full current audience,
+The composition read checks its source goals in one query and skips briefing
+reads for missing or deleted goals. Eligible sections are resolved through
+`projectBriefing` and its full current audience,
 Source retention/capture, actual destination, original/context/comparison closure.
 A withheld section has no briefing, summary or quick line. No copied Artifact or
 Run is created as a read bypass. Ordinary configuration drift remains distinct

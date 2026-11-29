@@ -48,6 +48,25 @@ afterEach(async () => {
 });
 
 describe("journaled managed-workspace operations", () => {
+  it("restores the newest matching archive directory and leaves older archives and files alone", async () => {
+    const older = `${workspace()}.removed-2026-10-01T00-00-00.000Z`;
+    const newer = `${workspace()}.removed-2026-10-02T00-00-00.000Z`;
+    const file = `${workspace()}.removed-2026-10-03T00-00-00.000Z`;
+    await mkdir(older, { recursive: true });
+    await mkdir(newer);
+    await writeFile(join(older, "work.txt"), "older");
+    await writeFile(join(newer, "work.txt"), "newer");
+    await writeFile(file, "ordinary file");
+
+    const daemon = await restartedDaemon();
+    expect(await daemon.executeManagedWorkspaceOperation(frame("restore", "restore:newest", 1)))
+      .toEqual({ ok: true, changed: true, error: null });
+    expect(await readFile(join(workspace(), "work.txt"), "utf8")).toBe("newer");
+    expect(await readFile(join(older, "work.txt"), "utf8")).toBe("older");
+    expect(await readFile(file, "utf8")).toBe("ordinary file");
+    expect(existsSync(newer)).toBe(false);
+  });
+
   it("finishes a restore interrupted between the workspace and the profile, instead of meeting its own move as a conflict", async () => {
     await seedLive();
     let daemon = await restartedDaemon();

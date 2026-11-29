@@ -14,8 +14,15 @@ async function roots(options: Options): Promise<Root[]> {
   const home = options.home ?? homedir();
   const env = options.env ?? process.env;
   const all: Root[] = [];
+  const seen = new Set<string>();
   const add = (base: string, runtime: Root["runtime"], installation: string, overrides: NodeJS.ProcessEnv) => {
-    const append = (path: string, display: string) => all.push({ path: resolve(path), display, runtime, installation });
+    const append = (path: string, display: string) => {
+      const absolute = resolve(path);
+      const key = JSON.stringify([absolute, runtime, installation]);
+      if (seen.has(key)) return;
+      seen.add(key);
+      all.push({ path: absolute, display, runtime, installation });
+    };
     if (runtime === "claude_code") append(join(overrides.CLAUDE_CONFIG_DIR || join(base, ".claude"), "skills"), overrides.CLAUDE_CONFIG_DIR ? "$CLAUDE_CONFIG_DIR/skills" : "~/.claude/skills");
     if (runtime === "codex_cli") {
       append(join(base, ".agents", "skills"), "~/.agents/skills");
@@ -28,7 +35,7 @@ async function roots(options: Options): Promise<Root[]> {
     if (runtime !== "claude_code" && runtime !== "codex_cli" && runtime !== "opencode") continue;
     for (const manifest of manifests) add(manifest.home, runtime, `managed:${manifest.version}`, manifest.env);
   }
-  return all.filter((root, index) => all.findIndex(other => other.path === root.path && other.runtime === root.runtime && other.installation === root.installation) === index);
+  return all;
 }
 
 /** Fixed CLI roots only; the control plane cannot submit a filesystem path. */

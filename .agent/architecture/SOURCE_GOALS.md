@@ -17,7 +17,17 @@ running instance is migrated as part of a source change.
 The HTTP entrypoint is `/api/v1/sources/goals`: POST creates a natural-language
 goal with an existing owned Agent/Profile and optional Project, GET lists goals,
 and GET `/:goalId` recovers versions, preview status, source progress, recent runs
-and repair candidates. POST suffixes `edit`, `explore`, `preview`, `save`,
+and repair candidates. The personal and Project topic pages poll this detail
+read every five seconds while background work is known to be active, skipping
+ticks during an in-flight read. Each read has a ten-second deadline so the next
+available tick can recover from a hung connection. The browser's online event
+immediately replaces an in-flight read. Cancelled reads cannot update the page
+when they finish late. A transient failure hides stale detail and takes priority
+over an earlier write error while automatic reads continue. A successful current
+read restores the detail and clears the read error. An authorization,
+missing-topic, or account-switch refusal drops the snapshot and stops automatic
+reads until a fresh explicit read succeeds.
+POST suffixes `edit`, `explore`, `preview`, `save`,
 `follow`, `feedback`, `check`, `resume`, `pause`, `delete`, `rollback` operate
 the domain. All 21 goal-setup / goal control POST URLs (including
 `goal-setup/begin|message|legacy|compatibility_rollback`, binding

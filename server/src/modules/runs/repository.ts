@@ -306,12 +306,13 @@ export class PgRunRepository {
    * jobs worker finalizes these (`reconcileUnfinalizedTaskRuns`). `orphaned`
    * has its own sweep (`listOrphanedRunIds`).
    */
-  async listTaskRunsAwaitingFinalization(limit = 100): Promise<Array<{ id: string; space_id: string }>> {
-    const result = await this.db.query<{ id: string; space_id: string }>(
-      `SELECT r.id, r.space_id
+  async listTaskRunsAwaitingFinalization(limit = 100, after: RecoveryCursor | null = null): Promise<Array<RecoveryCursor & { space_id: string }>> {
+    const result = await this.db.query<RecoveryCursor & { space_id: string }>(
+      `SELECT r.id, r.space_id, r.created_at::text AS created_at
          FROM runs r
         WHERE r.status IN ('succeeded', 'failed', 'degraded', 'cancelled')
           AND EXISTS (SELECT 1 FROM task_runs tr WHERE tr.space_id = r.space_id AND tr.run_id = r.id)
+          AND ($2::timestamptz IS NULL OR (r.created_at, r.id) > ($2::timestamptz, $3::varchar))
           AND NOT EXISTS (
             SELECT 1 FROM run_finalizations f
              WHERE f.space_id = r.space_id AND f.run_id = r.id
@@ -320,9 +321,9 @@ export class PgRunRepository {
                   WHERE a.space_id = r.space_id AND a.run_id = r.id
                ), 1)
           )
-        ORDER BY r.updated_at ASC, r.id ASC
+        ORDER BY r.created_at ASC, r.id ASC
         LIMIT $1`,
-      [Math.max(1, Math.min(500, Math.trunc(limit)))],
+      [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
   }
@@ -339,13 +340,14 @@ export class PgRunRepository {
    * backlog of finished ones would fill every page and starve a newly
    * orphaned Task Run of its only sweep.
    */
-  async listOrphanedRunIds(limit = 100): Promise<Array<{ id: string; space_id: string }>> {
-    const result = await this.db.query<{ id: string; space_id: string }>(
-      `SELECT r.id, r.space_id
+  async listOrphanedRunIds(limit = 100, after: RecoveryCursor | null = null): Promise<Array<RecoveryCursor & { space_id: string }>> {
+    const result = await this.db.query<RecoveryCursor & { space_id: string }>(
+      `SELECT r.id, r.space_id, r.created_at::text AS created_at
          FROM runs r
         WHERE ((r.status = 'orphaned' AND r.error_json->>'error_code' = 'orphaned')
             OR (r.status = 'failed' AND r.error_json->>'error_code' = 'run_abandoned')
             OR (r.status = 'cancelled' AND r.error_json->>'error_code' = 'run_cancelled'))
+          AND ($2::timestamptz IS NULL OR (r.created_at, r.id) > ($2::timestamptz, $3::varchar))
           AND NOT EXISTS (
             SELECT 1 FROM run_finalizations f
              WHERE f.space_id = r.space_id AND f.run_id = r.id
@@ -354,22 +356,27 @@ export class PgRunRepository {
                   WHERE a.space_id = r.space_id AND a.run_id = r.id
                ), 1)
           )
-        ORDER BY r.updated_at ASC, r.id ASC
+        ORDER BY r.created_at ASC, r.id ASC
         LIMIT $1`,
-      [Math.max(1, Math.min(500, Math.trunc(limit)))],
+      [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
   }
 
   /** Persisted cancellation intent survives loss of its request/worker process. */
-  async listCancellingAgentRuns(limit = 100): Promise<Array<Pick<AgentRunRecord, "id" | "space_id">>> {
-    const result = await this.db.query<Pick<AgentRunRecord, "id" | "space_id">>(
-      `SELECT r.id, r.space_id
+  async listCancellingAgentRuns(
+    limit = 100,
+    after: RecoveryCursor | null = null,
+  ): Promise<Array<RecoveryCursor & { space_id: string }>> {
+    const result = await this.db.query<RecoveryCursor & { space_id: string }>(
+      `SELECT r.id, r.space_id, r.created_at::text AS created_at
          FROM runs r WHERE r.execution_kind = 'agent' AND r.status = 'cancelling'
           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.space_id = r.space_id
             AND j.job_type = '${RUN_CANCELLATION_RECONCILE_JOB}' AND j.payload_json->>'run_id' = r.id
             AND j.status IN ('pending', 'claimed', 'running'))
-        ORDER BY r.updated_at, r.id LIMIT $1`, [Math.max(1, Math.min(500, limit))],
+          AND ($2::timestamptz IS NULL OR (r.created_at, r.id) > ($2::timestamptz, $3::varchar))
+        ORDER BY r.created_at, r.id LIMIT $1`,
+      [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
   }
@@ -401,13 +408,15 @@ export class PgRunRepository {
 
   async listWaitingRoomChatRunsAwaitingReply(
     limit = 100,
-  ): Promise<Array<{ id: string; space_id: string }>> {
-    const result = await this.db.query<{ id: string; space_id: string }>(
-      `SELECT run_row.id, run_row.space_id
+    after: RecoveryCursor | null = null,
+  ): Promise<Array<RecoveryCursor & { space_id: string }>> {
+    const result = await this.db.query<RecoveryCursor & { space_id: string }>(
+      `SELECT run_row.id, run_row.space_id, run_row.created_at::text AS created_at
          FROM runs run_row
         WHERE run_row.status = 'waiting_for_review'
           AND run_row.model_override_json->>'execution_mode' = 'room_conversation.v1'
           AND run_row.model_override_json->'chat_turn'->>'schema_version' = 'chat_turn.v1'
+          AND ($2::timestamptz IS NULL OR (run_row.created_at, run_row.id) > ($2::timestamptz, $3::varchar))
           AND NOT EXISTS (
             SELECT 1
               FROM messages message
@@ -416,9 +425,9 @@ export class PgRunRepository {
                AND message.role = 'assistant'
                AND message.run_id = run_row.id
           )
-        ORDER BY run_row.updated_at ASC, run_row.id ASC
+        ORDER BY run_row.created_at ASC, run_row.id ASC
         LIMIT $1`,
-      [Math.max(1, Math.min(500, Math.trunc(limit)))],
+      [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
   }
@@ -1758,9 +1767,12 @@ export class PgRunRepository {
    * owed and due another try. An earlier attempt's is moot once the Run was
    * retried: that attempt's own finalization settles the Run.
    */
-  async listUnsettledFinalizations(limit = 50): Promise<Array<{ run_id: string; space_id: string }>> {
-    const result = await this.db.query<{ run_id: string; space_id: string }>(
-      `SELECT f.run_id, f.space_id
+  async listUnsettledFinalizations(
+    limit = 50,
+    after: RecoveryCursor | null = null,
+  ): Promise<Array<RecoveryCursor & { run_id: string; space_id: string }>> {
+    const result = await this.db.query<RecoveryCursor & { run_id: string; space_id: string }>(
+      `SELECT f.run_id, f.space_id, f.id, f.finalized_at::text AS created_at
          FROM run_finalizations f
          JOIN runs r ON r.id = f.run_id AND r.space_id = f.space_id
         WHERE f.status = 'completed' AND (f.settled_at IS NULL OR EXISTS (
@@ -1772,9 +1784,10 @@ export class PgRunRepository {
           AND f.attempt_number = COALESCE((
             SELECT max(a.attempt_number) FROM run_attempts a WHERE a.space_id = f.space_id AND a.run_id = f.run_id
           ), 1)
+          AND ($2::timestamptz IS NULL OR (f.finalized_at, f.id) > ($2::timestamptz, $3::varchar))
         ORDER BY f.finalized_at ASC, f.id ASC
         LIMIT $1`,
-      [Math.max(1, Math.min(500, Math.trunc(limit)))],
+      [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
   }
@@ -2025,6 +2038,11 @@ export class PgRunRepository {
           roomProjectId=(await db.query<{project_id:string}>(`SELECT project_id FROM rooms WHERE space_id=$1 AND id=$2`,[input.space_id,placement.room_id])).rows[0]?.project_id??null;
           await lockRoomExecutionAuthority(db,input.space_id,roomProjectId,placement.room_id);
           if(placement.session_id)await new PgConversationRuntimeSessionRepository(db).lockConversation(input.space_id,placement.session_id);
+        }
+        if (!placement?.room_id && candidate.project_id && companionPlugin === "phd_application"
+          && (candidate.contract_snapshot_json as {workflow_input_json?: {phd_search?: unknown}} | null)?.workflow_input_json?.phd_search) {
+          // Serialize the claim with a pause, schedule edit or Project authority change.
+          await db.query("SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR SHARE", [candidate.project_id, input.space_id]);
         }
         // A companion Agent's plugin scope and binding stay as decided until this Run is `running`.
         if(companionPlugin)await lockPluginRoleAgentAdmission(db,this.config,companionPlugin,candidate);
@@ -2583,7 +2601,7 @@ export class PgRunRepository {
       `SELECT id, space_id, run_id, attempt_number, status,
               started_at, ended_at, last_activity_at,
               cancel_requested_at, cancel_confirmed_at, exit_code,
-              error_code, error_json, launch_id, created_at, updated_at
+              error_code, error_json, launch_id, launch_isolation_json->>'host_id' AS launch_host_id, created_at, updated_at
          FROM run_attempts
         WHERE space_id = $1 AND run_id = $2
         ORDER BY attempt_number DESC

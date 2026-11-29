@@ -1,5 +1,5 @@
 import userEvent from '@testing-library/user-event'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 'react-router-dom'
 import SourceChannelDetailPage from '../SourceChannelDetailPage'
@@ -78,6 +78,29 @@ describe('Source detail', () => {
       monitor('monitor-1', 'Agent memory', { mode: 'search', search_query: 'all:"agent memory"' }),
       monitor('monitor-2', 'Planning methods', { mode: 'search', search_query: 'all:planning' }),
     ])
+  })
+
+  it('does not restore an older monitor snapshot after overlapping changes', async () => {
+    const first = monitor('monitor-1', 'Agent memory', {})
+    const second = monitor('monitor-2', 'Planning methods', {})
+    type Channels = Awaited<ReturnType<typeof sourcesApi.channels>>
+    let finishOlder!: (rows: Channels) => void
+    vi.mocked(sourcesApi.channels)
+      .mockResolvedValueOnce([first, second])
+      .mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+      .mockResolvedValueOnce([{ ...first, status: 'paused' }, { ...second, status: 'paused' }])
+    vi.mocked(sourcesApi.updateChannel).mockResolvedValue(first)
+    renderPage()
+    const pause = await screen.findAllByRole('button', { name: 'Pause' })
+    fireEvent.click(pause[0]!)
+    await waitFor(() => expect(sourcesApi.channels).toHaveBeenCalledTimes(2))
+    fireEvent.click(pause[1]!)
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Resume' })).toHaveLength(2))
+    expect(screen.getAllByRole('button', { name: 'Resume' })[0]).toBeDisabled()
+    expect(screen.getAllByRole('button', { name: 'Resume' })[1]).toBeEnabled()
+    await act(async () => finishOlder([first, second]))
+    expect(screen.getAllByRole('button', { name: 'Resume' })[0]).toBeEnabled()
+    expect(screen.getAllByRole('button', { name: 'Resume' })).toHaveLength(2)
   })
 
   it('does not restore a previous Space source when its request arrives after switching', async () => {

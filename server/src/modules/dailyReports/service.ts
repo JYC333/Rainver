@@ -410,6 +410,7 @@ export class DailyCaptureReportService {
       ],
     );
 
+    const validCaptureIds = new Set(captureIds);
     const experienceProposalIds: string[] = [];
     const createExperienceProposals =
       input.createExperienceProposalsOverride ?? input.setting.create_experience_proposals;
@@ -422,7 +423,7 @@ export class DailyCaptureReportService {
           db,
           input,
           candidate,
-          captureIds,
+          validCaptureIds,
           artifactId,
           runId,
         );
@@ -439,7 +440,7 @@ export class DailyCaptureReportService {
           db,
           input,
           candidate,
-          captureIds,
+          validCaptureIds,
           artifactId,
           runId,
         );
@@ -504,15 +505,14 @@ export class DailyCaptureReportService {
     db: Queryable,
     input: { spaceId: string; userId: string; setting: SettingRow },
     candidate: ExperienceCandidate,
-    validIds: string[],
+    validIds: ReadonlySet<string>,
     artifactId: string,
     runId: string,
   ): Promise<string | null> {
     const confidence = candidate.confidence;
     if (!Number.isFinite(confidence) || confidence < input.setting.experience_confidence_threshold) return null;
-    const rawSourceIds = candidate.source_activity_ids;
-    const sourceIds = rawSourceIds.filter((id) => validIds.includes(id));
-    if (sourceIds.length === 0 || sourceIds.length !== rawSourceIds.length) return null;
+    const sourceIds = candidate.source_activity_ids;
+    if (sourceIds.length === 0 || sourceIds.some((id) => !validIds.has(id))) return null;
     const row = await insertProposalRow(db, {
       spaceId: input.spaceId,
       proposalType: "knowledge_create",
@@ -550,7 +550,7 @@ export class DailyCaptureReportService {
     db: Queryable,
     input: { spaceId: string; userId: string; setting: SettingRow },
     candidate: MemoryCandidate,
-    validIds: string[],
+    validIds: ReadonlySet<string>,
     artifactId: string,
     runId: string,
   ): Promise<string | null> {
@@ -558,9 +558,8 @@ export class DailyCaptureReportService {
     if (!Number.isFinite(confidence) || confidence < input.setting.memory_confidence_threshold) return null;
     const memoryType = candidate.memory_type;
     if (!VALID_MEMORY_TYPES.has(memoryType)) return null;
-    const rawSourceIds = candidate.source_activity_ids;
-    const sourceIds = rawSourceIds.filter((id) => validIds.includes(id));
-    if (sourceIds.length === 0 || sourceIds.length !== rawSourceIds.length) return null;
+    const sourceIds = candidate.source_activity_ids;
+    if (sourceIds.length === 0 || sourceIds.some((id) => !validIds.has(id))) return null;
     const row = await insertProposalRow(db, {
       spaceId: input.spaceId,
       proposalType: "memory_create",

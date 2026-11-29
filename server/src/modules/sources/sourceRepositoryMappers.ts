@@ -1,3 +1,4 @@
+import { excerptHead } from "../../text.js";
 import { createHash } from "node:crypto";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import {
@@ -221,10 +222,10 @@ export function stringList(value: unknown): string[] {
 export function buildSummary(evidence: EvidenceRow[], items: SourceItemRow[], goal: string | null): string {
   const lines = [goal ? `# ${goal}` : "# Source evidence summary", ""];
   for (const row of evidence) {
-    lines.push(`- Evidence: ${row.title}${row.content_excerpt ? ` — ${row.content_excerpt.slice(0, 240)}` : ""}`);
+    lines.push(`- Evidence: ${row.title}${row.content_excerpt ? ` — ${excerptHead(row.content_excerpt, 240)}` : ""}`);
   }
   for (const row of items) {
-    lines.push(`- Source item: ${row.title}${row.excerpt ? ` — ${row.excerpt.slice(0, 240)}` : ""}`);
+    lines.push(`- Source item: ${row.title}${row.excerpt ? ` — ${excerptHead(row.excerpt, 240)}` : ""}`);
   }
   return lines.join("\n");
 }

@@ -126,9 +126,10 @@ pnpm exec vitest run test/roomsDb -t "dedupe"          # one test by name
 # Run the full suite before committing, or leave it to CI, which runs it on
 # every push. Every run prints the ten slowest files by import and test time.
 
-# The full suite includes two real-Chromium cases (pluginFrontendDb against a
-# Vite dev server; taskLifecycleOperationsDb's Task Detail case against the
-# built web app). That case refuses up front a missing apps/web/dist, or one
+# The full suite includes four real-Chromium cases. pluginFrontendDb and
+# applicationsMaterialsFrontendDb use Vite dev. applicationsPluginFrontendDb
+# and taskLifecycleOperationsDb's Task Detail case use the built web app.
+# They refuse up front a missing apps/web/dist, or one
 # whose dist/build-inputs.json (the content hash of every file the build read)
 # no longer matches the checkout. Prepare them as CI does: Chromium once per
 # machine (Playwright Core's locked version picks its matching build), web
@@ -139,6 +140,13 @@ pnpm --filter @rainver/protocol --filter @rainver/reader-document build && pnpm 
 # Real-Postgres tests share one tuned container and reuse it across local runs.
 # Opt out when a CI/job boundary requires the container to be stopped afterward.
 TESTCONTAINERS_REUSE_ENABLE=false pnpm test
+
+# Separate opt-in Chromium journeys, each requiring real PostgreSQL.
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.calendar-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.problem-workspace-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.reading-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.source-goal-browser.config.ts
+REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.task-work-browser.config.ts
 
 # Explicit schema migrations
 SERVER_DATABASE_URL=postgresql://... pnpm run migrate:status
@@ -265,8 +273,8 @@ PRE_MIGRATION_BACKUP=1 ./ops/scripts/db/migrate.sh --mode dev
 # public migrations are excluded from the operation-package installer/reconcile.
 # The bundled `phd_application` package is such a change: a database without it
 # reports it pending until that maintenance path installs `plugin_phd_application`.
-# The rebuilt `diary` package (Plan 7) is one too; on a database that had the
-# legacy Diary, that install also adopts `public.diary_*` rows once (kept in place).
+# The rebuilt `diary` package (Plan 7) uses the same offline path. The installer
+# initializes its package schema and leaves retired public tables in place.
 
 # Operation-package schema (developer step, from server/): author the package's
 # schema.ts, then generate its migration. NODE_PATH lets the package-local
@@ -376,8 +384,32 @@ pnpm exec playwright-core install chromium
 pnpm run build
 pnpm run test:layout
 # CHROMIUM_EXECUTABLE=/path/to/chromium selects an existing local browser.
-# LAYOUT_BASE_URL=http://localhost:3100 checks an already hosted build instead.
+# LAYOUT_BASE_URL=http://localhost:3100 lets supported fixtures use a hosted build.
+# CLI tools and Calendar always require the local build and preview.
 # All API requests are mocked in the browser; no instance data is changed.
+```
+
+### Additional Web Chromium journeys
+
+After building Web and installing Chromium as above, run the needed fixture
+from `apps/web` with `node --test src/__tests__/<name>.browser.mjs`.
+Unset `LAYOUT_BASE_URL` when running `plugin-data-consent.browser.mjs` against
+the local preview. To run the additional journeys together with local previews:
+
+```bash
+env -u LAYOUT_BASE_URL node --test --test-concurrency=1 \
+  src/__tests__/digest-day-switch.browser.mjs \
+  src/__tests__/evolution-inbox.browser.mjs \
+  src/__tests__/note-objects.browser.mjs \
+  src/__tests__/personal-briefing.browser.mjs \
+  src/__tests__/plugin-data-consent.browser.mjs \
+  src/__tests__/project-briefing.browser.mjs \
+  src/__tests__/project-monitoring.browser.mjs \
+  src/__tests__/proposal-code-patch.browser.mjs \
+  src/__tests__/reading-method.browser.mjs \
+  src/__tests__/source-dispatch.browser.mjs \
+  src/__tests__/subscription-usage.browser.mjs \
+  src/__tests__/topic-source-change.browser.mjs
 ```
 
 The Docker dev frontend keeps `node_modules` inside a container volume.
@@ -738,6 +770,27 @@ change its thresholds. It never connects to a running product database.
 
 ### PWA lifecycle browser checks
 
+Regular CI builds Web, installs Chromium with the locked Playwright Core,
+then runs the following from `apps/web`. The command exits nonzero on a
+browser, fixture or assertion failure.
+
+```bash
+pnpm run test:browser
+```
+
+It runs the installed-worker clean shell and offline deep-link reconnect cases
+plus the Chromium browser-account switching, sign-out, same-page sign-in and
+late password rotation cases. It also covers recovery after an ambiguous
+WeChat preference save on desktop and mobile without sending a duplicate save.
+Run sign-out on its own with
+`node --test src/__tests__/browser-account-signout.browser.mjs`.
+The browser gate fails CI and Server tests, Web typechecking and Web unit tests
+still collect results after a browser gate failure.
+
+For the manual layout and journey check, dispatch CI with `browser_layouts`
+enabled. That run tests locked ACP dependencies and propagates layout failures.
+Scheduled and default manual runs test current stable ACP candidates.
+
 From `apps/web` with Node 24, after a production build into `dist` and a second
 build of a different checkout into another directory:
 
@@ -745,7 +798,7 @@ build of a different checkout into another directory:
 PWA_PREVIOUS_BUILD_DIR=/tmp/<previous-build> node --test src/__tests__/pwa-lifecycle.browser.mjs
 ```
 
-Without `PWA_PREVIOUS_BUILD_DIR` only the clean-install case runs. The two
+Without `PWA_PREVIOUS_BUILD_DIR` the clean-install and reconnect cases run. The two
 builds must differ in their `ProjectFilesPage` and `CodeMirrorEditor` chunks.
 `PWA_ENGINES` (default `chromium,webkit`) selects the engines for the cases
 where the person stays at, then leaves, the unsaved-input prompt from Settings
@@ -844,8 +897,8 @@ or inference. Workspace postinstall prepares Claude cleanup; to repeat use
 `node tools/acp/prepare-adapters.mjs packages/host-adapters packages/host-daemon`
 from the root. Preparation patches each wrapper file independently, so a rerun
 completes one interrupted halfway, and `--resolve-candidates` writes the
-catalog only after every root matched. Scheduled/manual CI resolves latest stable candidates while
-ordinary frozen installs preserve the lockfile snapshot.
+catalog only after every root matched. Scheduled CI and default manual dispatches
+resolve stable candidates. The manual layout dispatch uses the lockfile snapshot.
 The repository ACP catalog lives in `packages/protocol/src/acpAdapters.json`;
 preparation verifies it against the installed distributions. Native CLI updates
 use the Host controls independently of the bridge release.
@@ -1139,7 +1192,27 @@ node --test src/__tests__/gmail-sources.browser.mjs
 
 Pre-commit full suites, once each, bounded so a hang ends as **incomplete**:
 `REQUIRE_TEST_POSTGRES=true timeout --signal=INT --kill-after=60 2700 node node_modules/vitest/vitest.mjs run`
-from `server` (needs the web build and Playwright Chromium for its two browser
+from `server` (needs the web build and Playwright Chromium for its browser
 cases) and `timeout --signal=INT --kill-after=60 1800 node node_modules/vitest/vitest.mjs run`
 from `apps/web`. A real Google client, consent or mailbox is outside these
 commands and needs explicit configuration and authorization.
+
+## Calendar verification
+
+From `apps/web`, build the production app and run
+`node --test src/__tests__/calendar.browser.mjs`. The browser fixture uses
+synthetic gateway responses to check the rail and More entry, view changes,
+creator columns, overlapping and all-day events, and the editor across reloads.
+It also exercises permission loss, read/write failures, and recovery.
+Set `CALENDAR_SHOTS` to capture screenshots and `CHROMIUM_EXECUTABLE` to select
+an existing Chromium. The focused web tests are under `src/modules/calendar`.
+From `server`, run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/calendarDb.test.ts`
+for durable calendar, Run action, permission and replay checks on the shared
+PostgreSQL fixture. With the production web build and Chromium available, run
+`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run --config vitest.calendar-browser.config.ts`
+from `server` to verify both creation paths through the page and authenticated
+Run tool dispatch. That journey signs in a fixture user, serves the production web
+build, and uses a local gateway backed by a dedicated clone of the shared
+test database. Both events must appear in the instructing person's Household
+column after reload. The Run tool receipt replays once and is withheld after
+the session is archived.

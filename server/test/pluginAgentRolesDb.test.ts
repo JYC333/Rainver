@@ -33,9 +33,8 @@ import {PgRoomRepository} from '../src/modules/rooms/repository.js';
 import {seedAgentWithVersion} from './support/domainSeeds.js';
 
 /**
- * An official plugin's Agent Role (`RainverPlugin.agentRoles`) is loaded by the
- * core into the Role library beside the catalog's, only while the plugin is
- * enabled for the viewer, and instantiates an ordinary Agent with its own prompt.
+ * A plugin-scoped catalog Role is visible only while the plugin is enabled
+ * for the viewer, and instantiates an Agent using its catalog prompt.
  */
 const db = useTestDatabase(import.meta.filename);
 const pid = 'phd_application';
@@ -45,7 +44,7 @@ let space: string, owner: string, project: string, config: ReturnType<typeof loa
 
 beforeAll(async () => {
   if (!db.available) return;
-  expect(plugin?.agentRoles, 'build the official plugins first (server/scripts/build-official-plugins.mjs)').toHaveLength(1);
+  expect(plugin?.operationManifest, 'build the official plugins first (server/scripts/build-official-plugins.mjs)').toBeDefined();
   await migrateOperationPlugin(db.pool, plugin);
 });
 beforeEach(async () => {
@@ -186,7 +185,7 @@ describe('plugin-contributed Agent Roles', () => {
     await allowed();
   });
 
-  it.each(['an ordinary', 'a plugin companion'] as const)('authorizes %s Agent Run by its resolved Room and conversation, with or without a Run Group', async (kind, ctx) => {
+  it.for(['an ordinary', 'a plugin companion'] as const)('authorizes %s Agent Run by its resolved Room and conversation, with or without a Run Group', async (kind, ctx) => {
     if (!db.available) return ctx.skip();
     const home = randomUUID(); const issuer = randomUUID(); const caller = randomUUID();
     await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES ($1,$2,$3,'Home','active',now(),now())`, [home, space, owner]);
@@ -487,7 +486,7 @@ describe('plugin-contributed Agent Roles', () => {
     expect(await tasks()).toBe(2);
   });
 
-  it.each(['same-Project', 'cross-Project'] as const)('withholds a %s companion result whose Room authority is withdrawn after the query and before its release', async (kind, ctx) => {
+  it.for(['same-Project', 'cross-Project'] as const)('withholds a %s companion result whose Room authority is withdrawn after the query and before its release', async (kind, ctx) => {
     if (!db.available) return ctx.skip();
     const {agent, room, session, current} = await companion([listTool]);
     if (kind === 'cross-Project') {

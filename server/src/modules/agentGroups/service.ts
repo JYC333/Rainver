@@ -12,7 +12,7 @@ import {
   sessionConfigRunOverride,
   type ResolvedSessionConfig,
 } from "../sessions/sessionConfig.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
@@ -125,6 +125,8 @@ export interface SendAgentGroupMessageInput {
    * Host thread and audience are resolved as for any Room turn.
    */
   unattended?: UnattendedTurn | null;
+  wechat_reply?: true;
+  wechat_model_alternatives?: string[];
   parent_message_id?: string | null;
   routing_mode?: "direct" | "agent_coordination" | null;
   recipient_segments?: AgentGroupMessageRecipientSegment[] | null;
@@ -161,6 +163,7 @@ export interface SendAgentGroupMessageInput {
    * contract, never assembled from a specific domain's tables.
    */
   project_state_context?: string | null;
+  project_state_context_baseline?: { briefId: string | null } | null;
   /**
    * The message is a domain-event continuation — an Agent-triggered turn
    * (a discussion wave, a closing turn, a delegation result) — so its first
@@ -486,8 +489,10 @@ export class AgentGroupRunService {
             agentIds: allRecipientAgentIds,
             requested: input.backends ?? [],
             handoffAudience,
-            reuseHandoff: !unattended && !input.summary_agent_id && !input.retry_of_run_id,
-            generateHandoff: !unattended && !input.agent_origin && !input.summary_agent_id
+            wechatReply: input.wechat_reply,
+            wechatModelAlternatives: input.wechat_model_alternatives,
+            reuseHandoff: !input.wechat_reply && !unattended && !input.summary_agent_id && !input.retry_of_run_id,
+            generateHandoff: !input.wechat_reply && !unattended && !input.agent_origin && !input.summary_agent_id
               && !input.retry_of_run_id && plannedRecipientRunCount === 1,
             pinnedSessionConfig: unattended?.pinnedSessionConfig ?? null,
           })
@@ -509,7 +514,13 @@ export class AgentGroupRunService {
       const turnInputPartKinds: ReadonlyArray<{ kind: string }> = input.input_parts?.length
         ? input.input_parts
         : input.capability_input_parts ?? [];
-      const conversationToolGrantInput = conversationToolGrantInputFor({
+      const phdCompanions = group.project_id && group.room_id && trigger.origin === "manual"
+        ? new Set((await client.query<{ id: string }>(
+            "SELECT id FROM agents WHERE space_id=$1 AND id=ANY($2::varchar[]) AND source_role_id='phd_application.assistant'",
+            [input.space_id, allRecipientAgentIds],
+          )).rows.map(agent => agent.id))
+        : new Set<string>();
+      const conversationToolScope = {
         ...group,
         // A turn handed another Run's `[Changes]` link
         // reads it through the same resource tools.
@@ -520,7 +531,7 @@ export class AgentGroupRunService {
             containsRunChangeLink(input.content)
             || Boolean(input.recipient_segments?.some((segment) => containsRunChangeLink(segment.content)))
           )),
-      });
+      };
       const summaryTurn = input.summary_agent_id
         ? await prepareSummaryTurn(client, {
             identity,
@@ -552,7 +563,7 @@ export class AgentGroupRunService {
         : unattended
           // A scheduled turn gets only its own tools, as in a private conversation (`queueUnattendedPrivateTurn`).
           ? { ...defaults, capabilities_json: [...unattended.tools], scenario_tool_allowance: [...unattended.tools] }
-          : { ...defaults, ...conversationToolGrantInput };
+          : { ...defaults, ...conversationToolGrantInputFor({ ...conversationToolScope, phdCompanion: phdCompanions.has(agentId) }) };
       const roomRunVisibility = group.room_id
         ? "selected_users" as const
         : undefined;
@@ -631,6 +642,7 @@ export class AgentGroupRunService {
           throw new AgentGroupRefusal(422, "recipient_segments is required");
         }
         const preparedRootBackend = backends.get(firstRecipientAgentId);
+        const rootPrompt = roomRunPrompt(preparedRootBackend, firstSegment.content, content, input.project_state_context, coordinationTargets);
         const rootRun = await repos.runs.createQueuedRun({
           execution_kind: "agent",
           agent_id: firstRecipientAgentId,
@@ -640,7 +652,7 @@ export class AgentGroupRunService {
           run_type: "agent",
           trigger_origin: trigger.origin,
           cause_run_id: trigger.origin === "continuation" ? trigger.cause_run_id : null,
-              ...turnInputs(firstRecipientAgentId, { prompt: roomRunPrompt(preparedRootBackend, firstSegment.content, content, input.project_state_context, coordinationTargets), model_override_json: roomRunModelOverride(preparedRootBackend, {
+              ...turnInputs(firstRecipientAgentId, { prompt: rootPrompt, model_override_json: roomRunModelOverride(preparedRootBackend, {
             content,
             routingMode,
             routingSegments,
@@ -650,7 +662,7 @@ export class AgentGroupRunService {
             recipientSnapshots,
             retryOfRunId: input.retry_of_run_id,
             coordinationTargets,
-          }) }),
+          }, input.project_state_context_baseline ? { ...input.project_state_context_baseline, prompt: rootPrompt } : null) }),
               instruction: unattended ? unattended.instruction : optionalTrimmedOrNull(group.goal),
               session_id: group.session_id,
               project_id: group.project_id,
@@ -1891,6 +1903,8 @@ function messageRecipientSegmentsForInput(
 }
 
 interface PreparedRoomConversationBackend extends ResolvedConversationBackend {
+  wechat_reply?: true;
+  wechat_model_alternatives?: string[];
   session_config: ResolvedSessionConfig;
   room_id: string;
   session_id: string;
@@ -1908,7 +1922,7 @@ interface PreparedRoomConversationBackend extends ResolvedConversationBackend {
   host_dispatch_lock_id: string | null;
   automatic_handoff: Awaited<ReturnType<typeof prepareAutomaticHandoff>>;
   /** The standing-context digest this turn was built with, and whether its block is in the prompt. */
-  host_standing_context: { digest: string; sent: boolean } | null;
+  host_standing_context: { digest: string; sent: boolean; baseline: boolean } | null;
   /** Set when this thread's vendor session must hand off and rotate before the turn. */
   workspace_access: Array<{ workspace_location_id: string; access_mode: "read" | "write" }>;
   git_snapshot: RunGitSnapshot;
@@ -1952,12 +1966,13 @@ export async function prepareHostConversationDispatch(input: {
    * below (stale Location admission, isolated-workspace rebinding) stay
    * Room-only.
    */
-  container: { kind: "conversation"; conversation_id: string; direct?: true; sensitive?: true } | { kind: "direct"; user_id: string };
+  container: { kind: "conversation"; conversation_id: string; direct?: true; sensitive?: true; wechatPersonal?: true } | { kind: "direct"; user_id: string };
   sessionId: string;
   spaceId: string;
   projectId: string | null;
   agentId: string;
   userId: string;
+  freshWeChatReply?: true;
   modelHandoff?: { config: ResolvedSessionConfig; audience: readonly string[]; generate?: boolean };
 }): Promise<PreparedRoomHostDispatch | null> {
   const hostFields = [
@@ -1981,7 +1996,7 @@ export async function prepareHostConversationDispatch(input: {
   const conversationScoped = input.container.kind === "conversation";
   const projectDirect = input.container.kind === "conversation" && input.container.direct === true;
   const sensitiveDirect = projectDirect && (input.container as { sensitive?: true }).sensitive === true;
-  if (projectDirect && (input.sessionId !== (input.container as { conversation_id: string }).conversation_id || (!input.projectId && !sensitiveDirect))) {
+  if (projectDirect && (input.sessionId !== (input.container as { conversation_id: string }).conversation_id || (!input.projectId && !sensitiveDirect && !(input.container as { wechatPersonal?: true }).wechatPersonal))) {
     throw new HostDispatchRefusal(422, "A Project direct conversation is its own Session's container");
   }
   const directUserId = input.container.kind === "direct" ? input.container.user_id : null;
@@ -2093,7 +2108,7 @@ export async function prepareHostConversationDispatch(input: {
   }
   // Reset before rendering the prompt: a fresh private cwd needs the standing
   // context as well as a fresh vendor session.
-  if(conversationScoped && !projectDirect && !input.delegationId && input.backend.workspace_mode==='location' && hostThread.vendor_session_id && (target.capabilities_json as {execution_workspaces?:{version:number}}|null)?.execution_workspaces?.version===2){
+  if(!input.freshWeChatReply && conversationScoped && !projectDirect && !input.delegationId && input.backend.workspace_mode==='location' && hostThread.vendor_session_id && (target.capabilities_json as {execution_workspaces?:{version:number}}|null)?.execution_workspaces?.version===2){
     const current=(await input.db.query<{id:string;generation:number}>(`SELECT id,generation FROM execution_workspaces WHERE session_id=$1 AND space_id=$2 AND workspace_location_id=$3 AND owner_kind='conversation' ORDER BY generation DESC LIMIT 1`,[input.sessionId,input.spaceId,input.backend.workspace_location_id])).rows[0];
     const binding=(await input.db.query<{execution_workspace_json:{id:string;generation:number}|null}>('SELECT execution_workspace_json FROM host_threads WHERE id=$1',[hostThread.id])).rows[0]?.execution_workspace_json;
     if(!current||current.id!==binding?.id||current.generation!==binding.generation)hostThread=await threads.resetConversationAgent(hostThread.id)??hostThread;
@@ -2113,10 +2128,10 @@ export async function prepareHostConversationDispatch(input: {
   hostThread = claimedThread;
   // A conversation that may read sensitive data resumes only a vendor session bound
   // to an isolated launch of this thread. The launch re-checks the exact profile.
-  if (sensitiveDirect && hostThread.vendor_session_id
+  if (!input.freshWeChatReply && sensitiveDirect && hostThread.vendor_session_id
     && !await sensitiveThreadResumable(input.db, hostThread.id, { vendorSessionId: hostThread.vendor_session_id })) {
     hostThread = await threads.resetConversationAgent(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
-  } else if (!sensitiveDirect && hostThread.vendor_session_id
+  } else if (!input.freshWeChatReply && !sensitiveDirect && hostThread.vendor_session_id
     && await vendorSessionHeldIsolated(input.db, hostThread.id, hostThread.vendor_session_id)
     // A turn that launches isolated or not at all (its conversation holds a plugin's sensitive read, ADR 0030) keeps the
     // session for its launch to judge (`sensitiveThreadResumable`); any other turn may launch with network.
@@ -2124,7 +2139,7 @@ export async function prepareHostConversationDispatch(input: {
     // A session an isolated launch held — a provider-bound Gmail automation's mail, say — is never resumed by a launch
     // with network (ADR 0036 §11): reset here, before the prompt is rendered, so this turn replays fresh.
     hostThread = await threads.retireVendorSession(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
-  } else if (hostThread.vendor_session_id && await pointerInSharedProfile(input.db, hostThread.id, hostThread.vendor_session_id)) {
+  } else if (!input.freshWeChatReply && hostThread.vendor_session_id && await pointerInSharedProfile(input.db, hostThread.id, hostThread.vendor_session_id)) {
     // A session in the ModelProvider directory both channels shared before they were kept apart (ADR 0036 §11): no launch
     // uses that directory now, so it replays fresh here rather than fail at launch on a session its CLI cannot find.
     hostThread = await threads.retireVendorSession(hostThread.id, hostThread.vendor_session_id) ?? hostThread;
@@ -2152,7 +2167,7 @@ export async function prepareHostConversationDispatch(input: {
   // A thread with no vendor session is fresh whatever its status says: a
   // first turn after a rotation or reset that failed before the runtime
   // started one leaves `active` with nothing to resume, and must still replay.
-  const hostPromptFresh = hostThread.status === "session_reset"
+  const hostPromptFresh = Boolean(input.freshWeChatReply) || hostThread.status === "session_reset"
     || hostThread.last_session_id !== input.sessionId
     || !hostThread.vendor_session_id;
   const gitSnapshot = await readRunGitSnapshot(
@@ -2198,6 +2213,8 @@ async function prepareRoomConversationBackends(input: {
   agentIds: readonly string[];
   requested: NonNullable<SendAgentGroupMessageInput["backends"]>;
   handoffAudience: readonly string[];
+  wechatReply?: true;
+  wechatModelAlternatives?: string[];
   reuseHandoff: boolean;
   generateHandoff: boolean;
   /**
@@ -2272,6 +2289,7 @@ async function prepareRoomConversationBackends(input: {
       user_id: input.identity.userId,
       session_id: input.sessionId,
       agent_id: agentId,
+      usePinnedRuntime: input.wechatReply,
       requested: requested ? { runtime_profile_id: requested.runtime_profile_id } : null,
     });
     const thread = await executionContexts.getConversationThread(
@@ -2318,7 +2336,7 @@ async function prepareRoomConversationBackends(input: {
     let hostResumeAttempted = false;
     let hostDispatchLockId: string | null = null;
     let automaticHandoff: Awaited<ReturnType<typeof prepareAutomaticHandoff>> = null;
-    let standingContext: { digest: string; sent: boolean } | null = null;
+    let standingContext: PreparedRoomConversationBackend["host_standing_context"] = null;
     let gitSnapshot = unavailableGitSnapshot();
     if (hostBound) {
       const hostDispatch = await prepareHostConversationDispatch({
@@ -2330,6 +2348,7 @@ async function prepareRoomConversationBackends(input: {
         projectId: input.projectId,
         agentId,
         userId: input.identity.userId,
+        freshWeChatReply: input.wechatReply,
         ...(input.reuseHandoff ? { modelHandoff: {
           config: sessionConfig, audience: input.handoffAudience, generate: input.generateHandoff,
         } } : {}),
@@ -2356,12 +2375,13 @@ async function prepareRoomConversationBackends(input: {
             input.sessionId,
             input.messageCursorId,
             agentId,
+            hostThread.id,
           );
       const conversationPrefix = hostPromptFresh
         ? `You are now in ${JSON.stringify(turnSource.conversation_title)}.`
         : null;
       // Only a staged restart may seed a fresh session from a summary.
-      const handoffArtifactId = hostThread.status === "session_reset" ? hostThread.handoff_artifact_id : null;
+      const handoffArtifactId = !input.wechatReply && hostThread.status === "session_reset" ? hostThread.handoff_artifact_id : null;
       const handoffText = hostPromptFresh && handoffArtifactId
         ? await loadHandoffText(input.db, input.identity.spaceId, handoffArtifactId, [input.identity.userId, ...input.handoffAudience])
         : null;
@@ -2386,7 +2406,12 @@ async function prepareRoomConversationBackends(input: {
         threadDigest: hostThread.identity_digest,
         digest: standing.digest,
       });
-      standingContext = { digest: standing.digest, sent: sendStanding };
+      standingContext = {
+        digest: standing.digest,
+        sent: sendStanding,
+        baseline: hostPromptFresh && !hostResumeAttempted && !automaticHandoff && !handoffText
+          && (!sendStanding || standing.text === roomExecutionRules()),
+      };
       hostPromptContext = [
         sendStanding ? standing.text : null,
         conversationPrefix,
@@ -2397,6 +2422,8 @@ async function prepareRoomConversationBackends(input: {
     resolved.set(agentId, {
       ...pinnedBackend,
       session_config: sessionConfig,
+      wechat_reply: input.wechatReply,
+      wechat_model_alternatives: input.wechatModelAlternatives,
       room_id: input.roomId,
       session_id: input.sessionId,
       user_id: input.identity.userId,
@@ -2476,6 +2503,7 @@ async function chargeDelegatedChild(db: Queryable, group: AgentRunGroupRecord, c
 function roomRunModelOverride(
   backend: PreparedRoomConversationBackend | undefined,
   turn: Parameters<typeof roomTurnModelOverride>[0],
+  baseline: { prompt: string; briefId: string | null } | null = null,
 ): Record<string, unknown> | null {
   const routing = {
     ...(roomTurnModelOverride(turn) ?? {}),
@@ -2486,6 +2514,16 @@ function roomRunModelOverride(
   return {
     ...routing,
     execution_mode: "room_conversation.v1",
+    ...(backend.wechat_reply ? { wechat_reply: true, wechat_model_alternatives: backend.wechat_model_alternatives } : {}),
+    // Bind the proof to the composed prompt, since a handoff or retry can replace it.
+    ...(baseline && turn.plannedRecipientRunCount === 1
+      && !turn.retryOfRunId && !turn.coordinationTargets?.length
+      && assignedTask.trim() === turn.content.trim()
+      && (!backend.host_thread || backend.host_standing_context?.baseline === true)
+      ? {
+        room_recipient_instruction_baseline_sha256: createHash("sha256").update(baseline.prompt.trim()).digest("hex"),
+        room_recipient_instruction_baseline_brief_id: baseline.briefId,
+      } : {}),
     ...sessionConfigRunOverride(backend.session_config),
     conversation_backend: {
       schema_version: "conversation_backend.v1",
@@ -2523,7 +2561,7 @@ function roomRunModelOverride(
               : null,
             fresh: backend.host_prompt_fresh,
             ...(backend.automatic_handoff ? { automatic_handoff: backend.automatic_handoff } : {}),
-            ...(backend.host_thread.status === "session_reset" && backend.host_thread.vendor_session_id
+            ...(!backend.wechat_reply && backend.host_thread.status === "session_reset" && backend.host_thread.vendor_session_id
               ? { handoff_candidate: backend.host_thread.handoff_artifact_id } : {}),
             ...(backend.host_standing_context
               ? {
@@ -2710,12 +2748,14 @@ async function listRoomMessagesSinceAgentTurn(
   sessionId: string,
   currentMessageId: string,
   agentId: string,
+  hostThreadId: string,
 ): Promise<RoomPromptMessage[]> {
   const result = await db.query<RoomPromptMessage>(
     // Bounded and ordered by `path_depth`: the window is a stretch of the
     // conversation's visible path, so a branch abandoned elsewhere in the
     // session must not appear in it, and two branches must not interleave by
-    // the clock.
+    // the clock. Only a landed reply from this Host thread can advance
+    // its cursor. Isolated WeChat Runs use the thread lock but never resume it.
     `WITH current_message AS (
        SELECT path_depth, id
          FROM messages
@@ -2724,7 +2764,11 @@ async function listRoomMessagesSinceAgentTurn(
        SELECT message.path_depth, message.id
          FROM messages message
          JOIN current_message current ON true
-        WHERE message.space_id = $1 AND message.session_id = $2
+         JOIN runs web ON web.id = message.run_id AND web.space_id = message.space_id
+        WHERE web.host_task_thread_id = $5
+          AND web.status IN ('succeeded', 'degraded')
+          AND web.model_override_json->'wechat_reply' IS DISTINCT FROM 'true'::jsonb
+          AND message.space_id = $1 AND message.session_id = $2
           AND message.sender_agent_id = $4 AND message.role = 'assistant'
           AND ${visibleMessagePathSql({ alias: "message", spaceParam: "$1", sessionParam: "$2" })}
           AND (message.path_depth, message.id) < (current.path_depth, current.id)
@@ -2745,7 +2789,7 @@ async function listRoomMessagesSinceAgentTurn(
         AND (message.path_depth, message.id) < (current.path_depth, current.id)
         AND (last_agent.id IS NULL OR (message.path_depth, message.id) > (last_agent.path_depth, last_agent.id))
       ORDER BY message.path_depth ASC, message.id ASC`,
-    [spaceId, sessionId, currentMessageId, agentId],
+    [spaceId, sessionId, currentMessageId, agentId, hostThreadId],
   );
   return result.rows;
 }

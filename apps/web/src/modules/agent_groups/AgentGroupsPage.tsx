@@ -9,6 +9,7 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { errMsg } from '../../lib/utils'
+import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
 import type {
   ThreadReferencePick,
   AgentOut,
@@ -123,7 +124,6 @@ export default function AgentGroupsPage() {
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const [changingArchive, setChangingArchive] = useState<string | null>(null)
   const [conversations, setConversations] = useState<RoomConversationRecord[]>([])
-  useRoomConversationRefresh(roomId, setConversations)
   const [draftConversationId, setDraftConversationId] = useState<string | null>(null)
   const locallyCommittedConversations = useRef(new Map<string, RoomConversationRecord>())
   const [executionReady, setExecutionReady] = useState(false)
@@ -186,6 +186,9 @@ export default function AgentGroupsPage() {
     }
     const conversationsRequest = loadAllPages((limit, offset) =>
       roomsApi.conversations(roomId, { limit, offset }))
+    // Awaited below. When the Room read fails first, this one's failure is
+    // the same news and must not surface a second time as unhandled.
+    conversationsRequest.catch(() => undefined)
     const nextDetail = await roomsApi.get(roomId)
     const allConversations = await conversationsRequest
     if (requestSequence !== roomRequestSequence.current) return
@@ -230,8 +233,18 @@ export default function AgentGroupsPage() {
     loadCatalog().catch(error => toast.error(errMsg(error)))
   }, [loadCatalog])
 
-  /** Loads the Room, reporting a failure on the page and as a toast; a retry goes through here too. */
-  const loadRoomReporting = useCallback(async (isCurrent: () => boolean = () => true) => {
+  /**
+   * Loads the Room, reporting a failure on the page and as a toast; a retry goes through here too.
+   *
+   * Only the newest load reports. One a refusal started reads the Room that was
+   * refused; when the person has moved to another Room since (or the refused one
+   * is being read again), its late failure, toast and spinner belong to a page
+   * that is no longer on screen. `loadRoom` already discards its late success.
+   */
+  const reportSequence = useRef(0)
+  const loadRoomReporting = useCallback(async (isWanted: () => boolean = () => true) => {
+    const report = ++reportSequence.current
+    const isCurrent = () => isWanted() && report === reportSequence.current
     setRoomLoading(true)
     setRoomLoadError(null)
     try {
@@ -257,6 +270,40 @@ export default function AgentGroupsPage() {
     void loadRoomReporting(() => !cancelled)
     return () => { cancelled = true }
   }, [loadRoomReporting])
+  // Leaving the page disowns every load still out, including one a refusal or
+  // the retry button started: its late failure belongs to a page no longer shown.
+  useEffect(() => {
+    const sequence = reportSequence
+    return () => { sequence.current += 1 }
+  }, [])
+
+  /**
+   * The Room, or the conversation open in it, was refused to this viewer
+   * (401/403/404) after the page had read it. Nothing read under the earlier
+   * access stays: the page drops what it holds, leaves the conversation, and
+   * reads the Room again — which shows the Room without that conversation,
+   * or the Room's own refusal with a way to retry.
+   */
+  const roomHeld = useRef(false)
+  useEffect(() => { roomHeld.current = detail !== null }, [detail])
+  const roomUnreadable = useCallback((error: unknown) => {
+    // The conversation and the Room's list are both polled, so one loss of
+    // access is usually reported twice. It is handled once: after the first,
+    // the page holds nothing of the Room for a second report to be about.
+    if (!roomId || !isConversationAccessRefusal(error) || !roomHeld.current) return
+    roomHeld.current = false
+    setDetail(null)
+    setConversations([])
+    locallyCommittedConversations.current.clear()
+    setBoundFolderName(null)
+    setOverview(null)
+    setExecutionReady(false)
+    setDraftConversationId(null)
+    if (searchRef.current.get('conversation')) setSearch({ room: roomId })
+    void loadRoomReporting()
+  }, [loadRoomReporting, roomId, setSearch])
+  // Only while the Room is held: a refused Room is not listed again until it loads.
+  useRoomConversationRefresh(detail ? roomId : null, setConversations, undefined, roomUnreadable)
 
   useEffect(() => {
     if (!archivedView || !roomId) return
@@ -581,7 +628,7 @@ export default function AgentGroupsPage() {
     ? conversationAudienceLabel({ isMainline: detail.room.is_mainline, roomOtherMemberNames: detail.other_member_names, audience: currentConversation.audience }, t)
     : detail.room.is_mainline ? visibility : roomAudience
   return (
-    <div className="project-room-conversation flex min-w-0 flex-col gap-4 p-4 md:p-6 lg:h-full lg:min-h-0 lg:overflow-hidden">
+    <div data-conversation-shortcut-context className="project-room-conversation flex min-w-0 flex-col gap-4 p-4 md:p-6 lg:h-full lg:min-h-0 lg:overflow-hidden">
       {mobile && <MobileConversationNavigation
         title={currentConversation?.title || t('collab_ui.conversation.new')}
         room={titleOf(detail.room)} audience={visibility} conversationAudience={conversationAudience}
@@ -720,6 +767,7 @@ export default function AgentGroupsPage() {
                   references={referencesForThisThread}
                   onReferencesRejected={() => setPendingReferences(null)}
                   onConversationUpdated={upsertConversation}
+                  onReadError={roomUnreadable}
                   siblingConversations={conversations}
                   // The same handoff import continuation uses: the picks
                   // remain in the Room-keyed draft until the user sends or

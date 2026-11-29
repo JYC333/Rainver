@@ -56,7 +56,11 @@ export async function reconcilePendingManagedWorkspaceArchives(pool: Pool, hostI
   // Reconciliation and profile archival are independent recoveries. An invalid
   // Location may fail its inventory without preventing other caches retiring.
   if(workspaceRoot){
-    try{const result=await reconcileExecutionWorkspaces(pool,workspaceRoot,{hostId});failures.push(...result.failures);}
+    try{
+      const result=await reconcileExecutionWorkspaces(pool,workspaceRoot,{hostId});
+      failures.push(...result.failures);
+      if(result.proofProbeError)failures.push(result.proofProbeError);
+    }
     catch(error){failures.push(error);}
   }
   const pending = await new PgHostThreadRepository(pool).listPendingManagedWorkspaceArchives(hostId);

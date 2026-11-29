@@ -1,15 +1,81 @@
-import {useEffect,useState} from 'react'
-import {useParams} from 'react-router-dom'
-import type {ProjectMonitoringState} from '@rainver/protocol'
-import {projectMonitoringApi} from '../../../api/client'
-import {useAppTranslation} from '../../../i18n'
-import {Button} from '../../../components/ui/button'
-import {MonitoringReadingView} from './MonitoringReadingView'
-export default function MonitoringPanel(){
- const {projectId=''}=useParams();const {t}=useAppTranslation();const [state,setState]=useState<ProjectMonitoringState|null>(null);const [error,setError]=useState<unknown>(null);const [busy,setBusy]=useState(false);
- useEffect(()=>{let live=true;void projectMonitoringApi.state(projectId).then(s=>{if(live)setState(s)}).catch(e=>{if(live)setError(e)});return()=>{live=false}},[projectId]);
- async function action(fn:()=>Promise<unknown>){setBusy(true);setError(null);try{await fn();setState(await projectMonitoringApi.state(projectId))}catch(e){setError(e)}finally{setBusy(false)}}
- if(error)return <div role="alert">{t('sourceGoals.errorHint')}<Button onClick={()=>void action(async()=>{})}>{t('sourceGoals.retry')}</Button></div>;
- if(!state)return <p role="status">{t('sourceGoals.loading')}</p>;
- return <MonitoringReadingView state={state} busy={busy} action={action} more={async()=>{if(state.candidates_next_offset!=null){const next=await projectMonitoringApi.state(projectId,state.candidates_next_offset);setState({...next,candidates:[...state.candidates,...next.candidates]})}}}/>;
+import { useEffect, useRef, useState } from 'react'
+import type { ProjectMonitoringState } from '@rainver/protocol'
+import { projectMonitoringApi } from '../../../api/client'
+import { useAppTranslation } from '../../../i18n'
+import { Button } from '../../../components/ui/button'
+import { sessionEpoch } from '../../../lib/sessionResidue'
+import { MonitoringReadingView } from './MonitoringReadingView'
+
+export default function MonitoringPanel({ projectId }: { projectId: string }) {
+  const { t } = useAppTranslation()
+  const [state, setState] = useState<ProjectMonitoringState | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [paging, setPaging] = useState(false)
+  const [pageFailed, setPageFailed] = useState(false)
+  const generation = useRef(0)
+  const pendingPage = useRef<number | null>(null)
+
+  useEffect(() => {
+    const version = ++generation.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === generation.current && epoch === sessionEpoch()
+    void projectMonitoringApi.state(projectId).then(
+      next => { if (isCurrent()) setState(next) },
+      () => { if (isCurrent()) setFailed(true) },
+    )
+    return () => { generation.current += 1 }
+  }, [projectId])
+
+  async function action(write?: () => Promise<unknown>) {
+    const version = ++generation.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === generation.current && epoch === sessionEpoch()
+    pendingPage.current = null
+    setPaging(false)
+    setPageFailed(false)
+    setBusy(true)
+    setFailed(false)
+    try {
+      await write?.()
+      if (!isCurrent()) return
+      const next = await projectMonitoringApi.state(projectId)
+      if (isCurrent()) setState(next)
+    } catch {
+      if (isCurrent()) setFailed(true)
+    } finally {
+      if (isCurrent()) setBusy(false)
+    }
+  }
+
+  async function more() {
+    const offset = state?.candidates_next_offset
+    if (offset == null || busy || pendingPage.current !== null) return
+    const version = generation.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === generation.current && epoch === sessionEpoch()
+    pendingPage.current = version
+    setPaging(true)
+    setPageFailed(false)
+    try {
+      const next = await projectMonitoringApi.state(projectId, offset)
+      if (!isCurrent()) return
+      setState(current => current && {
+        ...current,
+        candidates: [...current.candidates, ...next.candidates],
+        candidates_next_offset: next.candidates_next_offset,
+      })
+    } catch {
+      if (isCurrent()) setPageFailed(true)
+    } finally {
+      if (isCurrent()) {
+        pendingPage.current = null
+        setPaging(false)
+      }
+    }
+  }
+
+  if (failed) return <div role="alert">{t('sourceGoals.errorHint')}<Button onClick={() => void action()}>{t('sourceGoals.retry')}</Button></div>
+  if (!state) return <p role="status">{t('sourceGoals.loading')}</p>
+  return <MonitoringReadingView state={state} busy={busy} action={action} more={more} paging={paging} pageFailed={pageFailed} />
 }

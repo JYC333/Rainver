@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { MonitoringAdmissionError } from '../../projects/monitoringControl.js';
 import type { Queryable } from '../../routeUtils/common.js';
 import { withQueryableTransaction } from '../../routeUtils/common.js';
@@ -49,7 +50,7 @@ export async function observePage(db: Queryable, input: Pick<SourceScanItemInput
       author: null,
       occurredAt: null,
       contentHash: version.hash,
-      excerpt: version.document.plain_text.slice(0, 2048),
+      excerpt: excerptHead(version.document.plain_text, 2048),
       metadata: {
         monitoring_page_baseline: true
       },
@@ -96,7 +97,7 @@ export async function observePage(db: Queryable, input: Pick<SourceScanItemInput
           sourceExternalId: `page_change:${createHash('sha256').update(uri).digest('hex')}:${version.hash}`,
           occurredAt: capturedAt,
           contentHash: createHash('sha256').update(`${uri}:${old.content_hash}:${version.hash}`).digest('hex'),
-          excerpt: `Previous: ${priorDocument.plain_text.slice(0, 900)}\nCurrent: ${version.document.plain_text.slice(0, 900)}`,
+          excerpt: `Previous: ${excerptHead(priorDocument.plain_text, 900)}\nCurrent: ${excerptHead(version.document.plain_text, 900)}`,
           metadata: {
             page_uri: uri,
             page_change: {

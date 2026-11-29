@@ -4,7 +4,6 @@ import type { Pool } from "../../db/pool.js";
 import { loadSquashPlan } from "../../db/migrationSquash.js";
 import { applyOperationMigrationSql, originalPluginMigrations, type PluginMigrationSql } from "./migrationSql.js";
 import { operationPackageIdentity } from "./packageIdentity.js";
-import { getOfficialPlugin } from "./registry.js";
 import { pluginRepository } from "./repository.js";
 import { reconcilePluginRole } from "./roleReconcile.js";
 
@@ -46,7 +45,7 @@ function findSource(target: readonly PluginMigrationSql[], rows: readonly Journa
 
 /** The old SQL is embedded in the trusted image and retains the exact original IDs. */
 export async function convertBundledPluginMigrationHistory(pool: Pool, plugin: RainverPlugin, options: ConversionOptions = {}) {
-  if (!plugin.operationManifest || getOfficialPlugin(plugin.id)) throw new Error("Expected a bundled operation plugin");
+  if (!plugin.operationManifest) throw new Error("Expected a bundled operation plugin");
   if (options.apply && (!options.offline || !options.backupReference?.trim())) {
     throw new Error("Apply requires stopped writers (--offline) and a backup reference");
   }

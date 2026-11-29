@@ -14,6 +14,7 @@ import {
   COMPARISON_BATCH_SIZE,
   ProjectResearchMonitorComparisonService,
   parseMonitorComparisons,
+  stanceCounts,
   type MonitorComparison,
 } from "./monitorComparisonService.js";
 import { comparisonBaselineAdmission, resolveNotebookNote } from "./notebookNotes.js";
@@ -453,11 +454,7 @@ export class ProjectResearchStandingComparisonService {
         );
       }
     }
-    const counts = {
-      supports: comparisons.filter((item) => item.stance === "supports").length,
-      contradicts: comparisons.filter((item) => item.stance === "contradicts").length,
-      newDirection: comparisons.filter((item) => item.stance === "new_direction").length,
-    };
+    const counts = stanceCounts(comparisons);
     await db.query(
       `INSERT INTO research_scan_summaries (
          id,space_id,project_id,workflow_id,operation_id,scan_key,scan_window_start,scan_window_end,
@@ -467,7 +464,7 @@ export class ProjectResearchStandingComparisonService {
        ON CONFLICT (space_id,project_id,scan_key) WHERE workflow_id IS NULL DO NOTHING`,
       [randomUUID(), batch.space_id, batch.project_id, `standing:${batch.id}`,
         dateIso(batch.created_at), now.toISOString(), stringIds(batch.source_item_ids_json).length,
-        counts.supports, counts.contradicts, counts.newDirection, JSON.stringify(comparisons)],
+        counts.supports, counts.contradicts, counts.new_direction, JSON.stringify(comparisons)],
     );
   }
 }

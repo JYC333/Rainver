@@ -222,6 +222,29 @@ it('drafts a material from pinned sources, previews it and saves it to Notes fro
       const box = await page.getByRole('button', { name: locale === 'en' ? 'Generate draft' : '生成草稿', exact: true }).boundingBox();
       expect(box!.height).toBeGreaterThanOrEqual(44);
     }
+
+    // Select an unregistered Note from the same Project after the current
+    // material's own Note has been reviewed. The earlier revision stays pinned.
+    await page.getByRole('button', { name: 'Select or create a note', exact: true }).click();
+    const masterRow = page.getByRole('listitem').filter({ hasText: 'Master CV' }).filter({ has: page.getByRole('button', { name: 'Select note', exact: true }) });
+    await masterRow.getByRole('button', { name: 'Select note', exact: true }).click();
+    await expect.poll(async () => (await db.pool.query(
+      'SELECT note_id FROM plugin_phd_application.application_materials WHERE id=$1', [statement],
+    )).rows[0]?.note_id).toBe(master.data.id);
+
+    await page.goto(area.replace(/board$/, 'materials'));
+    await page.getByRole('heading', { name: 'Materials', exact: true }).waitFor();
+    await page.getByLabel('Note title', { exact: true }).fill('Unlinked referee notes');
+    await page.getByRole('button', { name: 'Create note', exact: true }).click();
+    const newNote = page.getByRole('link', { name: 'Unlinked referee notes', exact: true });
+    await newNote.waitFor();
+    const noteId = (await newNote.getAttribute('href'))!.split('/').pop();
+    expect((await db.pool.query('SELECT primary_project_id, title FROM space_objects WHERE id=$1', [noteId])).rows)
+      .toEqual([{ primary_project_id: project, title: 'Unlinked referee notes' }]);
+    const browse = page.getByRole('tabpanel', { name: 'Notes' });
+    await browse.getByText('Master CV', { exact: false }).waitFor();
+    await noOverflow();
+    await shoot('phone-unified-notes-light-en');
     expect(pageErrors).toEqual([]);
   } catch (error) {
     console.error(viteLog.slice(-4000));

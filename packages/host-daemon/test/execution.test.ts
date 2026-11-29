@@ -592,6 +592,69 @@ describe("handleLaunch", () => {
     expect(() => handleStdinClose({ run_id: "no-such-run" })).not.toThrow();
   });
 
+  it("cleans up Cursor after EOF only for the active launch", async () => {
+    const { frames, send, complete } = collectSend();
+    const run_id = "cursor-waiting-after-eof";
+    const launch_id = "cursor-launch";
+    try {
+      await handleLaunch({
+        run_id, launch_id, workspace_location_id: "folder-1",
+        runtime_key: "acp_cursor", keep_stdin_open: true,
+        argv: ["sh", "-c", `
+          echo ready
+          if read -r line; then echo 'input accepted'; fi
+          cat >/dev/null
+          echo eof
+          exec sleep 60
+        `],
+      }, send, () => {});
+      const stdout = () => frames.filter((f) => f.type === "output").map((f) => f.chunk).join("");
+      await vi.waitUntil(() => stdout().includes("ready"));
+      handleStdinClose({ run_id, launch_id: "stale-launch" });
+      handleStdin({ run_id, value: "still active\n" });
+      await vi.waitUntil(() => stdout().includes("input accepted"));
+      expect(frames.some((f) => f.type === "complete")).toBe(false);
+
+      handleStdinClose({ run_id, launch_id });
+      expect(await complete()).toMatchObject({
+        run_id, launch_id, exit_code: 1, timed_out: false, error: null, eof_reaped: true,
+      });
+      expect(stdout()).toContain("eof");
+    } finally {
+      handleTerminate({ run_id, launch_id, force: true });
+    }
+  }, 15_000);
+
+  it("preserves Cursor's own exit status after EOF", async () => {
+    const { send, complete } = collectSend();
+    const run_id = "cursor-natural-exit";
+    const launch_id = "cursor-natural-launch";
+    await handleLaunch({
+      run_id, launch_id, workspace_location_id: "folder-1",
+      runtime_key: "acp_cursor", keep_stdin_open: true,
+      argv: [process.execPath, "-e", `process.stdin.on("end", () => process.exit(7)); process.stdin.resume();`],
+    }, send, () => {});
+    handleStdinClose({ run_id, launch_id });
+    const done = await complete();
+    expect(done.exit_code).toBe(7);
+    expect(done).not.toHaveProperty("eof_reaped");
+  });
+
+  it("preserves an explicit Cursor stop while EOF cleanup is pending", async () => {
+    const { send, complete } = collectSend();
+    const run_id = "cursor-stop-after-eof";
+    const launch_id = "cursor-stop-launch";
+    await handleLaunch({
+      run_id, launch_id, workspace_location_id: "folder-1",
+      runtime_key: "acp_cursor", keep_stdin_open: true, argv: ["sleep", "60"],
+    }, send, () => {});
+    handleStdinClose({ run_id, launch_id });
+    handleTerminate({ run_id, launch_id, force: true });
+    const done = await complete();
+    expect(done.exit_code).toBe(1);
+    expect(done).not.toHaveProperty("eof_reaped");
+  });
+
   it("terminates a running process on request", async () => {
     const { complete, send } = collectSend();
     const launched = handleLaunch(

@@ -1,3 +1,5 @@
+import { listSystemResources, type SystemSkill } from '../../api/systemResources'
+import { Select } from '../../components/ui/select'
 import { useEffect, useState } from 'react'
 import type { SkillBinding, SkillBindingRequest, SkillPackage, SkillPackageContent } from '@rainver/protocol'
 import { ApiRequestError, agentsApi, skillsApi, projectsApi, proposalsApi } from '../../api/client'
@@ -8,13 +10,16 @@ import { errMsg } from '../../lib/utils'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 
-export function SkillPackagePanel({ spaceId, packageId, onChanged }: { spaceId: string; packageId: string; onChanged: () => void }) {
+export function SkillPackagePanel({ spaceId, packageId, onChanged, onVersion }: {
+  spaceId: string; packageId: string; onChanged: () => void; onVersion: (id: string) => void
+}) {
   const { t } = useAppTranslation()
   const { userId, spaces } = useSpace()
   // Space-wide scope decisions are a Space owner's or admin's; others are offered their own scopes.
   const spaceRole = spaces.find(space => space.id === spaceId)?.role
   const canEnableSpace = spaceRole === 'owner' || spaceRole === 'admin'
   const [pkg, setPackage] = useState<SkillPackage | null>(null)
+  const [systemSkill, setSystemSkill] = useState<SystemSkill | null>(null)
   const [content, setContent] = useState<SkillPackageContent | null>(null)
   const [contentError, setContentError] = useState('')
   const [needsReimport, setNeedsReimport] = useState(false)
@@ -49,6 +54,15 @@ export function SkillPackagePanel({ spaceId, packageId, onChanged }: { spaceId: 
       .catch(error => { if (active) setError(errMsg(error)) })
     return () => { active = false }
   }, [scope, spaceId])
+  const builtinKey = pkg?.source?.source_type === 'builtin' ? pkg.source.metadata_json?.builtin_key : undefined
+  useEffect(() => {
+    if (typeof builtinKey !== 'string') return
+    const controller = new AbortController()
+    listSystemResources({ spaceId, signal: controller.signal }, 'skills').then(resources => {
+      if (!controller.signal.aborted) setSystemSkill(resources.skills.find(skill => skill.id === builtinKey) ?? null)
+    }).catch(error => { if (!controller.signal.aborted) setError(errMsg(error)) })
+    return () => controller.abort()
+  }, [builtinKey, spaceId])
   const reviewed = pkg?.status === 'reviewed'
   const builtin = pkg?.source?.source_type === 'builtin'
   const awaitingReview = !builtin && pkg?.status === 'imported'
@@ -114,9 +128,18 @@ export function SkillPackagePanel({ spaceId, packageId, onChanged }: { spaceId: 
         <SpaceLink className="text-xs text-primary underline" to={`/proposals/${pendingId}`}>{t('skill_packages.proposal_details')}</SpaceLink>
       </div>
     </div> : awaitingReview && <p role="status" className="rounded-lg border border-border bg-muted/30 p-3 text-sm">{t('skill_packages.review_before_enable')}</p>}
-    {builtin && <p className="text-sm text-muted-foreground">{t('skill_packages.builtin_description')}</p>}
+    {builtin && <p className="text-sm text-muted-foreground">{t(pkg.role_internal ? 'skill_packages.role_internal_description' : 'skill_packages.builtin_description')}</p>}
+    {systemSkill && <div className="space-y-2 border-t border-border pt-4 text-sm">
+      <p>{t('autonomous_resources.maintainer')} {systemSkill.maintainer} · {t('autonomous_resources.current_version')} {systemSkill.current_version}</p>
+      <Select ariaLabel={t('autonomous_resources.history')} value={packageId} onChange={onVersion}
+        options={systemSkill.releases.map(release => ({ value: release.id, label: release.version }))} />
+      <h3 className="font-medium">{t('autonomous_resources.references')}</h3>
+      {systemSkill.references.length ? <ul className="space-y-1">{systemSkill.references.map(agent =>
+        <li key={agent.id}><SpaceLink className="underline" to={`/agents/${agent.id}`}>{agent.name}</SpaceLink></li>
+      )}</ul> : <p className="text-muted-foreground">{t('autonomous_resources.empty_references')}</p>}
+    </div>}
     {contentError && <p role="alert" className="rounded-lg bg-destructive/5 p-3 text-sm text-destructive">{needsReimport && !builtin && t('skill_packages.reimport')} {contentError}</p>}
-    <div className="space-y-3 border-t border-border pt-4">
+    {!pkg.role_internal && <div className="space-y-3 border-t border-border pt-4">
       <h3 className="text-sm font-medium">{t('skill_packages.scope')}</h3>
       {bindings.map(binding => <p className="text-xs" key={binding.id}>
         {binding.project_id ? t('skill_packages.project') : binding.agent_id ? t('skill_packages.agent') : binding.user_id ? t('skill_packages.user') : t('skill_packages.space')}
@@ -136,7 +159,7 @@ export function SkillPackagePanel({ spaceId, packageId, onChanged }: { spaceId: 
       </div>
       {!reviewed && !builtin && <p className="text-xs text-muted-foreground">{t('skill_packages.project_after_review')}</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-    </div>
+    </div>}
     {content && <div className="space-y-2 border-t border-border pt-4">
       <label className="block space-y-2 text-sm">{t('management_ui.skills.package_files')}<select className="mt-2 block w-full min-w-0 rounded-md border border-border bg-background p-2 text-sm" value={filePath} onChange={event => setFilePath(event.target.value)}>
         {content.files.map(file => <option key={file.path}>{file.path}</option>)}

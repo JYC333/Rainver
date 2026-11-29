@@ -1,7 +1,7 @@
-import {assertDirectSettingsActor} from '../systemActions/operations/actor.js';
+import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgRoomRepository } from "../rooms/repository.js";
-import {AGENT_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
+import {AGENT_OPERATION_SCHEMAS,type AgentSystemResources,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
@@ -20,8 +20,9 @@ import {saveConversationModelSwitch} from '../sessions/conversationQuotaPolicy.j
 import {PgHostThreadRepository} from '../hosts/threadRepository.js';
 import {PgAgentChatRepository,PgAgentRepository} from './repository.js';
 import {AgentMutationError} from './agentMutationError.js';
-import {canChangeAgent} from './agentAccess.js';
-import {applyAgentIdentityPatch,configPatch,hasConfigPatch,optionalArrayBody,optionalRecordBody,parseExecutionConstraints} from './agentRouteInputs.js';
+import type {RuntimeProfileWriteExpectation} from './runtimeProfileAdmission.js';
+import {canChangeAgent,canConfigureAgentResources} from './agentAccess.js';
+import {applyAgentIdentityPatch,configPatch,hasConfigPatch,optionalArrayBody,optionalRecordBody,parseExecutionConstraints,verbatimBodyText} from './agentRouteInputs.js';
 import {instantiateAgentRole} from '../agentRoles/instantiate.js';
 import {pluginOfAgentRole} from '../plugins/agentRoleAdmission.js';
 import {lockOperationPluginScope} from '../plugins/operationEnablement.js';
@@ -94,7 +95,16 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
     case 'agent.update':
      await lockAgent(db,a,i.agent_id!);await assertVisibleAgent(db,a,i.agent_id!);
      if((DEFINITION_FIELDS.some(k=>Object.hasOwn(i,k))||hasConfigPatch(i))&&!await canChangeAgent(db,p,i.agent_id!))throw hidden();return;
-    case 'agent.config.update':case 'agent.version.restore':
+    case 'agent.config.update':
+     await lockAgent(db,a,i.agent_id!);
+     if(i.system_resources!==undefined){
+      if(!await canConfigureAgentResources(db,p,i.agent_id!))throw hidden();
+      if(!i.expected_current_version_id||Object.keys(i).some(k=>!['agent_id','expected_current_version_id','system_resources'].includes(k)))
+       throw new AgentMutationError(422,'Resource edits require a current AgentVersion and only the resource field');
+      return;
+     }
+     if(!await canChangeAgent(db,p,i.agent_id!))throw hidden();return;
+    case 'agent.version.restore':
      await lockAgent(db,a,i.agent_id!);if(!await canChangeAgent(db,p,i.agent_id!))throw hidden();return;
     case 'agent.run.create':
      await lockProjectPlacement(db,a,i.project_id);await assertVisibleAgent(db,a,i.agent_id!);return;
@@ -107,7 +117,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      }
      return;
     case 'conversation.session_config.save':{
-     await assertDirectSettingsActor(db,a);
+     await assertDirectInstructionActor(db,a);
      if(a.principal.kind==='agent'){
       const run=(await db.query<{session_id:string|null}>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`,[a.run_id,a.space_id])).rows[0];
       if(!run?.session_id || run.session_id!==i.session_id || a.effective_origin!=='manual')throw hidden();
@@ -142,6 +152,10 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
    if(id==='agent.runtime_profile.create'||id==='agent.runtime_profile.update'||id==='agent.runtime_profile.ensure_host'){if(!await new PgAgentRepository(db).canReadRuntimeProfiles(a.space_id,a.on_behalf_of_user_id!,out.agent_id!))throw hidden();return;}
    if(id==='agent.run.create'){if(!await new PgRunRepository(db,config).getVisibleRun(a.space_id,a.on_behalf_of_user_id!,out.id))throw hidden();return;}
    if(id==='agent.chat.reset_context'||id==='conversation.session_config.save')return;
+   if(id==='agent.config.update'){
+    if(!await new PgAgentRepository(db).getDetailVisible(a.space_id,a.on_behalf_of_user_id!,out.agent_id!))throw hidden();
+    return;
+   }
    await assertVisibleAgent(db,a,out.agent_id!);
   },
   async execute(db,raw,a){const i={...raw as Input},p=person(a),repo=new PgAgentRepository(db),agentId=i.agent_id!;
@@ -151,7 +165,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      const constraints=parseExecutionConstraints(i.execution_constraints);
      return receipt(await repo.create({spaceId:a.space_id,projectId:i.project_id??null,userId:p.userId,
       name:requiredText(i.name,'name'),description:nullableText(i.description),visibility:i.project_id?'space_shared':'private',
-      roleInstruction:nullableText(i.role_instruction),systemPrompt:nullableText(i.system_prompt),riskLevel:constraints.risk_level,maxRunTimeSeconds:constraints.max_run_time_seconds,
+      roleInstruction:nullableText(i.role_instruction),systemPrompt:verbatimBodyText(i,'system_prompt'),riskLevel:constraints.risk_level,maxRunTimeSeconds:constraints.max_run_time_seconds,
       contextPolicyJson:optionalRecordBody(i,'context_policy_json'),memoryPolicyJson:optionalRecordBody(i,'memory_policy_json'),capabilitiesJson:optionalArrayBody(i,'capabilities_json'),toolPermissionsJson:optionalRecordBody(i,'tool_permissions_json'),
       toolPolicyJson:optionalRecordBody(i,'tool_policy_json'),outputPolicyJson:optionalRecordBody(i,'output_policy_json'),scheduleConfigJson:optionalRecordBody(i,'schedule_config_json'),outputSchemaJson:optionalRecordBody(i,'output_schema_json')}));
     }
@@ -161,11 +175,19 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      // Parse the whole body before the first write: identity and config land in two statements.
      const parsedConfig=hasConfigPatch(body)?configPatch(body,p.userId):null;
      await applyAgentIdentityPatch(repo,a.space_id,p.userId,agentId,body);
-     if(parsedConfig)await repo.updateConfig(a.space_id,agentId,parsedConfig);
-     return receipt({id:agentId});
+     const updated=parsedConfig?await repo.updateConfig(a.space_id,agentId,parsedConfig):null;
+     return updated?.current_version_id?{...receipt({id:agentId}),created_version_id:updated.current_version_id}:receipt({id:agentId});
     }
-    case 'agent.config.update':{const {agent_id:_agent,...body}=i;await repo.updateConfig(a.space_id,agentId,configPatch(body,p.userId));return receipt({id:agentId});}
-    case 'agent.version.restore':await repo.restoreVersion(a.space_id,agentId,i.version_id!,p.userId);return {...receipt({id:agentId}),version_id:i.version_id!};
+    // A definition write's receipt names the version its own transaction made current.
+    case 'agent.config.update':{
+     const {agent_id:_agent,expected_current_version_id:expected,system_resources:resources,...body}=i;
+     const updated=await repo.updateConfig(a.space_id,agentId,{
+      ...configPatch(body,p.userId),...(typeof expected==='string'?{expectedCurrentVersionId:expected}:{}),
+      ...(resources!==undefined?{systemResources:resources as AgentSystemResources}:{}),
+     });
+     return {...receipt({id:agentId}),created_version_id:createdVersion(updated)};
+    }
+    case 'agent.version.restore':{const updated=await repo.restoreVersion(a.space_id,agentId,i.version_id!,p.userId);return {...receipt({id:agentId}),version_id:i.version_id!,created_version_id:createdVersion(updated)};}
     case 'agent.runtime_default.set':{
      const b=raw as {runtime_key:string;backend_mode:'runtime_native'|'model_provider';model_provider_id?:string|null;model_name?:string|null;runtime_config_json?:Record<string,unknown>|null};
      await repo.setSpaceAgentRuntimeDefault(a.space_id,{runtimeKey:b.runtime_key,backendMode:b.backend_mode,modelProviderId:b.model_provider_id,modelName:b.model_name,runtimeConfigJson:b.runtime_config_json});
@@ -186,7 +208,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
     }
     case 'agent.runtime_profile.update':{
      assertNoProfileCredential(i);
-     const profile=await repo.updateRuntimeProfile(a.space_id,agentId,i.profile_id!,{...runtimeProfilePatchFields(i),actorUserId:p.userId});
+     const profile=await repo.updateRuntimeProfile(a.space_id,agentId,i.profile_id!,{...runtimeProfilePatchFields(i),expected:runtimeProfileExpectation(i.expected),actorUserId:p.userId});
      return {id:profile.id,space_id:a.space_id,agent_id:agentId,profile_id:profile.id};
     }
     case 'agent.runtime_profile.ensure_host':{
@@ -254,6 +276,8 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
  }));
 }
 
+/** The version a definition write's own transaction made current (read inside that transaction). */
+function createdVersion(agent:{current_version_id:string|null}):string{if(!agent.current_version_id)throw new Error('Definition write produced no current version');return agent.current_version_id;}
 function requiredText(value:unknown,key:string):string{const text=nullableText(value);if(!text)throw new AgentMutationError(422,`${key} is required`);return text;}
 function nullableText(value:unknown):string|null{if(value===null||value===undefined)return null;if(typeof value!=='string')throw new AgentMutationError(422,'Expected a string or null');const t=value.trim();return t||null;}
 /** Package-install egress and CLI credentials are never Runtime Profile authority. */
@@ -263,6 +287,21 @@ function assertNoProfileCredential(body:Record<string,unknown>){
  if(Object.hasOwn(config,'credential_profile_id'))throw new AgentMutationError(422,'Rainver brokers no CLI credential: a CLI Agent names an execution host and an installation on it');
 }
 const PATCH_FIELDS={name:'name',runtime_key:'runtimeKey',backend_mode:'backendMode',model_provider_id:'modelProviderId',model_name:'modelName',execution_host_id:'executionHostId',workspace_location_id:'workspaceLocationId',workspace_mode:'workspaceMode',runtime_installation:'runtimeInstallation',runtime_config_json:'runtimeConfigJson',runtime_policy_json:'runtimePolicyJson',enabled:'enabled',is_default:'isDefault'} as const;
+function runtimeProfileExpectation(value:unknown):RuntimeProfileWriteExpectation|undefined{
+ if(!value||typeof value!=='object')return undefined;const e=value as Record<string,unknown>,out:RuntimeProfileWriteExpectation={};
+ if(Object.hasOwn(e,'is_default'))out.isDefault=e.is_default as boolean;
+ if(Object.hasOwn(e,'backend_mode'))out.backendMode=e.backend_mode as RuntimeProfileWriteExpectation['backendMode'];
+ if(Object.hasOwn(e,'model_provider_id'))out.modelProviderId=(e.model_provider_id as string|null)??null;
+ if(Object.hasOwn(e,'model_name'))out.modelName=(e.model_name as string|null)??null;
+ if(Object.hasOwn(e,'name'))out.name=e.name as string;
+ if(Object.hasOwn(e,'runtime_key'))out.runtimeKey=e.runtime_key as string;
+ if(Object.hasOwn(e,'execution_host_id'))out.executionHostId=(e.execution_host_id as string|null)??null;
+ if(Object.hasOwn(e,'workspace_location_id'))out.workspaceLocationId=(e.workspace_location_id as string|null)??null;
+ if(Object.hasOwn(e,'workspace_mode'))out.workspaceMode=(e.workspace_mode as RuntimeProfileWriteExpectation['workspaceMode'])??null;
+ if(Object.hasOwn(e,'runtime_installation'))out.runtimeInstallation=(e.runtime_installation as string|null)??null;
+ if(Object.hasOwn(e,'enabled'))out.enabled=e.enabled as boolean;
+ return out;
+}
 /** Only the keys the body actually carries: an absent key is not a cleared one. */
 function runtimeProfilePatchFields(body:Record<string,unknown>){
  const fields:Record<string,unknown>={};

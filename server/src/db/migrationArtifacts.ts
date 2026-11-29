@@ -133,10 +133,21 @@ function converts(history: readonly MigrationIdentity[], pair: ArchivedPair): bo
  */
 function cutoverPath(pairs: readonly ArchivedPair[], applied: readonly MigrationIdentity[], checkout: readonly MigrationIdentity[], allowCurrent: boolean): ArchivedPair[] {
   const best = (paths: ArchivedPair[][]): ArchivedPair[] => {
-    const longest = Math.max(...paths.map((path) => path.at(-1)!.target.length));
-    const selected = paths.filter((path) => path.at(-1)!.target.length === longest);
-    if (selected.length !== 1) throw new Error("Ambiguous migration archives for this database's history; select --archive explicitly");
-    return selected[0];
+    let selected: ArchivedPair[] | undefined;
+    let longest = -Infinity;
+    let tied = false;
+    for (const path of paths) {
+      const length = path.at(-1)!.target.length;
+      if (length > longest) {
+        selected = path;
+        longest = length;
+        tied = false;
+      } else if (length === longest) {
+        tied = true;
+      }
+    }
+    if (!selected || tied) throw new Error("Ambiguous migration archives for this database's history; select --archive explicitly");
+    return selected;
   };
   // Nothing left to convert only while the history itself follows the checkout;
   // a history past a target on development files still needs their pair.

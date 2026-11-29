@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentAttentionQuery, AgentAttentionPage, AgentAttentionRevision, AgentAttentionReadRequest, AgentWorkItem } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
-import { contentReadSql, contentAccessLevelSql, runReadSql, proposalReadSql } from "../access/contentAccessSql.js";
+import { contentReadSql, contentAccessLevelSql, runReadSql, proposalReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { responsibleUserSql, responsibleAgentSql } from "../projectWork/index.js";
 import { visibleRoomTranscriptSql, openHumanQuestionSql, attentionSessionReadSql } from "../sessions/index.js";
@@ -26,6 +26,7 @@ export interface RunFact extends WorkRunFacts {
   owner_user_id: string | null;
   instructed_by_user_id: string | null;
   project_id: string | null;
+  project_name?: string | null;
   room_id: string | null;
   group_title: string | null;
   session_readable: boolean;
@@ -57,11 +58,14 @@ export interface RunFact extends WorkRunFacts {
   dependency_run_ids: string[];
   chat_completed: "succeeded" | "failed" | null;
   is_chat_turn: boolean;
+  pending_delegations: boolean;
+  superseded_by_delegation_continuation: boolean;
 }
 export interface TaskFact {
   id: string;
   space_id: string;
   project_id: string | null;
+  project_name?: string | null;
   title: string;
   status: AgentWorkItem["task_status"];
   completed_at: string | null;
@@ -251,10 +255,15 @@ export class AgentAttentionRepository {
         r.error_json->>'supervisor_review'='true' AS supervisor_review,
         ${level("run", "r")} AS effective_level
       FROM runs r WHERE ${runReadSql("$1")} AND ($2::varchar[] IS NULL OR r.id=ANY($2))
+        AND NOT EXISTS (
+          SELECT 1 FROM sessions connector_session
+          WHERE connector_session.space_id=r.space_id AND connector_session.id=r.session_id
+            AND connector_session.metadata_json->'wechat_personal'='true'::jsonb
+        )
     )
     SELECT r.id,r.space_id,r.execution_kind,r.agent_id,r.status,r.owner_user_id,r.instructed_by_user_id,
       CASE WHEN r.effective_level='full' THEN left(agent.name,500) END AS agent_name,r.runtime_key,
-      COALESCE(r.project_id,g.project_id,s.project_id) AS project_id,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
+      COALESCE(r.project_id,g.project_id,s.project_id) AS project_id,project.name AS project_name,r.session_id,r.parent_run_id,r.root_run_id,r.cause_run_id,r.delegation_id,
       r.trigger_origin,r.run_role,r.run_group_id,r.contract_source,r.reading_background,
       COALESCE(origin.automation_id,workflow_origin.automation_id) AS automation_id,COALESCE(origin.workflow_execution_id,workflow_origin.id) AS workflow_execution_id,ac.id AS autonomy_candidate_id,ac.launch_tick_id AS autonomy_tick_id,
       COALESCE((r.wait_flags->>'waiting_for_quota')::boolean,false) AS wait_quota,COALESCE((r.wait_flags->>'waiting_for_turn')::boolean,false) AS wait_turn,
@@ -282,11 +291,37 @@ export class AgentAttentionRepository {
       ${openHumanQuestionSql("m", "r")} AS question_open,
       COALESCE(r.instructed_by_user_id,r.owner_user_id) AS question_user_id,
       completion.status AS chat_completed,
-      COALESCE(r.is_chat_turn,false) AS is_chat_turn
+      COALESCE(r.is_chat_turn,false) AS is_chat_turn,
+      (EXISTS (SELECT 1 FROM run_delegations d
+        WHERE d.space_id=r.space_id AND d.parent_run_id=r.id AND d.status IN ('requested','queued','running'))
+       OR (g.room_id IS NULL AND EXISTS (SELECT 1 FROM run_delegations d
+         WHERE d.space_id=r.space_id AND d.group_id=g.id AND d.status IN ('requested','queued','running')))
+       OR COALESCE(room_handoff.pending,false)) AS pending_delegations,
+      COALESCE(room_handoff.later_continuation,false) AS superseded_by_delegation_continuation
     FROM readable r
     LEFT JOIN agents agent ON agent.id=r.agent_id AND agent.space_id=r.space_id
     LEFT JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
     LEFT JOIN sessions s ON s.id=COALESCE(g.session_id,r.session_id) AND s.space_id=r.space_id
+    LEFT JOIN LATERAL (
+      SELECT bool_or(EXISTS (SELECT 1 FROM run_delegations d
+        WHERE d.space_id=related.space_id AND d.group_id=related.id AND (
+          d.status IN ('requested','queued','running') OR EXISTS (
+            SELECT 1 FROM jobs retry WHERE retry.space_id=d.space_id
+              AND retry.job_type='room_delegation_completion_retry'
+              AND retry.status IN ('pending','claimed','running')
+              AND retry.payload_json->>'delegation_id'=d.id)))) AS pending,
+        bool_or((related.created_at,related.id)>(g.created_at,g.id) AND EXISTS (
+          SELECT 1 FROM messages trigger WHERE trigger.space_id=related.space_id AND trigger.id=related.trigger_message_id
+            AND trigger.metadata_json->>'continuation_event_kind'='agent_delegation_result')) AS later_continuation
+      FROM agent_run_groups related
+      WHERE g.room_id IS NOT NULL AND g.session_id IS NOT NULL AND r.delegation_id IS NULL
+        AND (g.budget_json->>'container_group_id' IS NOT NULL OR EXISTS (
+          SELECT 1 FROM run_delegations initial WHERE initial.space_id=g.space_id AND initial.group_id=g.id))
+        AND related.space_id=g.space_id AND related.room_id=g.room_id AND related.session_id=g.session_id
+        AND COALESCE(related.budget_json->>'container_group_id',related.id)=COALESCE(g.budget_json->>'container_group_id',g.id)
+    ) room_handoff ON true
+    LEFT JOIN projects project ON project.id=COALESCE(r.project_id,g.project_id,s.project_id)
+      AND project.space_id=r.space_id AND ${projectReadAccessSql("project.space_id", "project.id", "$1")}
     LEFT JOIN LATERAL (
       SELECT ar.automation_id,ar.workflow_execution_id FROM automation_runs ar
       JOIN automations auto ON auto.id=ar.automation_id AND auto.space_id=r.space_id
@@ -344,7 +379,8 @@ export class AgentAttentionRepository {
     }
     const runIds = runs.rows.map(run => run.id);
     const taskIds = [...new Set(runs.rows.flatMap(run => [...(run.task_ids ?? []), ...(run.plan_task_id ? [run.plan_task_id] : [])]))];
-    const tasks = await this.db.query<TaskFact>(`SELECT t.id,t.space_id,t.project_id,left(t.title,500) AS title,t.status,
+    const tasks = await this.db.query<TaskFact>(`SELECT t.id,t.space_id,t.project_id,
+      CASE WHEN ${projectReadAccessSql("p.space_id", "p.id", "$1")} THEN p.name END AS project_name,left(t.title,500) AS title,t.status,
       t.completed_at::text,t.updated_at::text,t.source_run_id,
       ${responsibleUserSql("t", "p")} AS responsible_user_id,
       ${responsibleAgentSql("t")} AS responsible_agent_id,

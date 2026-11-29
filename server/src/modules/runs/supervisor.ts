@@ -66,7 +66,8 @@ export class PgRunSupervisor implements RunSupervisorPort {
     // Leave it terminal so thread settlement restores the source session
     // and the existing conversation recovery surface can show the failure.
     const override = objectValue(input.run.model_override_json);
-    if (typeof objectValue(override.host_thread).handoff_candidate === "string"
+    if (override.wechat_reply === true
+      || typeof objectValue(override.host_thread).handoff_candidate === "string"
       || typeof override.automatic_handoff_for === "string") return null;
     const managedFailFast = isManagedFailFastRun(input.run);
     const interactiveChat = isInteractiveChatRun(input.run);

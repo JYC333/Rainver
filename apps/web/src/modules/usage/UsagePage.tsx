@@ -577,11 +577,13 @@ function TokenUsageDashboard() {
     ...safeItems(data.dimensions?.custom_dimension_keys).map(key => ({ value: key, label: key })),
   ], [data.dimensions?.custom_dimension_keys, t])
 
-  const timeBuckets = useMemo(
-    () => buildTimeseriesBuckets(data.timeseries?.items ?? []),
-    [data.timeseries?.items],
-  )
-  const maxBucketTokens = Math.max(1, ...timeBuckets.map(bucket => bucket.total))
+  const { timeBuckets, maxBucketTokens } = useMemo(() => {
+    const buckets = buildTimeseriesBuckets(data.timeseries?.items ?? [])
+    return {
+      timeBuckets: buckets,
+      maxBucketTokens: buckets.reduce((max, bucket) => Math.max(max, bucket.total), 1),
+    }
+  }, [data.timeseries?.items])
   const dimensionRows = data.dimensionSummary?.items ?? []
   const missingDimensionRow = dimensionRows.find(row => row.group_key === 'missing')
 

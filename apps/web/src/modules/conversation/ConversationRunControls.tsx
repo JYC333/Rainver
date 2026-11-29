@@ -1,3 +1,4 @@
+import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import {TurnWorkspaceSummary} from './TurnWorkspaceSummary'
 import { canDecideAuthorization, hasRunAuthorizationPause, useRunActions } from '../runs/useRunActions'
 import { RunQuotaRecoveryControls, runQuotaRecovery } from '../runs/RunQuotaRecoveryControls'
@@ -24,6 +25,9 @@ function ConversationRunControlsContent({
   run: suppliedRun,
   projectId,
   onRetry,
+  turnFailed = false,
+  turnSettled = false,
+  retryBlocked,
   agentLabel,
   showStatus = true,
   onChanged,
@@ -36,6 +40,20 @@ function ConversationRunControlsContent({
   projectId?: string | null
   /** The containing surface supplies retry unless readOnly or delegated; Run standing is separate. */
   onRetry?: (runId: string) => Promise<void>
+  /**
+   * The server settled this Run's turn as failed. Retry runs only a Run whose
+   * execution failed (the server's rule too); a turn that failed after its Run
+   * completed — its reply was not delivered — says why it is not offered.
+   */
+  turnFailed?: boolean
+  turnSettled?: boolean
+  /**
+   * A Room retry dispatches the person's whole message again, so it is offered
+   * only when every Run of it failed (the server's rule too): `completed` when
+   * another recipient carried its instruction out, `unsettled` while another
+   * has not been seen failed.
+   */
+  retryBlocked?: 'completed' | 'unsettled'
   /** Whose Run these controls belong to, when one message started several. */
   agentLabel?: string
   /** Room Agent turns already state their own progress beside the work. */
@@ -72,23 +90,29 @@ function ConversationRunControlsContent({
     return () => { cancelled = true }
   }, [run, runId, scope, authorizationRefresh])
 
+  const suppliedStatus = suppliedRun?.status
+  const pollInterval = suppliedStatus && TERMINAL_RUN_STATUSES.has(suppliedStatus) ? null
+    : run?.status === 'cancelling' ? 700
+    : run && !suppliedRun && !TERMINAL_RUN_STATUSES.has(run.status) ? 2000 : null
   useEffect(() => {
-    if (!run || (run.status !== 'cancelling' && (suppliedRun || TERMINAL_RUN_STATUSES.has(run.status)))) return
-    let cancelled = false
+    if (pollInterval === null) return
+    const controller = new AbortController()
+    const signal = mergeAbortSignals(scope.signal, controller.signal)!
+    let inFlight = false
     const poll = () => {
-      void runsApi.get(runId, scope).then(next => {
-        if (!cancelled) {
-          setRun(next)
-        }
-      }).catch(() => undefined)
+      if (inFlight || signal.aborted) return
+      inFlight = true
+      void runsApi.get(runId, { ...scope, signal }).then(next => {
+        if (!signal.aborted) setRun(next)
+      }).catch(() => undefined).finally(() => { inFlight = false })
     }
-    const timer = window.setInterval(poll, run.status === 'cancelling' ? 700 : 2000)
+    const timer = window.setInterval(poll, pollInterval)
     poll()
     return () => {
-      cancelled = true
+      controller.abort()
       window.clearInterval(timer)
     }
-  }, [run?.status, runId, scope, suppliedRun])
+  }, [pollInterval, runId, scope, suppliedStatus])
 
   const standing = !scope.actionUserId || Boolean(run && (run.owner_user_id === scope.actionUserId || run.instructed_by_user_id === scope.actionUserId))
   // UI eligibility only; owning endpoints reauthorize every command.
@@ -98,7 +122,7 @@ function ConversationRunControlsContent({
     && POLICY_RISK_LEVEL_VALUES.indexOf(risk.data) <= POLICY_RISK_LEVEL_VALUES.indexOf(ceiling)
   const canResume = !scope.actionUserId || (run?.error_json?.supervisor_review === true ? standing : riskAllowed)
   const terminal = Boolean(run && TERMINAL_RUN_STATUSES.has(run.status))
-  const active = Boolean(run && !terminal)
+  const active = Boolean(run && !terminal && !turnSettled)
   useEffect(() => {
     let cancelled = false
     setAuthorizationRequests([])
@@ -162,7 +186,8 @@ function ConversationRunControlsContent({
     {stopError && (!active || reviewOnly || run?.status === 'waiting_for_review') && <p className="text-xs text-destructive" role="alert">{stopError}</p>}
     {actions.refreshError && <p className="text-xs text-muted-foreground" role="status">{t('conversation_ui.run.refresh_failed', { message: actions.refreshError })}</p>}
     {run?.status === 'cancelled' && <p className="text-xs text-muted-foreground">{t('conversation_ui.run.cancelled')}</p>}
-    {run?.status === 'failed' && onRetry && (
+    {run?.status === 'failed' && onRetry && retryBlocked === 'completed' && <p className="text-xs text-muted-foreground" role="status">{t('conversation_ui.run.batch_completed_not_retried')}</p>}
+    {run?.status === 'failed' && onRetry && !retryBlocked && (
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" variant="outline" className="h-7" disabled={retrying} onClick={() => void retry()}>
           {retrying ? <Loader2 className="mr-1 size-3 animate-spin" /> : <RefreshCw className="mr-1 size-3" />}{t('conversation_ui.run.retry')}
@@ -170,6 +195,7 @@ function ConversationRunControlsContent({
         {retryError && <span className="text-xs text-destructive" role="alert">{retryError}</span>}
       </div>
     )}
+    {turnFailed && onRetry && (run?.status === 'succeeded' || run?.status === 'degraded') && <p className="text-xs text-muted-foreground" role="status">{t('conversation_ui.run.completed_not_retried')}</p>}
     {terminal && run && !reviewOnly && workspaceSummary && <TurnWorkspaceSummary runs={[run]} projectId={projectId} />}
   </div>
 }

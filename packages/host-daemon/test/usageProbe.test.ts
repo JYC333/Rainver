@@ -125,6 +125,114 @@ describe("probing one copy on this host", () => {
     await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify(credentials));
   }
 
+  it("reports usage waiting for renewal when Claude's access token expired but the login can renew", async () => {
+    await installClaude({ claudeAiOauth: { accessToken: "expired", expiresAt: 1, refreshToken: "fixture" } });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(probeUsage({ runtime_key: "claude_code", installation: "managed:1.0.0", login: null, timeout_seconds: 3 }))
+      .resolves.toMatchObject({ available: false, error: "Claude usage will be available after Claude Code renews this login on the host." });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe.runIf(process.platform === "linux")("Cursor's selected Linux CLI login", () => {
+    const frame = {
+      runtime_key: "acp_cursor", installation: "managed:1.0.0", login: null, timeout_seconds: 5,
+      // A fixture path distinct from Cursor's default pins use of the supplied state boundary.
+      state: { env: {}, home_subdir: ".fixture-config", credential_file: "cursor/fixture-auth.json" },
+    };
+
+    async function installCursor(expiresIn = 3600) {
+      const tree = join(configDir, "tools", frame.runtime_key, "1.0.0");
+      const home = managedToolHome(frame.runtime_key);
+      const auth = join(home, frame.state.home_subdir, frame.state.credential_file);
+      const payload = Buffer.from(JSON.stringify({ sub: "issuer|user_fixture", exp: Date.now() / 1000 + expiresIn })).toString("base64url");
+      const token = `fixture.${payload}.signature`;
+      await mkdir(tree, { recursive: true });
+      await mkdir(join(home, frame.state.home_subdir, "cursor"), { recursive: true });
+      await writeFile(join(tree, "manifest.json"), JSON.stringify({
+        runtime_key: frame.runtime_key, version: "1.0.0", command: "/bin/true", args: [], env: {},
+        home, login_command: null, login: null, installed_at: "",
+      }));
+      await writeFile(auth, JSON.stringify({ accessToken: token, refreshToken: "private-refresh" }));
+      return { auth, token };
+    }
+
+    it("requests the fixed endpoint without redirects and reports the monthly meter", async () => {
+      const { token } = await installCursor();
+      const fetchMock = vi.fn().mockResolvedValue(Response.json({
+        individualUsage: { plan: { totalPercentUsed: 124.6 } },
+        billingCycleEnd: "2099-12-01T00:00:00Z", ignored: token,
+      }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const quota = await probeUsage(frame);
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith("https://cursor.com/api/usage-summary", expect.objectContaining({
+        redirect: "error",
+        headers: { Accept: "application/json", Cookie: `WorkosCursorSessionToken=user_fixture%3A%3A${token}` },
+      }));
+      expect(quota).toMatchObject({ available: true, session_pct: null, week_pct: null, windows: [
+        { id: "cursor_billing_cycle", scope: "account", used_pct: 125, resets: "Resets 2099-12-01T00:00:00.000Z" },
+      ] });
+      expect(JSON.stringify(quota)).not.toContain(token);
+    });
+
+    it.each([
+      { plan: { used: 0, limit: 100 }, expected: 0 },
+      { plan: { used: 17, limit: 0 }, expected: null },
+      { plan: { limit: 100, autoPercentUsed: 0 }, expected: null },
+    ])("only reports measured plan usage for $plan", async ({ plan, expected }) => {
+      await installCursor();
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+        individualUsage: { plan, overall: { used: 175, limit: 200 }, onDemand: { used: 150, limit: 100 } },
+        teamUsage: { pooled: { used: 4, limit: 100 } },
+      })));
+      const quota = await probeUsage(frame);
+      if (expected === null) {
+        expect(quota).toMatchObject({ available: false, error: expect.stringContaining("did not report") });
+      } else {
+        expect(quota).toMatchObject({ available: true, windows: [{ used_pct: expected, resets: null }] });
+      }
+    });
+
+    it.each([-10, 30])("makes no request when the access token expires in %s seconds", async expiresIn => {
+      await installCursor(expiresIn);
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      expect(await probeUsage(frame)).toMatchObject({ available: false, error: expect.stringContaining("temporarily unavailable") });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("does not publish an ended cycle as a fresh measurement", async () => {
+      await installCursor();
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
+        individualUsage: { plan: { used: 99, limit: 100 } },
+        billingCycleEnd: "2020-01-01T00:00:00Z",
+      })));
+      expect(await probeUsage(frame)).toMatchObject({
+        available: false, error: expect.stringContaining("already ended"),
+      });
+    });
+
+    it("discards a measurement if the installation changes login during the request", async () => {
+      const { auth } = await installCursor();
+      vi.stubGlobal("fetch", vi.fn(async () => {
+        await writeFile(auth, "{}");
+        return Response.json({ individualUsage: { plan: { totalPercentUsed: 23 } } });
+      }));
+      expect(await probeUsage(frame)).toMatchObject({ available: false, account: null, error: expect.stringContaining("login changed") });
+    });
+
+    it("keeps failures private and never tries a second login", async () => {
+      const { token } = await installCursor();
+      const fetchMock = vi.fn().mockRejectedValue(new Error(token));
+      vi.stubGlobal("fetch", fetchMock);
+      expect(await probeUsage(frame)).toMatchObject({
+        available: false, error: "Cursor usage API was unreachable or returned an unreadable response.",
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("reports a copy that cannot start without naming this host's paths", async () => {
     const tree = join(configDir, "tools", "codex_cli", "1.0.0");
     await mkdir(tree, { recursive: true });

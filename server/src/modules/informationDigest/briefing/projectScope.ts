@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { canReadProject, canWriteProject, projectReaderIds } from "../../projects/access.js";
 import { contentAccessLevelSql } from "../../access/contentAccessSql.js";
@@ -108,7 +109,7 @@ export function projectBriefingScope(spaceId: string, projectId: string): Briefi
       if (brief) {
         const source = { type: "brief_version" as const, id: brief.id, revision: brief.version };
         const add = (kind: BriefingContextEntry["kind"], label: string, text: string | null) => {
-          if (text?.trim()) entries.push({ kind, label, text: text.trim().slice(0, 1200), source });
+          if (text?.trim()) entries.push({ kind, label, text: excerptHead(text.trim(), 1200), source });
         };
         add("project_goal", "Project goal", brief.goal);
         add("project_scope", "Project scope", [brief.scope_included && `In scope: ${brief.scope_included}`, brief.scope_excluded && `Out of scope: ${brief.scope_excluded}`].filter(Boolean).join("\n") || null);
@@ -129,7 +130,7 @@ export function projectBriefingScope(spaceId: string, projectId: string): Briefi
       for (const task of tasks.rows) {
         entries.push({
           kind: "task",
-          label: `Task: ${task.title}`.slice(0, 200),
+          label: excerptHead(`Task: ${task.title}`, 200),
           text: `${task.title} (status ${task.status}, priority ${task.priority})`,
           source: { type: "task", id: task.id, revision: new Date(task.updated_at).toISOString() },
         });

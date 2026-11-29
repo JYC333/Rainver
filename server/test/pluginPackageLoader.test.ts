@@ -18,7 +18,7 @@ export default { id: ${JSON.stringify(id)}, version: "0.1.0", activate() {}${ope
 async function pkg(root: string, id: string, options: { operation?: boolean; main?: string } = {}) {
   const dir = join(root, id);
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, "runtime.mjs"), runtime(id, options.operation ?? false));
+  await writeFile(join(dir, "runtime.mjs"), runtime(id, options.operation ?? true));
   await writeFile(join(dir, "plugin.json"), JSON.stringify({
     id, version: "0.1.0", kind: "official_plugin", server: { main: options.main ?? "runtime.mjs" },
   }));
@@ -33,66 +33,50 @@ async function artifactRoot() {
 
 const imported = () => ((globalThis as Record<string, unknown>).__loaderProbe as string[] | undefined) ?? [];
 
+async function writeIndex(root: string, packages: string[], operationPackages?: string[]) {
+  await writeFile(join(root, "packages.json"), JSON.stringify({
+    packages, operation_packages: operationPackages,
+  }));
+}
+
 describe("official plugin package loader admission", () => {
-  it("imports only descriptor or build-index packages, never one that admits itself", async () => {
+  it("imports only directories listed as both built packages and operation packages", async () => {
     const root = await artifactRoot();
-    await pkg(root, "legacy_known");
-    await pkg(root, "built_operation", { operation: true });
-    await pkg(root, "stray_operation", { operation: true });
-    await writeFile(join(root, "packages.json"), JSON.stringify({
-      packages: ["built_operation", "legacy_known"], operation_packages: ["built_operation"],
-    }));
+    await pkg(root, "admitted");
+    await pkg(root, "built_only");
+    await pkg(root, "operation_only");
+    await pkg(root, "unlisted");
+    await writeIndex(root, ["admitted", "built_only"], ["admitted", "operation_only"]);
 
-    const plugins = await loadOfficialPluginPackages(root, {
-      allowedPluginIds: ["legacy_known"], includeOperationPlugins: true,
-    });
+    const plugins = await loadOfficialPluginPackages(root);
 
-    expect(plugins.map((plugin) => plugin.id)).toEqual(["built_operation", "legacy_known"]);
-    expect(imported()).not.toContain("stray_operation");
-  });
-
-  it("never imports a build-index package the build did not record as an operation package", async () => {
-    const root = await artifactRoot();
-    await pkg(root, "legacy_known");
-    await pkg(root, "built_legacy");
-    await pkg(root, "built_operation", { operation: true });
-    await writeFile(join(root, "packages.json"), JSON.stringify({
-      packages: ["built_legacy", "built_operation"], operation_packages: ["built_operation", "not_built"],
-    }));
-
-    const plugins = await loadOfficialPluginPackages(root, {
-      allowedPluginIds: ["legacy_known"], includeOperationPlugins: true,
-    });
-
-    expect(plugins.map((plugin) => plugin.id)).toEqual(["built_operation", "legacy_known"]);
-    expect(imported().sort()).toEqual(["built_operation", "legacy_known"]);
+    expect(plugins.map((plugin) => plugin.id)).toEqual(["admitted"]);
+    expect(imported()).toEqual(["admitted"]);
   });
 
   it("admits nothing from an older build index that records no categories", async () => {
     const root = await artifactRoot();
-    await pkg(root, "legacy_known");
-    await pkg(root, "built_operation", { operation: true });
-    await writeFile(join(root, "packages.json"), JSON.stringify({ packages: ["built_operation", "legacy_known"] }));
+    await pkg(root, "built_operation");
+    await writeIndex(root, ["built_operation"]);
 
-    const plugins = await loadOfficialPluginPackages(root, {
-      allowedPluginIds: ["legacy_known"], includeOperationPlugins: true,
-    });
-
-    expect(plugins.map((plugin) => plugin.id)).toEqual(["legacy_known"]);
-    expect(imported()).toEqual(["legacy_known"]);
+    expect(await loadOfficialPluginPackages(root)).toEqual([]);
+    expect(imported()).toEqual([]);
   });
 
-  it("admits no operation package without a build index", async () => {
+  it("imports nothing without a build index", async () => {
     const root = await artifactRoot();
-    await pkg(root, "legacy_known");
-    await pkg(root, "stray_operation", { operation: true });
+    await pkg(root, "stray_operation");
 
-    const plugins = await loadOfficialPluginPackages(root, {
-      allowedPluginIds: ["legacy_known"], includeOperationPlugins: true,
-    });
+    expect(await loadOfficialPluginPackages(root)).toEqual([]);
+    expect(imported()).toEqual([]);
+  });
 
-    expect(plugins.map((plugin) => plugin.id)).toEqual(["legacy_known"]);
-    expect(imported()).toEqual(["legacy_known"]);
+  it("excludes an indexed runtime that does not export an operation manifest", async () => {
+    const root = await artifactRoot();
+    await pkg(root, "indexed", { operation: false });
+    await writeIndex(root, ["indexed"], ["indexed"]);
+
+    expect(await loadOfficialPluginPackages(root)).toEqual([]);
   });
 
   it("refuses a server entry outside its package, directly or through a symlink", async () => {
@@ -101,13 +85,15 @@ describe("official plugin package loader admission", () => {
 
     const relative = await artifactRoot();
     await pkg(relative, "escaped", { main: `../../${outside.split("/").pop()}/runtime.mjs` });
-    await expect(loadOfficialPluginPackages(relative, { allowedPluginIds: ["escaped"] }))
+    await writeIndex(relative, ["escaped"], ["escaped"]);
+    await expect(loadOfficialPluginPackages(relative))
       .rejects.toThrow(/escapes its package/);
 
     const linked = await artifactRoot();
     const dir = await pkg(linked, "escaped", { main: "linked.mjs" });
     await symlink(join(outside, "runtime.mjs"), join(dir, "linked.mjs"));
-    await expect(loadOfficialPluginPackages(linked, { allowedPluginIds: ["escaped"] }))
+    await writeIndex(linked, ["escaped"], ["escaped"]);
+    await expect(loadOfficialPluginPackages(linked))
       .rejects.toThrow(/escapes its package/);
     expect(imported()).toEqual([]);
   });
@@ -118,7 +104,8 @@ describe("official plugin package loader admission", () => {
     await writeFile(join(dir, "plugin.json"), JSON.stringify({
       id: "other", version: "0.1.0", kind: "official_plugin", server: { main: "runtime.mjs" },
     }));
-    await expect(loadOfficialPluginPackages(root, { allowedPluginIds: ["known"] }))
+    await writeIndex(root, ["known"], ["known"]);
+    await expect(loadOfficialPluginPackages(root))
       .rejects.toThrow(/does not match its directory/);
     expect(imported()).toEqual([]);
   });

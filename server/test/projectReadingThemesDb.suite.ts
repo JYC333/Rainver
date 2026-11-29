@@ -80,6 +80,28 @@ it('source/retention/whole-audience withdrawal hides theme output and rejects qu
  await db.pool.query("UPDATE source_connections SET capture_policy='extract_text' WHERE id=$1",[CONNECTION]);expect((await readThemeRounds(db.pool,identity,goalId)).latest?.visibility).toBe('visible');
  await original('New mechanism B');const next=await collect();await settleThemeRound(db.pool,config(),next);const run=await w.runOf((await round(next)).briefing_id);await db.pool.query(`UPDATE source_connections SET consent_json=consent_json||'{"allow_external_model_egress":false}' WHERE id=$1`,[CONNECTION]);await expect(assertBriefingDispatch(config(),run,db.pool)).rejects.toMatchObject({statusCode:403});expect((await readThemeRounds(db.pool,identity,goalId)).latest?.visibility).toBe('withheld');expect(version).toBeTruthy();
 });
+for (const extra of ['', 'y']) {
+ it(`counts retained original truncation at ${6000 + extra.length} characters`, async () => {
+  const excerpt = 'x'.repeat(6000);
+  const text = excerpt + extra;
+  await db.pool.query("UPDATE source_snapshots SET captured_at=captured_at-interval '1 second' WHERE source_item_id=$1", [itemId]);
+  const saved = await original(text);
+  await enable();
+  const id = await collect();
+  await settleThemeRound(db.pool, config(), id);
+  const briefingId = (await round(id)).briefing_id;
+  const briefing = await w.rowOf(briefingId);
+  expect(briefing.coverage_json).toMatchObject({
+   included: 1, not_ready: 0, truncated: 0, egress_refused: 0, not_shared_with_audience: 0,
+   originals_truncated: extra.length, complete: extra.length === 0,
+  });
+  const stored = await db.pool.query("SELECT content::jsonb->>'plain_text' AS text FROM artifacts WHERE id=$1", [saved.artifactId]);
+  expect(stored.rows[0]?.text).toBe(text);
+  const run = await w.runOf(briefingId);
+  expect(run.prompt).toContain(`original snapshot: ${saved.snapshotId};`);
+  expect(run.prompt?.split('\n')).toContain(`  retained original (bounded excerpt): ${excerpt}`);
+ });
+}
 it('freezes actual original versions across subsequent extraction and never relabels report as original',async()=>{
  await enable();const id=await collect();await settleThemeRound(db.pool,config(),id);const r=await round(id),run=await w.runOf(r.briefing_id);const refs=await w.inputsOf(r.briefing_id);const frozen=refs.find(x=>x.status==='included').analysis_json.deps.items[0].original;
  await original('Later author version Z');expect(run.prompt).toContain('Original mechanism A');expect(run.prompt).not.toContain('Later author version Z');await expect(assertBriefingDispatch(config(),run,db.pool)).resolves.toBeUndefined();expect(frozen.snapshot_id).toBeTruthy();
@@ -319,7 +341,10 @@ it('F2 only collection coverage changing reuses published theme, while a real me
  const second={...spec,source_connection_id:other,source_channel_id:channel};const source=await goalSourceRow(db.pool,SPACE,second);await db.pool.query('INSERT INTO source_goal_bindings(id,space_id,goal_id,source_connection_id,spec_json,fixture_json) VALUES($1,$2,$3,$4,$5,$6)',[binding,SPACE,goalId,other,second,{authority_sha256:goalSourceFingerprint(source!)}]);
  let failing=true;const port:GoalExecutionPort={async execute(...args){if(args[2].source_connection_id===other){if(failing)throw new Error('source_network_failed');const result=await executor.execute(...args);return {...result,output:{contract_version:'custom_source.handler_output.v1',items:[]}};}return executor.execute(...args);}};
  async function next(){const q=await requestGoalCheck(db.pool,config(),identity,goalId,{expected_version_id:versionId});const p=(await db.pool.query('SELECT payload_json FROM jobs WHERE id=$1',[q.job_id])).rows[0].payload_json;await runSourceGoalTick(db.pool,config(),goalId,SPACE,port,versionId,p.round_id);await db.pool.query("UPDATE jobs SET status='completed' WHERE id=$1",[q.job_id]);return p.round_id as string;}
- await enable();const first=await next(),published=await publish(first),before=await w.count('runs');const frozenPublished=await w.rowOf(published);expect((await round(first)).coverage_json.failed_sources).toBe(1);
+ await enable();const first=await next(),published=await publish(first),before=await w.count('runs');const frozenPublished=await w.rowOf(published);
+ const coverage=(await round(first)).coverage_json;
+ expect(coverage).toMatchObject({target_sources:2,completed_sources:2,failed_sources:1,pending_sources:0,complete:false});
+ expect(coverage.failure_reasons).toEqual({source_network_failed:1});
  failing=false;await db.pool.query("UPDATE source_goal_bindings SET retry_at=NULL WHERE id=$1",[binding]);const secondRound=await next();await settleThemeRound(db.pool,config(),secondRound);
  expect(await w.count('runs')).toBe(before);expect((await readThemeRounds(db.pool,identity,goalId)).latest?.id).toBe(published);expect((await round(secondRound)).coverage_json).toMatchObject({failed_sources:0,complete:true});expect((await w.rowOf(published)).result_json).toEqual(frozenPublished.result_json);expect((await w.rowOf(published)).completed_at).toEqual(frozenPublished.completed_at);
  await changedThemeMethod('Reassess mechanisms and contradictions against the authorized purpose; return the required complete theme JSON.');const third=await next();await settleThemeRound(db.pool,config(),third);expect(await w.count('runs')).toBe(before+1);expect((await w.runOf((await round(third)).briefing_id)).prompt).toContain('Reassess mechanisms');
@@ -438,8 +463,11 @@ it('Goal deletion withholds the segment without manufacturing a new content vers
  const {SourceGoalService}=await import('../src/modules/sources/goals/service.js');
  await enable();const a=await collect();await publish(a);await composeProjectReading(db.pool,SPACE,PROJECT,a);const old=(await readProjectComposition(db.pool,identity,PROJECT)).latest!;
  await new SourceGoalService(db.pool,config(),executor).stop(identity,goalId,true);
- expect((await readProjectComposition(db.pool,identity,PROJECT,old.id)).latest!.sections[0].briefing).toBeNull();
- expect((await readProjectComposition(db.pool,identity,PROJECT)).latest!.sections[0].visibility).toBe('withheld');expect(await compositionCount()).toBe(1);
+ for(const id of [old.id,undefined]){
+  const section=(await readProjectComposition(db.pool,identity,PROJECT,id)).latest!.sections[0];
+  expect(section).toMatchObject({visibility:'withheld',briefing:null,purpose_text:null});
+ }
+ expect(await compositionCount()).toBe(1);
  expect((await db.pool.query('SELECT sections_json FROM project_reading_compositions WHERE id=$1',[old.id])).rows[0].sections_json[0].briefing_id).toBe(old.sections[0].briefing_id);
 });
 it('cancelled analysis records a blocked check and retains the last successful section',async()=>{

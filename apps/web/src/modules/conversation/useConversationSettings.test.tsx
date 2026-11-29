@@ -201,7 +201,7 @@ it('compares non-terminal select and boolean choices by semantics, without hidin
   act(() => result.current.agent.onChange([fast(false), model('old'), approval('ask')]))
   expect(result.current.agent.status).toBe('saved')
   act(() => result.current.agent.onChange([model('old'), approval('ask'), fast(true)]))
-  expect(result.current.beforeSend()).toBe(false)
+  act(() => { expect(result.current.beforeSend()).toBe(false) })
   act(() => result.current.agent.onChange([model('old'), approval('ask'), fast(false)]))
   expect(result.current.agent.status).toBe('saved')
   act(() => result.current.agent.onChange([model('old'), approval('never'), fast(true)]))

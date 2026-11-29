@@ -29,6 +29,7 @@ import {workspaceHostFailureIsTemporary,WORKSPACE_INTEGRATION_LIMITS as limits} 
 import {completedWorkspaceRun,type ExecutionWorkspaceRow} from '../projectFolders/executionWorkspaces.js';
 import {dispatchWorkspaceRepair,requestedWorkspaceRepairOrigin} from '../projectFolders/workspaceRepair.js';
 import {workspacePublicationNeedsReview} from '../projectFolders/workspacePublication.js';
+import {hostLocationGit} from '../projectFolders/workspaceCommitSubmission.js';
 
 export interface WorkspaceIntegrationRow {
  id:string;space_id:string;workspace_id:string;change_set_id:string;workspace_location_id:string;
@@ -85,9 +86,12 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
   await assertProjectWriterForMutation(client,spaceId,w.project_id,m.requested_by_user_id);
   const change=(await client.query<{state:string;summary:string|null;originating_run_id:string}>('SELECT state,summary,originating_run_id FROM workspace_change_sets WHERE id=$1 AND space_id=$2',[m.change_set_id,spaceId])).rows[0];
   if(!change||change.state==='abandoned')return {skipped:true};
-  const visibleOrigin=await new PgRunRepository(client).getVisibleRun(spaceId,m.requested_by_user_id,change.originating_run_id);
-  const origin=visibleOrigin?await completedWorkspaceRun(client,m.change_set_id,spaceId):null;
-  if(!origin||!visibleOrigin||bodyWithheld(visibleOrigin.effective_access_level))throw new Error('integration_origin_no_longer_visible');
+  const handoff=m.detail_json.native_publication_handoff as {run_id:string;launch_sequence:number;onto_commit:string;candidate_commit:string;source_commit:string;base_commit:string}|undefined;
+  const runs=new PgRunRepository(client);
+  const visibleOrigin=await runs.getVisibleRun(spaceId,m.requested_by_user_id,change.originating_run_id);
+  const instruction=handoff?await runs.getVisibleRun(spaceId,m.requested_by_user_id,handoff.run_id):null;
+  const origin=handoff?instruction:visibleOrigin?await completedWorkspaceRun(client,m.change_set_id,spaceId):null;
+  if(!origin||!visibleOrigin||bodyWithheld(visibleOrigin.effective_access_level)||instruction&&bodyWithheld(instruction.effective_access_level))throw new Error('integration_origin_no_longer_visible');
   await assertWorkspaceContributorsReadable(client,spaceId,m.requested_by_user_id,m.change_set_id);
   const originRunId=origin.id;
   const completedRepairs=()=>Array.isArray(m.detail_json.completed_repair_runs)?(m.detail_json.completed_repair_runs as unknown[]).filter((id):id is string=>typeof id==='string').slice(0,20):[];
@@ -108,13 +112,18 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
    // closing/replacing this attempt; cleanup captures its tip before removal.
    await enqueueWorkspaceCleanup(client,w,ref,commit??m.task_commit??m.source_commit,retainBranch,m.requested_by_user_id,undefined,commit?undefined:{source_commit:m.source_commit,base_commit:m.base_commit,target_ref:m.target_ref,author});
   }
-  async function block(status:'failed'|'conflict'|'verification_failed',detail:Record<string,unknown>){
+  function handoffProgress(status:string,error:unknown,commit?:string|null){
+   if(!handoff)return {};
+   return {native_progress:{...m.detail_json.native_progress as object,status,error,commit:commit??handoff.candidate_commit}};
+  }
+  async function block(status:'failed'|'conflict'|'verification_failed',detail:Record<string,unknown>,preserve=true){
    // Freeze failed resolution/verification output before any future cleanup.
-   const evidence=await request('preserve');
+   const evidence=preserve?await request('preserve'):null;
    await transaction(async()=>{
-    await save(status,{...detail,evidence_commit:evidence.candidate_commit,evidence_error:evidence.error});
-    await client.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,updated_at=now() WHERE id=$1 AND state<>'abandoned'",[m.change_set_id]);
-    await enqueueCandidateCleanup(evidence.ok?evidence.candidate_commit:null,true);
+    const progress=handoffProgress('failed',detail.error??null);
+    await save(status,{...detail,...progress,...(evidence?{evidence_commit:evidence.candidate_commit,evidence_error:evidence.error}:{})});
+    await client.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,verification_json=verification_json||$2::jsonb,updated_at=now() WHERE id=$1 AND state<>'abandoned'",[m.change_set_id,JSON.stringify(progress)]);
+    if(evidence)await enqueueCandidateCleanup(evidence.ok?evidence.candidate_commit:null,true);
     await postWorkspaceIntegrationNotice(client,m.id,m.attempt_id,status);
    });
    await notifyParent();return {status};
@@ -124,21 +133,27 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
    const parents=(await client.query<{run_id:string}>(`SELECT DISTINCT b.run_id FROM execution_workspace_runs b JOIN runs r ON r.id=b.run_id WHERE b.workspace_id=$1 AND r.status='waiting_for_dependency'`,[w.parent_workspace_id])).rows;
    for(const parent of parents)await new PgJobQueueRepository(client).enqueue({job_type:'execution_workspace_parent_reconcile',space_id:spaceId,user_id:m.requested_by_user_id,payload:{run_id:parent.run_id}});
   }
-  async function finish(state:'integrated'|'no_changes',candidate:string|null){
-   const inspected=candidate?null:await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{workspace:await workspaceLocationFrame(client,w,ref,config.workspaceRoot),action:'inspect',operation_id:randomUUID(),retain_branch:true});
+  async function finish(state:'integrated'|'no_changes',landedCommit:string|null){
+   // Publishing a verified tree can leave the candidate and target at different commits.
+   const verifiedCandidate=state==='integrated'?m.task_commit:null;
+   const inspected=verifiedCandidate?null:await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{workspace:await workspaceLocationFrame(client,w,ref,config.workspaceRoot),action:'inspect',operation_id:randomUUID(),retain_branch:true});
    await transaction(async()=>{
-    await save(state==='integrated'?'merged':'no_changes');
-    await client.query('UPDATE task_merges SET merged_commit=$2,completed_at=now() WHERE id=$1',[m.id,candidate]);
-    await client.query("UPDATE workspace_change_sets SET state=$2,revision=revision+1,verification_json=(verification_json-'error')||$3::jsonb,updated_at=now() WHERE id=$1",[m.change_set_id,state,JSON.stringify(m.detail_json.verification??{})]);
-    if(w.parent_workspace_id&&candidate){
-     const parent=(await client.query(`UPDATE execution_workspaces SET retention_json=CASE WHEN head_commit IS DISTINCT FROM $2 THEN retention_json||jsonb_build_object('content_changed_at',now()) ELSE retention_json END,head_commit=$2,revision=revision+1,updated_at=now() WHERE id=$1 AND (head_commit IS NULL OR head_commit=$3 OR head_commit=$2) RETURNING id`,[w.parent_workspace_id,candidate,m.onto_commit])).rowCount;
-     if(parent)await client.query("UPDATE workspace_change_sets SET source_commit=$2,verification_json=CASE WHEN jsonb_typeof(verification_json->'adopted_child_change_ids')='array' THEN jsonb_set(verification_json,'{adopted_child_change_ids}',(verification_json->'adopted_child_change_ids')||to_jsonb($3::text),true) ELSE verification_json END,updated_at=now() WHERE workspace_id=$1 AND state IN ('open','ready')",[w.parent_workspace_id,candidate,m.change_set_id]);
+    const status=state==='integrated'?'merged':'no_changes',progress=handoffProgress(status,null,landedCommit??m.onto_commit);
+    await save(status,progress);
+    // The temporary attempt uses the pinned, checked commit. The landing
+    // belongs to the original batch and keeps its source/adoption basis.
+    await client.query('UPDATE task_merges SET merged_commit=$2,completed_at=now(),source_commit=$3,base_commit=$4 WHERE id=$1',
+     [m.id,landedCommit,handoff?.source_commit??m.source_commit,handoff?.base_commit??m.base_commit]);
+    await client.query("UPDATE workspace_change_sets SET state=$2,revision=revision+1,verification_json=(verification_json-'error')||$3::jsonb,updated_at=now() WHERE id=$1",[m.change_set_id,state,JSON.stringify({...m.detail_json.verification as object|undefined,...progress})]);
+    if(w.parent_workspace_id&&landedCommit){
+     const parent=(await client.query(`UPDATE execution_workspaces SET retention_json=CASE WHEN head_commit IS DISTINCT FROM $2 THEN retention_json||jsonb_build_object('content_changed_at',now()) ELSE retention_json END,head_commit=$2,revision=revision+1,updated_at=now() WHERE id=$1 AND (head_commit IS NULL OR head_commit=$3 OR head_commit=$2) RETURNING id`,[w.parent_workspace_id,landedCommit,m.onto_commit])).rowCount;
+     if(parent)await client.query("UPDATE workspace_change_sets SET source_commit=$2,verification_json=CASE WHEN jsonb_typeof(verification_json->'adopted_child_change_ids')='array' THEN jsonb_set(verification_json,'{adopted_child_change_ids}',(verification_json->'adopted_child_change_ids')||to_jsonb($3::text),true) ELSE verification_json END,updated_at=now() WHERE workspace_id=$1 AND state IN ('open','ready')",[w.parent_workspace_id,landedCommit,m.change_set_id]);
      // A moved parent has uncertain adoption order. Keep legacy/concurrent
      // provenance conservative instead of claiming an exhaustive child list.
      else await client.query("UPDATE workspace_change_sets SET verification_json=verification_json-'adopted_child_change_ids',updated_at=now() WHERE workspace_id=$1 AND state IN ('open','ready')",[w.parent_workspace_id]);
     }
     if(w.parent_workspace_id)await recordNativeChildAdoption(client,w.id);
-    const candidateTip=candidate??(inspected?.ok?inspected.commit:null);
+    const candidateTip=verifiedCandidate??(inspected?.ok?inspected.commit:null);
     await enqueueCandidateCleanup(candidateTip,false);
     await recordWorkspaceLanding(client,m.id);
     if(w.head_commit)await enqueueWorkspaceCleanup(client,w,{id:w.id,generation:w.generation},w.head_commit,true,m.requested_by_user_id,m.id);
@@ -157,15 +172,26 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
    await assertProjectWriterForMutation(client,spaceId,w.project_id,m.requested_by_user_id);
    const host=(await client.query<{kind:string;owner_user_id:string|null}>('SELECT kind,owner_user_id FROM hosts WHERE id=$1',[w.execution_host_id])).rows[0];
    if(!host||host.kind==='remote'&&host.owner_user_id!==m.requested_by_user_id)throw new Error('integration_host_authority_changed');
-   const runs=new PgRunRepository(client);
    for(const [runId,reason] of [[change!.originating_run_id,'integration_origin_no_longer_visible'],[originRunId,'integration_completion_no_longer_visible'],...(m.resolution_run_id?[[m.resolution_run_id,'integration_repair_no_longer_visible']]:[]),...completedRepairs().map(id=>[id,'integration_repair_no_longer_visible'])] as Array<[string,string]>){
     const visible=await runs.getVisibleRun(spaceId,m.requested_by_user_id,runId);
     if(!visible||bodyWithheld(visible.effective_access_level))throw new Error(reason);
    }
+   if(handoff&&!(await client.query(`SELECT 1 FROM runs r JOIN execution_workspace_runs b ON b.run_id=r.id AND b.space_id=r.space_id
+    WHERE r.id=$1 AND r.space_id=$2 AND r.status='succeeded' AND b.workspace_id=$3 AND b.launch_sequence=$4 AND b.checkpoint_state='saved'`,
+   [handoff.run_id,spaceId,w.id,handoff.launch_sequence])).rowCount)throw new Error('integration_current_run_ended');
    repairOrigin=m.detail_json.agent_repair||m.detail_json.verification_request?await requestedWorkspaceRepairOrigin(client,m):null;
   }
   async function publicationTainted(){
-   return workspacePublicationNeedsReview(client,{spaceId,changeSetId:m.change_set_id,requesterId:m.requested_by_user_id,repairRunId:m.resolution_run_id,instructionRunId:repairOrigin?.id,verificationRunIds:completedRepairs()});
+   return workspacePublicationNeedsReview(client,{spaceId,changeSetId:m.change_set_id,requesterId:m.requested_by_user_id,repairRunId:m.resolution_run_id,instructionRunId:handoff?.run_id??repairOrigin?.id,verificationRunIds:completedRepairs()});
+  }
+  if(handoff){
+   if(['queued','running','waiting_for_review','waiting_for_dependency'].includes(origin.status))throw new JobDeferredError('integration_waiting_for_current_run',5000);
+   if(origin.status!=='succeeded')return block('failed',{error:'integration_current_run_ended'},false);
+   const checkpoints=(await client.query<{run_id:string;launch_sequence:number;checkpoint_state:string}>(`SELECT run_id,launch_sequence,checkpoint_state FROM execution_workspace_runs
+    WHERE space_id=$1 AND (change_set_id=$2 OR (workspace_id=$3 AND run_id=$4))`,[spaceId,m.change_set_id,w.id,handoff.run_id])).rows;
+   if(!checkpoints.some(row=>row.run_id===handoff.run_id&&row.launch_sequence===handoff.launch_sequence))return block('failed',{error:'integration_current_run_ended'},false);
+   if(checkpoints.some(row=>row.checkpoint_state==='blocked'))return block('failed',{error:'workspace_checkpoint_blocked'},false);
+   if(checkpoints.some(row=>row.checkpoint_state!=='saved'))throw new JobDeferredError('workspace_checkpoint_pending',5000);
   }
   // A frozen fast-forward/merge plan is never published here as a squash
   // (hosts.md, "Controlled Git publication"): the Host's finish publishes the
@@ -196,8 +222,9 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
     if(['host_offline','host_disconnected','task_busy','location_busy'].some(s=>reply.error?.includes(s)))throw new JobDeferredError(reply.error!,30000);
     return block('failed',{error:reply.error});
    }
+   if(handoff&&reply.onto_commit!==handoff.onto_commit)return block('failed',{error:'native_publication_fast_forward_target_moved'});
    if(reply.outcome==='no_changes'){
-    if(reply.onto_commit)await save('rebasing',{already_present_at:reply.onto_commit},{onto:reply.onto_commit});
+    if(reply.onto_commit){m.onto_commit=reply.onto_commit;await save('rebasing',{already_present_at:m.onto_commit},{onto:m.onto_commit});}
     return finish('no_changes',null);
    }
    if(m.detail_json.reconcile_only===true)return block(reply.outcome==='conflict'||reply.outcome==='unresolved'?'conflict':'failed',{error:'integration_not_yet_adopted',conflicted_files:reply.conflicted_files});
@@ -205,7 +232,7 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
     await save('rebasing',{conflicted_files:reply.conflicted_files},{onto:reply.onto_commit});
     // A fast-forward (and a rebase chain, fast-forwarded) publishes the recorded chain unchanged:
     // no repair here can make it apply to a moved target; a rebase is replayed again only in an Agent session.
-    if(plan?.strategy==='fast_forward'||plan?.strategy==='rebase')return block('conflict',{error:'native_publication_fast_forward_target_moved',conflicted_files:reply.conflicted_files});
+    if(handoff||plan?.strategy==='fast_forward'||plan?.strategy==='rebase')return block('conflict',{error:'native_publication_fast_forward_target_moved',conflicted_files:reply.conflicted_files});
     const resolution=(m.detail_json.human_resolution??m.detail_json.agent_repair) as {instruction?:unknown;user_id?:unknown;paths?:unknown}|undefined;
     if(resolution){
      if(typeof resolution.instruction!=='string'||resolution.user_id!==m.requested_by_user_id||!Array.isArray(resolution.paths)||JSON.stringify([...resolution.paths].sort())!==JSON.stringify([...reply.conflicted_files].sort()))return block('conflict',{error:'integration_resolution_scope_changed',conflicted_files:reply.conflicted_files});
@@ -242,7 +269,28 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
 
   }
   if(!m.onto_commit||!m.task_commit)return block('failed',{error:'integration_candidate_missing'});
-  if(m.status!=='waiting_local_changes'){
+  async function priorNativeVerification(onto:string,candidate:string){
+   const previous=m.detail_json.previous_detail as {native_integration?:boolean;native_progress?:{action?:string;status?:string;error?:string;commit?:string;onto_commit?:string};verification?:{status?:string;execution?:string;candidate_commit?:string}}|undefined;
+   const progress=previous?.native_progress,verification=previous?.verification;
+   const commit=progress?.commit;
+   if(previous?.native_integration!==true||progress?.action!=='publish'||progress.status!==(handoff?'waiting_for_target':'failed')||progress.error!=='location_busy'||
+      handoff&&(handoff.candidate_commit!==commit||handoff.onto_commit!==onto)||
+      progress.onto_commit!==onto||verification?.status!=='passed'||verification.execution!=='agent_native'||!commit||verification.candidate_commit!==commit)return null;
+   if(commit!==candidate){
+    const oid=/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+    if(!oid.test(commit)||!oid.test(candidate))return null;
+    const git=await hostLocationGit(client,w,originRunId,hosts,config.workspaceRoot,m.requested_by_user_id);
+    const trees=(await git(['rev-parse',`${commit}^{tree}`,`${candidate}^{tree}`]))?.trim().split('\n');
+    if(trees?.length!==2||!oid.test(trees[0]!)||trees[0]!==trees[1])return null;
+   }
+   return {...verification,source_commit:m.source_commit,candidate_commit:candidate,target_commit:onto};
+  }
+  const priorVerification=m.status==='waiting_local_changes'?null:await priorNativeVerification(m.onto_commit,m.task_commit);
+  if(handoff&&!priorVerification)return block('verification_failed',{error:'native_publication_checked_tree_changed'});
+  if(priorVerification){
+   m.detail_json.verification=priorVerification;
+   await save('verifying',{verification:priorVerification});
+  }else if(m.status!=='waiting_local_changes'){
    const engine=new PgVerificationEngine(client,undefined,new HostCommandVerificationExecutor());
    const output=runOutputResult(origin.output_json);
    const frozenPrimary=LaunchWorkspaceSchema.safeParse(output.execution_workspace_location);
@@ -330,6 +378,7 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
   await assertPublicationAuthority();
   if(await publicationTainted())return block('failed',{error:'workspace_egress_review_required'});
   const sealed=await request('seal',{candidate_commit:m.task_commit});
+  if(handoff&&!sealed.ok&&workspaceHostFailureIsTemporary(sealed.error))throw new JobDeferredError(sealed.error!,30000);
   if(!sealed.ok)return block('verification_failed',{error:sealed.error});
   const publish=async()=>{
    // Folder acquisition and Host I/O may follow long-running verification.
@@ -350,6 +399,7 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
   }else reply=await publish();
   if(reply.ok&&reply.outcome==='merged')return finish('integrated',reply.candidate_commit??m.task_commit);
   if(reply.outcome==='main_moved'){
+   if(handoff)return block('failed',{error:'native_publication_fast_forward_target_moved'});
    const moves=Number(m.detail_json.target_moves??0)+1;
    if(moves>=limits.targetMoves)return block('failed',{error:'integration_target_keeps_moving',target_moves:moves});
    const evidence=await request('preserve');
@@ -383,8 +433,9 @@ export async function failWorkspaceIntegration(db:Queryable,id:string,spaceId:st
    await enqueueWorkspaceCleanup(tx,w,integrationWorkspaceReference(m),m.task_commit??m.source_commit,true,m.requested_by_user_id,undefined,
     {source_commit:m.source_commit,base_commit:m.base_commit,target_ref:m.target_ref,author:agentGitIdentity(null,null)});
   }
-  await tx.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,verification_json=verification_json||$3::jsonb WHERE id=$1 AND space_id=$2 AND state<>'abandoned'",[m.change_set_id,spaceId,JSON.stringify({error:'integration_retry_exhausted'})]);
-  await tx.query("UPDATE task_merges SET status='failed',revision=revision+1,detail_json=detail_json||$2::jsonb,updated_at=now() WHERE id=$1",[id,JSON.stringify({error,evidence_error:'workspace_candidate_capture_pending'})]);
+  const progress=m.detail_json.native_publication_handoff?{native_progress:{...m.detail_json.native_progress as object,status:'failed',error}}:{};
+  await tx.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,verification_json=verification_json||$3::jsonb WHERE id=$1 AND space_id=$2 AND state<>'abandoned'",[m.change_set_id,spaceId,JSON.stringify({error:'integration_retry_exhausted',...progress})]);
+  await tx.query("UPDATE task_merges SET status='failed',revision=revision+1,detail_json=detail_json||$2::jsonb,updated_at=now() WHERE id=$1",[id,JSON.stringify({error,evidence_error:'workspace_candidate_capture_pending',...progress})]);
   await postWorkspaceIntegrationNotice(tx,m.id,m.attempt_id,'failed');
  });
 }

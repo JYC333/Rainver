@@ -250,7 +250,7 @@ it('orders the input Artifact policy writer against a held Matrix preview releas
  try{
   await reader.query('BEGIN');
   const pid=(await reader.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
-  expect((await releaseRuntimeContextPreview(reader,{spaceId:space,userId:user},stored)).withheld).toBe(0);
+  expect((await releaseRuntimeContextPreview(reader,{spaceId:space,userId:user},stored,config())).withheld).toBe(0);
   let settled=false;
   as(other);
   const writer=app.inject({method:'PUT',url:`/api/v1/content-access/artifact/${m.input}`,headers:{'idempotency-key':randomUUID()},payload:{visibility:'selected_users',access_level:'full',project_id:project,grants:[{user_id:m.third,access_level:'full'}]}}).finally(()=>{settled=true;});
@@ -270,7 +270,7 @@ it('orders the input Artifact policy writer against a held Matrix preview releas
   const pid=(await writer.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
   await new ContentAccessService(writer).updatePolicy({spaceId:space,userId:other},'artifact',m.input,{visibility:'selected_users',access_level:'full',project_id:project,grants:[{user_id:m.third,access_level:'full'}]});
   let settled=false;
-  const release=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored).finally(()=>{settled=true;});
+  const release=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config()).finally(()=>{settled=true;});
   await waitForBlockedBy(db.pool,pid,{settled:()=>settled});
   expect(settled).toBe(false);
   await writer.query('COMMIT');
@@ -351,7 +351,7 @@ it('orders the owning Task policy writer against a held Matrix preview release a
  try{
   await reader.query('BEGIN');
   const pid=(await reader.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
-  expect((await releaseRuntimeContextPreview(reader,{spaceId:space,userId:user},stored)).withheld).toBe(0);
+  expect((await releaseRuntimeContextPreview(reader,{spaceId:space,userId:user},stored,config())).withheld).toBe(0);
   let settled=false;
   as(other);
   const writer=app.inject({method:'PUT',url:`/api/v1/content-access/task/${m.task}`,headers:{'idempotency-key':randomUUID()},payload:{visibility:'selected_users',access_level:'full',project_id:project,grants:[{user_id:m.third,access_level:'full'}]}}).finally(()=>{settled=true;});
@@ -374,7 +374,7 @@ it('orders the owning Task policy writer against a held Matrix preview release a
    const pid=(await writer.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
    await new ContentAccessService(writer).updatePolicy({spaceId:space,userId:other},'task',m.task,{visibility:'selected_users',access_level:'full',project_id:project,grants:[{user_id:m.third,access_level:'full'}]});
    let settled=false;
-   const decision=(consumer==='preview'?releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored):deliverMatrix(stored)).finally(()=>{settled=true;});
+   const decision=(consumer==='preview'?releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config()):deliverMatrix(stored)).finally(()=>{settled=true;});
    await waitForBlockedBy(db.pool,pid,{settled:()=>settled});
    expect(settled,consumer).toBe(false);
    await writer.query('COMMIT');
@@ -406,7 +406,7 @@ it('refuses a Matrix release whose Task-ownership closure changed while it waite
    const pid=(await holder.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
    await holder.query('SELECT id FROM project_folders WHERE id=$1 FOR UPDATE',[m.folder]);
    let settled=false;
-   const release=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored).finally(()=>{settled=true;});
+   const release=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config()).finally(()=>{settled=true;});
    await waitForBlockedBy(db.pool,pid,{settled:()=>settled});
    expect(settled,label).toBe(false);
    await change();
@@ -536,7 +536,7 @@ for(const consumer of ['delivery','preview'] as const)for(const first of ['archi
   const wf=await workflowRun();
   const projects=buildModuleServer(config(),[projectsModule,policyModule,systemActionsModule]);
   const gate=async()=>{
-   if(consumer==='preview')return (await releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored)).withheld===0?'released':'withheld';
+   if(consumer==='preview')return (await releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config())).withheld===0?'released':'withheld';
    const control=ExecutionControlSnapshotSchema.parse((await q('SELECT snapshot_json FROM execution_control_snapshots WHERE id=$1',[stored.execution_control_snapshot_id])).rows[0].snapshot_json);
    const provider=String((await q('SELECT model_provider_id FROM runs WHERE id=$1',[run])).rows[0].model_provider_id);
    const only={...stored,items:stored.items.filter(item=>item.source_ref.type==='project_research_evidence_matrix')};
@@ -599,7 +599,7 @@ it('Project archive and the preview release of its workflow Work Context both co
  const setupRef={type:'work_context_setup',id:setup,version:'1'};
  await q(`UPDATE execution_control_snapshots SET snapshot_json=snapshot_json||jsonb_build_object('work_context_scope_id',$2::text,'work_context_setup_ref',$3::jsonb) WHERE id=$1`,[stored.execution_control_snapshot_id,wf.execution,JSON.stringify(setupRef)]);
  const envelope={...stored,turn_request:{...stored.turn_request,work_context_scope_id:wf.execution},setup_ref:{...stored.setup_ref!,...setupRef}};
- const release=()=>releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},envelope);
+ const release=()=>releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},envelope,config());
  expect((await release()).withheld,'released while nothing contends').toBe(0);
  const projects=buildModuleServer(config(),[projectsModule,policyModule,systemActionsModule]);
  const holder=await db.pool.connect();
@@ -644,12 +644,12 @@ it('refuses a Project reached after the Run that the gate did not take before it
   const pid=Number((await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid);
   await holder.query('SELECT id FROM work_context_setups WHERE work_context_scope_id=$1 FOR UPDATE',[session]);
   let settled=false;
-  const releasing=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored).finally(()=>{settled=true;});
+  const releasing=releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config()).finally(()=>{settled=true;});
   await waitForBlockedBy(db.pool,pid,{settled:()=>settled});
   expect(settled,'the release waits after its Run').toBe(false);
   await q('UPDATE agents SET project_id=$2 WHERE id=$1',[agent,moved]);
   await holder.query('COMMIT');
   expect(await releasing).toEqual({result:null,withheld:1});
  }finally{await holder.query('ROLLBACK').catch(()=>{});holder.release();}
- expect((await releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored)).withheld).toBe(0);
+ expect((await releaseRuntimeContextPreview(db.pool,{spaceId:space,userId:user},stored,config())).withheld).toBe(0);
 });

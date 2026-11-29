@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type { BriefingAdoptionPreview, BriefingAdoptionResult } from "@rainver/protocol";
 import { HttpError, withQueryableTransaction, type Pool, type Queryable, type SpaceUserIdentity } from "../../routeUtils/common.js";
 import { assertProjectWriterForMutation, lockActiveProjectForMutation } from "../../projects/access.js";
@@ -21,7 +22,7 @@ interface Draft { title: string; description: string; project_id: string | null;
 async function draftOf(db: Queryable, target: AuthorizedHighlight): Promise<Draft> {
   const project = target.row.scope_type === "project";
   return {
-    title: target.highlight.title.slice(0, 200),
+    title: excerptHead(target.highlight.title, 200),
     description: renderHighlight(target, await scopeLabelOf(db, target.row)),
     project_id: project ? target.row.project_id : null,
     visibility: project ? "space_shared" : "private",

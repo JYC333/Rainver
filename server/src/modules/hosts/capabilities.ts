@@ -11,15 +11,16 @@ import {
   type RuntimePromptCapabilities,
 } from "@rainver/protocol";
 
-/**
- * Runtimes with an implemented, account-scoped quota reader. Registry agents
- * are opt-in by verified product identity (currently Antigravity ACP).
- * The host card consumes this capability rather than keeping another list.
- */
-const QUOTA_RUNTIMES = new Set(["claude_code", "codex_cli", "acp_antigravity_acp"]);
+/** Runtimes whose subscription readings and refusals participate in Room admission. */
+const QUOTA_ADMISSION_RUNTIMES = new Set(["claude_code", "codex_cli", "acp_antigravity_acp"]);
 
+export function hasSubscriptionQuotaAdmission(runtimeKey: string): boolean {
+  return QUOTA_ADMISSION_RUNTIMES.has(runtimeKey);
+}
+
+/** Runtimes with an implemented quota reader for display and refresh. */
 export function hasSubscriptionQuota(runtimeKey: string): boolean {
-  return QUOTA_RUNTIMES.has(runtimeKey);
+  return hasSubscriptionQuotaAdmission(runtimeKey) || runtimeKey === "acp_cursor";
 }
 
 /**

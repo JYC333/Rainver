@@ -16,7 +16,7 @@ import type {
   InquiryThreadStep,
 } from '../types/api'
 import { noteObjectCall, callOperation, commandReceipt, projectManagementCall } from './operations'
-import { get } from './transport'
+import { get, type RequestOptions } from './transport'
 import type {
   GraphProjection,
   OperationInput,
@@ -38,7 +38,7 @@ async function inquiryCommand<Id extends keyof typeof INQUIRY_OPERATION_SCHEMAS>
 export const inquiryApi = {
   workspaceThreads:(project:string,filters:Record<string,string>={})=>get<{items:Array<{id:string;kind:string;statement:string;statement_truncated:boolean;lifecycle_status:string;attention_state:string;judgment:string|null;updated_at:string}>;next_cursor:string|null}>(`/projects/${encodeURIComponent(project)}/inquiry/workspace-threads?${new URLSearchParams(filters)}`),
   workspaceAccess:(project:string)=>get<{can_write:boolean}>(`/projects/${encodeURIComponent(project)}/inquiry/workspace-access`),
-  problem:(project:string,thread:string,cursors:Record<string,string>={})=>get<typeof ProblemProjectionSchema._output>(`/projects/${encodeURIComponent(project)}/inquiry/threads/${encodeURIComponent(thread)}/problem?${new URLSearchParams(cursors)}`),
+  problem:(project:string,thread:string,cursors:Record<string,string>={},options?:RequestOptions)=>get<typeof ProblemProjectionSchema._output>(`/projects/${encodeURIComponent(project)}/inquiry/threads/${encodeURIComponent(thread)}/problem?${new URLSearchParams(cursors)}`,options),
   recordProblemWork:async(project:string,thread:string,body:ProblemWorkRequest,key:string=crypto.randomUUID())=>{const out=await inquiryCommand('inquiry.problem.record_work',{...body,project_id:project,thread_id:thread},key);return get<typeof ProblemProjectionSchema._output>(`/projects/${encodeURIComponent(out.project_id)}/inquiry/threads/${encodeURIComponent(thread)}/problem`,{spaceId:out.space_id});},
   closeProblemRound:async(project:string,thread:string,body:ProblemCloseRoundRequest,key:string=crypto.randomUUID())=>{const out=await inquiryCommand('inquiry.problem.close_round',{...body,project_id:project,thread_id:thread},key);return {...out,projection:await get<typeof ProblemProjectionSchema._output>(`/projects/${encodeURIComponent(out.project_id)}/inquiry/threads/${encodeURIComponent(thread)}/problem`,{spaceId:out.space_id})};},
   linkedTasks:(project:string,thread:string,after?:string)=>get<ProblemLinkedTasksPage>(`/projects/${encodeURIComponent(project)}/inquiry/threads/${encodeURIComponent(thread)}/tasks${after?`?after_task_id=${encodeURIComponent(after)}`:''}`),
@@ -47,8 +47,8 @@ export const inquiryApi = {
   referenceTaskResult:async(project:string,thread:string,task:string,body:Record<string,unknown>,key:string=crypto.randomUUID())=>inquiryCommand('inquiry.task.reference_result',{...body,project_id:project,thread_id:thread,task_id:task},key),
   listThreads: (projectId: string) =>
     get<InquiryThread[]>(`/projects/${encodeURIComponent(projectId)}/inquiry/threads`),
-  getThread: (projectId: string, threadId: string) =>
-    get<InquiryThreadDetail>(`/projects/${encodeURIComponent(projectId)}/inquiry/threads/${encodeURIComponent(threadId)}`),
+  getThread: (projectId: string, threadId: string, options?: RequestOptions) =>
+    get<InquiryThreadDetail>(`/projects/${encodeURIComponent(projectId)}/inquiry/threads/${encodeURIComponent(threadId)}`, options),
   createThread: async (projectId: string, data: Omit<import('@rainver/protocol').OperationInput<'inquiry.thread.create'>,'project_id'>,key:string=crypto.randomUUID()) => {
     const result=await callOperation('inquiry.thread.create',{...data,project_id:projectId},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Thread creation did not complete');

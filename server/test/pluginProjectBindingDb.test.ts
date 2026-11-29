@@ -6,6 +6,7 @@ import {z} from 'zod';
 import type {PluginOperationId, PluginOperationManifest, RainverPlugin} from '@rainver/protocol';
 import {operationPackageIdentity} from '../src/modules/plugins/packageIdentity.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
+import {registerPluginProposalContributor} from '../src/modules/plugins/proposalContributions.js';
 import {pluginRoleNames, provisionPluginRoles} from '../src/modules/plugins/operationDb.js';
 import {pluginRepository} from '../src/modules/plugins/repository.js';
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
@@ -416,7 +417,7 @@ describe('Project-level plugin binding', () => {
     await db.pool.query(`UPDATE operation_idempotency SET terminal_at=now()-interval '8 days' WHERE proposal_id=$1`, [linkedProposal]);
     await pruneOperationRequests(db.pool);
     expect((await db.pool.query('SELECT 1 FROM operation_idempotency WHERE proposal_id=$1', [linkedProposal])).rowCount).toBe(0);
-    // A legacy host applier (ctx.proposals.register, e.g. finance_ledger) also returns plugin_proposal.
+    // A Proposal accepted by the removed legacy host applier (e.g. finance_ledger before Plan 7) is stored as plugin_proposal.
     const legacyProposal = randomUUID();
     await db.pool.query(`INSERT INTO proposals (id,space_id,proposal_type,status,risk_level,urgency,title,payload_json,created_at,updated_at,created_by_user_id,owner_user_id)
       VALUES ($1,$2,'finance_ledger.post_directive','accepted','low','normal','Legacy',$3::jsonb,now(),now(),$4,$4)`, [legacyProposal, space, JSON.stringify({book_id: 'b', directive_id: 'd'}), owner]);
@@ -437,19 +438,18 @@ describe('Project-level plugin binding', () => {
     await db.pool.query(`UPDATE operation_idempotency SET terminal_at=now()-interval '8 days' WHERE proposal_id=$1`, [linkedProposal]);
     await pruneOperationRequests(db.pool);
     expect((await db.pool.query('SELECT 1 FROM operation_idempotency WHERE proposal_id=$1', [linkedProposal])).rowCount).toBe(0);
-    // The operation package is gone; a legacy host plugin (ctx.proposals.register) independently
-    // applies the same type. The real server assembly has an empty Operation registry.
+    // The operation package is gone; an independent applier contributed outside any operation
+    // registration applies the same type. The real server assembly has an empty Operation registry.
     const applied: string[] = [];
-    const legacyPlugin: RainverPlugin = {
-      id: 'legacy_probe', version: '1.0.0',
-      activate(ctx) {
-        ctx.proposals.register(proposalType, async ({proposal}) => { applied.push(proposal.id); });
-        return {activated: true};
-      },
-    };
     const bare = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
     const bareApp = buildModuleServer(bare, [systemActionsModule, runsModule]);
-    new PluginHost([legacyPlugin]).activate(bareApp, bare);
+    const releaseContributor = registerPluginProposalContributor(bare, {
+      applyProposalAppliers: registry => registry.register(proposalType, async ({proposal}) => {
+        applied.push(proposal.id);
+        return {result_type: 'plugin_proposal' as const, result: {}};
+      }),
+    });
+    bareApp.addHook('onClose', async () => { releaseContributor(); });
     await bareApp.ready();
     try {
       expect(pluginOperations(bare)).toHaveLength(0);

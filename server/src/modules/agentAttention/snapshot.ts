@@ -35,7 +35,7 @@ export async function readAttentionSnapshot(pool: Queryable, userId: string, ena
           if (personalReasons.some(reason => reason.kind === 'awaiting_answer' && reason.message_id === subject.message_id)) kind = 'answer';
           else {
             const run = messageRuns.get(subject.message_id);
-            if (run && !run.question_open) {
+            if (run && !run.question_open && !(run.delegation_id && run.parent_run_id)) {
               const turn = runTurnState(run.status, run.chat_completed, run.is_chat_turn);
               if (turn === 'failed') kind = 'failed';
               else if (turn === 'done') kind = 'finished';
@@ -53,7 +53,9 @@ export async function readAttentionSnapshot(pool: Queryable, userId: string, ena
         })) kind = 'decision';
         else if (subject.kind === 'run_result') {
           const source = runs.get(subject.run_id);
-          if (source && sessionDetached(source)) continue;
+          // Delegation results are execution history. The owning Run
+          // announces completion after the handoff.
+          if (source && (sessionDetached(source) || (source.delegation_id && source.parent_run_id))) continue;
           kind = item.runs.some(run => run.run_id === subject.run_id && ['failed', 'cancelled', 'orphaned'].includes(run.status)) ? 'failed' : 'finished';
         }
         if (!kind) continue;

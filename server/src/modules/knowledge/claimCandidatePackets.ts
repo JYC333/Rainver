@@ -1238,9 +1238,14 @@ function titleForPacket(count: number): string {
 }
 
 function summaryForPacket(candidates: readonly ClaimCandidateAction[]): string {
-  const claimCreates = candidates.filter((candidate) => candidate.proposed_action?.proposal_type === "claim_create").length;
-  const objectRelations = candidates.filter((candidate) => candidate.proposed_action?.proposal_type === "object_relation_create").length;
-  const notes = candidates.filter((candidate) => candidate.proposed_action === null).length;
+  let claimCreates = 0;
+  let objectRelations = 0;
+  let notes = 0;
+  for (const { proposed_action: action } of candidates) {
+    if (action === null) notes += 1;
+    else if (action?.proposal_type === "claim_create") claimCreates += 1;
+    else if (action?.proposal_type === "object_relation_create") objectRelations += 1;
+  }
   return `Review ${candidates.length} claim candidate(s): ${claimCreates} claim proposal(s), ${objectRelations} object relation proposal(s), ${notes} review note(s).`;
 }
 

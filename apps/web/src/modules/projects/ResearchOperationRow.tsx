@@ -1,5 +1,5 @@
 import {useAppTranslation} from '../../i18n'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Ban, ChevronDown, ChevronRight, HelpCircle, FlaskConical, RefreshCw } from 'lucide-react'
 import type { InquiryThread, ProjectOperation, ProjectResearchCheckpoint, ProjectResearchWorkflow } from '../../types/api'
 import { Badge } from '../../components/ui/badge'
@@ -36,7 +36,12 @@ export function ResearchOperationRow({
   const {locale}=useAppTranslation();const contentWithheld=operation.progress_json.content_withheld===true;
   const withheldNotice=locale==='zh-CN'?'研究内容不可用，仅显示已授权的状态。':'Research content unavailable; showing authorized status.';
   const pendingCheckpoints = (contentWithheld?[]:checkpoints).filter(checkpoint => checkpoint.status === 'pending' && isResearchHumanReviewCheckpoint(checkpoint))
-  const [expanded, setExpanded] = useState(operation.status === 'failed' || pendingCheckpoints.length > 0)
+  const shouldExpand = operation.status === 'failed' || pendingCheckpoints.length > 0
+  const [expanded, setExpanded] = useState(shouldExpand)
+  const manuallyToggled = useRef(false)
+  useEffect(() => {
+    if (shouldExpand && !manuallyToggled.current) setExpanded(true)
+  }, [shouldExpand])
   const title = contentWithheld?operation.title:(typeof workflow?.state_json.research_question === 'string' && workflow.state_json.research_question.trim())
     || operation.title
   const steps = contentWithheld?[]:researchOperationSteps(operation)
@@ -47,7 +52,10 @@ export function ResearchOperationRow({
       <button
         type="button"
         className="flex w-full items-start justify-between gap-3 p-3 text-left hover:bg-muted/40"
-        onClick={() => setExpanded(value => !value)}
+        onClick={() => {
+          manuallyToggled.current = true
+          setExpanded(value => !value)
+        }}
       >
         <div className="flex min-w-0 items-start gap-2">
           {expanded ? <ChevronDown className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />}

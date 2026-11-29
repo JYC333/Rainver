@@ -55,6 +55,7 @@ export function ProjectGmailUpdates({ projectId, spaceId, scopeKey }: {
         <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
         {digest.runtime && <p className="text-muted-foreground">{t('gmail_ui.digests.runtime', { agent: digest.runtime.agent_name, model: digest.runtime.model_label })}</p>}
         {digest.mail_items && <p className="text-muted-foreground">{t('gmail_ui.digests.mail_items', digest.mail_items)}</p>}
+        {digest.mail_recovery && <p role="status" className="text-muted-foreground">{t(`gmail_ui.digests.mail_recovery_${digest.mail_recovery}`)}</p>}
         {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
         {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}
         {digest.status === 'paused' && (digest.last_error_code === 'gmail_digest_reconfirm_required'
@@ -71,6 +72,7 @@ export function ProjectGmailUpdates({ projectId, spaceId, scopeKey }: {
           : digest.last_error_code === 'gmail_digest_audience_not_owner' ? 'gmail_ui.digests.audience_not_owner'
           : digest.last_error_code === 'gmail_digest_runtime_changed' ? 'gmail_ui.digests.runtime_changed'
           : digest.last_error_code === 'gmail_digest_model_fallback' ? 'gmail_ui.digests.model_fallback'
+          : digest.last_error_code === 'gmail_digest_model_handoff_required' ? 'gmail_ui.digests.model_handoff_required'
           : digest.last_error_code === 'gmail_digest_launch_reconfirm_required' ? 'gmail_ui.digests.launch_reconfirm_required'
           : digest.last_error_code === 'gmail_digest_model_unavailable' ? 'gmail_ui.digests.model_unavailable'
           : digest.last_error_code === 'gmail_digest_agent_not_in_project' ? 'gmail_ui.digests.agent_removed' : 'gmail_ui.digests.delivery_issue')}</p>}

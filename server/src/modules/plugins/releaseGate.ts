@@ -58,6 +58,7 @@ export interface PluginReleaseFacts {
   /** Bundled Applications row IDs; the host verifies the released Project and owner at audit time. */
   applicationIds?: string[];
   applicationRelatedIds?: string[];
+  opportunityRelatedIds?: string[];
   applicationProjectOnly?: boolean;
 }
 export const RELEASE_FACTS = Symbol('rainver.plugin.release_facts');
@@ -211,7 +212,9 @@ async function releaseReferences(db: Queryable, actor: OperationActor, reference
     const readable = await referenceReadable(db, actor, ref, readers, run, boundProject);
     if (!readable) throw withheld();
     taint.push(readable);
-    byType.set(ref.type, [...(byType.get(ref.type) ?? []), ref.id]);
+    const ids = byType.get(ref.type);
+    if (ids) ids.push(ref.id);
+    else byType.set(ref.type, [ref.id]);
   }
   for (const [resourceType, resourceIds] of byType) {
     await new ContentAccessAuditService(db).recordReads({

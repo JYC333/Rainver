@@ -72,17 +72,17 @@ describe("Project membership management (real Postgres)", () => {
     const overview = new ProjectOverviewService(db.pool);
     expect(await repo().get(identity, PROJECT)).toMatchObject({ name: "P", current_user_can_read: false, current_user_grantable_member_role: null });
     expect(await repo().list(identity, { limit: 20, offset: 0 })).toMatchObject({ items: [], total: 0 });
-    await expect(overview.getOverview(identity, PROJECT)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(overview.getOverview(identity, PROJECT, "personal")).rejects.toMatchObject({ statusCode: 404 });
     expect(await repo().get({ spaceId: SPACE, userId: ADMIN }, PROJECT)).toMatchObject({ current_user_can_read: false, current_user_can_write: true, current_user_grantable_member_role: "member" });
     expect(await repo().get({ spaceId: SPACE, userId: OWNER }, PROJECT)).toMatchObject({ current_user_can_read: true, current_user_grantable_member_role: "owner" });
     await repo().addMember({ spaceId: SPACE, userId: OWNER }, PROJECT, { user_id: MEMBER, role: "viewer" });
     expect(await repo().get(identity, PROJECT)).toMatchObject({ current_user_can_read: true, current_user_can_write: false, current_user_grantable_member_role: null });
     expect((await repo().list(identity, { limit: 20, offset: 0 })).items).toEqual([expect.objectContaining({ current_user_can_read: true })]);
-    await expect(overview.getOverview(identity, PROJECT)).resolves.toMatchObject({ project: { id: PROJECT } });
+    await expect(overview.getOverview(identity, PROJECT, "personal")).resolves.toMatchObject({ project: { id: PROJECT } });
     await repo().removeMember({ spaceId: SPACE, userId: OWNER }, PROJECT, MEMBER);
     expect(await repo().get(identity, PROJECT)).toMatchObject({ current_user_can_read: false });
     expect(await repo().list(identity, { limit: 20, offset: 0 })).toMatchObject({ items: [], total: 0 });
-    await expect(overview.getOverview(identity, PROJECT)).rejects.toMatchObject({ statusCode: 404 });
+    await expect(overview.getOverview(identity, PROJECT, "personal")).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it("filters unreadable Projects before pagination, counts, and status selection while retaining admin management", async () => {

@@ -20,6 +20,7 @@ import { isSpaceOwnerOrAdmin } from "../access/roles.js";
 import { canReadProject, canWriteProject } from "../projects/access.js";
 import { canChangeAgent, canConfigureAssistant, canReadAgent } from "../agents/agentAccess.js";
 import { createSkillBindingProposal, resolveSkillBindingsForScopes, SKILL_SCOPE_APPROVER_ROLE } from "./skillBindings.js";
+import { isRoleInternalSkillPackage, roleInternalSkillPackageSql } from "./builtinPackages.js";
 import { loadSkillPackageContent } from "./skillPackageContent.js";
 import { conversationSkillScopes } from "./selectedSkills.js";
 import { SkillBindingRequestSchema, type SkillBindingRequest } from "@rainver/protocol";
@@ -248,21 +249,22 @@ export class PgSkillsRepository {
 
   async listSkillPackages(
     identity: SpaceUserIdentity,
-    filters: { limit: number; offset: number },
+    filters: { limit: number; offset: number; hiddenBuiltinKeys?: string[] },
   ): Promise<Record<string, unknown>> {
+    const hidden = filters.hiddenBuiltinKeys ?? [];
     const total = await this.db.query<{ total: string | number }>(
       `SELECT count(id)::text AS total
-         FROM skill_packages
-        WHERE space_id = $1`,
-      [identity.spaceId],
+         FROM skill_packages sp
+        WHERE sp.space_id = $1 AND NOT ${roleInternalSkillPackageSql("sp.space_id", "sp.id", "$2::varchar[]")}`,
+      [identity.spaceId, hidden],
     );
     const rows = await this.db.query<SkillPackageRow & { pending_proposal: unknown }>(
       `SELECT ${SKILL_PACKAGE_COLUMNS_SP}, ${PENDING_PROPOSAL_FOR_PACKAGE_SQL}
          FROM skill_packages sp
-        WHERE sp.space_id = $1
+        WHERE sp.space_id = $1 AND NOT ${roleInternalSkillPackageSql("sp.space_id", "sp.id", "$5::varchar[]")}
         ORDER BY sp.updated_at DESC, sp.created_at DESC, sp.id DESC
         LIMIT $3 OFFSET $4`,
-      [identity.spaceId, identity.userId, filters.limit, filters.offset],
+      [identity.spaceId, identity.userId, filters.limit, filters.offset, hidden],
     );
     return page(
       rows.rows.map((row) => ({ ...skillPackageOut(row), pending_proposal: pendingProposalOut(row.pending_proposal) })),
@@ -296,6 +298,7 @@ export class PgSkillsRepository {
     const packageFiles = await listSkillPackageFilesWithDb(db, skillPackageId);
     return {
       ...pkg,
+      role_internal: await isRoleInternalSkillPackage(db, identity.spaceId, skillPackageId),
       package_files: packageFiles,
       source: {
         id: row.source_id,
@@ -312,11 +315,21 @@ export class PgSkillsRepository {
     };
   }
 
-  async listSkillLibraryIndex(identity: SpaceUserIdentity): Promise<SkillLibraryIndexResponse> {
-    const rows = await this.db.query<SkillPackageRow & { overlay_json: unknown; overlay_id: string | null; pending_proposal: unknown }>(
+  async listSkillLibraryIndex(identity: SpaceUserIdentity, hiddenBuiltinKeys: string[]): Promise<SkillLibraryIndexResponse> {
+    const rows = await this.db.query<SkillPackageRow & {
+      overlay_id: string | null;
+      overlay_json: unknown;
+      overlay_created_by_user_id: string | null;
+      overlay_created_at: unknown;
+      overlay_updated_at: unknown;
+      pending_proposal: unknown;
+    }>(
       `SELECT ${SKILL_PACKAGE_COLUMNS_SP},
               slo.id AS overlay_id,
               slo.overlay_json,
+              slo.created_by_user_id AS overlay_created_by_user_id,
+              slo.created_at AS overlay_created_at,
+              slo.updated_at AS overlay_updated_at,
               ${PENDING_PROPOSAL_FOR_PACKAGE_SQL}
          FROM skill_packages sp
          LEFT JOIN skill_local_overlays slo
@@ -325,18 +338,29 @@ export class PgSkillsRepository {
           AND slo.scope_type = 'space'
           AND slo.scope_id IS NULL
           AND slo.status = 'active'
-        WHERE sp.space_id = $1
+        WHERE sp.space_id = $1 AND NOT ${roleInternalSkillPackageSql("sp.space_id", "sp.id", "$3::varchar[]")}
         ORDER BY sp.updated_at DESC, sp.created_at DESC, sp.id DESC
         LIMIT 200`,
-      [identity.spaceId, identity.userId],
+      [identity.spaceId, identity.userId, hiddenBuiltinKeys],
     );
-    const items = await Promise.all(rows.rows.map(async (row) => {
+    const items = rows.rows.map((row) => {
       const pkg = {
         ...skillPackageOut(row),
         pending_proposal: pendingProposalOut(row.pending_proposal),
       } as SkillLibraryIndexResponse["items"][number]["skill_package"];
       const overlay = row.overlay_id
-        ? await this.getSkillLocalOverlay(identity, row.id, { scope_type: "space", scope_id: null })
+        ? skillLocalOverlayOut({
+            id: row.overlay_id,
+            space_id: identity.spaceId,
+            skill_package_id: row.id,
+            scope_type: "space",
+            scope_id: null,
+            status: "active",
+            overlay_json: row.overlay_json,
+            created_by_user_id: row.overlay_created_by_user_id,
+            created_at: row.overlay_created_at,
+            updated_at: row.overlay_updated_at,
+          })
         : null;
       const normalized = objectValue(row.normalized_json);
       const overlayConfig: Record<string, unknown> = overlay?.overlay_json ?? {};
@@ -351,7 +375,7 @@ export class PgSkillsRepository {
           ? normalized.requested_permissions.filter((item): item is string => typeof item === "string")
           : [],
       };
-    }));
+    });
     return { items };
   }
 

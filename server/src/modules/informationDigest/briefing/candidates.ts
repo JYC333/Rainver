@@ -38,8 +38,8 @@ export interface CandidateSignal {
   lens_kind: BriefingCandidate["signals"][number]["lens"]["kind"];
   lens_label: string;
   signal: string | null;
-  activity_at: string;
-  change_at: string | null;
+  activity_at: string | Date;
+  change_at: string | Date | null;
   analysis_kind: BriefingSignalDep["kind"];
   analysis_id: string;
   /** The Source that collected or judged it. */
@@ -80,7 +80,13 @@ export async function hydrateCandidates(
   audience: string[],
   signals: CandidateSignal[],
 ): Promise<{ rows: BriefingCandidate[]; not_shared_ids: string[] }> {
-  const ids = [...new Set(signals.map((row) => row.source_item_id))];
+  const signalsByItem = new Map<string, CandidateSignal[]>();
+  for (const signal of signals) {
+    const own = signalsByItem.get(signal.source_item_id);
+    if (own) own.push(signal);
+    else signalsByItem.set(signal.source_item_id, [signal]);
+  }
+  const ids = [...signalsByItem.keys()];
   if (ids.length === 0) return { rows: [], not_shared_ids: [] };
   const items = await db.query<{
     id: string; connection_id: string | null; title: string; source_domain: string | null;
@@ -105,13 +111,19 @@ export async function hydrateCandidates(
   const byItem = new Map(items.rows.map((row) => [row.id, row]));
   const notShared: string[] = [];
   const rows: BriefingCandidate[] = [];
-  for (const id of ids) {
+  for (const [id, own] of signalsByItem) {
     const item = byItem.get(id);
     if (!item || !item.shared) { notShared.push(id); continue; }
-    const own = signals.filter((row) => row.source_item_id === id);
-    const iso = (value: string) => new Date(value).toISOString();
-    const times = own.map((row) => Date.parse(String(row.activity_at)));
-    if (item.content_changed_at) times.push(Date.parse(item.content_changed_at));
+    const iso = (value: string | Date) => new Date(value).toISOString();
+    let activityTime = item.content_changed_at ? Date.parse(item.content_changed_at) : -Infinity;
+    let latestChange: string | null = null;
+    for (const signal of own) {
+      activityTime = Math.max(activityTime, new Date(signal.activity_at).getTime());
+      if (signal.change_at) {
+        const change = iso(signal.change_at);
+        if (latestChange === null || change > latestChange) latestChange = change;
+      }
+    }
     rows.push({
       source_item_id: id,
       family_key: item.family_key,
@@ -121,8 +133,8 @@ export async function hydrateCandidates(
       source_domain: item.source_domain,
       occurred_at: item.occurred_at ? iso(item.occurred_at) : null,
       first_seen_at: iso(item.first_seen_at),
-      activity_at: new Date(Math.max(...times)).toISOString(),
-      change_at: own.map((row) => row.change_at).filter(Boolean).map((at) => iso(String(at))).sort().pop() ?? null,
+      activity_at: new Date(activityTime).toISOString(),
+      change_at: latestChange,
       unverified: item.unverified,
       summary: item.summary,
       excerpt: item.excerpt,
@@ -135,12 +147,12 @@ export async function hydrateCandidates(
       signals: own.map((row) => ({
         lens: { kind: row.lens_kind, label: row.lens_label },
         text: row.signal?.trim() || null,
-        activity_at: iso(String(row.activity_at)),
-        change_at: row.change_at ? iso(String(row.change_at)) : null,
+        activity_at: iso(row.activity_at),
+        change_at: row.change_at ? iso(row.change_at) : null,
         dep: {
           kind: row.analysis_kind, id: row.analysis_id, item_id: id, connection_id: row.connection_id,
           revision: signalRevision(row.lens_label, row.signal?.trim() || null),
-          at: iso(String(row.activity_at)),
+          at: iso(row.activity_at),
         },
       })),
     });

@@ -1,8 +1,10 @@
 import {AGENT_OPERATION_SCHEMAS} from '@rainver/protocol'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
+import { flushSync } from 'react-dom'
+import { ConversationSurface } from '../../conversation/ConversationSurface'
 import AgentGroupsPage from '../AgentGroupsPage'
 import {
   ApiRequestError,
@@ -16,7 +18,7 @@ import {
   runsApi,
   sessionsApi,
   spacesApi, runtimeContextApi } from '../../../api/client'
-import type { AgentOut, Project, Room, RoomConversation, RoomDetail, RoomDiscussion, Run, RunTurn, TurnPart } from '../../../types/api'
+import type { AgentOut, Project, Room, RoomConversation, RoomDetail, RoomDiscussion, RoomMessage, Run, RunTurn, TurnPart } from '../../../types/api'
 
 /** A turn in progress, for the stream mock. */
 async function openEnvironmentSettings() {
@@ -446,12 +448,16 @@ describe('Rooms page', () => {
     // ever fails. `spacesApi.members` returns two people here; only the one
     // who reads the Project may be offered.
     vi.mocked(projectsApi.readers).mockResolvedValue({
-      readers: [{ user_id: 'user-3', display_name: 'Reader', email: null, avatar_url: null }],
+      readers: [
+        { user_id: 'user-3', display_name: 'Reader', email: null, avatar_url: null },
+        { user_id: 'user-1', display_name: 'Already in Room', email: null, avatar_url: null },
+      ],
     })
     renderRooms('/spaces/space-1/projects/project-1/rooms?room=room-1&view=members')
     fireEvent.click(await screen.findByLabelText('Invite a person'))
     const offered = (await screen.findAllByRole('option')).map(option => option.textContent)
     expect(offered).toContain('Reader')
+    expect(offered).not.toContain('Already in Room')
     // Not merely absent because they are already in the Room — `Outsider` is
     // in the Space and not in this Room, so only the candidate *source*
     // decides. Under `spacesApi.members` they would be offered and the server
@@ -878,6 +884,130 @@ describe('Rooms page', () => {
     await waitFor(() => expect(composer).toHaveValue('Unsent words'))
     for (let i = 0; i < 3; i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 0)))
     expect(composer).toHaveValue('Unsent words')
+  })
+
+  it.each(['late receipt', 'late receipt with new typing', 'read-back failure'])('consumes the accepted Room draft on %s', async mode => {
+    const destination = 'room:room-1:session-1'
+    const storageKey = `rainver:conversation-draft:v1:${encodeURIComponent(destination)}`
+    let accept!: () => void
+    let failRead!: (error: Error) => void
+    vi.mocked(roomsApi.sendMessage).mockImplementationOnce((_room, _session, _body, options) => {
+      accept = () => options?.onAccepted?.()
+      return new Promise((_resolve, reject) => { failRead = reject })
+    })
+    const surface = () => <MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detail} variant="panel" /></MemoryRouter>
+    const view = render(surface())
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Send these words once' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledOnce())
+    expect(sessionStorage.getItem(storageKey)).toContain('Send these words once')
+    if (mode.startsWith('late receipt')) {
+      view.rerender(<MemoryRouter />)
+      view.rerender(surface())
+      expect(await screen.findByLabelText('Room message')).toHaveValue('')
+    }
+    const newText = mode === 'late receipt with new typing' ? 'My next message' : ''
+    if (newText) fireEvent.change(screen.getByLabelText('Room message'), { target: { value: newText } })
+    await act(async () => accept())
+    if (mode === 'read-back failure') {
+      expect(screen.getByLabelText('Room message')).toBeEnabled()
+      expect(screen.getByLabelText('Room message')).toHaveValue('')
+    }
+    await act(async () => failRead(new Error('Message read failed after acceptance')))
+    if (newText) expect(sessionStorage.getItem(storageKey)).toContain(newText)
+    else expect(sessionStorage.getItem(storageKey)).toBeNull()
+    expect(screen.getByLabelText('Room message')).toHaveValue(newText)
+    expect(roomsApi.sendMessage).toHaveBeenCalledOnce()
+  })
+
+  it('keeps an accepted Room message when a pre-send poll returns an older page', async () => {
+    const message = { id: 'accepted', session_id: 'session-1', role: 'user', content: 'Accepted message' }
+    vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
+      message, conversation: initialConversation, run_ids: [], task_group_ids: [],
+    } as never)
+    render(<MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detail} variant="panel" /></MemoryRouter>)
+    const composer = await screen.findByLabelText('Room message')
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalled())
+    await act(async () => {})
+    let finishPoll!: (value: Awaited<ReturnType<typeof roomsApi.messages>>) => void
+    vi.mocked(roomsApi.messages).mockReturnValueOnce(new Promise(resolve => { finishPoll = resolve }))
+    const calls = vi.mocked(roomsApi.messages).mock.calls.length
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(60_000)
+    try {
+      act(() => document.dispatchEvent(new Event('visibilitychange')))
+      expect(roomsApi.messages).toHaveBeenCalledTimes(calls + 1)
+      fireEvent.change(composer, { target: { value: message.content } })
+      const send = screen.getByRole('button', { name: 'Send' })
+      await waitFor(() => expect(send).toBeEnabled())
+      fireEvent.click(send)
+      expect(await screen.findByText(message.content)).toBeVisible()
+      await act(async () => finishPoll({ items: [], task_group_ids: [], limit: 50, offset: 0 }))
+      expect(screen.getByText(message.content)).toBeVisible()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('does not restore an accepted Room draft after the send callback closes the composer', async () => {
+    const destination = 'room:room-1:session-1'
+    const storageKey = `rainver:conversation-draft:v1:${encodeURIComponent(destination)}`
+    sessionStorage.setItem(storageKey, JSON.stringify({
+      version: 1, destination, text: 'Send these words once', input_parts: [], saved_at: new Date().toISOString(),
+    }))
+    vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
+      message: { id: 'accepted-draft', session_id: 'session-1', role: 'user', content: 'Send these words once' },
+      conversation: initialConversation, run_ids: [], task_group_ids: [],
+    } as never)
+    const onSent = vi.fn(() => {
+      flushSync(() => view.rerender(<MemoryRouter />))
+      return sessionStorage.getItem(storageKey)
+    })
+    const surface = () => <MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detail} variant="panel" onSent={onSent} /></MemoryRouter>
+    const view = render(surface())
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue('Send these words once'))
+    const send = screen.getByRole('button', { name: 'Send' })
+    await waitFor(() => expect(send).toBeEnabled())
+    fireEvent.click(send)
+    await waitFor(() => expect(onSent).toHaveBeenCalledOnce())
+    expect(onSent).toHaveReturnedWith(null)
+    expect(sessionStorage.getItem(storageKey)).toBeNull()
+    view.rerender(surface())
+    expect(await screen.findByLabelText('Room message')).toHaveValue('')
+    await act(() => Promise.resolve())
+    expect(screen.getByLabelText('Room message')).toHaveValue('')
+  })
+
+  it('does not save restored Room text again when another surface has sent it', async () => {
+    const destination = 'room:room-1:session-1'
+    const storageKey = `rainver:conversation-draft:v1:${encodeURIComponent(destination)}`
+    sessionStorage.setItem(storageKey, JSON.stringify({
+      version: 1, destination, text: 'Send this from the other panel', input_parts: [], saved_at: new Date().toISOString(),
+    }))
+    vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
+      message: { id: 'sent-once', session_id: 'session-1', role: 'user', content: 'Send this from the other panel' },
+      conversation: initialConversation, run_ids: [], task_group_ids: [],
+    } as never)
+    const surface = () => <MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
+      spaceId="space-1" detail={detail} variant="panel" /></MemoryRouter>
+    const first = render(surface())
+    const second = render(surface())
+    const firstComposer = await within(first.container).findByLabelText('Room message')
+    const secondComposer = await within(second.container).findByLabelText('Room message')
+    await waitFor(() => {
+      expect(firstComposer).toHaveValue('Send this from the other panel')
+      expect(secondComposer).toHaveValue('Send this from the other panel')
+    })
+    fireEvent.click(within(second.container).getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(secondComposer).toHaveValue(''))
+    expect(sessionStorage.getItem(storageKey)).toBeNull()
+
+    first.unmount()
+    second.unmount()
+    expect(sessionStorage.getItem(storageKey)).toBeNull()
+    expect(await within(render(surface()).container).findByLabelText('Room message')).toHaveValue('')
   })
 
   it('starts a separate thread by deselecting, and does not snap back to the newest', async () => {
@@ -1372,6 +1502,128 @@ describe('Rooms page', () => {
     expect(screen.getByTestId('conversation-run-controls-run-new')).toBeInTheDocument()
   })
 
+  it('puts a backfilled delegated reply above the newest request when a poll overtakes Retry', async () => {
+    const request: RoomMessage = {
+      id: 'message-user', session_id: 'session-1', space_id: 'space-1',
+      user_id: 'user-1', sender_agent_id: null, role: 'user', content: 'Retry this merge.',
+      metadata_json: { run_ids: ['run-failed'] }, created_at: '2026-11-27T13:33:00.000Z',
+    }
+    const history = Array.from({ length: 48 }, (_, index) => ({
+      ...request, id: `message-history-${index}`, content: `History ${index}`,
+      metadata_json: null, created_at: '2026-11-27T11:00:00.000Z',
+    }))
+    const failed: RoomMessage = {
+      ...request, id: 'message-failure', user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
+      content: 'Room task failed: checkout is busy.', run_id: 'run-failed', metadata_json: null,
+      created_at: '2026-11-27T13:34:00.000Z',
+    }
+    const historical: RoomMessage = {
+      ...failed, id: 'message-delegation', run_id: 'run-child', content: 'Yesterday’s delegation.',
+      created_at: '2026-11-26T20:38:00.000Z',
+    }
+    const initial = { items: [...history, request, failed], task_group_ids: ['group-1'], limit: 50, offset: 0 }
+    const refreshed = {
+      ...initial,
+      items: [historical, ...history, { ...request, metadata_json: {
+        run_ids: ['run-failed'], retry_run_ids: ['run-new'], retry_superseded_run_ids: ['run-failed'],
+      } }],
+    }
+    let finishRetryRead!: (page: typeof refreshed) => void
+    const retryRead = new Promise<typeof refreshed>(resolve => { finishRetryRead = resolve })
+    let finishOlderRead!: (page: typeof initial) => void
+    const olderRead = new Promise<typeof initial>(resolve => { finishOlderRead = resolve })
+    let latestReads = 0
+    vi.mocked(roomsApi.messages).mockImplementation(async (_room, _session, paging) => {
+      if (paging?.offset === 50) return olderRead
+      latestReads += 1
+      if (latestReads === 1) return initial
+      return latestReads === 2 ? retryRead : refreshed
+    })
+    vi.mocked(roomsApi.retryMessage).mockResolvedValue({
+      schema_version: 'conversation_retry.v1', session_id: 'session-1',
+      run_id: 'run-new', run_ids: ['run-new'], retry_of_run_id: 'run-failed',
+      user_message_id: request.id, status: 'queued', event_stream_url: '/api/v1/runs/run-new/turn/stream',
+    })
+    vi.mocked(runsApi.get).mockImplementation(async id => ({
+      id, agent_id: 'agent-1', status: id === 'run-new' ? 'running' : id === 'run-child' ? 'succeeded' : 'failed',
+      ...(id === 'run-child' ? { parent_run_id: 'run-yesterday', delegation_id: 'delegation-1' } : {}),
+    }) as Run)
+    vi.mocked(runsApi.turn).mockImplementation(async id => id === 'run-failed'
+      ? { ...workingTurn(id, []), state: 'failed' } : doneTurn(id, []))
+    vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
+
+    vi.useFakeTimers()
+    try {
+      renderRooms('/rooms?room=room-1&conversation=session-1')
+      await act(async () => { await Promise.resolve() })
+      fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Retry turn' })))
+      expect(latestReads).toBe(2)
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      expect(screen.queryByText(failed.content)).not.toBeInTheDocument()
+      const result = screen.getByText('Delegated result · expand to read')
+      const current = screen.getByText(request.content)
+      expect(result.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(screen.getByTestId('conversation-run-controls-run-new')).toBeInTheDocument()
+      // The older offset and overtaken Retry read both belong to earlier windows.
+      await act(async () => {
+        finishOlderRead({ ...initial, offset: 50, items: [{ ...historical, content: 'Stale version from the earlier page.' }] })
+        finishRetryRead(refreshed)
+      })
+      expect(screen.queryByText('Stale version from the earlier page.')).not.toBeInTheDocument()
+      expect(screen.getAllByText('Delegated result · expand to read')).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['succeeded', 'degraded', 'failed', 'missing-origin'] as const)('offers Retry on a multi-recipient message only for a known, fully failed batch (%s)', async other => {
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [
+        ...(other === 'missing-origin' ? [] : [{
+          id: 'message-user', session_id: 'session-1', space_id: 'space-1',
+          user_id: 'user-1', sender_agent_id: null, role: 'user' as const, content: 'Two tasks.',
+          metadata_json: { run_ids: ['run-a', 'run-b'] }, created_at: '2026-07-26T00:00:01.000Z',
+        }]),
+        {
+          id: 'message-a', session_id: 'session-1', space_id: 'space-1',
+          user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
+          content: 'Room task failed: upstream refused.', run_id: 'run-a',
+          metadata_json: { status: 'failed', error_code: 'runtime_nonzero_exit' },
+          created_at: '2026-07-26T00:00:02.000Z',
+        },
+        {
+          id: 'message-b', session_id: 'session-1', space_id: 'space-1',
+          user_id: null, sender_agent_id: 'agent-1', role: 'assistant',
+          content: other === 'failed' ? 'Room task failed: also refused.' : 'Checked the numbers.', run_id: 'run-b',
+          metadata_json: other === 'failed' ? { status: 'failed', error_code: 'runtime_nonzero_exit' } : {},
+          created_at: '2026-07-26T00:00:03.000Z',
+        },
+      ],
+      task_group_ids: ['group-1'], limit: 200, offset: 0,
+    })
+    vi.mocked(runsApi.get).mockImplementation(async runId => ({
+      id: runId, status: runId === 'run-a' || other === 'missing-origin' ? 'failed' : other,
+    }) as Run)
+    vi.mocked(runsApi.turn).mockImplementation(async runId => ({
+      ...workingTurn(runId, []), state: runId === 'run-a' || other === 'failed' ? 'failed' : 'done',
+    }))
+
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+
+    const controls = await screen.findByTestId('conversation-run-controls-run-a')
+    if (other === 'failed') {
+      expect(await within(controls).findByRole('button', { name: 'Retry turn' })).toBeVisible()
+      return
+    }
+    // Retrying run-a would dispatch the whole message again, run-b's completed work included.
+    if (other !== 'missing-origin') {
+      expect(await within(controls).findByText(/Another Agent of this message finished its work/)).toBeVisible()
+    }
+    expect(within(controls).queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
+  })
+
   it('asks once for a terminal Run\'s turn, and tries again if that ask fails', async () => {
     vi.mocked(roomsApi.messages).mockResolvedValue({
       items: [{
@@ -1580,6 +1832,258 @@ describe('Rooms page', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('forgets a paused Run whose turn this viewer may no longer read, without asking every poll', async () => {
+    // A refusal is not a dropped connection: the Run was made private, the
+    // viewer removed. The approval link and the turn go, and the next poll
+    // must not reopen the same refused stream with a notice each time.
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [{
+        id: 'message-ask', session_id: 'session-1', space_id: 'space-1',
+        user_id: 'user-1', sender_agent_id: null, role: 'user',
+        content: 'Do the protected thing.', metadata_json: { run_ids: ['run-revoked'] },
+        created_at: '2026-07-26T00:00:02.000Z',
+      }],
+      task_group_ids: ['group-1'],
+      limit: 200,
+      offset: 0,
+    })
+    vi.mocked(runsApi.get)
+      .mockResolvedValueOnce({
+        id: 'run-revoked', status: 'waiting_for_review', agent_id: 'agent-1',
+        error_json: { authorization_request_id: 'authorization-1' },
+      } as unknown as Run)
+      .mockRejectedValue(new ApiRequestError('Run not found', 404))
+    let refuse!: () => void
+    vi.mocked(runsApi.streamTurn).mockImplementation((_runId, options) => {
+      options.onTurn({ ...workingTurn('run-revoked', []), state: 'blocked', blocked_on: 'authorization' })
+      return new Promise((_resolve, reject) => {
+        refuse = () => reject(new ApiRequestError('Run not found', 404))
+      })
+    })
+    const toastError = vi.spyOn(toast, 'error')
+
+    vi.useFakeTimers()
+    try {
+      renderRooms('/rooms?room=room-1&conversation=session-1')
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(screen.getByText('approval needed')).toBeInTheDocument()
+
+      await act(async () => { refuse() })
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+
+      expect(screen.queryByText('approval needed')).not.toBeInTheDocument()
+      expect(screen.queryByRole('link', { name: 'Review request' })).not.toBeInTheDocument()
+      expect(runsApi.streamTurn).toHaveBeenCalledTimes(1)
+      expect(toastError).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      toastError.mockRestore()
+    }
+  })
+
+  it('leaves a conversation the viewer is refused and shows the Room without it', async () => {
+    // The conversation was deleted, or its audience no longer includes this
+    // viewer, while the page had it open. Nothing read under the earlier
+    // access stays on the page, and the Room is read again as the viewer now is.
+    const protectedPage = {
+      items: [{
+        id: 'message-protected', session_id: 'session-1', space_id: 'space-1',
+        user_id: 'user-1', sender_agent_id: null, role: 'user',
+        content: 'Protected words.', metadata_json: null,
+        created_at: '2026-07-26T00:00:02.000Z',
+      }],
+      task_group_ids: [], limit: 200, offset: 0,
+    }
+    let refused = false
+    vi.mocked(roomsApi.messages).mockImplementation((async () => {
+      if (refused) throw new ApiRequestError('Conversation not found', 404)
+      return protectedPage
+    }) as never)
+    const listed = await roomsApi.conversations('room-1', { limit: 100, offset: 0 })
+    vi.mocked(roomsApi.conversations).mockClear()
+    vi.mocked(roomsApi.conversations).mockImplementation((async () => refused ? { items: [], total: 0, limit: 100, offset: 0 } : listed) as never)
+
+    vi.useFakeTimers()
+    try {
+      renderRooms('/rooms?room=room-1&conversation=session-1')
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(screen.getByText('Protected words.')).toBeInTheDocument()
+      const roomReads = vi.mocked(roomsApi.get).mock.calls.length
+
+      refused = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+
+      expect(screen.queryByText('Protected words.')).not.toBeInTheDocument()
+      expect(vi.mocked(roomsApi.get).mock.calls.length).toBeGreaterThan(roomReads)
+      // Back on the Room's list, which no longer has the conversation.
+      expect(screen.queryByRole('main', { name: 'Conversation' })).not.toBeInTheDocument()
+      expect(screen.getByText('No conversations yet')).toBeInTheDocument()
+      // The refused conversation is not read again.
+      const reads = vi.mocked(roomsApi.messages).mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+      expect(roomsApi.messages).toHaveBeenCalledTimes(reads)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a late refusal of the Room it left off the Room switched to', async () => {
+    // The conversation was refused, so the page reads its Room again; the person
+    // moves to another Room before that read answers. Its late refusal is the
+    // previous Room's news, not a failure of the Room now on screen.
+    const secondRoom = { ...room, id: 'room-2', title: 'Second Room' }
+    let refused = false
+    vi.mocked(roomsApi.messages).mockImplementation((async () => {
+      if (refused) throw new ApiRequestError('Conversation not found', 404)
+      return { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    }) as never)
+    const reread = { first: null as null | ((error: unknown) => void), second: null as null | ((value: unknown) => void) }
+    vi.mocked(roomsApi.get).mockImplementation((async (id: string) => {
+      if (!refused) return detail
+      return new Promise((resolve, reject) => {
+        if (id === 'room-1') reread.first = reject
+        else reread.second = resolve
+      })
+    }) as never)
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => 'test-toast')
+    let go!: (path: string) => void
+    function Navigator() { go = useNavigate(); return null }
+    vi.useFakeTimers()
+    try {
+      render(<MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1']}>
+        <Routes><Route path="/spaces/:spaceId/projects/:projectId/rooms" element={<><AgentGroupsPage /><Navigator /></>} /></Routes>
+      </MemoryRouter>)
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      refused = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      expect(reread.first).not.toBeNull()
+
+      await act(async () => { go('/spaces/space-1/projects/project-1/rooms?room=room-2') })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(reread.second).not.toBeNull()
+      await act(async () => { reread.first!(new ApiRequestError('Room not found', 404)) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(screen.queryByText(/Room details could not be loaded/)).not.toBeInTheDocument()
+      expect(toastError).not.toHaveBeenCalled()
+
+      await act(async () => { reread.second!({ ...detail, room: secondRoom }) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(screen.getAllByText('Second Room').length).toBeGreaterThan(0)
+      expect(screen.queryByText(/Room details could not be loaded/)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+      toastError.mockRestore()
+    }
+  })
+
+  it('reports nothing of a Room read still out once the person has left the Rooms page', async () => {
+    // A refusal started a read of the Room; the person goes to another page before it answers.
+    let refused = false
+    vi.mocked(roomsApi.messages).mockImplementation((async () => {
+      if (refused) throw new ApiRequestError('Conversation not found', 404)
+      return { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    }) as never)
+    let rejectReread: null | ((error: unknown) => void) = null
+    vi.mocked(roomsApi.get).mockImplementation((async () => {
+      if (!refused) return detail
+      return new Promise((_resolve, reject) => { rejectReread = reject })
+    }) as never)
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => 'test-toast')
+    let go!: (path: string) => void
+    function Navigator() { go = useNavigate(); return null }
+    vi.useFakeTimers()
+    try {
+      render(<MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1']}>
+        <Navigator />
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/rooms" element={<AgentGroupsPage />} />
+          <Route path="/spaces/:spaceId/projects/:projectId/board" element={<p>Board page</p>} />
+        </Routes>
+      </MemoryRouter>)
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      refused = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      expect(rejectReread).not.toBeNull()
+
+      await act(async () => { go('/spaces/space-1/projects/project-1/board') })
+      expect(screen.getByText('Board page')).toBeInTheDocument()
+      await act(async () => { rejectReread!(new ApiRequestError('Room not found', 404)) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(toastError).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      toastError.mockRestore()
+    }
+  })
+
+  it('drops the Room and stops listing it once the Room itself is refused', async () => {
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [{
+        id: 'message-protected', session_id: 'session-1', space_id: 'space-1',
+        user_id: 'user-1', sender_agent_id: null, role: 'user',
+        content: 'Protected words.', metadata_json: null,
+        created_at: '2026-07-26T00:00:02.000Z',
+      }],
+      task_group_ids: [], limit: 200, offset: 0,
+    })
+    const toastError = vi.spyOn(toast, 'error').mockImplementation(() => 'test-toast')
+    vi.useFakeTimers()
+    try {
+      renderRooms('/rooms?room=room-1&conversation=session-1')
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+      expect(screen.getByText('Protected words.')).toBeInTheDocument()
+
+      // The viewer was removed from the Room: every read of it is refused from here on.
+      const refusal = () => new ApiRequestError('Room not found', 404)
+      vi.mocked(roomsApi.messages).mockImplementation((async () => { throw refusal() }) as never)
+      vi.mocked(roomsApi.conversations).mockImplementation((async () => { throw refusal() }) as never)
+      vi.mocked(roomsApi.get).mockImplementation((async () => { throw refusal() }) as never)
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+
+      expect(screen.queryByText('Protected words.')).not.toBeInTheDocument()
+      expect(screen.getByText(/Room details could not be loaded/)).toBeInTheDocument()
+      // Both polls lost access at once; the person is told once.
+      expect(toastError).toHaveBeenCalledTimes(1)
+      // Neither the conversation nor the Room's list is asked for again.
+      const messageReads = vi.mocked(roomsApi.messages).mock.calls.length
+      const listReads = vi.mocked(roomsApi.conversations).mock.calls.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(roomsApi.messages).toHaveBeenCalledTimes(messageReads)
+      expect(roomsApi.conversations).toHaveBeenCalledTimes(listReads)
+    } finally {
+      vi.useRealTimers()
+      toastError.mockRestore()
+    }
+  })
+
+  it('does not stream or read the turn of a Run shown only as a summary', async () => {
+    // Its body is withheld from this viewer, so both reads would be refused.
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [{
+        id: 'message-ask', session_id: 'session-1', space_id: 'space-1',
+        user_id: 'user-1', sender_agent_id: null, role: 'user',
+        content: 'Check the private inbox.', metadata_json: { run_ids: ['run-summary'] },
+        created_at: '2026-07-26T00:00:02.000Z',
+      }],
+      task_group_ids: ['group-1'],
+      limit: 200,
+      offset: 0,
+    })
+    vi.mocked(runsApi.get).mockResolvedValue({
+      id: 'run-summary', status: 'running', agent_id: 'agent-1', effective_access_level: 'summary',
+    } as unknown as Run)
+
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+
+    expect(await screen.findByText('Check the private inbox.')).toBeInTheDocument()
+    await waitFor(() => expect(runsApi.get).toHaveBeenCalledWith('run-summary', expect.anything()))
+    expect(runsApi.streamTurn).not.toHaveBeenCalled()
+    expect(runsApi.turn).not.toHaveBeenCalledWith('run-summary', expect.anything())
   })
 
   it('does not leave a cold-loaded Room reply saying the Agent is still working', async () => {
@@ -1831,6 +2335,50 @@ describe('Rooms page', () => {
     expect(opened).toBe(1)
   })
 
+  it.each(['disjoint', 'short', 'denied'] as const)('settles an older page after a Room history window changes (%s)', async scenario => {
+    const page = (prefix: string) => ({
+      items: Array.from({ length: 50 }, (_, index) => ({
+        id: `${prefix}-${index}`, session_id: 'session-1', space_id: 'space-1', user_id: 'user-1',
+        sender_agent_id: null, role: 'user' as const, content: `${prefix} message ${index}`,
+        metadata_json: null, created_at: `2026-07-26T00:00:${String(index).padStart(2, '0')}.000Z`,
+      })),
+      task_group_ids: [], limit: 50, offset: 0,
+    })
+    const initial = page('Initial')
+    const latest = scenario === 'short' ? { ...initial, items: initial.items.slice(1) } : page('Latest')
+    let finishOlder!: (result: typeof initial) => void
+    let rejectOlder!: (error: Error) => void
+    const older = new Promise<typeof initial>((resolve, reject) => { finishOlder = resolve; rejectOlder = reject })
+    vi.mocked(roomsApi.messages).mockResolvedValueOnce(initial).mockReturnValueOnce(older).mockResolvedValue(latest)
+
+    vi.useFakeTimers()
+    try {
+      renderRooms('/rooms?room=room-1&conversation=session-1')
+      await act(async () => { await Promise.resolve() })
+      fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      const refreshedText = latest.items[0]!.content
+      expect(screen.getByText(refreshedText)).toBeInTheDocument()
+
+      if (scenario === 'denied') {
+        await act(async () => rejectOlder(new ApiRequestError('Conversation forbidden', 403)))
+        expect(screen.queryByText(refreshedText)).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Load older' })).not.toBeInTheDocument()
+        return
+      }
+
+      await act(async () => finishOlder({ ...initial, offset: 50, items: [
+        { ...initial.items[0]!, id: 'stale-older', content: 'Stale older page' },
+      ] }))
+      expect(screen.queryByText('Stale older page')).not.toBeInTheDocument()
+      const button = screen.queryByRole('button', { name: 'Load older' })
+      if (scenario === 'short') expect(button).not.toBeInTheDocument()
+      else expect(button).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('loads older Room history, and a later poll does not refetch terminal Runs', async () => {
     // The third `messages` call this test counts is the poll.
     const recent = Array.from({ length: 50 }, (_, index) => ({
@@ -1842,7 +2390,10 @@ describe('Rooms page', () => {
     vi.mocked(roomsApi.messages)
       .mockResolvedValueOnce({ items: recent, task_group_ids: ['group-1'], limit: 50, offset: 0 })
       .mockResolvedValueOnce({
-        items: [{ ...recent[0], id: 'message-older', content: 'Oldest message' }],
+        items: [
+          { ...recent[0], id: 'message-older', content: 'Oldest message' },
+          { ...recent[0], content: 'Older copy of a loaded message' },
+        ],
         task_group_ids: ['group-1'], limit: 50, offset: 50,
       })
       .mockResolvedValue({ items: recent, task_group_ids: ['group-1'], limit: 50, offset: 0 })
@@ -1853,12 +2404,16 @@ describe('Rooms page', () => {
       renderRooms('/rooms?room=room-1&conversation=session-1')
       await act(async () => { await Promise.resolve() })
       fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
       await act(async () => { await Promise.resolve() })
       expect(screen.getByText('Oldest message')).toBeInTheDocument()
+      expect(screen.getByText('Recent 0')).toBeInTheDocument()
+      expect(screen.queryByText('Older copy of a loaded message')).not.toBeInTheDocument()
       expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'session-1', { limit: 50, offset: 50 }, expect.any(Object))
 
       await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
       expect(roomsApi.messages).toHaveBeenCalledTimes(3)
+      expect(screen.queryByRole('button', { name: 'Load older' })).not.toBeInTheDocument()
       // A terminal Run was fetched once and is not asked about again.
       expect(runsApi.get).toHaveBeenCalledTimes(1)
     } finally {
@@ -3054,6 +3609,42 @@ describe('Rooms page', () => {
     expect(roomsApi.discussions).not.toHaveBeenCalled()
   })
 
+  it('keeps current work below a late cancellation and never restores the previous wait', async () => {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    const message = (id: string, runId: string) => ({
+      id, space_id: 'space-1', session_id: 'session-1', user_id: 'user-1', sender_agent_id: null,
+      role: 'user' as const, content: id, metadata_json: { run_ids: [runId] }, created_at: '2026-09-24T10:00:00.000Z',
+    })
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [message('old-request', 'old-wait'), message('latest-request', 'latest'), {
+        ...message('old-cancellation', 'old-wait'),
+        role: 'assistant' as const, run_id: 'old-wait', content: 'Previous execution was cancelled',
+      }], task_group_ids: [], limit: 50, offset: 0,
+    })
+    vi.mocked(runsApi.get).mockImplementation(async id => ({
+      id, agent_id: 'agent-1', status: id === 'old-wait' ? 'waiting_for_dependency' : 'running',
+    }) as Run)
+    let finish: (() => void) | undefined
+    vi.mocked(runsApi.streamTurn).mockImplementation((id, options) => {
+      options.onTurn(workingTurn(id, []))
+      if (id === 'latest') finish = () => options.onTurn(doneTurn(id, []))
+      return new Promise(() => {})
+    })
+
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+    const activity = await screen.findByRole('status', { name: 'Current activity' })
+    expect(activity).toHaveTextContent('Working')
+    expect(activity).not.toHaveTextContent('Waiting for other Agents')
+    const cancelled = screen.getByText('Previous execution was cancelled')
+    const current = await screen.findByTestId('turn-latest')
+    expect(cancelled.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getAllByTestId('turn-latest')).toHaveLength(1)
+    await waitFor(() => expect(finish).toBeDefined())
+    act(() => finish?.())
+    await waitFor(() => expect(screen.queryByRole('status', { name: 'Current activity' })).not.toBeInTheDocument())
+    expect(screen.getByText('old-request')).toBeVisible()
+  })
+
   it('reconciles an old waiting run even after its message leaves the latest page', async () => {
     vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
     const message = (id: string, runId: string) => ({
@@ -3075,6 +3666,80 @@ describe('Rooms page', () => {
       expect(activity).not.toHaveTextContent('Waiting for other Agents')
       expect(oldReads).toBeGreaterThan(1)
     }, { timeout: 6500 })
+  })
+
+  it('groups consecutive settled delegation results with live work and phase boundaries outside', async () => {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    const children = ['first', 'middle', 'second', 'single', 'question', 'live']
+    const message = (id: string, content: string, metadata_json: RoomMessage['metadata_json'] = {}) => ({
+      id: `message-${id}`, space_id: 'space-1', session_id: 'session-1', user_id: null,
+      sender_agent_id: id === 'parent' ? 'agent-1' : 'agent-2', role: 'assistant' as const,
+      run_id: id, content, metadata_json, created_at: '2026-09-24T10:00:00.000Z',
+    })
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [
+        { ...message('request', 'Please review'), role: 'user', run_id: null,
+          metadata_json: { run_ids: ['parent'], delegated_run_ids: children.slice(3) } },
+        message('first', 'First result'),
+        message('middle', 'Middle result', { action_previews: [
+          { action_id: 'task.list', title: 'Completed lookup', status: 'completed' },
+          { action_id: 'workspace.change.get', title: 'Workspace lookup failed', status: 'failed' },
+          { action_id: 'proposal.create', title: 'Private proposal', status: 'proposed', decidable_by_user_id: 'other-user' },
+        ] }),
+        message('second', 'Second result'),
+        message('parent', 'Phase summary'),
+        message('single', 'Another result'),
+        message('question', 'Question for you', { awaiting_answer: true }),
+      ], task_group_ids: [], limit: 50, offset: 0,
+    })
+    vi.mocked(runsApi.get).mockImplementation(async id => ({
+      id, status: id === 'live' ? 'running' : 'succeeded', agent_id: id === 'parent' ? 'agent-1' : 'agent-2',
+      parent_run_id: children.slice(0, 3).includes(id) ? 'older-parent' : children.includes(id) ? 'parent' : null,
+      delegation_id: children.includes(id) ? `delegation-${id}` : null,
+    }) as Run)
+    vi.mocked(runsApi.streamTurn).mockImplementation((id, options) => {
+      options.onTurn(id === 'live' ? workingTurn(id, []) : doneTurn(id, []))
+      return new Promise(() => {})
+    })
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+
+    const summary = await screen.findByText('3 delegated results · expand')
+    const group = summary.closest('details')!
+    expect(group).not.toHaveAttribute('open')
+    expect(group).not.toContainElement(screen.getByText('Phase summary'))
+    expect(group).not.toContainElement(screen.getByText('Question for you'))
+    expect(group).not.toContainElement(await screen.findByTestId('turn-live'))
+    expect(within(group).getAllByText('Delegated result · expand to read')).toHaveLength(3)
+    expect(screen.getAllByText('Delegated result · expand to read')).toHaveLength(4)
+    expect(screen.queryByText('Completed lookup')).not.toBeInTheDocument()
+    expect(screen.queryByText('Private proposal')).not.toBeInTheDocument()
+    const diagnostic = within(group).getByText('Workspace lookup failed')
+    expect(diagnostic.closest('details')).not.toBe(group)
+    expect(diagnostic.closest('details')).not.toHaveAttribute('open')
+    expect(diagnostic).not.toBeVisible()
+    fireEvent.click(summary)
+    expect(group).toHaveAttribute('open')
+  })
+
+  it('clears Stop when a saved final reply arrives before the cached Run state settles', async () => {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [{
+        id: 'm-finished', space_id: 'space-1', session_id: 'session-1', user_id: null, sender_agent_id: 'agent-1',
+        role: 'assistant', content: 'Finished even though the Run snapshot is stale', run_id: 'run-manager',
+        metadata_json: { status: 'succeeded' }, created_at: '2026-09-24T10:01:00.000Z',
+      }], task_group_ids: [], limit: 50, offset: 0,
+    })
+    vi.mocked(runsApi.get).mockResolvedValue({ id: 'run-manager', status: 'running', agent_id: 'agent-1' } as Run)
+    vi.mocked(runsApi.streamTurn).mockImplementation((runId, options) => {
+      options.onTurn(workingTurn(runId, []))
+      return new Promise(() => {})
+    })
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+    expect(await screen.findByText('Finished even though the Run snapshot is stale')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('conversation-run-controls-run-manager')).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /^Stop$/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('status', { name: 'Current activity' })).not.toBeInTheDocument()
   })
 
   it.each([
@@ -3268,7 +3933,7 @@ describe('Rooms page', () => {
     await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith('room-1', 'session-1',
       expect.objectContaining({ discussion_id: 'disc-1', content: 'Reply to the discussion' }), expect.any(Object)))
 
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue(''))
     fireEvent.click(within(destination).getByRole('button', { name: 'Ordinary message' }))
     fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'Separate note' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))

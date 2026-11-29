@@ -391,6 +391,8 @@ export const GmailDigestProposalPayloadSchema=z.object({
   shared_conversation:z.boolean().optional(),
   /** Application updates only: include newly sent messages in the private report. */
   include_sent:z.literal(true).optional(),
+  /** Reconfirming a failed application automation can check recent mail under its still-live consent. */
+  recover_failed_delivery:z.literal(true).optional(),
   /** Application updates only: the facts it may record. */
   effects:z.array(GmailApplicationUpdateEffectSchema).min(1).nullable().optional(),
   /** The Agent and model it runs on: application updates (ADR 0034) and every digest card since ADR 0035 §3. */
@@ -540,6 +542,7 @@ export const GmailDigestSchema=z.object({
   runtime:z.object({agent_name:z.string().max(200),model_label:z.string().max(300)}).strict().nullable().optional(),
   /** Application updates: messages waiting, kept for the owner's review, and given up after repeated failures. */
   mail_items:z.object({pending:z.number().int().min(0),review:z.number().int().min(0),failed:z.number().int().min(0)}).strict().nullable().optional(),
+  mail_recovery:z.enum(['pending','partial']).optional(),
   /** Mailbox-owner-only review pointers, newest first. No sender, subject or message text. */
   review_items:z.array(gmailApplicationReviewItem).max(GMAIL_APPLICATION_REVIEW_PAGE_SIZE).optional(),
   /** The Room (or Project mainline) the digest delivers into; null for the owner's private conversation. */

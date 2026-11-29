@@ -203,6 +203,21 @@ describe("provider invocation resilience", () => {
     expect(sends[0]!.key).toBe("k1");
   });
 
+  it.each([true, false])("records a credential failure only when the caller did not abort (%s)", async aborted => {
+    const outcomes: Array<{ member: string; outcome: PoolOutcome }> = [];
+    const store = makeStore({ p1: target("p1", [{ member: "m1", key: "k1" }]) }, outcomes);
+    const controller = new AbortController();
+    __setProviderHttpClientForTests({ fetch: async () => {
+      if (aborted) controller.abort();
+      return new Response("unavailable", { status: 503 });
+    } });
+    await expect(completeProviderChat(store, "space-1", {
+      ...CHAT, provider_id: "p1", single_attempt: true, signal: controller.signal,
+      spend: { kind: "person", user_id: "user-1" },
+    })).rejects.toBeInstanceOf(ProviderInvocationError);
+    expect(outcomes).toHaveLength(aborted ? 0 : 1);
+  });
+
   it("single-attempt chat does not retry an unknown network failure", async () => {
     const store = makeStore({p1:target("p1",[{member:"m1",key:"k1"},{member:"m2",key:"k2"}])},[]);
     let sends=0;

@@ -58,17 +58,30 @@ function scheduleExpiry() {
 
 /** Removes expired drafts and the oldest documents beyond the cap; notifies if anything went. */
 export function sweepExpiredCommentDrafts(now = Date.now()): void {
+  if (pruneCommentDrafts(now)) changed()
+}
+
+function pruneCommentDrafts(now: number): boolean {
   let removed = false
   for (const [key, drafts] of store) {
     for (const [annotationId, draft] of drafts) if (!live(draft, now)) { drafts.delete(annotationId); removed = true }
     if (drafts.size === 0) store.delete(key)
   }
   while (store.size > COMMENT_DRAFT_MAX_DOCUMENTS) {
-    const oldest = [...store].sort((a, b) => newest(a[1]) - newest(b[1]))[0]
-    store.delete(oldest[0]); removed = true
+    let oldestKey: string | undefined
+    let oldestUpdate = Infinity
+    for (const [key, drafts] of store) {
+      const updatedAt = newest(drafts)
+      if (oldestKey === undefined || updatedAt < oldestUpdate) {
+        oldestKey = key
+        oldestUpdate = updatedAt
+      }
+    }
+    store.delete(oldestKey!)
+    removed = true
   }
   scheduleExpiry()
-  if (removed) changed()
+  return removed
 }
 
 function newest(drafts: Map<string, StoredDraft>): number {
@@ -124,12 +137,20 @@ export function readCommentDrafts(scope: ReaderDraftScope, now = Date.now()): Re
 /** Records the current text; whitespace-only text removes the draft. */
 export function writeCommentDraft(scope: ReaderDraftScope, annotationId: string, text: string): void {
   const key = readerDraftScopeKey(scope)
-  const drafts = store.get(key) ?? new Map<string, StoredDraft>()
-  if (text.trim()) drafts.set(annotationId, { text, updatedAt: Date.now() })
-  else drafts.delete(annotationId)
-  if (drafts.size) store.set(key, drafts); else store.delete(key)
-  sweepExpiredCommentDrafts()
-  changed()
+  const now = Date.now()
+  const existing = store.get(key)
+  let written: boolean
+  if (text.trim()) {
+    const drafts = existing ?? new Map<string, StoredDraft>()
+    drafts.set(annotationId, { text, updatedAt: now })
+    store.set(key, drafts)
+    written = true
+  } else {
+    written = existing?.delete(annotationId) ?? false
+    if (written && !existing?.size) store.delete(key)
+  }
+  const pruned = pruneCommentDrafts(now)
+  if (written || pruned) changed()
 }
 
 /** Keeps only drafts whose annotation is in the authorized list with its full body. */
@@ -193,11 +214,15 @@ export function finishCommentSend(claim: CommentSend, succeeded: boolean): boole
   const current = sending.get(claim.key)
   if (claim.epoch !== epoch || current?.token !== claim.token) return false
   sending.delete(claim.key)
-  if (succeeded && (readCommentDrafts(claim.scope)[claim.annotationId] ?? '').trim() === claim.body) {
-    const drafts = store.get(readerDraftScopeKey(claim.scope))
-    drafts?.delete(claim.annotationId)
-    if (drafts && !drafts.size) store.delete(readerDraftScopeKey(claim.scope))
-    scheduleExpiry()
+  if (succeeded) {
+    const key = readerDraftScopeKey(claim.scope)
+    const drafts = store.get(key)
+    const draft = drafts?.get(claim.annotationId)
+    if (drafts && draft && live(draft, Date.now()) && draft.text.trim() === claim.body) {
+      drafts.delete(claim.annotationId)
+      if (!drafts.size) store.delete(key)
+      scheduleExpiry()
+    }
   }
   changed()
   return true

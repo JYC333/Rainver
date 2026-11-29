@@ -35,6 +35,8 @@ async function devConfig(): Promise<{ config: UserConfig; workbox: NonNullable<V
 // Workbox route matching: a RegExp is tested against the full URL; a function
 // receives the request context.
 function routeMatches(entry: RuntimeCaching, href: string, method: string): boolean {
+  // Workbox registers an unspecified method as GET.
+  if ((entry.method ?? 'GET') !== method) return false
   const url = new URL(href)
   const pattern = entry.urlPattern
   if (pattern instanceof RegExp) return pattern.test(url.href)
@@ -72,14 +74,14 @@ describe('web API entrypoint', () => {
     expect(proxyKeysFor(proxy, '/internal/hosts/register')).toEqual([])
   })
 
-  it('serves every /api/v1/ request (Gmail mail included) NetworkOnly so no reply enters Cache Storage', async () => {
+  it('routes authenticated reads to NetworkOnly and allows no runtime cache strategy for API mutations', async () => {
     const { workbox } = await devConfig()
     const routes = workbox.runtimeCaching ?? []
     for (const [method, path] of apiRequests) {
       const matching = routes.filter(entry => routeMatches(entry, origin + path, method))
-      expect(matching.length, `${method} ${path} has a route`).toBeGreaterThan(0)
-      // Workbox uses the first matching route; any later match must not cache either.
-      expect(matching.map(entry => entry.handler), `${method} ${path}`).toEqual(matching.map(() => 'NetworkOnly'))
+      if (method === 'GET') expect(matching.length, `${method} ${path} has a route`).toBeGreaterThan(0)
+      // A mutation without a matching route uses the browser network directly.
+      expect(matching.filter(entry => entry.handler !== 'NetworkOnly'), `${method} ${path}`).toEqual([])
     }
   })
 

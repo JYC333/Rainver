@@ -1,0 +1,44 @@
+.rainver-calendar .fc {
+  --fc-border-color: var(--border);
+  --fc-page-bg-color: var(--card);
+  --fc-neutral-bg-color: var(--muted);
+  --fc-today-bg-color: color-mix(in oklab, var(--primary) 9%, transparent);
+  --fc-event-bg-color: color-mix(in oklab, var(--primary) 17%, var(--card));
+  --fc-event-border-color: color-mix(in oklab, var(--primary) 45%, var(--border));
+  --fc-event-text-color: var(--foreground);
+  --fc-now-indicator-color: var(--primary);
+  font-size: 0.8125rem;
+}
+
+.rainver-calendar .fc .fc-scrollgrid {
+  border: 0;
+}
+
+.rainver-calendar .fc .fc-timegrid-slot {
+  height: 1.65rem;
+}
+
+.rainver-calendar .fc .fc-col-header-cell-cushion {
+  padding: 0.5rem 0.25rem;
+}
+
+.rainver-calendar .fc .fc-event {
+  cursor: pointer;
+}
+
+.rainver-calendar .fc .fc-event-main {
+  overflow: hidden;
+  padding: 0.125rem 0.25rem;
+}
+
+.rainver-calendar .fc .fc-event:focus-visible,
+.rainver-calendar .fc .fc-col-header-cell-cushion:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+@media (max-width: 639px) {
+  .rainver-calendar [data-calendar-view="timeGridWeek"] > .fc {
+    min-width: 42rem;
+  }
+}

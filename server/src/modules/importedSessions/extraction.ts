@@ -86,7 +86,14 @@ function mergedConstraints(
   added: SemanticCheckpointExtraction["constraints"],
 ): { constraints?: string } {
   const lines = existing ? existing.split("\n").map((line) => line.trim()).filter(Boolean) : [];
-  const fresh = added.map((entry) => entry.text.trim()).filter((text) => text && !lines.includes(text));
+  const existingLines = new Set(lines);
+  const fresh: string[] = [];
+  for (const entry of added) {
+    const text = entry.text.trim();
+    if (!text || existingLines.has(text)) continue;
+    existingLines.add(text);
+    fresh.push(text);
+  }
   if (fresh.length === 0) return {};
   return { constraints: [...lines, ...fresh].join("\n") };
 }
@@ -518,7 +525,7 @@ export class ImportedHistoryExtractionService {
     // fine into the proposal and then fails 422 at acceptance, which is a
     // proposal nobody can ever accept. The citations ride in `source_refs`,
     // which does take objects.
-    const decisions = input.decisions.map((entry) => entry.text);
+    const decisions = [...new Set(input.decisions.map((entry) => entry.text))];
     // One extraction's Brief proposal per Project at a time. `FOR UPDATE`
     // below cannot lock a proposal that does not exist yet, so two overlapping
     // extractions would each find nothing pending and each create one. Two

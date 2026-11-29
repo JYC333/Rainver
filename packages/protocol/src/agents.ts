@@ -215,6 +215,35 @@ export const AgentRuntimeProfileCreateBodySchema = z.object({
 
 export type AgentRuntimeProfileCreateBody = z.infer<typeof AgentRuntimeProfileCreateBodySchema>;
 
+/**
+ * Error code (operation `error.metadata.code`) of a 409 whose `expected` basis
+ * (an Agent's current version, or a Runtime Profile's fields) no longer matches
+ * what is stored: nothing was written and the caller should reread. Any other
+ * 409 from these writes is a business rule whose message says what to do.
+ */
+export const AGENT_WRITE_BASIS_CHANGED = "agent_write_basis_changed";
+
 /** PATCH body for updating an Agent runtime profile: the same fields, all optional. */
-export const AgentRuntimeProfileUpdateBodySchema = AgentRuntimeProfileCreateBodySchema.partial();
+export const AgentRuntimeProfileUpdateBodySchema = AgentRuntimeProfileCreateBodySchema.partial().extend({
+  /**
+   * Facts the write was chosen against, checked on the locked row: a mismatch
+   * is a 409 and nothing is written (e.g. a quick switch picked for the
+   * default Profile from one Provider's model catalog, against the model the
+   * person saw selected).
+   */
+  expected: z.object({
+    is_default: z.boolean().optional(),
+    backend_mode: AgentRuntimeBackendModeSchema.optional(),
+    model_provider_id: IdSchema.nullable().optional(),
+    model_name: z.string().nullable().optional(),
+    // What a whole-form edit read for each other field it submits.
+    name: z.string().optional(),
+    runtime_key: z.string().optional(),
+    execution_host_id: IdSchema.nullable().optional(),
+    workspace_location_id: IdSchema.nullable().optional(),
+    workspace_mode: z.enum(["location", "managed"]).nullable().optional(),
+    runtime_installation: z.string().nullable().optional(),
+    enabled: z.boolean().optional(),
+  }).strict().optional(),
+}).strict();
 export type AgentRuntimeProfileUpdateBody = z.infer<typeof AgentRuntimeProfileUpdateBodySchema>;

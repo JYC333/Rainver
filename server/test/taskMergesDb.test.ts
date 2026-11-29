@@ -220,7 +220,7 @@ async function notices() {
 
 async function attention() {
   const adapter = projectAttentionRegistry.list()[0]!;
-  return (await adapter.listAttentionItems(db.pool, owner, PROJECT)).filter((item) => item.source_type === "task_merge");
+  return (await adapter.listAttentionItems(db.pool, owner, PROJECT, { audience: "personal" })).filter((item) => item.source_type === "task_merge");
 }
 
 async function markDone() {

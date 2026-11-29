@@ -339,9 +339,12 @@ export class ResearchAcquisitionPipelineRunner {
         ORDER BY plan.id, attempt.round DESC, attempt.sequence DESC`,
       [strategyId, identity.spaceId],
     );
-    const counts = rows.rows.map((row) => Number(row.hits ?? 0)).filter((value) => Number.isFinite(value) && value > 0);
-    if (counts.length === 0) return null;
-    return Math.max(...counts);
+    let largest = 0;
+    for (const row of rows.rows) {
+      const hits = Number(row.hits ?? 0);
+      if (Number.isFinite(hits) && hits > largest) largest = hits;
+    }
+    return largest || null;
   }
 
   private async postOutcome(

@@ -124,8 +124,16 @@ describe('ConversationQuotaLine', () => {
     expect(screen.getByTestId('conversation-quota-line')).toBeInTheDocument()
   })
 
-  it('says when a reading is stale, including once it ages on screen', async () => {
-    render(<ConversationQuotaLine quota={quotaWith([login(75, { checked_at: new Date(T0 - 25 * 60_000).toISOString() })])} />)
+  it('marks an aging reading stale before a later dismissal expires', async () => {
+    writeQuotaDismissals(alice, [{
+      login_key: 'login-b', kind: 'session', resets_at: RESET,
+      utilization: 75, severity: 1, dismissed_at: T0,
+    }], sessionEpoch(), T0)
+    const quota = quotaWith([
+      login(75, { checked_at: new Date(T0 - 25 * 60_000).toISOString() }),
+      login(75, { login_key: 'login-b', checked_at: null }),
+    ])
+    render(<ConversationQuotaLine quota={quota} dismissalScope={alice} />)
     expect(screen.getByTestId('conversation-quota-checked')).toHaveTextContent(/updated/)
     await act(() => vi.advanceTimersByTimeAsync(6 * 60_000))
     expect(screen.getByTestId('conversation-quota-checked')).toHaveTextContent(/may be out of date/)

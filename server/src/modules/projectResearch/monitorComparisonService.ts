@@ -339,12 +339,12 @@ export function parseMonitorComparisons(output: unknown, expectedSourceItemIds: 
   return result;
 }
 
-function stanceCounts(values: MonitorComparison[]) {
-  return {
-    supports: values.filter((item) => item.stance === "supports").length,
-    contradicts: values.filter((item) => item.stance === "contradicts").length,
-    new_direction: values.filter((item) => item.stance === "new_direction").length,
-  };
+export function stanceCounts(values: readonly MonitorComparison[]) {
+  const counts = { supports: 0, contradicts: 0, new_direction: 0 };
+  for (const { stance } of values) {
+    if (stance === "supports" || stance === "contradicts" || stance === "new_direction") counts[stance] += 1;
+  }
+  return counts;
 }
 
 async function startedByUserId(db: Queryable, spaceId: string, workflowId: string): Promise<string | null> {

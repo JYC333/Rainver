@@ -13,8 +13,12 @@ export function ReaderOutline({ headings, currentBlock, overlay, onSelect, onClo
   onClose: () => void
 }) {
   const { t } = useAppTranslation()
-  const current = currentBlock == null ? -1 : headings.reduce((found, heading, index) => heading.blockIndex <= currentBlock ? index : found, -1)
-  const top = Math.min(...headings.map(heading => heading.level), 6)
+  let current = -1
+  let top = 6
+  headings.forEach((heading, index) => {
+    if (currentBlock != null && heading.blockIndex <= currentBlock) current = index
+    top = Math.min(top, heading.level)
+  })
   return <nav aria-label={t('reading.outline')} className={`reader-outline${overlay ? ' reader-outline-overlay' : ''} flex h-full flex-col overflow-y-auto border-r border-border bg-background`}>
     <div className="sticky top-0 flex items-center justify-between border-b border-border bg-background px-3 py-2">
       <p className="text-sm font-medium">{t('reading.outline')}</p>

@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode, startTransition, useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PluginAgentSetup } from './PluginAgentSetup'
 import { agentRolesApi, agentsApi, ApiRequestError, projectsApi, roomsApi } from '../../api/client'
@@ -16,7 +17,7 @@ vi.mock('../../api/client', async () => {
   }
 })
 
-const ROLE = { id: 'phd_application.assistant', key: 'phd_application.assistant', name: 'PhD Application Assistant', source_plugin_id: 'phd_application' }
+const ROLE = { id: 'phd_application.assistant', key: 'phd_application.assistant', name: 'PhD Application Assistant', source_plugin_id: 'phd_application', current_version_id: 'phd_application.assistant:v1' }
 /** The 409 the Room add answers with when its owner must confirm a Room-only share. */
 const NAMES: Record<string, string> = { 'user-b': 'Ana Li', 'user-c': 'Chen Wu' }
 const shareRequired = (memberIds: string[]) => new ApiRequestError('Confirm Room-only sharing', 409, 'operation_conflict', {
@@ -27,7 +28,7 @@ const shareRequired = (memberIds: string[]) => new ApiRequestError('Confirm Room
 })
 const page = (agents: Array<{ agent_id: string; name: string }>, total = agents.length, offset = 0) => ({ agents, presets: [], total, limit: 100, offset })
 const OLD_CANDIDATE = { agent_id: 'agent-old', name: 'My PhD helper' }
-const OLD = { id: 'agent-old', name: 'My PhD helper', source_role_id: 'phd_application.assistant', status: 'active', visibility: 'space_shared' }
+const OLD = { id: 'agent-old', name: 'My PhD helper', source_role_id: 'phd_application.assistant', source_role_version_id: 'phd_application.assistant:v1', status: 'active', visibility: 'space_shared' }
 /** Set up, once the chosen Room's candidates have loaded: a click before that is ignored. */
 const enabledSetUp = async () => {
   const button = await screen.findByRole('button', { name: 'Set up' })
@@ -38,7 +39,7 @@ const room = (id: string, title: string, mainline = false) => ({ room: { id, tit
 
 describe('PluginAgentSetup', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     vi.mocked(agentRolesApi.list).mockResolvedValue([ROLE, { id: 'research_reader', key: 'research_reader', name: 'Research Reader' }] as never)
     vi.mocked(projectsApi.rooms).mockResolvedValue({ items: [room('room-main', 'Project conversation', true), room('room-apps', 'Applications')], total: 2, limit: 100, offset: 0, viewer_can_write: true } as never)
     vi.mocked(roomsApi.get).mockResolvedValue({ agent_members: [], user_members: [] } as never)
@@ -189,7 +190,7 @@ describe('PluginAgentSetup', () => {
     vi.mocked(roomsApi.agentCandidates).mockResolvedValue({ agents: [], presets: [], total: 0, limit: 100, offset: 0 } as never)
     vi.mocked(agentRolesApi.createAgent).mockResolvedValue({ ...OLD, id: 'agent-new', name: 'PhD Application Assistant' } as never)
     render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Set up' }))
+    fireEvent.click(await enabledSetUp())
     await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Set up' })).toBeEnabled())
     fireEvent.click(screen.getByRole('button', { name: 'Set up' }))
@@ -263,6 +264,7 @@ describe('PluginAgentSetup', () => {
 
   it('reads every page of the Role candidates, so a reusable Agent past the first page is offered', async () => {
     const first = Array.from({ length: 100 }, (_, i) => ({ agent_id: `agent-${i}`, name: `Helper ${i}` }))
+    vi.mocked(agentsApi.list).mockResolvedValue([OLD] as never)
     vi.mocked(roomsApi.agentCandidates)
       .mockResolvedValueOnce(page(first, 101) as never)
       .mockResolvedValueOnce(page([OLD_CANDIDATE], 101, 100) as never)
@@ -303,5 +305,265 @@ describe('PluginAgentSetup', () => {
     const { container } = render(<PluginAgentSetup pluginId="other" projectId="project-1" canWrite />)
     await waitFor(() => expect(agentRolesApi.list).toHaveBeenCalledTimes(2))
     expect(container).toBeEmptyDOMElement()
+  })
+
+  it('names an Agent from an earlier Role release and defaults to creating one from the current release', async () => {
+    // Copy-on-create: a v1 Agent never gains what v2 adds, so adopting v2 means creating it again here.
+    vi.mocked(agentRolesApi.list).mockResolvedValue([{ ...ROLE, current_version_id: 'phd_application.assistant:v2' }] as never)
+    const V1 = { ...OLD, source_role_version_id: 'phd_application.assistant:v1' }
+    const V2 = { ...OLD, id: 'agent-v2', name: 'Current helper', source_role_version_id: 'phd_application.assistant:v2' }
+    vi.mocked(agentsApi.list).mockResolvedValue([V1] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({ agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }] : [], user_members: [] }) as never)
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE]) as never)
+    const { unmount } = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    expect(await screen.findByText(/^My PhD helper works in /)).toBeInTheDocument()
+    expect(screen.getByRole('note')).toHaveTextContent('was created from an earlier release of PhD Application Assistant')
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }))
+    const setUp = await enabledSetUp()
+    const choice = screen.getAllByLabelText('Assistant')[0]!
+    expect(choice).toHaveTextContent('Create a new PhD Application Assistant')
+    fireEvent.click(choice)
+    expect((await screen.findAllByRole('option')).map(option => option.textContent))
+      .toEqual(['Use My PhD helper (earlier release)', 'Create a new PhD Application Assistant'])
+    fireEvent.click(screen.getByRole('option', { name: 'Create a new PhD Application Assistant' }))
+    fireEvent.click(setUp)
+    await waitFor(() => expect(agentRolesApi.createAgent).toHaveBeenCalledWith('phd_application.assistant', { project_id: 'project-1' }))
+    expect(roomsApi.addAgent).toHaveBeenCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-new' }))
+    unmount()
+
+    // An Agent already on the current release is reused by default, with no note.
+    vi.mocked(agentRolesApi.createAgent).mockClear()
+    vi.mocked(roomsApi.addAgent).mockClear()
+    vi.mocked(agentsApi.list).mockResolvedValue([V1, V2] as never)
+    vi.mocked(roomsApi.get).mockResolvedValue({ agent_members: [], user_members: [] } as never)
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE, { agent_id: 'agent-v2', name: 'Current helper' }]) as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-v2' })))
+    expect(agentRolesApi.createAgent).not.toHaveBeenCalled()
+  })
+
+  // The Role is now on v2; the viewer's v1 Agent was set up first, so a Room lists it first.
+  const V2_ROLE = { ...ROLE, current_version_id: 'phd_application.assistant:v2' }
+  const V1 = { ...OLD, source_role_version_id: 'phd_application.assistant:v1' }
+  const V2 = { ...OLD, id: 'agent-v2', name: 'Current helper', source_role_version_id: 'phd_application.assistant:v2' }
+
+  it('after upgrading in the same Room, reads back the current-release Agent the Room lists after the earlier one', async () => {
+    vi.mocked(agentRolesApi.list).mockResolvedValue([V2_ROLE] as never)
+    vi.mocked(agentsApi.list).mockResolvedValue([V1] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({ agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }] : [], user_members: [] }) as never)
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE]) as never)
+    vi.mocked(agentRolesApi.createAgent).mockResolvedValue({ id: 'agent-v2', name: 'Current helper' } as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    expect(await screen.findByRole('note')).toHaveTextContent('earlier release')
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }))
+    const setUp = await enabledSetUp()
+    // The add leaves the v1 Agent in the Room: its read back lists both, v1 first.
+    vi.mocked(agentsApi.list).mockResolvedValue([V1, V2] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({ agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }, { agent_id: 'agent-v2' }] : [], user_members: [] }) as never)
+    fireEvent.click(setUp)
+    expect(await screen.findByText('Current helper works in Default Room.')).toBeInTheDocument()
+    expect(roomsApi.addAgent).toHaveBeenCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-v2' }))
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+  })
+
+  it('shows the current-release Agent of a later Room over an earlier-release one in the first Room', async () => {
+    vi.mocked(agentRolesApi.list).mockResolvedValue([V2_ROLE] as never)
+    vi.mocked(agentsApi.list).mockResolvedValue([V1, V2] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({
+      agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }] : [{ agent_id: 'agent-v2' }], user_members: [],
+    }) as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    expect(await screen.findByText('Current helper works in Applications.')).toBeInTheDocument()
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+  })
+
+  it('never defaults to a candidate whose release the Role list did not confirm', async () => {
+    vi.mocked(agentRolesApi.list).mockResolvedValue([V2_ROLE] as never)
+    vi.mocked(agentsApi.list).mockResolvedValue([] as never)
+    // A candidate the Room offers that the Role's Agent list did not show (added meanwhile): release unknown.
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE]) as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(agentRolesApi.createAgent).toHaveBeenCalledWith('phd_application.assistant', { project_id: 'project-1' }))
+    expect(roomsApi.addAgent).toHaveBeenCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-new' }))
+  })
+
+  it('tells a read-only viewer of an earlier-release Agent who can upgrade it, not to choose Change', async () => {
+    vi.mocked(agentRolesApi.list).mockResolvedValue([V2_ROLE] as never)
+    vi.mocked(agentsApi.list).mockResolvedValue([V1] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({ agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }] : [], user_members: [] }) as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite={false} />)
+    const note = await screen.findByRole('note')
+    expect(note).toHaveTextContent('A Project writer can set up one from the current release.')
+    expect(note).not.toHaveTextContent('Change')
+    expect(screen.queryByRole('button', { name: 'Change' })).not.toBeInTheDocument()
+  })
+
+  it('drops an Agent created for one Project when the card switches to another, and adds nothing there', async () => {
+    // Created in Project 1, but its Room add failed: a retry there would reuse it.
+    vi.mocked(roomsApi.addAgent).mockRejectedValueOnce(new Error('Room unavailable'))
+    const { rerender } = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(1))
+    expect(agentRolesApi.createAgent).toHaveBeenCalledTimes(1)
+
+    vi.mocked(agentRolesApi.createAgent).mockResolvedValue({ id: 'agent-p2' } as never)
+    rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-2" canWrite />)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(2))
+    expect(agentRolesApi.createAgent).toHaveBeenLastCalledWith('phd_application.assistant', { project_id: 'project-2' })
+    expect(roomsApi.addAgent).toHaveBeenLastCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-p2' }))
+  })
+
+  it('drops an open editor when the card switches to another Project', async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue([OLD] as never)
+    vi.mocked(roomsApi.get).mockImplementation(async (id: string) => ({ agent_members: id === 'room-main' ? [{ agent_id: 'agent-old' }] : [], user_members: [] }) as never)
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE]) as never)
+    const { rerender } = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Change' }))
+    await enabledSetUp()
+    // Project 2 has the same assistant set up: it shows the placement, not the editor left open in Project 1.
+    rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-2" canWrite />)
+    expect(await screen.findByText(/^My PhD helper works in /)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Set up' })).not.toBeInTheDocument()
+  })
+
+  it('drops a pick and a pending share when the card switches to another Project', async () => {
+    // The Room offers an Agent the Role list did not show; the person picks it anyway.
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([OLD_CANDIDATE]) as never)
+    vi.mocked(roomsApi.addAgent).mockRejectedValueOnce(shareRequired(['user-b']))
+    const { rerender } = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    const setUp = await enabledSetUp()
+    fireEvent.click(screen.getAllByLabelText('Assistant')[0]!)
+    fireEvent.click(await screen.findByRole('option', { name: /^Use My PhD helper/ }))
+    fireEvent.click(setUp)
+    expect(await screen.findByText('Share My PhD helper in this Room?')).toBeInTheDocument()
+
+    rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-2" canWrite />)
+    const next = await enabledSetUp()
+    expect(screen.queryByText('Share My PhD helper in this Room?')).not.toBeInTheDocument()
+    // Project 2 starts from its own default, not the pick made in Project 1.
+    expect(screen.getAllByLabelText('Assistant')[0]!).toHaveTextContent('Create a new PhD Application Assistant')
+    fireEvent.click(next)
+    await waitFor(() => expect(agentRolesApi.createAgent).toHaveBeenCalledWith('phd_application.assistant', { project_id: 'project-2' }))
+    expect(roomsApi.addAgent).toHaveBeenLastCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-new', confirm_room_share: false }))
+  })
+
+  it('after A → B → A, the first visit’s create answers into nothing: no add, no Room opened, and the new setup stays busy', async () => {
+    const opened = vi.fn()
+    window.addEventListener(PROJECT_CHAT_OPEN_EVENT, event => opened((event as CustomEvent).detail))
+    const creates: Array<(value: unknown) => void> = []
+    vi.mocked(agentRolesApi.createAgent).mockImplementation(() => new Promise(done => { creates.push(done) }) as never)
+    const { rerender } = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(creates).toHaveLength(1))
+    rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-2" canWrite />)
+    await enabledSetUp()
+    // Back to the same plugin and Project: a new visit, not the first one again.
+    rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    const setUp = await enabledSetUp()
+    fireEvent.click(setUp)
+    await waitFor(() => expect(creates).toHaveLength(2))
+    expect(setUp).toBeDisabled()
+
+    creates[0]!({ id: 'agent-first-visit' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    // The first visit neither adds its Agent nor ends the busy state of this one.
+    expect(roomsApi.addAgent).not.toHaveBeenCalled()
+    expect(setUp).toBeDisabled()
+
+    creates[1]!({ id: 'agent-this-visit' })
+    await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(1))
+    expect(roomsApi.addAgent).toHaveBeenCalledWith('room-main', expect.objectContaining({ agent_id: 'agent-this-visit' }))
+    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1))
+    expect(opened).toHaveBeenCalledWith({ projectId: 'project-1', roomId: 'room-main' })
+  })
+
+  for (const leave of ['the page', 'the Project'] as const) {
+    it(`does not open the Room when ${leave} is left after the add succeeded, while it is read back`, async () => {
+      const opened = vi.fn()
+      window.addEventListener(PROJECT_CHAT_OPEN_EVENT, event => opened((event as CustomEvent).detail))
+      const view = render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+      const setUp = await enabledSetUp()
+      // The read back after the add is held until the card has been left.
+      let release: (value: unknown) => void = () => {}
+      vi.mocked(agentRolesApi.list).mockImplementationOnce(() => new Promise(done => { release = done }) as never)
+      fireEvent.click(setUp)
+      await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(agentRolesApi.list).toHaveBeenCalledTimes(2))
+      if (leave === 'the page') view.unmount()
+      else {
+        view.rerender(<PluginAgentSetup pluginId="phd_application" projectId="project-2" canWrite />)
+        await enabledSetUp()
+      }
+      release([ROLE])
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(opened).not.toHaveBeenCalled()
+    })
+  }
+
+  it('ends the visit in the commit that removes the card, before a deferred passive cleanup', async () => {
+    const opened = vi.fn()
+    window.addEventListener(PROJECT_CHAT_OPEN_EVENT, event => opened((event as CustomEvent).detail))
+    let hide: () => void = () => {}
+    function Page() {
+      const [shown, setShown] = useState(true)
+      hide = () => setShown(false)
+      return shown ? <div data-testid="card"><PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite /></div> : null
+    }
+    const view = render(<Page />)
+    const setUp = await enabledSetUp()
+    let release: (value: unknown) => void = () => {}
+    vi.mocked(agentRolesApi.list).mockImplementationOnce(() => new Promise(done => { release = done }) as never)
+    fireEvent.click(setUp)
+    await waitFor(() => expect(agentRolesApi.list).toHaveBeenCalledTimes(2))
+    // Left in a transition (as a router navigation is): its commit's passive
+    // cleanups run later. The held read back answers as soon as the card is gone.
+    const removed = new Promise<void>(done => {
+      const observer = new MutationObserver(() => {
+        if (view.queryByTestId('card')) return
+        observer.disconnect()
+        release([ROLE])
+        done()
+      })
+      observer.observe(view.container, { childList: true, subtree: true })
+    })
+    const actEnvironment = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false
+    try {
+      startTransition(() => hide())
+      await removed
+      await new Promise(resolve => setTimeout(resolve, 0))
+    } finally {
+      ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = actEnvironment
+    }
+    expect(opened).not.toHaveBeenCalled()
+  })
+
+  it('under StrictMode, the replayed mount still checks, sets up and opens the Room', async () => {
+    const opened = vi.fn()
+    window.addEventListener(PROJECT_CHAT_OPEN_EVENT, event => opened((event as CustomEvent).detail))
+    render(<StrictMode><PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite /></StrictMode>)
+    fireEvent.click(await enabledSetUp())
+    await waitFor(() => expect(roomsApi.addAgent).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(opened).toHaveBeenCalledWith({ projectId: 'project-1', roomId: 'room-main' }))
+  })
+
+  it('marks a candidate whose release the Role list did not confirm, apart from current and earlier ones', async () => {
+    vi.mocked(agentRolesApi.list).mockResolvedValue([V2_ROLE] as never)
+    vi.mocked(agentsApi.list).mockResolvedValue([V1, V2] as never)
+    vi.mocked(roomsApi.agentCandidates).mockResolvedValue(page([
+      OLD_CANDIDATE, { agent_id: 'agent-v2', name: 'Current helper' }, { agent_id: 'agent-shared', name: 'Shared helper' },
+    ]) as never)
+    render(<PluginAgentSetup pluginId="phd_application" projectId="project-1" canWrite />)
+    await enabledSetUp()
+    fireEvent.click(screen.getAllByLabelText('Assistant')[0]!)
+    expect((await screen.findAllByRole('option')).map(option => option.textContent)).toEqual([
+      'Use My PhD helper (earlier release)',
+      'Use Current helper',
+      'Use Shared helper (release not confirmed)',
+      'Create a new PhD Application Assistant',
+    ])
   })
 })

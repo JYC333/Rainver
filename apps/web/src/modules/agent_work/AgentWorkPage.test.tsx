@@ -54,6 +54,8 @@ function Probe() { const location = useLocation(); return <span data-testid="loc
 function renderPage() { return render(<MemoryRouter initialEntries={['/agent-work']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}><AgentAttentionProvider userId="user"><AgentWorkPage /><Probe /></AgentAttentionProvider></MemoryRouter>) }
 /** Pick an option in the shared Select: open the labelled trigger, then click the option. */
 function choose(label: string, option: string) {
+  const filters = screen.getByRole('button', { name: /Filters/ })
+  if (filters.getAttribute('aria-expanded') === 'false') fireEvent.click(filters)
   fireEvent.click(screen.getByRole('button', { name: label }))
   fireEvent.click(screen.getByRole('option', { name: option }))
 }
@@ -82,6 +84,7 @@ it('shows a background supervisor decision beside its conversation and retries t
  await waitFor(()=>expect(runsApi.resume).toHaveBeenCalledWith('repair-run',expect.objectContaining({spaceId:'space-b'})))
 })
 beforeEach(() => {
+  localStorage.clear()
   vi.clearAllMocks()
   void i18n.changeLanguage('en')
   let initialStream = true
@@ -110,6 +113,42 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks() })
 
 describe('Agent Work page', () => {
+  it('restores the last conversation on re-entry even outside the current list', async () => {
+    const source = roomWork()
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    const first = renderPage()
+    await openRun()
+    first.unmount()
+
+    renderPage()
+    act(() => streamSink({ type: 'attention.snapshot', seq: 1, version: 'reopened', page: page([]), unread_count: 0, notices: [] }))
+    expect(await screen.findByTestId('surface')).toHaveAttribute('data-space', 'space-b')
+    expect(screen.queryByRole('button', { name: /Build the report/ })).not.toBeInTheDocument()
+  })
+
+  it('falls back to the list when the remembered conversation is no longer accessible', async () => {
+    const source = roomWork()
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    const first = renderPage()
+    await openRun()
+    first.unmount()
+
+    vi.mocked(agentAttentionApi.item).mockRejectedValue(new ApiRequestError('missing', 404))
+    const second = renderPage()
+    act(() => streamSink({ type: 'attention.snapshot', seq: 1, version: 'reopened', page: page([source]), unread_count: 0, notices: [] }))
+    await waitFor(() => expect(localStorage.getItem('rainver:agent-work:last-conversation:user')).toBeNull())
+    expect(await screen.findByRole('button', { name: /Build the report/ })).toBeVisible()
+    expect(screen.queryByTestId('surface')).not.toBeInTheDocument()
+    second.unmount()
+    vi.mocked(agentAttentionApi.item).mockClear()
+    renderPage()
+    act(() => streamSink({ type: 'attention.snapshot', seq: 1, version: 'reopened', page: page([source]), unread_count: 0, notices: [] }))
+    await screen.findByRole('button', { name: /Build the report/ })
+    expect(agentAttentionApi.item).not.toHaveBeenCalled()
+  })
+
   it('renders server groups, complete counts, reason and responsible actor; never auto-opens or reads', async () => {
     vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work({ group: 'needs_you', reasons: [{ kind: 'run_decision', run_id: 'run-b', responsible: { kind: 'user', id: 'user', display_name: 'Ada' } }] })], { counts: { needs_you: 103, recently_finished: 12, working: 8, waiting: 4, idle: 1 } }))
     renderPage()
@@ -177,6 +216,26 @@ describe('Agent Work page', () => {
     expect(screen.queryByRole('button', { name: /Second item/ })).not.toBeInTheDocument()
     expect(agentAttentionApi.list).toHaveBeenCalledTimes(5)
   })
+  it('shows the Project and current activity without a separate participant list', async () => {
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work({
+      project_name: 'Rainver Development',
+      group: 'waiting',
+      runs: [
+        workRun({ run_id: 'live', agent_id: 'agent-a', agent_name: 'Codex', status: 'running' }),
+        workRun({ run_id: 'held', agent_id: 'agent-b', agent_name: 'Claude', status: 'waiting_for_dependency' }),
+        workRun({ run_id: 'past', agent_id: 'agent-c', agent_name: 'Antigravity', status: 'succeeded' }),
+      ],
+      reasons: [{ kind: 'resource', run_id: 'held', code: 'waiting_for_dependency', dependency_run_ids: ['live'] }],
+    })]))
+    renderPage()
+    const card = await screen.findByRole('button', { name: /Build the report/ })
+    expect(card).toHaveTextContent('Rainver Development')
+    expect(card).not.toHaveTextContent(/Codex, Claude|Antigravity/)
+    expect(card).toHaveTextContent('Running: Codex')
+    expect(card).toHaveTextContent('Waiting: Claude')
+    expect(card).not.toHaveTextContent(/project-b|agent-a|Waiting for a resource/)
+  })
+
   it.each([
     ['en', 45, false, /45 sec/], ['en', 90, false, /1.5 min/], ['en', 7200, false, /2 hr/],
     ['en', 59.5, false, /1 min/], ['en', 3540, false, /59 min/], ['en', 3596, false, /59.9 min/],
@@ -188,6 +247,23 @@ describe('Agent Work page', () => {
       runs: [workRun({ started_at: new Date(Date.parse('2026-10-20T12:00:00Z') - seconds * 1000).toISOString() })] })]))
     renderPage()
     expect(await screen.findByRole('button', { name: /Build the report/ })).toHaveTextContent(expected)
+  })
+  it('shows duration from the earliest Run start through the server time for an open Run', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-10-20T22:00:00Z'))
+      vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work({
+        visible_run_count: 2,
+        runs: [
+          workRun({ run_id: 'open', started_at: '2026-10-20T11:30:00Z', ended_at: null }),
+          workRun({ run_id: 'finished', started_at: '2026-10-20T10:00:00Z', ended_at: '2026-10-20T11:00:00Z' }),
+        ],
+      })], { as_of: '2026-10-20T12:00:00Z' }))
+      renderPage()
+      expect(await screen.findByRole('button', { name: /Build the report/ })).toHaveTextContent(/(?<![\d.])2 hr · Last activity/)
+    } finally {
+      vi.useRealTimers()
+    }
   })
   it('uses the readable duration in canonical Run details too', async () => {
     vi.mocked(runsApi.get).mockResolvedValue(run({ started_at: '2026-10-20T10:00:00Z' }))
@@ -331,6 +407,23 @@ describe('Agent Work page', () => {
     expect(screen.getByText('run-b', { selector: 'p' })).not.toBeVisible()
     expect(screen.getByText('Technical details')).toBeVisible()
   })
+  it('opens the latest eligible Run when no reason names a Run', async () => {
+    const source = work({
+      visible_run_count: 4,
+      runs: [
+        workRun({ run_id: 'run-older', ended_at: '2026-10-20T10:00:00Z' }),
+        workRun({ ended_at: null, started_at: '2026-10-20T11:00:00Z' }),
+        workRun({ run_id: 'run-oldest', ended_at: '2026-10-20T09:00:00Z' }),
+        workRun({ run_id: 'run-superseded', ended_at: '2026-10-20T12:00:00Z', retry_superseded: true }),
+      ],
+    })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    renderPage()
+    await openRun()
+    expect(await screen.findByText('The report is ready.')).toBeVisible()
+    expect(runsApi.get).toHaveBeenCalledExactlyOnceWith('run-b', expect.anything())
+  })
   it('does not acknowledge a failed Turn read', async () => {
     vi.mocked(runsApi.turn).mockRejectedValue(new Error('unavailable'))
     renderPage()
@@ -344,7 +437,7 @@ describe('Agent Work page', () => {
     await openRun()
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not read')
     expect(agentAttentionApi.setReadState).not.toHaveBeenCalled()
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh detail' })) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh' })) })
     expect(runsApi.turn).toHaveBeenCalledTimes(2)
     expect(screen.getByText('The report is ready.')).toBeVisible()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -375,7 +468,7 @@ describe('Agent Work page', () => {
     await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1))
     const next = { ...source, read_states: [{ ...source.read_states[0]!, subject: { ...source.read_states[0]!.subject, revision: 'new-body' }, state_version: 1 }] }
     vi.mocked(agentAttentionApi.item).mockResolvedValue(next)
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh detail' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     await waitFor(() => expect(agentAttentionApi.item).toHaveBeenCalledTimes(2))
     expect(await screen.findByText('The report is ready.')).toBeVisible()
     expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1)
@@ -595,10 +688,70 @@ describe('Agent Work page', () => {
     await openRun()
     expect(await screen.findByText('The report is ready.')).toBeVisible()
     vi.mocked(agentAttentionApi.item).mockRejectedValueOnce(new ApiRequestError('removed', 404))
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh detail' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('no longer accessible')
     expect(screen.queryByText('The report is ready.')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Mark unread and return' })).not.toBeInTheDocument()
+  })
+  it('never shows the list title of work whose detail is denied on open', async () => {
+    vi.mocked(agentAttentionApi.item).mockRejectedValue(new ApiRequestError('forbidden', 403))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
+    const detail = screen.getByRole('complementary', { name: 'Work detail' })
+    expect(await within(detail).findByRole('alert')).toHaveTextContent('no longer accessible')
+    expect(within(detail).getByRole('heading', { level: 2 })).toHaveTextContent('Work detail')
+    expect(within(detail).queryByText(/Build the report/)).not.toBeInTheDocument()
+    expect(detail.querySelector('[title*="Build the report"]')).toBeNull()
+  })
+  it('keeps the denied title generic through later offline and server failures until an authorized read succeeds', async () => {
+    vi.mocked(agentAttentionApi.item).mockRejectedValueOnce(new ApiRequestError('forbidden', 403))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
+    const detail = screen.getByRole('complementary', { name: 'Work detail' })
+    const heading = () => within(detail).getByRole('heading', { level: 2 })
+    expect(await within(detail).findByRole('alert')).toHaveTextContent('no longer accessible')
+    for (const [cause, message] of [[new TypeError('network'), /Offline or connection/], [new ApiRequestError('unavailable', 503), /Could not read/]] as const) {
+      vi.mocked(agentAttentionApi.item).mockRejectedValueOnce(cause)
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await waitFor(() => expect(within(detail).getByRole('alert')).toHaveTextContent(message))
+      expect(heading()).toHaveTextContent('Work detail')
+      expect(within(detail).queryByText(/Build the report/)).not.toBeInTheDocument()
+      expect(detail.querySelector('[title*="Build the report"]')).toBeNull()
+    }
+    // Only a successful, authorized read shows the title again.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await within(detail).findByRole('heading', { name: 'Build the report' })).toBeVisible()
+  })
+  it('removes the title, loaded child pages and expanded Runs when an open detail is denied', async () => {
+    const second = workRun({ run_id: 'run-child', agent_id: 'agent-child' })
+    vi.mocked(runsApi.turn).mockImplementation(async id => turn({ run_id: id }))
+    vi.mocked(runsApi.get).mockImplementation(async id => run({ id }))
+    const source = work({ visible_run_count: 2, runs_next_cursor: 'child-cursor' })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockImplementation(async input => input.runs_cursor
+      ? work({ runs: [second], read_states: [], runs_next_cursor: null }) : source)
+    renderPage()
+    await openRun()
+    if ((await screen.findByRole('button', { name: /Execution history/ })).getAttribute('aria-expanded') === 'false') fireEvent.click(screen.getByRole('button', { name: /Execution history/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Load more members/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Execution 2 ·/ }))
+    const detail = screen.getByRole('complementary', { name: 'Work detail' })
+    vi.mocked(agentAttentionApi.item).mockRejectedValue(new ApiRequestError('forbidden', 403))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await within(detail).findByRole('alert')).toHaveTextContent('no longer accessible')
+    expect(within(detail).getByRole('heading', { level: 2 })).toHaveTextContent('Work detail')
+    expect(within(detail).queryByText(/Build the report/)).not.toBeInTheDocument()
+    expect(within(detail).queryByRole('button', { name: /Execution 2 ·/ })).not.toBeInTheDocument()
+    // Restored access starts a fresh reading: earlier child pages are not reused.
+    vi.mocked(agentAttentionApi.item).mockReset()
+    vi.mocked(agentAttentionApi.item).mockImplementation(async input => input.runs_cursor
+      ? work({ runs: [second], read_states: [], runs_next_cursor: null }) : source)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await within(detail).findByRole('heading', { name: 'Build the report' })).toBeVisible()
+    expect(vi.mocked(agentAttentionApi.item).mock.calls.every(([input]) => !input.runs_cursor)).toBe(true)
+    if ((await within(detail).findByRole('button', { name: /Execution history/ })).getAttribute('aria-expanded') === 'false') fireEvent.click(within(detail).getByRole('button', { name: /Execution history/ }))
+    expect(within(detail).queryByRole('button', { name: /Execution 2 ·/ })).not.toBeInTheDocument()
+    expect(within(detail).getByRole('button', { name: /Load more members/ })).toBeVisible()
   })
   it('loads child windows without acknowledging undisplayed children and stops at the final cursor', async () => {
     const second = workRun({ run_id: 'run-child', agent_id: 'agent-child' })
@@ -641,14 +794,26 @@ describe('Agent Work page', () => {
         : input.runs_cursor === 'page-3' ? childPage(ids.slice(100), null) : source))
     renderPage()
     fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
-    expect(await screen.findAllByRole('link', { name: 'Review Proposal' })).toHaveLength(50)
-    if ((await screen.findByRole('button', { name: /Execution history/ })).getAttribute('aria-expanded') === 'false') fireEvent.click(screen.getByRole('button', { name: /Execution history/ }))
+    // The header keeps the first link inline; every further link is in More actions.
+    const headerLinks = async () => {
+      const inline = await screen.findByRole('link', { name: 'Review Proposal' })
+      await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
+      const menu = await screen.findByRole('menu')
+      const links = [inline, ...within(menu).getAllByRole('menuitem', { name: 'Review Proposal' })]
+      await userEvent.keyboard('{Escape}')
+      await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument())
+      return links
+    }
+    expect(await headerLinks()).toHaveLength(50)
+    const history = await screen.findByRole('button', { name: /Execution history/ })
+    if (history.getAttribute('aria-expanded') === 'false') fireEvent.click(history)
     fireEvent.click(await screen.findByRole('button', { name: /Load more members/ }))
     expect(await screen.findByRole('button', { name: /Execution 100 ·/ })).toBeVisible()
-    if ((await screen.findByRole('button', { name: /Execution history/ })).getAttribute('aria-expanded') === 'false') fireEvent.click(screen.getByRole('button', { name: /Execution history/ }))
+    const updatedHistory = await screen.findByRole('button', { name: /Execution history/ })
+    if (updatedHistory.getAttribute('aria-expanded') === 'false') fireEvent.click(updatedHistory)
     fireEvent.click(await screen.findByRole('button', { name: /Load more members/ }))
     expect(await screen.findByRole('button', { name: /Execution 120 ·/ })).toBeVisible()
-    const links = screen.getAllByRole('link', { name: 'Review Proposal' })
+    const links = await headerLinks()
     expect(links).toHaveLength(120)
     expect(links.some(link => link.getAttribute('href')?.endsWith('/proposals/proposal-119'))).toBe(true)
     // The list row keeps its first-page reasons; the detail shows all 120 loaded ones.
@@ -807,4 +972,136 @@ describe('Agent Work page', () => {
     expect(agentAttentionApi.item).toHaveBeenLastCalledWith(expect.objectContaining({runs_cursor:'fresh-child'}),expect.any(Object))
   })
 
+})
+
+describe('Agent Work layout', () => {
+  function narrowViewport() {
+    const matchMedia = vi.fn((query: string) => ({ matches: query === '(width < 48rem)' || query === '(max-width: 1023px)', media: query,
+      addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+    vi.stubGlobal('matchMedia', matchMedia)
+  }
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('gives height only to groups with work and narrows to the filtered group', async () => {
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work()], { counts: { needs_you: 0, recently_finished: 1, working: 2, waiting: 0, idle: 0 } }))
+    renderPage()
+    expect(await screen.findByRole('region', { name: 'Recently finished' })).toBeVisible()
+    expect(screen.getByRole('region', { name: 'Working' })).toHaveTextContent('2')
+    expect(screen.queryByRole('region', { name: 'Needs you' })).not.toBeInTheDocument()
+    expect(screen.getByText('Nothing in Needs you · Waiting · Idle')).toBeVisible()
+    choose('Group', 'Recently finished')
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Working' })).not.toBeInTheDocument())
+    expect(screen.getByRole('region', { name: 'Recently finished' })).toBeVisible()
+  })
+
+  it('starts with desktop filters and notification settings collapsed with freshness visible', async () => {
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    const filters = screen.getByRole('button', { name: /Filters/ })
+    expect(filters).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('group', { name: 'Filters' })).not.toBeInTheDocument()
+    fireEvent.click(filters)
+    expect(within(screen.getByRole('group', { name: 'Filters' })).getByRole('button', { name: 'Show' })).toBeVisible()
+    const notifications = screen.getByRole('button', { name: 'Notifications' })
+    expect(notifications).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByLabelText('Enable sound')).not.toBeInTheDocument()
+    expect(screen.getByText(/Agent updates/)).toBeInTheDocument()
+    await userEvent.click(notifications)
+    const settings = await screen.findByRole('dialog', { name: 'Notifications' })
+    expect(within(settings).getByRole('checkbox', { name: 'Enable sound' })).toBeVisible()
+    expect(within(settings).getAllByRole('checkbox')).toHaveLength(2)
+    await userEvent.keyboard('{Escape}')
+    expect(settings).not.toBeInTheDocument()
+    expect(notifications).toHaveFocus()
+    // A single refresh entry: the detail adds no second one.
+    fireEvent.click(row())
+    await screen.findByRole('heading', { name: 'Build the report' })
+    expect(screen.getAllByRole('button', { name: /Refresh/ })).toHaveLength(1)
+  })
+
+  it('on a phone keeps a compact list toolbar and gives an opened conversation the screen', async () => {
+    narrowViewport()
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([roomWork()]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(roomWork())
+    vi.mocked(roomsApi.get).mockResolvedValue({ room: { id: 'room-b', project_id: null }, viewer_can_write: false, agent_members: [{ role: 'manager', agent_name: 'Manager' }] } as never)
+    renderPage()
+    const filters = await screen.findByRole('button', { name: /Filters/ })
+    expect(filters).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: 'Show' })).not.toBeInTheDocument()
+    fireEvent.click(filters)
+    expect(screen.getByRole('button', { name: 'Show' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Notifications' })).toHaveAttribute('aria-expanded', 'false')
+
+    fireEvent.click(row())
+    expect(await screen.findByTestId('surface')).toBeVisible()
+    expect(document.documentElement).toHaveAttribute('data-mobile-conversation')
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Work list' })).toBeInTheDocument()
+    // Recipient and permission feedback stay at the top; other actions sit in a named menu.
+    expect(screen.getByText(/Default recipient: Manager/)).toBeVisible()
+    expect(screen.getByText('You can view this work but cannot reply in this conversation.')).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'Open full conversation' })).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
+    const menu = await screen.findByRole('menu')
+    expect(within(menu).getByRole('menuitem', { name: 'Refresh' })).toBeVisible()
+    expect(within(menu).getByRole('menuitem', { name: 'Mark unread and return' })).toBeVisible()
+    expect(within(menu).getByRole('menuitem', { name: 'Open full conversation' })).toHaveAttribute('href', '/spaces/space-b/rooms/room-b?conversation=session-b')
+    await userEvent.keyboard('{Escape}')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    expect(await screen.findByRole('heading', { level: 1, name: 'Agent Work' })).toBeVisible()
+    expect(document.documentElement).not.toHaveAttribute('data-mobile-conversation')
+    expect(screen.getByRole('button', { name: 'Show' })).toBeVisible()
+  })
+
+  it('on a phone moves focus into the opened detail and returns it to the row found again by work key', async () => {
+    narrowViewport()
+    const other = work({ title: 'Other work', work_key: 'other-key', identity: { kind: 'run', source_id: 'other-run' } })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work(), other]))
+    renderPage()
+    const opened = await screen.findByRole('button', { name: /Other work/ })
+    opened.focus()
+    fireEvent.click(opened)
+    const back = await screen.findByRole('button', { name: 'Back to list' })
+    expect(back).toHaveFocus()
+    // A refresh replaces the rows while the detail is open; Escape still finds the opened work.
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work(), structuredClone(other)]))
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
+    await waitFor(() => expect(agentAttentionApi.list).toHaveBeenCalledTimes(2))
+    fireEvent.keyDown(back, { key: 'Escape' })
+    await waitFor(() => expect(screen.getByRole('button', { name: /Other work/ })).toHaveFocus())
+
+    // Opened by touch and removed from the list meanwhile: focus falls back to the list's first row.
+    fireEvent.click(screen.getByRole('button', { name: /Other work/ }))
+    await screen.findByRole('button', { name: 'Back to list' })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([work()]))
+    await userEvent.click(screen.getByRole('button', { name: 'More actions' }))
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Refresh' }))
+    await waitFor(() => expect(agentAttentionApi.list).toHaveBeenCalledTimes(3))
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    await waitFor(() => expect(row()).toHaveFocus())
+  })
+
+  it('names collapsed panels only when they exist and counts the history start date as a filter', async () => {
+    narrowViewport()
+    renderPage()
+    const filters = await screen.findByRole('button', { name: /Filters/ })
+    expect(filters).not.toHaveAttribute('aria-controls')
+    const notifications = screen.getByRole('button', { name: 'Notifications' })
+    expect(notifications).toHaveAttribute('title', 'Notifications')
+    expect(screen.queryByRole('dialog', { name: 'Notifications' })).not.toBeInTheDocument()
+    await userEvent.click(notifications)
+    expect(await screen.findByRole('dialog', { name: 'Notifications' })).toBeVisible()
+    await userEvent.keyboard('{Escape}')
+    fireEvent.click(filters)
+    expect(filters).toHaveAttribute('aria-controls', 'agent-work-filters')
+    expect(document.getElementById('agent-work-filters')).toBeInTheDocument()
+    choose('Window', 'History')
+    await waitFor(() => expect(filters).toHaveAccessibleName(/Filters\s*1 active/))
+    fireEvent.click(screen.getByRole('button', { name: 'Since' }))
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Since' })).getByRole('button', { name: 'Today' }))
+    await waitFor(() => expect(filters).toHaveAccessibleName(/Filters\s*2 active/))
+  })
 })

@@ -32,7 +32,7 @@ interface FrozenRequest {
   gate_rule: string | null;
 }
 /** The only accept result type produced solely through a linked operation request: this hook's
- * own failure body. `plugin_proposal` is not origin evidence — legacy host appliers return it too. */
+ * own failure body. `plugin_proposal` is not origin evidence — Proposals the removed legacy host appliers accepted carry it too. */
 const OPERATION_LINKED_RESULT_TYPES: ReadonlySet<string> = new Set(['operation_failure']);
 /** `proposals.operation_request_linked`: set when an approval request is recorded, outlives its retention. */
 export async function durablyLinked(db: Queryable, id: string, spaceId: string): Promise<boolean> {

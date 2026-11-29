@@ -56,7 +56,7 @@ describe("Project execution Mode adapters", () => {
     registerTasksProjectIntegration();
 
     const attention = projectAttentionRegistry.list().find(item => item.areaKind === "delivery");
-    await expect(attention!.listAttentionItems(db, identity, projectId)).resolves.toEqual([
+    await expect(attention!.listAttentionItems(db, identity, projectId, { audience: "personal" })).resolves.toEqual([
       expect.objectContaining({ source_type: "task_merge", source_id: "merge-1", severity: "high", reason: "merge_conflict", href: "/tasks/done" }),
       expect.objectContaining({ source_id: "waiting", severity: "high", reason: "waiting_for_review" }),
       expect.objectContaining({ source_id: "blocked", severity: "high", reason: "blocked" }),
@@ -93,7 +93,7 @@ describe("Project execution Mode adapters", () => {
     registerAutomationsProjectIntegration();
 
     const attention = projectAttentionRegistry.list().find(item => item.areaKind === "operations");
-    await expect(attention!.listAttentionItems(db, identity, projectId)).resolves.toEqual([
+    await expect(attention!.listAttentionItems(db, identity, projectId, { audience: "personal" })).resolves.toEqual([
       expect.objectContaining({
         source_type: "operational_alert",
         source_id: "alert-1",

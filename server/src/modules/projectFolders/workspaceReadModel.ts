@@ -8,7 +8,7 @@ import {workspaceContributorsReadableSql} from './workspaceContributors.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {attentionSessionReadSql} from '../sessions/attentionRead.js';
 
-type ChangeFilter={where:string;params:unknown[];limit?:number;cursor?:string|null};
+type ChangeFilter={where:string;params:unknown[];limit?:number;cursor?:string|null;unfinished?:string;cleanupOriginWhere?:string};
 export type VisibleWorkspaceChange={change:WorkspaceChangeView;run:{id:string;status:string;agent_id:string|null}};
 export type VisibleWorkspaceChangePage={entries:VisibleWorkspaceChange[];next_cursor:string|null};
 
@@ -25,8 +25,17 @@ export function decodeKeyset(cursor:string,size:number):string[]{
 /** Host ownership, the origin Run's unwithheld body and every contributing
  * Run's (workspaceContributors), as SQL, so hidden rows are dropped before
  * LIMIT and never use up a reader's page. */
-function visibleChangeSql(userExpr:string){
- return `(h.kind<>'remote' OR h.owner_user_id=${userExpr}) AND ${runBodyReadableSql('origin',userExpr)} AND ${workspaceContributorsReadableSql('c',userExpr)}`;
+function visibleChangeSql(userExpr:string,change='c',origin='origin'){
+ return `(h.kind<>'remote' OR h.owner_user_id=${userExpr}) AND ${runBodyReadableSql(origin,userExpr)} AND ${workspaceContributorsReadableSql(change,userExpr)}`;
+}
+
+/** One visible entry anchors a generation-wide alert, before keyset paging. */
+function workspaceCleanupAttentionSql(user:string,originWhere='true'){
+ return `w.cleanup_state='blocked' AND c.id=(SELECT cleanup_change.id FROM workspace_change_sets cleanup_change
+  JOIN runs cleanup_origin ON cleanup_origin.id=cleanup_change.originating_run_id AND cleanup_origin.space_id=cleanup_change.space_id
+  WHERE cleanup_change.workspace_id=w.id AND cleanup_change.space_id=w.space_id AND (${originWhere})
+   AND ${visibleChangeSql(user,'cleanup_change','cleanup_origin')}
+  ORDER BY cleanup_change.sequence DESC,cleanup_change.id DESC LIMIT 1)`;
 }
 
 /** The one reader behind every workspace progress surface: exact SQL scope from
@@ -37,6 +46,8 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
  const limit=Math.min(Math.max(filter.limit??50,1),100);
  const params:unknown[]=[spaceId,...filter.params,userId];
  const user=`$${params.length}`;
+ const unfinished=filter.unfinished?`COALESCE((${filter.unfinished}),false)`:null;
+ const pending=unfinished?` AND (${unfinished} OR (${workspaceCleanupAttentionSql(user,filter.cleanupOriginWhere)}))`:'';
  let keyset='';
  if(filter.cursor){
   const [created,workspaceId,sequence,changeId]=decodeKeyset(filter.cursor,4);
@@ -59,12 +70,12 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
     AND jsonb_typeof(adopter.verification_json->'adopted_child_change_ids')='array' AND (adopter.verification_json->'adopted_child_change_ids') ? c.id) THEN 'parent'
    ELSE 'parent_unverified' END AS landing,
   COALESCE((h.capabilities_json->>'native_workspace_integration')::boolean,false) AS native_integration,
-  to_json(c.updated_at)#>>'{}' AS change_updated_at
+  to_json(c.updated_at)#>>'{}' AS change_updated_at,${unfinished?`NOT ${unfinished}`:'false'} AS cleanup_only
   FROM workspace_change_sets c
   JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id
   JOIN runs origin ON origin.id=c.originating_run_id AND origin.space_id=c.space_id
   LEFT JOIN task_merges m ON m.change_set_id=c.id
-  WHERE c.space_id=$1 AND (${filter.where}) AND ${visibleChangeSql(user)}${keyset}
+  WHERE c.space_id=$1 AND (${filter.where}) AND ${visibleChangeSql(user)}${pending}${keyset}
   ORDER BY w.created_at DESC,w.id DESC,c.sequence DESC,c.id DESC LIMIT ${limit+1}`,params)).rows;
  const writable=new Map<string,boolean>();
  const entries:VisibleWorkspaceChange[]=[];
@@ -73,7 +84,7 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
   // Attempt instructions and their history can originate in a more private Run
   // than the frozen source. Keep them in durable evidence, not shared progress.
   if(publicView.integration_detail&&typeof publicView.integration_detail==='object'){
-   const {agent_repair:_,human_resolution:__,previous_detail:___,submitted_commit:____,abandon_reason:_____,verification_request:______,agent_verification_basic:_______,verification_setup_runs:________,completed_repair_runs:_________,reply_owner_run_id:__________,inline_phase_state:___________,verification_diagnostics:____________,native_request:_____________,native_submission:______________,...progress}=publicView.integration_detail as Record<string,unknown>;
+   const {agent_repair:_,human_resolution:__,previous_detail:___,submitted_commit:____,abandon_reason:_____,verification_request:______,agent_verification_basic:_______,verification_setup_runs:________,completed_repair_runs:_________,reply_owner_run_id:__________,inline_phase_state:___________,verification_diagnostics:____________,native_request:_____________,native_submission:______________,native_publication_handoff:_______________,...progress}=publicView.integration_detail as Record<string,unknown>;
    publicView.integration_detail=progress;
   }
   const project=String(project_id);
@@ -113,12 +124,13 @@ export async function workspaceChangesForRun(db:Queryable,run:Pick<RunRecord,'id
  * delegated child workspaces forked from them. The caller authorizes the
  * conversation; each row is still filtered through its origin Run. `$2` is
  * the conversation and `$3` the Project; `scope` may narrow further. */
-const CONVERSATION_PENDING=`w.project_id=$3 AND (c.state IN ('open','ready','integrating','blocked') OR w.cleanup_state='blocked' OR m.detail_json->'lifecycle'->>'phase' IN ('awaiting_release','cleanup','blocked')) AND (
+const CONVERSATION_UNFINISHED=`c.state IN ('open','ready','integrating','blocked') OR m.detail_json->'lifecycle'->>'phase' IN ('awaiting_release','cleanup','blocked')`;
+const CONVERSATION_SCOPE=`w.project_id=$3 AND (
    (w.owner_kind='conversation' AND w.session_id=$2)
    OR (w.owner_kind='delegation' AND EXISTS(SELECT 1 FROM execution_workspaces parent WHERE parent.id=w.parent_workspace_id AND parent.space_id=w.space_id AND parent.owner_kind='conversation' AND parent.session_id=$2)))`;
 export async function workspaceChangesForConversation(db:Queryable,input:{spaceId:string;sessionId:string;projectId:string},userId:string,page:{cursor?:string|null;limit?:number;scope?:{where:string;params:unknown[]}}={}){
- return readVisibleWorkspaceChanges(db,input.spaceId,userId,{where:page.scope?`${CONVERSATION_PENDING} AND (${page.scope.where})`:CONVERSATION_PENDING,
-  params:[input.sessionId,input.projectId,...(page.scope?.params??[])],cursor:page.cursor,limit:page.limit});
+ return readVisibleWorkspaceChanges(db,input.spaceId,userId,{where:page.scope?`${CONVERSATION_SCOPE} AND (${page.scope.where})`:CONVERSATION_SCOPE,
+  unfinished:CONVERSATION_UNFINISHED,params:[input.sessionId,input.projectId,...(page.scope?.params??[])],cursor:page.cursor,limit:page.limit});
 }
 
 /** Conversation pending work for a reader who can see the conversation itself. */
@@ -150,15 +162,39 @@ export function retentionView(raw:unknown):{retention?:WorkspaceRetention}{
 const workspaceAttentionAdapter:ProjectAttentionAdapter={
  areaKind:'workspaces',
  async listAttentionItems(db,identity,projectId){
-  // Visibility is part of the query, so hidden blocked rows never fill the window.
-  const rows=(await db.query<{id:string;originating_run_id:string;state:string}>(`SELECT c.id,c.originating_run_id,c.state
-   FROM workspace_change_sets c JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id
-   JOIN runs origin ON origin.id=c.originating_run_id AND origin.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id
-   WHERE c.space_id=$1 AND w.project_id=$2 AND (c.state='blocked' OR w.cleanup_state='blocked') AND ${visibleChangeSql('$3')}
-   ORDER BY c.updated_at DESC,c.id DESC LIMIT 100`,[identity.spaceId,projectId,identity.userId])).rows;
+  // Authorize each candidate once. Finding the newest visible cleanup anchor
+  // separately for each batch repeats the expensive contributor check.
+  const rows=(await db.query<{id:string;originating_run_id:string;state:string;folder_name:string|null;host_name:string;session_title:string|null;generation:number}>(`
+    WITH candidates AS MATERIALIZED (
+      SELECT c.id,c.space_id,c.workspace_id,c.originating_run_id,c.state,c.sequence,c.updated_at,
+             w.cleanup_state,w.execution_host_id,w.workspace_location_id,w.generation
+      FROM workspace_change_sets c
+      JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id
+      WHERE c.space_id=$1 AND w.project_id=$2 AND (c.state='blocked' OR w.cleanup_state='blocked')
+    ), visible AS MATERIALIZED (
+      SELECT c.id,c.originating_run_id,c.state,c.workspace_id,c.sequence,c.updated_at,c.cleanup_state,
+             f.name AS folder_name,h.name AS host_name,s.title AS session_title,c.generation
+      FROM candidates c
+      JOIN runs origin ON origin.id=c.originating_run_id AND origin.space_id=c.space_id
+      JOIN hosts h ON h.id=c.execution_host_id
+      LEFT JOIN workspace_locations l ON l.id=c.workspace_location_id AND l.space_id=c.space_id
+      LEFT JOIN project_folders f ON f.id=l.project_folder_id AND f.space_id=c.space_id AND f.project_id=$2
+      LEFT JOIN sessions s ON s.id=origin.session_id AND s.space_id=c.space_id
+      WHERE ${visibleChangeSql('$3')}
+    ), cleanup_anchors AS (
+      SELECT DISTINCT ON (workspace_id) id FROM visible
+      WHERE cleanup_state='blocked'
+      ORDER BY workspace_id,sequence DESC,id DESC
+    )
+    SELECT v.id,v.originating_run_id,v.state,v.folder_name,v.host_name,v.session_title,v.generation FROM visible v
+    LEFT JOIN cleanup_anchors a USING (id)
+    WHERE v.state='blocked' OR a.id IS NOT NULL
+    ORDER BY v.updated_at DESC,v.id DESC
+    LIMIT 100`,[identity.spaceId,projectId,identity.userId])).rows;
   return rows.map((row):ProjectAttentionItem=>{
    const href=`/runs/${row.originating_run_id}`;
-   return {id:`workspace:${row.id}`,attention_class:'gate',project_id:projectId,area_kind:'workspaces',source_type:'run',source_id:row.originating_run_id,severity:'normal',title:row.state==='blocked'?'Workspace integration needs a decision':'Workspace cleanup needs attention',summary:null,reason:row.state==='blocked'?'workspace_integration_blocked':'workspace_cleanup_blocked',due_at:null,blocking_refs:[row.id],action_descriptors:[{label:'Open run',href}],href};
+   const summary = [row.folder_name, row.host_name, row.session_title, `Workspace #${row.generation}`].filter(Boolean).join(" · ");
+   return {id:`workspace:${row.id}`,attention_class:'gate',project_id:projectId,area_kind:'workspaces',source_type:'run',source_id:row.originating_run_id,severity:'normal',title:row.state==='blocked'?'Workspace integration needs a decision':'Workspace cleanup needs attention',summary,reason:row.state==='blocked'?'workspace_integration_blocked':'workspace_cleanup_blocked',due_at:null,blocking_refs:[row.id],action_descriptors:[{label:'Open run',href}],href};
   });
  },
 };

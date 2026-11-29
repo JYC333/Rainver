@@ -40,20 +40,25 @@ export function useRunWorkspaceChanges(runs:readonly Run[],scope:RequestOptions)
    setByRun(Object.fromEntries(current.map(run=>[run.id,run.workspace_changes??[]])));setError(null);setLoaded(current.length===0)
   }
   if(!current.length)return
+  const pendingRuns=new Set(current.filter(run=>run.workspace_changes?.some(workspaceChangePending)).map(run=>run.id))
   async function load(){
    const results=await Promise.all(current.map(async run=>{
     try{return {id:run.id,changes:(await runsApi.get(run.id,scope)).workspace_changes??[],error:null as string|null,denied:false}}
     catch(e){return {id:run.id,changes:null,error:errMsg(e),denied:e instanceof ApiRequestError&&[401,403,404].includes(e.status)}}
    }))
    if(cancelled||scope.signal?.aborted)return
-   setByRun(held=>Object.fromEntries(current.map(run=>{
-    const result=results.find(r=>r.id===run.id)!
-    // Never keep data after a refusal; keep the last read after a transient error.
-    return [run.id,result.changes??(result.denied?[]:held[run.id]??[])]
-   })))
+   for(const result of results){
+    if(result.changes?.some(workspaceChangePending))pendingRuns.add(result.id)
+    else if(result.changes||result.denied)pendingRuns.delete(result.id)
+   }
+   // Keep the last read after a transient failure, including whether it still
+   // needs polling. A refusal clears both the facts and the pending state.
+   setByRun(held=>Object.fromEntries(results.map(result=>[
+    result.id,result.changes??(result.denied?[]:held[result.id]??[]),
+   ])))
    const failure=results.find(r=>r.error)
    setError(failure?.error??null);setLoaded(true)
-   const pending=forced.current>0||results.some(r=>r.changes?.some(workspaceChangePending))
+   const pending=forced.current>0||pendingRuns.size>0
    if(forced.current>0)forced.current-=1
    if(pending&&++attempts<MAX_POLLS)timer=setTimeout(()=>void load(),POLL_MS)
   }

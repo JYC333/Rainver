@@ -35,8 +35,12 @@ const refuse=(status:409|422,message:string,code?:string)=>new HostCommandRefusa
 /** Commands that are meaningless for the built-in Host keep answering the hidden 404 there. */
 const PAIRED_ONLY=new Set<string>(['host.workspace.register','host.runtime.own_update','agent.host_state.reset','host.provider_proxy.set','host.revoke']);
 
-async function currentManagedVersion(host:ManagedHost,runtimeKey:string):Promise<string|null>{
-  return hostInstallationIds(host.capabilities_json,runtimeKey).map(managedVersionOf).find((v):v is string=>v!==null)??null;
+function currentManagedVersion(host:ManagedHost,runtimeKey:string):string|null{
+  for(const installation of hostInstallationIds(host.capabilities_json,runtimeKey)){
+    const version=managedVersionOf(installation);
+    if(version!==null)return version;
+  }
+  return null;
 }
 function hostReportsReceipts(host:ManagedHost):boolean{
   return (host.capabilities_json as Record<string,unknown>|null)?.host_command_receipts===1;
@@ -63,7 +67,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       if(!probe?.distribution||!probe.version)throw refuse(422,`Runtime adapter '${runtimeKey}' has no distribution to install from`);
       if(repositoryAcpAdapter(runtimeKey)&&input.expected_version!==undefined)throw refuse(422,'ACP adapter versions are managed by the Rainver release');
       if(input.expected_version!==undefined&&input.expected_version!==probe.version)throw refuse(409,'The available ACP version changed. Refresh the agent list before installing.','version_changed');
-      const before=await currentManagedVersion(host,runtimeKey);
+      const before=currentManagedVersion(host,runtimeKey);
       if(repositoryAcpAdapter(runtimeKey)&&before)throw refuse(409,'Use the native CLI update action; ACP adapters follow the Rainver release');
       const spec=getRuntimeAdapterSpec(runtimeKey);
       return {host,scope:{runtime:runtimeKey},frozen:{
@@ -97,7 +101,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       const host=await lockManagedHost(db,config,input.host_id,u,{allowBuiltin:true});
       const runtimeKey=String(input.runtime_key);
       if(id==='host.runtime.rollback'&&!repositoryAcpAdapter(runtimeKey)){
-        return {host,scope:{runtime:runtimeKey},frozen:{runtime_key:runtimeKey,variant:'tool',before_version:await currentManagedVersion(host,runtimeKey)}};
+        return {host,scope:{runtime:runtimeKey},frozen:{runtime_key:runtimeKey,variant:'tool',before_version:currentManagedVersion(host,runtimeKey)}};
       }
       if(!isOwnCliUpdateRuntimeKey(runtimeKey))throw refuse(422,'This runtime has no separate CLI updater');
       const caps=normalizeHostCapabilities(host.capabilities_json);

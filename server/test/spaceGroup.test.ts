@@ -33,6 +33,8 @@ describe("spaceSeeds", () => {
       if (sql.includes("SELECT count(*)::text AS count FROM note_collections")) {
         return { rows: [{ count: "1" }] as Row[], rowCount: 1 };
       }
+      // The shipped builtin Skill is seeded into each new Space.
+      if (sql.includes("INSERT INTO skill_packages")) return { rows: [{ id: params[0] }] as Row[], rowCount: 1 };
       return { rows: [] as Row[], rowCount: 0 };
     }
   }

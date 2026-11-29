@@ -197,6 +197,7 @@ function gmailDigestSummary(payload: Record<string, unknown>): string | null {
   if (kind === "application") {
     return parsed.success && parsed.data.effects ? applicationUpdatesCardSummary({
       mailbox_email: parsed.data.mailbox_email, effects: parsed.data.effects, binding, audience, include_sent: parsed.data.include_sent,
+      change: !!parsed.data.replaces_digest_id, recover_failed_delivery: parsed.data.recover_failed_delivery,
     }) : null;
   }
   return mailbox && (kind === "rule" || (kind === "daily" && localTime && timeZone)) ? digestCardSummary({

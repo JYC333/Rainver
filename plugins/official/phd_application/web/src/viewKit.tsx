@@ -1,9 +1,16 @@
 import { useCallback, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ComponentType, type HTMLAttributes, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
+import type { UpcomingDeadline } from './records';
 import type { PluginOperationId, PluginViewContext, OperationOutcome } from '@rainver/protocol';
 
 /** The host's shared controls and helpers as the bundled views see them (structural types), and the views' common helpers. */
 export type El<P> = ComponentType<P>;
+export interface NextTask { id: string; title: string; due_at: string | null; status: string }
 export interface UI {
+  loadProjectTasks: () => Promise<NextTask[]>;
+  TaskLink: El<{ id: string; children: ReactNode }>;
+  hasProjectOverview: boolean;
+  renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }) => ReactNode;
+  formatInstant: (instant: string, options?: {timeZone?: string}) => string;
   Button: El<ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'default' | 'secondary' | 'outline' | 'ghost' | 'destructive' | 'success'; size?: 'default' | 'sm' | 'lg' | 'icon' }>;
   Input: El<InputHTMLAttributes<HTMLInputElement>>;
   Textarea: El<TextareaHTMLAttributes<HTMLTextAreaElement>>;
@@ -18,13 +25,28 @@ export interface UI {
   TabsList: El<HTMLAttributes<HTMLDivElement>>;
   TabsTrigger: El<ButtonHTMLAttributes<HTMLButtonElement> & { value: string }>;
   TabsContent: El<HTMLAttributes<HTMLDivElement> & { value: string }>;
+  locale?: string;
   t: (key: string, options?: Record<string, unknown>) => string;
   formatDay: (day: string) => string;
   ProposalLink: El<{ id: string }>;
+  projectDocuments?: {
+    listNotes: (offset: number) => Promise<{ items: { id: string; title: string; version: number }[]; more: boolean }>;
+    createNote: (title: string) => Promise<{ id: string; title: string; version: number }>;
+  };
+  projectMaterialFiles?: {
+    listOriginals: (offset: number) => Promise<{ items: { id: string; title: string; canOpen: boolean }[]; more: boolean }>;
+    uploadOriginal: (file: File, key: string) => Promise<{ artifact_id: string }>;
+    openOriginal: (artifactId: string) => Promise<void>;
+    listFolders: (offset: number) => Promise<{ items: { id: string; name: string }[]; more: boolean }>;
+    listFiles: (folderId: string, path: string, offset: number) => Promise<{ items: { name: string; path: string; type: 'file' | 'dir' }[]; next?: number }>;
+    uploadText: (folderId: string, directory: string, file: File) => Promise<string>;
+  };
+  ProjectFilesLink: El<{ folderId?: string; path?: string; children: ReactNode }>;
   NoteLink: El<{ noteId: string; children: ReactNode }>;
   entrySearch: string;
+  navigateEntry: (entry: string, search: string) => void;
   setEntrySearch: (search: string) => void;
-  EntryLink: El<{ entry: string; search?: string; children: ReactNode }>;
+  EntryLink: El<{ entry: string; search?: string; action?: boolean; children: ReactNode }>;
 }
 export type Ctx = PluginViewContext<UI>;
 
@@ -36,6 +58,8 @@ export const today = () => {
 };
 export const blank = (value: string) => value.trim() === '' ? null : value.trim();
 export const field = 'block space-y-1.5 text-sm';
+export const queryFailureReason = (error: unknown) =>
+  (error as { payload?: { error?: { metadata?: { reason?: unknown } } } })?.payload?.error?.metadata?.reason;
 export const touch = 'max-md:min-h-[44px]';
 
 /** Reads and writes through the scoped port; a refusal reason becomes translated copy, never raw server text. */
@@ -51,10 +75,22 @@ export function useOperations(ctx: Ctx) {
   const command = useCallback(async <T,>(name: string, input: Record<string, unknown>): Promise<OperationOutcome<T>> =>
     port.current.command<T>(op(name), { project_id: projectId, ...input }, crypto.randomUUID()), [projectId]);
   const reason = useCallback((error: unknown) => {
-    const code = (error as { payload?: { error?: { metadata?: { reason?: unknown } } } })?.payload?.error?.metadata?.reason;
+    const code = queryFailureReason(error);
     return typeof code === 'string' ? ui.t(k(`errors.${code}`), { defaultValue: ui.t(k('errors.generic')) }) : ui.t(k('errors.generic'));
   }, [ui]);
   return { query, command, reason };
+}
+
+export function deadlineDisplay(ui: UI, deadline: UpcomingDeadline) {
+  return {
+    date: deadline.official_at ? ui.formatInstant(deadline.official_at) : ui.formatDay(deadline.due_on),
+    label: deadline.official_at ? ui.t(k('official_application_deadline')) : deadline.label || ui.t(k('deadline_kind.' + deadline.kind)),
+  };
+}
+
+export function deadlineLabel(ui: UI, deadline: UpcomingDeadline) {
+  const {date, label} = deadlineDisplay(ui, deadline);
+  return date + ' · ' + label;
 }
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
@@ -63,4 +99,9 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 
 export function Notice({ text, tone = 'status' }: { text: string; tone?: 'status' | 'alert' }) {
   return text ? <p role={tone} className={tone === 'alert' ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'}>{text}</p> : null;
+}
+
+export function TaskStatusBadge({ ctx, status }: { ctx: Ctx; status: string }) {
+  const { Badge, t } = ctx.ui;
+  return <Badge variant="outline">{t(`board_ui.${status}`, {defaultValue: status})}</Badge>;
 }

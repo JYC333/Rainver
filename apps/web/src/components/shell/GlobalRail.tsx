@@ -2,9 +2,10 @@ import { Link, useLocation } from 'react-router-dom'
 import { NavLinkOrInert } from '../../core/spaceNav'
 import { PanelLeftOpen, PanelLeftClose, Puzzle, BookOpen, Landmark, type LucideIcon } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { RAIL_ITEMS, railItemActive, spaceHref, stripSpacePrefix, type RailItem } from '../../core/navigation'
+import { RAIL_ITEMS, railItemActive, railItemSupportsSpace, spaceHref, stripSpacePrefix, type RailItem } from '../../core/navigation'
 import { ReviewAttentionIndicator } from './ReviewAttentionIndicator'
 import { AttentionBadge } from '../../modules/agent_work/AttentionIndicators'
+import type { SpaceWithMembership } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
 
 /** Map lucide icon names (kebab-case) used by official plugins to icon components. */
@@ -48,6 +49,7 @@ export function GlobalRail({
   expanded,
   onToggle,
   spaceId,
+  navigationSpace,
   canManageSpace = false,
   canManageInstance = false,
   pendingReviewCount = 0,
@@ -56,6 +58,7 @@ export function GlobalRail({
   expanded: boolean
   onToggle: () => void
   spaceId: string | null
+  navigationSpace?: SpaceWithMembership
   canManageSpace?: boolean
   canManageInstance?: boolean
   pendingReviewCount?: number
@@ -65,6 +68,7 @@ export function GlobalRail({
   const { pathname } = useLocation()
   const { t } = useAppTranslation()
   const visibleItems = RAIL_ITEMS.filter(i =>
+    railItemSupportsSpace(i, navigationSpace) &&
     (!i.requiresSpaceAdmin || canManageSpace) &&
     (!i.requiresInstanceAdmin || canManageInstance),
   )
@@ -105,11 +109,11 @@ export function GlobalRail({
   return (
     <nav
       aria-label={t('shell.global_navigation')}
-      className={cn('hidden md:flex shrink-0 flex-col border-r border-border bg-card py-2.5', expanded ? 'w-[180px]' : 'w-[60px]')}
+      className={cn('hidden min-h-0 overflow-y-auto md:flex shrink-0 flex-col border-r border-border bg-card py-2.5', expanded ? 'w-[180px]' : 'w-[60px]')}
     >
       <Link
         to="/home"
-        className={cn('flex items-center h-9 mb-1.5', expanded ? 'gap-2.5 px-3' : 'justify-center')}
+        className={cn('flex items-center h-9 mb-1.5 shrink-0', expanded ? 'gap-2.5 px-3' : 'justify-center')}
         style={{ textDecoration: 'none' }}
         title={`rainver — ${t('nav.home')}`}
       >

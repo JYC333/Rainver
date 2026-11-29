@@ -15,7 +15,68 @@ beforeEach(()=>{viewer='u';vi.clearAllMocks();vi.mocked(readingMethodsApi.contex
 it('opens without starting a model and saves a readable child draft without promotion',async()=>{mount();await screen.findByText('Advanced');expect(readingMethodsApi.trial).not.toHaveBeenCalled();fireEvent.click(screen.getByText('Advanced'));fireEvent.click(screen.getByRole('button',{name:'Edit manually'}));fireEvent.change(screen.getByLabelText('Problem / reason for change'),{target:{value:'Only homepage evidence'}});fireEvent.change(screen.getByLabelText('Reading method'),{target:{value:'Read primary documentation and explain actual mechanisms and costs.'}});vi.mocked(readingMethodsApi.draft).mockResolvedValue({id:'child'});fireEvent.click(screen.getByRole('button',{name:'Save draft (production unchanged)'}));await waitFor(()=>expect(readingMethodsApi.draft).toHaveBeenCalledWith(expect.objectContaining({parent_version_id:'baseline',reason:'Only homepage evidence'})));expect(readingMethodsApi.promote).not.toHaveBeenCalled();expect(readingMethodsApi.trial).not.toHaveBeenCalled();})
 it('uses explicit sample and runtime, makes one request for duplicate clicks, and separates quality judgment',async()=>{const data=value();data.versions=[{id:'child',version:2,status:'draft',method:'Candidate',reason:'Docs',content_hash:'a'.repeat(64)}];data.cases=[{id:'case',name:'Homepage + docs'}];vi.mocked(readingMethodsApi.context).mockResolvedValue(data);let finish!:(v:never)=>void;vi.mocked(readingMethodsApi.trial).mockReturnValue(new Promise(r=>{finish=r}));mount();await screen.findByText('Advanced');await userEvent.click(screen.getByRole('tab',{name:'Comparison'}));fireEvent.click(screen.getByRole('button',{name:'Candidate method'}));fireEvent.click(screen.getByRole('option',{name:'v2 · Docs'}));fireEvent.click(screen.getByRole('button',{name:'Sample'}));fireEvent.click(screen.getByRole('option',{name:'Homepage + docs'}));const start=screen.getByRole('button',{name:'Start two-run comparison'});fireEvent.click(start);fireEvent.click(start);expect(readingMethodsApi.trial).toHaveBeenCalledTimes(1);expect(readingMethodsApi.trial).toHaveBeenCalledWith({item_id:'i',project_id:'p',candidate_version_id:'child',candidate_content_hash:'a'.repeat(64),case_id:'case',target_key:'reading.project_investigation'});await act(async()=>finish({} as never));})
 it('drops derived comparison and editing text on logout and ignores a pending reply',async()=>{mount();await screen.findByText('Advanced');fireEvent.click(screen.getByText('Advanced'));fireEvent.click(screen.getByRole('button',{name:'Edit manually'}));fireEvent.change(screen.getByLabelText('Problem / reason for change'),{target:{value:'PRIVATE_EDIT'}});await act(async()=>clearSessionResidue());expect(screen.queryByDisplayValue('PRIVATE_EDIT')).not.toBeInTheDocument();expect(screen.queryByText(value().method!)).not.toBeInTheDocument()})
-it('a permission refusal while refreshing clears earlier material and remains retryable',async()=>{const data=value();data.trials=[{id:'e',candidate_version_id:'c',baseline_version_id:'b',status:'queued',stale:false,visibility:'visible',baseline:null,candidate:null,judgment:null,reason:null,case_name:'case'}];vi.mocked(readingMethodsApi.context).mockResolvedValueOnce(data).mockRejectedValue(Object.assign(new Error('denied'),{status:403}));vi.useFakeTimers({shouldAdvanceTime:true});const r=mount();await screen.findByText('Advanced');await act(async()=>{vi.advanceTimersByTime(2600)});await waitFor(()=>expect(screen.queryByText(data.method!)).not.toBeInTheDocument());expect(screen.getByRole('alert')).toHaveTextContent('denied');r.unmount();vi.useRealTimers()})
+it('waits for a slow refresh and clears earlier material when permission is refused', async () => {
+ const data = value()
+ data.trials = [{id:'e',candidate_version_id:'c',baseline_version_id:'b',status:'queued',stale:false,visibility:'visible',baseline:null,candidate:null,judgment:null,reason:null,case_name:'case'}]
+ data.versions = [
+  {id:'c',version:2,status:'draft',method:'Active candidate',reason:'Active',content_hash:'a'.repeat(64)},
+  {id:'other',version:3,status:'draft',method:'Other candidate',reason:'Other',content_hash:'b'.repeat(64)},
+ ]
+ let refuse!: (error: Error) => void
+ vi.mocked(readingMethodsApi.context).mockResolvedValueOnce(data)
+   .mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject }))
+ vi.useFakeTimers()
+ try {
+  mount()
+  await act(async () => {})
+  expect(screen.getByText(data.method!)).toBeVisible()
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+  expect(readingMethodsApi.context).toHaveBeenCalledTimes(2)
+  fireEvent.mouseDown(screen.getByRole('tab', {name:'Comparison'}), {button:0, ctrlKey:false})
+  const choose = (name: string) => {
+   fireEvent.click(screen.getByRole('button', {name:'Candidate method'}))
+   fireEvent.click(screen.getByRole('option', {name}))
+  }
+  choose('v3 · Other')
+  expect(screen.queryByRole('button', {name:'Cancel comparison'})).not.toBeInTheDocument()
+  choose('v2 · Active')
+  expect(screen.getByRole('button', {name:'Cancel comparison'})).toBeVisible()
+  await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+  expect(readingMethodsApi.context).toHaveBeenCalledTimes(2)
+  fireEvent.mouseDown(screen.getByRole('tab', {name:'Current method'}), {button:0, ctrlKey:false})
+  expect(screen.getByText(data.method!)).toBeVisible()
+  await act(async () => { refuse(Object.assign(new Error('denied'), {status:403})) })
+  expect(screen.queryByText(data.method!)).not.toBeInTheDocument()
+  expect(screen.getByRole('alert')).toHaveTextContent('denied')
+ } finally {
+  vi.useRealTimers()
+ }
+})
+it('ignores a late polling error after an action refresh succeeds', async () => {
+ const data = value()
+ data.trials = [{id:'e',candidate_version_id:'c',baseline_version_id:'b',status:'queued',stale:false,visibility:'visible',baseline:null,candidate:null,judgment:null,reason:null,case_name:'case'}]
+ let refuse!: (error: Error) => void
+ vi.mocked(readingMethodsApi.context).mockResolvedValueOnce(data)
+   .mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject }))
+   .mockResolvedValue({ ...data, method: 'Fresh method' })
+ vi.useFakeTimers()
+ try {
+  mount()
+  await act(async () => {})
+  fireEvent.click(screen.getByText('Advanced'))
+  fireEvent.mouseDown(screen.getByRole('tab', {name:'Comparison'}), {button:0, ctrlKey:false})
+  await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Cancel comparison'})) })
+  expect(readingMethodsApi.cancel).toHaveBeenCalledWith('e')
+  fireEvent.mouseDown(screen.getByRole('tab', {name:'Current method'}), {button:0, ctrlKey:false})
+  expect(screen.getByText('Fresh method')).toBeVisible()
+  await act(async () => { refuse(Object.assign(new Error('Stale refusal'), {status:403})) })
+  expect(screen.queryByText('Stale refusal')).not.toBeInTheDocument()
+  expect(screen.getByText('Fresh method')).toBeVisible()
+ } finally {
+  vi.useRealTimers()
+ }
+})
 it('shows the actual effective method before feedback and has one independent advanced area at the end',async()=>{
  mount();const current=await screen.findByRole('region',{name:'Current method'});
  const method=screen.getByText(value().method!);expect(method).toBeVisible();expect(current).toContainElement(method);

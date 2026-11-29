@@ -88,10 +88,6 @@ function promptText(version: PromptVersion | null): string {
   return JSON.stringify(content, null, 2)
 }
 
-function latestVersion(versions: PromptVersion[]): PromptVersion | null {
-  return versions.slice().sort((a, b) => b.version - a.version)[0] ?? null
-}
-
 function parseMetricsJson(value: string): Record<string, unknown> {
   const trimmed = value.trim()
   if (!trimmed) return {}
@@ -232,7 +228,7 @@ function AdvancedPromptLibraryPage() {
     })
   }, [assets, query, typeFilter])
 
-  const selectedVersion = versions.find(version => version.id === selectedVersionId) ?? latestVersion(versions)
+  const selectedVersion = versions.find(version => version.id === selectedVersionId) ?? versions[0] ?? null
   const rawPrompt = promptText(selectedVersion)
   const autoResearchAssets = useMemo(
     () => assets

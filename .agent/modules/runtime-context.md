@@ -392,4 +392,99 @@ delegates to `loadSelectedSkills`; acquisition and both Gateway authorization
 passes preserve Run scope and revalidate bindings and exact bytes (locking on
 the final pass). Hosts materialize accepted Delivery files with their original
 hashes and source/planned-item references. There are no normalized Skill
-renderers. The Work Skill remains a separate required code contract.
+renderers. The Work Skill remains a separate required code contract. Role
+system Skills share `Delivery.skill_packages` through their own resolver; see
+"Role system Skills and Data Packs" below.
+
+## Role system Skills and Data Packs
+
+AgentVersion stores autonomous resource selections in `context_policy_json.system_resources`
+(`skills` stores builtin package keys, `data_packs` stores stable pack ids).
+A catalog Role supplies the starting values at creation. The Agent configurer
+can change the lists independently. `roleSystemResources.ts` resolves the
+Run's pinned AgentVersion against the current system release. A general Skill
+opts in with `autonomous: true` and a general Data Pack has an empty
+`consumers` list. A role-specific resource requires the Agent's recorded
+`source_role_id` on its allowlist. Acquisition and both release gates use
+the same resolver. An unknown, unadmitted, unseeded or integrity-failing
+resource is withheld.
+
+A plugin's Role (`<plugin id>.<key>`, such as `phd_application.assistant`) also
+needs the plugin's companion admission (`pluginRoleAgentRefusal`, the rule Run
+claim, tool calls and operations use): the Run's Project is active and read by
+the instructing person, the plugin is enabled for them and bound to that
+Project, and the Run's Room admits the Agent. Without it acquisition and
+preview plan no Role resources; both gates take `lockPluginRoleAgentAdmission`
+after the envelope's Projects and Rooms and before the Run (Run claim's order),
+then refuse a plan made while admitted with 409. A disable, unbind, Room
+removal or a Run outside its Project therefore stops the next turn's or
+preview's resources, not only the next tool call. The admission is decided
+against the plugin packages the running server's config activated, so every
+gate passes that config: Delivery through the Gateway, and the preview through
+`releaseRuntimeContextPreview(db, identity, value, config)` both where the
+preview Job decides whether to store its envelope and where
+`GET /preview-requests/:jobId` releases it (without it every companion
+Agent's preview would be refused).
+
+- **Skill**: required `role_system_skill` delegated instruction, sent every turn;
+  its original files ride in `Delivery.skill_packages`, beside up to four
+  explicit selections (at most four Role Skills, eight packages in all).
+- **Data Pack**: required `system_data_pack` reference item, `domain_approved`,
+  sensitivity `normal`. The full pack is a standing item, sent into a fresh
+  session and again when the standing digest changes (a new pack release
+  included); its text starts with `[Rainver Data Pack: <id> @ <content_version>]`
+  so the Agent can cite it. Every turn carries one `system_data_pack` item per
+  declared pack, so each Run's `InvocationSnapshot.source_refs` names the
+  version it relies on (`payload.data_pack.delivery`):
+  - `full`: the pack itself, version `<content_version>+sha256:<hash>`;
+  - `held`: the resumed vendor session already holds that exact version (same
+    standing digest); a short `… — unchanged` reference with the same version
+    instead of the content;
+  - `unavailable`: the declared pack is not deliverable now (not shipped,
+    hash mismatch, or audience withdrawal); version `unavailable`. A declared pack
+    can report this state if its current catalog or immutable publication
+    history admits the Role and the session has no earlier delivered copy.
+  The Gateway checks each form against the live catalog: a held or full item
+  must match the current version and text, and a notice is refused once the
+  pack is deliverable again. The Delivery's own metadata keeps message-block
+  hashes only; the version record is the Invocation Snapshot's `source_refs`.
+
+Data Packs are code-owned in `server/src/modules/dataPacks/`. Keep each
+published release file and its original hash in `SYSTEM_DATA_PACK_RELEASES`,
+and point the current-release map at the new version. Startup inserts each
+release into `system_data_pack_releases`; reusing a version with different
+content, hash, title or audience is refused. A Run can use the current release
+only when it matches that published row. The library exposes historical bytes
+within the current and historical visibility scopes. Packs are reference data
+and confer no tool, credential, or egress authority.
+
+When a native session is resumed, the preview and Delivery gates also check the prior
+Run snapshots associated with that session through a launched Run's resume
+target, parked session, or reported outcome. An interleaved launch on the same
+thread belongs to the session it requested or reported. Every autonomous
+resource exposed by those Deliveries must still be authorized by the current
+Delivery. Withdrawal, removal, an unavailable previously delivered Data Pack,
+or egress refusal blocks native resume with 409. A historical explicit
+selection is rechecked against the original message, its author’s effective
+binding and package hash in the current scope. It need not be selected again.
+When explicit and autonomous use share a package, the snapshot records both
+sources and Delivery sends the Skill once.
+After the Delivery transaction rolls back, Run preparation retires the
+rejected session using the normal Host thread path. The next turn starts
+fresh. An unrelated current pointer is preserved. A published update
+to the same authorized resource can continue the session; Data Packs with a
+changed digest send full content again.
+
+Both Gateway gates re-resolve each item under `FOR SHARE` of the AgentVersion
+and the package advisory locks (taken in package id order, as selections do),
+compare text, version and files, and refuse a change with 409 `Role system
+resource changed after planning`. Both kinds are withheld from an isolated
+cross-Project use, like the Agent's own instruction.
+Evidence: `roleSystemResourcesDb.test.ts` (Delivery without binding, forged
+pack and Skill bytes, provenance change between plan and Delivery, other/no
+Role, unseeded Skill and unknown pack; a resumed session's held version, a new
+pack release and a broken pack each recorded per Run; the Role Skill beside four
+selections; plugin disable, unbind, Room removal and a Run outside its Project
+in acquisition, preview and both gates), `roleSystemResources.test.ts` (pack
+hashes, allowlists, Role/resource agreement across the catalog, declaration
+limits, the Skill and Role evidence rules).

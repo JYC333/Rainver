@@ -1,3 +1,4 @@
+import { excerptHead } from "../../text.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
@@ -51,10 +52,10 @@ export async function materializeExternalDiscovery(
           content_hash,excerpt,content_state,retention_policy,metadata_json,created_at,updated_at)
        VALUES ($1,$2,$3,$4,'private','summary',NULL,'external_url',$5,$6,$6,$7,$8,$9,$10,$10,
                $11,$12,'metadata_only','summary_only',$13::jsonb,$10,$10)`,
-      [id, input.spaceId, input.projectId, input.userId, sample.title.trim().slice(0, 1024), uri,
-        new URL(uri).hostname, sample.author ?? null, validDate(sample.occurred_at), now,
+      [id, input.spaceId, input.projectId, input.userId, excerptHead(sample.title.trim(), 1024), uri,
+        new URL(uri).hostname, sample.author == null ? null : excerptHead(sample.author, 512), validDate(sample.occurred_at), now,
         createHash("sha256").update(`${uri}\n${sample.title}`).digest("hex"),
-        sample.excerpt?.slice(0, 2048) ?? null, JSON.stringify(metadata)],
+        sample.excerpt == null ? null : excerptHead(sample.excerpt, 2048), JSON.stringify(metadata)],
     );
     ids.push(id);
   }

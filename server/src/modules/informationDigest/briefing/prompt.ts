@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { BRIEFING_PROTOCOL_VERSION, type BriefingCoverage, type BriefingDeltaClass } from "@rainver/protocol";
 import { BRIEFING_LIMITS, type BriefingCandidate, type BriefingContextEntry } from "./contract.js";
 
@@ -14,14 +15,14 @@ const DELTA_WORDS: Record<BriefingDeltaClass, string> = {
 export function clip(text: string | null | undefined, max: number): string | null {
   if (!text) return null;
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  return flat.length > max ? `${excerptHead(flat, max - 1)}…` : flat;
 }
 
 /** Detail levels a block can be rendered at; the manifest picks the richest that fits the budget. */
 export const BLOCK_LEVELS = [
-  { title: 300, lenses: 4, lensLabel: 80, signals: 3, signalChars: BRIEFING_LIMITS.signalChars, summary: BRIEFING_LIMITS.summaryChars, excerpt: BRIEFING_LIMITS.excerptChars },
-  { title: 200, lenses: 2, lensLabel: 60, signals: 2, signalChars: 160, summary: 300, excerpt: 0 },
-  { title: 160, lenses: 1, lensLabel: 40, signals: 1, signalChars: 120, summary: 160, excerpt: 0 },
+  { title: 300, originalChars: 6000, lenses: 4, lensLabel: 80, signals: 3, signalChars: BRIEFING_LIMITS.signalChars, summary: BRIEFING_LIMITS.summaryChars, excerpt: BRIEFING_LIMITS.excerptChars },
+  { title: 200, originalChars: 3000, lenses: 2, lensLabel: 60, signals: 2, signalChars: 160, summary: 300, excerpt: 0 },
+  { title: 160, originalChars: 1500, lenses: 1, lensLabel: 40, signals: 1, signalChars: 120, summary: 160, excerpt: 0 },
 ] as const;
 
 /** The text one input contributes, from its lead item and every kept signal of its family. */
@@ -38,7 +39,7 @@ export function renderBlock(
     `  provenance: ${input.unverified ? "agent-provided, NOT independently verified" : "collected from the source"}`,
     `  why the scope tracks it: ${input.lenses.slice(0, limits.lenses).map((lens) => `${lens.kind} "${clip(lens.label, limits.lensLabel)}"`).join("; ") || "(none)"}`,
     ...input.signals.slice(0, limits.signals).map((signal) => `  existing judgment: ${clip(signal, limits.signalChars)}`),
-    ...(c.original ? [`  original snapshot: ${c.original.snapshot_id}; artifact: ${c.original.artifact_id}; hash: ${c.original.content_hash}; URL: ${c.original.uri}`, `  retained original (bounded excerpt): ${c.original.text.slice(0, [6000,3000,1500][level]!)}`] : []),
+    ...(c.original ? [`  original snapshot: ${c.original.snapshot_id}; artifact: ${c.original.artifact_id}; hash: ${c.original.content_hash}; URL: ${c.original.uri}`, `  retained original (bounded excerpt): ${excerptHead(c.original.text, limits.originalChars)}`] : []),
     ...(c.summary && limits.summary > 0 ? [`  summary: ${clip(c.summary, limits.summary)}`] : []),
     ...(c.excerpt && limits.excerpt > 0 ? [`  excerpt: ${clip(c.excerpt, limits.excerpt)}`] : []),
   ].join("\n");

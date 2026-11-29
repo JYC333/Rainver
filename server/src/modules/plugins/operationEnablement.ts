@@ -16,6 +16,7 @@ export async function operationPluginEnabled(db: Queryable, id: string, space: s
  * runtime package's (cached identity, never a cached DB answer).
  */
 async function packageEnabledNow(db: Queryable, id: string, space: string, user: string, config?: ServerConfig): Promise<boolean> {
+  if (!config) return false;
   const descriptor = getOfficialPlugin(id, config);
   if (!descriptor || !(await pluginServiceFor(config).isEnabled(db, id, space, user)).enabled) return false;
   const row = (await db.query<{
@@ -25,7 +26,7 @@ async function packageEnabledNow(db: Queryable, id: string, space: string, user:
   }>('SELECT installed_version,lifecycle_state,manifest_json FROM plugin_installs WHERE plugin_id=$1', [id])).rows[0];
   if (row?.installed_version !== descriptor.version || row.lifecycle_state !== 'installed') return false;
   const runtime = operationPackageFacts(config, id);
-  return !runtime || row.manifest_json?.operation_api === 1 && row.manifest_json.operation_contract === runtime.identity;
+  return !!runtime && row.manifest_json?.operation_api === 1 && row.manifest_json.operation_contract === runtime.identity;
 }
 export function dependencyIds(id: string, config?: ServerConfig): string[] {
   const map = new Map(operationPackages(config).map(p => [p.id, p]));

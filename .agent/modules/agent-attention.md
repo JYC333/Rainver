@@ -312,15 +312,39 @@ cross-Space embedded Run detail surface.
 built-in module at `/agent-work`, inside RequireAuth. The Global Rail and Home
 link there without a Space prefix. Mobile navigation also links to it and reuses the personal attention badge. Filters
 (scope, source Space, Project id, group, current/history and history start date)
-are local state; they never change URL active Space. Selection, expanded members
-and list scroll position belong to this page, with no automatic selection.
+are local state; they never change URL active Space. The browser remembers the last conversation opened in Agent Work for each account.
+On entry, the page looks it up by its source Space and identity, even if it is
+outside the current list window. It opens only if the current item still allows
+conversation access. Explicit row selection or filter changes take precedence over
+a pending restore. Expanded members and list scroll position remain page-local.
 
 The page is built from the shared UI primitives other modules use (the Tasks/Runs
 page header, `Select`, `Input`, `DatePicker`, `Label`, `Badge`, `EmptyState`,
 `Skeleton`), not module-local controls; copy stays in the `agent_work` i18n
-namespace. Freshness is a status badge beside the delivery controls. In the detail
-pane, work with an authorized reply conversation gives the available height to
-that conversation. It has no duplicate member (Run) list or execution-ID rows:
+namespace. The page header is one compact row: title, `as_of`, the freshness
+(and refused-delivery) status badge, a Notifications menu and the page's only
+Refresh. Delivery controls (sound, desktop alerts, tab coordination) sit in that
+anchored Notifications popover with separate checkboxes. It opens over the list,
+so it does not change the list position. Freshness and the pending-sound notice
+stay visible while it is closed. Icon-only header controls on phones carry names
+and tooltips. Filters live in a collapsible panel at the top of the list column, closed by
+default at every width, with an active-filter count (scope,
+Space, Project, group, history and its start date, with readable text for the
+number) and a scope/window summary when closed. The history start date uses the
+shared `DatePicker` with its opt-in `portal` calendar, so the list column cannot clip it. Filtering semantics are unchanged. The list
+renders groups that have work (complete server count above zero or loaded items)
+in server display order; empty groups collapse into one muted line, and a group
+filter shows only that group. Refresh rereads the list and, when a detail is
+open, retries its item and nested content reads; the detail has no second
+refresh control. In the detail pane, work with an authorized reply conversation
+gives the available height to that conversation. The desktop detail header is
+one row measured by its own width: from 640px it keeps labelled Back, title, the
+first navigation link (Open full conversation, else Task/Proposal) and Mark
+unread, with further links in a named More actions menu; a narrower two-column
+pane shows Back and Mark unread as named icons with tooltips and moves every link
+into that menu so the title keeps its width. The menu scrolls within the
+available viewport height. Recipient and write-authority notes sit directly above the
+transcript. It has no duplicate member (Run) list or execution-ID rows:
 the shared conversation owns turns, history and execution controls. Work without
 an authorized conversation retains the separately scrolling member list and
 expandable execution details in the remaining height.
@@ -348,8 +372,11 @@ requires Load more again. This is expected window behavior, not loss of server
 work or a change to global reminder eligibility. A shorter server collection can shrink it. Offline events and failed
 list reads retain the mounted detail, composer draft and focus with an explicit
 stale/error label. A denied list read removes that detail and clears selection;
-recovered access requires another explicit open. Its own denied reads also remove
-protected content. Online recovery rereads the list without
+recovered access requires another explicit open. Its own denied (403/404) reads,
+on open or after content loaded, also remove protected content: the item,
+loaded child pages, expanded Runs and header actions; the header shows the
+generic Work detail title, never the list snapshot's title, and keeps it through
+later offline or server failures until an authorized item read succeeds. Online recovery rereads the list without
 reopening the detail or confirming a new source revision. Empty, denied, failed and offline states have distinct copy.
 Run summaries now include optional bounded Agent display name (full access only),
 immutable Run runtime key and start time. Older payloads without these fields
@@ -358,8 +385,18 @@ never work classification; `formatWorkDuration` uses the existing locale-aware
 number formatter for seconds, minutes or hours, with at most one fractional
 digit for minutes/hours. A truncated member window labels duration as partial,
 and unknown times/runtime are labelled as unreported.
-Projects are currently filtered and labelled by their exact id, not a fetched
-Project title. Space names reuse the user's already loaded membership list.
+Project filters use the exact id. List rows use the Project name when the
+viewer can read the Project and a generic label otherwise. Space names reuse
+the user's loaded membership list. A compact activity line identifies running
+and waiting Agents from the loaded Runs, excluding superseded retries. Each
+status shows up to one name and a count for any other Agents in that status.
+Participation history and resource reasons remain available in detail.
+Delegated results remain visible in execution history. The owning Run supplies
+the unread result and completion alert after its delegation results settle and
+its own conversation reply is delivered. In a Room, any open handoff or pending
+completion Job in the same user's turn delays completion. When a handoff creates
+a continuation, the last continuation's reply owns completion for that turn.
+An open request for a human decision can still appear while the turn is running.
 
 `WorkDetail` reauthorizes the typed identity on open/refresh and pages child
 members with the server cursor. Reasons, Proposal links and the Task-merge
@@ -426,14 +463,38 @@ Arrow keys move list focus; native Enter opens the focused item; R focuses the
 reply editor, U marks the open work unread, and Escape returns. Inputs, textareas,
 selects, popup triggers (`aria-haspopup`) and editable content retain their keys. Page shortcuts ignore already
 handled events, targets outside the page DOM (including React portals), and
-dialog/menu/listbox/option/menuitem ancestors. At narrow widths the mounted list
-is hidden while detail is open; Back preserves filters and scroll. All new copy
+dialog/menu/listbox/option/menuitem ancestors. Below `md` (`useNarrowViewport`,
+`(width < 48rem)`, the exact complement of Tailwind's `md`, so JS and CSS switch
+at the same width) the mounted list is hidden while detail is open. Opening there
+moves focus to the detail's Back control, and Escape also returns when focus has
+fallen to the document body. Back preserves filters and the list scroll; on every
+layout focus returns to the opened work's row, found again by work key after
+refreshes, else to the first row or the Filters toggle. Resizing across `md` or
+the 640px detail width can remove or hide the focused control (`useFocusHandoff`):
+focus moves to the same action in the new layout, else More actions or Back. A
+link's menu item and its inline button share one action name, so a focused menu
+item widened past 640px focuses the same inline link (a single link leaves no menu); a
+list row or page-header control hidden by the phone layout hands focus to Back.
+Focus on controls that survive the switch, such as the composer, is not moved. An open phone detail reuses `useMobileConversation`: Shell chrome yields,
+the visual viewport and keyboard inset size the page, and Shell keeps owning the
+safe areas. Its single header keeps Back, title and a named More actions menu
+(Refresh, Mark unread, conversation/Task/Proposal links); recipient and
+authority feedback remain visible above the borderless transcript. The detail
+content insets only those notes, so the transcript and composer span the full
+width and reach the bottom edge. The U
+shortcut needs the desktop Mark unread button, which stays in the header row at
+every desktop width. All new copy
 uses existing en/zh-CN resources and date/number formatters.
 
 Web tests: `AgentWorkPage.test.tsx`, `SharedConversation.test.tsx` and
 `agentAttentionApi.test.ts` under `apps/web/src/modules/agent_work/`, plus
 `apps/web/src/__tests__/navigation.test.ts`. Browser/theme/real-host acceptance is
-separate from these deterministic tests. The capacity limitation and standalone RunDetailPage scope limits above also
+separate from these deterministic tests; the Agent Work cases in
+`apps/web/src/__tests__/conversation-layout.browser.mjs` cover phone/desktop
+layout, the `md` edge and resizing across it, keyboard focus handoff and return
+with list scroll, focus handoff across `md` and the 640px header in both
+directions, Since selection and Escape returning focus to the Since trigger, the Since calendar at phone, short and narrow-column sizes,
+the crowded detail header and the localized tab bar. The capacity limitation and standalone RunDetailPage scope limits above also
 apply to this workbench.
 
 
@@ -513,7 +574,7 @@ It replays already loaded child pages with fresh cursors, retaining the prior
 window until the complete refresh succeeds. Unchanged item/child data keeps its
 object references, so unrelated invalidations do not reread WorkConversation or
 WorkRun content or remove focused children. Changed work still refreshes.
-An explicit detail refresh also retries nested content reads when its summary is
+An explicit (page) refresh also retries nested content reads when its summary is
 unchanged, and a successful Run read clears the earlier transient read error.
 ConversationSurface and ChatPanel report displayed messages through optional
 `useAttentionViewing`; outside the provider it is inert. Displayed/read state and

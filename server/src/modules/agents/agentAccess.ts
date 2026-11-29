@@ -72,6 +72,16 @@ export async function canConfigureAssistant(
   return row.created_by_user_id !== null && row.created_by_user_id === identity.userId;
 }
 
+/** Resource-only configuration of a managed Assistant follows its existing settings owner. */
+export async function canConfigureAgentResources(db: Queryable, identity: SpaceUserIdentity, agentId: string): Promise<boolean> {
+  const row = (await db.query<{ project_id: string | null; agent_kind: string }>(
+    "SELECT project_id,agent_kind FROM agents WHERE id=$1 AND space_id=$2",
+    [agentId, identity.spaceId],
+  )).rows[0];
+  if (row?.agent_kind === "system_assistant") return canConfigureAssistant(db, identity, { projectId: row.project_id });
+  return !!row && canChangeAgent(db, identity, agentId);
+}
+
 /** The one gate on every Agent mutation; refuses as "not found". */
 export async function assertAgentOwner(
   db: Queryable,

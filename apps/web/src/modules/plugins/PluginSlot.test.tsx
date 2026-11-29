@@ -9,7 +9,8 @@ import type { PluginSlotContext } from './slotTypes';
 import { pluginsApi, projectsApi, queryPluginOperation, callPluginOperation } from '../../api/client';
 const captured = vi.hoisted(() => ({
   context: null as PluginSlotContext | null,
-  fail: false
+  fail: false,
+  declareGmail: false
 }));
 vi.mock('../../contexts/SpaceContext', () => ({
   useSpace: () => ({
@@ -38,6 +39,9 @@ vi.mock('./manifestCatalog', async () => {
   };
   const bundle = {
     manifest: probeManifest,
+    get projectLayout() {
+      return captured.declareGmail ? { overview: 'records', gmailUpdates: { entry: 'records', detailParam: 'record' } } : undefined;
+    },
     load: async () => ({
       default: {
         records: component
@@ -50,6 +54,8 @@ vi.mock('./manifestCatalog', async () => {
     manifestModules: []
   };
 });
+// Use a visible panel so empty digest data cannot hide incorrect placement.
+vi.mock('../sources/gmail/ProjectGmailUpdates', () => ({ ProjectGmailUpdates: () => <div>Application mail digest</div> }));
 // The assistant setup card is the host's own and tested beside it.
 vi.mock('./PluginAgentSetup', () => ({ PluginAgentSetup: () => null }))
 vi.mock('../../api/client', async () => ({
@@ -66,11 +72,11 @@ vi.mock('../../api/client', async () => ({
   queryPluginOperation: vi.fn(),
   callPluginOperation: vi.fn()
 }));
-function Harness() {
+function Harness({ withFallback, overview }: { withFallback: boolean; overview?: boolean }) {
   const navigate = useNavigate();
-  return <><button onClick={() => navigate('/spaces/space/projects/other')}>Change Project</button><Routes><Route path="/spaces/:spaceId/projects/:projectId" element={<PluginSlot pluginId="operation_probe" entryId="records" />} /></Routes></>;
+  return <><button onClick={() => navigate('/spaces/space/projects/other')}>Change Project</button><Routes><Route path="/spaces/:spaceId/projects/:projectId" element={<PluginSlot pluginId="operation_probe" entryId="records" placement={overview ? 'project.overview.card' : undefined} fallback={withFallback ? <div>Project Pulse</div> : undefined} />} /></Routes></>;
 }
-const mount = () => render(<StrictMode><MemoryRouter initialEntries={['/spaces/space/projects/project']}><Harness /></MemoryRouter></StrictMode>);
+const mount = (withFallback = false, search = '', overview = false) => render(<StrictMode><MemoryRouter initialEntries={['/spaces/space/projects/project' + search]}><Harness withFallback={withFallback} overview={overview} /></MemoryRouter></StrictMode>);
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(projectsApi.streamUpdates).mockResolvedValue(undefined);
@@ -80,6 +86,7 @@ beforeEach(() => {
   } as never);
   captured.context = null;
   captured.fail = false;
+  captured.declareGmail = false;
   vi.mocked(pluginsApi.list).mockResolvedValue({
     items: [{
       descriptor: {
@@ -203,13 +210,18 @@ it('fails closed on a bundled/server descriptor mismatch', async () => {
   await screen.findByText('The module could not be loaded.');
   expect(screen.queryByText('Bundled records')).toBeNull();
 });
-it('uses the existing error boundary with a generic plugin fallback', async () => {
+it('shows the core surface when a plugin view throws and restores the view on retry', async () => {
   captured.fail = true;
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
-    mount();
+    mount(true);
     await screen.findByText('The module could not be loaded.');
     expect(screen.queryByText('private exception detail')).toBeNull();
+    expect(screen.getByText('Project Pulse')).toBeVisible();
+    captured.fail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('Bundled records');
+    expect(screen.queryByText('Project Pulse')).toBeNull();
   } finally {
     log.mockRestore();
   }
@@ -258,4 +270,25 @@ it('uses existing module translations with authored-title fallback', async () =>
   await act(() => i18n.changeLanguage('en'));
   expect(screen.getByRole('region', {name:'Records'})).toBeTruthy();
   expect(i18n.t('modules.plugin.untranslated.entry', {defaultValue:'Authored title'})).toBe('Authored title');
+});
+
+it('mounts declared Gmail placement on the application list and removes it on disable', async () => {
+  captured.declareGmail = true;
+  mount();
+  expect(await screen.findByText('Application mail digest')).toBeVisible();
+  vi.mocked(pluginsApi.list).mockResolvedValue({ items: [] } as never);
+  act(() => window.dispatchEvent(new Event('focus')));
+  await screen.findByText('This module is disabled or you no longer have access.');
+  expect(screen.queryByText('Application mail digest')).toBeNull();
+});
+
+it.each([
+  { declaration: true, search: '?record=application', overview: false },
+  { declaration: true, search: '', overview: true },
+  { declaration: false, search: '', overview: false },
+])('withholds Gmail outside the declared Project list (%j)', async ({ declaration, search, overview }) => {
+  captured.declareGmail = declaration;
+  mount(false, search, overview);
+  await screen.findByText('Bundled records');
+  expect(screen.queryByText('Application mail digest')).toBeNull();
 });

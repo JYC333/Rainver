@@ -27,6 +27,7 @@ const SOURCE_COLORS: Record<ActivitySourceType, string> = {
   external_chat: 'secondary',
   run_event: 'muted',
   system_event: 'muted',
+  operational_alert: 'muted',
   project_folder_event: 'muted',
   external_source: 'secondary',
   source: 'secondary',
@@ -114,6 +115,10 @@ function briefingChangesPath(record: ActivityInboxRecord): string | null {
   }
   // A Gmail monitor reminder: no subject or Project on it; the owner's Gmail page re-reads what matched.
   if (kind === 'gmail_monitor_matches') return '/sources/access'
+  if (kind === 'project_daily_digest') {
+    const projectId = stringValue(metadata?.project_id)
+    return projectId ? `/projects/${encodeURIComponent(projectId)}/sources?tab=overview` : null
+  }
   if (kind !== 'briefing_changes') return null
   const projectId = stringValue(metadata?.project_id)
   return projectId ? `/projects/${encodeURIComponent(projectId)}/sources?tab=digest` : '/library/reading'
@@ -300,7 +305,8 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
         const projectCollection = projectSourceCollectionPointer(r)
         const persona = agentPersonaPointer(r)
         const briefingChanges = briefingChangesPath(r)
-        const targetPath = briefingChanges ?? (briefing
+        const operationalAlert = r.source_type === 'operational_alert' && r.target_path !== undefined
+        const targetPath = (operationalAlert ? r.target_path : null) ?? briefingChanges ?? (briefing
           ? `/library/digests/${briefing.connectionId}/${briefing.date}`
           : recommendation
             ? `/sources?view=pending&connection_id=${encodeURIComponent(recommendation.connectionId)}`
@@ -364,7 +370,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                   >
                     <Link to={targetPath}>
                       {briefing && <Newspaper className="size-3.5 mr-1" />}
-                      {briefingChanges ? t('activity_ui.queue.open_reading') : briefing ? t('activity_ui.queue.open_digest') : recommendation ? t('activity_ui.queue.review_source') : projectCollection ? t('activity_ui.queue.open_sources') : persona ? t('activity_ui.queue.review_persona') : t('activity_ui.queue.generate_proposals')}
+                      {briefingChanges ? t('activity_ui.queue.open_reading') : briefing ? t('activity_ui.queue.open_digest') : recommendation ? t('activity_ui.queue.review_source') : projectCollection ? t('activity_ui.queue.open_sources') : persona ? t('activity_ui.queue.review_persona') : operationalAlert ? t(r.target_path ? 'activity_ui.queue.open_destination' : 'activity_ui.queue.open_alert') : t('activity_ui.queue.generate_proposals')}
                     </Link>
                   </Button>
                   <Button

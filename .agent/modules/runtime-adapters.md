@@ -44,7 +44,9 @@ Beside these builtins, each ACP registry agent an instance admin enables in
 `modules/acpAgents` is published as a dynamic adapter `acp_<id>`
 (`runtimeAdapters/dynamicSpecs.ts`): implemented, ACP, `remote_host_only`, and
 `credential_mode: cli_profile`, so it is a selectable runtime with Host-native
-login only.
+login only. The ACP Agent list loads installation hosts for enabled adapters
+in one query and excludes revoked hosts. Only nonempty installation arrays
+count. Disabling an adapter uses the same check for remaining installations.
 
 Antigravity (`acp_antigravity_acp`) uses the official Google CLI’s `agy acp`
 entrypoint over ACP v1. Its install/update catalog comes from Google’s CLI
@@ -85,9 +87,12 @@ Registry Agent packages retain their explicit installation lifecycle.
 Negotiated identity is bounded to name, version, wire version and supported
 capabilities; raw vendor account metadata is not persisted. Completion/usage
 metadata records the actual wrapper version and native CLI version separately
-from the selected installation. Model attribution prefers reported per-model
+from the selected installation. Reported per-model rows can be recorded even
+when the wrapper omits aggregate token usage. Model attribution prefers reported per-model
 `_meta.quota.model_usage` rows, then reported actual model identity and a
-concrete selection. `default` remains unknown, never a model name. Claude model
+concrete selection. When a Run mixes named and unattributed usage across prompts, it keeps a
+separate unknown-model bucket. A wholly unattributed Run keeps its aggregate.
+`default` remains unknown, never a model name. Claude model
 IDs retain release suffixes; a changed suffix is a distinct ledger model.
 Codex quota input is already uncached and must not be reduced a second time.
 Claude subagent model rows need not sum to parent prompt usage.
@@ -167,7 +172,7 @@ A resumed session that may not change models now (a full context,
 choice the requested alias names — the adapter resolved that alias to it on an
 earlier turn — is resumed as it is, attributed to that value, instead of being
 held for a handoff every turn; an alias that names no or several advertised
-choices is still held (ADR 0037 §12).
+choices is still held (ADR 0034 §4).
 Rainver's `initialize` opts into boolean session options, so an adapter may
 advertise a toggle (Codex `fast-mode`, Claude `fast`) as `type: "boolean"`;
 the controller then sets it as `{ type: "boolean", value }`, the protocol's
@@ -218,6 +223,14 @@ drains; a late error cannot overwrite a completed prompt. Failed adapter results
 also carry `runtime_target` (Host, runtime, exact installation and backend mode)
 into the Run/attempt error evidence, with no native session id or credential.
 Failure evidence and optional measurements use the shared protocol schemas.
+
+Before ACP starts, an isolated Claude subscription launch can finish with a
+typed Host login failure. A rejected login maps to `runtime_auth_required`
+for the selected installation. A temporary renewal failure maps to
+`adapter_runtime_error` and the same bounded retry policy as other transient
+failures. Neither result discards the saved native session. The
+[Host login lifecycle](hosts.md#login-state-one-per-host--installation) owns
+renewal and supplies the diagnostic outcome without vendor output.
 
 `packages/host-daemon/test/acpConformance.test.ts` launches the actual resolved
 Codex and Claude ACP packages with isolated HOME/config roots and fake native
@@ -309,6 +322,13 @@ the prompt ends without a standard result. Timed-out turns retain measured
 counts. A killed process or lost controller with no recoverable receipt still
 has unknown usage. Context occupancy measures the session size at a point in time.
 Unreported model calls remain unknown, including vendor helper/title calls.
+Cursor CLI 2026.11.22's ACP prompt implementation returns a stop reason
+without turn usage. The same release can emit optional usage in CLI print
+mode, a separate execution entry point. Cursor SDK also exposes per-turn
+usage for SDK-owned runs. Cursor keeps its ACP Room execution path and
+reports unknown usage when the turn carries no token counts. Per-Run usage must
+come from that same execution. The subscription meter is a billing-cycle
+observation for display and refresh.
 A spec's `usage.prompt_cache_ttl_seconds` remains a preflight notice only.
 The accepted Gateway plan's numeric allocation estimate is diagnostic; vendor
 transcripts are never read to guess missing measurements. History is not
@@ -333,6 +353,14 @@ the legacy `stall_timeout_seconds` option) produces one neutral waiting notice
 per Run. It never terminates execution, reports failure, or invalidates a stored
 session. Both stdout and stderr count as output; queued processes do not trigger
 this notice. The observation timer is cleared on completion or failure.
+
+Cursor can acknowledge the end of the turn and keep its ACP process running
+after stdin closes. The control plane sends EOF for that specific launch. If
+the process remains alive for five seconds after EOF, the Host reuses its
+ordinary process-group termination and completion flow. The Run keeps its
+completed ACP result when the Host confirms this cleanup and delivers its
+outputs successfully. An active prompt continues under the normal Run policy.
+
 Run tools use the private Host bridge and the existing authenticated Host
 WebSocket. On file-bridge platforms, the Host adds only the current launch's
 directory to negotiated ACP `additionalDirectories`, including on resume.
@@ -457,10 +485,10 @@ commits. A step that must stop on it registers a commit guard
 (`stopAtCommitOnModelFallback` over `guardTransactionCommit`, `db/tx.ts`): a
 synchronous check of the note immediately before its `COMMIT` is issued, so a
 report received while the step waits on SQL after its check rolls it back; what
-committed first stays (ADR 0037 §11). A missing model, an
+committed first stays (ADR 0034 §4). A missing model, an
 echo, a `config_option_update`, an alias answered by its concrete id, a dated
 id or a usage row naming another model is never a fallback. A consumer decides
-what a report means: a Gmail application-update round stops on one (ADR 0037);
+what a report means: a Gmail application-update round stops on one (ADR 0034 §4);
 an ordinary conversation only shows the notice (`runtime_notice`). The adapter
 does not stop the CLI on a report.
 

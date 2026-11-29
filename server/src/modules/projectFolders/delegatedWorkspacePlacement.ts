@@ -54,14 +54,19 @@ export async function delegatedWorkspacePlacement(tx:Queryable,run:RunRecord,inp
  if(!w||w.state!=='ready'||w.newer||w.generation!==parent.generation)return blocked('parent_unavailable');
  // Recovery never authorizes another resource as an implicit fallback.
  if(['reclaimed','reclaiming','blocked','missing'].includes(w.retention_state)||w.worktree==='false'||w.cleanup_state==='running')return blocked('parent_recovery_required');
- // A completed serial child advances the shared batch, not the coordinator's
- // old Run checkpoint. Continue that exact saved version on the next writer;
- // an arbitrary head move or another batch is never adoption evidence.
- if(w.head_commit!==parent.checkpoint_commit){
-  const continued=!read&&w.head_commit&&(await tx.query(`SELECT 1 FROM execution_workspace_runs b JOIN workspace_change_sets c ON c.id=b.change_set_id AND c.space_id=b.space_id
-    WHERE b.workspace_id=$1 AND b.change_set_id=$2 AND b.checkpoint_state='saved' AND b.checkpoint_commit=$3 AND c.state='open' LIMIT 1`,[w.id,parent.change_set_id,w.head_commit])).rowCount;
+ // A completed serial child can advance the same open batch. Only a
+ // proven saved writer checkpoint may replace the coordinator's old basis.
+ const moved=w.head_commit!==parent.checkpoint_commit;
+ const commit=w.head_commit;
+ if(moved){
+  const continued=commit&&(await tx.query(`SELECT 1 FROM execution_workspace_runs b JOIN workspace_change_sets c ON c.id=b.change_set_id AND c.space_id=b.space_id
+    JOIN runs writer ON writer.id=b.run_id AND writer.space_id=b.space_id
+    WHERE b.workspace_id=$1 AND b.change_set_id=$2 AND b.checkpoint_state='saved' AND b.checkpoint_commit=$3 AND c.state='open'
+      AND (NOT $4::boolean OR (c.source_commit=$3 AND b.access_mode='write' AND writer.delegation_id IS NOT NULL
+        AND writer.parent_run_id=$5 AND writer.status='succeeded')) LIMIT 1`,[w.id,parent.change_set_id,commit,read,run.parent_run_id])).rowCount;
   if(!continued)return blocked('parent_checkpoint_moved');
  }
+ const basis=commit??parent.checkpoint_commit;
  // Recovery and a publication in progress are not independent concurrency.
  // Keep the same resource responsibility instead of forking around a fault.
  const recovery=(await tx.query(`SELECT 1 FROM execution_workspace_runs b WHERE b.workspace_id=$1 AND b.run_id<>$2
@@ -69,12 +74,12 @@ export async function delegatedWorkspacePlacement(tx:Queryable,run:RunRecord,inp
       AND EXISTS(SELECT 1 FROM runs r WHERE r.id=b.run_id AND r.space_id=b.space_id AND ${workspaceCheckpointRunSettledSql('r')}))
    UNION ALL SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=$1 AND (c.state IN ('ready','integrating','blocked') OR c.state='open' AND c.verification_json->'native_progress'->>'status' IN ('pending','prepared','conflict','target_moved'))
    UNION ALL SELECT 1 FROM task_merges m WHERE m.workspace_id=$1 AND m.status IN ('queued','rebasing','resolving','verifying','waiting_local_changes') LIMIT 1`,[w.id,run.id])).rowCount;
- if(recovery&&!read)return blocked('parent_recovery_required');
+ if(recovery&&(!read||moved))return blocked('parent_recovery_required');
  // A fork is justified by current concurrency, never by an unresolved older
  // resource. This shares the conversation admission lock with other children;
  // the existing cleanup owner must settle before a new temporary tree is owed.
  const fork=async():Promise<DelegatedPlacement|null>=>{
-  const slot=await delegatedWorkspaceSlot(tx,run,w,parent.checkpoint_commit!);
+  const slot=await delegatedWorkspaceSlot(tx,run,w,read?basis:parent.checkpoint_commit!);
   return slot?{mode:'slot',workspace:slot}:null;
  };
  // Actual concurrent users can require isolation. A parked coordinator counts
@@ -90,7 +95,7 @@ export async function delegatedWorkspacePlacement(tx:Queryable,run:RunRecord,inp
  // excluded by the binding checks above and are fenced again by the Host.
  if(read){
   const capable=input.host.kind==='remote'&&input.host.capabilities_json?.execution_workspaces?.shared_review===1&&input.host.capabilities_json?.workspace_read_only?.supported===true;
-  return capable?{mode:'review',workspace:w,commit:parent.checkpoint_commit}:fork();
+  return capable?{mode:'review',workspace:w,commit:basis}:fork();
  }
  // Pending reviews have no execution_workspace_runs binding. Include their
  // lease claim before admitting a writer, including reviews not yet launched.

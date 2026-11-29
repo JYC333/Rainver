@@ -54,7 +54,7 @@ describe('Skill library', () => {
       const builtin = { ...pkg, status: 'reviewed', version: '1.0.0', source: { source_type: 'builtin', metadata_json: {} } } as SkillPackage
       vi.mocked(skillsApi.getSkillPackage).mockResolvedValue(builtin)
       vi.mocked(skillsApi.createSkillBindingProposal).mockResolvedValue({ id: 'binding-proposal' } as never)
-      render(<SkillPackagePanel spaceId="space-1" packageId={pkg.id} onChanged={() => {}} />)
+      render(<SkillPackagePanel onVersion={() => {}} spaceId="space-1" packageId={pkg.id} onChanged={() => {}} />)
       expect(await screen.findByText(label)).toBeVisible()
       expect(screen.queryByRole('button', { name: review })).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: importLabel })).not.toBeInTheDocument()
@@ -68,6 +68,16 @@ describe('Skill library', () => {
       expect(skillsApi.previewSkillImport).not.toHaveBeenCalled()
       expect(skillsApi.importSkill).not.toHaveBeenCalled()
     } finally { await act(async () => { await i18n.changeLanguage('en') }) }
+  })
+
+  it('explains a Role-internal built-in Skill and offers no scope or enable control', async () => {
+    const roleInternal = { ...pkg, status: 'reviewed', version: '1.1.0', role_internal: true, source: { source_type: 'builtin', metadata_json: {} } } as SkillPackage
+    vi.mocked(skillsApi.getSkillPackage).mockResolvedValue(roleInternal)
+    render(<SkillPackagePanel onVersion={() => {}} spaceId="space-1" packageId={pkg.id} onChanged={() => {}} />)
+    expect(await screen.findByText(/Assistants of that Role use it automatically/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Request enablement' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('combobox', { name: 'Usage scope' })).not.toBeInTheDocument()
+    expect(skillsApi.createSkillBindingProposal).not.toHaveBeenCalled()
   })
   it('has one useful empty state and separates import controls from the library', async () => {
     render(<SkillsPage />)

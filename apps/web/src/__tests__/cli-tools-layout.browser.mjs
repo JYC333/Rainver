@@ -76,7 +76,7 @@ async function mockApi(page, counts, hostList = hosts) {
 }
 
 let server, browser, sseServer
-let baseUrl = process.env.LAYOUT_BASE_URL
+let baseUrl
 before(async () => {
   await mkdir(shots, { recursive: true })
   sseServer = createServer((request, response) => {
@@ -87,10 +87,9 @@ before(async () => {
   })
   await new Promise(resolve => sseServer.listen(0, '127.0.0.1', resolve))
   sse = `http://127.0.0.1:${sseServer.address().port}`
-  if (!baseUrl) {
-    server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0, proxy: { '^/api/v1/hosts/[^/]+/ordinary-tools/lark_cli/account/session/stream': sse } } })
-    baseUrl = `http://127.0.0.1:${server.httpServer.address().port}`
-  }
+  // Always use the local preview so login requests reach the synthetic SSE proxy.
+  server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0, proxy: { '^/api/v1/hosts/[^/]+/ordinary-tools/lark_cli/account/session/stream': sse } } })
+  baseUrl = `http://127.0.0.1:${server.httpServer.address().port}`
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE })
 })
 after(async () => {

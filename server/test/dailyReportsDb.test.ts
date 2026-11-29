@@ -170,6 +170,7 @@ describe("daily capture report persistence", () => {
       memory_candidates: [
         low("Too uncertain"),
         low("Also too uncertain"),
+        { title: "Mixed sources", content: "Mixed sources", memory_type: "preference", confidence: 0.99, source_activity_ids: [capture, randomUUID()] },
         { title: "Confident", content: "Confident", memory_type: "preference", confidence: 0.95, source_activity_ids: [capture] },
         { title: "Over the cap", content: "Over", memory_type: "preference", confidence: 0.9, source_activity_ids: [capture] },
       ],

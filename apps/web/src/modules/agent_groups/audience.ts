@@ -49,7 +49,7 @@ export function roomVisibilityLabel(
 /**
  * Who actually reads one conversation. Usually its Room's audience; a
  * conversation frozen when someone joined without its history
- * ([ADR 0038](../../../../.agent/decisions/0038-conversation-audience-on-room-join.md))
+ * ([ADR 0018](../../../../.agent/decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join))
  * names its own, narrower audience and says why.
  */
 export function conversationAudienceLabel(

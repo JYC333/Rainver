@@ -1,4 +1,4 @@
-import {render,screen,fireEvent,waitFor} from '@testing-library/react'
+import {render,screen,fireEvent,waitFor,within} from '@testing-library/react'
 import {MemoryRouter} from 'react-router-dom'
 import {afterEach,beforeEach,expect,it,vi} from 'vitest'
 import {ConversationUsage,usageAccounts} from './ConversationUsage'
@@ -17,9 +17,12 @@ it('groups copies by canonical account and unions their Agents without adding pe
 })
 it('keeps usage reachable after warnings are closed and shows one row per account',async()=>{
  const refresh=vi.fn()
- render(<MemoryRouter><ConversationUsage quota={quota} selectedAgents={['a']} agents={[]} scope={{spaceId:'space-1'}} userId="u" onRefresh={refresh}/></MemoryRouter>)
+ const unrelated={...login('c',['c'],95),pool_key:'unrelated',account_label:'Unrelated account'}
+ render(<MemoryRouter><ConversationUsage quota={{...quota,logins:[unrelated,...quota.logins]}} selectedAgents={['a']} agents={[]} scope={{spaceId:'space-1'}} userId="u" onRefresh={refresh}/></MemoryRouter>)
  fireEvent.click(screen.getByRole('button',{name:'Usage: 80% used'}))
- expect(await screen.findByText('Shared account')).toBeInTheDocument();expect(screen.getByText('2 Agents share this account')).toBeInTheDocument()
+ const selected=await screen.findByText('Shared account')
+ expect(selected.compareDocumentPosition(screen.getByText('Unrelated account')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+ expect(screen.getByText('2 Agents share this account')).toBeInTheDocument()
  expect(screen.getByText('80% used')).toBeInTheDocument();expect(screen.queryByRole('button',{name:'Refresh account'})).toBeNull()
  fireEvent.click(screen.getByRole('button',{name:'Hide percentage on the button'}));expect(screen.getByRole('button',{name:'Usage: 80% used'})).not.toHaveTextContent('80%')
  expect(refresh).toHaveBeenCalledTimes(1)
@@ -58,6 +61,38 @@ it('refreshes only through an authorized target with the explicit source Space',
  await waitFor(()=>expect(hostsApi.refreshUsage).toHaveBeenCalledWith('host','claude_code','own',undefined,scope));await waitFor(()=>expect(refresh).toHaveBeenCalledTimes(2))
 })
 
+it('keeps another CLI account idle while the selected account refreshes',async()=>{
+ vi.mocked(hostsApi.refreshUsage).mockReturnValue(new Promise(()=>{}))
+ const logins=[
+   {...quota.logins[0],refresh_target:{host_id:'host',runtime_key:'claude_code',installation:'own'}},
+   {...quota.logins[1],pool_key:'codex',account_label:'Codex account',refresh_target:{host_id:'host',runtime_key:'codex_cli',installation:'own'}},
+ ]
+ render(<MemoryRouter><ConversationUsage quota={{...quota,logins}} selectedAgents={[]} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
+ fireEvent.click(screen.getByRole('button',{name:'Usage: 80% used'}))
+ const claude=within((await screen.findByText('Shared account')).closest('section')!)
+ const codex=within(screen.getByText('Codex account').closest('section')!)
+ fireEvent.click(claude.getByRole('button',{name:'Refresh account'}))
+ expect(claude.getByRole('button',{name:'Refreshing…'})).toBeDisabled()
+ expect(codex.getByRole('button',{name:'Refresh account'})).toBeEnabled()
+ expect(hostsApi.refreshUsage).toHaveBeenCalledExactlyOnceWith('host','claude_code','own',undefined,{})
+})
+
+it('orders accounts by peak usage, then by account key', async () => {
+ const logins = [
+   {...login('unknown', ['a'], 0), pool_key:'a-unknown', account_label:'Unknown account', window:null, windows:[]},
+   {...login('unmeasured', ['a'], 0), pool_key:'a-unmeasured', account_label:'Unmeasured account', window:null, windows:[],
+     display_windows:[{id:'week',label:'week',group:'account' as const,utilization:null,resets:null,checked_at:now}]},
+   {...login('high-b', ['a'], 40), pool_key:'d-high', account_label:'Alpha account'},
+   {...login('zero', ['a'], 0), pool_key:'b-zero', account_label:'Zero account'},
+   {...login('high-a', ['a'], 40), pool_key:'c-high', account_label:'Zulu account'},
+ ]
+ render(<MemoryRouter><ConversationUsage quota={{...quota,logins}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
+ fireEvent.click(screen.getByRole('button',{name:'Usage: 40% used'}))
+ await screen.findByText('Zulu account')
+ expect(screen.getAllByText(/^(Zulu|Alpha|Zero|Unknown|Unmeasured) account$/).map(label=>label.textContent))
+   .toEqual(['Zulu account','Alpha account','Zero account','Unknown account','Unmeasured account'])
+})
+
 it('renders only measured windows, keeps zero and removes the visible Usage label',async()=>{
  render(<MemoryRouter><ConversationUsage quota={{...quota,logins:[login('a',['a'],0)]}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
  const trigger=screen.getByRole('button',{name:'Usage: 0% used'})
@@ -65,6 +100,15 @@ it('renders only measured windows, keeps zero and removes the visible Usage labe
  fireEvent.click(trigger)
  expect(await screen.findByText('Weekly window')).toBeInTheDocument()
  expect(screen.queryByText('Short window')).toBeNull()
+})
+it('keeps the entry reading unknown when a shared window has no measurement',()=>{
+ const display_windows=[
+   {id:'weekly',label:'Shared weekly',group:'account' as const,utilization:null,resets:null,checked_at:now},
+   {id:'native',label:'Native weekly',group:'native' as const,utilization:95,resets:null,checked_at:now},
+ ]
+ const logins=[{...login('a',['a'],0),window:null,windows:[],display_windows}]
+ render(<MemoryRouter><ConversationUsage quota={{...quota,logins}} selectedAgents={['a']} agents={[]} scope={{}} userId="u" onRefresh={()=>{}}/></MemoryRouter>)
+ expect(screen.getByRole('button',{name:'Usage: No current reading'})).toHaveTextContent('—')
 })
 it('keeps native and shared third-party buckets separate without inventing an account total',async()=>{
  const windows=[

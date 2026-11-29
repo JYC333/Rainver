@@ -6,10 +6,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedAgentWithVersion, seedRun, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
-import { conversationWorkspaceChangesForViewer, workspaceChangesForConversation, workspaceChangesForRun } from "../src/modules/projectFolders/workspaceReadModel.js";
+import { conversationWorkspaceChangesForViewer, registerWorkspaceAttention, workspaceChangesForConversation, workspaceChangesForRun } from "../src/modules/projectFolders/workspaceReadModel.js";
 import { agentWorkspaceDetail, listAgentWorkspaces } from "../src/modules/projectFolders/workspaceOverview.js";
 import { listAgentWorkspaceGroups } from "../src/modules/projectFolders/workspaceOverviewGroups.js";
 import { workspaceIntegrationRecoveryHints } from "../src/modules/projectFolders/workspaceRecovery.js";
+import { projectAttentionRegistry } from "../src/modules/projects/attentionRegistry.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { runBodyReadableSql } from "../src/modules/runs/runBodyReadSql.js";
 import { authorizedWorkspaceChange } from "../src/modules/projectFolders/workspaceOperations.js";
@@ -135,6 +136,46 @@ it('keeps live work and new saves current despite an older missing-branch assess
 });
 
 describe("workspace progress ownership", () => {
+  it("paginates actual pending changes alongside one cleanup alert anchored to a visible record", async ctx => {
+    if (!db.available) return ctx.skip();
+    const w = await workspace();
+    const pending = await batch(w, [await run()], "open", { updatedAt: "2026-01-01T00:00:00Z" });
+    await batch(w, [await run()], "integrated");
+    const anchor = await batch(w, [await run()], "no_changes", { updatedAt: "2026-01-02T00:00:00Z" });
+    await batch(w, [await run("succeeded", CONVERSATION, "hidden")], "no_changes");
+    await db.pool.query("UPDATE execution_workspaces SET cleanup_state='blocked',inventory_json='{\"quarantined_whole\":1}' WHERE id=$1", [w]);
+
+    const first = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER, { limit: 1 });
+    expect(first?.entries.map(({ change }) => [change.change_set_id, change.cleanup_only])).toEqual([[anchor, true]]);
+    expect(first?.next_cursor).toBeTruthy();
+    const next = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER, { limit: 1, cursor: first!.next_cursor });
+    expect(next?.entries.map(({ change }) => [change.change_set_id, change.cleanup_only])).toEqual([[pending, false]]);
+    expect(next?.next_cursor).toBeNull();
+
+    registerWorkspaceAttention();
+    const adapter = projectAttentionRegistry.list().find(entry => entry.areaKind === "workspaces")!;
+    const readAttention = () => adapter.listAttentionItems(db.pool, identity, PROJECT, { audience: "shared" });
+    expect((await readAttention())[0]?.summary).toMatch(/^repo · Laptop · Refactor login · Workspace #\d+$/);
+    const attention = async () => (await readAttention())
+      .map(item => ({ id: item.blocking_refs[0], reason: item.reason }));
+    expect(await attention()).toEqual([{ id: anchor, reason: "workspace_cleanup_blocked" }]);
+    await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1", [pending]);
+    expect(await attention()).toEqual([
+      { id: anchor, reason: "workspace_cleanup_blocked" },
+      { id: pending, reason: "workspace_integration_blocked" },
+    ]);
+    await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1", [anchor]);
+    expect(await attention()).toEqual([
+      { id: anchor, reason: "workspace_integration_blocked" },
+      { id: pending, reason: "workspace_integration_blocked" },
+    ]);
+    await db.pool.query("UPDATE workspace_change_sets SET state='no_changes' WHERE id=$1", [anchor]);
+    await db.pool.query("UPDATE execution_workspaces SET cleanup_state='cleaned' WHERE id=$1", [w]);
+    const clean = await conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER);
+    expect(clean?.entries.map(({ change }) => change.change_set_id)).toEqual([pending]);
+    expect(await attention()).toEqual([{ id: pending, reason: "workspace_integration_blocked" }]);
+  });
+
   it("returns a conversation batch only under the Runs bound to it, and its pending work once per conversation", async ctx => {
     if (!db.available) return ctx.skip();
     const first = await run(), second = await run(), readOnly = await run();
@@ -289,11 +330,9 @@ describe("workspace batch pages", () => {
     expect(new Set(ids)).toEqual(visible);
     await expect(conversationWorkspaceChangesForViewer(db.pool, SPACE, CONVERSATION, OWNER, { cursor: "bad" })).rejects.toMatchObject({ statusCode: 422 });
     // The Project attention list filters before its window too.
-    const { projectAttentionRegistry } = await import("../src/modules/projects/attentionRegistry.js");
-    const { registerWorkspaceAttention } = await import("../src/modules/projectFolders/workspaceReadModel.js");
     registerWorkspaceAttention();
     const adapter = projectAttentionRegistry.list().find(entry => entry.areaKind === "workspaces")!;
-    const attention = await adapter.listAttentionItems(db.pool, identity, PROJECT);
+    const attention = await adapter.listAttentionItems(db.pool, identity, PROJECT, { audience: "personal" });
     expect(attention).toHaveLength(55);
     expect(attention.every(item => visible.has(item.blocking_refs[0]!))).toBe(true);
   });

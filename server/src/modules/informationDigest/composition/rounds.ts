@@ -5,7 +5,7 @@ import type {EditionDay,RoundSummary} from './types.js';
 
 /** The same safe projection is used for a live day and an immutable revision. */
 export async function readingDayRounds(db:Queryable,spaceId:string,projectId:string,day:EditionDay):Promise<RoundSummary[]>{
- const rows=(await db.query<{id:string;goal_id:string;status:string;error_code:string|null;coverage_json:Record<string,unknown>;analysis_present:boolean;targets_json:Array<{audit_id:string}>;created_at:string}>(`SELECT DISTINCT ON (r.goal_id) r.id,r.goal_id,r.status,r.error_code,r.coverage_json,r.targets_json,r.created_at::text,(b.id IS NOT NULL) AS analysis_present
+ const rows=(await db.query<{id:string;goal_id:string;status:string;error_code:string|null;coverage_json:Record<string,unknown>;analysis_present:boolean;targets_json:Array<{audit_id:string}>;created_at:string}>(`SELECT DISTINCT ON (r.goal_id) r.id,r.goal_id,r.status,r.error_code,r.coverage_json,r.targets_json,to_char(r.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US') AS created_at,(b.id IS NOT NULL) AS analysis_present
  FROM project_reading_rounds r LEFT JOIN information_briefings b ON b.id=r.briefing_id AND b.space_id=r.space_id
  WHERE r.space_id=$1 AND r.project_id=$2 AND r.execution_json->'edition'->>'date'=$3 ORDER BY r.goal_id,r.sequence DESC LIMIT 100`,[spaceId,projectId,day.date])).rows;
  const checks=await goalReadingDayChecks(db,spaceId,projectId,day.date);

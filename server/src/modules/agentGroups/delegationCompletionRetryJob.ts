@@ -5,6 +5,7 @@ import { withDbTransaction } from "../routeUtils/common.js";
 import { isRetryableRoomPostError } from "../rooms/messageQueue.js";
 import { RoomService } from "../rooms/service.js";
 import { agentOriginContinuation } from "../rooms/discussionService.js";
+import { delegationTaskIsTerminal } from "./collaborationBudgetRepository.js";
 import { lockGroupLifecycleScope } from "./lifecycleLocks.js";
 import { PgAgentGroupRepository } from "./repository.js";
 
@@ -51,6 +52,10 @@ export function registerRoomDelegationCompletionRetryHandler(
       // busy turn rolls both back, so a deferred retry charges nothing.
       await client.query("SAVEPOINT delegation_result_retry");
       try {
+        if (await delegationTaskIsTerminal(client, group, delegation)) {
+          await client.query("RELEASE SAVEPOINT delegation_result_retry");
+          return;
+        }
         await new RoomService(config, pool).continueAfterDomainEventInTransaction(
           client,
           { spaceId: group.space_id, userId: group.manager_user_id },

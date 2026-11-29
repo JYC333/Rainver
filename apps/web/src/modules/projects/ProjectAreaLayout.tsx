@@ -1,4 +1,4 @@
-import {ProjectPluginNavigation} from '../plugins/ProjectPluginNavigation'
+import { ProjectPluginNavigation, ProjectPluginNavLink, useProjectPluginLayout } from '../plugins/ProjectPluginNavigation'
 import { isNotFoundError } from '../../lib/utils'
 import ProjectDetailPage from './ProjectDetailPage'
 import {useSpace} from '../../contexts/SpaceContext'
@@ -28,6 +28,7 @@ import { useProjectContentEdge } from './useProjectContentEdge'
 export interface ProjectAreaOutletContext {
   onAccessChanged: () => void
   OverviewPage: typeof ProjectDetailPage
+  pluginLayout?: ReturnType<typeof useProjectPluginLayout>
 }
 
 /**
@@ -81,6 +82,7 @@ export default function ProjectAreaLayout() {
     // navigating to another must refresh the sidebar's attention badge, not
     // just wait for the projectId itself to change.
     let live=true;const epoch=sessionEpoch(),version=++overviewVersion.current
+    const isCurrent = () => live && version === overviewVersion.current && epoch === sessionEpoch()
     projectsApi.get(projectId).then(async metadata => {
       if (metadata.current_user_can_read === false) return [metadata, null] as const
       try { return [metadata, await projectsApi.getOverview(projectId)] as const }
@@ -90,13 +92,13 @@ export default function ProjectAreaLayout() {
       }
     })
       .then(([nextProject, nextOverview]) => {
-        if(!live||epoch!==sessionEpoch())return
+        if (!isCurrent()) return
         setLoadedScope(scope)
         setProject(nextProject)
-        if(version===overviewVersion.current)setOverview(nextOverview)
+        setOverview(nextOverview)
       })
-      .catch(error => {
-        if(!live||epoch!==sessionEpoch())return
+      .catch(() => {
+        if (!isCurrent()) return
         setLoadedScope(scope);setProject(null);setOverview(null)
       })
     return()=>{live=false;overviewVersion.current+=1}
@@ -131,6 +133,8 @@ export default function ProjectAreaLayout() {
   // Open by default: an Area a person cannot see is one they will not
   // remember exists. The dropdown shortens the list. Do not use it to hide
   // an Area. Their choice is remembered per browser.
+  const canReadProject = loadedScope === scope && project && project.current_user_can_read !== false
+  const pluginLayout = useProjectPluginLayout(canReadProject ? projectId : null, canReadProject ? project.overview_template : null)
   const [navigationOpen, setNavigationOpen] = useState(false)
   const [areasOpen, setAreasOpen] = useState(() => {
     try { return localStorage.getItem('project.areas.open') !== 'false' } catch { return true }
@@ -148,6 +152,28 @@ export default function ProjectAreaLayout() {
   const visibleProject=loadedScope===scope?project:null,visibleOverview=loadedScope===scope?overview:null
   if (loadedScope !== scope) return <div className="p-6 text-sm text-muted-foreground">{t('management_ui.project_members.loading_project')}</div>
   if (!visibleProject || visibleProject.current_user_can_read === false) return <ProjectDetailPage key={scope} onAccessChanged={() => setCleared(n => n + 1)} />
+  const closeNavigation = () => setNavigationOpen(false)
+  const areaLink = (path: string, label: string, prominent = false) => (
+    <NavLink
+      key={path}
+      onClick={closeNavigation}
+      to={spacePath(spaceId, `/projects/${projectId}${path ? `/${path}` : ''}`)}
+      end={path === ''}
+      className={({ isActive }) => cn(
+        'block rounded-md px-2 py-1.5 text-sm',
+        prominent && 'font-medium',
+        isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
+      )}
+    >
+      <span className="flex items-center justify-between gap-2">
+        {label}
+        {path === '' && (visibleOverview?.attention.length ?? 0) > 0 && <Badge variant="destructive">{visibleOverview?.attention.length}</Badge>}
+      </span>
+    </NavLink>
+  )
+  const areaLabel = (item: typeof areas[number]) => item.path === 'inquiry'
+    ? (locale === 'zh-CN' ? '问题推进' : 'Problems')
+    : item.path === 'sources' ? t('nav.library') : item.label
   return (
     <ProjectFolderConversationProvider key={projectId} projectId={projectId}>
       <div className={cn('project-area-layout lg:grid lg:grid-cols-[220px_minmax(0,1fr)]',boardArea?'flex h-full min-h-0 flex-col overflow-hidden':'min-h-full lg:h-full lg:min-h-0 lg:overflow-hidden')}>
@@ -159,54 +185,40 @@ export default function ProjectAreaLayout() {
         <div id="project-navigation-items" className={cn('mt-4 lg:mt-0 lg:block', !navigationOpen && 'hidden')}>
         <nav aria-label={t('plugin_ui.project_navigation')} className="space-y-4">
           <div className="space-y-0.5">
-            {primary.map(item => (
-              <NavLink
-                key={item.path}
-                onClick={()=>setNavigationOpen(false)}
-                to={spacePath(spaceId, `/projects/${projectId}${item.path ? `/${item.path}` : ''}`)}
-                end={item.path === ''}
-                className={({ isActive }) => cn(
-                  'block rounded-md px-2 py-1.5 text-sm font-medium',
-                  isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
-                )}
-              >
-                <span className="flex items-center justify-between gap-2">
-                  {t(item.label)}
-                  {item.path === '' && (visibleOverview?.attention.length ?? 0) > 0 && <Badge variant="destructive">{visibleOverview?.attention.length}</Badge>}
-                </span>
-              </NavLink>
-            ))}
+            {pluginLayout ? <>
+              {areaLink('', t(pluginLayout.overviewLabel), true)}
+              {pluginLayout.primary.map(item => {
+                if ('entry' in item) return <ProjectPluginNavLink key={item.entry} pluginId={pluginLayout.pluginId} entryId={item.entry} onNavigate={closeNavigation} />
+                const core = primary.find(area => area.path === item.area)!
+                return areaLink(core.path, t(item.label ?? core.label), true)
+              })}
+            </> : primary.map(item => areaLink(item.path, t(item.label), true))}
           </div>
 
-          <div className="border-t border-border pt-3">
-            <button
-              type="button"
-              className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-muted"
-              onClick={() => setAreasOpen(open => !open)}
-              aria-expanded={areasOpen}
-            >
-              {t('collab_ui.nav.areas')}
-              <span aria-hidden>{areasOpen ? '▾' : '▸'}</span>
-            </button>
-            {areasOpen && (
-              <div className="mt-1 space-y-0.5">
-                {areas.map(item => (
-                  <NavLink
-                    key={item.path}
-                    onClick={()=>setNavigationOpen(false)}
-                    to={spacePath(spaceId, `/projects/${projectId}/${item.path}`)}
-                    className={({ isActive }) => cn(
-                      'block rounded-md px-2 py-1.5 text-sm',
-                      isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
-                    )}
-                  >
-                    {item.path === 'inquiry' ? (locale==='zh-CN'?'问题推进':'Problems') : item.path === 'sources' ? t('nav.library') : item.label}
-                  </NavLink>
-                ))}
-                <ProjectPluginNavigation onNavigate={()=>setNavigationOpen(false)}/>
-              </div>
-            )}
-          </div>
+          {pluginLayout ? (
+            <div className="space-y-0.5 border-t border-border pt-3">
+              {areas.filter(item => pluginLayout.areas.includes(item.path)).map(item => areaLink(item.path, areaLabel(item)))}
+              <ProjectPluginNavigation exclude={pluginLayout.pluginId} onNavigate={closeNavigation} />
+            </div>
+          ) : (
+            <div className="border-t border-border pt-3">
+              <button
+                type="button"
+                className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground hover:bg-muted"
+                onClick={() => setAreasOpen(open => !open)}
+                aria-expanded={areasOpen}
+              >
+                {t('collab_ui.nav.areas')}
+                <span aria-hidden>{areasOpen ? '▾' : '▸'}</span>
+              </button>
+              {areasOpen && (
+                <div className="mt-1 space-y-0.5">
+                  {areas.map(item => areaLink(item.path, areaLabel(item)))}
+                  <ProjectPluginNavigation onNavigate={closeNavigation} />
+                </div>
+              )}
+            </div>
+          )}
         </nav>
         {/* This is the only "what should I do next" surface visible from every
             Area, not just Overview — an Area page in the middle of an async
@@ -222,7 +234,7 @@ export default function ProjectAreaLayout() {
                 const body = (
                   <>
                     <span className="block font-medium">{item.title}</span>
-                    <span className="block text-[11px] text-muted-foreground">{item.reason ?? item.summary}</span>
+                    <span className="block break-words text-[11px] text-muted-foreground">{item.area_kind === 'workspaces' ? item.summary ?? item.reason : item.reason ?? item.summary}</span>
                   </>
                 )
                 return href
@@ -238,7 +250,7 @@ export default function ProjectAreaLayout() {
           at never means leaving it. It renders the Room's own conversation, not
           a private one. */}
       <div className={cn('flex min-w-0',boardArea?'min-h-0 flex-1 overflow-hidden':'lg:min-h-0 lg:overflow-hidden')}>
-        <main ref={setContent} data-project-area-content className={cn('min-w-0 flex-1',boardArea?'min-h-0 overflow-hidden':'lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain')}><Outlet context={{ onAccessChanged: () => setCleared(n => n + 1), OverviewPage: ProjectDetailPage } satisfies ProjectAreaOutletContext} /></main>
+        <main ref={setContent} data-project-area-content className={cn('min-w-0 flex-1',boardArea?'min-h-0 overflow-hidden':'lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain')}><Outlet context={{ onAccessChanged: () => setCleared(n => n + 1), OverviewPage: ProjectDetailPage, pluginLayout } satisfies ProjectAreaOutletContext} /></main>
         <div data-shell-chrome className="contents"><ProjectChatSidecar attention={visibleOverview?.attention} /></div>
       </div>
       </div>

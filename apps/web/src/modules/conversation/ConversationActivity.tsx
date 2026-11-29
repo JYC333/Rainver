@@ -16,7 +16,7 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
   onChanged?: (run: Run) => void
   allowCommands?: boolean
 }) {
-  const { t, locale } = useAppTranslation()
+  const { t } = useAppTranslation()
   const scope = useConversationScope()
   if (!runs.length) return null
   return (
@@ -42,7 +42,6 @@ export function ConversationActivity({ runs, turns, agentName, onChanged, allowC
         return <div key={run.id} className="flex items-center gap-2">
           {idle ? <CirclePause className="size-3 shrink-0" /> : <Loader2 className="size-3 shrink-0 animate-spin" />}
           <span className="min-w-0 flex-1 break-words">{agentName(run.id) ?? t('conversation_ui.surface.agent')} · {label}
-            {runs.filter(candidate => candidate.agent_id === run.agent_id).length > 1 && run.created_at && <time dateTime={run.created_at} className="ml-2 text-muted-foreground">{new Date(run.created_at).toLocaleString(locale)}</time>}
           </span>
           {allowCommands && (!scope.actionUserId || run.owner_user_id === scope.actionUserId || run.instructed_by_user_id === scope.actionUserId) && <ActivityStop run={run} onChanged={onChanged} />}
         </div>

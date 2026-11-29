@@ -43,7 +43,12 @@ export async function enqueueDueSourceGoals(db:Pool,config:ServerConfig){
  const tasks=await new PgSchedulerTaskStore(db).listDue('source_goal_tick',new Date().toISOString(),25);
  const goals=(await db.query<GoalRow>("SELECT * FROM source_goals WHERE id=ANY($1::varchar[]) AND status='running'",[tasks.map(t=>t.task_key)])).rows;
  const groups=new Map<string,string[]>();
- for(const g of goals){const key=g.project_id?`${g.space_id}:${g.project_id}`:g.id;groups.set(key,[...(groups.get(key)??[]),g.id]);}
+ for(const g of goals){
+  const key=g.project_id?`${g.space_id}:${g.project_id}`:g.id;
+  const ids=groups.get(key);
+  if(ids)ids.push(g.id);
+  else groups.set(key,[g.id]);
+ }
  const failures:unknown[]=[...recoveryFailures];
  for(const ids of groups.values())try{await withDbTransaction(db,async tx=>{
   // One logical scheduler cohort is frozen under the same sorted goal locks
@@ -55,7 +60,13 @@ export async function enqueueDueSourceGoals(db:Pool,config:ServerConfig){
   const due=[];
   for(const g of locked){const task=await new PgSchedulerTaskStore(tx).get('source_goal_tick',g.id);if(task?.next_run_at&&Date.parse(String(task.next_run_at))<=Date.now())due.push({g,task});}
   const cohorts=new Map<string,typeof due>();
-  for(const entry of due){const day=entry.g.project_id?await projectReadingDay(tx,entry.g.space_id,entry.g.project_id,String(entry.task.next_run_at)):null;const key=day?`${day.timezone}:${day.date}`:entry.g.id;cohorts.set(key,[...(cohorts.get(key)??[]),entry]);}
+  for(const entry of due){
+   const day=entry.g.project_id?await projectReadingDay(tx,entry.g.space_id,entry.g.project_id,String(entry.task.next_run_at)):null;
+   const key=day?`${day.timezone}:${day.date}`:entry.g.id;
+   const cohort=cohorts.get(key);
+   if(cohort)cohort.push(entry);
+   else cohorts.set(key,[entry]);
+  }
   for(const cohort of cohorts.values()){
   const enabled=cohort.filter(({g})=>g.project_id&&(g.compatibility_json?.theme_analysis as {enabled?:boolean;version_id?:string}|undefined)?.enabled===true&&(g.compatibility_json?.theme_analysis as {version_id?:string}).version_id===g.active_version_id);
   const slot='scheduled:'+createHash('sha256').update(JSON.stringify(enabled.map(({g,task})=>[g.id,task.next_run_at,g.active_version_id]))).digest('hex');

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import ProviderDeploymentSelect from './ProviderDeploymentSelect'
 import { AlertCircle, CheckCircle, Loader2, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -7,6 +7,7 @@ import type { SpaceWithMembership } from '../../../types/api'
 import { Badge } from '../../../components/ui/badge'
 import { Button } from '../../../components/ui/button'
 import { Card, CardTitle } from '../../../components/ui/card'
+import { Select } from '../../../components/ui/select'
 import { Input } from '../../../components/ui/input'
 import { errMsg } from '../../../lib/utils'
 import NetworkProfileSelector from '../../network_profiles/NetworkProfileSelector'
@@ -20,6 +21,7 @@ import { useAppTranslation } from '../../../i18n'
 
 export default function ProviderCard({
   config,
+  initialEditing = false,
   onDelete,
   onTest,
   onPatched,
@@ -27,6 +29,7 @@ export default function ProviderCard({
   vendors,
 }: {
   config: ModelProviderOut
+  initialEditing?: boolean
   onDelete: (id: string) => void
   onTest: (id: string) => Promise<{ success: boolean; message: string }>
   onPatched: (updated: ModelProviderOut) => void
@@ -36,10 +39,11 @@ export default function ProviderCard({
   const { t } = useAppTranslation()
   const [deleting, setDeleting] = useState(false)
   const [testing, setTesting] = useState(false)
-  const [editing, setEditing] = useState(false)
+  const [editing, setEditing] = useState(initialEditing)
   const [editName, setEditName] = useState(config.name)
   const [editDefaultModel, setEditDefaultModel] = useState(config.default_model ?? '')
-  const [editModels, setEditModels] = useState(config.available_models.join(', '))
+  const [liveModels, setLiveModels] = useState<string[] | null>(null)
+  const [modelStatus, setModelStatus] = useState<'loading' | 'configured' | 'live'>('loading')
   const [editBaseUrl, setEditBaseUrl] = useState(config.base_url ?? '')
   const [editClaudeCompatibleBaseUrl, setEditClaudeCompatibleBaseUrl] = useState(config.claude_compatible_base_url ?? '')
   const [editOpenAiCompatibleBaseUrl, setEditOpenAiCompatibleBaseUrl] = useState(config.openai_compatible_base_url ?? '')
@@ -55,6 +59,24 @@ export default function ProviderCard({
   const modelCopy = modelFieldCopy(config.provider_type, inferredMode)
   const showBridgeUrls = !isRetrievalOnlyVendor(config.provider_type, vendors)
 
+  useEffect(() => {
+    if (!editing) return
+    let active = true
+    setLiveModels(null)
+    setModelStatus('loading')
+    providersApi.models(config.id, true).then(result => {
+      if (!active) return
+      setModelStatus(result.source)
+      if (result.source === 'live') setLiveModels(result.models)
+    }).catch(() => { if (active) setModelStatus('configured') })
+    return () => { active = false }
+  }, [config.id, editing])
+
+  const modelOptions = [...new Set([...(liveModels ?? config.available_models), config.default_model ?? '', editDefaultModel].filter(Boolean))]
+  const connectionChanged = editBaseUrl.trim() !== (config.base_url ?? '') ||
+    Boolean(editApiKey.trim()) || editNetworkProfileId !== (config.network_profile_id ?? null) ||
+    editDeployment !== config.deployment
+
   async function handleSave() {
     if (!editBaseUrl.trim()) {
       toast.error(t('workspace_ui.providers.card.base_url_required'))
@@ -64,8 +86,7 @@ export default function ProviderCard({
     try {
       const updated = await providersApi.patch(config.id, {
         name: editName,
-        default_model: editDefaultModel.trim() || null,
-        available_models: editModels.split(',').map(model => model.trim()).filter(Boolean),
+        default_model: connectionChanged ? undefined : editDefaultModel || null,
         base_url: editBaseUrl.trim(),
         deployment: editDeployment,
         network_profile_id: editNetworkProfileId,
@@ -119,12 +140,15 @@ export default function ProviderCard({
           <Input type="password" value={editApiKey} onChange={event => setEditApiKey(event.target.value)} placeholder={t('workspace_ui.providers.card.api_key_placeholder')} className="font-mono text-sm" />
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{modelCopy.defaultLabel}</label>
-            <Input value={editDefaultModel} onChange={event => setEditDefaultModel(event.target.value)} placeholder={modelCopy.defaultPlaceholder} className="font-mono text-sm" />
-          </div>
-          <div className="space-y-1.5">
-            <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{modelCopy.availableLabel}</label>
-            <Input value={editModels} onChange={event => setEditModels(event.target.value)} placeholder={modelCopy.availablePlaceholder} className="font-mono text-sm" />
-            <p className="text-xs text-muted-foreground">{modelCopy.help}</p>
+            <Select ariaLabel={modelCopy.defaultLabel} value={editDefaultModel} onChange={setEditDefaultModel}
+              disabled={connectionChanged || saving} options={[
+                { value: '', label: t('workspace_ui.providers.card.model_default') },
+                ...modelOptions.map(model => ({ value: model, label: model })),
+              ]} />
+            {modelStatus !== 'live' || connectionChanged ? <p role="status" className="text-xs text-muted-foreground">
+              {t(connectionChanged ? 'workspace_ui.providers.card.models_save_connection' :
+                modelStatus === 'loading' ? 'workspace_ui.providers.card.models_loading' : 'workspace_ui.providers.card.models_configured')}
+            </p> : null}
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={editEnabled} onChange={event => setEditEnabled(event.target.checked)} />
@@ -196,7 +220,7 @@ export default function ProviderCard({
         </Button>
         {config.manageable !== false && (
           <>
-            <Button size="sm" variant="outline" onClick={() => setEditing(true)}>{t('workspace_ui.providers.card.edit')}</Button>
+            <Button size="sm" variant="outline" onClick={() => { setEditDefaultModel(config.default_model ?? ''); setEditing(true) }}>{t('workspace_ui.providers.card.edit')}</Button>
             <Button size="sm" variant="outline" onClick={async () => { setDeleting(true); try { await onDelete(config.id) } catch (error) { toast.error(errMsg(error)) } finally { setDeleting(false) } }} disabled={deleting} className="text-red-500" aria-label={t('workspace_ui.providers.card.delete')}>
               {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
             </Button>

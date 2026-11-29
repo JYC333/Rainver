@@ -1,3 +1,7 @@
+import {
+  DevelopmentVerificationGetSchema, DevelopmentVerificationReceiptSchema,
+  DevelopmentVerificationRequestSchema, DevelopmentVerificationStatusSchema,
+} from './developmentVerification.js';
 import {ACCOUNT_OPERATION_SCHEMAS,DAEMON_WORKSPACE_OPERATION_SCHEMAS} from './accountWorkspaceOperations.js';
 import {CONTEXT_OPS_OPERATION_SCHEMAS} from './contextOps.js';
 import {RESEARCH_STRATEGY_OPERATION_SCHEMAS} from './researchDiscovery.js';
@@ -8,6 +12,7 @@ import {PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS} from './pluginProjectBindings.
 import {CAPTURE_FILING_OPERATION_SCHEMAS} from './capturefiling.js';
 import {CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,CROSS_SPACE_SETTING_OPERATION_SCHEMAS} from './crossSpaceRetrieval.js';
 import {LEARNING_OPERATION_SCHEMAS} from './learningOperations.js';
+import { CALENDAR_OPERATION_SCHEMAS } from './calendar.js';
 import {FOCUS_OPERATION_SCHEMAS} from './focusOperations.js';
 import {GRAPH_OPERATION_SCHEMAS} from './graphOperations.js';
 import {ACTIVITY_OPERATION_SCHEMAS} from './activityOperations.js';
@@ -199,7 +204,21 @@ export const ProjectOperationCommandOutputSchema = z.object({
   status: z.enum(['draft','active','waiting_review','completed','failed','cancelled']),
   version: z.number().int().positive(),
 }).strict();
+export const PROJECT_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const PROJECT_DOCUMENT_MIME = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+} as const;
+
 const BASE_OPERATION_SCHEMA_TABLE = {
+  'artifact.document.upload': {
+    input: z.object({
+      project_id: IdSchema.max(36),
+      filename: z.string().min(1).max(255).regex(/^[^/\\\p{Cc}]+\.(pdf|docx)$/iu),
+      content_base64: z.string().min(4).max(Math.ceil(PROJECT_DOCUMENT_MAX_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/),
+    }).strict(),
+    output: z.object({ artifact_id: IdSchema }).strict(),
+  },
   ...ACCOUNT_OPERATION_SCHEMAS,...DAEMON_WORKSPACE_OPERATION_SCHEMAS,
   'knowledge.candidate.extract':{input:KnowledgeExtractionInputSchema,output:KnowledgeExtractionReceiptSchema},
   "workspace.integration.verification.get":{input:WorkspaceVerificationGetInputSchema,output:WorkspaceVerificationViewSchema},
@@ -209,6 +228,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
   "workspace.retention.update":{input:WorkspaceRetentionUpdateInputSchema,output:WorkspaceRetentionReceiptSchema},
   "workspace.change.list":{input:WorkspaceChangeListInputSchema,output:WorkspaceChangeListSchema},
   "workspace.branch.align":{input:WorkspaceBranchAlignInputSchema,output:WorkspaceBranchAlignReceiptSchema},
+  "workspace.development_verification.request": { input: DevelopmentVerificationRequestSchema, output: DevelopmentVerificationReceiptSchema },
+  "workspace.development_verification.get": { input: DevelopmentVerificationGetSchema, output: DevelopmentVerificationStatusSchema },
   "workspace.change.get":{input:WorkspaceChangeGetInputSchema,output:WorkspaceChangeStatusSchema},
   "workspace.change.complete":{input:WorkspaceChangeCompleteInputSchema,output:WorkspaceChangeReceiptSchema},
 
@@ -315,8 +336,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
     output: ActionCatalogOutputSchema
   }
 } as const;
-export const OPERATION_SCHEMA_TABLE:typeof CONTEXT_OPS_OPERATION_SCHEMAS & typeof CONTENT_RETRIEVAL_OPERATION_SCHEMAS & typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS & typeof CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS & typeof ATTENTION_OPERATION_SCHEMAS & typeof PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS & typeof PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS & typeof PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS & typeof CAPTURE_FILING_OPERATION_SCHEMAS & typeof CROSS_SPACE_SETTING_OPERATION_SCHEMAS & typeof LEARNING_OPERATION_SCHEMAS & typeof FOCUS_OPERATION_SCHEMAS & typeof GRAPH_OPERATION_SCHEMAS & typeof ACTIVITY_OPERATION_SCHEMAS & typeof DIGEST_OPERATION_SCHEMAS & typeof INTEREST_OPERATION_SCHEMAS & typeof READING_OPERATION_SCHEMAS & typeof BASE_OPERATION_SCHEMA_TABLE & typeof AUTOMATION_FIRE_OPERATION_SCHEMAS & typeof PROPOSAL_CONSENT_OPERATION_SCHEMAS & typeof PROPOSAL_REJECTION_OPERATION_SCHEMAS & typeof PROPOSAL_APPLY_OPERATION_SCHEMAS & typeof BUNDLE_DECISION_OPERATION_SCHEMAS & typeof GMAIL_OPERATION_SCHEMAS & typeof COLLABORATION_OPERATION_SCHEMAS & typeof ROOM_OPERATION_SCHEMAS = {
- ...CONTEXT_OPS_OPERATION_SCHEMAS,...CONTENT_RETRIEVAL_OPERATION_SCHEMAS,...RESEARCH_STRATEGY_OPERATION_SCHEMAS,...CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,...ATTENTION_OPERATION_SCHEMAS,...PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS,...PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS,...PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS,...CAPTURE_FILING_OPERATION_SCHEMAS,...CROSS_SPACE_SETTING_OPERATION_SCHEMAS,...LEARNING_OPERATION_SCHEMAS,...FOCUS_OPERATION_SCHEMAS,...GRAPH_OPERATION_SCHEMAS,...ACTIVITY_OPERATION_SCHEMAS,...DIGEST_OPERATION_SCHEMAS,...INTEREST_OPERATION_SCHEMAS,...READING_OPERATION_SCHEMAS,...BASE_OPERATION_SCHEMA_TABLE,...AUTOMATION_FIRE_OPERATION_SCHEMAS,...PROPOSAL_CONSENT_OPERATION_SCHEMAS,...PROPOSAL_REJECTION_OPERATION_SCHEMAS,...PROPOSAL_APPLY_OPERATION_SCHEMAS,...BUNDLE_DECISION_OPERATION_SCHEMAS,...GMAIL_OPERATION_SCHEMAS,...COLLABORATION_OPERATION_SCHEMAS,...ROOM_OPERATION_SCHEMAS};
+export const OPERATION_SCHEMA_TABLE:typeof CONTEXT_OPS_OPERATION_SCHEMAS & typeof CONTENT_RETRIEVAL_OPERATION_SCHEMAS & typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS & typeof CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS & typeof ATTENTION_OPERATION_SCHEMAS & typeof PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS & typeof PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS & typeof PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS & typeof CAPTURE_FILING_OPERATION_SCHEMAS & typeof CROSS_SPACE_SETTING_OPERATION_SCHEMAS & typeof LEARNING_OPERATION_SCHEMAS & typeof CALENDAR_OPERATION_SCHEMAS & typeof FOCUS_OPERATION_SCHEMAS & typeof GRAPH_OPERATION_SCHEMAS & typeof ACTIVITY_OPERATION_SCHEMAS & typeof DIGEST_OPERATION_SCHEMAS & typeof INTEREST_OPERATION_SCHEMAS & typeof READING_OPERATION_SCHEMAS & typeof BASE_OPERATION_SCHEMA_TABLE & typeof AUTOMATION_FIRE_OPERATION_SCHEMAS & typeof PROPOSAL_CONSENT_OPERATION_SCHEMAS & typeof PROPOSAL_REJECTION_OPERATION_SCHEMAS & typeof PROPOSAL_APPLY_OPERATION_SCHEMAS & typeof BUNDLE_DECISION_OPERATION_SCHEMAS & typeof GMAIL_OPERATION_SCHEMAS & typeof COLLABORATION_OPERATION_SCHEMAS & typeof ROOM_OPERATION_SCHEMAS = {
+ ...CONTEXT_OPS_OPERATION_SCHEMAS,...CONTENT_RETRIEVAL_OPERATION_SCHEMAS,...RESEARCH_STRATEGY_OPERATION_SCHEMAS,...CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,...ATTENTION_OPERATION_SCHEMAS,...PERSONAL_MEMORY_GRANT_OPERATION_SCHEMAS,...PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS,...PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS,...CAPTURE_FILING_OPERATION_SCHEMAS,...CROSS_SPACE_SETTING_OPERATION_SCHEMAS,...LEARNING_OPERATION_SCHEMAS,...CALENDAR_OPERATION_SCHEMAS,...FOCUS_OPERATION_SCHEMAS,...GRAPH_OPERATION_SCHEMAS,...ACTIVITY_OPERATION_SCHEMAS,...DIGEST_OPERATION_SCHEMAS,...INTEREST_OPERATION_SCHEMAS,...READING_OPERATION_SCHEMAS,...BASE_OPERATION_SCHEMA_TABLE,...AUTOMATION_FIRE_OPERATION_SCHEMAS,...PROPOSAL_CONSENT_OPERATION_SCHEMAS,...PROPOSAL_REJECTION_OPERATION_SCHEMAS,...PROPOSAL_APPLY_OPERATION_SCHEMAS,...BUNDLE_DECISION_OPERATION_SCHEMAS,...GMAIL_OPERATION_SCHEMAS,...COLLABORATION_OPERATION_SCHEMAS,...ROOM_OPERATION_SCHEMAS};
 export type OperationId = keyof typeof OPERATION_SCHEMA_TABLE;
 export type OperationInput<Id extends OperationId> = z.input<(typeof OPERATION_SCHEMA_TABLE)[Id]['input']>;
 export type OperationOutput<Id extends OperationId> = z.output<(typeof OPERATION_SCHEMA_TABLE)[Id]['output']>;

@@ -300,19 +300,23 @@ describe("object kind proposal routes", () => {
   // Knowledge and object-kind proposal submission now run through formal
   // operation adapters; see knowledgeProposalOperationsDb and objectSchemaOperationsDb.
 
-  it("exports object schema definitions without private object content or proposal history", async () => {
+  it.each([
+    { versions: [2, 7, 4], schemaVersion: 7 },
+    { versions: [], schemaVersion: 0 },
+  ])("exports object schema version $schemaVersion without private content or proposal history", async ({ versions, schemaVersion }) => {
     __setAuthRepositoryForTests(fakeAuthRepository("admin"));
     mockPool((sql) => {
       if (/FROM space_object_profiles/.test(sql) && /status <> 'archived'/.test(sql)) {
         return {
-          rows: [objectProfileRow({
-            id: "kind-decision",
-            key: "decision",
+          rows: versions.map((version, index) => objectProfileRow({
+            id: index === 0 ? "kind-decision" : `kind-${index}`,
+            key: index === 0 ? "decision" : `decision_${index}`,
+            version,
             label: "Decision",
             base_object_type: "knowledge_item",
             field_schema_json: { fields: [{ key: "risk", type: "string" }] },
-          })],
-          rowCount: 1,
+          })),
+          rowCount: versions.length,
         };
       }
       if (/FROM space_object_profile_relation_hints h/.test(sql)) {
@@ -340,13 +344,15 @@ describe("object kind proposal routes", () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     expect(body.format).toBe("rainver.object_schema.v1");
-    expect(body.object_profiles).toEqual([
+    expect(body.object_schema_version).toBe(schemaVersion);
+    expect(body.object_profiles).toHaveLength(versions.length);
+    if (versions.length) expect(body.object_profiles[0]).toEqual(
       expect.objectContaining({
         key: "decision",
         field_schema: { fields: [{ key: "risk", type: "string" }] },
         relation_hints: [expect.objectContaining({ endpoint_object_type: "source", link_type: "references" })],
       }),
-    ]);
+    );
     expect(JSON.stringify(body)).not.toContain("created_by_user_id");
     expect(JSON.stringify(body)).not.toContain("created_from_proposal_id");
   });

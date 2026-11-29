@@ -13,6 +13,7 @@ import {
 } from "../runs/evidenceRedaction.js";
 import { PgRunRepository } from "../runs/repository.js";
 import { wakeJobWorkers } from "./wakeSignal.js";
+import { JOB_HANDLER_HEARTBEAT_INTERVAL_MS } from "./handlerRegistry.js";
 import { currentAgentRunJobSql, RUN_CANCELLATION_RECONCILE_JOB, SUPERSEDED_AGENT_RUN_JOB } from "./agentRunGeneration.js";
 
 
@@ -76,6 +77,9 @@ export interface JobReclaimResult {
   /** Candidates (or the orphan lock sweep, `job_id: null`) whose reclaim failed; the rest still ran. */
   failures?: Array<{ job_id: string | null; error: string }>;
 }
+
+type ConfirmedRunStop = { spaceId: string; runId: string; launchId: string };
+const CONFIRMED_STOP_RECLAIM_MS = 3 * JOB_HANDLER_HEARTBEAT_INTERVAL_MS;
 
 export interface EnqueueJobInput {
   job_type: string;
@@ -515,6 +519,7 @@ export class PgJobQueueRepository {
     error: string,
     workerId: string | null,
     now: Date = new Date(),
+    retryAt?: Date,
   ): Promise<JobStatus | null> {
     // The final failure of a Run-backed job ends its Run too, under the same
     // Run-terminal owner as cancel and reclaim; otherwise the Run stays queued
@@ -541,6 +546,8 @@ export class PgJobQueueRepository {
                            WHEN attempts < max_attempts OR target.stop_claim THEN 'pending' ELSE 'failed' END,
                 attempts = CASE WHEN target.stop_claim THEN max_attempts - 1 ELSE attempts END,
                 payload_json = CASE WHEN job_type='activity_upload' AND attempts>=max_attempts THEN payload_json-'input' ELSE payload_json END,
+                scheduled_at = CASE WHEN NOT target.superseded AND attempts < max_attempts
+                                    THEN COALESCE($5::timestamptz, scheduled_at) ELSE scheduled_at END,
                 error = $2,
                 heartbeat_at = NULL,
                 claimed_by = CASE WHEN attempts < max_attempts OR target.stop_claim THEN NULL ELSE claimed_by END,
@@ -554,7 +561,7 @@ export class PgJobQueueRepository {
             AND (CAST($4 AS text) IS NULL OR jobs.claimed_by = $4)
           RETURNING jobs.status, jobs.job_type, jobs.space_id, jobs.payload_json->>'run_id' AS run_id,
             target.stop_claim`,
-        [jobId, redactEvidenceText(error), now.toISOString(), workerId],
+        [jobId, redactEvidenceText(error), now.toISOString(), workerId, retryAt?.toISOString() ?? null],
       );
       const job = result.rows[0];
       if (job?.status === "failed" && job.run_id && RUN_BACKED_JOB_TYPES.has(job.job_type) && !job.stop_claim) {
@@ -724,7 +731,24 @@ export class PgJobQueueRepository {
     return total;
   }
 
-  private async reclaimStuckJob(jobId:string,cutoff:string,now:Date):Promise<JobReclaimResult>{
+  /** The cancellation Job confirmed the exact Host launch is gone. Reclaim its old
+   * dispatch after three missed heartbeats so the ordinary Run owner can settle it. */
+  async reclaimConfirmedStoppedAgentRun(stop: ConfirmedRunStop): Promise<void> {
+    const candidate = (await this.db.query<{ job_id: string; now: Date }>(
+      `SELECT l.job_id,clock_timestamp() AS now FROM run_execution_locks l JOIN runs r ON r.id=l.run_id
+        WHERE r.id=$1 AND r.space_id=$2 AND r.status='cancelling' AND l.job_id IS NOT NULL`,
+      [stop.runId, stop.spaceId])).rows[0];
+    if (!candidate) return;
+    const cutoff = new Date(candidate.now.getTime() - CONFIRMED_STOP_RECLAIM_MS).toISOString();
+    try {
+      const result = await this.reclaimStuckJob(candidate.job_id, cutoff, candidate.now, stop);
+      if (result.reclaimed_count) wakeJobWorkers();
+    } catch (error) {
+      if ((error as { code?: string }).code !== "55P03") throw error;
+    }
+  }
+
+  private async reclaimStuckJob(jobId:string,cutoff:string,now:Date,confirmedStop?: ConfirmedRunStop):Promise<JobReclaimResult>{
     const result = await withRunTerminalOwner(this.db,async db=>(await db.query<{id:string;space_id:string}>(
       `SELECT DISTINCT payload_json->>'run_id' AS id,space_id FROM jobs
         WHERE id=$3 AND status IN ('claimed','running') AND COALESCE(heartbeat_at,updated_at)<$1
@@ -732,6 +756,23 @@ export class PgJobQueueRepository {
           AND NOT(job_type='agent_run' AND ${LAUNCHED_AGENT_RUN_ACTIVE})`,[cutoff,[...RUN_BACKED_JOB_TYPES],jobId])).rows,async db=>{
       await lockBackingRun(db, jobId, true);
       if(!(await db.query('SELECT id FROM jobs WHERE id=$1 FOR UPDATE SKIP LOCKED',[jobId])).rows.length)return {rows:[]};
+      if (confirmedStop) {
+        // Release only this launch's stale claim under the same Run/Job locks
+        // as the requeue. A current heartbeat, a replaced dispatch or another
+        // launch keeps its owner. The following CTE reserves stop reconciliation.
+        const released = await db.query(
+          `DELETE FROM run_execution_locks l USING jobs,runs r
+            WHERE jobs.id=$1 AND l.job_id=jobs.id AND l.worker_id=jobs.claimed_by
+              AND r.id=$2 AND l.run_id=r.id AND r.space_id=$3 AND r.status='cancelling'
+              AND jobs.space_id=r.space_id AND jobs.payload_json->>'run_id'=r.id
+              AND jobs.job_type='agent_run' AND jobs.status='running' AND ${CURRENT_AGENT_RUN_JOB}
+              AND jobs.result_json->>'source_dispatch' IS DISTINCT FROM 'started'
+              AND l.locked_at<$5::timestamptz AND COALESCE(jobs.heartbeat_at,jobs.updated_at)<$5::timestamptz
+              AND (SELECT a.launch_id FROM run_attempts a WHERE a.run_id=r.id AND a.space_id=r.space_id
+                   ORDER BY a.attempt_number DESC LIMIT 1)=$4
+          RETURNING l.run_id`, [jobId, confirmedStop.runId, confirmedStop.spaceId, confirmedStop.launchId, cutoff]);
+        if (!released.rows.length) return { rows: [] };
+      }
       const result = await db.query<{
       reclaimed_count: string | number;
       exhausted_jobs: JobReclaimResult["exhausted_jobs"] | null;

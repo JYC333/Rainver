@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { resolveAgentActorId } from "../src/db/actorResolver.js";
-import { reconcileTerminalChatRuns } from "../src/modules/runs/recovery.js";
+import { reconcileTerminalChatRuns, reconcileWaitingRoomChatReplies } from "../src/modules/runs/recovery.js";
 import { MAX_CHAT_FINALIZATION_ATTEMPTS } from "../src/modules/runs/chatTurnFinalizer.js";
 import {
   PgRunRepository,
@@ -56,9 +56,6 @@ describe("terminal Chat Run reconciliation", () => {
     const repository = {
       async listTerminalChatRunsAwaitingCompletion() {
         return [{ id: run.id, space_id: run.space_id }];
-      },
-      async listWaitingRoomChatRunsAwaitingReply() {
-        return [];
       },
       async getRun() {
         return run;
@@ -152,9 +149,6 @@ describe("terminal Chat Run reconciliation", () => {
     const repository = {
       async listTerminalChatRunsAwaitingCompletion() {
         return [{ id: run.id, space_id: run.space_id }];
-      },
-      async listWaitingRoomChatRunsAwaitingReply() {
-        return [];
       },
       async getRun() {
         return run;
@@ -251,9 +245,6 @@ describe("terminal Chat Run reconciliation", () => {
       async listTerminalChatRunsAwaitingCompletion() {
         return [{ id: run.id, space_id: run.space_id }];
       },
-      async listWaitingRoomChatRunsAwaitingReply() {
-        return [];
-      },
       async getRun() {
         return run;
       },
@@ -320,9 +311,6 @@ describe("terminal Chat Run reconciliation", () => {
       async listTerminalChatRunsAwaitingCompletion() {
         return [{ id: run.id, space_id: run.space_id }];
       },
-      async listWaitingRoomChatRunsAwaitingReply() {
-        return [];
-      },
       async getRun() {
         return run;
       },
@@ -381,9 +369,6 @@ describe("terminal Chat Run reconciliation", () => {
       },
     } as RunRecord;
     const repository = {
-      async listTerminalChatRunsAwaitingCompletion() {
-        return [];
-      },
       async listWaitingRoomChatRunsAwaitingReply() {
         return [{ id: run.id, space_id: run.space_id }];
       },
@@ -391,18 +376,11 @@ describe("terminal Chat Run reconciliation", () => {
         return run;
       },
     } as unknown as PgRunRepository;
-    let materializerCalls = 0;
 
-    await reconcileTerminalChatRuns(
+    await reconcileWaitingRoomChatReplies(
       loadConfig({ SERVER_DATABASE_URL: "postgresql://unused/test" }),
       repository,
       undefined,
-      {
-        async finalizeRun() {
-          materializerCalls += 1;
-          return { kind: "activity", status: "succeeded", metadata_json: {} };
-        },
-      },
       {
         sessions: {
           async addAssistantMessageForRun() {
@@ -426,7 +404,6 @@ describe("terminal Chat Run reconciliation", () => {
       },
     );
 
-    expect(materializerCalls).toBe(0);
     expect(messages).toHaveLength(1);
     expect(messages[0]).toContain("need your decision before retrying");
     expect(messages[0]).toContain("Conversation context loading failed.");

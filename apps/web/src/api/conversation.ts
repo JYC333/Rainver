@@ -160,23 +160,29 @@ function withLiveProse(projected: TurnPart[], live: TurnPart | null): TurnPart[]
   return [...projected, { ...live, index: projected.length }]
 }
 
+type TurnStreamOptions = {
+  spaceId?: string
+  signal?: AbortSignal
+  onTurn: (turn: RunTurn) => void
+}
+
 /**
- * The live turn, as parts.
+ * Reads one connection of a turn stream and returns the turn it ended on.
  *
- * `onTurn` receives the whole turn on every change rather than a patch: a
- * turn is small, and handing a renderer the current state is simpler to hold
- * correctly than replaying appends and updates into a local copy.
+ * Every frame hands the caller the whole turn so far. How the ending is
+ * judged belongs to the caller: `streamTurnParts` reports a stream that
+ * ended on `working`, `followTurn` opens another connection.
+ *
+ * The read ends at the first settled frame (`done` or `failed`), whether
+ * it is the opening snapshot or a state change. The server sends nothing
+ * after one, so what is left is only the close. A connection that broke in
+ * that gap would otherwise throw away the settled state it had already
+ * delivered: the follow would reconnect, and a refusal on the reconnect
+ * would make a finished turn read as failed.
  */
-export async function streamTurnParts(
-  runId: string,
-  options: {
-    spaceId?: string
-    signal?: AbortSignal
-    onTurn: (turn: RunTurn) => void
-  },
-): Promise<void> {
+async function readTurnStream(url: string, options: TurnStreamOptions): Promise<RunTurn | null> {
   const startedIn = sessionEpoch()
-  const response = await accountFetch(turnStreamUrl(runId), {
+  const response = await accountFetch(url, {
     headers: streamHeaders(options.spaceId),
     signal: options.signal,
   })
@@ -188,7 +194,21 @@ export async function streamTurnParts(
     if (!('type' in frame)) continue
     turn = applyTurnFrame(turn, frame)
     if (!options.signal?.aborted && turn) options.onTurn(turn)
+    // Returning cancels the body (`readServerSentEvents`'s `finally`).
+    if (turn && (turn.state === 'done' || turn.state === 'failed')) return turn
   }
+  return turn
+}
+
+/**
+ * The live turn, as parts.
+ *
+ * `onTurn` receives the whole turn on every change rather than a patch: a
+ * turn is small, and handing a renderer the current state is simpler to hold
+ * correctly than replaying appends and updates into a local copy.
+ */
+export async function streamTurnParts(runId: string, options: TurnStreamOptions): Promise<void> {
+  const turn = await readTurnStream(turnStreamUrl(runId), options)
   // The server sends the settled state before it closes, so a stream that
   // ends on `working` ended for some other reason — the poll hit a database
   // error, the connection dropped, a proxy timed out. Resolving quietly here
@@ -202,8 +222,211 @@ export async function streamTurnParts(
   // decides — so it waits at human pace, and an idle timeout on that
   // connection is the ordinary ending rather than a fault. Reporting it
   // would make the caller drop the one turn that carries the approval link.
-  if (turn && turn.state === 'working') {
-    throw new ApiRequestError('Run turn stream ended before the turn settled', 502)
+  //
+  // A stream that closed without one frame — an empty 200 from a proxy —
+  // ended the same way: nothing says the turn settled.
+  if (!turn || turn.state === 'working') {
+    throw new ApiRequestError('Run turn stream ended before the turn settled', 502, TURN_STREAM_INTERRUPTED)
+  }
+}
+
+const TURN_STREAM_INTERRUPTED = 'turn_stream_interrupted'
+const TURN_STREAM_RECONNECT_BASE_MS = 1_000
+const TURN_STREAM_RECONNECT_MAX_MS = 10_000
+/** A connection held open this long worked, whatever ended it. */
+const TURN_STREAM_HEALTHY_MS = 15_000
+/** Reads of a settled turn's reply that may find no row before the read is given up. */
+const TURN_REPLY_MISSING_READS = 4
+
+/**
+ * Whether a turn stream broke rather than being refused: the connection
+ * dropped (a network `TypeError`, including one raised mid-body), the server
+ * could not keep polling, or the stream ended before the turn settled. The
+ * Run itself is unaffected, so reading the turn again is the remedy. A 4xx —
+ * a session gone, a Run no longer readable — is a refusal and is never
+ * retried; neither is a cancelled request.
+ */
+export function isTurnStreamInterruption(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError') return false
+  if (error instanceof TypeError) return true
+  const status = answeredStatus(error)
+  return status !== null && status >= 500
+}
+
+/**
+ * The HTTP status the server answered a failed request with; `null` when the
+ * request got no answer. Structural rather than `instanceof`, so a test
+ * double of the error class reads the same way.
+ */
+function answeredStatus(error: unknown): number | null {
+  const status = error instanceof Error ? (error as { status?: unknown }).status : undefined
+  return typeof status === 'number' ? status : null
+}
+
+/**
+ * Whether a keyed command's failure leaves it unknown if the server recorded
+ * the command: the request never got an answer, the answer was a 5xx (a proxy
+ * can fail after the commit), or the first attempt is still executing. Sending
+ * the same submission again must then carry the same key, so it replays the
+ * recorded receipt instead of running a second time. Any other answer is the
+ * server's refusal: nothing was recorded, and since a refusal is itself kept
+ * against its key, the next attempt needs a new one.
+ */
+export function isCommandOutcomeUnknown(error: unknown): boolean {
+  const status = answeredStatus(error)
+  if (status === null) return true
+  return status >= 500 || (error as { code?: unknown }).code === 'idempotency_in_progress'
+}
+
+/**
+ * Waits before the next read of a turn or its reply: doubling from one second
+ * to a ten-second ceiling. The browser coming back online ends the wait at
+ * once, so a reply is not held back by a delay chosen while offline.
+ */
+function recoveryDelay(failures: number, signal?: AbortSignal): Promise<void> {
+  const ms = Math.min(TURN_STREAM_RECONNECT_MAX_MS, TURN_STREAM_RECONNECT_BASE_MS * 2 ** (failures - 1))
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new DOMException('Request aborted', 'AbortError')); return }
+    // Absent outside a browser, where there is no such event to wait for.
+    const browser = typeof window === 'undefined' ? null : window
+    const release = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', aborted)
+      browser?.removeEventListener('online', online)
+    }
+    const online = () => { release(); resolve() }
+    const aborted = () => { release(); reject(new DOMException('Request aborted', 'AbortError')) }
+    const timer = setTimeout(online, ms)
+    signal?.addEventListener('abort', aborted, { once: true })
+    browser?.addEventListener('online', online, { once: true })
+  })
+}
+
+type FollowTurnOptions = TurnStreamOptions & {
+  url?: string
+  /**
+   * Consecutive connections that brought nothing new, reported after each
+   * one; `0` once a connection brings news again. For a quiet notice only:
+   * the turn is still being followed.
+   */
+  onInterrupted?: (consecutive: number) => void
+}
+
+/**
+ * Follows a turn to its end, opening the stream again when a connection
+ * breaks before the turn settled — including while it is blocked, since a
+ * blocked turn resumes on the same Run.
+ *
+ * A dropped connection says nothing about the Run: it keeps working on the
+ * server, so no number of broken connections makes the turn failed. The
+ * follow ends on the server's settled state, a refusal (thrown at once), or
+ * cancellation. Each new connection starts from a fresh snapshot, which
+ * replaces whatever the previous one left, so nothing is applied twice.
+ *
+ * The wait between connections doubles to a ceiling and starts over only when
+ * a connection brought news: a frame after its opening snapshot, an opening
+ * snapshot that differs from the previous connection's, or a connection that
+ * stayed open long enough to have worked (a blocked turn's stream is held open
+ * and ends on an idle timeout). An opening snapshot alone is not news — every
+ * connection sends one, so counting it would reopen a stream that breaks right
+ * after it once a second for as long as it keeps breaking.
+ */
+export async function followTurn(runId: string, options: FollowTurnOptions): Promise<RunTurn> {
+  /** Drives the wait before the next connection. */
+  let failures = 0
+  /** Consecutive connections that brought nothing new. */
+  let idle = 0
+  let previousOpening: string | null = null
+  while (true) {
+    let frames = 0
+    let opening: string | null = null
+    const openedAt = Date.now()
+    try {
+      const turn = await readTurnStream(options.url ?? turnStreamUrl(runId), {
+        ...options,
+        onTurn: next => {
+          frames += 1
+          if (frames === 1) opening = JSON.stringify(next)
+          if (idle > 0 && (frames > 1 || opening !== previousOpening)) {
+            idle = 0
+            failures = 0
+            options.onInterrupted?.(0)
+          }
+          options.onTurn(next)
+        },
+      })
+      if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      if (turn && (turn.state === 'done' || turn.state === 'failed')) return turn
+    } catch (error) {
+      if (options.signal?.aborted || !isTurnStreamInterruption(error)) throw error
+    }
+    const delivered = frames as number
+    const news = delivered > 1
+      || (delivered === 1 && (opening as string | null) !== previousOpening)
+      || Date.now() - openedAt >= TURN_STREAM_HEALTHY_MS
+    if (delivered > 0) previousOpening = opening
+    if (news) {
+      if (idle > 0) options.onInterrupted?.(0)
+      idle = 0
+      failures = 1
+    } else {
+      idle += 1
+      failures += 1
+      options.onInterrupted?.(idle)
+    }
+    await recoveryDelay(failures, options.signal)
+  }
+}
+
+/**
+ * A turn the server settled as done whose saved reply this client was refused:
+ * the conversation is no longer readable. The turn is not failed — the
+ * refusal concerns the read, and says so.
+ */
+export class TurnReplyRefusedError extends ApiRequestError {
+  constructor(readonly refusal: Error, readonly runId: string) {
+    const answered = refusal as Partial<ApiRequestError>
+    super(refusal.message, answered.status ?? 0, answered.code, answered.payload, answered.requestId)
+    this.name = 'TurnReplyRefusedError'
+  }
+}
+
+/**
+ * The saved reply of a turn the server has settled as done.
+ *
+ * The turn's state was already decided on the server; this is only the read
+ * of what it wrote, so a failure here must not be reported as the turn
+ * failing — a person shown a failed turn sends it again, and it runs twice.
+ * A broken connection or a 5xx is read again, with the same waits as the
+ * stream, until the reply arrives or the request is cancelled. A refusal is
+ * thrown as `TurnReplyRefusedError`. `null` when the row is still absent after
+ * a few reads, which the caller shows as a finished turn without its saved
+ * reply.
+ *
+ * `read` is the caller's read of the conversation's messages, so it carries
+ * the caller's own scope and cancellation.
+ */
+export async function readTurnReply(read: () => Promise<Message[]>, runId: string, signal?: AbortSignal): Promise<Message | null> {
+  const options = { signal }
+  let failures = 0
+  let missing = 0
+  while (true) {
+    try {
+      const messages = await read()
+      if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      const reply = messages.find(message => message.role === 'assistant' && message.run_id === runId)
+      if (reply) return reply
+      missing += 1
+      if (missing >= TURN_REPLY_MISSING_READS) return null
+      failures = missing
+    } catch (error) {
+      if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error
+      if (!isTurnStreamInterruption(error)) {
+        throw error instanceof Error && answeredStatus(error) !== null ? new TurnReplyRefusedError(error, runId) : error
+      }
+      failures += 1
+    }
+    await recoveryDelay(failures, options.signal)
   }
 }
 
@@ -213,83 +436,85 @@ export async function postChatTurn(
   options: RequestOptions & {
     onAccepted?: (accepted: ChatTurnAccepted) => void
     onTurn?: (turn: RunTurn) => void
+    onInterrupted?: (consecutive: number) => void
   } = {},
 ): Promise<ChatTurnOut> {
   // One keyed turn command, never retried automatically; the stream is a read.
-  const { space_id: _space, ...accepted } = await commandReceipt('agent.chat.send', { ...body, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  // The caller supplies the key of a submission whose outcome it did not
+  // learn, so sending that submission again replays it instead of adding it.
   if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+  const epoch = sessionEpoch()
+  const { signal, ...commandOptions } = options
+  const { space_id: _space, ...accepted } = await commandReceipt('agent.chat.send', { ...body, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), commandOptions)
+  if (sessionEpoch() !== epoch) throw new DOMException('Account changed', 'AbortError')
   options.onAccepted?.(accepted)
-  const startedIn = sessionEpoch()
-  const response = await accountFetch(accepted.event_stream_url, { headers: streamHeaders(options.spaceId), signal: options.signal })
-  if (!response.ok || !response.body) throw await streamRefusal(response, 'Run turn stream failed', startedIn, options.signal)
-
-  let turn: RunTurn | null = null
-  for await (const { event, data } of readServerSentEvents(response)) {
-    if (event === 'server.error') throw turnStreamFailure(data, startedIn)
-    const frame = JSON.parse(data) as TurnStreamFrame | { error?: string; message?: string }
-    if (!('type' in frame)) continue
-    turn = applyTurnFrame(turn, frame)
-    if (!turn) continue
-    if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
-    options.onTurn?.(turn)
-    // A blocked turn has stopped, but it is not over: it resumes when the
-    // person decides, so the caller keeps watching rather than going to read
-    // a reply that has not been written.
-    if (turn.state === 'working' || turn.state === 'blocked') continue
-
-    // The turn is over. Its durable form is the assistant message the Run
-    // finalized into — the stream is what the person watched, the message is
-    // what the conversation keeps.
-    if (turn.state === 'failed') {
-      const failure = turn.parts.find(
-        (part): part is DiagnosticTurnPart => part.type === 'diagnostic' && part.level === 'error')
-      return {
-        schema_version: 'chat_turn_completion.v1',
-        session_id: accepted.session_id,
-        run_id: accepted.run_id,
-        ok: false,
-        error: failure?.text ?? 'The assistant could not complete this turn.',
-        error_code: failure?.error_code ?? 'run_failed',
-        assistant_message: null,
-      }
+  if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+  // The Run outlives any one connection to it, so a dropped stream is
+  // reopened rather than reported as the turn failing.
+  const turn = await followTurn(accepted.run_id, {
+    url: accepted.event_stream_url,
+    spaceId: options.spaceId,
+    signal: options.signal,
+    onTurn: next => options.onTurn?.(next),
+    onInterrupted: options.onInterrupted,
+  })
+  // The turn is over. Its durable form is the assistant message the Run
+  // finalized into — the stream is what the person watched, the message is
+  // what the conversation keeps.
+  if (turn.state === 'failed') {
+    const failure = turn.parts.find(
+      (part): part is DiagnosticTurnPart => part.type === 'diagnostic' && part.level === 'error')
+    return {
+      schema_version: 'chat_turn_completion.v1',
+      session_id: accepted.session_id,
+      run_id: accepted.run_id,
+      ok: false,
+      error: failure?.text ?? 'The assistant could not complete this turn.',
+      error_code: failure?.error_code ?? 'run_failed',
+      assistant_message: null,
     }
-    const messages = await get<Message[]>(
-      `/sessions/${encodeURIComponent(accepted.session_id)}/messages`,
-      { spaceId: options.spaceId, signal: options.signal },
-    )
-    const assistant = messages.find(message =>
-      message.role === 'assistant' && message.run_id === accepted.run_id)
-    if (!assistant) {
-      throw new ApiRequestError('Chat completion message is unavailable', 502)
-    }
-    const artifactRefs = Array.isArray(assistant.metadata_json?.artifact_refs)
-      ? assistant.metadata_json.artifact_refs.filter((value): value is string => typeof value === 'string')
-      : []
-    const actionPreviews = Array.isArray(assistant.metadata_json?.action_previews)
-      ? assistant.metadata_json.action_previews as ChatTurnOut['action_previews']
-      : undefined
+  }
+  const assistant = await readTurnReply(
+    () => get<Message[]>(`/sessions/${encodeURIComponent(accepted.session_id)}/messages`, { spaceId: options.spaceId, signal: options.signal }),
+    accepted.run_id,
+    options.signal,
+  )
+  if (!assistant) {
+    // Done on the server, with no saved reply found: still a finished turn.
     return {
       schema_version: 'chat_turn_completion.v1',
       session_id: accepted.session_id,
       run_id: accepted.run_id,
       ok: true,
-      reply: assistant.content,
-      assistant_message: {
-        schema_version: 'assistant_message.v1',
-        id: assistant.id,
-        session_id: accepted.session_id,
-        run_id: accepted.run_id,
-        content: assistant.content,
-        ...(assistant.metadata_json?.gmail_result === true ? { gmail_result: true as const } : {}),
-        artifact_refs: artifactRefs,
-        tool_call_refs: actionPreviews?.flatMap(preview =>
-          preview.tool_call_id ? [preview.tool_call_id] : []) ?? [],
-        created_at: assistant.created_at,
-      },
-      ...(actionPreviews ? { action_previews: actionPreviews } : {}),
+      assistant_message: null,
     }
   }
-  throw new ApiRequestError('Run turn stream ended without a finished turn', 502)
+  const artifactRefs = Array.isArray(assistant.metadata_json?.artifact_refs)
+    ? assistant.metadata_json.artifact_refs.filter((value): value is string => typeof value === 'string')
+    : []
+  const actionPreviews = Array.isArray(assistant.metadata_json?.action_previews)
+    ? assistant.metadata_json.action_previews as ChatTurnOut['action_previews']
+    : undefined
+  return {
+    schema_version: 'chat_turn_completion.v1',
+    session_id: accepted.session_id,
+    run_id: accepted.run_id,
+    ok: true,
+    reply: assistant.content,
+    assistant_message: {
+      schema_version: 'assistant_message.v1',
+      id: assistant.id,
+      session_id: accepted.session_id,
+      run_id: accepted.run_id,
+      content: assistant.content,
+      ...(assistant.metadata_json?.gmail_result === true ? { gmail_result: true as const } : {}),
+      artifact_refs: artifactRefs,
+      tool_call_refs: actionPreviews?.flatMap(preview =>
+        preview.tool_call_id ? [preview.tool_call_id] : []) ?? [],
+      created_at: assistant.created_at,
+    },
+    ...(actionPreviews ? { action_previews: actionPreviews } : {}),
+  }
 }
 
 // ── Sessions ──────────────────────────────────────────────────────────────

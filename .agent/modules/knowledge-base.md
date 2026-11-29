@@ -75,7 +75,11 @@ is narrowed with it**, not only what is drawn.
 - The hoisted subtree is computed client-side (`hoistedCollectionIds`) and sent
   as `collection_ids` on `GET /knowledge/notes`. `collection_id` (singular)
   still means "one folder's contents in the user's manual order";
-  `collection_ids` means "restricted to this set of folders".
+  `collection_ids` means "restricted to this set of folders". A caller can
+  pass `project_id`, `collection_ids` and `include_project_notes=true` to
+  include both Project-owned and placed Notes in one paginated response. The
+  ordinary Note and collection read predicates apply to every result. Existing
+  callers that omit the flag still intersect the filters.
 - Searching in the header searches the **whole surface** — the hoisted subtree,
   or the Space when not hoisted — rather than only the selected folder, and
   results carry the folder they live in.

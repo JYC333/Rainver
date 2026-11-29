@@ -174,7 +174,7 @@ export function sharedAudience(scenario: Pick<RunScenario, 'audience' | 'instruc
 }
 
 /** The live scenario of an Agent actor's Run, from the stored Run and current audience. */
-export async function runScenario(db: Queryable, actor: OperationActor): Promise<RunScenario | null> {
+export async function runScenario(db: Queryable, actor: Pick<OperationActor, 'run_id' | 'space_id' | 'effective_origin' | 'on_behalf_of_user_id'>): Promise<RunScenario | null> {
   const run = (await db.query<Pick<CallRun, 'id' | 'space_id' | 'visibility' | 'owner_user_id' | 'session_id' | 'trigger_origin' | 'delegation_id' | 'instructed_by_agent_id'>>(`SELECT id,space_id,visibility,owner_user_id,session_id,trigger_origin,delegation_id,instructed_by_agent_id FROM runs WHERE id=$1 AND space_id=$2`, [actor.run_id, actor.space_id])).rows[0];
   if (!run) return null;
   return {

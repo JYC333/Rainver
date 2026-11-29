@@ -8,6 +8,7 @@ export const PluginWebEntrySchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/),
   title: z.string().min(1).max(100),
   icon: z.string().regex(/^[a-z][a-z-]*$/).default('puzzle'),
+  project_documents: z.enum(['notes', 'materials']).optional(),
   placements: z.array(z.enum(['navigation', 'project.area', 'project.overview.card'])).min(1)
 }).strict();
 export type PluginWebEntry = z.infer<typeof PluginWebEntrySchema>;
@@ -224,18 +225,70 @@ export interface PluginDb extends Queryable {
     userId: string;
   }, fn: (db: Queryable) => Promise<T>): Promise<T>;
 }
+export interface PhdSearchSelection {
+  batch_id: string | null;
+  frequency: 'daily' | 'weekly';
+  timezone: string;
+  criteria: string[];
+  sources: string[];
+  scope_kind?: 'specific' | 'exploratory';
+  source_preset?: 'uk_then_europe';
+}
+
+export type PhdSearchReadiness = 'ready' | 'agent_unavailable' | 'runtime_unavailable' | 'scheduler_disabled' | 'instance_updating';
+
+export interface PhdSearchScheduleView {
+  batch_id: string | null;
+  frequency: PhdSearchSelection['frequency'];
+  timezone: string;
+  criteria: string[];
+  scope_kind: PhdSearchSelection['scope_kind'] | null;
+  source_preset: PhdSearchSelection['source_preset'] | null;
+  revision: string;
+  status: 'active' | 'paused' | 'archived';
+  next_run_at: string | null;
+  immediate_pending: boolean;
+  outcome: 'queued' | 'saved' | 'failed' | 'unavailable' | null;
+  failure_reason: 'enqueue_failed' | 'round_ended_without_batch' | 'search_limited' | 'previous_round_stalled' | 'authority_lost' | 'runtime_unavailable' | null;
+  consecutive_failures: number;
+  auto_paused: boolean;
+  last_success: {at: string | null; batch_id: string; new_count: number | null; coverage_gaps: number | null} | null;
+}
+
 export interface PluginOperationContext {
   readonly db: PluginDb;
   readonly actor: Readonly<OperationActor>;
+  /** Decision attribution only. The original requester still authorizes the effect. */
+  readonly approval?: {readonly approved_by_user_id: string};
   readonly jobs?: PluginJobIntents;
   readonly settings?: Readonly<Record<string, unknown>>;
   /** Declared typed core-object ports, executed by the canonical owners in this transaction. */
   readonly core?: PluginCorePorts;
+  /** Host-owned scheduler access for the bundled PhD opportunity search operations. */
+  readonly phdSearchSchedule?: {
+    readiness(): Promise<PhdSearchReadiness>;
+    read(): Promise<PhdSearchScheduleView | null>;
+    configure(selection: PhdSearchSelection | null, expectedRevision?: string | null): Promise<unknown>;
+    control(action: 'pause' | 'resume' | 'run_now', revision: string): Promise<unknown>;
+  };
+  /** Resolve only original text actually delivered by this Run, under current access. */
+  readonly originalEvidence?: (refs: string[]) => Promise<ReadonlyMap<string, {
+    url: string; requested_url?: string; text: string; captured_at: string;
+  }>>;
+  /** Evidence-change notifications from the canonical PhD opportunity writer. */
+  readonly phdSearchNotices?: {
+    changed(change: {application_id: string; recipient: string; opportunity_id: string; title: string;
+      old_at: string | null; new_at: string | null; source: string; checked_at: string; closed: boolean}): Promise<void>;
+    newMatches(batchId: string, titles: string[]): Promise<void>;
+  };
+  /** The host found a sensitive source read in the originating Applications command or proposal. */
+  readonly suppressApplicationHistory?: true;
   /** Host-supplied scope and read attribution for the bundled Applications queries. */
   readonly applicationRead?: {
     readonly projectOnly: boolean;
     record(ids: readonly string[]): void;
     recordRelatedApplications?(ids: readonly string[]): void;
+    recordRelatedOpportunities?(ids: readonly string[]): void;
   };
 }
 /**
@@ -258,7 +311,7 @@ export interface PluginCorePorts {
    * to the bound Project. Both refuse another Project's object for a Project-bound operation.
    */
   references?: {
-    resolve(ref: { type: 'task' | 'artifact' | 'space_object'; id: string }): Promise<{ type: string; id: string; title: string | null } | null>;
+    resolve(ref: { type: 'task' | 'artifact' | 'space_object'; id: string; includeTaskStatus?: boolean }): Promise<{ type: string; id: string; title: string | null; status?: string } | null>;
     verify(ref: { type: 'task' | 'artifact' | 'space_object'; id: string }): Promise<boolean>;
   };
   /**

@@ -46,15 +46,7 @@ describe("ReconnectableFrameSink", () => {
     expect(second).not.toHaveBeenCalled();
   });
 
-  it("routes a frame to whichever connection is currently bound", () => {
-    const sink = new ReconnectableFrameSink();
-    const connectionA = vi.fn();
-    sink.bind(connectionA);
-    sink.send({ type: "output", run_id: "run-1", launch_id: "launch-1", chunk: "hello" });
-    expect(connectionA).toHaveBeenCalledWith({ type: "output", run_id: "run-1", launch_id: "launch-1", chunk: "hello" });
-  });
-
-  it("delivers a run's complete frame on a later connection after a reconnect mid-run", () => {
+  it("delivers a run's live output and completion on the connection currently bound", () => {
     // A complete frame must still deliver after the WebSocket reconnects.
     // Do not bind the run to the connection that was live at launch.
     const sink = new ReconnectableFrameSink();
@@ -65,6 +57,8 @@ describe("ReconnectableFrameSink", () => {
     // A launch captures `(frame) => sink.send(frame)`, not `connectionA`
     // directly — simulate that indirection here.
     const runFrameSink = (frame: HostDaemonFrame) => sink.send(frame);
+    const output = { type: "output", run_id: "run-1", launch_id: "launch-1", chunk: "hello" } as const;
+    runFrameSink(output);
 
     // Connection A drops mid-run.
     sink.unbindIfCurrent(connectionA);
@@ -75,8 +69,8 @@ describe("ReconnectableFrameSink", () => {
     // through the indirection captured back at launch time.
     runFrameSink({ type: "complete", run_id: "run-1", launch_id: "launch-1", exit_code: 0, timed_out: false, error: null });
 
-    expect(connectionA).not.toHaveBeenCalled();
-    expect(connectionB).toHaveBeenCalledWith({ type: "complete", run_id: "run-1", launch_id: "launch-1", exit_code: 0, timed_out: false, error: null });
+    expect(connectionA).toHaveBeenCalledExactlyOnceWith(output);
+    expect(connectionB).toHaveBeenCalledExactlyOnceWith({ type: "complete", run_id: "run-1", launch_id: "launch-1", exit_code: 0, timed_out: false, error: null });
   });
 
   it("does not clobber a newer connection's binding if an older connection's close arrives late", () => {

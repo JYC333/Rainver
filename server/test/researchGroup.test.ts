@@ -652,7 +652,7 @@ describe("researchQueryRepositoryDb", () => {
       });
       expect(replacement).toMatchObject({ version: 2, parent_strategy_id: strategy.id, adaptation_direction: "broaden" });
       const versions = await queries.listStrategies(SPACE, PROJECT);
-      expect(versions.strategies.map((item) => item.version)).toEqual([2, 1]);
+      expect(versions.strategies).toEqual([replacement, stored]);
     });
 
     it("keeps a plan with more than 200 attempts readable: bounded recent attempts, the full count, and pages of history", async () => {

@@ -445,14 +445,23 @@ export function FocusResearchWorkbench({
     const timer = window.setInterval(() => setClockTick(tick => tick + 1), 1_000)
     return () => window.clearInterval(timer)
   }, [showOperationCard])
-  const initialSearchOperations = scopedOperations
-    .filter(operation => operation.progress_json.run_kind === 'baseline')
-    .sort((a, b) => b.created_at.localeCompare(a.created_at))
-  const initialSearchOperation = initialSearchOperations[0] ?? null
+  let initialSearchOperation: ProjectOperation | null = null
+  for (const operation of scopedOperations) {
+    if (operation.progress_json.run_kind !== 'baseline') continue
+    if (!initialSearchOperation || operation.created_at.localeCompare(initialSearchOperation.created_at) > 0) {
+      initialSearchOperation = operation
+    }
+  }
   const emptyInitialSearchOperation = isEmptySearchOperation(initialSearchOperation) ? initialSearchOperation : null
   const initialIntakeStarted = initialSearchOperation !== null
   const coverageRanges = historyCoverageRanges(activeWorkflow)
-  const earliestCoverage = coverageRanges.filter(range => range.status === 'completed').sort((a, b) => a.from.localeCompare(b.from))[0] ?? null
+  let earliestCoverage: (typeof coverageRanges)[number] | null = null
+  for (const range of coverageRanges) {
+    if (range.status !== 'completed') continue
+    if (!earliestCoverage || range.from.localeCompare(earliestCoverage.from) < 0) {
+      earliestCoverage = range
+    }
+  }
   const historicalBackfillActive = scopedOperations.some(operation => operation.progress_json.run_kind === 'historical_backfill' && ['active', 'waiting_review'].includes(operation.status))
   const monitoring = objectValue(activeWorkflow?.state_json.monitoring)
   const projectBindingChannelIds = useMemo(

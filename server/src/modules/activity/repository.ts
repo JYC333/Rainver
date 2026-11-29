@@ -1,3 +1,5 @@
+import type {ServerConfig} from '../../config.js';
+import {isPhdOperationalAlert, operationalAlertTargets} from '../notifications/operationalAlertTarget.js';
 import { randomUUID } from "node:crypto";
 import {
   HttpError,
@@ -158,7 +160,7 @@ const SOURCE_TYPES = new Set([
 const CONSOLIDATABLE_STATUSES = new Set(["raw", "processed"]);
 
 export class PgActivityRepository {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly config?: ServerConfig) {}
 
   async create(identity: SpaceUserIdentity, body: Record<string, unknown>, id: string = randomUUID()): Promise<Record<string, unknown>> {
     const requestedUserId = optionalString(body.user_id);
@@ -231,7 +233,7 @@ export class PgActivityRepository {
         LIMIT $${built.params.length + 1} OFFSET $${built.params.length + 2}`,
       [...built.params, filters.limit, filters.offset],
     );
-    return result.rows.map(activityToOut);
+    return this.readableOutputs(identity, result.rows);
   }
 
   /**
@@ -264,7 +266,17 @@ export class PgActivityRepository {
 
   async getOut(identity: SpaceUserIdentity, activityId: string): Promise<Record<string, unknown> | null> {
     const row = await this.get(identity, activityId);
-    return row ? activityToOut(row) : null;
+    return row ? (await this.readableOutputs(identity, [row]))[0]! : null;
+  }
+
+  private async readableOutputs(identity: SpaceUserIdentity, rows: WithAccessLevel<ActivityRow>[]) {
+    if (!this.config) return rows.map(activityToOut);
+    const alerts = new Set(rows.filter(row => row.activity_type === 'operational_alert' && !isSummaryOnly(row)
+      && isPhdOperationalAlert(row.payload_json)));
+    const targets = await operationalAlertTargets(this.db, this.config, identity, [...alerts]);
+    return rows.map(row => alerts.has(row)
+      ? {...activityToOut(row), target_path: targets.get(row) ?? null}
+      : activityToOut(row));
   }
 
   async setStatus(

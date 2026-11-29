@@ -1,6 +1,6 @@
 import {RefreshCw} from 'lucide-react'
 import {useEffect,useRef,useState} from 'react'
-import {SourceGoalSafeTextSchema,type SourceGoalDetail} from '@rainver/protocol'
+import {RuntimeSessionConfigSelectionSchema,SourceGoalSafeTextSchema,type SourceGoalDetail} from '@rainver/protocol'
 import type {ChatActionPreview,RunTurn} from '../../types/api'
 import {runsApi,sourceGoalsApi} from '../../api/client'
 import {AgentExecutionPicker,type AgentExecutionSelection} from '../../components/agents/AgentExecutionPicker'
@@ -33,22 +33,69 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
  const draft=useConversationDraft({flushOnUnmount:true,isTextPersistable:value=>SourceGoalSafeTextSchema.safeParse(value).success,destination:`source-goal:${spaceId}:${id}:${goal.project_id??''}`,initialValue:()=>'',textOf:x=>x,withText:(_x:string,v:string)=>v,sessionId:goal.session_id})
  // Keep the canonical stream until chat_completed, not merely Run success.
  const active=detail.agent_runs.find(r=>ACTIVE_RUN.includes(r.status)||(['succeeded','degraded'].includes(r.status)&&r.chat_completed===false))
- useEffect(()=>{const pending=(detail.messages??[]).filter(m=>m.role==='user'&&!m.run_id&&m.metadata_json?.source_goal_message_key&&m.metadata_json.source_goal_dispatch_pending===true).slice(-1)[0];if(pending&&!draft.value){requestKey.current=String(pending.metadata_json!.source_goal_message_key);draft.setValue(pending.content)}},[detail.messages])
- useEffect(()=>{const last=(detail.messages??[]).filter(m=>m.role==='user').slice(-1)[0];if(last&&!last.run_id&&last.metadata_json?.source_goal_dispatch_failed)setError({code:last.metadata_json.source_goal_dispatch_error??'source_goal_dispatch_failed'})},[detail.messages])
+ const messages = detail.messages ?? []
+ let latestUser: (typeof messages)[number] | undefined
+ let pendingDispatch: (typeof messages)[number] | undefined
+ for (let i = messages.length - 1; i >= 0; i--) {
+   const message = messages[i]
+   if (message.role !== 'user') continue
+   latestUser ??= message
+   if (!message.run_id && message.metadata_json?.source_goal_dispatch_pending === true && message.metadata_json.source_goal_message_key) {
+     pendingDispatch = message
+     break
+   }
+ }
+ async function resumeDispatch() {
+   const metadata = pendingDispatch?.metadata_json
+   const key = metadata?.source_goal_message_key
+   if (!canManage || busy || active || !pendingDispatch || typeof key !== 'string' || !key) return
+   const searchPath = metadata?.source_goal_search_path
+   const config = RuntimeSessionConfigSelectionSchema.array().safeParse(metadata?.source_goal_session_config)
+   await act(() => sourceGoalsApi.message(id, pendingDispatch.content, key, { spaceId }, {
+     ...(searchPath === 'agent' || searchPath === 'api' ? { search_path: searchPath } : {}),
+     ...(config.success ? { session_config: config.data } : {}),
+   }))
+ }
+ useEffect(() => {
+   if (latestUser && !latestUser.run_id && latestUser.metadata_json?.source_goal_dispatch_failed) {
+     setError({ code: latestUser.metadata_json.source_goal_dispatch_error ?? 'source_goal_dispatch_failed' })
+   }
+ }, [detail.messages, latestUser])
  useEffect(()=>{if(!active)return;const c=new AbortController();setStreamDisconnected(false);void runsApi.streamTurn(active.id,{spaceId,signal:c.signal,onTurn:next=>{if(!c.signal.aborted)setTurn(next)}}).then(()=>reload()).catch(()=>{if(!c.signal.aborted){setStreamDisconnected(true);void reload().catch(e=>{if(!c.signal.aborted)setError(e)})}});return()=>c.abort()},[active?.id,spaceId,reload])
- async function send(){const value=draft.value.trim();if(!value||(unbound&&(!execution.agent_id||!execution.runtime_profile_id)))return;if(!SourceGoalSafeTextSchema.safeParse(value).success){setError({status:422,code:'source_goal_use_credential_channel'});return}if(searchPath==='agent'&&!nativeAvailable){setError({status:409,code:'source_goal_execution_setup_required'});return}
-  await act(async()=>{await sourceGoalsApi.message(id,value,requestKey.current,{spaceId},{...(execution.agent_id&&execution.runtime_profile_id?execution:{}),search_path:searchPath});draft.setValue('');requestKey.current=crypto.randomUUID()})}
+ async function send(transcript?:string){const value=[draft.value.trim(),transcript].filter(Boolean).join('\n\n');if(pendingDispatch||!value||(unbound&&(!execution.agent_id||!execution.runtime_profile_id)))return;if(!SourceGoalSafeTextSchema.safeParse(value).success){setError({status:422,code:'source_goal_use_credential_channel'});return}if(searchPath==='agent'&&!nativeAvailable){setError({status:409,code:'source_goal_execution_setup_required'});return}
+  const submission = draft.beginSubmission(draft.draftRef.current)
+  const key = transcript ? crypto.randomUUID() : requestKey.current
+  try {
+    await act(async () => {
+      await sourceGoalsApi.message(id, value, key, { spaceId }, {
+        ...(execution.agent_id && execution.runtime_profile_id ? execution : {}), search_path: searchPath,
+      })
+      submission.accept()
+      if (requestKey.current === key) requestKey.current = crypto.randomUUID()
+    })
+  } finally {
+    submission.finish()
+  }
+ }
  const version=detail.versions.find(v=>v.id===goal.current_version_id);const versionPreviews=detail.previews.filter(p=>p.version_id===version?.id);const latestPreview=versionPreviews[0];const preview=latestPreview?.status==='ready'&&Date.parse(latestPreview.expires_at)>Date.now()?latestPreview:undefined;const previewExhausted=versionPreviews.length>=3
  const previewInFlight=detail.previews.some(p=>p.version_id===goal.current_version_id&&p.status==='running')
- // The preview runs as a queued Job; its stored result appears on the goal, so read it again while it is in flight.
- useEffect(()=>{if(!previewInFlight)return;const timer=setInterval(()=>{void reload().catch(()=>{})},3000);return()=>clearInterval(timer)},[previewInFlight,reload])
  const progress=goal.execution?<div role="status" aria-live="polite" className="flex items-start gap-2 text-sm text-muted-foreground"><div className="space-y-1"><p>{goal.execution.phase==='working'&&goal.execution.last_action?text('executionAction.'+goal.execution.last_action):text('executionPhase.'+goal.execution.phase)}</p>{streamDisconnected&&active&&<p>{text('progressDisconnected')}</p>}{goal.execution.failure_reason&&<p>{text('executionFailure.'+goal.execution.failure_reason)}</p>}{goal.execution.block_reason&&<p>{text('executionBlock.'+goal.execution.block_reason)}</p>}</div><Button size="icon" variant="ghost" aria-label={text('refreshProgress')} title={text('refreshProgress')} onClick={()=>void act(reload)}><RefreshCw className="size-3.5"/></Button></div>:null
  const approvalCards=<ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews??[]} viewerUserId={userId} onDecision={canManage?async()=>{await reload()}:undefined}/>
  const entries=(detail.messages??[]).filter(m=>m.role==='user'||m.role==='assistant').map(m=>({id:m.id,role:m.role as 'user'|'assistant',content:m.content,runId:m.run_id??undefined,turn:undefined as RunTurn|null|undefined,extra:<ActionPreviewCards continueAfterDecision={false} previews={detail.action_previews!==undefined&&m.run_id===detail.agent_runs[0]?.id?[]:Array.isArray(m.metadata_json?.action_previews)?m.metadata_json.action_previews as ChatActionPreview[]:[]} viewerUserId={userId} onDecision={canManage?async()=>{await reload()}:undefined}/>}))
  if(active&&!entries.some(e=>e.role==='assistant'&&e.runId===active.id))entries.push({id:`run:${active.id}`,role:'assistant',content:'',runId:active.id,extra:<>{progress}{approvalCards}</>,turn:turn?.run_id===active.id?turn:null})
- else if(progress||detail.action_previews?.length){const last=[...entries].reverse().find(e=>e.role==='assistant'&&e.runId===detail.agent_runs[0]?.id);if(last)last.extra=<>{progress}{approvalCards}</>;else entries.push({id:'planning-status',role:'assistant',content:'',runId:undefined,turn:undefined,extra:<>{progress}{approvalCards}</>})}
+ else if(progress||detail.action_previews?.length){
+  const latestRunId=detail.agent_runs[0]?.id
+  let index=entries.length-1
+  for(;index>=0;index--){
+   const entry=entries[index]
+   if(entry.role==='assistant'&&entry.runId===latestRunId)break
+  }
+  const extra=<>{progress}{approvalCards}</>
+  if(index>=0)entries[index].extra=extra
+  else entries.push({id:'planning-status',role:'assistant',content:'',runId:undefined,turn:undefined,extra})
+ }
  if(error!=null&&['apiDecision','apiPathDecision'].includes(sourceGoalErrorKind(error)))entries.push({id:'api-question',role:'assistant',content:text(sourceGoalErrorKind(error)),runId:undefined,turn:undefined,extra:<></>})
- const composerBlocked=(unbound&&(!execution.agent_id||!execution.runtime_profile_id))||!canManage||busy||!!active||sourceGoalErrorKind(error)==='errorStopped'
+ const composerBlocked=(unbound&&(!execution.agent_id||!execution.runtime_profile_id))||!canManage||busy||!!active||!!pendingDispatch||sourceGoalErrorKind(error)==='errorStopped'
  const nativeRun=detail.native_runs?.[0]
  return <div className="flex min-h-0 flex-1 flex-col gap-3">
   <details className="max-h-[45%] shrink-0 overflow-y-auto rounded-md border border-border p-3"><summary className="cursor-pointer text-sm font-medium">{t('topics.planningTools')}</summary><div className="mt-3 space-y-4">
@@ -80,6 +127,8 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
     {canManage&&nativeRun&&<SpaceLink className="text-sm underline" to={'/runs/'+nativeRun.id}>{t('topics.runDetails')}</SpaceLink>}
    </div>
   </div></details>
-   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??goal.intent_json.intent??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
+   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} pendingControls={pendingDispatch && canManage && !active &&
+       <Button variant="outline" size="sm" disabled={busy} onClick={() => void resumeDispatch()}>{text('resumeDispatch')}</Button>}
+       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??goal.intent_json.intent??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
  </div>
 }

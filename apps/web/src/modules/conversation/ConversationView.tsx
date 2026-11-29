@@ -60,6 +60,7 @@ export function ConversationView({
   pastedText,
   onPastedTextChange,
   onSend,
+  onVoiceSend,
   placeholder,
   emptyTitle,
   emptyDescription,
@@ -88,13 +89,14 @@ export function ConversationView({
   onPastedTextChange?: (value: string) => void
   onInputChange: (value: string) => void
   onSend: () => void
+  onVoiceSend?: (text: string) => void
   placeholder: string
   emptyTitle: string
   emptyDescription: string
   composerDisabled?: boolean
   inputDisabled?: boolean
   /** Why the composer is disabled, when there is something worth saying. */
-  composerNote?: string
+  composerNote?: ReactNode
   composerControls?: ReactNode
   runHref?: (entry: ConversationEntry) => string | undefined
   inputParts?: ConversationInputPart[]
@@ -110,7 +112,7 @@ export function ConversationView({
   inputCapabilities?: RuntimePromptCapabilities | null
 }) {
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div data-conversation-shortcut-scope className="flex h-full min-h-0 flex-col">
       {/*
         `Conversation` sticks to the bottom while new messages arrive and lets
         go the moment the reader scrolls up — which a plain scroll-on-update
@@ -175,6 +177,7 @@ export function ConversationView({
           note={composerNote}
           sending={sending}
           inputDisabled={inputDisabled}
+          voiceSendDisabled={composerDisabled || sending || loadingHistory}
           sendDisabled={composerDisabled || sending || loadingHistory || (!input.trim() && !pastedText?.trim() && inputParts.length === 0)}
           onSend={onSend}
           inputParts={inputParts}
@@ -184,6 +187,8 @@ export function ConversationView({
           fileSources={inputFileSources}
           sessionId={sessionId}
           inputResetToken={inputResetToken}
+          onVoiceSend={onVoiceSend}
+          onTranscript={composerDisabled ? undefined : text => onInputChange(input ? input + '\n\n' + text : text)}
           inputCapabilities={inputCapabilities}
         />
       </form>
@@ -300,7 +305,7 @@ const SkillReferenceBackdrop = forwardRef<HTMLDivElement, { text: string; refere
     at = reference.to
   }
   pieces.push(text.slice(at))
-  return <div ref={ref} aria-hidden="true"
+  return <div ref={ref} aria-hidden="true" data-conversation-draft-backdrop
     className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-sm text-transparent [scrollbar-gutter:stable]">
     {pieces}
   </div>

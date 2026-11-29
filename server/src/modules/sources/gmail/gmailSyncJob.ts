@@ -19,7 +19,7 @@ export function registerGmailMailboxSyncJob(registry: JobHandlerRegistry, config
     if (!/^[A-Za-z0-9-]{1,36}$/.test(connectionId)) return { status: "invalid" };
     const db = getDbPool(config.databaseUrl!);
     const outcome = await syncGmailMailbox(config, db, connectionId);
-    if (outcome.status === "synced" && outcome.newMatches > 0) {
+    if (outcome.status === "synced" && (outcome.newMatches > 0 || outcome.applicationRecoveryCompleted)) {
       await startDueGmailDigests(db, config, 20, connectionId);
     }
     // Ids, counts and fixed codes only: no header, subject or address reaches the Job result.

@@ -5,6 +5,7 @@ import { ArrowLeft, ExternalLink, Pencil } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, artifactsApi, boardsApi, tasksApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg, isNotFoundError } from '../../lib/utils'
 import type { AgentOut, AgentRuntimeProfileOut, Board, PlanDetail, Task, TaskArtifact, TaskProposal, TaskRunCreateBody, TaskRunListItem } from '../../types/api'
 import { Card } from '../../components/ui/card'
@@ -37,16 +38,10 @@ function JsonBlock({ value }: { value: unknown }) {
   )
 }
 
-/** A side list that could not be read is said, and nothing is set in its place. */
-function reportSideLoad(error: unknown): null {
-  toast.error(errMsg(error))
-  return null
-}
-
 export default function TaskDetailPage() {
   const { taskId = '', projectId = '' } = useParams()
-  const { activeSpaceId, activeSpaceName } = useSpace()
-  return <TaskDetail key={JSON.stringify([activeSpaceId, projectId, taskId])}
+  const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  return <TaskDetail key={JSON.stringify([userId, activeSpaceId, projectId, taskId])}
     {...{ taskId, projectId, activeSpaceId, activeSpaceName }} />
 }
 
@@ -86,6 +81,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   const [deleting, setDeleting] = useState(false)
   const navigate = useSpaceNavigate()
   const mounted = useRef(false)
+  const readVersion = useRef(0)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -104,6 +100,13 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
 
   const load = useCallback(async () => {
     if (!taskId) return
+    const version = ++readVersion.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && version === readVersion.current && epoch === sessionEpoch()
+    const reportSideLoad = (error: unknown) => {
+      if (isCurrent()) toast.error(errMsg(error))
+      return undefined
+    }
     if (!activeSpaceId) {
       setTask(null)
       setRuns([])
@@ -129,6 +132,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
         boardsApi.list({ limit: '100' }).catch(() => ({ items: [] as Board[] })),
         tasksApi.plan(taskId).catch(() => null),
       ])
+      if (!isCurrent()) return
       setTask(t)
       if (r) setRuns(r.items)
       if (a) setArts(a.items)
@@ -137,10 +141,11 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
       setBoards(boardPage.items)
       setPlan(nextPlan)
     } catch (e) {
+      if (!isCurrent()) return
       if (!isNotFoundError(e)) toast.error(errMsg(e))
       setTask(null)
     } finally {
-      setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
   }, [taskId, activeSpaceId])
 

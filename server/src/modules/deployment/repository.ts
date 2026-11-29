@@ -3,6 +3,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import type {
   DeploymentJob,
   DeploymentJobEvent,
+  DeploymentJobDetail,
   DeploymentJobType,
   DeploymentObservations,
   DeploymentStage,
@@ -80,7 +81,7 @@ function failureReason(stage: string, logTail: string | null | undefined): strin
 type EventRow = Omit<DeploymentJobEvent, "at"> & { at: unknown };
 
 function toEvent(row: EventRow): DeploymentJobEvent {
-  return { ...row, at: iso(row.at) };
+  return { ...row, at: new Date(iso(row.at)).toISOString() };
 }
 
 interface AppendEventInput {
@@ -168,21 +169,22 @@ export class DeploymentRepository {
     return result.rows.map(toJob);
   }
 
-  async activeJob(): Promise<DeploymentJob | null> {
-    const result = await this.db.query<JobRow>(
-      `SELECT ${JOB_COLUMNS} FROM deployment_jobs WHERE active_lock IS NOT NULL LIMIT 1`,
+  async statusJobs(): Promise<{ activeJob: DeploymentJob | null; lastJob: DeploymentJob | null }> {
+    const result = await this.db.query<JobRow & { active: boolean }>(
+      `(SELECT ${JOB_COLUMNS}, true AS active
+          FROM deployment_jobs WHERE active_lock IS NOT NULL LIMIT 1)
+       UNION ALL
+       (SELECT ${JOB_COLUMNS}, false AS active
+          FROM deployment_jobs WHERE active_lock IS NULL
+          ORDER BY COALESCE(ended_at, requested_at) DESC, id DESC LIMIT 1)`,
     );
-    return result.rows[0] ? toJob(result.rows[0]) : null;
-  }
-
-  async lastTerminalJob(): Promise<DeploymentJob | null> {
-    const result = await this.db.query<JobRow>(
-      `SELECT ${JOB_COLUMNS} FROM deployment_jobs
-        WHERE active_lock IS NULL
-        ORDER BY COALESCE(ended_at, requested_at) DESC, id DESC
-        LIMIT 1`,
-    );
-    return result.rows[0] ? toJob(result.rows[0]) : null;
+    let activeJob = null;
+    let lastJob = null;
+    for (const { active, ...job } of result.rows) {
+      if (active) activeJob = toJob(job);
+      else lastJob = toJob(job);
+    }
+    return { activeJob, lastJob };
   }
 
   /**
@@ -237,30 +239,30 @@ export class DeploymentRepository {
   }
 
   /**
-   * Append one stage event and move the job with it. Returns null when the job
+   * Append one stage event and move the job with it. The caller holds a transaction.
+   * Returns false for an unseen event when the job
    * is not running any more — a cancelled or swept job must not be revived by
    * a late event.
    */
-  async appendEvent(input: AppendEventInput, now = new Date().toISOString()): Promise<
-    { job: DeploymentJob; event: DeploymentJobEvent } | null
-  > {
-    // A report whose response was lost is retried with the same id. Recording
-    // it twice would put a duplicate in an append-only audit, and a retried
-    // terminal event would be refused because its own first attempt had
-    // already ended the job.
-    const seen = await this.db.query<EventRow>(
-      `SELECT seq, event_id, stage, status, at, log_tail
-         FROM deployment_job_events WHERE job_id = $1 AND event_id = $2`,
+  async appendEvent(input: AppendEventInput, now = new Date().toISOString()): Promise<boolean> {
+    // Serialize before looking for the event, so the next statement sees
+    // any event committed by a concurrent first delivery.
+    const locked = await this.db.query<{ status: DeploymentJob["status"] }>(
+      `SELECT status FROM deployment_jobs WHERE id = $1 FOR UPDATE`,
+      [input.job_id],
+    );
+    const current = locked.rows[0];
+    if (!current) return false;
+    const seen = await this.db.query(
+      `SELECT 1 FROM deployment_job_events WHERE job_id = $1 AND event_id = $2`,
       [input.job_id, input.event_id],
     );
-    if (seen.rows[0]) {
-      const job = await this.getJob(input.job_id);
-      return job ? { job, event: toEvent(seen.rows[0]) } : null;
-    }
+    if (seen.rows.length > 0) return true;
+    if (current.status !== "running") return false;
 
     const failed = input.status === "failed";
     const terminal = failed || input.terminal === true;
-    const jobResult = await this.db.query<JobRow>(
+    await this.db.query(
       `UPDATE deployment_jobs
           SET current_stage = $2,
               last_progress_at = $3,
@@ -271,8 +273,7 @@ export class DeploymentRepository {
               active_lock = CASE WHEN $6 THEN NULL ELSE active_lock END,
               failure_stage = CASE WHEN $7 THEN $2 ELSE failure_stage END,
               error_text = CASE WHEN $7 THEN $8 ELSE error_text END
-        WHERE id = $1 AND status = 'running'
-        RETURNING ${JOB_COLUMNS}`,
+        WHERE id = $1`,
       [
         input.job_id,
         input.stage,
@@ -284,29 +285,33 @@ export class DeploymentRepository {
         failed ? failureReason(input.stage, input.log_tail) : null,
       ],
     );
-    const job = jobResult.rows[0];
-    if (!job) return null;
-
-    const event = await this.db.query<EventRow>(
+    await this.db.query(
       `INSERT INTO deployment_job_events (id, job_id, event_id, seq, stage, status, at, log_tail)
        VALUES (
          $1::varchar, $2::varchar, $3::varchar,
          (SELECT COALESCE(MAX(seq), -1) + 1 FROM deployment_job_events WHERE job_id = $2::varchar),
          $4::varchar, $5::varchar, $6::timestamptz, $7::text
-       )
-       RETURNING seq, event_id, stage, status, at, log_tail`,
+       )`,
       [randomUUID(), input.job_id, input.event_id, input.stage, input.status, now, input.log_tail ?? null],
     );
-    return { job: toJob(job), event: toEvent(event.rows[0]!) };
+    return true;
   }
 
-  async listEvents(jobId: string): Promise<DeploymentJobEvent[]> {
-    const result = await this.db.query<EventRow>(
-      `SELECT seq, event_id, stage, status, at, log_tail FROM deployment_job_events
-        WHERE job_id = $1 ORDER BY seq`,
+  async getJobDetail(jobId: string): Promise<DeploymentJobDetail | null> {
+    const result = await this.db.query<JobRow & { events: EventRow[] }>(
+      `SELECT ${JOB_COLUMNS}, ARRAY(
+         SELECT to_json(e) FROM (
+           SELECT seq, event_id, stage, status, at, log_tail
+             FROM deployment_job_events WHERE job_id = deployment_jobs.id ORDER BY seq
+         ) e
+       ) AS events
+       FROM deployment_jobs WHERE id = $1`,
       [jobId],
     );
-    return result.rows.map(toEvent);
+    const row = result.rows[0];
+    if (!row) return null;
+    const { events, ...job } = row;
+    return { job: toJob(job), events: events.map(toEvent) };
   }
 
   /**
@@ -379,7 +384,7 @@ export class DeploymentRepository {
 
   async runningRunCount(): Promise<number> {
     const result = await this.db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM runs WHERE status = 'running'`,
+      `SELECT COUNT(*)::text AS count FROM runs WHERE status IN ('running', 'cancelling')`,
     );
     return Number(result.rows[0]?.count ?? 0);
   }

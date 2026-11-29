@@ -7,11 +7,17 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, type ServerConfig } from "../src/config.js";
+import { withTransaction } from "../src/db/tx.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
+import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
+import { PluginDataGrantRepository } from "../src/modules/plugins/dataGrantRepository.js";
+import { PluginHost } from "../src/modules/plugins/host/index.js";
+import { migrateOperationPlugin } from "../src/modules/plugins/operationMigrations.js";
+import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { policyModule } from "../src/modules/policy/index.js";
 import { proposalsModule } from "../src/modules/proposals/index.js";
 import { RoomService } from "../src/modules/rooms/service.js";
@@ -359,6 +365,94 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
   const removeFromProject = (user: string) => db.pool.query(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, [project, user]);
   const restoreToProject = (user: string) => db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'member','active',now(),now())`,
     [randomUUID(), space, project, user]);
+
+  it("resumes application progress and correspondence in the original shared conversation after Gmail consent is renewed", async () => {
+    const plugin = BUILT_IN_PLUGINS.find(item => item.id === "phd_application")!;
+    await migrateOperationPlugin(db.pool, plugin);
+    new PluginHost([plugin]).activate(app!, config);
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, plugin.id, space, spaceOwner, {}));
+    as(spaceOwner);
+    const bound = await userCall("official_plugin.project_binding.bind", { plugin_id: plugin.id, project_id: project });
+    expect(bound.statusCode, bound.body).toBe(200);
+
+    const connection = await connectGmail();
+    const consents = new PluginDataGrantRepository(db.pool, config);
+    const grant = async (projectId = project) => {
+      const { generation } = (await db.pool.query("SELECT generation FROM gmail_connections WHERE id=$1", [connection])).rows[0];
+      return consents.createCoreProjectConsent({ spaceId: space, userId: owner },
+        { consentId: "core:gmail", projectId, connectionId: connection, generation, purpose: "on_demand_read" });
+    };
+    const oldGrant = await grant();
+    const created = await userCall("plugin.phd_application.application.create", {
+      project_id: project, institution: "ETH Zurich", program: "PhD", checklist: "empty",
+    });
+    expect(created.statusCode, created.body).toBe(200);
+    const applicationId = created.json().data.application_id as string;
+    const contact = await userCall("plugin.phd_application.contact.create", {
+      project_id: project, application_ids: [applicationId], name: "Supervisor", role: "supervisor",
+    });
+    expect(contact.statusCode, contact.body).toBe(200);
+    const contactId = contact.json().data.contact_id as string;
+
+    let readMail = true;
+    const results = new Map<string, { mail?: Call; status?: Call; correspondence?: Call }>();
+    const { room, conversationId, execute } = await roomQueue(async frame => {
+      const result: { mail?: Call; status?: Call; correspondence?: Call } = {};
+      if (readMail) {
+        result.mail = await runTool(frame, READ_TOOL, { query: "superlinear", max_messages: 1 });
+      } else {
+        result.status = await runTool(frame, "plugin.phd_application.application.update_status",
+          { application_id: applicationId, status: "offer" });
+        result.correspondence = await runTool(frame, "plugin.phd_application.contact.log_event", {
+          contact_id: contactId, occurred_on: "2026-11-09", channel: "email",
+          direction: "inbound", response: "positive", summary: "Supervisor confirmed the offer",
+        });
+      }
+      results.set(frame.run_id, result);
+      return { text: result.status?.status === 200 && result.correspondence?.status === 200
+        ? "Application status and correspondence recorded." : "Application mail reviewed." };
+    }, { room: "limited" });
+    const roomService = new RoomService(config, db.pool);
+    const turn = async (content: string) => {
+      const sent = await roomService.sendMessage({ spaceId: space, userId: owner }, room, conversationId, { content });
+      const runId = sent.run_ids[0]!;
+      const finished = await execute(runId);
+      expect(results.get(runId), JSON.stringify({ status: finished.status, error: finished.error_json })).toBeTruthy();
+      return { ...results.get(runId)!, taint: finished.context_taint_json };
+    };
+    expect((await turn("Read the application email")).mail?.status).toBe(200);
+
+    expect(await connectGmail()).toBe(connection);
+    readMail = false;
+    const unrelatedProject = randomUUID();
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+      VALUES ($1,$2,$3,'Other project','active',now(),now())`, [unrelatedProject, space, owner]);
+    await grant(unrelatedProject);
+    const expectBlocked = ({ status, correspondence }: Awaited<ReturnType<typeof turn>>) => {
+      for (const write of [status, correspondence]) {
+        expect(write).toMatchObject({ status: 409, body: { error: { metadata: { code: "phd_application_restricted_context" } } } });
+        expect(write?.body.error.message).toContain("same mailbox and Project");
+      }
+    };
+    expectBlocked(await turn("Record the changes after reconnecting"));
+
+    const newGrant = await grant();
+    expect(newGrant).not.toBe(oldGrant);
+    const backfilled = await turn("Backfill the application from the verified mail in this conversation");
+    expect(backfilled.status?.status, JSON.stringify(backfilled)).toBe(200);
+    expect(backfilled.correspondence?.status, JSON.stringify(backfilled)).toBe(200);
+    const peerView = await roomService.listMessages({ spaceId: space, userId: peer }, room, conversationId, { limit: 10, offset: 0 });
+    expect(peerView.items).toContainEqual(expect.objectContaining({ role: "assistant", content: "Application status and correspondence recorded." }));
+
+    await revokeAsOwner(newGrant, "on_demand_read");
+    expectBlocked(await turn("Record another change"));
+    expect((await db.pool.query("SELECT grant_id FROM agent_data_read_logs WHERE space_id=$1 AND action_id=$2", [space, READ_TOOL])).rows)
+      .toEqual([{ grant_id: oldGrant }]);
+    expect((await db.pool.query("SELECT status, project_shared FROM plugin_phd_application.applications WHERE id=$1", [applicationId])).rows)
+      .toEqual([{ status: "offer", project_shared: true }]);
+    expect((await db.pool.query("SELECT summary FROM plugin_phd_application.application_contact_events WHERE contact_id=$1", [contactId])).rows)
+      .toEqual([{ summary: "Supervisor confirmed the offer" }]);
+  });
 
   it("limits Gmail-tainted cancellation to shared, unstarted Tasks without execution or publication dependencies", async () => {
     await connectGmail();

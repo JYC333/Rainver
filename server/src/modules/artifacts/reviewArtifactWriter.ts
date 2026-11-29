@@ -21,7 +21,8 @@ interface InsertArtifactRowInput {
   ownerUserId: string;
   artifactType: string;
   title: string;
-  content: string;
+  content: string | null;
+  storagePath?: string;
   metadata: unknown;
   canonicalFormat: string;
   visibility: string;
@@ -54,7 +55,7 @@ export async function insertArtifactRow(db: Queryable, input: InsertArtifactRowI
        trust_level, project_id, surface_role
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7,
-       NULL, NULL, $8, $9, $10::jsonb,
+       NULL, $20, $8, $9, $10::jsonb,
        $11, $12, NULL, NULL,
        $13, $13, $14::jsonb, $15, $16,
        $17, $18, $19
@@ -79,6 +80,7 @@ export async function insertArtifactRow(db: Queryable, input: InsertArtifactRowI
       input.trustLevel ?? "medium",
       input.projectId ?? null,
       input.surfaceRole ?? "user_output",
+      input.storagePath ?? null,
     ],
   );
   noteReportOutput(db,"artifact",id);

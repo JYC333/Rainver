@@ -1,9 +1,10 @@
 import {useAppTranslation} from '../../i18n'
 import { SpaceLink as Link } from "../../core/spaceNav";
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { Bot, User } from 'lucide-react'
 import { tasksApi } from '../../api/client'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import type { ResponsibleActor, TaskWorkView } from '../../types/api'
 import { Card } from '../../components/ui/card'
@@ -74,17 +75,22 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
   const {t}=useAppTranslation()
   const [view, setView] = useState<TaskWorkView | null>(null)
   const [loading, setLoading] = useState(true)
-  const load = useCallback(async () => {
-    try {
-      setView(await tasksApi.work(taskId))
-    } catch (error) {
-      toast.error(errMsg(error))
-    } finally {
-      setLoading(false)
-    }
-  }, [taskId])
-
-  useEffect(() => { void load() }, [load, refreshToken])
+  useEffect(() => {
+    let current = true
+    const epoch = sessionEpoch()
+    const isCurrent = () => current && epoch === sessionEpoch()
+    void (async () => {
+      try {
+        const next = await tasksApi.work(taskId)
+        if (isCurrent()) setView(next)
+      } catch (error) {
+        if (isCurrent()) toast.error(errMsg(error))
+      } finally {
+        if (isCurrent()) setLoading(false)
+      }
+    })()
+    return () => { current = false }
+  }, [taskId, refreshToken])
 
   if (loading) return <Skeleton className="h-64 w-full" />
   if (!view) return null

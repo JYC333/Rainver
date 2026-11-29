@@ -134,6 +134,17 @@ refusal prevents a stored submission from being applied. Only field corrections
 `degraded` Run. Private submission/recovery bodies are removed at terminal
 settlement. Existing source sample maintenance reapplies retention to goal data.
 
+Source post-processing builds extracted-text snippets from the Reader
+document's `plain_text` before applying its character budget. Malformed or
+empty Reader documents contribute no snippet. Older plain-text artifacts
+continue to supply snippets from their stored text. A Reader document without
+usable text does not qualify as ready for deep-analysis follow-up. If its item
+already has the `content_saved` state, the extraction queue also skips it.
+When deep analysis requires extracted text, the post-processing run records
+a failure identifying the affected items if their saved documents have no
+usable text. The batch outputs roll back and its cursor stays in place, so a
+later trigger can revisit the same items.
+
 ## Source permission and UI
 
 Metadata-only policy is enforced before starting a reading Run. The UI can
@@ -446,10 +457,18 @@ Private `deep_project` operations do not occupy deterministic original extractio
 slots or the shared theme original barrier. Ordinary jobs with null metadata
 retain their existing deduplication and pending-coverage behavior.
 
-The post-processing `queueFullTextExtractionForItems` existing-job merge also
-excludes private `deep_project` rows: it must neither append shared follow-ups
-to private metadata nor return a private job id as a shared run output. Ordinary
-jobs, including null metadata, still deduplicate and merge follow-ups normally.
+Post-processing batch output writes acquire Source item locks in ID order
+before writing summaries or queueing deep analysis. The extraction queue
+merges follow-ups only into ordinary jobs, including jobs with null metadata.
+While a non-deep Material job is active, ordinary extraction skips that
+item because a changed content hash could invalidate the Material run.
+Strict deep analysis records a failure for items it cannot queue and keeps
+its cursor in place. When extracted text is preferred, the run summary
+reports the number of items it could not queue. Queue results never include
+private job IDs.
+Ordinary text extraction reads the latest follow-up metadata when it marks
+the job succeeded. The same transaction queues the follow-up, using a
+savepoint so an enqueue failure does not undo extraction success.
 
 ### R5 private Reading consumers
 
@@ -513,3 +532,35 @@ Artifact dependencies. Private analyses are readable in a private conversation
 only when its audience can read them, never widened into a shared conversation.
 Unauthorized records are omitted; page continuation does not claim whole-library
 coverage. Implementation: `sources/projectReadingTools.ts`.
+
+### Original evidence from Project Reading
+
+A directly addressed PhD companion in its Project Room and an admitted
+scheduled PhD search Run can use `project.reading.read_public` to fetch public
+HTTP(S) originals without creating a Source or a Reading item. It reuses Sources'
+credential-free guarded fetch, byte and redirect limits, and HTML, text and
+PDF extraction. The action uses the Project Run grant and policy gateway,
+including the sensitive-read egress gate. It rechecks the live access,
+companion admission and Run attempt before every request and before delivery.
+The tool accepts public posting and filter parameters. URL credentials and
+recognized credential, session and signed-link query parameters are refused
+on entry and on every redirect. The original reference supplies the final URL
+and records the requested URL for coverage. The action redacts the extracted
+body before paging and keeps complete Unicode characters at page boundaries.
+It returns the bounded text and reference from the committed, attempt-bound
+action event. A failed event write fails the read.
+
+The existing `project.reading.read` action can also return a reference for
+current, deterministically extracted public originals captured in the last
+24 hours. The successful action records the exact snapshot and Artifact,
+body hash and slice digest. On save the host re-reads that retained body
+under live Reading audience, Project reader, retention and egress checks.
+Analyses, failed refreshes, superseded bodies and ambiguous origins are
+ineligible. Both paths require the same active Run, attempt, launch and
+Project at save. Discovery results, snippets and plain model-supplied text
+provide leads only. The Agent must assess whether the original is official
+and whether the quoted clause supports its interpretation.
+
+Reuse and dependency check. The two paths share the Sources outbound guard,
+text and PDF extraction, Project Reading policies and canonical Run audit.
+The change adds no dependencies, Source writer or evidence table.

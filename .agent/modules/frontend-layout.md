@@ -95,6 +95,10 @@ remains independently reachable. Below `lg`, Project navigation starts as a comp
 Project navigation and Files & Code separators explicitly use `border-border`
 rather than inheriting the text color.
 
+Navigation and live overview reads share a request version and browser session
+epoch. A superseded navigation read can neither restore earlier Project
+metadata nor replace the current layout after an error.
+
 The Project Board fills the available Area height on desktop and mobile. Each
 lane scrolls its card list independently while its controls and completed-task
 expansion stay visible. Horizontal lane scrolling stays at the bottom of the
@@ -299,3 +303,7 @@ Reuse / Dependency Check: extends the independent Vite probe, existing theme and
 Button/Textarea, bounded layout collector and application-version fetch/reload.
 No third-party dependency or alternate app updater is needed for this small
 comparison surface. Formal Shell/C/input behavior is unchanged by this work.
+
+[Connectors](notifications.md) is a personal destination in the global rail and
+mobile More menu. Project readers manage their own channel preferences from
+the Project's **Notifications** dialog.

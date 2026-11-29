@@ -34,7 +34,7 @@ export default function ProblemAreaPage() {
     const [creating, setCreating] = useState(false);
     const [kind, setKind] = useState<'question'|'hypothesis'>('question');
     const problem = useProblem(projectId, thread);
-    const quietRefresh=useCallback(()=>problem.refresh(true),[problem.refresh]);
+    const quietRefresh=useCallback((signal: AbortSignal)=>problem.refresh(true,signal),[problem.refresh]);
     usePeriodicRefresh(quietRefresh,5000,stage!=='conclude'&&section!=='history'&&!!(problem.projection?.current_focus||problem.projection?.stages.some(s=>s.running)));
     function navigate(values: Record<string, string>) { const next = new URLSearchParams(params); for (const [k, v] of Object.entries(values))
         next.set(k, v); next.delete('view'); setParams(next); }
@@ -81,7 +81,11 @@ export default function ProblemAreaPage() {
     </div>
     <SpaceLink className="text-sm text-primary underline" to={`/projects/${projectId}/inquiry?section=standing`}>{text('Monitoring overview','监测汇总')}</SpaceLink><SpaceLink className="text-sm text-primary underline" to={`/projects/${projectId}/inquiry/records?tab=runs`}>{text('Research records', '研究记录')}</SpaceLink>
     </header>
- {thread&&<Button variant="outline" className="xl:hidden" onClick={()=>{const next=new URLSearchParams(params);next.delete('thread');setParams(next)}}>{text('All problems','所有问题')}</Button>}<nav className="flex flex-wrap gap-4 text-sm" aria-label={text('Other problem views', '其他问题视图')}>{[['map', text('Map', '关系图')], ['review', text('Review', '审核')], ['experiments', text('Experiments', '实验')]].map(([view, label]) => <SpaceLink className="text-primary underline" key={view} to={`/projects/${projectId}/inquiry?view=${view}`}>{label}</SpaceLink>)}</nav>
+ {thread&&<Button variant="outline" className="xl:hidden" onClick={()=>{const next=new URLSearchParams(params);next.delete('thread');setParams(next)}}>{text('All problems','所有问题')}</Button>}
+ <nav className="flex flex-wrap gap-4 text-sm" aria-label={text('Other problem views', '其他问题视图')}>
+   {[['map', text('Map', '关系图')], ['review', text('Review', '审核')], ['experiments', text('Experiments', '实验')]].map(([view, label]) => <SpaceLink className="text-primary underline" key={view} to={`/projects/${projectId}/inquiry?view=${view}`}>{label}</SpaceLink>)}
+   <SpaceLink className="text-primary underline" to={`/projects/${projectId}/decisions`}>{text('Decision records', '决策记录')}</SpaceLink>
+ </nav>
  {section==='standing'?<ProjectResearchStandingPanel key={projectId} projectId={projectId} canAct={canCreate}/>:<div className="grid min-w-0 gap-4 xl:grid-cols-[15rem_minmax(0,1fr)]">
     <aside className={`min-w-0 space-y-3 ${thread?'hidden xl:block':''}`}>
     <Input aria-label={text('Find a problem', '查找问题')} value={query} onChange={e => setQuery(e.target.value)}/>

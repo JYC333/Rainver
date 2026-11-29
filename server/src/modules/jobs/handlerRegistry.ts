@@ -1,4 +1,5 @@
 export type JobHandlerResult = Record<string, unknown> | null | undefined;
+export const JOB_HANDLER_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export interface JobEnvelopeForHandler {
   job_id: string;
@@ -20,6 +21,14 @@ export class JobDeferredError extends Error {
   ) {
     super(message);
     this.name = "JobDeferredError";
+  }
+}
+
+/** A failed attempt that should wait before the next budgeted attempt. */
+export class JobRetryError extends Error {
+  constructor(message: string, readonly retryAfterMs: number, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "JobRetryError";
   }
 }
 

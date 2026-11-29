@@ -2,6 +2,7 @@ import type { ServerConfig } from "../../config.js";
 import { HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { getDbPool } from "../../db/pool.js";
 import { assertProjectReadable } from "./access.js";
+import type { ProjectAttentionAudience } from "./attentionRegistry.js";
 import { ProjectAttentionService } from "./attentionService.js";
 import { ProjectKernelService } from "./kernelService.js";
 import { listRunningProjectOperations } from "./runningOperations.js";
@@ -16,17 +17,17 @@ export class ProjectOverviewService {
   private readonly attention: ProjectAttentionService;
   private readonly kernel: ProjectKernelService;
 
-  constructor(private readonly db: Queryable) {
-    this.attention = new ProjectAttentionService(db);
+  constructor(private readonly db: Queryable, config?: ServerConfig) {
+    this.attention = new ProjectAttentionService(db, config);
     this.kernel = new ProjectKernelService(db);
   }
 
   static fromConfig(config: ServerConfig): ProjectOverviewService {
     if (!config.databaseUrl) throw new HttpError(502, "SERVER_DATABASE_URL is required");
-    return new ProjectOverviewService(getDbPool(config.databaseUrl));
+    return new ProjectOverviewService(getDbPool(config.databaseUrl), config);
   }
 
-  async getOverview(identity: SpaceUserIdentity, projectId: string): Promise<Record<string, unknown>> {
+  async getOverview(identity: SpaceUserIdentity, projectId: string, audience: ProjectAttentionAudience): Promise<Record<string, unknown>> {
     await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     const projectRow = await this.db.query<ProjectSummaryRow>(
       `SELECT id, name, status
@@ -42,7 +43,7 @@ export class ProjectOverviewService {
     // Room dispatch calls this with its transaction Client. Keep the reads
     // in their existing order so no two queries are queued on one Client.
     const brief = await this.kernel.getActiveBriefVersion(identity, projectId);
-    const attention = await this.attention.listAttentionItems(identity, projectId);
+    const attention = await this.attention.listAttentionItems(identity, projectId, audience);
     const inProgress = await listRunningProjectOperations(this.db, identity.spaceId, projectId,identity.userId);
     const folders = await this.db.query(
       `SELECT 1 FROM project_folders WHERE space_id = $1 AND project_id = $2 AND status = 'active' LIMIT 1`,

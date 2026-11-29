@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { agentsApi, setSpaceContext, streamTurnParts } from '../api/client'
+import { agentsApi, followTurn, setSpaceContext, streamTurnParts } from '../api/client'
+import { isCommandOutcomeUnknown } from '../api/conversation'
+import { ApiRequestError } from '../api/transport'
 import type { RunTurn, TurnStreamFrame } from '../types/api'
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -22,6 +24,21 @@ function sse(frames: Array<{ event: string; data: TurnStreamFrame }>): Response 
     `${frames.map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n`).join('\n')}\n`,
     { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
   )
+}
+
+/**
+ * A stream that delivers its frames and then breaks before the server's close
+ * arrives: the body errors on the read after them, as a dropped connection does.
+ */
+function sseThenBreak(frames: Array<{ event: string; data: TurnStreamFrame }>): Response {
+  let sent = false
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (sent) { controller.error(new TypeError('network error')); return }
+      sent = true
+      controller.enqueue(new TextEncoder().encode(frames.map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`).join('')))
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
 }
 
 describe('agentsApi.chat', () => {
@@ -243,14 +260,36 @@ describe('agentsApi.chat', () => {
           },
         },
       ]))
+      // A blocked turn is not over: a connection that ends while it waits is
+      // reopened, and the turn is followed on to its reply.
+      .mockResolvedValueOnce(sse([{
+        event: 'turn.snapshot',
+        data: {
+          type: 'turn.snapshot',
+          turn: {
+            schema_version: 'run_turn.v1', run_id: 'run-4', state: 'done',
+            source: 'run_events', parts: [], blocked_on: null, cursor: 1, updated_at: null,
+          },
+        },
+      }]))
+      .mockResolvedValueOnce(jsonResponse([{
+        id: 'message-assistant-4', session_id: 'session-4', space_id: 'space-1', user_id: 'user-1',
+        role: 'assistant', content: 'Approved and done.', metadata_json: null,
+        parent_message_id: 'message-user-4', run_id: 'run-4', created_at: '2026-07-26T10:00:02.000Z',
+      }]))
     globalThis.fetch = fetchMock as unknown as typeof fetch
 
-    // The stream ends while blocked, which the client reports as such.
-    await expect(agentsApi.chat('agent-1', { message: 'Hello' },
-      { spaceId: 'space-1', onTurn: turn => { turns.push(turn) } })).rejects.toThrow()
+    vi.useFakeTimers()
+    try {
+      const result = agentsApi.chat('agent-1', { message: 'Hello' },
+        { spaceId: 'space-1', onTurn: turn => { turns.push(turn) } })
+      await vi.advanceTimersByTimeAsync(10_000)
+      await expect(result).resolves.toMatchObject({ ok: true, reply: 'Approved and done.' })
+    } finally {
+      vi.useRealTimers()
+    }
 
-    const blocked = turns[turns.length - 1]!
-    expect(blocked.state).toBe('blocked')
+    const blocked = turns.find(turn => turn.state === 'blocked')!
     expect(blocked.blocked_on).toBe('authorization')
   })
 
@@ -354,5 +393,300 @@ describe('streamTurnParts — how a stream is allowed to end', () => {
     ) as unknown as typeof fetch
 
     await expect(streamTurnParts('run-1', { onTurn: () => {} })).resolves.toBeUndefined()
+  })
+
+  it('keeps the settled state when the connection breaks after it', async () => {
+    // The Room surface, Source progress and Topic collection read this way:
+    // a break after `done` is not a stream that ended before the turn settled.
+    const seen: RunTurn['state'][] = []
+    globalThis.fetch = vi.fn().mockResolvedValue(sseThenBreak([
+      { event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('working') } },
+      { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: 'run-1', state: 'done', blocked_on: null } },
+    ])) as unknown as typeof fetch
+
+    await expect(streamTurnParts('run-1', { onTurn: next => seen.push(next.state) })).resolves.toBeUndefined()
+    expect(seen).toEqual(['working', 'done'])
+  })
+
+  it('reports a stream that closed without a single frame', async () => {
+    // An empty 200 — a proxy that cut the response — says nothing about the
+    // turn. Resolving would tell the caller the turn had ended.
+    globalThis.fetch = vi.fn().mockResolvedValue(
+      new Response('', { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    ) as unknown as typeof fetch
+
+    await expect(streamTurnParts('run-1', { onTurn: () => {} }))
+      .rejects.toMatchObject({ status: 502, code: 'turn_stream_interrupted' })
+  })
+})
+
+describe('followTurn — a dropped connection is not the turn ending', () => {
+  beforeEach(() => {
+    setSpaceContext('space-default')
+  })
+
+  const turn = (state: RunTurn['state']): RunTurn => ({
+    schema_version: 'run_turn.v1',
+    run_id: 'run-1',
+    state,
+    source: 'run_events',
+    parts: [{ type: 'tool_call', index: 0, call_id: 'c1', name: 'search', kind: null, status: 'succeeded', input: null, output: null }],
+    blocked_on: null,
+    cursor: 1,
+    updated_at: null,
+  })
+
+  it('reopens a chat turn whose stream dropped mid-work and returns its saved reply', async () => {
+    // The Run keeps working on the server when the connection breaks. Showing
+    // the break as the turn failing would mark a finished reply as failed.
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(jsonResponse({ status: 'succeeded', data: {
+          space_id: 'space-1', schema_version: 'chat_turn_accepted.v1', session_id: 'session-1',
+          run_id: 'run-1', user_message_id: 'message-user-1', status: 'queued',
+          event_stream_url: '/api/v1/runs/run-1/turn/stream',
+          backend: { runtime_profile_id: 'runtime-profile-1', runtime_key: 'opencode' },
+        } }, 202))
+        .mockResolvedValueOnce(sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('working') } }]))
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce(sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('done') } }]))
+        .mockResolvedValueOnce(jsonResponse([{
+          id: 'message-assistant-1', session_id: 'session-1', space_id: 'space-1', user_id: 'user-1',
+          role: 'assistant', content: 'Durable reply.', metadata_json: null,
+          parent_message_id: 'message-user-1', run_id: 'run-1', created_at: '2026-07-26T10:00:02.000Z',
+        }]))
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      const result = agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' })
+      await vi.advanceTimersByTimeAsync(10_000)
+      await expect(result).resolves.toMatchObject({ ok: true, reply: 'Durable reply.' })
+      expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+        '/api/v1/actions/agent.chat.send',
+        '/api/v1/runs/run-1/turn/stream',
+        '/api/v1/runs/run-1/turn/stream',
+        '/api/v1/runs/run-1/turn/stream',
+        '/api/v1/sessions/session-1/messages',
+      ])
+      // The turn command itself is never sent twice.
+      expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('agent.chat.send'))).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['done', 'failed'] as const)('ends on a %s frame even when the connection breaks after it', async state => {
+    // The settled frame is the server's last word. A reconnect after it could
+    // only be refused (the reader lost the Run) or repeat it, and a refusal
+    // would end a finished follow as a failure.
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sseThenBreak([
+        { event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('working') } },
+        { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: 'run-1', state, blocked_on: null } },
+      ]))
+      .mockResolvedValue(jsonResponse({ detail: 'Run not found' }, 404))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(followTurn('run-1', { onTurn: () => {} })).resolves.toMatchObject({ state })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('ends on a settled opening snapshot without waiting for the close', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sseThenBreak([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('done') } }]))
+      .mockResolvedValue(jsonResponse({ detail: 'Run not found' }, 404))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(followTurn('run-1', { onTurn: () => {} })).resolves.toMatchObject({ state: 'done' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry a refusal', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ detail: 'Run not found' }, 404))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(followTurn('run-1', { onTurn: () => {} })).rejects.toMatchObject({ status: 404 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps following through broken connections until the server settles the turn', async () => {
+    // No number of broken connections makes the turn failed: only the server
+    // says how it ended. A person shown a failure would send it again.
+    vi.useFakeTimers()
+    try {
+      let failures = 12
+      const fetchMock = vi.fn().mockImplementation(async () => {
+        if (failures-- > 0) throw new TypeError('Failed to fetch')
+        return sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('done') } }])
+      })
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+      const interruptions: number[] = []
+
+      const result = followTurn('run-1', { onTurn: () => {}, onInterrupted: count => interruptions.push(count) })
+      await vi.advanceTimersByTimeAsync(200_000)
+      await expect(result).resolves.toMatchObject({ state: 'done' })
+      expect(fetchMock).toHaveBeenCalledTimes(13)
+      // Counted up while nothing arrived, and cleared by the connection that did.
+      expect(interruptions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('backs off when every connection breaks right after its opening snapshot', async () => {
+    // Every connection opens with a snapshot, so a snapshot alone is not
+    // progress. Counting it as such reopened a stream that kept breaking
+    // once a second for as long as it kept breaking.
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn().mockImplementation(async () => new Response(
+        `event: turn.snapshot\ndata: ${JSON.stringify({ type: 'turn.snapshot', turn: turn('working') })}\n\n`
+          + `event: server.error\ndata: ${JSON.stringify({ error: 'turn_stream_unavailable', message: 'Turn stream unavailable' })}\n\n`,
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ))
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+      const controller = new AbortController()
+
+      const result = followTurn('run-1', { onTurn: () => {}, signal: controller.signal })
+      const ended = expect(result).rejects.toMatchObject({ name: 'AbortError' })
+      await vi.advanceTimersByTimeAsync(60_000)
+      // Waits of 1, 2, 4, 8 and then 10 seconds: nine connections in a minute, not sixty.
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(8)
+      expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(10)
+      // Cancelling ends the follow at once, during a wait.
+      const before = fetchMock.mock.calls.length
+      controller.abort()
+      await ended
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(fetchMock).toHaveBeenCalledTimes(before)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts the wait over once a connection brings something new', async () => {
+    vi.useFakeTimers()
+    try {
+      const snapshot = (cursor: number) => sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: { ...turn('working'), cursor } } }])
+      const starts: number[] = []
+      const responses = [
+        () => { throw new TypeError('Failed to fetch') },
+        () => { throw new TypeError('Failed to fetch') },
+        () => { throw new TypeError('Failed to fetch') },
+        // The turn moved on while the connection was down: this one is news.
+        () => snapshot(2),
+        () => sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turn('done') } }]),
+      ]
+      const fetchMock = vi.fn().mockImplementation(async () => { starts.push(Date.now()); return responses[starts.length - 1]!() })
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      const result = followTurn('run-1', { onTurn: () => {} })
+      await vi.advanceTimersByTimeAsync(60_000)
+      await expect(result).resolves.toMatchObject({ state: 'done' })
+      const waits = starts.slice(1).map((at, index) => at - starts[index]!)
+      // 1s, 2s, 4s while nothing arrived, then back to 1s after the news.
+      expect(waits).toEqual([1_000, 2_000, 4_000, 1_000])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('the reply of a turn the server settled as done', () => {
+  beforeEach(() => {
+    setSpaceContext('space-default')
+  })
+
+  const done: RunTurn = {
+    schema_version: 'run_turn.v1', run_id: 'run-1', state: 'done', source: 'run_events',
+    parts: [], blocked_on: null, cursor: 1, updated_at: null,
+  }
+  const accepted = () => jsonResponse({ status: 'succeeded', data: {
+    space_id: 'space-1', schema_version: 'chat_turn_accepted.v1', session_id: 'session-1',
+    run_id: 'run-1', user_message_id: 'message-user-1', status: 'queued',
+    event_stream_url: '/api/v1/runs/run-1/turn/stream',
+    backend: { runtime_profile_id: 'runtime-profile-1', runtime_key: 'opencode' },
+  } }, 202)
+  const settled = () => sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: done } }])
+  const reply = {
+    id: 'message-assistant-1', session_id: 'session-1', space_id: 'space-1', user_id: 'user-1',
+    role: 'assistant', content: 'Durable reply.', metadata_json: null,
+    parent_message_id: 'message-user-1', run_id: 'run-1', created_at: '2026-07-26T10:00:02.000Z',
+  }
+
+  it('reads the reply again after a broken connection and a 5xx, without sending the turn again', async () => {
+    // The turn is already done on the server. A failed read of what it wrote
+    // must not turn it into a failed turn.
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(accepted())
+        .mockResolvedValueOnce(settled())
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce(jsonResponse({ detail: 'Bad gateway' }, 502))
+        .mockResolvedValueOnce(jsonResponse([reply]))
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      const result = agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' })
+      await vi.advanceTimersByTimeAsync(30_000)
+      await expect(result).resolves.toMatchObject({ ok: true, reply: 'Durable reply.' })
+      expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+        '/api/v1/actions/agent.chat.send',
+        '/api/v1/runs/run-1/turn/stream',
+        '/api/v1/sessions/session-1/messages',
+        '/api/v1/sessions/session-1/messages',
+        '/api/v1/sessions/session-1/messages',
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a refused read as a refused read of a finished turn', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(accepted())
+      .mockResolvedValueOnce(settled())
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Session not found' }, 404))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' }))
+      .rejects.toMatchObject({ name: 'TurnReplyRefusedError', status: 404, runId: 'run-1' })
+    // A refusal is not read again.
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('stays a finished turn when no saved reply is found', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce(accepted())
+        .mockResolvedValueOnce(settled())
+        .mockImplementation(async () => jsonResponse([]))
+      globalThis.fetch = fetchMock as unknown as typeof fetch
+
+      const result = agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' })
+      await vi.advanceTimersByTimeAsync(30_000)
+      await expect(result).resolves.toMatchObject({ ok: true, assistant_message: null, run_id: 'run-1' })
+      // A bounded number of reads, then the turn is reported as it stands.
+      expect(fetchMock).toHaveBeenCalledTimes(6)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('whether a keyed command may have been recorded', () => {
+  it('is unknown without an answer, on a 5xx, and while the first attempt still runs', () => {
+    expect(isCommandOutcomeUnknown(new TypeError('Failed to fetch'))).toBe(true)
+    expect(isCommandOutcomeUnknown(new Error('Command did not complete'))).toBe(true)
+    expect(isCommandOutcomeUnknown(new ApiRequestError('Bad gateway', 502))).toBe(true)
+    expect(isCommandOutcomeUnknown(new ApiRequestError('In progress', 409, 'idempotency_in_progress'))).toBe(true)
+  })
+
+  it('is known once the server refused it', () => {
+    // A refusal is kept against its key, so the next attempt needs a new one.
+    expect(isCommandOutcomeUnknown(new ApiRequestError('Turn in progress', 409, 'operation_conflict'))).toBe(false)
+    expect(isCommandOutcomeUnknown(new ApiRequestError('Not found', 404))).toBe(false)
+    expect(isCommandOutcomeUnknown(new ApiRequestError('Invalid', 422, 'operation_invalid_input'))).toBe(false)
   })
 })

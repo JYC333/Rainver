@@ -175,10 +175,21 @@ export async function enqueueRefRelease(db:Queryable,w:Pick<ExecutionWorkspaceRo
   list=refs;
  }else list=mergeDelayedRefs(kind,live?.release_refs??[],refs,at);
  const scan=extra.history_scan??live?.history_scan;
- const dues=list.map(dueOf).filter(Number.isFinite);
- if(scan)dues.push(Date.parse(scan.due_at));
+ let earliestDue=Infinity,latestDue=-Infinity;
+ for(const ref of list){
+  const due=dueOf(ref);
+  if(!Number.isFinite(due))continue;
+  earliestDue=Math.min(earliestDue,due);
+  latestDue=Math.max(latestDue,due);
+ }
+ if(scan){
+  const due=Date.parse(scan.due_at);
+  earliestDue=Math.min(earliestDue,due);
+  latestDue=Math.max(latestDue,due);
+ }
  // An unconfirmed operation or an unfinished history scan is continued at once.
- const first=live?.inflight||scan?new Date():kind==='ref_pages'||!dues.length?at:new Date(Math.min(...dues)),until=kind==='ref_pages'||!dues.length?at:new Date(Math.max(...dues));
+ const first=live?.inflight||scan?new Date():kind==='ref_pages'||earliestDue===Infinity?at:new Date(earliestDue);
+ const until=kind==='ref_pages'||latestDue===-Infinity?at:new Date(latestDue);
  // A fresh operation id fences any older Job's database writes; the Host-side
  // fence is `inflight`, which is carried over and re-sent, never dropped.
  const resource:WorkspaceCleanupResource={version:1,kind,operation_id:randomUUID(),workspace:{id:w.id,generation:w.generation},expected_commit:'',retain_branch:true,release_refs:list,state:'pending',attempts:0,error:null,next_retry_at:first.toISOString(),
@@ -523,17 +534,22 @@ export async function advanceRefRelease(db:Queryable,w:Row,key:string,r:Workspac
   await save({...outcome,proof_waits,state:'retry_wait',attempts:0,error:unprovenPin.reason,next_retry_at:new Date(now+wait).toISOString()});
   throw new JobDeferredError(unprovenPin.reason,wait);
  }
- const dueLeft=(outcome.release_refs??[]).filter(x=>dueOf(x)<=now);
- const later=(outcome.release_refs??[]).filter(x=>dueOf(x)>now);
+ let hasDueRefs=false;
+ let nextDueAt: number | undefined;
+ for(const ref of outcome.release_refs??[]){
+  const due=dueOf(ref);
+  if(due<=now)hasDueRefs=true;
+  else if(due>now)nextDueAt=Math.min(nextDueAt??Infinity,due);
+ }
  const morePages=r.kind==='ref_pages'&&typeof outcome.owned_after==='string';
- if(dueLeft.length||morePages||outcome.history_scan){
+ if(hasDueRefs||morePages||outcome.history_scan){
   // More pages: progress is persisted; come straight back. Never reported finished early.
   await save({...outcome,state:'retry_wait',attempts:0,error:null,next_retry_at:new Date(now+1000).toISOString()});
   return page('workspace_refs_next_page');
  }
- if(later.length){
+ if(nextDueAt!==undefined){
   // Items not yet due wait for the earliest of their own due times.
-  const at=Math.min(...later.map(dueOf));
+  const at=nextDueAt;
   await save({...outcome,state:'pending',attempts:0,error:null,next_retry_at:new Date(at).toISOString()});
   throw new JobDeferredError('workspace_refs_not_due',Math.max(1000,at-now));
  }

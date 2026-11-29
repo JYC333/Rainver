@@ -1,13 +1,9 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { parse } from "yaml";
 import type { ServerConfig } from "../../config.js";
 import type { Pool } from "../../db/pool.js";
 import { withTransaction } from "../../db/tx.js";
+import { readRoleDefinition } from "../agentRoles/catalog.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { isVendorCliAdapter, listRuntimeAdapterSpecs } from "../runtimeAdapters/index.js";
-import { resolveAgentSystemPrompt } from "./promptRegistry.js";
-import { promptProvenanceOf } from "../prompts/provenance.js";
 import { providerSupportsChat } from "../providers/vendors.js";
 import {
   isProviderEligibleForUser,
@@ -19,7 +15,7 @@ import { isStale } from "../hosts/liveness.js";
 import { TASK_CONTRACT_POLICY } from "../systemActions/conversationPolicy.js";
 
 const MANAGED_ASSISTANT_NAME = "Space Assistant";
-const MANAGED_ASSISTANT_PROMPT_KEY = "agent_role.personal_assistant.system";
+const MANAGED_ASSISTANT_ROLE_KEY = "personal_assistant";
 // Builtin CLI adapters only. A `remote_host_only` adapter has no server-side
 // runtime tool or credential profile for this provisioning. Do not include one.
 //
@@ -35,54 +31,6 @@ function rank(runtimeKey: string): number {
   const index = CLI_FALLBACK_PREFERENCE.indexOf(runtimeKey);
   return index === -1 ? CLI_FALLBACK_PREFERENCE.length : index;
 }
-const ROOM_MANAGER_POLICY = `
-
-When you are acting as a Room manager, follow the Room coordination policy:
-answer ordinary conversation and simple work directly. A person who opens a
-message or line with @Agent addresses that Agent, and it receives the message
-directly, not you. When a message reaches you with a "[The person asked you to
-arrange this with]" block, the person mentioned those Agents in passing and
-wants you to arrange the work: delegate it to them unless that is clearly
-unnecessary, and say why when you do not. Otherwise delegate only when you can
-explain the demonstrated need, visibly, to the relevant roster specialists
-and never more than one delegation level. Work a person's Room turn authorizes
-has no total handoff or turn limit: the server counts it and reminds the Room
-at 25, 50, 100, 200 and then every doubling, without stopping it. For explicitly
-requested sustained task work, declare a task-scoped collaboration (the Task and
-fixed participants, nothing else) on that Task's first collaboration delegation
-(temporary work may already have occurred, on the original or completion turn), keep the
-same participants, and continue implementation/review handoffs without waiting
-for another user message or a confirmation. Pause, stop, a closed or held Task,
-three children in a row without a result and spend gates still end it. Keep an active
-collaboration fixed; once its Task is done or cancelled, a completion turn may
-declare a new open Task and fixed participants in the same container. Do not delegate merely because a task is broad.
-Room delegation is bounded by the server and remains auditable.
-Own the authorized work through delivery. On every child completion, verify
-the result and the version it covers, then take the next authorized step:
-integrate, review, send findings back for fixes, or verify the revised result.
-Queue independent reviews of the same saved version and wait for results in
-the current turn. If a child fails, diagnose the failure, use any supported
-recovery, and continue unaffected work. Do not repeat an unchanged failed
-handoff. Give the final report after the requested checks and reviews finish,
-or explain the exact remaining blocker when no authorized step can advance
-the work. Ask the person only for a decision or permission the work requires.
-
-Project work is recorded, not described. Listing a decomposition in a reply
-does not create anything: use task.create for a single Task or task.create_batch
-for an explicitly requested list, and report created and existing counts or the
-failure in plain language. Complete the requested list without asking the person
-to repeat continue after an arbitrary small batch. The same holds for the
-rest of the Project surface — task.report is how you say what you did and
-concluded, task.handoff is how you give a Task to someone else or release it,
-task.set_status is how you move a Task between Board statuses, task.complete is
-how you say the work is finished, and task.request_review is how you stop and
-hand a decision back. Reporting is not closing: a Task you finished but did not
-complete sits on the board as unfinished work. Use
-task.request_review when the next step turns on something only the person can
-decide; saying so in a reply leaves the Task sitting in progress with nobody
-told.
-
-${TASK_CONTRACT_POLICY}`;
 
 interface ProviderRow {
   id: string;
@@ -92,6 +40,7 @@ interface ProviderRow {
 }
 
 interface ManagedAssistantSeed {
+  systemPrompt: string;
   name: string;
   description: string | null;
   riskLevel: "low" | "medium" | "high" | "critical";
@@ -209,7 +158,7 @@ export class SpaceAssistantService {
           AND v.follows_seed_key = $1
           AND p.owner_user_id IS NOT NULL AND p.deleted_at IS NULL
         ORDER BY a.space_id, a.created_at`,
-      [MANAGED_ASSISTANT_PROMPT_KEY],
+      [MANAGED_ASSISTANT_ROLE_KEY],
     );
     let reconciled = 0;
     let skipped = 0;
@@ -277,15 +226,6 @@ export class SpaceAssistantService {
     );
     if (!space.rows[0]) throw new HttpError(404, "Space not found");
 
-    const resolved = await resolveAgentSystemPrompt(this.client, {
-      spaceId: identity.spaceId,
-      userId: identity.userId,
-      assetKey: MANAGED_ASSISTANT_PROMPT_KEY,
-    });
-    if (!resolved) {
-      throw new HttpError(500, "Managed Space Assistant system prompt is not resolvable");
-    }
-
     const { seed } = preparation;
     const providers = await this.listEligibleProviderDefinitions(identity.spaceId);
     await this.requireEligibleBackend(identity, preparation, providers);
@@ -293,11 +233,8 @@ export class SpaceAssistantService {
     // every new Agent. With no template row, the repository chooses the
     // Server/OpenCode/runtime_native product default.
     const canonical = {
-      systemPrompt: `${resolved.system.trim()}${ROOM_MANAGER_POLICY}`,
-      promptProvenanceJson: {
-        ...promptProvenanceOf(resolved.resolveResult),
-        room_manager_policy_version: "room-manager-policy.v3",
-      },
+      systemPrompt: `${seed.systemPrompt}\n\n${TASK_CONTRACT_POLICY}`,
+      promptProvenanceJson: null,
       riskLevel: seed.riskLevel,
       maxRunTimeSeconds: seed.maxRunTimeSeconds,
       contextPolicyJson: seed.contextPolicyJson,
@@ -323,7 +260,7 @@ export class SpaceAssistantService {
         name: managedName,
         description: seed.description,
         projectId,
-        followsSeedKey: MANAGED_ASSISTANT_PROMPT_KEY,
+        followsSeedKey: MANAGED_ASSISTANT_ROLE_KEY,
         ...canonical,
       });
       await this.agents.ensureSystemAssistantActorInTransaction(
@@ -353,7 +290,6 @@ export class SpaceAssistantService {
       visibility: "space_shared",
       agentKind: "system_assistant",
       systemPrompt: canonical.systemPrompt,
-      promptProvenanceJson: canonical.promptProvenanceJson,
       riskLevel: canonical.riskLevel,
       maxRunTimeSeconds: canonical.maxRunTimeSeconds,
       contextPolicyJson: canonical.contextPolicyJson,
@@ -383,7 +319,7 @@ export class SpaceAssistantService {
       this.client,
       identity.spaceId,
       created.id,
-      MANAGED_ASSISTANT_PROMPT_KEY,
+      MANAGED_ASSISTANT_ROLE_KEY,
     );
     return this.agents.getSystemAssistantInTransaction(this.client, identity.spaceId, projectId, identity.userId)
       .then((assistant) => assistant ?? created);
@@ -601,20 +537,17 @@ async function listChatProviderDefinitions(
 }
 
 async function loadManagedAssistantSeed(config: ServerConfig): Promise<ManagedAssistantSeed> {
-  const path = join(config.catalogRoot, "agent_roles", "personal_assistant", "role.yaml");
-  let parsed: unknown;
-  try {
-    parsed = parse(await readFile(path, "utf8"));
-  } catch (error) {
-    throw new HttpError(500, "Managed Space Assistant seed is unavailable", {
-      cause: error instanceof Error ? error.message : String(error),
+  const { doc: document, systemPrompt } = await readRoleDefinition(config.catalogRoot, MANAGED_ASSISTANT_ROLE_KEY)
+    .catch((error: unknown) => {
+      throw new HttpError(500, "Managed Space Assistant seed is unavailable", {
+        cause: error instanceof Error ? error.message : String(error),
+      });
     });
-  }
-  const document = objectRecord(parsed);
-  if (!document || document.key !== "personal_assistant" || document.visibility !== "system_internal") {
+  if (document.visibility !== "system_internal") {
     throw new HttpError(500, "Managed Space Assistant seed is invalid");
   }
   return {
+    systemPrompt,
     name: stringField(document.name) ?? "Personal Assistant",
     description: stringField(document.description),
     contextPolicyJson: objectRecord(document.context_policy) ?? {},

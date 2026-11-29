@@ -70,6 +70,7 @@ export default function ActivityDetailPage() {
     }
   }
 
+  const operationalAlert = row?.source_type === 'operational_alert' && row.target_path !== undefined
   return (
     <div className="p-6 space-y-6 max-w-3xl">
       <Button variant="ghost" size="sm" asChild>
@@ -113,7 +114,12 @@ export default function ActivityDetailPage() {
             )}
           </div>
           <p className="text-sm whitespace-pre-wrap">{row.content}</p>
-          {row.metadata_json && Object.keys(row.metadata_json).length > 0 && (
+          {operationalAlert && row.target_path && (
+            <Button size="sm" variant="outline" asChild>
+              <Link to={row.target_path}>{t('activity_ui.queue.open_destination')}</Link>
+            </Button>
+          )}
+          {!operationalAlert && row.metadata_json && Object.keys(row.metadata_json).length > 0 && (
             <pre className="text-xs bg-muted/50 rounded-md p-3 overflow-auto max-h-64">
               {JSON.stringify(row.metadata_json, null, 2)}
             </pre>
@@ -137,7 +143,7 @@ export default function ActivityDetailPage() {
               />
             </div>
           )}
-          {(row.status === 'raw' || row.status === 'processed') && (
+          {!operationalAlert && (row.status === 'raw' || row.status === 'processed') && (
             <div className="pt-2 border-t border-border">
               <Button
                 size="sm"

@@ -1,3 +1,5 @@
+import { useAppTranslation } from '../../i18n'
+import { AutonomousResources, readResourceSelection } from './AutonomousResources'
 import { useEffect, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useSpaceNavigate as useNavigate, SpaceLink as Link } from '../../core/spaceNav'
@@ -57,6 +59,7 @@ function Toggle({ checked, onChange, label, note }: { checked: boolean; onChange
 }
 
 export default function AgentFormPage() {
+  const { t } = useAppTranslation()
   const { roleId } = useParams()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -80,6 +83,8 @@ export default function AgentFormPage() {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  const [resources, setResources] = useState(() => readResourceSelection(undefined))
+  const [resourcesEdited, setResourcesEdited] = useState(false)
   const [schedule, setSchedule] = useState<ScheduleEditorValue>(() => scheduleEditorFromConfig(null))
   const [riskLevel, setRiskLevel] = useState<'low' | 'medium' | 'high' | 'critical'>('medium')
   const [inputs, setInputs] = useState<Record<string, boolean>>({})
@@ -117,6 +122,8 @@ export default function AgentFormPage() {
     setName('')
     setDescription('')
     setSystemPrompt('')
+    setResources(readResourceSelection(undefined))
+    setResourcesEdited(false)
     setSchedule(scheduleEditorFromConfig(null))
     setRiskLevel('medium')
     setInputs({})
@@ -138,6 +145,7 @@ export default function AgentFormPage() {
         const v = await agentRolesApi.getVersion(t.id, t.current_version_id)
         if (!active) return
         setVersion(v)
+        setResources(readResourceSelection(v.context_policy_json))
         setRiskLevel(v.execution_constraints.risk_level)
         setSystemPrompt('')
         setSchedule(scheduleEditorFromConfig(v.schedule_defaults_json))
@@ -159,7 +167,8 @@ export default function AgentFormPage() {
   function buildContextConfig(): Record<string, unknown> {
     const base = version?.context_policy_json ?? {}
     const enabledInputs = Object.entries(inputs).filter(([, on]) => on).map(([key]) => key)
-    return buildContextPolicy(base, enabledInputs)
+    const policy = buildContextPolicy(base, enabledInputs)
+    return resourcesEdited ? { ...policy, system_resources: resources } : policy
   }
 
   function buildOutputConfig(): Record<string, unknown> {
@@ -177,7 +186,8 @@ export default function AgentFormPage() {
       const common = {
         name: name.trim(),
         description: description.trim() || null,
-        system_prompt: systemPrompt.trim() || null,
+        // The work guide is kept exactly as written; only a blank one is no guide.
+        system_prompt: systemPrompt.trim() ? systemPrompt : null,
         schedule_config_json: scheduleConfigFromEditor(schedule),
         context_policy_json: buildContextConfig(),
         output_policy_json: buildOutputConfig(),
@@ -346,6 +356,11 @@ export default function AgentFormPage() {
             value={retrievalToolDomains}
             onChange={setRetrievalToolDomains}
           />
+        </Card>
+
+        <Card className="p-4 space-y-3">
+          <CardTitle>{t('autonomous_resources.title')}</CardTitle>
+          <AutonomousResources roleId={role?.id} value={resources} onChange={value => { setResources(value); setResourcesEdited(true) }} />
         </Card>
 
         <Card className="p-4 space-y-3">

@@ -5,7 +5,7 @@ import { pluginFrontendEntries, type PluginOperationManifest } from '@rainver/pr
 import { ProjectPluginNavigation } from '../ProjectPluginNavigation';
 import { PluginSlot } from '../PluginSlot';
 import { ProjectPluginBindingsCard } from '../ProjectPluginBindingsCard';
-import { announceProjectPluginBindingsChanged } from '../useProjectPluginBindings';
+import { announceProjectPluginBindingsChanged, onProjectPluginBindingsChanged } from '../useProjectPluginBindings';
 import { announcePluginStateChanged } from '../pluginStateEvents';
 import { callOperation, pluginsApi, projectsApi, queryOperation } from '../../../api/client';
 
@@ -59,11 +59,16 @@ const at = (element: React.ReactNode) => render(<MemoryRouter initialEntries={['
 
 it('offers a Project-level entry only where its binding is effective, beside unbound-model entries', async () => {
   at(<ProjectPluginNavigation onNavigate={() => {}} />);
-  await waitFor(() => expect(queryOperation).toHaveBeenCalledWith('official_plugin.project_binding.list', { project_id: 'project' }, { spaceId: 'space' }));
+  await waitFor(() => expect(queryOperation).toHaveBeenCalledWith('official_plugin.project_binding.list', { project_id: 'project' }, { spaceId: 'space', signal: expect.any(AbortSignal) }));
   expect(screen.getByRole('link', { name: 'Records' })).toBeTruthy();
   expect(screen.queryByRole('link', { name: 'Applications' })).toBeNull();
+  vi.mocked(queryOperation).mockImplementationOnce(() => new Promise(() => {}));
+  fireEvent.focus(window);
+  const staleSignal = vi.mocked(queryOperation).mock.lastCall?.[2]?.signal;
+  expect(staleSignal?.aborted).toBe(false);
   state = { status: 'bound', effective: true, can_manage: true };
   fireEvent.focus(window);
+  expect(staleSignal?.aborted).toBe(true);
   await screen.findByRole('link', { name: 'Applications' });
 });
 
@@ -78,10 +83,34 @@ it('keeps a Project-level slot closed until the binding is effective', async () 
 });
 
 it('lets an owner-level person bind with one keyed command and shows state only to others', async () => {
-  vi.mocked(callOperation).mockResolvedValue({ status: 'succeeded', data: {} } as never);
+  vi.mocked(callOperation).mockImplementationOnce(async () => {
+    state = { status: 'bound', effective: true, can_manage: true };
+    return { status: 'succeeded', data: {} } as never;
+  });
   const view = at(<ProjectPluginBindingsCard projectId="project" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Bind Applications to this Project' }));
-  await waitFor(() => expect(callOperation).toHaveBeenCalledWith('official_plugin.project_binding.bind', { plugin_id: 'bind_probe', project_id: 'project' }, expect.any(String), { spaceId: 'space' }));
+  const button = await screen.findByRole('button', { name: 'Bind Applications to this Project' });
+  const readsBeforeBind = vi.mocked(queryOperation).mock.calls.length;
+  const announced = vi.fn();
+  const unsubscribe = onProjectPluginBindingsChanged('project', announced);
+  try {
+    await act(async () => { fireEvent.click(button); });
+    expect(queryOperation).toHaveBeenCalledTimes(readsBeforeBind + 1);
+    expect(screen.getByText('Bound')).toBeInTheDocument();
+    await waitFor(() => expect(callOperation).toHaveBeenCalledWith('official_plugin.project_binding.bind', { plugin_id: 'bind_probe', project_id: 'project' }, expect.any(String), { spaceId: 'space' }));
+    expect(announced).toHaveBeenCalledTimes(1);
+
+    vi.mocked(callOperation).mockImplementationOnce(async () => {
+      state = { status: 'unbound', effective: false, can_manage: true };
+      throw new Error('Response unavailable');
+    });
+    const unbind = screen.getByRole('button', { name: 'Unbind Applications from this Project' });
+    await act(async () => { fireEvent.click(unbind); });
+    expect(announced).toHaveBeenCalledTimes(2);
+    expect(queryOperation).toHaveBeenCalledTimes(readsBeforeBind + 2);
+    expect(screen.getByText('Unbound')).toBeInTheDocument();
+  } finally {
+    unsubscribe();
+  }
   view.unmount();
   state = { status: 'bound', effective: true, can_manage: false };
   at(<ProjectPluginBindingsCard projectId="project" />);
@@ -94,12 +123,19 @@ it('closes an independently mounted slot as soon as its Project binding change i
   state = { status: 'bound', effective: true, can_manage: true };
   at(<PluginSlot pluginId="bind_probe" entryId="records" />);
   await screen.findByText('Bound records view');
+  vi.mocked(queryOperation).mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  const pendingSignal = vi.mocked(queryOperation).mock.lastCall?.[2]?.signal;
+  expect(pendingSignal?.aborted).toBe(false);
   state = { status: 'unbound', effective: false, can_manage: true };
   // Another Project's announcement leaves this slot alone.
-  announceProjectPluginBindingsChanged('other-project');
-  await new Promise(resolve => setTimeout(resolve, 20));
+  const readsBeforeAnnouncement = vi.mocked(queryOperation).mock.calls.length;
+  await act(async () => { announceProjectPluginBindingsChanged('other-project'); });
+  expect(queryOperation).toHaveBeenCalledTimes(readsBeforeAnnouncement);
+  expect(pendingSignal?.aborted).toBe(false);
   expect(screen.getByText('Bound records view')).toBeTruthy();
-  announceProjectPluginBindingsChanged('project');
+  await act(async () => { announceProjectPluginBindingsChanged('project'); });
+  expect(pendingSignal?.aborted).toBe(true);
   await screen.findByText('This module is disabled or you no longer have access.');
   expect(screen.queryByText('Bound records view')).toBeNull();
 });

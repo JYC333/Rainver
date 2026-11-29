@@ -246,6 +246,43 @@ describe("JobWorker", () => {
     ]);
   });
 
+  it.each([true, false])("checks the running lease while the start event is pending (renewed=%s)", async (renewed) => {
+    vi.useFakeTimers();
+    let finishStartEvent!: () => void;
+    const startEvent = new Promise<void>((resolve) => { finishStartEvent = resolve; });
+    const queue = {
+      claimNext: async () => makeJob({ job_type: "agent_run" }),
+      startJob: async () => true,
+      completeJob: vi.fn(async () => true),
+      failJob: vi.fn(),
+      touchHeartbeat: vi.fn(async () => renewed),
+      appendJobEvent: vi.fn().mockReturnValueOnce(startEvent),
+    };
+    const handler = vi.fn(async () => ({ ok: true }));
+    const registry = new JobHandlerRegistry();
+    registry.register("agent_run", handler);
+    const worker = new JobWorker(queue as never, registry, "worker-1", ["agent_run"], 100);
+    const processing = worker.processOne();
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(queue.appendJobEvent).toHaveBeenCalledWith(expect.objectContaining({ message: "Job started by server worker" }));
+      expect(queue.touchHeartbeat).toHaveBeenCalledExactlyOnceWith("job-1", "worker-1");
+      expect(handler).not.toHaveBeenCalled();
+
+      finishStartEvent();
+      expect(await processing).toMatchObject({ status: renewed ? "completed" : "failed", job_id: "job-1" });
+      expect(handler).toHaveBeenCalledTimes(renewed ? 1 : 0);
+      expect(queue.completeJob).toHaveBeenCalledTimes(renewed ? 1 : 0);
+      expect(queue.failJob).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(queue.touchHeartbeat).toHaveBeenCalledTimes(1);
+    } finally {
+      finishStartEvent();
+      await processing;
+      vi.useRealTimers();
+    }
+  });
+
   it("reports completion loss without overwriting the job state", async () => {
     const events: string[] = [];
     const queue = {

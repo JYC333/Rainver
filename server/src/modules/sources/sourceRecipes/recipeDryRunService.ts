@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type {
   SourcePolicyEnvelope,
   SourceRecipeDefinition,
@@ -151,7 +152,7 @@ export class SourceRecipeDryRunService {
         ? {
             failure_fixture: {
               content_sha256: sha256(primaryEndpointContent),
-              content_excerpt: primaryEndpointContent.slice(0, FAILURE_FIXTURE_EXCERPT_CHARS),
+              content_excerpt: excerptHead(primaryEndpointContent, FAILURE_FIXTURE_EXCERPT_CHARS),
               captured_at: startedAt,
             },
           }

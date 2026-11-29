@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MyAgent, MyAgentsPage as Page } from '@rainver/protocol'
 import MyAgentsPage from '../MyAgentsPage'
 import { agentsApi } from '../../../api/client'
+import { clearTabResidue } from '../../../lib/sessionResidue'
 
 vi.mock('../../../api/client', () => ({ agentsApi: { listMine: vi.fn() } }))
 const space = vi.hoisted(() => ({ preferredSpaceId: 'home' as string | null }))
@@ -45,12 +46,14 @@ describe('MyAgentsPage', () => {
 
     const own = await card('Own helper')
     expect(within(own).getByRole('link', { name: 'Details' })).toHaveAttribute('href', '/spaces/home/agents/own')
+    expect(within(own).getByRole('link', { name: 'Own helper' })).toHaveAttribute('href', '/spaces/home/agents/own')
     expect(within(own).getByRole('link', { name: 'Chat' })).toHaveAttribute('href', '/spaces/home/agents/own/chat')
     expect(within(own).getByText('No Room available')).toBeInTheDocument()
 
     // Room-only: its one Room by name, and no detail or chat.
     const room = await card('Room helper')
     expect(within(room).queryByRole('link', { name: 'Details' })).toBeNull()
+    expect(within(room).queryByRole('link', { name: 'Room helper' })).toBeNull()
     expect(within(room).queryByRole('link', { name: 'Chat' })).toBeNull()
     expect(within(room).getByRole('link', { name: 'Room: Applications · Drafts' })).toHaveAttribute('href', '/spaces/team/projects/p1/rooms?room=r1')
     expect(within(room).getByText(/shared it into your Rooms only/)).toBeInTheDocument()
@@ -159,6 +162,22 @@ describe('MyAgentsPage', () => {
     const slice = (all: MyAgent[], limit: number, offset: number): Page => ({ items: all.slice(offset, offset + limit), total: all.length, limit, offset, revision: revisionOf(all) })
     const reads = () => vi.mocked(agentsApi.listMine).mock.calls.map(([query]) => [query?.limit, query?.offset])
 
+    it('discards a quiet refresh from a previous session', async () => {
+      vi.mocked(agentsApi.listMine).mockResolvedValueOnce(page(many(1, 'Current')))
+      renderPage()
+      await screen.findByText('Current 0')
+
+      const late = deferred<Page>()
+      vi.mocked(agentsApi.listMine).mockReturnValueOnce(late.promise)
+      refresh()
+      expect(agentsApi.listMine).toHaveBeenCalledTimes(2)
+      clearTabResidue()
+      await act(async () => late.resolve(page(many(1, 'Previous session'))))
+
+      expect(screen.queryByText('Previous session 0')).not.toBeInTheDocument()
+      expect(screen.getByText('Current 0')).toBeInTheDocument()
+    })
+
     it('drops a refresh that was in flight when "Show more" loaded the next page', async () => {
       const all = many(120)
       vi.mocked(agentsApi.listMine).mockResolvedValueOnce(slice(all, 50, 0))
@@ -168,20 +187,21 @@ describe('MyAgentsPage', () => {
       vi.mocked(agentsApi.listMine).mockReturnValueOnce(late.promise)
       refresh()
       await waitFor(() => expect(agentsApi.listMine).toHaveBeenCalledTimes(2))
+      const pollSignal = vi.mocked(agentsApi.listMine).mock.calls[1]?.[1]?.signal
       vi.mocked(agentsApi.listMine).mockResolvedValueOnce(slice(all, 50, 50))
       await userEvent.click(screen.getByRole('button', { name: 'Show more' }))
       await screen.findByText('Helper 99')
       expect(agentsApi.listMine).toHaveBeenLastCalledWith({ manage: 'all', source: 'all', limit: 50, offset: 50 })
+      expect(pollSignal?.aborted).toBe(true)
       // The refresh read before the page answers last: it describes 50 entries, not the 100 shown.
-      late.resolve(slice(many(120, 'Stale'), 50, 0))
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await act(async () => { late.resolve(slice(many(120, 'Stale'), 50, 0)) })
       expect(cards()).toHaveLength(100)
       expect(screen.queryByText('Stale 0')).toBeNull()
       // The next refresh reads the whole loaded range again.
       vi.mocked(agentsApi.listMine).mockResolvedValueOnce(slice(many(120, 'Fresh'), 100, 0))
       refresh()
       await screen.findByText('Fresh 99')
-      expect(agentsApi.listMine).toHaveBeenLastCalledWith({ manage: 'all', source: 'all', limit: 100, offset: 0 })
+      expect(agentsApi.listMine).toHaveBeenLastCalledWith({ manage: 'all', source: 'all', limit: 100, offset: 0 }, { signal: expect.any(AbortSignal) })
       expect(cards()).toHaveLength(100)
     })
 
@@ -331,9 +351,7 @@ describe('MyAgentsPage', () => {
         if (query?.offset === 0) all = [entry({ agent_id: `x${n}`, name: `Churn ${n++}` }), ...all]
         return answer
       })
-      refresh()
-      await waitFor(() => expect(agentsApi.listMine).toHaveBeenCalledTimes(6))
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await act(async () => { refresh() })
       expect(agentsApi.listMine).toHaveBeenCalledTimes(6)
       expect(screen.queryByText(/Churn/)).toBeNull()
       expect(cards()).toHaveLength(250)
@@ -381,7 +399,7 @@ describe('MyAgentsPage', () => {
       expect(cards()).toHaveLength(250)
     })
 
-    it('lets the latest of a timed and a visibility refresh win, whichever answers last', async () => {
+    it('skips a timed refresh while a visibility refresh is running, then resumes', async () => {
       const interval = vi.spyOn(window, 'setInterval')
       vi.mocked(agentsApi.listMine).mockResolvedValueOnce(slice(many(10), 50, 0))
       renderPage()
@@ -394,12 +412,14 @@ describe('MyAgentsPage', () => {
       vi.mocked(agentsApi.listMine).mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
       refresh()
       tick()
-      await waitFor(() => expect(agentsApi.listMine).toHaveBeenCalledTimes(3))
-      newer.resolve(slice(many(10, 'Newer'), 50, 0))
-      await screen.findByText('Newer 9')
-      older.resolve(slice(many(10, 'Older'), 50, 0))
-      await new Promise(resolve => setTimeout(resolve, 20))
-      expect(screen.queryByText('Older 0')).toBeNull()
+      expect(agentsApi.listMine).toHaveBeenCalledTimes(2)
+      await act(async () => older.resolve(slice(many(10, 'Earlier'), 50, 0)))
+      expect(screen.getByText('Earlier 9')).toBeInTheDocument()
+
+      tick()
+      expect(agentsApi.listMine).toHaveBeenCalledTimes(3)
+      await act(async () => newer.resolve(slice(many(10, 'Newer'), 50, 0)))
+      expect(screen.getByText('Newer 9')).toBeInTheDocument()
       expect(cards()).toHaveLength(10)
     })
 
@@ -442,8 +462,7 @@ describe('MyAgentsPage', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Management' }))
       await userEvent.click(await screen.findByRole('option', { name: 'I can manage' }))
       await screen.findByText('Managed helper')
-      late.resolve(slice(many(3, 'Unfiltered'), 50, 0))
-      await new Promise(resolve => setTimeout(resolve, 20))
+      await act(async () => { late.resolve(slice(many(3, 'Unfiltered'), 50, 0)) })
       expect(screen.queryByText('Unfiltered 0')).toBeNull()
       expect(cards()).toHaveLength(1)
     })

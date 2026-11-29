@@ -208,32 +208,46 @@ describe("CustomSourceMaterializationService (real Postgres)", () => {
   it("a valid output writes source_items, source_snapshots, extracted_evidence, and artifacts, and marks the run succeeded", async () => {
     if (!db.available || !service) return;
     const { connId, runId } = await seedRun();
+    const output = validOutput();
+    const title = "t".repeat(1023);
+    const excerpt = "s".repeat(2047);
+    const author = "a".repeat(511);
+    const evidenceTitle = "q".repeat(1023);
+    const evidenceExcerpt = "e".repeat(4095);
+    Object.assign(output.items[0]!, {
+      title: title + "😀",
+      excerpt: excerpt + "😀",
+      author: author + "😀",
+      evidence: [{ evidence_type: "excerpt", title: evidenceTitle + "😀", content_excerpt: evidenceExcerpt + "😀" }],
+    });
     // full_snapshot retention: full_text would (correctly) strip the snapshot
     // before materialization — see the applyCustomSourceRetentionPolicy tests.
     const result = await service.materialize({
       run: { runId, spaceId: SPACE_A, sourceConnectionId: connId, handlerVersionId: randomUUID() },
       policyEnvelope: { ...POLICY_ENVELOPE, retention_policy: "full_snapshot" },
       sandboxFilesRoot: sandboxFilesRoot!,
-      rawOutputJson: validOutput(),
+      rawOutputJson: output,
     });
     expect(result.status).toBe("succeeded");
     expect(result.itemsCreated).toBe(1);
     expect(result.snapshotsCreated).toBe(1);
     expect(result.evidenceCreated).toBe(1);
 
-    const item = await db.pool.query<{ source_external_id: string; content_state: string; retention_policy: string }>(
-      `SELECT source_external_id, content_state, retention_policy FROM source_items WHERE space_id = $1`,
+    const item = await db.pool.query<{ source_external_id: string; content_state: string; retention_policy: string; title: string; excerpt: string; author: string }>(
+      `SELECT source_external_id, content_state, retention_policy, title, excerpt, author FROM source_items WHERE space_id = $1`,
       [SPACE_A],
     );
     expect(item.rows).toHaveLength(1);
     expect(item.rows[0]!.source_external_id).toBe("article-1");
     expect(item.rows[0]!.content_state).toBe("content_saved");
     expect(item.rows[0]!.retention_policy).toBe("full_snapshot");
+    expect(item.rows[0]).toMatchObject({ title, excerpt, author });
 
     const snapshots = await db.pool.query(`SELECT * FROM source_snapshots WHERE space_id = $1`, [SPACE_A]);
     expect(snapshots.rows).toHaveLength(1);
     const evidence = await db.pool.query(`SELECT * FROM extracted_evidence WHERE space_id = $1`, [SPACE_A]);
     expect(evidence.rows).toHaveLength(1);
+    expect(evidence.rows[0]).toMatchObject({ title: evidenceTitle, content_excerpt: evidenceExcerpt });
 
     // Two artifacts: the copied snapshot file and the stored raw output.json.
     const artifacts = await db.pool.query<{ storage_path: string }>(`SELECT storage_path FROM artifacts WHERE space_id = $1`, [SPACE_A]);

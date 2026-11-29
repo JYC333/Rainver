@@ -8,6 +8,9 @@ import {withPluginDb} from './operationDb.js';
 import {assertPluginProjectAudience} from './projectBindings.js';
 
 const projectReadTables: Readonly<Record<string, string>> = {
+  'plugin.phd_application.opportunity.list': 'opportunities',
+  'plugin.phd_application.opportunity_search.list': 'opportunity_searches',
+  'plugin.phd_application.opportunity_search.get': 'opportunity_searches',
   'plugin.phd_application.application.list': 'applications',
   'plugin.phd_application.application.get': 'applications',
   'plugin.phd_application.application.summary': 'applications',
@@ -19,7 +22,7 @@ const projectReadTables: Readonly<Record<string, string>> = {
 export const applicationProjectQueries: ReadonlySet<string> = new Set(Object.keys(projectReadTables));
 
 /** Recheck every released row with the Applications role, then audit under the host role. */
-export async function releaseApplicationReads(db: Queryable, actor: OperationActor, projectId: string, actionId: string, ids: string[], audience: string[] | undefined, projectOnly: boolean, consent: {dataClass: PluginDataClass; grantId: string | null} | undefined, relatedTable?: 'applications') {
+export async function releaseApplicationReads(db: Queryable, actor: OperationActor, projectId: string, actionId: string, ids: string[], audience: string[] | undefined, projectOnly: boolean, consent: {dataClass: PluginDataClass; grantId: string | null} | undefined, relatedTable?: 'applications' | 'opportunities') {
   const person = actor.on_behalf_of_user_id!;
   const readers = audience ?? [person];
   await assertPluginProjectAudience(db, actor.space_id, projectId, readers);

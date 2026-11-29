@@ -2,7 +2,7 @@
  * Tests for the official optional modules (plugins) framework.
  *
  * Covers:
- *   - Registry: descriptor uniqueness, bundled legacy descriptors are disabled by default
+ *   - Registry: descriptor registration and configuration isolation
  *   - Service: list, effective map, enable, disable, settings patch
  *   - Guards: disabled guard fails closed, enabled guard passes
  *   - Cross-space leakage prevention
@@ -15,14 +15,11 @@ import { waitForLockWaiter } from "./support/lockWait.js";
 import {
   listOfficialPlugins,
   getOfficialPlugin,
-  assertPluginRegistryIntegrity,
   registerOperationDescriptors,
 } from "../src/modules/plugins/registry.js";
 import { pluginServiceFor } from "../src/modules/plugins/service.js";
 import { pluginRepository } from "../src/modules/plugins/repository.js";
 import { loadConfig } from "../src/config.js";
-import { installOfficialPlugin } from "../src/modules/plugins/installer.js";
-import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
 import type { OfficialPluginDescriptor } from "@rainver/protocol";
 
 /**
@@ -31,58 +28,31 @@ import type { OfficialPluginDescriptor } from "@rainver/protocol";
  * service rules below do not depend on what the plugin does.
  */
 const PROBE_ID = "personal_probe";
+const PROBE_CONTRACT = "personal-probe-contract";
 const probeDescriptor: OfficialPluginDescriptor = {
-  id: PROBE_ID, name: "Personal probe", description: "User-scope enablement fixture", version: "1.0.0",
+  operation_api: 1, id: PROBE_ID, name: "Personal probe", description: "User-scope enablement fixture", version: "1.0.0",
   category: "personal", default_enabled: false, default_visible: true, scope: "user", lifecycle_status: "available",
   frontend_entries: [], backend_feature_ids: [],
   permissions: { creates_activity: false, can_propose_memory: false, can_contribute_context: "never", uses_ai: false, uses_scheduler: false },
   settings_defaults: { daily_reminder_enabled: false, ai_reflection_enabled: false },
 };
 const serviceConfig = loadConfig({});
-registerOperationDescriptors(serviceConfig, [probeDescriptor]);
+registerOperationDescriptors(serviceConfig, [probeDescriptor], [], new Map([[PROBE_ID, PROBE_CONTRACT]]));
 const pluginService = pluginServiceFor(serviceConfig);
 
 // ── Registry unit tests (no DB needed) ────────────────────────────────────────
 
 describe("OfficialPluginRegistry", () => {
-  it("has no duplicate plugin ids", () => {
-    const ids = listOfficialPlugins().map((d) => d.id);
-    const unique = new Set(ids);
-    expect(unique.size).toBe(ids.length);
+  it("keeps descriptor reads scoped to the registered server configuration", () => {
+    expect(listOfficialPlugins(serviceConfig)).toEqual([probeDescriptor]);
+    expect(getOfficialPlugin(PROBE_ID, serviceConfig)).toEqual(probeDescriptor);
+    expect(listOfficialPlugins(loadConfig({}))).toEqual([]);
   });
 
-  it("assertPluginRegistryIntegrity does not throw for valid registry", () => {
-    expect(() => assertPluginRegistryIntegrity()).not.toThrow();
+  it("rejects duplicate descriptor IDs within one configuration", () => {
+    expect(() => registerOperationDescriptors(serviceConfig, [probeDescriptor])).toThrow("Plugin descriptor collision");
+    expect(() => registerOperationDescriptors(loadConfig({}), [probeDescriptor, probeDescriptor])).toThrow("Plugin descriptor collision");
   });
-
-  it("has no legacy descriptor left: every bundled package is an operation package (Plan 7)", () => {
-    expect(listOfficialPlugins()).toEqual([]);
-    expect(getOfficialPlugin("finance_ledger")).toBeUndefined();
-  });
-
-  it("no longer lists diary as a legacy descriptor (it is an operation package)", () => {
-    expect(getOfficialPlugin("diary")).toBeUndefined();
-  });
-
-  it("all descriptors are serializable (no functions)", () => {
-    for (const descriptor of listOfficialPlugins()) {
-      expect(() => JSON.stringify(descriptor)).not.toThrow();
-      const roundTripped = JSON.parse(JSON.stringify(descriptor));
-      expect(roundTripped.id).toBe(descriptor.id);
-    }
-  });
-
-  it("all descriptors have non-empty id and name", () => {
-    for (const descriptor of listOfficialPlugins()) {
-      expect(descriptor.id.trim()).toBeTruthy();
-      expect(descriptor.name.trim()).toBeTruthy();
-    }
-  });
-
-  it("returns undefined for unknown plugin id", () => {
-    expect(getOfficialPlugin("nonexistent_plugin")).toBeUndefined();
-  });
-
 });
 
 // ── DB integration tests ──────────────────────────────────────────────────────
@@ -200,7 +170,7 @@ beforeEach(async () => {
 
 /** The enablement service needs an installed row; the probe has no runtime package to install. */
 async function installDiary(): Promise<void> {
-  await pluginRepository.upsertInstall(db, { pluginId: PROBE_ID, installedVersion: "1.0.0", source: "official", actorUserId: USER_1, manifest: { id: PROBE_ID } });
+  await pluginRepository.upsertInstall(db, { pluginId: PROBE_ID, installedVersion: "1.0.0", source: "official", actorUserId: USER_1, manifest: { id: PROBE_ID, operation_api: 1, operation_contract: PROBE_CONTRACT } });
 }
 
 
@@ -212,24 +182,6 @@ describe("pluginService.listPlugins", () => {
     expect(diary!.effective.installed).toBe(false);
     expect(diary!.effective.enabled).toBe(false);
     expect(diary!.effective.has_row).toBe(false);
-  });
-
-  it("returns all descriptors", async () => {
-    const items = await pluginService.listPlugins(db, SPACE_A, USER_1);
-    const allIds = listOfficialPlugins().map((d) => d.id);
-    for (const id of allIds) {
-      expect(items.some((i) => i.descriptor.id === id)).toBe(true);
-    }
-  });
-});
-
-describe("legacy public-table installer", () => {
-  it("refuses every bundled package: they are operation packages, installed offline", async () => {
-    for (const plugin of BUILT_IN_PLUGINS) {
-      await expect(installOfficialPlugin(db, plugin.id, BUILT_IN_PLUGINS, { actorUserId: USER_1, source: "official" }))
-        .rejects.toMatchObject({ statusCode: 409 });
-    }
-    expect((await testDb.pool.query("SELECT count(*)::int AS n FROM plugin_installs")).rows[0].n).toBe(0);
   });
 });
 

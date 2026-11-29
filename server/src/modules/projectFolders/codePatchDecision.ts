@@ -10,7 +10,7 @@ import { withCheckpointDecisionOwner } from '../systemActions/operations/proposa
 import { withPolicyAuditRecovery } from '../policy/auditWriter.js';
 import { PgJobQueueRepository } from '../jobs/repository.js';
 import { JobDeferredError, type JobHandlerRegistry } from '../jobs/handlerRegistry.js';
-import { PgProposalApplyService } from '../proposals/applyService.js';
+import { PgProposalApplyService, type ProposalAcceptOptions } from '../proposals/applyService.js';
 import { assertCurrentActor, sessionActor } from '../systemActions/operations/actor.js';
 import { PgProposalRepository } from '../proposals/repository.js';
 import { sha256Json } from '../evolution/hash.js';
@@ -53,9 +53,7 @@ async function load(db: Queryable, id: string, space: string) {
 async function save(db: Queryable, r: Row) {
   await db.query('UPDATE code_patch_decisions SET effect_json=$2::jsonb,updated_at=now() WHERE id=$1', [r.id, JSON.stringify(r.effect_json)]);
 }
-async function queue(config: ServerConfig, service: PgProposalApplyService, id: string, identity: SpaceUserIdentity, phase: 'apply' | 'rollback', options: {
-  confirmIncompletePatch?: boolean;
-} = {}, transaction?: Queryable) {
+async function queue(config: ServerConfig, service: PgProposalApplyService, id: string, identity: SpaceUserIdentity, phase: 'apply' | 'rollback', options: Pick<ProposalAcceptOptions, 'confirmIncompletePatch' | 'expectedRevision'> = {}, transaction?: Queryable) {
   if(!config.databaseUrl)throw new Error("Code patch decisions require SERVER_DATABASE_URL");
   const pool = transaction ?? getDbPool(config.databaseUrl);
   const candidate=await new PgProposalRepository(pool).getVisible(identity.spaceId,identity.userId,id);
@@ -136,7 +134,7 @@ async function queue(config: ServerConfig, service: PgProposalApplyService, id: 
   return selected as Row | null;
 }
 /** Durable intent only; the caller owns admission, audit and COMMIT. */
-export async function queueCodePatchInTransaction(config:ServerConfig,service:PgProposalApplyService,db:Queryable,id:string,identity:SpaceUserIdentity,phase:'apply'|'rollback',options:{confirmIncompletePatch?:boolean}={}) {
+export async function queueCodePatchInTransaction(config:ServerConfig,service:PgProposalApplyService,db:Queryable,id:string,identity:SpaceUserIdentity,phase:'apply'|'rollback',options: Pick<ProposalAcceptOptions, 'confirmIncompletePatch' | 'expectedRevision'>={}) {
  const r=await queue(config,service,id,identity,phase,options,db);
  if(!r)return null;
  if(phase==='rollback')return receipt(r);
@@ -145,9 +143,7 @@ export async function queueCodePatchInTransaction(config:ServerConfig,service:Pg
  if(!proposal)return null;
  return {proposal,result_type:'code_patch_pending',result:receipt(r)} as ProposalAcceptOut;
 }
-export async function queueCodePatchDecision(config: ServerConfig, service: PgProposalApplyService, id: string, identity: SpaceUserIdentity, phase: 'apply', options: {
-  confirmIncompletePatch?: boolean;
-} = {}): Promise<ProposalAcceptOut | null> {
+export async function queueCodePatchDecision(config: ServerConfig, service: PgProposalApplyService, id: string, identity: SpaceUserIdentity, phase: 'apply', options: Pick<ProposalAcceptOptions, 'confirmIncompletePatch' | 'expectedRevision'> = {}): Promise<ProposalAcceptOut | null> {
   const r = await queue(config, service, id, identity, phase, options);
   if (!r) return null;
   if (r.status === 'succeeded') return r.result_json as ProposalAcceptOut;

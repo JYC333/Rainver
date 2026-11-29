@@ -51,6 +51,18 @@ describe("agent plan graph", () => {
     expect(graph.nodes[1]?.kind).toBe("integration");
   });
 
+  it("uses the deepest dependency when it is not listed first", async () => {
+    const [work, integrate] = definition().nodes;
+    const graph = await materializePlanGraph(definition({
+      nodes: [
+        work,
+        { ...work, id: "review", depends_on: ["work"] },
+        { ...integrate, depends_on: ["work", "review"] },
+      ],
+    }));
+    expect(graph.depth).toBe(3);
+  });
+
   it("rejects unknown dependencies, duplicate ids, cycles, and excessive depth", async () => {
     await expect(materializePlanGraph(definition({
       nodes: [{ ...definition().nodes[0], depends_on: ["missing"] }],
@@ -73,7 +85,9 @@ describe("agent plan graph", () => {
       metadata_json: { runtime_delegation_allowed: false },
       verification_recipe_refs: ["output-check"],
     }));
-    await expect(materializePlanGraph(definition({ nodes }))).rejects.toThrowError(PlanGraphError);
+    const graph = materializePlanGraph(definition({ nodes }));
+    await expect(graph).rejects.toBeInstanceOf(PlanGraphError);
+    await expect(graph).rejects.toMatchObject({ code: "plan_depth_exceeded" });
   });
 
   it("requires review when the plan is not safely auto-approvable", async () => {
@@ -97,6 +111,28 @@ describe("agent plan graph", () => {
       "execution_scope_not_declared",
     ]));
     expect(evaluatePlanAtomicity(graph).valid).toBe(false);
+  });
+
+  it.each([
+    { costs: [null, null], global: null, expected: null, exceeds: false },
+    { costs: [null, null], global: 5, expected: 5, exceeds: false },
+    { costs: [0, null], global: null, expected: 0, exceeds: false },
+    { costs: [3, 4], global: 5, expected: 7, exceeds: false },
+    { costs: [3, 4], global: 9, expected: 9, exceeds: true },
+    { costs: [4, 4], global: 5, expected: 8, exceeds: true },
+  ])("aggregates plan costs $costs with global cap $global", async ({ costs, global, expected, exceeds }) => {
+    const fixture = definition();
+    const nodes = fixture.nodes.map((node, index) => ({
+      ...node,
+      contract_json: { ...node.contract_json, ...(costs[index] == null ? {} : { max_cost: costs[index] }) },
+    }));
+    const graph = await materializePlanGraph(definition({ nodes }));
+    const decision = decidePlanApproval(graph, {
+      budgetCap: 7,
+      budgetSources: global === null ? [] : [{ source: { kind: "plan", id: null }, max_cost: global }],
+    });
+    expect(decision.aggregateMaxCost).toBe(expected);
+    expect(decision.reasons.includes("aggregate_budget_exceeds_cap")).toBe(exceeds);
   });
 
   it("uses the total node count for the auto-approval cap", async () => {

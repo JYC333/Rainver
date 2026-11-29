@@ -558,7 +558,7 @@ describe("AgentGroupRunService", () => {
   // person, and remembering what they said writes nothing anyone else reads.
   // A group with no Room still gets the memory writes. Do not leave its
   // allowance empty.
-  it("gives a group with no Room the memory writes, and nothing that touches a Project", async () => {
+  it("gives a group with no Room conversation tools without Project writes", async () => {
     const db = new AgentGroupServiceDb(null);
     const service = new AgentGroupRunService(
       loadConfig({ SERVER_DATABASE_URL: "postgresql://server@db:5432/rainver" }),
@@ -580,7 +580,7 @@ describe("AgentGroupRunService", () => {
     expect(declared, JSON.stringify(runInsert!.params)).toEqual(["memory.remember", "memory.revise", "conversation.search", "conversation.read", "source.gmail.monitor.propose", "source.gmail.digest.propose",
       "source.gmail.application_updates.propose", "source.gmail.application_updates.list", "source.gmail.application_updates.set_status",
       "source.gmail.mail.read", "source.gmail.setup.propose", "source.gmail.delegation.propose", "source.gmail.delegation.list", "source.gmail.delegation.end",
-      "source.gmail.delegated.read"]);
+      "source.gmail.delegated.read", "calendar.event.create", "host.subscription_quota.read"]);
     // The Project write surface stays with the Room: its roster is fixed at
     // creation, and advancing a Project is the Room's capability, not a
     // capability of talking to an Agent.

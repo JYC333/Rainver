@@ -7,7 +7,7 @@ import { run, turn } from '../modules/agent_work/fixtures.test-support.ts'
 
 const space = 'space-recovery', now = '2026-11-05T21:00:00Z'
 const project = { id: 'project-recovery', space_id: space, name: 'Recovery project', status: 'active', current_user_can_read: true, current_user_can_write: true, owner_user_id: 'user-recovery' }
-const shots = process.env.WORKSPACE_SHOTS ?? '/tmp/rainver-workspace-shots'
+const shots = process.env.RAINVER_VERIFICATION_OUTPUT_DIR ?? process.env.WORKSPACE_SHOTS ?? '/tmp/rainver-workspace-shots'
 const room = { id: 'room-recovery', space_id: space, project_id: project.id, project_folder_id: null, title: 'Recovery conversation', status: 'active', created_by_user_id: 'user-recovery', created_at: now, updated_at: now }
 const session = { id: 'session-recovery', room_id: room.id, space_id: space, project_id: project.id, title: room.title, status: 'active', created_at: now, updated_at: now }
 const change={change_set_id:'workspace-change',workspace_id:'workspace-id',generation:1,revision:2,workspace_location_id:'folder',parent_workspace_id:null,target_ref:'refs/heads/dev',state:'open',summary:'The conversation has a saved private change.',base_commit:'a'.repeat(40),source_commit:'b'.repeat(40),workspace_state:'ready',baseline_mode:'snapshot',cleanup_state:'pending',cleanup_errors:[],can_manage:true,integration_id:null,integration_revision:null,integration_status:null,attempt_id:null,onto_commit:null,candidate_commit:null,merged_commit:null,integration_detail:null,inventory:{free_bytes:42*1024**3}}

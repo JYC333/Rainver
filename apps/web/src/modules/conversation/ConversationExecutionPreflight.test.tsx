@@ -23,7 +23,7 @@ const host = {
 const detail = {
   viewer_can_write: true,
   room: { id: 'room-1', project_id: 'project-1' },
-  agent_members: [{ role: 'manager', agent_id: 'agent-1', agent_name: 'Project Agent' }],
+  agent_members: [{ role: 'manager', agent_id: 'agent-1', agent_name: 'Project Agent', agent_kind: 'system_assistant' }],
 } as unknown as RoomDetail
 const profile = {
   id: 'runtime-1', space_id: 'space-1', agent_id: 'agent-1', name: 'Claude on Laptop',
@@ -149,6 +149,12 @@ it('displays the configured runtime and ignores raw Host installations', async (
   await waitFor(() => expect(sessionsApi.initializeExecution).toHaveBeenCalledOnce())
   expect(vi.mocked(sessionsApi.initializeExecution).mock.calls[0]![1].runtime.runtime_profile_id).toBe('runtime-1')
 })
+it('links a standard Agent’s runtime to that Agent even if it manages a Room', async () => {
+  panel({ detail: { ...detail, agent_members: [{ ...detail.agent_members[0]!, agent_kind: 'standard' }] } })
+  await environment()
+  expect(await screen.findByRole('link', {name: 'Runtime settings'})).toHaveAttribute('href', '/spaces/space-b/agents/agent-1')
+})
+
 it('uses the selected Files Folder with a runtime that defaults to a managed workspace', async () => {
   const response=draftResponse([{workspace_location_id:'loc',project_folder_id:'folder',folder_name:'Source',execution_host_id:'host-1',display_path:'/code',execution_ready:true}])
   vi.mocked(sessionsApi.executionContext).mockResolvedValue(response)
@@ -326,6 +332,26 @@ it.each(['ambiguous', 'unavailable default', 'persisted'] as const)('uses server
     expect(confirm).toBeDisabled()
     expect(sessionsApi.initializeExecution).not.toHaveBeenCalled()
   }
+})
+
+it('distinguishes separate profiles for the same CLI and removes repeated profile IDs', async () => {
+  const response = draftResponse()
+  const original = response.available_runtime_profiles[0]!
+  original.preferred = true
+  original.profile_name = 'Code review'
+  response.available_runtime_profiles.push(
+    { ...original },
+    { ...original, runtime_profile_id: 'same-cli-other-profile', preferred: false, profile_name: 'Implementation' },
+  )
+  vi.mocked(sessionsApi.executionContext).mockResolvedValue(response)
+  panel(); await environment()
+  fireEvent.click(screen.getByRole('button', { name: /CLI installation for/ }))
+  expect(screen.getAllByRole('option')).toHaveLength(2)
+  expect(screen.getByRole('option', { name: /^Code review · .* · Default$/ })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('option', { name: /^Implementation ·/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm execution context' }))
+  await waitFor(() => expect(sessionsApi.initializeExecution).toHaveBeenCalledOnce())
+  expect(vi.mocked(sessionsApi.initializeExecution).mock.calls[0]![1].runtime.runtime_profile_id).toBe('same-cli-other-profile')
 })
 
 it('ignores draft creation completion from an old permission scope', async () => {

@@ -4,6 +4,31 @@ import type { JobStatus } from '../../jobs/repository.js';
 import { tryWithDedicatedSessionAdvisoryLock } from '../../../db/advisoryLock.js';
 import { recoverInterruptedMonitoringWork } from '../../sources/monitoring/recovery.js';
 import type { Queryable } from '../../routeUtils/common.js';
+import { MONITORING_TASK } from '../../sources/monitoring/schedule.js';
+import { MonitoringControlError } from './operationErrors.js';
+import { getVersion, versionOut } from './repository.js';
+
+/** Both callers hold the Project row lock before touching the schedule. */
+export async function setMonitoringPausedLocked(
+  db: Queryable, spaceId: string, projectId: string,
+  change: { paused: boolean; expectedVersionId: string } | { paused: true; archivedAt: string },
+): Promise<void> {
+  const expected = 'expectedVersionId' in change ? change.expectedVersionId : null;
+  const archivedAt = 'archivedAt' in change ? change.archivedAt : null;
+  const result = await db.query(`
+    UPDATE projects SET information_monitoring_paused=$4,updated_at=COALESCE($5::timestamptz,now())
+     WHERE id=$1 AND space_id=$2 AND ($3::varchar IS NULL OR active_information_monitoring_version_id=$3)
+     RETURNING id`, [projectId, spaceId, expected, change.paused ? 1 : 0, archivedAt]);
+  if (!result.rows.length) throw new MonitoringControlError(409, 'Monitoring version changed');
+
+  const schedule = expected === null ? null : versionOut(await getVersion(db, spaceId, projectId, expected)).config.schedule;
+  await db.query(`
+    UPDATE scheduler_tasks
+       SET status=$4,metadata_json=(metadata_json-'retry_after')||'{"blocked_reason":null}'::jsonb,updated_at=COALESCE($5::timestamptz,now())
+     WHERE task_type=$1 AND task_key=$2 AND space_id=$3`,
+    [MONITORING_TASK, projectId, spaceId, change.paused || !schedule ? 'paused' : 'active', archivedAt]);
+}
+
 const terminalJobs: ReadonlySet<JobStatus> = new Set<JobStatus>(['completed', 'failed', 'cancelled']);
 /** Project lock is held by the caller. Never wait for or retire a live coordinator. */
 export async function reconcileStoppedMonitoring(db: Queryable, spaceId: string, projectId: string): Promise<void> {

@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { sha256 } from "../sourceRepositoryMappers.js";
 
 /**
@@ -91,16 +92,16 @@ export function buildSinglePageItem(input: {
 }): CustomSourcePipelineItem {
   const endpointUrl = input.endpointUrl || input.fallbackTitle;
   const title = extractTagText(input.html, "title") || input.fallbackTitle || "Untitled";
-  const excerpt = input.html ? stripTags(bodyOnly(input.html)).slice(0, 4000) : null;
+  const excerpt = input.html ? excerptHead(stripTags(bodyOnly(input.html)), 4000) : null;
   return {
     external_id: sha256(endpointUrl),
-    title: title.slice(0, 512),
+    title: excerptHead(title, 512),
     source_uri: endpointUrl,
     excerpt: excerpt || null,
     metadata: {},
     snapshots: [],
     evidence: excerpt
-      ? [{ evidence_type: "excerpt", title: "Captured page excerpt", content_excerpt: excerpt.slice(0, 1000), confidence: 0.5 }]
+      ? [{ evidence_type: "excerpt", title: "Captured page excerpt", content_excerpt: excerptHead(excerpt, 1000), confidence: 0.5 }]
       : [],
   };
 }
@@ -120,12 +121,12 @@ export function buildListItems(input: {
     const link = resolved || input.baseUrl || `item-${index}`;
     const title =
       extractTagText(block, "a") || extractTagText(block, "h2") || extractTagText(block, "h3") || `Item ${index + 1}`;
-    const excerpt = stripTags(block).slice(0, 2000) || null;
+    const excerpt = excerptHead(stripTags(block), 2000) || null;
     return {
       // An item's identity is its own link, so it survives the list moving.
       // Only a block with no link falls back to the page plus its position.
       external_id: sha256(ownLink || `${link}#${index}`),
-      title: title.slice(0, 512),
+      title: excerptHead(title, 512),
       source_uri: link,
       excerpt,
       metadata: {},

@@ -15,6 +15,7 @@ import {
   managedInstallationId,
   managedToolTree,
   managedVersion,
+  managedVersionsFor,
   packageName,
   readToolManifestSync,
   toolsDir,
@@ -36,19 +37,26 @@ afterEach(async () => {
 const LOGIN = { command: ["goose", "login"] };
 const STATE = { env: {}, home_subdir: ".goose", credential_file: "auth.json" };
 
-async function writeManifest(runtimeKey: string, version: string, command: string, login = LOGIN) {
+async function writeManifest(runtimeKey: string, version: string, command: string, login = LOGIN, installedAt: string | number = "2026-08-26T00:00:00.000Z") {
   const dir = join(toolsDir(), runtimeKey, version);
   const home = join(configDir, "managed-state", runtimeKey, "home");
   await mkdir(dir, { recursive: true });
   await mkdir(home, { recursive: true });
   await writeFile(join(dir, "manifest.json"), JSON.stringify({
     runtime_key: runtimeKey, version, command, args: ["acp"], env: { TOOL_HOME: dir }, home,
-    login_command: [command, "login"], login, installed_at: "2026-08-26T00:00:00.000Z",
+    login_command: [command, "login"], login, installed_at: installedAt,
   }));
   return dir;
 }
 
 describe("managed installations", () => {
+  it("lists a managed runtime with a numeric installation time after the dated copy", async () => {
+    await writeManifest("acp_goose", "1.0.0", "/opt/goose/bin/goose", LOGIN, 123);
+    await writeManifest("acp_goose", "2.0.0", "/opt/goose/bin/goose");
+    expect(managedVersionsFor("acp_goose").map(({ version, installed_at }) => [version, installed_at]))
+      .toEqual([["2.0.0", "2026-08-26T00:00:00.000Z"], ["1.0.0", ""]]);
+  });
+
   it("names installations and rejects anything that could leave the tools directory", () => {
     expect(managedInstallationId("1.2.3")).toBe("managed:1.2.3");
     expect(managedVersion("managed:1.2.3")).toBe("1.2.3");

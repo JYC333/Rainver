@@ -16,17 +16,26 @@ function BadgeContent({ compact, dot }: { compact: boolean; dot: boolean }) {
 const FRESHNESS_VARIANT: Record<string, BadgeProps['variant']> = {
   live: 'success', connecting: 'muted', snapshot: 'warning', stale: 'warning', offline: 'warning', denied: 'destructive',
 }
-export function AttentionControls() {
-  const { delivery, sound, desktop, soundPending, deliveryLimited, enableSound, enableDesktop } = useAttention()
+/** Connection freshness and refused delivery stay visible while delivery settings are collapsed. */
+export function AttentionStatus() {
+  const { deliveryLimited } = useAttention()
   const state = useAttentionState(); const { t } = useAppTranslation()
-  const available = Boolean(delivery?.supported && delivery.leader)
-  return <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+  return <>
     <Badge role="status" variant={FRESHNESS_VARIANT[state.freshness] ?? 'muted'}>{t(`agent_work.freshness.${state.freshness}`)}</Badge>
-    <span>{t(!delivery?.supported ? 'agent_work.coordination_limited' : delivery.leader ? 'agent_work.delivery_here' : 'agent_work.delivery_elsewhere')}</span>
-    <label className="flex items-center gap-1.5"><input type="checkbox" className="accent-primary" checked={sound} disabled={!available} onChange={() => void enableSound()} />{t('agent_work.enable_sound')}</label>
-    <label className="flex items-center gap-1.5"><input type="checkbox" className="accent-primary" checked={desktop} disabled={!available} onChange={() => void enableDesktop()} />{t('agent_work.enable_desktop')}</label>
-    {soundPending && <span>{t('agent_work.sound_pending')}</span>}
     {deliveryLimited && <Badge role="status" variant="destructive">{t('agent_work.delivery_limited')}</Badge>}
+  </>
+}
+/** Delivery settings; pair with AttentionStatus where freshness must stay visible. */
+export function AttentionControls({ status = true }: { status?: boolean }) {
+  const { delivery, sound, desktop, soundPending, enableSound, enableDesktop } = useAttention()
+  const { t } = useAppTranslation()
+  const available = Boolean(delivery?.supported && delivery.leader)
+  return <div className="flex flex-col items-start gap-2 text-xs text-muted-foreground">
+    {status && <AttentionStatus />}
+    <span>{t(!delivery?.supported ? 'agent_work.coordination_limited' : delivery.leader ? 'agent_work.delivery_here' : 'agent_work.delivery_elsewhere')}</span>
+    <label className="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-muted"><input type="checkbox" className="accent-primary" checked={sound} disabled={!available} onChange={() => void enableSound()} />{t('agent_work.enable_sound')}</label>
+    <label className="flex w-full items-center gap-2 rounded px-2 py-1.5 hover:bg-muted"><input type="checkbox" className="accent-primary" checked={desktop} disabled={!available} onChange={() => void enableDesktop()} />{t('agent_work.enable_desktop')}</label>
+    {soundPending && <span>{t('agent_work.sound_pending')}</span>}
     <span>{t('agent_work.background_limit')}</span>
   </div>
 }

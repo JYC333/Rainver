@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   agentReaderContentJson,
   extractStructuredReaderContent,
+  excerpt,
   fetchedTextSyntax,
   parseStructuredReaderContent,
   readerContentFromFetchedText,
@@ -346,4 +347,10 @@ describe("stored HTML trees are in the shared normalized form", () => {
     expect(items.map(item => item.content![0]!.type)).toEqual(["paragraph", "paragraph"]);
     expect(normalizeReaderDocument(result.content_json)).toEqual(result.content_json);
   });
+});
+
+it("does not split a surrogate pair when truncating an excerpt", () => {
+  const prefix = "a".repeat(2047);
+  expect(excerpt(`<p>${prefix}😀</p>`)).toBe(prefix);
+  expect(excerpt(prefix.slice(1) + "😀b")).toBe(prefix.slice(1) + "😀");
 });

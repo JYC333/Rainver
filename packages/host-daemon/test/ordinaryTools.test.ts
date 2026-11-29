@@ -79,6 +79,21 @@ async function reported(id: OrdinaryToolId) {
 }
 
 describe("ordinary tool inventory", () => {
+  it.each(["1.0.0", "2.0.0"])("prefers a dated managed copy when %s has a null installation time", async (undated) => {
+    const dated = undated === "1.0.0" ? "2.0.0" : "1.0.0";
+    for (const version of ["1.0.0", "2.0.0"]) {
+      const dir = join(ordinaryToolsRoot(), "managed", "lark_cli", version);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "manifest.json"), JSON.stringify({
+        tool_id: "lark_cli",
+        version,
+        cmd: "lark-cli",
+        installed_at: version === undated ? null : "2024-06-01T00:00:00.000Z",
+      }));
+    }
+    expect(await reported("lark_cli")).toMatchObject({ managed_version: dated });
+  });
+
   it("reports each catalog command as available, broken or missing without any shell", async () => {
     await script(join(bin, "jq"), 'echo "jq-1.7.1"');
     await script(join(bin, "rg"), "exit 3");

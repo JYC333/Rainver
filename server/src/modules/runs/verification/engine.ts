@@ -876,27 +876,33 @@ async function changedFiles(
 
 function aggregateResults(results: RawVerificationResult[]) {
   const groups = new Map<string, RawVerificationResult[]>();
-  for (const result of results) groups.set(result.verifier_type, [...(groups.get(result.verifier_type) ?? []), result]);
+  for (const result of results) {
+    const group = groups.get(result.verifier_type);
+    if (group) group.push(result);
+    else groups.set(result.verifier_type, [result]);
+  }
   return [...groups.entries()].map(([verifierType, group]) => {
-    const status: VerificationStatus = group.some((result) => result.status === "error")
-      ? "error"
-      : group.some((result) => result.status === "failed")
-        ? "failed"
-        : group.some((result) => result.status === "skipped")
-          ? "skipped"
-          : "passed";
-    const failed = group.filter((result) => result.status !== "passed").length;
-    const errors = group.filter((result) => result.status === "error");
-    const firstProblem = group.find((result) => result.status !== "passed");
+    const counts: Record<VerificationStatus, number> = { error: 0, failed: 0, skipped: 0, passed: 0 };
+    let firstError: RawVerificationResult | undefined;
+    let firstProblem: RawVerificationResult | undefined;
+    for (const result of group) {
+      counts[result.status] += 1;
+      if (result.status === "error") firstError ??= result;
+      if (result.status !== "passed") firstProblem ??= result;
+    }
+    const status: VerificationStatus = counts.error ? "error"
+      : counts.failed ? "failed"
+      : counts.skipped ? "skipped"
+      : "passed";
     return {
       verifier_type: verifierType,
       verifier_version: VERIFICATION_ENGINE_VERSION,
       status,
       summary: group.length === 1
         ? group[0]!.summary
-        : errors.length > 0
-          ? `${errors.length}/${group.length} ${verifierType} checks could not run. ${errors[0]!.summary}`
-          : `${group.length - failed}/${group.length} ${verifierType} checks passed.${firstProblem ? ` ${firstProblem.summary}` : ""}`,
+        : firstError
+          ? `${counts.error}/${group.length} ${verifierType} checks could not run. ${firstError.summary}`
+          : `${counts.passed}/${group.length} ${verifierType} checks passed.${firstProblem ? ` ${firstProblem.summary}` : ""}`,
       evidence_refs_json: {
         checks: group.map((result) => ({
           key: result.key,

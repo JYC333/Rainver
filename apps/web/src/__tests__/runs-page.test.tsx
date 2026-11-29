@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('../api/client', () => ({
   agentsApi: {
     list: vi.fn().mockResolvedValue([]),
+    get: vi.fn(),
   },
   projectsApi: {
     list: vi.fn().mockResolvedValue({ items: [] }),
@@ -29,7 +30,7 @@ vi.mock('../contexts/SpaceContext', () => ({
   }),
 }))
 
-import { runsApi } from '../api/client'
+import { agentsApi, runsApi } from '../api/client'
 import RunsPage from '../modules/runs/RunsPage'
 import type { Run } from '../types/api'
 
@@ -58,6 +59,47 @@ describe('RunsPage', () => {
 
     await waitFor(() => expect(runsApi.list).toHaveBeenCalled())
     expect(await screen.findByText('Viewing: Personal Space')).toBeInTheDocument()
+  })
+
+  it('filters runs by the agent in the URL', async () => {
+    vi.mocked(runsApi.list).mockClear().mockResolvedValue([])
+    render(
+      <MemoryRouter initialEntries={['/runs?agent_id=a1']} future={routerFuture}>
+        <RunsPage />
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(runsApi.list).toHaveBeenCalledWith(expect.objectContaining({ agent_id: 'a1' })))
+  })
+
+  it('names an Agent selected from its work history even when the active list omits it', async () => {
+    // A stopped Agent, one past the first page, or a Project's Assistant: the
+    // filter and its Runs name it through the single-Agent read, not a raw id.
+    vi.mocked(agentsApi.list).mockResolvedValue([])
+    vi.mocked(agentsApi.get).mockReset().mockResolvedValue({ id: 'a-stopped', name: 'Stopped Helper', status: 'disabled' } as never)
+    vi.mocked(runsApi.list).mockClear().mockResolvedValue([run({ id: 'run-a', execution_kind: 'agent', agent_id: 'a-stopped' })])
+    render(
+      <MemoryRouter initialEntries={['/runs?agent_id=a-stopped']} future={routerFuture}>
+        <RunsPage />
+      </MemoryRouter>,
+    )
+    expect(await screen.findByRole('button', { name: 'Stopped Helper' })).toBeInTheDocument()
+    expect(await screen.findByText(/Stopped Helper · created/)).toBeInTheDocument()
+    expect(screen.queryByText('a-stopped')).toBeNull()
+    expect(agentsApi.get).toHaveBeenCalledWith('a-stopped')
+    expect(agentsApi.get).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not show a raw id when the selected Agent cannot be read', async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue([])
+    vi.mocked(agentsApi.get).mockReset().mockRejectedValue(new Error('Agent not found'))
+    vi.mocked(runsApi.list).mockClear().mockResolvedValue([])
+    render(
+      <MemoryRouter initialEntries={['/runs?agent_id=hidden-1']} future={routerFuture}>
+        <RunsPage />
+      </MemoryRouter>,
+    )
+    expect(await screen.findByRole('button', { name: 'Selected Agent (unavailable)' })).toBeInTheDocument()
+    expect(screen.queryByText('hidden-1')).toBeNull()
   })
 
   it('names a bounded provider task instead of reporting a missing Agent', async () => {

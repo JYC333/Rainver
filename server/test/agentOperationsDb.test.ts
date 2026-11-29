@@ -85,6 +85,15 @@ describe('Agent definition operations (real PostgreSQL)',()=>{
   expect((await rows('SELECT name FROM agents WHERE id=$1',[agent]))[0].name).toBe('Renamed');
  });
 
+ it('rejects new inapplicable resource declarations through create and the generic context policy field',async()=>{
+  const context_policy_json={system_resources:{skills:[],data_packs:['unrecognized_pack']}};
+  const agent=randomUUID(),version=randomUUID();
+  await seedAgentWithVersion(db.pool,{agent,version,space:team,owner:user});
+  expect((await call('agent.create',{name:'Invalid resources',project_id:project,context_policy_json})).statusCode).toBe(422);
+  expect((await call('agent.config.update',{agent_id:agent,context_policy_json})).statusCode).toBe(422);
+  expect(await rows('SELECT current_version_id FROM agents WHERE id=$1',[agent])).toEqual([{current_version_id:version}]);
+ });
+
  it('owns Runtime Profiles under the Agent lock and refuses credentials and egress',async()=>{
   const agent=randomUUID();
   await seedAgentWithVersion(db.pool,{agent,version:randomUUID(),space:team,owner:user});

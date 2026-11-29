@@ -36,7 +36,7 @@ export function activityCreateRegistration(defs:ReadonlyMap<string,RegisteredSys
    if(i.project_id)await assertProjectWriterForMutation(db,a.space_id,i.project_id,a.on_behalf_of_user_id!);
    const person={spaceId:a.space_id,userId:a.on_behalf_of_user_id!};
    for(const ref of refs)if(await contentDecisionFromDb(db,person,ref.object_type,ref.object_id,{includeOversight:false})!=='full')throw hidden();
-   if(i.source_session_id&&!await new PgConversationExecutionContextRepository(db as never).getVisibleSession(person,i.source_session_id))throw hidden();
+   if(i.source_session_id&&!await new PgConversationExecutionContextRepository(db as never).getVisibleSession(person,i.source_session_id,{excludeWechatPersonal:true}))throw hidden();
    if(i.project_folder_id&&!(await db.query(`SELECT 1 FROM project_folders f WHERE f.space_id=$1 AND f.id=$2 AND ${projectFolderReadAccessSql({spaceExpr:'f.space_id',projectFolderExpr:'f.id',userExpr:'$3'})}`,[a.space_id,i.project_folder_id,person.userId])).rows.length)throw hidden();
   },
   async authorizeResult(db,raw,a){const out=raw as {space_id:string;id:string};if(out.space_id!==a.space_id||await contentDecisionFromDb(db,{spaceId:a.space_id,userId:a.on_behalf_of_user_id!},'activity',out.id,{includeOversight:false})!=='full')throw hidden();},

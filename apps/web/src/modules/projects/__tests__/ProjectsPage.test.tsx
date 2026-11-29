@@ -1,18 +1,19 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import ProjectsPage from '../ProjectsPage'
-import { projectsApi } from '../../../api/client'
+import { pluginsApi, projectsApi } from '../../../api/client'
 
 const navigateMock = vi.fn()
+const access = vi.hoisted(() => ({ role: 'owner' }))
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }))
 
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One' }),
+  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', spaces: [{ id: 'space-1', role: access.role }] }),
 }))
 
 vi.mock('../../../core/spaceNav', () => ({
@@ -20,6 +21,7 @@ vi.mock('../../../core/spaceNav', () => ({
 }))
 
 vi.mock('../../../api/client', () => ({
+  pluginsApi: { effective: vi.fn() },
   projectsApi: {
     list: vi.fn(),
     create: vi.fn(),
@@ -28,6 +30,8 @@ vi.mock('../../../api/client', () => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
+  access.role = 'owner'
+  vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {}} as never)
   vi.mocked(projectsApi.list).mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 })
   vi.mocked(projectsApi.create).mockResolvedValue({
     id: 'project-1',
@@ -93,6 +97,39 @@ describe('ProjectsPage', () => {
     expect(navigateMock).toHaveBeenCalledWith('/projects/project-1')
   })
 
+  it('offers PhD creation inside New project and retries with the same key', async () => {
+    vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {phd_application: {enabled: true, visible: true}}} as never)
+    vi.mocked(projectsApi.create).mockRejectedValueOnce(new Error('Connection lost'))
+    render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
+    expect(screen.queryByRole('button', { name: 'New PhD application project' })).toBeNull()
+    await openCreateDialog()
+    const choices = within(await screen.findByRole('group', { name: 'Project type' }))
+    expect(choices.getByRole('button', { name: 'Standard project' })).toHaveAttribute('aria-pressed', 'true')
+    await userEvent.click(choices.getByRole('button', { name: 'PhD application' }))
+    expect(choices.getByRole('button', { name: 'PhD application' })).toHaveAttribute('aria-pressed', 'true')
+    await userEvent.type(screen.getByRole('textbox', { name: /Project name/ }), 'Doctoral search')
+    expect(screen.queryByPlaceholderText('What is this project about?')).toBeNull()
+    await submitCreate()
+    await screen.findByRole('alert')
+    const input = { name: 'Doctoral search', setup: 'phd_application' }
+    const key = vi.mocked(projectsApi.create).mock.calls[0]?.[1]
+    expect(key).toBeTruthy()
+    await submitCreate()
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith('/projects/project-1'))
+    expect(projectsApi.create).toHaveBeenNthCalledWith(1, input, key, { spaceId: 'space-1' })
+    expect(projectsApi.create).toHaveBeenNthCalledWith(2, input, key, { spaceId: 'space-1' })
+  })
+
+  it.each(['owner', 'member'])('hides PhD creation while the plugin is disabled for a Space %s', async role => {
+    access.role = role
+    vi.mocked(pluginsApi.effective).mockResolvedValue({plugins: {phd_application: {enabled: false, visible: true}}} as never)
+    render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
+    await openCreateDialog()
+    await waitFor(() => expect(pluginsApi.effective).toHaveBeenCalled())
+    expect(screen.queryByRole('group', { name: 'Project type' })).toBeNull()
+    expect(screen.getByRole('textbox', {name: /Name/})).toBeVisible()
+  })
+
   it('asks for a name and nothing that the Project cannot yet answer', async () => {
     render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
     await openCreateDialog()
@@ -105,6 +142,6 @@ describe('ProjectsPage', () => {
       expect(screen.queryByText(label)).not.toBeInTheDocument()
     }
     expect(screen.queryByRole('button', { name: /^Delivery/ })).not.toBeInTheDocument()
-    expect(screen.getByText(/Starts as a Research Project/)).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getAllByRole('textbox')).toHaveLength(1)
   })
 })

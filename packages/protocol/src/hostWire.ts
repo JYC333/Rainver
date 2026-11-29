@@ -1,3 +1,4 @@
+import { DevelopmentVerificationResultSchema, HostDevelopmentVerificationSchema } from "./developmentVerification.js";
 import { ExecutionWorkspaceRefSchema } from "./executionWorkspaces.js";
 import { HostSourceRejectedFrameSchema, HostSourceExecuteFrameSchema, HostSourceCancelFrameSchema, HostSourceResponseFrameSchema, HostSourceRequestFrameSchema, HostSourceResultFrameSchema } from "./sourceExecution.js";
 import { HostRunToolRequestFrameSchema, HostRunToolResultFrameSchema, HostRunToolCancelFrameSchema, HostRunToolResultAckFrameSchema } from "./hostRunTools.js";
@@ -525,6 +526,7 @@ export const HostCommandRunFrameSchema = z.object({
   command: z.array(z.string().min(1)).min(1),
   stdin: z.string().nullable().optional(),
   timeout_seconds: z.number().positive(),
+  development_verification: HostDevelopmentVerificationSchema.optional(),
   isolation: HostLaunchIsolationSchema.optional(),
 });
 
@@ -1075,7 +1077,7 @@ export const HostServerFrameSchema = z.discriminatedUnion("type", [
    */
   z.object({ type: z.literal("terminate"), run_id: IdSchema, force: z.boolean(), launch_id: IdSchema.optional() }),
   z.object({ type: z.literal("stdin"), run_id: IdSchema, value: z.string() }),
-  z.object({ type: z.literal("stdin_close"), run_id: IdSchema }),
+  z.object({ type: z.literal("stdin_close"), run_id: IdSchema, launch_id: IdSchema.optional() }),
   z.object({ type: z.literal("list_dirs"), request_id: IdSchema, path: z.string().nullable() }),
   z.object({ type: z.literal("skill_scan"), request_id: IdSchema }),
   z.object({ type: z.literal("skill_read"), request_id: IdSchema, skill_id: z.string().regex(/^[a-f0-9]{64}$/) }),
@@ -1175,6 +1177,10 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     exit_code: z.number(),
     timed_out: z.boolean(),
     error: z.string().nullable(),
+    /** Host-local native login preparation stopped this launch before ACP began. */
+    startup_failure: z.enum(["login_required", "login_refresh_unavailable"]).optional(),
+    /** Cursor needed a Host signal after ACP closed input. The real process exit code is retained. */
+    eof_reaped: z.literal(true).optional(),
     /** Effective CLI timezone for interpreting vendor-local quota reset clocks. */
     time_zone: z.string().min(1).max(128).optional(),
     native_runtime_version: z.string().max(200).nullable().optional(),
@@ -1242,6 +1248,7 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     stderr: z.string(),
     timed_out: z.boolean(),
     error: z.string().nullable(),
+    development_verification: DevelopmentVerificationResultSchema.optional(),
     /** Present only when the request asked; the workspace's top-level names. */
     entries: z.array(z.string()).optional(),
   }),

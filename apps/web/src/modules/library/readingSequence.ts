@@ -60,9 +60,21 @@ export function readingSequenceFor(spaceId: string, returnTo: string, place: Seq
 
 /** The neighbours of a row that can be opened (summary-only entries are skipped). */
 export function neighbours(sequence: ReadingSequence, place: SequencePlace): { previous: SequenceEntry | null; next: SequenceEntry | null; index: number } {
-  const index = sequence.entries.findIndex(entry => isPlace(entry, place))
-  const previous = sequence.entries.slice(0, Math.max(0, index)).reverse().find(entry => entry.full) ?? null
-  const next = index < 0 ? null : sequence.entries.slice(index + 1).find(entry => entry.full) ?? null
+  const { entries } = sequence
+  const index = entries.findIndex(entry => isPlace(entry, place))
+  if (index < 0) return { previous: null, next: null, index }
+  let previous: SequenceEntry | null = null
+  for (let i = index - 1; i >= 0; i--) {
+    if (!entries[i].full) continue
+    previous = entries[i]
+    break
+  }
+  let next: SequenceEntry | null = null
+  for (let i = index + 1; i < entries.length; i++) {
+    if (!entries[i].full) continue
+    next = entries[i]
+    break
+  }
   return { previous, next, index }
 }
 

@@ -1,4 +1,3 @@
-import { getOfficialPlugin } from './registry.js';
 import { operationPackageIdentity } from './packageIdentity.js';
 import { createHash } from 'node:crypto';
 import type { Pool } from '../../db/pool.js';
@@ -15,7 +14,6 @@ export async function migrateOperationPlugin(pool: Pool, plugin: RainverPlugin, 
   repairFailed?: boolean;
   lockTimeoutMs?: number;
 } = {}): Promise<void> {
-  if (getOfficialPlugin(plugin.id)) throw new Error('Legacy plugin ids require their separately reviewed migration path');
   const m = PluginOperationManifestSchema.parse(plugin.operationManifest);
   if (m.id !== plugin.id || m.version !== plugin.version) throw new Error('Plugin manifest/runtime mismatch');
   const declared = m.migrations ?? [],
@@ -147,7 +145,6 @@ export async function migrateOperationPlugins(pool: Pool, plugins: readonly Rain
 export async function reconcileOperationPlugins(pool: Pool, plugins: readonly RainverPlugin[]): Promise<void> {
   for (const p of plugins) {
     if (!p.operationManifest) continue;
-    if (getOfficialPlugin(p.id)) throw new Error('Legacy package reconcile is not authorized by the operation lifecycle');
     const row = await pluginRepository.findInstall(pool, p.id);
     if (!row) continue;
     const client = await pool.connect();

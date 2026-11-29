@@ -6,16 +6,16 @@ import { createCliConversationController } from "../src/modules/runs/cliConversa
 import { setDynamicRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/dynamicSpecs.js";
 import { getRuntimeAdapterSpec } from "../src/modules/runtimeAdapters/specs.js";
 
-beforeAll(() => setDynamicRuntimeAdapterSpecs([{
-  ...getRuntimeAdapterSpec("codex_cli")!, runtime_key: "acp_antigravity_acp",
-}]));
+beforeAll(() => setDynamicRuntimeAdapterSpecs(["acp_antigravity_acp", "acp_cursor"].map(runtime_key => ({
+  ...getRuntimeAdapterSpec("codex_cli")!, runtime_key,
+}))));
 afterAll(() => setDynamicRuntimeAdapterSpecs([]));
 
 const googleUsage = { inputTokens: 20, cachedReadTokens: 80, cachedWriteTokens: 0,
   outputTokens: 10, thoughtTokens: 5, totalTokens: 115 };
 
-function finish(usage: unknown) {
-  const controller = createCliConversationController({ runtime_key: "acp_antigravity_acp", cwd: "/workspace", prompt: "hello" })!;
+function finish(usage: unknown, runtime_key = "acp_antigravity_acp") {
+  const controller = createCliConversationController({ runtime_key, cwd: "/workspace", prompt: "hello" })!;
   const send = () => {};
   const receive = (id: number, result: unknown) => controller.receive({ jsonrpc: "2.0", id, result }, send, send);
   controller.start(send);
@@ -67,6 +67,29 @@ describe("ACP token measurement", () => {
     expect(JSON.stringify(events)).not.toContain("private SDK payload");
   });
 
+  it("keeps unattributed tokens alongside model-specific usage across prompts", () => {
+    const controller = createCliConversationController({
+      runtime_key: "codex_cli", cwd: "/workspace", prompt: "first", prompts: ["first", "second"],
+    })!;
+    const send = () => {};
+    const receive = (id: number, result: unknown) => controller.receive({ jsonrpc: "2.0", id, result }, send, send);
+    controller.start(send);
+    receive(1, { protocolVersion: 1 });
+    receive(2, { sessionId: "s1", configOptions: [] });
+    receive(4, { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });
+    const tokenCount = { inputTokens: 20, outputTokens: 3, totalTokens: 23 };
+    receive(5, { stopReason: "end_turn", usage: tokenCount,
+      _meta: { quota: { model_usage: [{ model: "codex-model", token_count: tokenCount }] } } });
+    expect(controller.result()).toMatchObject({
+      completed: true,
+      usage: { total_tokens: 35 },
+      model_usage: [
+        { model: null, usage: { total_tokens: 12 } },
+        { model: "codex-model", usage: { total_tokens: 23 } },
+      ],
+    });
+  });
+
   it("reads concrete model versions from wrapper quota rows and separates Codex cached input", () => {
     const meta = { quota: { model_usage: [{ model: "gpt-6.1-sol", token_count: {
       inputTokens: 20, cachedInputTokens: 80, cacheWriteInputTokens: 0, outputTokens: 10, reasoningOutputTokens: 5, totalTokens: 110,
@@ -103,6 +126,11 @@ describe("ACP token measurement", () => {
     expect(finish(googleUsage)).toMatchObject({ completed: true, error: null,
       usage: { input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 10, reasoning_tokens: 5, total_tokens: 115 } });
   });
+  it("keeps Cursor usage unknown when a single ACP prompt result omits it", () => {
+    expect(finish(googleUsage, "acp_cursor")).toMatchObject({ completed: true, usage: { total_tokens: 115 } });
+    expect(finish(undefined, "acp_cursor")).toMatchObject({ completed: true, error: null, usage: null });
+  });
+
   it("accepts an explicitly absent optional usage measurement", () => {
     expect(finish(null)).toMatchObject({ completed: true, error: null, usage: null });
   });

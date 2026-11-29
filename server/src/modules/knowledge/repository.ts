@@ -147,6 +147,7 @@ interface NoteListFilters {
   projectId: string | null;
   collectionId: string | null;
   collectionIds: string[] | null;
+  includeProjectNotes?: boolean;
   q: string | null;
   limit: number;
   offset: number;
@@ -2807,7 +2808,9 @@ function buildNoteScope(
   // what a detail read refuses would publish every note in the Space.
   clauses.push(contentReadSql("space_object", "so", add(identity.userId)));
   clauses.push(filters.status ? `n.status = ${add(filters.status)}` : "n.status <> 'deleted'");
-  if (filters.projectId) clauses.push(`so.primary_project_id = ${add(filters.projectId)}`);
+  const projectScope = filters.projectId ? `so.primary_project_id = ${add(filters.projectId)}` : null;
+  const combineProjectAndPlacements = projectScope && filters.includeProjectNotes && filters.collectionIds?.length;
+  if (projectScope && !combineProjectAndPlacements) clauses.push(projectScope);
   if (filters.collectionId) {
     clauses.push(`nci_filter.collection_id = ${add(filters.collectionId)}`);
     clauses.push(noteCollectionReadableSql("nci_filter.collection_id", "nci_filter.space_id", "$2"));
@@ -2821,13 +2824,12 @@ function buildNoteScope(
   // of the scoped folders at once (multi-placement is expressible and kept), and
   // a join predicate would return it once per placement.
   if (filters.collectionIds?.length) {
-    clauses.push(
-      `EXISTS (SELECT 1 FROM note_collection_items nci_scope
+    const placementScope = `EXISTS (SELECT 1 FROM note_collection_items nci_scope
                 WHERE nci_scope.note_id = n.object_id
                   AND nci_scope.space_id = n.space_id
                   AND nci_scope.collection_id = ANY(${add(filters.collectionIds)}::varchar[])
-                  AND ${noteCollectionReadableSql("nci_scope.collection_id", "nci_scope.space_id", "$2")})`,
-    );
+                  AND ${noteCollectionReadableSql("nci_scope.collection_id", "nci_scope.space_id", "$2")})`;
+    clauses.push(combineProjectAndPlacements ? `(${projectScope} OR ${placementScope})` : placementScope);
   }
   return { where: `WHERE ${clauses.join(" AND ")}`, params };
 }

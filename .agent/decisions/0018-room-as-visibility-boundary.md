@@ -159,6 +159,37 @@ event may replace its Host, CLI, or Primary Workspace. Continuing in another
 Folder therefore means opening a new Conversation, while an existing draft or
 initialized Conversation remains pinned to its own execution context.
 
+### 6. Conversation history on Room join
+
+An invitation carries `share_history`, which defaults to false. Changing
+that choice replaces the pending invitation. When a member joins without
+history, the Room activation transaction freezes all existing conversations
+to their preceding audiences before inserting the new member. This includes
+archived and recycled conversations. On the mainline the preceding audience
+is the set of Project readers at the time. The transaction opens one new
+shared draft and returns its ID. An empty Room needs no replacement draft.
+
+The Room's lock serializes activation with conversation creation and sends.
+A frozen audience cannot grow through later invitations or restore. A
+recorded reader must also retain current Room and Project access. The owner
+may continue the conversation. Its later messages, inputs, Runs, Proposals,
+and Artifacts inherit the same audience. A subsequent explicit disclosure
+can use a Thread Reference.
+
+The same audience check applies to lists, counts, direct access, sends,
+attachments, attention, Run admission and streams, work products, context
+delivery, plugin reads, and Thread References. The interface shows the
+conversation's audience. Host threads stay with their original conversation
+so a new conversation cannot inherit the old vendor transcript.
+
+Agent notes with a recorded origin reach a target audience only when
+everyone in that audience can read the origin conversation. A missing
+recorded origin gives no access. When a note has no origin, every earlier
+frozen conversation in its Room must be readable to the entire target
+audience. A revision from a different conversation loses the old origin.
+Existing conversations keep their Room audience until a join freezes them.
+See the [Rooms guide](../modules/rooms.md).
+
 ## Consequences
 
 - The Room layer stays, and stays load-bearing: a Project with only its

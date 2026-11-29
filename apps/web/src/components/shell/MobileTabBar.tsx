@@ -1,9 +1,10 @@
+import type { SpaceWithMembership } from '../../types/api'
 import { useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import { NavLinkOrInert } from '../../core/spaceNav'
 import { Ellipsis, Puzzle } from 'lucide-react'
 import { cn } from '../../lib/utils'
-import { MOBILE_TAB_ITEMS, RAIL_ITEMS, railItemActive, spaceHref } from '../../core/navigation'
+import { MOBILE_TAB_ITEMS, RAIL_ITEMS, railItemActive, railItemSupportsSpace, spaceHref } from '../../core/navigation'
 import { ReviewAttentionIndicator } from './ReviewAttentionIndicator'
 import { AttentionBadge } from '../../modules/agent_work/AttentionIndicators'
 import { Dialog, DialogTrigger, DialogContent, DialogTitle, DialogClose } from '../ui/dialog'
@@ -12,8 +13,9 @@ import { useAppTranslation } from '../../i18n'
 
 
 /** Three primary destinations plus a permission-aware More menu. */
-export function MobileTabBar({ spaceId, pendingReviewCount = 0, canManageSpace = false, canManageInstance = false, pluginModules = [] }: {
+export function MobileTabBar({ spaceId, navigationSpace, pendingReviewCount = 0, canManageSpace = false, canManageInstance = false, pluginModules = [] }: {
   spaceId: string | null
+  navigationSpace?: SpaceWithMembership
   pendingReviewCount?: number
   canManageSpace?: boolean
   canManageInstance?: boolean
@@ -22,7 +24,7 @@ export function MobileTabBar({ spaceId, pendingReviewCount = 0, canManageSpace =
   const { pathname } = useLocation()
   const { t } = useAppTranslation()
   const [open, setOpen] = useState(false)
-  const moreItems = RAIL_ITEMS.filter(item => !item.mobile &&
+  const moreItems = RAIL_ITEMS.filter(item => !item.mobile && railItemSupportsSpace(item, navigationSpace) &&
     (!item.requiresSpaceAdmin || canManageSpace) && (!item.requiresInstanceAdmin || canManageInstance))
   const moreActive = !MOBILE_TAB_ITEMS.some(item => railItemActive(item, pathname))
   return <nav aria-label={t('shell.primary_navigation')}

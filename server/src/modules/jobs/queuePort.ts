@@ -18,6 +18,8 @@ export interface JobQueuePort {
     jobId: string,
     error: string,
     workerId: string | null,
+    now?: Date,
+    retryAt?: Date,
   ): Promise<JobStatus | null>;
   deferJob?(
     jobId: string,

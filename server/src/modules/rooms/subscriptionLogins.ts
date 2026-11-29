@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { HostUsageQuotaSchema, type HostUsageQuota, type SubscriptionQuotaWindow, type SubscriptionUsageLine, type ConversationQuotaDisplayWindow } from "@rainver/protocol";
 import { accountQuota, quotaWindows, subscriptionPoolId } from "../hosts/subscriptionUsage.js";
 import type { Pool } from "../../db/pool.js";
-import { hasSubscriptionQuota } from "../hosts/capabilities.js";
+import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission } from "../hosts/capabilities.js";
 import { refreshHostUsage } from "../hosts/usageService.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../runs/retryPolicy.js";
@@ -55,8 +55,8 @@ export function accountLabel(login: SubscriptionLogin): string {
 }
 
 /**
- * The login a Run spends, or null when it spends none: no host thread, a
- * runtime with no subscription window, or a binding to a ModelProvider.
+ * The native login eligible for quota admission and recovery. Returns null
+ * for display-only runtimes, provider-bound Runs and Runs without a host thread.
  */
 export async function subscriptionLoginOfRun(db: Queryable, spaceId: string, runId: string): Promise<SubscriptionLogin | null> {
   const row = (await db.query<SubscriptionLogin & { provider_bound: boolean }>(
@@ -70,7 +70,7 @@ export async function subscriptionLoginOfRun(db: Queryable, spaceId: string, run
       WHERE run.space_id = $1 AND run.id = $2`,
     [spaceId, runId],
   )).rows[0];
-  if (!row || row.provider_bound || !hasSubscriptionQuota(row.runtime_key)) return null;
+  if (!row || row.provider_bound || !hasSubscriptionQuotaAdmission(row.runtime_key)) return null;
   const { provider_bound: _bound, ...login } = row;
   return login;
 }
@@ -249,9 +249,10 @@ export function liveQuotaSource(pool: Pool | null, options: { probeDeadlineMs?: 
           reading = quotaReading(cached);
         }
       }
-      // Antigravity refusals can concern one quota bucket even when its probe
-      // was unavailable. They stay with the interrupted Run.
-      const refusedAt = login.runtime_key === "acp_antigravity_acp" || reading.model_scoped
+      // Display-only meters report measured usage. Antigravity and other
+      // model-scoped refusals also stay with the interrupted Run.
+      const refusedAt = !hasSubscriptionQuotaAdmission(login.runtime_key)
+        || login.runtime_key === "acp_antigravity_acp" || reading.model_scoped
         ? null : await latestRefusalAt(db, login, reading.window ? reading.checked_at : null);
       const refused = refusedAt ? refusedWindow(reading, refusedAt, now) : null;
       // The refusal is the evidence behind this window. Keeping the older

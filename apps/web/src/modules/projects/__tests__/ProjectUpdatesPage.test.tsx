@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectUpdatesPage from '../ProjectUpdatesPage'
@@ -72,7 +72,10 @@ describe('Project updates', () => {
         })),
       }],
     }) as never)
-    vi.mocked(projectsApi.undoUpdate).mockResolvedValue({ undone_event_id: 'member-2', action: 'archive_thread' } as never)
+    let finishUndo!: () => void
+    vi.mocked(projectsApi.undoUpdate).mockImplementationOnce(() => new Promise(resolve => {
+      finishUndo = () => resolve({ undone_event_id: 'member-2', action: 'archive_thread' } as never)
+    }))
     renderUpdates()
 
     // The fold itself offers no undo: "undo all of it" is a different
@@ -85,6 +88,11 @@ describe('Project updates', () => {
     const member = await screen.findByTestId('update-member-2')
     fireEvent.click(within(member).getByRole('button', { name: 'Undo' }))
     await waitFor(() => expect(projectsApi.undoUpdate).toHaveBeenCalledWith('project-1', 'member-2'))
+    const anotherUndo = within(screen.getByTestId('update-member-1')).getByRole('button', { name: 'Undo' })
+    expect(anotherUndo).toBeDisabled()
+    fireEvent.click(anotherUndo)
+    expect(projectsApi.undoUpdate).toHaveBeenCalledTimes(1)
+    await act(async () => finishUndo())
     // Reloaded rather than patched: the reversal is its own update.
     await waitFor(() => expect(projectsApi.updates).toHaveBeenCalledTimes(2))
   })
@@ -104,6 +112,71 @@ describe('Project updates', () => {
     const row = await screen.findByTestId('update-event-9')
     expect(within(row).getByText(/undone/)).toBeInTheDocument()
     expect(within(row).queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
+  })
+
+  it('discards a history page that arrives after a post reloads the feed', async () => {
+    let finishHistory!: (value: ReturnType<typeof page>) => void
+    const original = page({ next_cursor: 'older' })
+    vi.mocked(projectsApi.updates)
+      .mockResolvedValueOnce(original as never)
+      .mockImplementationOnce(() => new Promise(resolve => { finishHistory = value => resolve(value as never) }))
+      .mockResolvedValueOnce(page({ items: [{ ...original.items[0]!, summary: 'Fresh project update' }] }) as never)
+    vi.mocked(projectsApi.postUpdate).mockResolvedValue({ id: 'event-2' } as never)
+    renderUpdates()
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Fresh project update' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Post update' }))
+    expect(await screen.findByText('Fresh project update')).toBeVisible()
+    await act(async () => finishHistory(page({
+      next_cursor: 'stale-cursor',
+      items: [{ ...original.items[0]!, id: 'old-event', summary: 'Stale history' }],
+    })))
+    expect(screen.queryByText('Stale history')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+  })
+
+  it('does not report a post error after leaving the Project', async () => {
+    const { toast } = await import('sonner')
+    let rejectPost!: (error: Error) => void
+    vi.mocked(projectsApi.postUpdate).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPost = reject }))
+    const mountedPage = renderUpdates()
+    fireEvent.change(await screen.findByRole('textbox'), { target: { value: 'Pending update' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Post update' }))
+    mountedPage.unmount()
+    await act(async () => rejectPost(new Error('old update failed')))
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('retries a failed history request with the same cursor', async () => {
+    vi.mocked(projectsApi.updates)
+      .mockResolvedValueOnce(page({ next_cursor: 'older' }) as never)
+      .mockRejectedValueOnce(new Error('temporarily unavailable'))
+      .mockResolvedValueOnce(page({ items: [], next_cursor: null }) as never)
+    renderUpdates()
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    await act(async () => { fireEvent.click(more) })
+    const { toast } = await import('sonner')
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('temporarily unavailable'))
+    expect(screen.getByText('Repaired the depth estimate')).toBeVisible()
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument())
+    expect(vi.mocked(projectsApi.updates).mock.calls.slice(1)).toEqual([
+      ['project-1', { cursor: 'older' }], ['project-1', { cursor: 'older' }],
+    ])
+  })
+
+  it('keeps new draft text typed while a post is pending', async () => {
+    let finishPost!: () => void
+    vi.mocked(projectsApi.postUpdate).mockImplementationOnce(() =>
+      new Promise(resolve => { finishPost = () => resolve({ id: 'event-2' } as never) }))
+    renderUpdates()
+    const composer = await screen.findByRole('textbox')
+    fireEvent.change(composer, { target: { value: 'First update' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Post update' }))
+    fireEvent.change(composer, { target: { value: 'Next draft' } })
+    await act(async () => finishPost())
+    expect(composer).toHaveValue('Next draft')
+    expect(projectsApi.postUpdate).toHaveBeenCalledWith('project-1', { summary: 'First update' })
   })
 
   it('posts an update and reloads, so the list and the record cannot drift', async () => {

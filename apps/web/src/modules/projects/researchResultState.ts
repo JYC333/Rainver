@@ -73,7 +73,11 @@ function completedWithoutReport(operation: ProjectOperation | null): Record<stri
 }
 
 function newest<T extends { created_at: string }>(rows: T[]): T | null {
-  return [...rows].sort((a, b) => b.created_at.localeCompare(a.created_at))[0] ?? null
+  let latest: T | null = null
+  for (const row of rows) {
+    if (!latest || row.created_at.localeCompare(latest.created_at) > 0) latest = row
+  }
+  return latest
 }
 
 function workflowIdOf(operation: ProjectOperation): string {

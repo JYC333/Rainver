@@ -190,7 +190,7 @@ describe('HostsPanel', () => {
     await waitFor(() => expect(vi.mocked(hostsApi.list).mock.calls.length).toBeGreaterThan(callsBeforeRevoke))
   })
 
-  it('keeps the newer hosts list when an earlier poll answers later', async () => {
+  it('skips a slow poll but refreshes after an action and ignores the old result', async () => {
     vi.useFakeTimers()
     try {
       const renamed = { ...REMOTE_HOST, name: 'Laptop renamed' }
@@ -199,14 +199,22 @@ describe('HostsPanel', () => {
         .mockResolvedValueOnce({ items: [SERVER_HOST, REMOTE_HOST] })
         .mockImplementationOnce(() => new Promise(resolve => { releaseSlow = resolve }) as never)
         .mockResolvedValue({ items: [SERVER_HOST, renamed] })
-      renderPanel()
+      vi.mocked(hostsApi.revoke).mockResolvedValue(null)
+      renderPanel('?host=host-1')
       await act(async () => { await Promise.resolve() })
       expect(screen.getAllByText('Laptop').length).toBeGreaterThan(0)
 
-      // The slow poll starts, and the one after it answers first with the rename.
+      const callsBeforePoll = vi.mocked(hostsApi.list).mock.calls.length
+      // Only the explicit refresh may overtake the slow background read.
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
       await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(hostsApi.list).toHaveBeenCalledTimes(callsBeforePoll + 1)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Revoke' })) })
+      expect(hostsApi.revoke).toHaveBeenCalledWith('host-1')
       expect(screen.getAllByText('Laptop renamed').length).toBeGreaterThan(0)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
+      expect(hostsApi.list).toHaveBeenCalledTimes(callsBeforePoll + 3)
 
       await act(async () => {
         releaseSlow({ items: [SERVER_HOST, REMOTE_HOST] })

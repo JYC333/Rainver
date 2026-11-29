@@ -26,7 +26,7 @@ import { acpRuntimeContextPromptBlocks, type RunControlInstruction, type RunCont
 import { RUN_QUIET_STATUS, stallTimeoutSeconds } from "./stallTimeout.js";
 import { RUN_TIMED_OUT_ERROR_CODE } from "./runTimeLimit.js";
 import { classifyRuntimeFailure } from "./retryPolicy.js";
-import { acpFailureRunCode, quotaFailureFromCompletedAcpReply, withAcpFailureTimezone } from "../runtimeAdapters/acpFailure.js";
+import { acpFailureRunCode, quotaFailureFromCompletedAcpReply, RETAINED_MODEL_HANDOFF_REQUIRED, withAcpFailureTimezone, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 import { workSkillPromptPointer } from "../skills/workSkill.js";
 import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
 import { assembleRunInputEnvelope } from "./runInputEnvelope.js";
@@ -592,6 +592,16 @@ async function runRemoteHostCliAdapter(
       } else if(sharedChild)addRunControl("execution_workspace",sharedDelegationInstruction(isolated.changeSetId!,isolated.changeRevision!,isolated.ref.base_commit));
       else if (!isolated.ref.integration_id) {
         addRunControl("execution_workspace", conversationWorkspaceInstruction(isolated.changeSetId!, isolated.changeRevision!));
+        if (input.run.trigger_origin === "manual" && !input.run.delegation_id && !isolated.ref.cwd_subpath) {
+          const configured = await workspaceDb.query(
+            `SELECT 1 FROM hosts WHERE id=$1 AND kind='remote' AND owner_user_id=$2
+             AND capabilities_json->'development_verification'->'version'='1'::jsonb
+             AND (capabilities_json->'development_verification'->'workspace_location_ids') ? $3::text`,
+            [hostId, input.run.instructed_by_user_id, isolated.workspace.workspace_location_id],
+          );
+          if (configured.rows.length) addRunControl("execution_workspace",
+            "This worktree can run workspace.development_verification.request using its change-set id. Use browser for desktop/mobile screenshots or postgres for a real database test file. Poll workspace.development_verification.get while this Run stays open, view returned PNGs under RAINVER_OUTPUT_DIR, and repeat after fixes when needed.");
+        }
       }
       const recoveryUser=input.run.instructed_by_user_id??input.run.owner_user_id;
       if(!readOnly&&!review&&!sharedChild&&!isolated.ref.integration_id&&recoveryUser){
@@ -666,13 +676,19 @@ async function runRemoteHostCliAdapter(
         );
       }
       const bound = await bindings.resolve(input.run);
-      const scope = isolated?{agent_id:input.run.agent_id,container_kind:"workspace" as const,container_id:isolated.ref.integration_id??isolated.workspace.id}:await bindings.profileScope(input.run, workspaceLocationId);
+      const conversationScope = isolated
+        ? { agent_id: input.run.agent_id, container_kind: "workspace" as const, container_id: isolated.ref.integration_id ?? isolated.workspace.id }
+        : await bindings.profileScope(input.run, workspaceLocationId);
+      const wechatOverride = objectValue(input.run.model_override_json);
+      const scope = wechatOverride.wechat_reply === true && wechatOverride.wechat_personal_reply !== true
+        ? { agent_id: input.run.agent_id, container_kind: "run" as const, container_id: input.run.id }
+        : conversationScope;
       profileScope = scope;
       // The profile directory this runtime is about to use: an archive still owed for it — this Agent left
       // and came back without a restore, in any workspace mode — lands now, never after the Run began in it.
       const profileDb = deps.db ?? (config?.databaseUrl ? getDbPool(config.databaseUrl) : null);
       if (profileDb) {
-        const settledProfile = await settleLaunchProfileArchives(profileDb, hostId, scope, registry)
+        const settledProfile = await settleLaunchProfileArchives(profileDb, hostId, conversationScope, registry)
           .catch((error: unknown) => ({ ok: false, changed: false, error: error instanceof Error ? error.message : String(error) }));
         if (!settledProfile.ok) {
           return remoteFailureWithEvent(input, spec.runtime_key, "runtime_profile_archive_unsettled",
@@ -1115,6 +1131,10 @@ async function runRemoteHostCliAdapter(
     observe: (model) => bindings?.observeModel?.(input.run.id, input.run.space_id, model),
     fallback: (report) => bindings?.observeModelFallback?.({ spaceId: input.run.space_id, runId: input.run.id, launchId, ...report }),
   });
+  const override = objectValue(input.run.model_override_json);
+  const wechatAlternatives = !providerBinding && override.wechat_reply === true && Array.isArray(override.wechat_model_alternatives)
+    ? override.wechat_model_alternatives.filter((value): value is string => typeof value === "string")
+    : undefined;
   const stdioController = new AcpRuntimeAdapter(spec.runtime_key).createController({
     local_tool_directory: Boolean(workSurface),
     // A Delivery already contains the authoritative current input. Retaining
@@ -1127,6 +1147,7 @@ async function runRemoteHostCliAdapter(
     // is decided entirely by the environment the binding sets.
     //
     session_config: withAcpModelSelection(requestedSessionConfig, runtimeModel),
+    wechat_model_alternatives: wechatAlternatives,
     // What the run executes against, which the server decided and does not
     // need to ask the host about. Without it, attribution reads the runtime's
     // echo: an alias for Claude (which is told no model at all), and the
@@ -1246,9 +1267,17 @@ async function runRemoteHostCliAdapter(
     && !reportedOutputTokens && !providerBinding && !result.timed_out && !result.failure_code && !stopRequested()
     ? quotaFailureFromCompletedAcpReply(spec.runtime_key, protocolResult.text, new Date(completedAt))
     : undefined;
+  const startupFailure: AcpRuntimeFailure | undefined = !completedNormally && spec.runtime_key === "claude_code"
+    && !providerBinding && result.startup_failure ? {
+      category: result.startup_failure === "login_required" ? "auth" : "transient",
+      message: result.startup_failure === "login_required"
+        ? "Sign in to this Claude Code installation on its Execution Host, then retry."
+        : "The Execution Host could not renew this Claude Code login. Retry in a moment.",
+      phase: "authenticate", occurred_at: completedAt, rpc_code: null, vendor_code: null, resets_at: null,
+    } : undefined;
   const failure = protocolResult?.failure
     ? withAcpFailureTimezone(spec.runtime_key, protocolResult.failure, result.time_zone)
-    : replyQuotaFailure;
+    : startupFailure ?? replyQuotaFailure;
   const resumedSessionInvalid = Boolean(
     input.resume_session_id
     && protocolResult
@@ -1387,6 +1416,16 @@ async function runRemoteHostCliAdapter(
     };
   }
   const success = completedNormally && !replyQuotaFailure;
+  if (override.wechat_personal_reply === true && modelSwitchDb) {
+    // Record only evidence from this settled launch. A configuration echo can
+    // name an alias, a previous turn's model, or a selection the runtime bypassed.
+    await modelSwitchDb.query(
+      `UPDATE runs SET model_override_json=COALESCE(model_override_json,'{}'::jsonb)
+         || jsonb_build_object('wechat_reply_model_evidence',$3::text)
+         WHERE id=$1 AND space_id=$2`,
+      [input.run.id, input.run.space_id, success ? protocolResult?.reply_model ?? null : null],
+    );
+  }
   await input.thread_event_sink?.([{ event_type: "status", status: dependencyYieldRequested ? "waiting_for_dependency" : success ? "run_succeeded" : "run_failed" }]);
   return {
     runtime_key: spec.runtime_key,
@@ -1412,6 +1451,7 @@ async function runRemoteHostCliAdapter(
       : resumedSessionInvalid
         ? "runtime_session_invalid"
         : result.failure_code === "sandbox_runner_unavailable" ? "sandbox_runner_unavailable"
+        : protocolResult?.retained_model_handoff_required ? RETAINED_MODEL_HANDOFF_REQUIRED
         // The failure carries structured ACP evidence or a validated terminal
         // reply. The legacy CLI fallback reads the ending error or stderr tail.
         : acpFailureRunCode(failure, Boolean(providerBinding))
@@ -1421,6 +1461,7 @@ async function runRemoteHostCliAdapter(
     error_message: success
       ? null
       : protocolResult?.error
+        ?? startupFailure?.message
         ?? replyQuotaFailure?.message
         ?? `Process exited with code ${result.returncode}${result.stderr ? `: ${result.stderr}` : ""}`,
     started_at: startedAt,
@@ -1654,7 +1695,7 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
       this.registry.sendStdin(this.hostId, input.run_id, `${JSON.stringify(message)}\n`);
     };
     const closeControllerStdin = () => {
-      this.registry.sendStdinClose(this.hostId, input.run_id);
+      this.registry.sendStdinClose(this.hostId, input.run_id, this.runtimeKey === "acp_cursor" ? this.launchId : undefined);
     };
     let protocolBuffer = "";
     // Silence is observation only: it cannot establish a runtime failure.
@@ -1793,28 +1834,31 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
       input.deadline_signal?.removeEventListener("abort", onDeadline);
       input.process_registry?.deregister(input.run_id);
     });
-    return toExecutionResult(outcome, controller);
+    return toExecutionResult(outcome, this.runtimeKey, controller);
   }
 }
 
 function toExecutionResult(
   outcome: HostRunCompletion,
+  runtimeKey: string | null,
   controller?: CliStdioController,
 ): CliExecutionResult {
   const protocol = controller?.result() ?? null;
+  const protocolFailed = protocol !== null && (!protocol.completed || protocol.error !== null);
+  // Cursor can return a valid end_turn and leave its ACP process waiting
+  // after EOF. Expected Host cleanup preserves that completed turn.
+  const reapedCompletedTurn = runtimeKey === "acp_cursor" && outcome.eof_reaped
+    && outcome.error === null && !outcome.timed_out && protocol?.completed && !protocolFailed;
   // Preserve a real process failure even if ACP never reached a terminal
   // response. A zero exit with an incomplete/failed protocol remains a
   // synthetic failure so callers cannot mistake a truncated conversation for
   // a successful run.
-  const returncode = outcome.exit_code !== 0
-    ? outcome.exit_code
-    : protocol && (!protocol.completed || protocol.error)
-      ? -1
-      : outcome.exit_code;
+  const returncode = reapedCompletedTurn ? 0 : outcome.exit_code || (protocolFailed ? -1 : 0);
   return {
     returncode,
     stdout: "",
     stderr: protocol?.error ?? outcome.error ?? "",
+    ...(outcome.startup_failure ? { startup_failure: outcome.startup_failure } : {}),
     ...(outcome.egress?.length ? { egress: outcome.egress } : {}),
     ...(outcome.task_worktree ? { task_worktree: outcome.task_worktree } : {}),
     ...(outcome.execution_workspace ? {execution_workspace:outcome.execution_workspace}:{}),

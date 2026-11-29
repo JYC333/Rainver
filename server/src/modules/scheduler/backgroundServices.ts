@@ -1,3 +1,4 @@
+import { redactEvidenceText } from "../runs/evidenceRedaction.js";
 import { pruneGmailReadAudit } from "../sources/gmail/gmailSelections.js";
 import { pruneGmailMonitorMatches } from "../sources/gmail/gmailMonitors.js";
 import { pruneGmailDigestItems } from "../sources/gmail/gmailDigests.js";
@@ -9,6 +10,8 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { startSchedulerRegistry, throwIfAnyFailed, type ScheduledTask } from "./registry.js";
 import { scanDailyReportsAndEnqueue } from "../dailyReports/scheduler.js";
+import { scanPhdApplicationReminders } from "../plugins/phdApplicationReminders.js";
+import { scanPhdSearchSchedules } from "../plugins/phdSearchSchedule.js";
 import { scanAutomationsAndFire } from "../automations/scheduler.js";
 import { automaticBackupIsDue, BackupService, runScheduledBackup } from "../backups/service.js";
 import { pruneSupersededCustomSourceHandlerArtifacts } from "../sources/customSources/customSourceArtifactRetention.js";
@@ -18,6 +21,7 @@ import { PgJobQueueRepository } from "../jobs/repository.js";
 import { startJobsWorker, type JobsWorkerHandle } from "../jobs/workerRuntime.js";
 import type { PluginHost } from "../plugins/host/index.js";
 import { buildSourceSchedulerTasks } from "./sourceTasks.js";
+import { WechatRoomBridge } from "../notifications/index.js";
 import { OperationalAlertService } from "../notifications/operationalAlerts.js";
 import { ExecutionGraphRecoveryService } from "../execution/executionGraphRecoveryService.js";
 import { ProjectResearchPipelineService } from "../projectResearch/index.js";
@@ -130,6 +134,11 @@ export function startBackgroundServices(
     tasks.push({name:'execution_workspace_reconcile',intervalSeconds:60,runOnStart:true,awaitRunOnStart:false,run:async()=>{
       const result=await reconcileExecutionWorkspaces(getDbPool(config.databaseUrl!),config.workspaceRoot,{after:workspaceCursor});
       workspaceCursor=result.next;
+      if(result.proofProbeError) {
+        const detail = (redactEvidenceText(result.proofProbeError.message) ?? "").slice(0, 512);
+        throw new Error(`Workspace proof candidate scan failed (${result.failures.length} owner failures): ${detail}`,
+          { cause: result.proofProbeError });
+      }
       if(result.failures.length)throw new Error(`Workspace reconciliation failed for ${result.failures.length} owner(s)`);
     }});
     tasks.push({
@@ -301,6 +310,21 @@ export function startBackgroundServices(
     });
   }
 
+  if (config.automationSchedulerEnabled && worker) {
+    tasks.push({
+      name: "phd_opportunity_search",
+      intervalSeconds: config.automationSchedulerIntervalSeconds,
+      runOnStart: true,
+      awaitRunOnStart: false,
+      run: () => scanPhdSearchSchedules(config),
+    }, {
+      name: "phd_application_reminders",
+      intervalSeconds: 600,
+      runOnStart: false,
+      run: () => scanPhdApplicationReminders(config),
+    });
+  }
+
   if (config.automationSchedulerEnabled) {
     tasks.push({
       name: "automation_scheduler",
@@ -390,6 +414,14 @@ export function startBackgroundServices(
         if (released > 0) log?.info(`[scheduler] subscription_quota_hold_release admitted ${released} run(s)`);
       },
     });
+  }
+
+  if (config.databaseUrl) {
+    const bridge = new WechatRoomBridge(getDbPool(config.databaseUrl), config);
+    tasks.push(
+      { name: "wechat_room_receive", intervalSeconds: 2, run: () => bridge.receiveDue() },
+      { name: "wechat_room_reply", intervalSeconds: 3, run: () => bridge.deliverPending() },
+    );
   }
 
   if (config.backupEnabled) {

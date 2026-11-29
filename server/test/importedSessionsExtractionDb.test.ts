@@ -359,10 +359,17 @@ describe("imported history extraction", () => {
     const request=mode==='unlinked'?null:await linkProposalOperation(db.pool,identity,first.brief_proposal_id!);
 
     await seedSession("space_shared", [record("m2", "second decision"), record("m3", "and more")]);
-    stubExtractor((ids) => ({
-      ...extraction(),
-      decisions: [{ id: randomUUID(), text: "Decision two", confirmation_state: "candidate", source_refs: [{ type: "imported_session_record", id: ids[0] }] }],
-    }));
+    let secondDecisionRefs: string[] = [];
+    stubExtractor((ids) => {
+      secondDecisionRefs = [ids[0]!, ids[1]!];
+      return {
+        ...extraction(),
+        decisions: secondDecisionRefs.map((id) => ({
+          id: randomUUID(), text: "A later decision", confirmation_state: "candidate",
+          source_refs: [{ type: "imported_session_record", id }],
+        })),
+      };
+    });
     if(mode==='rollback'){
       await db.pool.query("CREATE FUNCTION refuse_import_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='superseded' THEN RAISE EXCEPTION 'import revision refused'; END IF; RETURN NEW; END $$");
       await db.pool.query('CREATE TRIGGER refuse_import_revision BEFORE UPDATE ON operation_idempotency FOR EACH ROW EXECUTE FUNCTION refuse_import_revision()');
@@ -384,14 +391,17 @@ describe("imported history extraction", () => {
     // Each proposal carries a complete replacement for the decision list, so
     // two pending ones would silently drop each other's work.
     if(mode==='unlinked')expect(second.brief_proposal_id).toBe(first.brief_proposal_id);
-    const proposals = await db.pool.query<{ payload_json: { confirmed_decisions: string[] } }>(
+    const proposals = await db.pool.query<{ payload_json: { confirmed_decisions: string[]; source_refs: Array<{ type: string; id: string }> } }>(
       `SELECT payload_json FROM proposals WHERE space_id = $1 AND proposal_type = 'project_brief_publish' AND status='pending'`,
       [SPACE],
     );
     expect(proposals.rows).toHaveLength(1);
-    expect(proposals.rows[0]!.payload_json.confirmed_decisions).toEqual(
-      expect.arrayContaining(["Decision one", "Decision two"]),
-    );
+    const payload = proposals.rows[0]!.payload_json;
+    expect(payload.confirmed_decisions).toEqual(["Decision one", "A later decision"]);
+    expect(new Set(secondDecisionRefs).size).toBe(2);
+    expect(payload.source_refs).toEqual(expect.arrayContaining(
+      secondDecisionRefs.map((id) => ({ type: "imported_session_record", id })),
+    ));
   });
 
   it("keeps what it found when the Project has no goal to define, instead of burning the records", async () => {
@@ -561,7 +571,9 @@ describe("imported history extraction", () => {
     await seedSession("space_shared", [record("m2", "second"), record("m3", "third")]);
     stubExtractor((ids) => ({
       ...extraction(),
-      constraints: [{ id: randomUUID(), text: "Tests need real Postgres", confirmation_state: "candidate", source_refs: [{ type: "imported_session_record", id: ids[0] }] }],
+      constraints: ["Tests need real Postgres", " Tests need real Postgres "].map((text) => ({
+        id: randomUUID(), text, confirmation_state: "candidate", source_refs: [{ type: "imported_session_record", id: ids[0] }],
+      })),
     }));
     await service().extract(identity, PROJECT, attended);
 

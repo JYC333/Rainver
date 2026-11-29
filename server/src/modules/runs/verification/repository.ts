@@ -209,6 +209,9 @@ function mergeRecipeValues(base: unknown, additions: unknown[]): unknown {
 }
 
 function minTimeout(base: number | null, additions: Array<number | null>): number | null {
-  const values = [base, ...additions].filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
-  return values.length > 0 ? Math.min(...values) : null;
+  let shortest = Number.isFinite(base) && base !== null && base > 0 ? base : Infinity;
+  for (const value of additions) {
+    if (Number.isFinite(value) && value !== null && value > 0 && value < shortest) shortest = value;
+  }
+  return shortest === Infinity ? null : shortest;
 }

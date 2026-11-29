@@ -1,5 +1,5 @@
 import { PgJobQueueRepository } from "../../jobs/repository.js";
-import type { Queryable } from "../../routeUtils/common.js";
+import { bestEffortStep, type Queryable } from "../../routeUtils/common.js";
 import { PgSourcePostProcessingRepository, SOURCE_POST_PROCESSING_EVENT_JOB_TYPE } from "./repository.js";
 
 /**
@@ -45,7 +45,7 @@ export async function emitSourcePostProcessingDeepAnalysisEvent(
   const followups = sourcePostProcessingFollowups(metadata);
   if (!followups.length) return;
   const queuedBySourceRun = new Map<string, string[]>();
-  try {
+  await bestEffortStep(db, "source_deep_analysis_event", async () => {
     const jobs = new PgJobQueueRepository(db);
     const seen = new Set<string>();
     for (const followup of followups) {
@@ -82,10 +82,10 @@ export async function emitSourcePostProcessingDeepAnalysisEvent(
     for (const [sourceRunId, jobIds] of queuedBySourceRun) {
       await repo.appendRunOutputJobIds(input.spaceId, sourceRunId, jobIds);
     }
-  } catch {
+  }, () => {
     // The review surface can re-run deep analysis manually; extraction success
     // must not be rolled back because the follow-up signal failed.
-  }
+  });
 }
 
 function sourcePostProcessingFollowups(metadata: Record<string, unknown>): Record<string, unknown>[] {

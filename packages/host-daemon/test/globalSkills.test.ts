@@ -50,6 +50,14 @@ describe("Host global Skill discovery", () => {
     const items = (await scanGlobalSkills({ ...options, env: { CLAUDE_CONFIG_DIR: join(home, "custom-claude") } })).items;
     expect(items).toMatchObject([{ name: "custom", display_path: "$CLAUDE_CONFIG_DIR/skills/custom" }]);
   });
+  it("scans overlapping Codex roots once and keeps the first display path", async () => {
+    const { home, options, put } = await fixture();
+    await put(".agents/skills/shared");
+    const result = await scanGlobalSkills({ ...options, env: { CODEX_HOME: join(home, ".agents") } });
+    expect(result.items).toMatchObject([
+      { name: "shared", runtime_key: "codex_cli", installation: "own", display_path: "~/.agents/skills/shared" },
+    ]);
+  });
   it("scans installed managed CLI state separately and refuses a retargeted linked package", async () => {
     const { home, options, put } = await fixture();
     await put("managed-home/.agents/skills/managed-review");

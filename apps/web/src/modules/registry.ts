@@ -121,6 +121,22 @@ export interface Module {
  */
 export const MODULE_REGISTRY: Module[] = [
   {
+    id: 'connectors', label: 'Connectors', path: '/connectors',
+    section: 'capture', group: 'system', icon: 'plug',
+    description: 'Personal notification connectors',
+    source: 'built_in', enabled: true, visible: true, planned: false, perspectiveType: 'personal',
+    component: lazy(() => import('./connectors/ConnectorsPage')),
+  },
+  {
+    id: 'calendar', label: 'Calendar', path: '/calendar',
+    section: 'capture', group: 'daily', icon: 'calendar-days',
+    description: 'View and manage events in a Personal or Household Space.',
+    source: 'built_in',
+    enabled: true, visible: true, planned: false,
+    perspectiveType: 'space-scoped',
+    component: lazy(() => import('./calendar/CalendarPage')),
+  },
+  {
     id: 'agent-work', label: 'Agent Work', path: '/agent-work',
     section: 'agents', group: 'work', icon: 'bot',
     description: 'Discover and handle your Agent work across Spaces.',
@@ -448,6 +464,15 @@ export const MODULE_REGISTRY: Module[] = [
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',
     component: lazy(() => import('./skills/SkillsPage')),
+  },
+  {
+    id: 'data_packs', label: 'Data Packs', path: '/data-packs',
+    section: 'agents', group: 'agents', icon: 'database',
+    description: 'Read Data Packs, their published versions, and Agent references.',
+    source: 'built_in',
+    enabled: true, visible: true, planned: false,
+    perspectiveType: 'space-scoped',
+    component: lazy(() => import('./data_packs/DataPacksPage')),
   },
   {
     // One person's Agents across every Space; each entry opens in its own Space.

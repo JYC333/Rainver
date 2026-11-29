@@ -887,7 +887,7 @@ describe("Conversation execution schema", () => {
     // Room grant too — the `hidden` and `revoked` assertions below are
     // unfiltered `[]` for exactly that reason.
     expect(granted.available_runtime_profiles.filter((entry) => entry.runtime_profile_id !== null)).toEqual([
-      expect.objectContaining({ runtime_profile_id: RUNTIME, agent_id: AGENT }),
+      expect.objectContaining({ runtime_profile_id: RUNTIME, agent_id: AGENT, profile_name: "Host CLI" }),
     ]);
     expect(granted.summary.runtime).toEqual(expect.objectContaining({
       runtime_profile_id: RUNTIME,

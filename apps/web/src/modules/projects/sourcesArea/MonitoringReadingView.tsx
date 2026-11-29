@@ -12,11 +12,13 @@ import { Card } from '../../../components/ui/card'
 import { projectMonitoringApi } from '../../../api/client'
 
 /** Reading presentation over the existing monitoring state; owns no acquisition or permission logic. */
-export function MonitoringReadingView({ state, busy, action, more }: {
+export function MonitoringReadingView({ state, busy, action, more, paging = false, pageFailed = false }: {
   state: ProjectMonitoringState
   busy: boolean
   action: (fn: () => Promise<unknown>) => Promise<void>
   more: () => Promise<void>
+  paging?: boolean
+  pageFailed?: boolean
 }) {
   const { projectId = '' } = useParams()
   const { t } = useAppTranslation()
@@ -72,7 +74,8 @@ export function MonitoringReadingView({ state, busy, action, more }: {
         </div>
       </div>
     </Card>)}</div> : <Card className="space-y-2 p-8 text-center"><h3 className="font-medium">{text('nothingRecommended')}</h3><p className="text-sm text-muted-foreground">{text('nothingRecommendedDescription')}</p></Card>}
-    {state.candidates_next_offset != null && <Button variant="outline" disabled={busy} onClick={()=>void more()}>{text('more')}</Button>}
+    {pageFailed && <p role="alert" className="text-sm text-destructive">{t('sourceGoals.errorHint')}</p>}
+    {state.candidates_next_offset != null && <Button variant="outline" disabled={busy || paging} onClick={() => void more()}>{pageFailed ? t('sourceGoals.retry') : text('more')}</Button>}
     {run && <details className="text-xs text-muted-foreground"><summary className="cursor-pointer py-2">{text('collectionDetails')}</summary><div className="space-y-2 rounded-lg border border-border p-3">
       <p>{text('phase')}: {text(String(run.progress.phase ?? run.status))}</p>
       {!!run.progress.coverage && <p>{text(String(run.progress.coverage))}</p>}

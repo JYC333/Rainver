@@ -1,3 +1,4 @@
+import type { RequestOptions } from './transport'
 import { announceSignedOut, becameAnotherAccountHere, finishPendingLogout, hasPendingLogout, noteSignedOut, rememberSignInPending, signOutCount } from '../lib/sessionResidue'
 import type {
   AdminAuthUser,
@@ -61,7 +62,7 @@ function leavingToSignIn(url: string): void {
 
 export const authApi = {
   me:          ()                  => get<CurrentUser>('/me'),
-  mySpaces:    ()                  => get<SpaceWithMembership[]>('/me/spaces'),
+  mySpaces:    (options?: RequestOptions) => get<SpaceWithMembership[]>('/me/spaces', options),
   configuration: ()                 => get<AuthConfiguration>('/auth/config'),
   passwordLogin: async (body: { email: string; password: string; rememberMe: boolean }) => {
     await beforeSignIn()
@@ -152,7 +153,7 @@ export const spacesApi = {
     return get<SpaceWithMembership>(`/spaces/${encodeURIComponent(receipt.space_id)}`, { spaceId: receipt.space_id })
   },
   get:                  (spaceId: string)                              => get<SpaceWithMembership>(`/spaces/${spaceId}`),
-  members:              (spaceId: string)                              => get<SpaceMember[]>(`/spaces/${spaceId}/members`),
+  members:              (spaceId: string, options?: RequestOptions)            => get<SpaceMember[]>(`/spaces/${encodeURIComponent(spaceId)}/members`, options),
   /**
    * The invitation secret is generated here and kept to build the claim link;
    * the server stores only its hash, so a receipt (or a replay) never carries it.

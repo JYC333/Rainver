@@ -838,7 +838,7 @@ describe("Project Kernel (real Postgres)", () => {
     await kernel.submitBriefForReview(ownerIdentity, project.id as string, brief.id as string);
     await kernel.publishBrief(ownerIdentity, project.id as string, brief.id as string);
 
-    const result = await overview.getOverview(ownerIdentity, project.id as string);
+    const result = await overview.getOverview(ownerIdentity, project.id as string, "personal");
     expect(result.project).toMatchObject({ id: project.id });
     expect(result.brief).toMatchObject({ goal: "Ship the Project Kernel", version: "v2" });
     expect(result.definition_status).toEqual({
@@ -935,7 +935,7 @@ describe("Project Kernel (real Postgres)", () => {
     await insert(randomUUID(), "Earlier sweep", "completed", {});
     await insert(randomUUID(), "Abandoned sweep", "cancelled", {});
 
-    const result = await overview.getOverview(ownerIdentity, project.id as string);
+    const result = await overview.getOverview(ownerIdentity, project.id as string, "personal");
     const running = result.in_progress as Array<Record<string, unknown>>;
     expect(running).toHaveLength(1);
     expect(running[0]).toMatchObject({ title: "Start initial material intake", status: "active", kind: "research" });
@@ -951,7 +951,7 @@ describe("Project Kernel (real Postgres)", () => {
     const overview = new ProjectOverviewService(db.pool);
     const project = await repo.create(ownerIdentity, { name: "Delivery Project" });
 
-    const result = await overview.getOverview(ownerIdentity, project.id as string);
+    const result = await overview.getOverview(ownerIdentity, project.id as string, "personal");
     expect(result.definition_status).toEqual({
       status: "needs_definition",
       basis: "missing_published_brief_goal",

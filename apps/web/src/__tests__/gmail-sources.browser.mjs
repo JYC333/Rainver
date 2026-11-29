@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { phdPluginId, phdFrontendEntries } from './phd-plugin-fixture.mjs'
 import { gmailUiEn } from '../i18n/gmailUi.en.ts'
 import { gmailUiZhCN } from '../i18n/gmailUi.zh-CN.ts'
 
@@ -20,13 +21,7 @@ const now = '2026-11-16T09:00:00.000Z'
 const space = { id: 'space-mail', name: 'Family Space', type: 'team', role: 'member' }
 const project = { id: 'project-mail', space_id: space.id, owner_user_id: 'user-other', name: 'House renovation', description: null, status: 'active', current_focus: null,
   settings_json: null, active_brief_version_id: null, created_at: now, updated_at: now, archived_at: null, current_user_can_read: true, current_user_can_write: true }
-const applicationsDescriptor = {
-  id: 'phd_application', version: '1.0.0',
-  frontend_entries: ['board', 'summary'].map(entry => ({
-    module_id: `plugin.phd_application.${entry}`, entry_id: entry, label: 'PhD Application', path: `/plugins/phd_application/${entry}`,
-    icon: 'graduation-cap', section: 'knowledge', group: 'work', placements: [entry === 'board' ? 'project.area' : 'project.overview.card'],
-  })),
-}
+const applicationsDescriptor = { id: phdPluginId, version: '1.0.0', frontend_entries: phdFrontendEntries }
 const other = { ...project, id: 'project-other', name: 'Holiday plans' }
 const agent = { id: 'agent-manager', space_id: space.id, name: 'Mail Assistant', status: 'active', agent_kind: 'system_assistant' }
 const room = { id: 'room-mail', space_id: space.id, project_id: project.id, title: 'House renovation', status: 'active', is_mainline: true }
@@ -131,6 +126,7 @@ async function mockApi(page) {
       status: 'active', covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: now,
       failure_count: 0, last_error_code: null, last_delivery: null, created_at: now,
       runtime: { agent_name: 'Mail Assistant', model_label: 'Original model' }, mail_items: { pending: 2, review: 1, failed: 0 },
+      mail_recovery: 'partial',
       ...(url.searchParams.get('application_review_project_id') === project.id ? {
         review_items: [{ message_id: 'abc321', received_at: now, reason: 'no_matching_application', gmail_url: 'https://mail.google.com/mail/u/0/#all/abc321' }],
       } : {}),
@@ -246,6 +242,7 @@ for (const locale of ['en', 'zh-CN']) {
           await openApplications.click()
           const updates = page.locator('#gmail-application-updates')
           await updates.getByText(L.digests.application, { exact: true }).waitFor()
+          await updates.getByText(L.digests.mail_recovery_partial, { exact: true }).waitFor()
           assert.equal(await updates.getByRole('link', { name: L.private_read.open }).count(), 1)
           await updates.getByText(L.digests.review_reason.no_matching_application, { exact: false }).waitFor()
           const reviewLink = updates.getByRole('link', { name: L.digests.review_open_gmail })

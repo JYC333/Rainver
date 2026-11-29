@@ -337,7 +337,8 @@ During preflight, `restore.sh` reads the manifest **version metadata** (`backup_
 prints the recorded values, and **fails closed before any destructive operation** on a missing
 or unexpected `backup_format`. When both versions are available, it rejects a PostgreSQL
 **major-version** mismatch between the source and target. Before staging the database it also verifies
-that the selected server image supports the required reconciliation commands. The
+that the selected server image successfully runs migration CLI help and lists both
+required reconciliation commands. The
 selected image supplies the migration chain used to check the recorded schema version and
 checksum. If the archive provides both, restore rejects an unknown migration version
 or a checksum that differs from the selected image's migration file. The last two mean the archive came from a newer build,

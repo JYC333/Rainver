@@ -220,7 +220,7 @@ its registered local path map.
 Managed workspaces are daemon-owned directories, not Workspace Locations. A
 launch names an Agent and either a Conversation id (a Room conversation, a
 direct conversation placed in a Project, or one outside a Project that may
-read sensitive data, ADR 0032) or the direct owner's user id (any other
+read sensitive data, [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing)) or the direct owner's user id (any other
 direct chat outside a Project); the daemon derives the directory under its
 private config root. The server can
 request archive/restore actions and records a pending archive when the daemon
@@ -604,10 +604,10 @@ not inside them. `<backend>` is `ambient` for the machine's own login, and for a
 ModelProvider `<provider_id>.isolated` (a launch on the model-only channel) or
 `<provider_id>.network` (a launch with network): the two channels never share
 CLI state, and neither uses the earlier channel-less `<provider_id>` directory
-both may have written (ADR 0036 §12, `runtimeProfileKey`; a pointer recorded
+both may have written ([ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing), `runtimeProfileKey`; a pointer recorded
 there replays fresh at admission, and a launch with network resumes a session
-only when its launch record names that launch's own directory, §13; it is
-judged again under the thread row's lock in the transaction that binds the launch, §14). The container is the **Conversation** for a Room turn and for a
+only when its launch record names that launch's own directory. The resume is
+checked again under the thread row's lock when the launch is bound). The container is the **Conversation** for a Room turn and for a
 direct chat placed in a Project (its Session — so one Agent's chats in two
 Projects never share a profile), the **owner** for any other direct chat, and
 the **WorkspaceLocation** for everything else
@@ -766,6 +766,11 @@ logins by Agents × Rooms. So the login stays where it was:
   untouched but unused: their modification time must never promote a cleared
   login stub over a valid installation login. Missing login state still prompts
   for login; the daemon does not manufacture or migrate credentials;
+- Cursor on Linux keeps configuration and project/session data in the Agent
+  profile via `CURSOR_CONFIG_DIR` and `CURSOR_DATA_DIR`. Its file login
+  stays at `.config/cursor/auth.json` under the installation's login HOME,
+  selected via `XDG_CONFIG_HOME`. The login reference carries no credential
+  bytes.
 - a runtime that declares **no** state boundary (`credentials.state`) is not
   host-executable. Moving it into an empty profile would break
   authentication, while leaving it in the managed copy's shared home would mix
@@ -822,18 +827,35 @@ logins by Agents × Rooms. So the login stays where it was:
   credential into a profile that is not using it puts a credential where it
   does not belong.
 
-The built-in strict Host still exposes the login HOME **read-only**. Selecting
-Claude's shared store does not grant a Run permission to acquire locks or write
-credentials there; renewal must happen outside the Run namespace, through the
-Host's vendor login/helpers. A trusted paired Host permits the owner's native
-CLI to renew its own login. Update both the control plane (which declares the
-selector) and the Host daemon (which applies it); an older daemon continues its
-old file-link behavior. This path requires a Claude version supporting the
-separate credential selector; it was verified with 2.1.312.
+The built-in strict Host and the paired Host's protected workspace launch
+mount the Claude login read-only. Before constructing either namespace for a
+Claude subscription Run with network egress, the daemon checks the native
+login's expiry. A fresh login goes straight to launch. If expiry is within five
+minutes or has passed, the daemon joins one in-flight preparation for that
+installation and calls the installed Claude's `auth status --json` outside
+the namespace. The fixed command runs without a model prompt, from an empty
+temporary HOME and with only the installation's native credential directory.
+Claude owns the refresh request, native lock and canonical write. Rainver uses
+the saved expiry to verify the write, since the status command can report
+`loggedIn: true` even when renewal failed.
+
+The Host binds the current credential only after preparation. A still-valid
+access credential can start while a refresh is temporarily unavailable.
+With no usable access credential, a missing or definitely refused login
+surfaces the existing sign-in action for that exact installation. A temporary
+failure surfaces retry guidance. A short retry delay applies to the same
+credential generation, and a fresh native login is picked up at the next
+launch. A running namespace that pinned the old credential file retains its
+original mount until it exits. Native launches outside this namespace use
+Claude's normal lifecycle. Older Host builds can still dispatch Runs without
+the new preparation. The native selector was verified with Claude 2.1.312,
+and non-interactive auth renewal with 2.1.318 and 2.1.332.
 
 Reuse / Dependency Check: reuse the adapter state boundary, Host profile
-materializer and Claude's native credential store and refresh locks. No OAuth
-client, credential parser, synchronizer, lock manager or dependency is added.
+materializer and Claude's native credential store and refresh locks. Claude's
+inference SDK and a separate OAuth client would introduce a second execution
+or credential writer. The Host uses expiry metadata and the existing native
+CLI instead, with no new dependency.
 
 ### Archiving what an Agent leaves behind
 
@@ -984,14 +1006,14 @@ this reset's to retire). A session a Run of the Agent on that Host froze or
 parked in (`host_thread.runtime_session_id`) without the pointer naming it — a
 Task Run waiting for review, which the reset admits — is listed as retired on
 its thread too, so that Run's resume is refused instead of reaching an archived
-profile (ADR 0036 §14); other Agents' parked sessions are untouched. Admission locks and checks every thread it
+profile ([ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing)); other Agents' parked sessions are untouched. Admission locks and checks every thread it
 retires something on — also a Location thread whose latest Run is another Agent's where a Run of this Agent that may
 still launch is parked — and refuses while this Agent's Run there is in flight. A park or outcome a launch reports
-after the reset is fenced by generation (ADR 0036 §15): each launch record keeps `host_reset_generation`, the count of
+after the reset is fenced by generation (ADR 0030): each launch record keeps `host_reset_generation`, the count of
 this Agent's resets on that Host when its nonce was bound (`hosts/agentHostResetGeneration.ts`), and a record behind
 the current count never resumes; its late-reported session is listed as retired too. A park is written and judged in
 one transaction under the reset's advisory lock (`agentHostResetLockKey`), taken shared before any row, so it lands
-wholly before the reset's scan or wholly after its intent (ADR 0036 §16); a record from before generations is judged on
+wholly before the reset's scan or wholly after its intent (ADR 0030); a record from before generations is judged on
 its attempt's `created_at`, never the `started_at` a re-claim rewrites. Admission locks its threads in id order, so
 two Agents' resets over shared Location threads cannot deadlock. Ambient import also skips every session a Run of a
 matching thread froze or parked in. It is the journaled `agent.host_state.reset` Host
@@ -1013,6 +1035,10 @@ build legitimately outlasts any fixed budget. A run ends when the runtime
 finishes, when the user stops it (`PATCH /api/v1/runs/:runId/stop`), when the
 host connection is lost, when the protocol reports a real failure, or when an
 **explicitly set** time limit is reached.
+
+Cursor ACP process cleanup begins only when the control plane closes stdin
+for that launch. See [Runtime Adapters](runtime-adapters.md) for the EOF grace
+period and completion rules.
 
 An explicit limit is enforced by the server, never by the daemon
 (`runs/runTimeLimit.ts`, called from `RunOrchestrationService.invokeAdapter`).
@@ -1437,6 +1463,25 @@ process-group cleanup and canonical quota parser. QuotaKit’s native CLI lifecy
 was evaluated; the official status-line JSON avoids a private HTTPS protocol or
 TUI scraping. No new dependency is added.
 
+Cursor on Linux uses the same quota probe and the selected installation's CLI
+login path from the adapter state boundary. Cursor 2026.11.22's machine-readable
+`status` and `about` output
+does not include a quota meter. The Host validates the local access token's
+shape and expiry, then reads the fixed Cursor `/api/usage-summary` endpoint
+using the [documented CodexBar Linux CLI credential format](https://raw.githubusercontent.com/steipete/CodexBar/main/docs/cursor.md).
+The request forbids redirects and uses one installation login, without an
+alternate account or browser credential. Login changes during the probe
+invalidate the observation. A valid access token within one minute of expiry,
+including an expired token, makes the probe temporarily unavailable. The CLI
+owns refresh and the cache retains the previous reading and its timestamp.
+The response contributes a named billing-cycle meter from `individualUsage.plan`.
+Combined usage and on-demand spending are excluded. A missing plan measurement
+or an already-ended billing cycle yields an unavailable refresh. Quotas remain
+scoped to the installation and support display and refresh. Room admission and
+same-installation refusal handling use a separate runtime capability.
+This reuses the existing Host quota protocol and canonical quota projection
+without adding a dependency.
+
 Named optional quota windows preserve model-family labels, measured used
 percentages and resets end to end (wire, cache and host card). Antigravity’s
 known native bucket IDs have display labels for Gemini, Claude / GPT and
@@ -1475,7 +1520,10 @@ account percentages, reset times, or account cache freshness. Recognized
 model-specific five-hour/seven-day readings are retained as separate named
 windows for detail display; arbitrary unknown window types remain ignored.
 `GET /api/v1/hosts/:hostId/usage` is a cache read; `POST
-.../installations/:runtimeKey/:installation/usage` is the probe. One gate reads
+.../installations/:runtimeKey/:installation/usage` probes just that Host and
+installation. A manual account refresh in Usage or Conversation uses one
+connection and then re-reads cached readings for display. A single-account
+refresh shows progress on its own card. One gate reads
 the cache: an Agent-triggered Room turn waits while its login is past the
 Space's `subscription_quota.reserve_pct` (`rooms/quotaGate.ts`, `modules/rooms.md`
 "Subscription quota gate"), probing first when the reading is older than a
@@ -2285,7 +2333,9 @@ id's registration, and the older attempt's cleanup leaves the shared
 After a control-plane worker is lost, its reclaimed job stops the persisted
 launch nonce before finalizing the interrupted Run. `stopAttempt` waits for a
 `complete` matching Host, Run and nonce independently of any newer live
-dispatch. A daemon whose own restart already removed that exact attempt
+dispatch. Run execution control uses the Host recorded with that dispatch;
+older attempts without this evidence use the existing Host resolution. A
+daemon whose own restart already removed that exact attempt
 confirms its absence using `complete`; an attempt still preparing, waiting for
 a Location, running or cleaning up sends its normal completion only after
 stopping. Exit cleanup is tracked by nonce so it cannot acknowledge absence
@@ -2461,7 +2511,7 @@ waits until that claim is released. `agent.chat.reset_context` with a
 `session_id` (Project or not; the Session must be the caller's own, never a
 Room's) resets the thread that conversation's turns use, chosen as admission
 chooses its container: the Session's own Conversation thread for a Project
-conversation or a non-Project one that may read sensitive data (ADR 0032),
+conversation or a non-Project one that may read sensitive data (ADR 0030),
 otherwise the person's direct thread, which is also what a reset without a
 `session_id` addresses. `resetConversationAgent(thread, vendorSessionId)`
 retires only that session (compare-and-retire), for a check that refused to
@@ -2470,7 +2520,7 @@ resume a session it was handed.
 `recordRunOutcome` binds each reported session to the reporting Run's launch
 (`vendor_session_launch_id`, which every path clearing the pointer clears too;
 a conversation that may hold sensitive data resumes only a pointer bound to an
-isolated launch in its profile, ADR 0032). It clears `vendor_session_id` outright (not
+isolated launch in its profile, ADR 0030). It clears `vendor_session_id` outright (not
 COALESCE) whenever a resume degrades (`session_reset`) — which
 `recordHostThreadOutcome` concludes only when the runtime proved it: the Run
 failed with `runtime_session_invalid`, or finished a turn without a session id.
@@ -4054,12 +4104,12 @@ closure via Node lookup (bounded to 1024 packages), never the prefix before
 `node_modules`. An unsafe dependency alias fails closed; undeclared dynamic
 plugins are not supplied by mounting the whole HOME. A host-login runtime without a declared relocatable
 state/login boundary refuses rather than discarding its login. Codex, Claude
-and Antigravity use their existing declared state boundaries. Credential refresh
-that replaces a bound login file may fail; this mode does not copy credentials
-or rewrite login configuration. Native proxy/CA environment settings are retained
-for personal reads after the existing vendor-key cleanup. Strict ServerHost
-ambient filtering stays unchanged. Environment values are inherited, not put in
-bubblewrap's public argv.
+and Antigravity use their existing declared state boundaries. The Host prepares
+Claude's subscription login before binding it. Refresh of an already bound
+file can fail. Each login stays in its native store. Native proxy and CA
+settings are retained for personal reads after the existing vendor-key cleanup.
+Strict ServerHost uses its existing ambient filtering. Environment values
+reach bubblewrap through its environment.
 
 A per-process seccomp filter (anonymous FD, also inherited by subprocesses)
 rejects creation of named Unix clients, Unix datagram/seqpacket socketpairs,
@@ -4670,8 +4720,19 @@ answer/status delivery only to check durable completion facts and ordinary outpu
 validation. It does not drive Git phases or start another CLI/summary call.
 Runtime Context Delivery, native context, profile, cwd, cancellation and usage
 remain those of the original invocation. Only merged/no_changes is complete.
-Prepared/pending/failed work cannot become an accepted/queued final answer that
-silently starts another Agent. Historical candidate controls remain legacy-only.
+Prepared/pending/failed work cannot silently start another Agent. Historical
+candidate controls remain legacy-only.
+
+When the Host validates the candidate and reports a busy target checkout, the
+active publish request records `waiting_for_target` and hands the checked
+publication to the existing `task_merge` Job in one transaction. The reply tells
+the person that publication is pending. After the requesting Run succeeds and
+its source checkpoint is saved, the Job rechecks current permissions and egress,
+the same target commit, and the same checked Git tree. Contention defers the
+same Job without using its failure budget. A cancelled or unsuccessful Run, a
+moved target or mismatched tree blocks the handoff and preserves the source for
+review. The Job keeps the frozen publication strategy and cannot launch an Agent
+to repair or verify a different version.
 
 Source settlement keeps its physical tree and ignored dependencies. The durable
 idle cleanup Job reclaims it after active Run/checkpoint guards pass; original
@@ -4791,8 +4852,11 @@ other refusal reasons (such as uncaptured content) do not expire. The existing
 50-owner reconciliation also observes exact source/target oids on waiting owners,
 including retired sources with an unmerged-source refusal. Each pass claims at
 most four observation RPCs, atomically before sending; each owner can be probed
-once per five minutes, including failed probes. The existing owner cursor
-provides fairness; the five-minute cadence is independent of week-long proof
+once per five minutes, including failed probes. A failed project authority read
+skips that probe while ordinary workspace recovery proceeds. A failed candidate
+scan is reported separately after ordinary recovery runs. Oldest-first
+probe claims provide fairness independently of the workspace cursor. The
+five-minute cadence is independent of week-long proof
 backoff, so target movement remains observable. Retired owners without pending
 proof work keep the hourly scan. A changed observation clears only the Git-proof
 refusal and resets completed checkpoint-pin proof waits, with a fresh operation
@@ -6028,6 +6092,11 @@ source cleanup key. Cleanup resources carry `owner_integration_id`; their Host
 operation/journal identities remain distinct replay keys. This extends Operation
 Core admission and existing Jobs/lease/journal execution, not a second executor.
 
+Controlled integration records the commit installed on the target as the landing.
+Its temporary candidate cleanup checks the verified candidate's branch tip. A
+frozen fast-forward or merge can publish the same tree under a different commit
+ID, and the Host still checks the exact candidate tip before removing it.
+
 `merged` / `no_changes` remain publication facts for existing clients. They do
 not mean a delegated source has been released. The additional lifecycle phases
 are `awaiting_release`, `cleanup`, `blocked`, and `complete`. Cleanup persistence
@@ -6036,6 +6105,13 @@ and Run/conversation workspace APIs return the typed lifecycle; conversation
 pending work includes incomplete lifecycle records. The shared web list displays
 and polls it instead of using a legacy cleanup label as overall completion.
 An active publisher returns its publication receipt without waiting on its cwd.
+
+Temporary Host failures during native publication inspection, dispatch, or receipt
+recovery defer the same pending request. The original Job's persisted age sets
+the delay at 1 second initially, then 3, 10, and at most 30 seconds after 5, 30,
+and 120 seconds, respectively. A retry retains the operation identity used by
+the Host journal. Root publication and native receipt recovery share the Folder
+write lock because recovery can finish an interrupted checkout update.
 
 For a lifecycle-managed current primary conversation generation, source cleanup
 keeps the working directory and branch. Older generations and explicit reviewed
@@ -6099,6 +6175,11 @@ rechecks the live owner, checked candidate and target lease before publishing,
 including receipts written by an older Host. Changing the request under that
 identity is still refused; successful publication and permanent refusals still
 replay their recorded answers without repeating Git effects.
+When the background handoff merges successfully, its terminal entry goes to
+the conversation that requested publication, with a private Inbox notice for
+the requester even if a different conversation originally created the batch.
+A publication Run without a conversation receives the private Inbox notice alone. Replaying
+that outcome leaves an already dismissed notice dismissed.
 A temporary lifecycle completes only with branch/tree/registration absence and
 confirmed cleanup, and a later slot use cannot reopen that completed release.
 
@@ -6367,3 +6448,61 @@ directory, or an exceeded bound
 keeps the whole directory protected indefinitely. No unknown work is discarded
 or marked merged. Server inspection observes the changed inventory and recomputes
 attention; the current reusable conversation workspace is still retained.
+
+## Development verification
+
+A paired Linux Host can run Rainver browser and PostgreSQL checks for selected
+workspace Locations. Enable a Location from the Host owner account on the
+machine that already runs the daemon. The daemon account needs access to the
+local system Docker daemon. No changes to the Agent account or the socket's
+permissions are required.
+
+Build the runner from this repository on that Host and obtain its local image
+ID. Image building uses package registries. Runtime jobs use only the local
+image and the dependencies fetched for its lockfile.
+
+```bash
+docker build -f ops/development-verification/Dockerfile -t rainver-development-verification .
+docker image inspect rainver-development-verification --format '{{.Id}}'
+```
+
+Set these variables in the Host daemon's service environment and restart the
+paired Host. For a user systemd service, use a drop-in for
+`rainver-host.service` (for example, `systemctl --user edit rainver-host.service`).
+Use the registered Location's ID and the image ID returned above.
+
+```ini
+[Service]
+Environment=RAINVER_DEVELOPMENT_VERIFICATION_IMAGE=sha256:<image-id>
+Environment=RAINVER_DEVELOPMENT_VERIFICATION_LOCATIONS=<location-uuid>
+```
+
+Use comma-separated IDs to opt in multiple Locations. Removing the environment
+entries and restarting disables further admissions. Rebuild the image when the
+repository lockfile or runner changes. The advertised capability contains the
+opted-in IDs so the control plane can refuse other Locations before scheduling.
+
+At most one development check runs in a daemon at a time. Each container runs
+as UID 1000 with a read-only root, bounded scratch, 2 CPUs, 4 GiB memory, a PID
+limit and a 450-second execution budget. The Host streams a Git archive capped
+at 256 MiB to the container, receives up to four bounded PNGs, and releases the
+container on completion or cancellation. Starting the daemon again reclaims
+interrupted containers for that daemon installation. Git source snapshot
+collection uses the same private-index mechanism as review diffs.
+
+The existing `command_run` channel carries a typed verification payload. Only
+a currently active matching write launch can use it, and only its own Run
+output directory receives files. See [verification
+evidence](../architecture/VERIFICATION_ENGINE.md#verification-during-development-conversations).
+
+### Agent subscription quota read
+
+`host.subscription_quota.read` lets a person ask an Agent in their own
+private conversation for cached CLI subscription quotas. It uses the same
+account grouping and Host read permissions as the Usage page. The response
+includes measured and remaining percentages, reset and measurement times,
+and a short status for each connection. Missing measurements stay unknown.
+CLI readings come from the Host cache. Supported API plans use the same live
+collector and owner checks as the Usage page, including service-reported reset
+times. The action returns no credentials, account IDs, or raw probe errors. Room, delegated and unattended runs cannot read these
+personal account readings.

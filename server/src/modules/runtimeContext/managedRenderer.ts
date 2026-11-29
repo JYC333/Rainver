@@ -22,6 +22,9 @@ export interface ManagedDeliveryRenderInput {
   snapshotId?: string;
 }
 
+/** Items whose original package files ride in `Delivery.skill_packages`: explicit selections and Role system Skills. */
+const SKILL_FILE_SOURCES = new Set(["skill_package_binding", "role_system_skill"]);
+
 export async function renderManagedDelivery(input: ManagedDeliveryRenderInput): Promise<InvocationDelivery> {
   const envelope = protocol.RuntimeContextEnvelopeSchema.parse(input.envelope);
   const control = protocol.ExecutionControlSnapshotSchema.parse(input.control);
@@ -64,7 +67,20 @@ export async function renderManagedDelivery(input: ManagedDeliveryRenderInput): 
   }
   const decisions = new Map(envelope.window_plan.decisions.map((decision) => [decision.item_id, decision]));
   const accepted = envelope.items.filter((item) => decisions.get(item.id)?.decision !== "blocked");
-  const ordered = [...accepted]
+  const skillItems = accepted.filter(item => SKILL_FILE_SOURCES.has(item.source_ref.type)).map(item => ({
+    item, content: protocol.SkillPackageContentSchema.parse(item.payload.skill_package),
+  }));
+  const explicitSkillItems = new Map(skillItems.filter(({ item }) => item.source_ref.type === "skill_package_binding")
+    .map(({ item, content }) => [content.skill_package_id, item.id]));
+  const duplicateRoleByExplicitItem = new Map<string, string>();
+  for (const { item, content } of skillItems) {
+    const explicitId = explicitSkillItems.get(content.skill_package_id);
+    if (item.source_ref.type === "role_system_skill" && explicitId) {
+      duplicateRoleByExplicitItem.set(explicitId, item.id);
+    }
+  }
+  const duplicateRoleItems = new Set(duplicateRoleByExplicitItem.values());
+  const ordered = accepted.filter(item => !duplicateRoleItems.has(item.id))
     .sort((left, right) => compareProviderOrder(left, right, envelope.turn_request.current_message_ref));
   const deliveryId = input.deliveryId ?? randomUUID();
   const snapshotId = input.snapshotId ?? randomUUID();
@@ -81,15 +97,17 @@ export async function renderManagedDelivery(input: ManagedDeliveryRenderInput): 
       semantic_role: item.semantic_role,
       required: item.selection !== "ranked",
     })),
-    message_blocks: ordered.map((item) => ({
-      semantic_role: item.semantic_role,
-      content: renderSemanticContent(item.semantic_role, contextItemText(item)),
-      source_item_ids: [item.id],
-    })),
-    ...(accepted.some(item => item.source_ref.type === "skill_package_binding") ? {
-      skill_packages: accepted.filter(item => item.source_ref.type === "skill_package_binding").map(item => ({
-        source_item_id: item.id, content: protocol.SkillPackageContentSchema.parse(item.payload.skill_package),
-      })),
+    message_blocks: ordered.map((item) => {
+      const duplicateRoleId = duplicateRoleByExplicitItem.get(item.id);
+      return {
+        semantic_role: item.semantic_role,
+        content: renderSemanticContent(item.semantic_role, contextItemText(item)),
+        source_item_ids: duplicateRoleId ? [item.id, duplicateRoleId] : [item.id],
+      };
+    }),
+    ...(skillItems.length ? {
+      skill_packages: skillItems.filter(({ item }) => !duplicateRoleItems.has(item.id))
+        .map(({ item, content }) => ({ source_item_id: item.id, content })),
     } : {}),
     control_ref: { type: "execution_control_snapshot", id: control.id },
     sandbox_ref: control.sandbox_profile_ref,

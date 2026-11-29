@@ -291,13 +291,18 @@ describe("subscription account projection (real Postgres)", () => {
       account_id: "d".repeat(64), organization_id: "e".repeat(64) };
     const reading = { ...quota(42), account: identity, account_display: { email: "person@example.test", workspace_name: "Personal" } };
     await refreshHostUsage(db.pool, "host-1", "codex_cli", "managed:2.0.0", registry({ codex_cli: reading }));
-    await refreshHostUsage(db.pool, "visible-host", "codex_cli", "own", registry({ codex_cli: reading }));
+    const newerDisplay = { ...reading.account_display, workspace_name: "Personal renamed" };
+    await refreshHostUsage(db.pool, "visible-host", "codex_cli", "own", registry({ codex_cli: { ...reading, account_display: newerDisplay } }));
+    await db.pool.query(
+      `UPDATE host_runtime_usage SET checked_at = CASE host_id WHEN 'host-1' THEN '2026-10-20T12:00:00.100Z'::timestamptz ELSE '2026-10-20T12:00:00.900Z'::timestamptz END
+        WHERE runtime_key = 'codex_cli' AND host_id IN ('host-1', 'visible-host')`,
+    );
     const pools = await readSubscriptionQuotaPools(db.pool, "user-1", true);
     const codex = pools.filter(pool => pool.account?.product === "codex");
     expect(codex).toHaveLength(1);
     expect(codex[0]?.connections.map(item => item.host_id).sort()).toEqual(["host-1", "visible-host"]);
     expect(codex[0]?.windows[0]?.used_pct).toBe(42);
-    expect(codex[0]?.account_display).toEqual(reading.account_display);
+    expect(codex[0]?.account_display).toEqual(newerDisplay);
     expect((await readHostUsage(db.pool, "host-1")).find(row => row.runtime_key === "codex_cli")?.quota.account_display).toEqual(reading.account_display);
     expect(JSON.stringify(await readSubscriptionQuotaPools(db.pool, "other-viewer", false))).not.toContain("person@example.test");
     for (const other of [{ ...identity, organization_id: "f".repeat(64) }, { ...identity, account_id: "f".repeat(64) }]) {
@@ -347,6 +352,19 @@ describe("subscription account projection (real Postgres)", () => {
     const [kept] = await readHostUsage(db.pool, "host-1");
     expect(new Date(kept!.checked_at).toISOString()).toBe(measured);
     expect(await refreshAllHostUsage(db.pool, offline)).toBe(1);
+  });
+  it("keeps millisecond freshness when an account window uses the row clock", async ctx => {
+    if (!db.available) return ctx.skip();
+    const online = registry({ claude_code: quota(80) });
+    await refreshHostUsage(db.pool, "host-1", "claude_code", "own", online);
+    const checkedAt = "2026-11-12T10:00:00.900Z";
+    await db.pool.query(
+      "UPDATE host_runtime_usage SET checked_at=$1, quota_json=quota_json-'window_checked_at' WHERE host_id='host-1' AND runtime_key='claude_code' AND installation='own'",
+      [checkedAt],
+    );
+    const expiresAt = Date.parse(checkedAt) + 60_000;
+    expect(await refreshAllHostUsage(db.pool, online, { now: () => expiresAt - 1, freshForMs: 60_000 })).toBe(0);
+    expect(await refreshAllHostUsage(db.pool, online, { now: () => expiresAt, freshForMs: 60_000 })).toBe(1);
   });
   it("still sweeps a copy whose Runs keep refreshing only one window", async ctx => {
     if (!db.available) return ctx.skip();

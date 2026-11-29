@@ -59,8 +59,8 @@ export async function probeWorkspaceProofs(db:Queryable,hosts:HostConnectionRegi
  });
  for(const w of candidates){
   const user=w.responsible_user;
-  if(!user||!hosts.isOnline(w.execution_host_id)||w.host_kind==='remote'&&w.host_owner!==user||!await canWriteProject(db,w.space_id,w.project_id,user))continue;
   try{
+   if(!user||!hosts.isOnline(w.execution_host_id)||w.host_kind==='remote'&&w.host_owner!==user||!await canWriteProject(db,w.space_id,w.project_id,user))continue;
    const observed=await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{workspace:await workspaceLocationFrame(db,w,workspaceReference(w),workspaceRoot),action:'inspect',operation_id:randomUUID(),retain_branch:true});
    if(observed.ok&&observed.inventory?.target_commit)await wakeWorkspaceProofs(db,w,user,observed.commit??null,observed.inventory.target_commit);
   }catch{/* Claim remains: a failed probe must yield to the other owners. */}

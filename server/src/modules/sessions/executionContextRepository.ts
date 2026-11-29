@@ -91,6 +91,7 @@ export interface ExecutionLocationRow {
 }
 
 export interface RuntimeProfileRow {
+  profile_name?: string;
   id: string;
   agent_id: string;
   agent_name: string;
@@ -139,7 +140,7 @@ export class PgConversationExecutionContextRepository {
   async getVisibleSession(
     identity: SpaceUserIdentity,
     sessionId: string,
-    options: { forUpdate?: boolean } = {},
+    options: { forUpdate?: boolean; excludeWechatPersonal?: boolean } = {},
   ): Promise<ExecutionSessionRow | null> {
     const result = await this.db.query<ExecutionSessionRow>(
       `SELECT s.id, s.space_id, s.project_id, s.room_id, s.project_folder_id
@@ -147,6 +148,7 @@ export class PgConversationExecutionContextRepository {
         WHERE s.id = $1
           AND s.space_id = $2
           AND s.status = 'active'
+          AND (NOT $4::boolean OR s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb)
           AND (
             (s.room_id IS NULL AND s.user_id = $3)
             OR (s.room_id IS NOT NULL AND EXISTS (
@@ -162,7 +164,7 @@ export class PgConversationExecutionContextRepository {
             OR ${projectReadAccessSql("s.space_id", "s.project_id", "$3")}
           )
         LIMIT 1${options.forUpdate ? " FOR UPDATE" : ""}`,
-      [sessionId, identity.spaceId, identity.userId],
+      [sessionId, identity.spaceId, identity.userId, options.excludeWechatPersonal ?? false],
     );
     return result.rows[0] ?? null;
   }
@@ -251,6 +253,21 @@ export class PgConversationExecutionContextRepository {
       return existing;
     }
     return context;
+  }
+
+  async moveWechatPersonalManagedHost(spaceId: string, sessionId: string, hostId: string) {
+    await this.db.query(
+      `UPDATE conversation_execution_contexts context
+          SET execution_host_id=$3, git_branch=NULL, git_head=NULL, git_dirty=NULL,
+              git_execution_ready=false, git_observed_at=now(), updated_at=now()
+         FROM sessions session
+        WHERE context.space_id=$1 AND context.session_id=$2 AND context.state='initialized'
+          AND context.primary_workspace_mode='managed' AND context.execution_host_id IS DISTINCT FROM $3
+          AND session.space_id=context.space_id AND session.id=context.session_id
+          AND session.project_id IS NULL AND session.room_id IS NULL
+          AND session.metadata_json->'wechat_personal'='true'::jsonb`,
+      [spaceId, sessionId, hostId],
+    );
   }
 
   async hasOpenIsolatedWorkspace(spaceId:string,sessionId:string,locationId:string):Promise<boolean>{
@@ -379,6 +396,7 @@ export class PgConversationExecutionContextRepository {
     const result = await this.db.query<RuntimeProfileRow>(
       `SELECT profile.id, profile.agent_id, agent.name AS agent_name,
               profile.runtime_key, profile.runtime_installation,
+              profile.name AS profile_name,
               profile.execution_host_id, profile.workspace_mode,
               profile.workspace_location_id, profile.enabled, profile.is_default
          FROM agent_runtime_profiles profile

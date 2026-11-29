@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {beforeEach,describe,expect,it} from 'vitest';
+import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
@@ -787,7 +787,10 @@ describe('isolated source retention',()=>{
   if(mode==='real_cleanup_block')expect(after.cleanup_json['source-g1']).toEqual(cleanup);
   else expect(after.cleanup_json['source-g1']).toMatchObject({error:null,expected_commit:B,workspace:{id:w.id,generation:1}});
   const pending=await conversationWorkspaceChangesForViewer(db.pool,SPACE,CONVERSATION,OWNER);
-  expect(pending!.entries).toHaveLength(mode==='real_cleanup_block'?3:0);
+  if(mode==='real_cleanup_block'){
+   expect(pending!.entries).toHaveLength(1);
+   expect(pending!.entries[0]?.change).toMatchObject({workspace_id:w.id,cleanup_only:true});
+  }else expect(pending!.entries).toEqual([]);
   // Cleanup attention never prevents a supported conversation from acquiring its own binding.
   const next=await conversationRun();
   const admitted=await ensureExecutionWorkspace(db.pool,next,HOST,LOCATION);
@@ -1840,16 +1843,41 @@ it('renews an expired physical-only operation only for the exact current source 
  expect(await resource(c.row.id)).toMatchObject({state:'cleaned',attempts:1});
 });
 
-it('does not transfer an expired operation onto a newly admitted materialization',async ctx=>{
+it('renews a refused physical source cleanup and inspects the tip before resending',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open',60*30),r=await queued(c.row.id),hosts=confirmingHosts();
+ const calls:string[]=[];
+ hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>{
+  const action=(frame as any).action;
+  calls.push(action);
+  if(action==='inspect')return {ok:true,commit:B,inventory:inventory()};
+  await db.pool.query('UPDATE execution_workspaces SET head_commit=$2 WHERE id=$1',[c.row.id,D]);
+  return {ok:false,error:'workspace_generation_moved',commit:D,cleanup_state:'blocked'};
+ };
+ expect(await advanceWorkspaceCleanup(db.pool,c.row.id,'source-g1',r.operation_id,OWNER,hosts)).toMatchObject({renewed:true});
+ const renewed=await resource(c.row.id);
+ expect(renewed.operation_id).not.toBe(r.operation_id);
+ expect(renewed).toMatchObject({state:'pending',expected_commit:B,retain_branch:true,cleanup_sent:false});
+ expect(renewed.cleanup_request).toBeUndefined();
+ expect(calls).toEqual(['inspect','cleanup']);
+ hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>{
+  expect((frame as any).action).toBe('inspect');
+  return {ok:true,commit:D,inventory:inventory()};
+ };
+ expect(await advanceWorkspaceCleanup(db.pool,c.row.id,'source-g1',renewed.operation_id,OWNER,hosts)).toMatchObject({superseded:true});
+ expect(await resource(c.row.id)).toMatchObject({state:'pending',expected_commit:D,retain_branch:true});
+});
+
+it.for(['workspace_cleanup_expired','workspace_generation_moved'] as const)('does not transfer a refused operation (%s) onto a newly admitted materialization',async (error,ctx)=>{
  if(!db.available)return ctx.skip();
  const c=await settled('open',60*30),r=await queued(c.row.id),hosts=confirmingHosts();
  hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>{
   if((frame as any).action==='inspect')return {ok:true,commit:B,inventory:inventory()};
   await db.pool.query('UPDATE execution_workspaces SET materialization_epoch=materialization_epoch+1 WHERE id=$1',[c.row.id]);
-  return {ok:false,error:'workspace_cleanup_expired',cleanup_state:'blocked'};
+  return {ok:false,error,cleanup_state:'blocked'};
  };
  expect(await advanceWorkspaceCleanup(db.pool,c.row.id,'source-g1',r.operation_id,OWNER,hosts)).toMatchObject({blocked:true});
- expect(await resource(c.row.id)).toMatchObject({operation_id:r.operation_id,state:'blocked',error:'workspace_cleanup_expired_recheck_required',attempts:0});
+ expect(await resource(c.row.id)).toMatchObject({operation_id:r.operation_id,state:'blocked',error:error==='workspace_cleanup_expired'?'workspace_cleanup_expired_recheck_required':error,attempts:0});
 });
 
 it('bounds proof probes independently of refusal backoff and permits target movement on the next due observation',async ctx=>{
@@ -1978,6 +2006,48 @@ for(const mode of ['current','legacy-history','unknown','live'] as const)it(`ren
  }finally{await f.close();}
 });
 
+it('continues ordinary workspace recovery when a proof probe cannot read project access',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open',0);
+ await db.pool.query("UPDATE execution_workspaces SET retention_json=jsonb_build_object('proof_refused_reason','unmerged_source') WHERE id=$1",[c.row.id]);
+ await db.pool.query("UPDATE workspace_change_sets SET state='ready' WHERE id=$1",[c.w.changeSetId]);
+ const hosts=new HostConnectionRegistry();
+ hosts.isOnline=()=>true;
+ vi.spyOn(hosts,'requestTaskBranch').mockResolvedValue({ok:false,error:'timeout'} as Awaited<ReturnType<HostConnectionRegistry['requestTaskBranch']>>);
+ const query=db.pool.query.bind(db.pool);
+ let failed=false;
+ using projectRead=vi.spyOn(db.pool,'query').mockImplementation(((sql:string,params?:unknown[])=>{
+  if(!failed&&typeof sql==='string'&&sql.includes('SELECT owner_user_id')&&sql.includes('FROM projects')){
+   failed=true;
+   return Promise.reject(new Error('Project authority read temporarily unavailable'));
+  }
+  return query(sql,params);
+ }) as typeof db.pool.query);
+
+ const result=await reconcileExecutionWorkspaces(db.pool,'/unused',{hosts,hostId:HOST});
+ expect(result.failures).toEqual([]);
+ expect(failed).toBe(true);
+ expect(projectRead).toHaveBeenCalled();
+ expect((await db.pool.query("SELECT payload_json FROM jobs WHERE job_type='execution_workspace_complete'")).rows)
+  .toEqual([{payload_json:{change_set_id:c.w.changeSetId}}]);
+});
+
+it('reports proof candidate scan failure after ordinary recovery enqueues its work',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const c=await settled('open',0);
+ await db.pool.query("UPDATE workspace_change_sets SET state='ready' WHERE id=$1",[c.w.changeSetId]);
+ const transactions=await import('../src/modules/routeUtils/common.js');
+ const scanError=new Error('Proof candidate transaction unavailable');
+ using transaction=vi.spyOn(transactions,'withQueryableTransaction').mockRejectedValueOnce(scanError);
+ const hosts=new HostConnectionRegistry();
+ const result=await reconcileExecutionWorkspaces(db.pool,'/unused',{hosts,hostId:HOST});
+ expect(transaction).toHaveBeenCalled();
+ expect(result.proofProbeError).toBe(scanError);
+ expect(result.failures).toEqual([]);
+ expect((await db.pool.query("SELECT payload_json FROM jobs WHERE job_type='execution_workspace_complete'")).rows)
+  .toEqual([{payload_json:{change_set_id:c.w.changeSetId}}]);
+});
+
 it('probes all 250 waiting owners fairly across slow rounds independently of id pages',async ctx=>{
  if(!db.available)return ctx.skip();
  const c=await settled('open',0),ids=Array.from({length:249},()=>randomUUID()),changes=ids.map(()=>randomUUID());
@@ -1988,6 +2058,21 @@ it('probes all 250 waiting owners fairly across slow rounds independently of id 
  const hosts=new HostConnectionRegistry(),seen:string[]=[];hosts.isOnline=()=>true;
  hosts.requestTaskBranch=async(_h,_t,frame):Promise<any>=>{seen.push((frame as any).workspace.execution_workspace.id);return {ok:false,error:'timeout'};};
  const {probeWorkspaceProofs}=await import('../src/modules/hosts/workspaceProofWake.js');
+ const ordered=[c.row.id,...ids].sort();
+ const query=db.pool.query.bind(db.pool);
+ {
+  using projectRead=vi.spyOn(db.pool,'query').mockImplementationOnce((()=>
+   Promise.reject(new Error('Project authority read temporarily unavailable'))) as typeof db.pool.query);
+  // Candidate selection and claims use a transaction client; the first pool
+  // query is the first candidate's project authority read.
+  await probeWorkspaceProofs(db.pool,hosts,'/unused',HOST);
+  expect(projectRead.mock.calls[0]?.[0]).toMatch(/SELECT owner_user_id[\s\S]*FROM projects/);
+ }
+ expect(seen).toEqual(ordered.slice(1,4));
+ expect((await query("SELECT retention_json FROM execution_workspaces WHERE id=$1",[ordered[0]])).rows[0]?.retention_json)
+  .toMatchObject({proof_probe_at:expect.any(String)});
+ await query("UPDATE execution_workspaces SET retention_json=retention_json-'proof_probe_at'");
+ seen.length=0;
  for(let round=0;round<63;round++){
   const before=seen.length;await probeWorkspaceProofs(db.pool,hosts,'/unused',HOST);
   expect(seen.length-before).toBeLessThanOrEqual(4);
@@ -1996,7 +2081,7 @@ it('probes all 250 waiting owners fairly across slow rounds independently of id 
   await db.pool.query("UPDATE execution_workspaces SET retention_json=jsonb_set(retention_json,'{proof_probe_at}',to_jsonb(((retention_json->>'proof_probe_at')::timestamptz-interval '6 minutes')::text)) WHERE retention_json ? 'proof_probe_at'");
  }
  expect(new Set(seen).size).toBe(250);
- const ordered=[c.row.id,...ids].sort();expect(seen).toContain(ordered.at(-1));
+ expect(seen).toContain(ordered.at(-1));
  console.info('proof fairness: 250 owners reached across 63 slow rounds, at most 4 per round');
 });
 

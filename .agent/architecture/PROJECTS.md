@@ -79,6 +79,7 @@ Each step adds trust validation and human review opportunity.
 Archiving is a centralized, transactional lifecycle operation. It preserves
 historical Tasks, Runs, Artifacts, Memory, and Corpus content, while pausing
 active Automations, Project Source bindings, and Source post-processing rules,
+pausing Project information monitoring and its schedule under the Project lock,
 pausing the active research workflow, cancelling non-terminal managed research
 operations, and cancelling queued/running Workflow Executions while blocking
 all non-terminal nodes. It cancels undispatched Jobs and Runs, and terminalizes
@@ -305,8 +306,8 @@ and paging), **Create new Agent** (secondary; `/agents/new` returns here with
 `projectId`; its "not on this Project's list" notice comes only from that
 single-entry read's 404), **Add to Room** (a chosen Room from the viewer's Rooms index; a
 private Agent is shared only with that Room's current members after its owner
-confirms), and **Configure** / **Work history** (`/agents/:id`,
-`?tab=runs`).
+confirms), and **Configure** (`/agents/:id`) / **Work history** (the Space
+Runs page filtered by the Agent, `/runs?agent_id=`).
 
 Reuse / Dependency Check
 - Existing repository capability found? Room roster add/presets, the Agent content ACL (`contentReadSql`), Project writer/archive fences, operation-core registrations and route adapters, `escapeLikePattern`, the shared ChatPanel direct conversation.
@@ -368,7 +369,7 @@ A Project's **mainline Room** is a second structural singleton on the same
 footing ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md) decision
 4): created in the same transaction, present with the Project, empty until a
 user explicitly opens a Conversation draft. "A Project with no Room" is not a
-state, so no caller handles its absence. Project/Room creation provisions no
+state, so no caller handles its absence. Standard Project/Room creation provisions no
 Assistant and opens no Conversation; the explicit draft action performs lazy
 manager provisioning and exposes execution preflight. `PgProjectRepository.create`
 writes `rooms` and `room_user_members` directly through `PgRoomRepository`,
@@ -393,10 +394,19 @@ advancing work: asking is how research starts and deciding is where it ends,
 and a Project that advances by delivery makes decisions too. Inquiry's pending
 Candidates reach the shell through its attention adapter.
 
-### Creation presets nothing
+### Standard creation and PhD onboarding
 
-Creating a Project writes a name and an optional Brief. It binds no Sources,
-creates no Workflow, installs no starter content, and records no type.
+Standard Project creation writes a name and an optional Brief. It binds no
+Sources, creates no Workflow, installs no starter content, and records no type.
+
+When the PhD Application plugin is enabled in the active Space, New project
+shows project types as buttons below the name field, with Standard project
+selected by default. Both types ask for a name only. Selecting PhD requests an explicit onboarding operation
+through the same Project command. Dedicated PhD creation selects the PhD
+Overview while the binding is effective. An ordinary Project bound later keeps
+its Pulse and shows the package navigation under Areas. The command provisions
+the managed mainline manager, replaceable Role member and initial conversation
+draft in the Project transaction, using the existing Room and Role writers. See [PhD Application](OFFICIAL_OPTIONAL_MODULES.md#dedicated-creation-and-manual-opportunity-discovery).
 
 User-visible Project initialization is complete when the active published
 Brief defines a Project goal or core problem. Publication/review metadata does
@@ -406,7 +416,7 @@ Those records describe readiness or work progress after initialization. The
 Overview exposes this distinction as `definition_status`; a Project may be
 initialized while nothing is under way yet.
 
-Creating a Project does not install a template. Classification comes from the
+Standard Project creation starts with each Area's empty state. Classification comes from the
 goal and the Project's contents (ADR 0019); starting shape is each Area's
 empty state; extraction profiles are chosen per binding in Project Sources;
 Workflows are started explicitly. Do not add a creation-time preset that
@@ -1656,7 +1666,9 @@ space.
 The Project Shell reads `/projects/{id}/overview`, which composes the active
 Brief Version, `definition_status`, `has_project_folder`, per-user
 Attention through registered domain adapters, and `in_progress` — the
-Project's unfinished Operations.
+Project's unfinished Operations. The project overview preserves each item's
+`area_kind`. The shell prefers the workspace summary over its reason code
+for workspace attention items.
 
 `in_progress` is what is happening. Attention answers "what needs me".
 Pulse's In-progress list reads Operations as well as the Task board. An

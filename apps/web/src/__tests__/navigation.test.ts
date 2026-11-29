@@ -126,6 +126,8 @@ describe('spacePath / stripSpacePrefix', () => {
   it('leaves user-scoped, already-scoped, and missing-space paths untouched', () => {
     expect(spacePath('team-1', '/home')).toBe('/home')
     expect(spacePath('team-1', '/settings')).toBe('/settings')
+    expect(spacePath('team-1', '/connectors')).toBe('/connectors')
+    expect(spaceHref(null, '/connectors')).toBe('/connectors')
     expect(spacePath('team-1', '/instance-settings')).toBe('/instance-settings')
     expect(spacePath('team-1', '/evolution?asset=asset-1')).toBe('/evolution?asset=asset-1')
     expect(spacePath('team-1', '/settings#security')).toBe('/settings#security')

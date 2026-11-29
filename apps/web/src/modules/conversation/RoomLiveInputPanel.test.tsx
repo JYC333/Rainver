@@ -72,13 +72,18 @@ describe('ordinary send into an active Run', () => {
     expect(screen.queryByRole('status')).toBeNull()
   })
 
-  it('reads an owed delivery until the Run records its outcome, and stops reading then', async () => {
+  it('does not show a message already confirmed by the send response', () => {
+    render(<Deliveries onResend={vi.fn()} initial={[{ message_id: 'm', run_id: 'run', agent_name: 'Manager', state: 'injected' }]} />)
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('clears the owed delivery when the Run confirms receipt, and stops reading it', async () => {
     vi.mocked(runsApi.liveInputOutcome).mockResolvedValueOnce('deferred').mockResolvedValue('delivered_with_results')
     render(<Deliveries onResend={vi.fn()} initial={[{ message_id: 'm', run_id: 'run', agent_name: 'Manager', state: 'deferred' }]} />)
     expect(screen.getByRole('status')).toHaveTextContent('Saved for Manager. It is delivered with the results it is waiting for.')
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
-    expect(screen.getByRole('status')).toHaveTextContent('Delivered to Manager with the results it was waiting for.')
+    expect(screen.queryByRole('status')).toBeNull()
     expect(runsApi.liveInputOutcome).toHaveBeenCalledWith('run', 'm', expect.objectContaining({ spaceId: 'space-a' }))
     const calls = vi.mocked(runsApi.liveInputOutcome).mock.calls.length
     await act(async () => { await vi.advanceTimersByTimeAsync(9000) })

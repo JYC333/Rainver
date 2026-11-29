@@ -100,6 +100,34 @@ it('refreshes current collecting composition reads until complete without starti
   expect(projectReadingApi.composition).toHaveBeenCalledTimes(2);expect(projectReadingApi.retryComposition).not.toHaveBeenCalled();view.unmount()
  }finally{vi.useRealTimers()}
 })
+it.each([null, 401, 403, 404])('polls through a temporary failure and stops on access denial (%s)', async status => {
+  vi.useFakeTimers()
+  try {
+    const failure = Object.assign(new Error('Composition read failed'), { status })
+    vi.mocked(projectReadingApi.composition)
+      .mockResolvedValueOnce({ ...composition, composition_status: 'running' } as never)
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValue({ ...composition, composition_status: 'complete' } as never)
+
+    await act(async () => { page() })
+    expect(screen.getByText(/Version 2/)).toBeVisible()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(screen.getByText('Composition read failed')).toBeVisible()
+    if (status === null) {
+      expect(screen.getByText(/Version 2/)).toBeVisible()
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+      expect(projectReadingApi.composition).toHaveBeenCalledTimes(3)
+      expect(screen.queryByText('Composition read failed')).not.toBeInTheDocument()
+    } else {
+      expect(screen.queryByText(/Version 2/)).not.toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+      expect(projectReadingApi.composition).toHaveBeenCalledTimes(2)
+    }
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('routes an upstream analysis failure to its Topic instead of offering composition retry',async()=>{
  vi.mocked(sourceGoalsApi.list).mockResolvedValue({goals:[goal]} as never);
  vi.mocked(projectsApi.get).mockResolvedValue({current_user_can_write:true} as never);vi.mocked(projectReadingApi.composition).mockResolvedValue({...composition,composition_status:'waiting_for_analysis',rounds:[{id:'r',goal_id:'g',status:'blocked',error_code:'briefing_output_invalid',coverage:{complete:true}}]} as never);page();

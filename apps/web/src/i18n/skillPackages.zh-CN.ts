@@ -3,6 +3,7 @@ export const skillPackagesZhCN = {
   skill_packages: {
     builtin_source: '内置',
     builtin_description: '由服务端随版本提供，无需导入或内容审核。默认不启用；选择使用范围，通过绑定提案启用。',
+    role_internal_description: '由服务端随版本提供，属于某个 Agent 角色。该角色的助手会在需要时自动使用；不能为使用范围启用，也不能在消息中选用。',
     status_imported: '待审核', status_reviewed: '已审核', status_rejected: '已拒绝', status_archived: '已归档', status_superseded: '已有新版本',
     risk_low: '低', risk_medium: '中', risk_high: '高', risk_critical: '严重',
     uploaded_package: '上传的包', local_source: '本地来源', review_before_enable: '这个 Skill 还未审核，暂不会出现在对话的 @ 和 / 菜单中。选择使用范围后点“审核并启用”，批准一次即可使用。',

@@ -4,6 +4,7 @@ import {goalResponseDiagnostic} from '../src/modules/sources/goals/diagnostics.j
 import {expect,it} from 'vitest';
 import {SourceGoalBudgetSchema,SourceGoalPlanSchema,SourceGoalVersionWriteSchema} from '@rainver/protocol';
 import {validateGoalSample} from '../src/modules/sources/goals/validation.js';
+import {latestBusinessTime} from '../src/modules/sources/goals/watermark.js';
 const options={budget:SourceGoalBudgetSchema.parse({}),includes:['robotics'],excludes:['advert']};
 const item={external_id:'one',title:'Robotics update',source_uri:'https://fixture.test/one',published_at:'2026-10-26T00:00:00Z',snapshots:[],evidence:[]};
 const output=(items:unknown[])=>({contract_version:'custom_source.handler_output.v1',items});
@@ -103,4 +104,25 @@ it('requires bounded authored titles in both stored plans and planning writes',(
  expect(SourceGoalPlanSchema.safeParse(plan).success).toBe(false);
  expect(SourceGoalPlanSchema.safeParse({...plan,title:'x'.repeat(61)}).success).toBe(false);
  expect(SourceGoalPlanSchema.safeParse({...plan,title:'  '}).success).toBe(false);
+});
+
+it('preserves the last spelling of the latest valid time above the saved cutoff',()=>{
+ const utc='2026-11-28T09:00:00Z',offset='2026-11-28T10:00:00+01:00';
+ const now=Date.parse(utc);
+ const candidates=[utc,'2026-11-28T10:00:00Z','2026-02-30',offset,'2026-11-28'];
+ expect(latestBusinessTime(candidates,-Infinity,now)).toBe(offset);
+ expect(latestBusinessTime(candidates,now,now)).toBeNull();
+ const boundary='2026-11-28T09:05:00.000Z';
+ expect(latestBusinessTime([boundary,'2026-11-28T09:05:00.001Z'],now,now)).toBe(boundary);
+});
+
+it('matches both stored identity keys once per candidate in stored row order',async()=>{
+ const {indexGoalItemMatches}=await import('../src/modules/sources/goals/selection.js');
+ const first={external_id:'a',source_uri:'uri-a'};
+ const second={external_id:'b',source_uri:'uri-b'};
+ const uriOnly={source_external_id:'other',source_uri:'uri-a',deleted:false};
+ const crossed={source_external_id:'a',source_uri:'uri-b',deleted:true};
+ const same={source_external_id:'a',source_uri:'uri-a',deleted:false};
+ const matches=indexGoalItemMatches([first,second,first,{external_id:'c',source_uri:'uri-c'}],[uriOnly,crossed,same]);
+ expect([0,1,2,3].map(index=>matches.get(index))).toEqual([[uriOnly,crossed,same],[crossed],[uriOnly,crossed,same],undefined]);
 });

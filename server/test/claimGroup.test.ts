@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { buildClaimTrajectory, scanClaimContradictions } from "../src/modules/knowledge/claimReviewLoop.js";
 import { registerKnowledgeProposalAppliers } from "../src/modules/knowledge/proposalApplier.js";
+import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
 import { claimSummaryOut } from "../src/modules/knowledge/knowledgeRepositoryMappers.js";
 import type { ClaimRow } from "../src/modules/knowledge/knowledgeRepositoryRows.js";
 import type { WithAccessLevel } from "../src/modules/access/contentAccessTypes.js";
@@ -198,7 +199,19 @@ describe("claimProposalApplier", () => {
       expect(db.writes).toEqual([]);
     });
 
-    it("applies Claim supersession only with a successor pointer", async () => {
+    it("rejects Claim supersession based only on a successor in metadata", async () => {
+      const db = new ClaimApplyFakeDb();
+      db.addClaim("claim-1", { metadata_json: { superseded_by_claim_id: "claim-2" } });
+
+      await expect(apply(db, proposal("claim_update", {
+        operation: "claim_update",
+        target_claim_id: "claim-1",
+        status: "superseded",
+      }))).rejects.toThrow(/superseded Claims require superseded_by_claim_id or an active supersedes relation/);
+      expect(db.writes).toEqual([]);
+    });
+
+    it("applies Claim supersession with an explicit successor pointer", async () => {
       const db = new ClaimApplyFakeDb();
 
       const result = await apply(db, proposal("claim_update", {
@@ -216,6 +229,18 @@ describe("claimProposalApplier", () => {
         metadata: { superseded_by_claim_id: "claim-2" },
       });
       expect(db.writes).toContain("claim_update");
+    });
+
+    it("rejects a title update on a superseded Claim even with a stored successor", async () => {
+      const db = new ClaimApplyFakeDb();
+      db.addClaim("claim-1", { status: "superseded", metadata_json: { superseded_by_claim_id: "claim-2" } });
+
+      await expect(apply(db, proposal("claim_update", {
+        operation: "claim_update",
+        target_claim_id: "claim-1",
+        title: "Revised title",
+      }))).rejects.toThrow(/invalid Claim status transition: superseded -> superseded/);
+      expect(db.writes).toEqual([]);
     });
 
     it("returns retrieval projection visibility for wide object relations", async () => {
@@ -521,6 +546,23 @@ describe("claimReviewLoopDb", () => {
   }
 
   describe("Slice E claim review loop (real Postgres)", () => {
+    it("requires an explicit successor or an active relation at the proposal entry point", async () => {
+      await insertClaim({ id: "c1", claimText: "Current claim." });
+      await insertClaim({ id: "c2", claimText: "Successor claim." });
+      await db.pool.query("UPDATE claims SET metadata_json = $2 WHERE object_id = $1", [
+        "c1", JSON.stringify({ superseded_by_claim_id: "c2" }),
+      ]);
+      const repository = new PgKnowledgeRepository(db.pool);
+      const identity = { spaceId: SPACE, userId: VIEWER };
+
+      await expect(repository.proposeClaimUpdate(identity, "c1", { status: "superseded" }))
+        .rejects.toThrow(/superseded Claims require superseded_by_claim_id or an active supersedes relation/);
+
+      await db.pool.query("UPDATE claims SET status = 'superseded' WHERE object_id = $1", ["c1"]);
+      await expect(repository.proposeClaimUpdate(identity, "c1", { title: "Revised title" }))
+        .rejects.toThrow(/invalid Claim status transition: superseded -> superseded/);
+    });
+
     it("builds trajectory signals over visible claims about a subject", async () => {
       if (!db.available) return;
       await insertClaim({ id: "c1", claimText: "Plan ships in Q1.", status: "superseded", confidence: 0.4, createdAt: "2026-01-01T00:00:00.000Z" });

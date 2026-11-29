@@ -69,7 +69,10 @@ its own `timeoutSeconds`). Exceeding it records a timeout, emits the same
 `scheduler_task_failed` operational alert as a thrown error, and blocks further
 passes of that task until the outstanding one settles so hung passes cannot
 pile up. A timed-out pass is **not** cancelled — a bare promise has no
-cancellation — so the deadline reports, it does not abort.
+cancellation — so the deadline reports, it does not abort. Both synchronous
+throws and promise rejections release the pass. Alert delivery runs alongside
+the scheduler loop and shutdown. While a task has one outstanding alert
+delivery, subsequent failures still update status and logs.
 
 ## API Endpoint
 

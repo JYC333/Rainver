@@ -1,3 +1,7 @@
+import {
+  DevelopmentVerificationGetSchema, DevelopmentVerificationReceiptSchema,
+  DevelopmentVerificationRequestSchema, DevelopmentVerificationStatusSchema,
+} from './developmentVerification.js';
 import {ACCOUNT_OPERATION_SCHEMAS,DAEMON_WORKSPACE_OPERATION_SCHEMAS} from './accountWorkspaceOperations.js';
 import {CONTEXT_OPS_OPERATION_SCHEMAS} from './contextOps.js';
 import {RESEARCH_STRATEGY_OPERATION_SCHEMAS} from './researchDiscovery.js';
@@ -8,8 +12,10 @@ import {PLUGIN_PROJECT_BINDING_OPERATION_SCHEMAS,PLUGIN_PROJECT_BINDING_OPERATIO
 import {CAPTURE_FILING_OPERATION_SCHEMAS} from './capturefiling.js';
 import {CROSS_SPACE_RETRIEVAL_OPERATION_SCHEMAS,CROSS_SPACE_SETTING_OPERATION_SCHEMAS} from './crossSpaceRetrieval.js';
 import {LEARNING_OPERATION_SCHEMAS} from './learningOperations.js';
+import { CALENDAR_OPERATION_SCHEMAS } from './calendar.js';
 import {FOCUS_OPERATION_SCHEMAS} from './focusOperations.js';
 import {GRAPH_OPERATION_SCHEMAS} from './graphOperations.js';
+import {OPERATION_SCHEMA_TABLE} from './operations.js';
 import {ACTIVITY_OPERATION_SCHEMAS} from './activityOperations.js';
 import { DIGEST_OPERATION_SCHEMAS } from './digestOperations.js';
 import { INTEREST_OPERATION_SCHEMAS } from './interestOperations.js';
@@ -332,6 +338,8 @@ const proposalInputs:Record<string,z.ZodType>={
   "task.place_in_space_board": TaskSpacePlacementInputSchema,
   "task.delete": TaskDeleteInputSchema,
   "task.set_status": TaskStatusInputSchema,
+  "workspace.development_verification.request": DevelopmentVerificationRequestSchema,
+  "workspace.development_verification.get": DevelopmentVerificationGetSchema,
   "workspace.change.get":WorkspaceChangeGetInputSchema,
   "workspace.change.complete": WorkspaceChangeCompleteInputSchema,
   "workspace.integration.verification.get":WorkspaceVerificationGetInputSchema,
@@ -442,6 +450,7 @@ const proposalInputs:Record<string,z.ZodType>={
   }).passthrough(),
   "project.reading.list": z.object({q:z.string().max(500).optional(),cursor:z.string().max(4096).optional(),limit:z.number().int().min(1).max(10).optional()}).strict(),
   "project.reading.records": z.object({item_id:z.string().min(1).max(64),offset:z.number().int().min(0).max(PROJECT_READING_RECORD_LIMITS.maxOffset).optional()}).strict(),
+  "project.reading.read_public": z.object({url:z.string().url().max(2000),offset:z.number().int().min(0).max(120000).optional()}).strict(),
   "project.reading.read": z.object({item_id:z.string().min(1).max(64),snapshot_id:z.string().min(1).max(64),offset:z.number().int().min(0).optional(),limit:z.number().int().min(1).max(12000).optional()}).strict(),
   "research.read_result": z.object({operation_id:z.string().min(1)}).strict(),
   "research.adopt_result": RESEARCH_AGENT_OPERATION_SCHEMAS["research.adopt_result"].input,
@@ -459,6 +468,7 @@ const proposalInputs:Record<string,z.ZodType>={
   // The conversation's own record, read on demand: the vendor session holds
   // the working memory, Rainver holds every message and Agent event. A
   // summary points here for what it left out.
+  "host.subscription_quota.read": z.object({}).strict(),
   "conversation.search": z.object({
     query: z.string().trim().min(1).max(200).describe("Words to look for in this conversation's messages and in what the Agents did (tool calls, replies). Case-insensitive."),
     since: z.string().trim().min(1).refine((value) => !Number.isNaN(Date.parse(value)), "since must be an ISO date").optional()
@@ -499,6 +509,22 @@ const proposalDecisionDefinitions:readonly (SystemActionDefinition & {
 const researchStrategyDefinitions:readonly (SystemActionDefinition & {readonly id:keyof typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS})[] = Object.entries(RESEARCH_STRATEGY_OPERATION_SCHEMAS).map(([id,schemas])=>({...httpAction(id as keyof typeof RESEARCH_STRATEGY_OPERATION_SCHEMAS,id,'research','ResearchMonitorMaterializer / ResearchStrategyActivationService','source.connection.manage','durable'),input_schema:schemas.input,output_schema:schemas.output,execution:{kind:'command',tx:'core_owned'}}));
 
 const learningDefinitions:readonly (SystemActionDefinition & {readonly id:keyof typeof LEARNING_OPERATION_SCHEMAS})[] = Object.entries(LEARNING_OPERATION_SCHEMAS).map(([id,schemas])=>({...httpAction(id as keyof typeof LEARNING_OPERATION_SCHEMAS,id,'learning','LearningService','learning.write','durable'),input_schema:schemas.input,output_schema:schemas.output,execution:{kind:'command',tx:'core_owned'}}));
+type CalendarOperation = keyof typeof CALENDAR_OPERATION_SCHEMAS;
+const calendarTitles: Record<CalendarOperation, string> = {
+  "calendar.event.create": "Create calendar event",
+  "calendar.event.update": "Update calendar event",
+  "calendar.event.delete": "Delete calendar event",
+};
+const calendarDefinitions = (Object.keys(calendarTitles) as CalendarOperation[]).map(id => ({
+  ...httpAction(id, calendarTitles[id], "calendar", "CalendarService", "calendar.event.write", "durable", id === "calendar.event.create"),
+  ...(id === "calendar.event.create" ? {
+    description: "Create one event in the current conversation's Space after the person explicitly asks to create it. Confirm the calendar and schedule if unclear. For a Household calendar, establish that the person wants all eligible household members to see the title, time and description before writing. Ask before sharing details from private context. Supply calendar_scope as the confirmed calendar type. If the target is in another Space, ask the person to open that Space.",
+    policy_resource: { resource_type: "space", resource_id_fallback: "run" as const, check_action_approval_grant: false },
+  } : {}),
+  input_schema: CALENDAR_OPERATION_SCHEMAS[id].input,
+  output_schema: CALENDAR_OPERATION_SCHEMAS[id].output,
+  execution: { kind: "command" as const, tx: "core_owned" as const },
+}));
 const focusDefinitions:readonly (SystemActionDefinition & {readonly id:keyof typeof FOCUS_OPERATION_SCHEMAS})[] = Object.entries(FOCUS_OPERATION_SCHEMAS).map(([id,schemas])=>({...httpAction(id as keyof typeof FOCUS_OPERATION_SCHEMAS,id,'focusAreas','FocusAreaService','focus_area.write','durable'),input_schema:schemas.input,output_schema:schemas.output,execution:{kind:'command',tx:'core_owned'}}));
 const crossSpaceSettingDefinitions:readonly (SystemActionDefinition & {readonly id:'space.egress_notifications.update'})[] = [
   {...httpAction('space.egress_notifications.update','Update Space egress notifications','crossSpaceRetrieval','updateEgressNotificationSetting','space.settings.update','durable'),input_schema:CROSS_SPACE_SETTING_OPERATION_SCHEMAS['space.egress_notifications.update'].input,output_schema:CROSS_SPACE_SETTING_OPERATION_SCHEMAS['space.egress_notifications.update'].output,execution:{kind:'command',tx:'core_owned'}},
@@ -607,6 +633,12 @@ export const SYSTEM_ACTION_REGISTRY = defineSystemActions([
  ...pluginDataAccessDefinitions,
  ...pluginProjectBindingDefinitions,
   ...activityDefinitions,
+  {
+    ...httpAction('artifact.document.upload', 'Upload a private Project document', 'artifacts', 'uploadProjectDocument', 'artifact.document.upload', 'durable'),
+    input_schema: OPERATION_SCHEMA_TABLE['artifact.document.upload'].input,
+    output_schema: OPERATION_SCHEMA_TABLE['artifact.document.upload'].output,
+    execution: {kind: 'command', tx: 'core_owned'},
+  },
   ...briefingHighlightDefinitions,
   ...digestBackfillDefinitions,
   ...proposalDecisionDefinitions,
@@ -616,6 +648,7 @@ export const SYSTEM_ACTION_REGISTRY = defineSystemActions([
   agentAction("authorization.request", "Request authorization for a denied action", "policy", "AuthorizationRequestService.createFromDeniedDecision", "authorization.request.create", "durable", { resource_type: "authorization_request", resource_id_fallback: "run", check_action_approval_grant: false }),
   agentAction("input_resource.read", "Read lines from an attached conversation resource", "conversationInput", "ConversationInputResourceService.read", "input_resource.read", "none", { resource_type: "conversation_input_resource", resource_id_input_field: "resource_id", resource_id_fallback: "run", check_action_approval_grant: false }),
   agentAction("input_resource.search", "Search an attached conversation resource", "conversationInput", "ConversationInputResourceService.search", "input_resource.search", "none", { resource_type: "conversation_input_resource", resource_id_input_field: "resource_id", resource_id_fallback: "run", check_action_approval_grant: false }),
+  agentAction("host.subscription_quota.read", "Read remaining quotas and reset times for your CLI logins and supported API plans in a private conversation", "hosts", "readAgentSubscriptionQuotas", "host.subscription_quota.read", "none", { resource_type: "session", resource_id_fallback: "run", check_action_approval_grant: false }),
   agentAction("conversation.search", "Search this conversation's recorded history", "sessions", "ConversationHistoryService.search", "conversation.history.read", "none", { resource_type: "session", resource_id_fallback: "run", check_action_approval_grant: false }),
   agentAction("conversation.read", "Read messages from this conversation's recorded history", "sessions", "ConversationHistoryService.read", "conversation.history.read", "none", { resource_type: "session", resource_id_fallback: "run", check_action_approval_grant: false }),
   action("retrieval.search", "Search knowledge", "retrieval", "RetrievalToolService.search", "retrieval.search", "none", { agentToolSurface: "retrieval", policyAdapter: "retrieval" }),
@@ -812,8 +845,24 @@ export const SYSTEM_ACTION_REGISTRY = defineSystemActions([
   {...agentAction("workspace.retention.update","Recover existing cleanup or unlaunched checkpoint obligations without publishing. Agents may recover obligations or retry existing blocked cleanup; other retention management remains human-only","projectFolders","workspace.retention.update","workspace.retention.update","durable",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceRetentionUpdateInputSchema,output_schema:WorkspaceRetentionReceiptSchema,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"command",tx:"core_owned"}},
   {...agentAction("workspace.change.list","List this conversation's (or, as metadata, the Project's) visible workspace change sets with ids, revisions, adoption and whether you may close each; page with next_cursor","projectFolders","workspaceChangeList","workspace.change.list","none",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceChangeListInputSchema,output_schema:WorkspaceChangeListSchema,idempotency_required:false,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"query",tx:"core_owned"}},
   {...agentAction("workspace.branch.align","Align a local branch of a Folder repository to another branch with frozen expected tips and a recovery ref (person only)","projectFolders","workspaceBranchAlign","workspace.branch.align","durable",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceBranchAlignInputSchema,output_schema:WorkspaceBranchAlignReceiptSchema,visibility:visibility("public_api"),allowed_actor_types:["user"],execution:{kind:"command",tx:"core_owned"}},
-  {...agentAction("workspace.change.get","Read the actual state of this workspace integration. Wait for pending operations; resolve conflicts and run checks in your current worktree. Only merged/no_changes means publication completed.","projectFolders","workspaceChangeGet","workspace.change.get","none",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceChangeGetInputSchema,output_schema:WorkspaceChangeStatusSchema,idempotency_required:false,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"query",tx:"core_owned"}},
-  {...agentAction("workspace.change.complete","Save privately with checkpoint alone, or integrate in this active Agent session: prepare, fix conflicts and check the saved version in your current worktree, then publish with your verification. Read workspace.change.get for each actual result; finish before answering. No verification configuration or separate Agent is needed.","projectFolders","workspaceChangeComplete","workspace.change.complete","durable",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceChangeCompleteInputSchema,output_schema:WorkspaceChangeReceiptSchema,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"command",tx:"core_owned"}},
+  {
+    ...agentAction("workspace.development_verification.request",
+      "Run browser screenshots or one real PostgreSQL test file against the current Project worktree snapshot on its opted-in Host. Keep this Run open and poll workspace.development_verification.get.",
+      "projectFolders", "workspaceDevelopmentVerificationRequest", "workspace.development_verification.request", "durable",
+      { resource_type: "project", resource_id_fallback: "project_or_run", check_action_approval_grant: false }),
+    input_schema: DevelopmentVerificationRequestSchema, output_schema: DevelopmentVerificationReceiptSchema,
+    visibility: visibility("agent_tool"), allowed_actor_types: ["agent"], execution: { kind: "command", tx: "core_owned" },
+  },
+  {
+    ...agentAction("workspace.development_verification.get",
+      "Read verification status in this Run. When complete, open each returned PNG with your local image viewer under RAINVER_OUTPUT_DIR. Screenshots are also attached as Run outputs.",
+      "projectFolders", "workspaceDevelopmentVerificationGet", "workspace.development_verification.get", "none",
+      { resource_type: "project", resource_id_fallback: "project_or_run", check_action_approval_grant: false }),
+    input_schema: DevelopmentVerificationGetSchema, output_schema: DevelopmentVerificationStatusSchema,
+    idempotency_required: false, visibility: visibility("agent_tool"), allowed_actor_types: ["agent"], execution: { kind: "query", tx: "core_owned" },
+  },
+  {...agentAction("workspace.change.get","Read the actual integration state and integration_revision for retry. Wait for pending operations. If waiting_for_target, report that the checked publication will retry automatically after the turn ends. Only merged/no_changes means publication completed.","projectFolders","workspaceChangeGet","workspace.change.get","none",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceChangeGetInputSchema,output_schema:WorkspaceChangeStatusSchema,idempotency_required:false,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"query",tx:"core_owned"}},
+  {...agentAction("workspace.change.complete","Save privately with checkpoint alone, or integrate in this active Agent session: prepare, fix conflicts and check the saved version in your current worktree, then publish with your verification. Use workspace.change.get to read the result before answering. If waiting_for_target, finish the turn so the background job can retry the checked publication. No verification configuration or separate Agent is needed.","projectFolders","workspaceChangeComplete","workspace.change.complete","durable",{resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),input_schema:WorkspaceChangeCompleteInputSchema,output_schema:WorkspaceChangeReceiptSchema,visibility:visibility("agent_tool","public_api"),allowed_actor_types:["user","agent"],execution:{kind:"command",tx:"core_owned"}},
   { ...agentAction("task.complete", "Say a Task's work is finished", "projectWork", "ProjectWorkTaskActions.complete", "task.complete", "durable", { resource_type: "task", resource_id_input_field: "task_id", resource_id_fallback: "run", check_action_approval_grant: false }),input_schema:TaskCompleteInputSchema,output_schema:TaskCompleteOutputSchema,execution:{kind:"command",tx:"core_owned"} },
   { ...agentAction("task.request_review", "Ask a person to decide", "projectWork", "ProjectWorkTaskActions.requestReview", "task.request_review", "durable", { resource_type: "task", resource_id_input_field: "task_id", resource_id_fallback: "run", check_action_approval_grant: false }),input_schema:TaskReviewInputSchema,output_schema:TaskStatusOutputSchema,execution:{kind:"command",tx:"core_owned"} },
   // Append-only like `task.report`, and ungated at any origin for the same
@@ -898,6 +947,7 @@ export const SYSTEM_ACTION_REGISTRY = defineSystemActions([
   ...crossSpaceSettingDefinitions,
   ...graphDefinitions,
   ...focusDefinitions,
+  ...calendarDefinitions,
   ...learningDefinitions,
   ...interestDefinitions,
   ...readingDefinitions,
@@ -941,7 +991,8 @@ export const SYSTEM_ACTION_REGISTRY = defineSystemActions([
   // compares it for equality (see `acceptAgentProposalIfGranted`). This
   // action is not on that auto-apply path.
   gatedProposalAction("inquiry.promote_knowledge", "Propose promoting a concluded Inquiry round to Knowledge", "inquiry", "KnowledgePromotionCandidateService.proposeFromThreadForAgent", "inquiry.knowledge.promote", "knowledge_create", "exposure"),
-  ...(["list", "records", "read"] as const).map(operation => agentAction(`project.reading.${operation}`, {list:"Find this Project's Reading materials by title",records:"List retained originals and existing analyses for a Reading material",read:"Read a retained Reading original or analysis; copy IDs from project.reading.records"}[operation], "sources", "ProjectReadingTools", "project.reading.read", "none", {resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false})),
+  agentAction("project.reading.read_public", "Read the original text of a public official page by URL and get evidence for this Run. Use public URLs only. Never send private data or credentials.", "sources", "ProjectReadingTools", "project.reading.read", "none", {resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false}),
+  ...(["list", "records", "read"] as const).map(operation => agentAction(`project.reading.${operation}`, {list:"Find this Project's Reading materials by title",records:"List retained originals and existing analyses for a Reading material",read:"Read a retained Reading original or analysis. Copy IDs from project.reading.records. An eligible current web original includes an evidence reference for this Run."}[operation], "sources", "ProjectReadingTools", "project.reading.read", "none", {resource_type:"project",resource_id_fallback:"project_or_run",check_action_approval_grant:false})),
   agentAction("research.read_result","Read bound research result","projectResearch","ResearchProblemResultService.read","research.result.read","none",{resource_type:"project_operation",resource_id_input_field:"operation_id",resource_id_fallback:"run",check_action_approval_grant:false},"research"),
   {...agentAction("research.adopt_result","Assess research result in Inquiry Verify","projectResearch","ResearchProblemResultService.adopt","research.result.adopt","durable",{resource_type:"project_operation",resource_id_input_field:"operation_id",resource_id_fallback:"run",check_action_approval_grant:false},"research"),output_schema:RESEARCH_AGENT_OPERATION_SCHEMAS["research.adopt_result"].output,execution:{kind:"command" as const,tx:"core_owned" as const}},
   // Direct execution, no proposal gate. The Thread was already

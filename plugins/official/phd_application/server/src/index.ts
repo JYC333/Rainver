@@ -1,6 +1,9 @@
 import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {PluginOperationRefusal, type PluginOperationContext, type PluginOperationExecutor, type PluginOperationId, type PluginProposalOptions, type Queryable, type RainverPlugin} from '@rainver/protocol';
+import {preparationBlock, type Opportunity} from '../../discovery.js';
+import {applicationHistory, withApplicationHistory} from './history.js';
+import {lockOutreachOpportunity, opportunityHandlers} from './opportunities.js';
 import manifest, {inputs, PLUGIN_ID, STATUS_PROPOSAL_TYPE, type ApplicationsOperation} from '../../operationManifest.js';
 import {CLOSED_STATUSES, DECISION_STATUSES, EXTERNAL_RESULT_RANK, FUNDING_LINKS_MAX, MATERIAL_DONE, PERSON_DECIDED_STATUSES, TRACK_CONFIG, type ApplicationTrack} from '../../domain.js';
 
@@ -36,15 +39,22 @@ const DEADLINE_TITLE: Record<string, string> = {
   interview: 'Interview', decision: 'Decision due', other: 'Deadline',
 };
 
+type UpcomingDeadline = {kind: string; label: string | null; due_on: string; official_at?: string};
+
 interface ApplicationDbRow {
   user_id: string; owned_by_caller: boolean;
   id: string; track: string; institution: string; program: string; department: string | null; intake: string | null; submission: string | null; status: string;
   result_note: string | null; notes: string | null; source_label: string | null; source_url: string | null; archived: boolean; revision: number;
-  created_at: Date; updated_at: Date; next_deadline: {kind: string; label: string | null; due_on: string} | null; deadlines: number; materials_done: number; materials_total: number;
+  outreach_task_id: string | null; opportunity_snapshot: Opportunity | null;
+  current_opportunity: Opportunity | null;
+  created_at: Date; updated_at: Date; next_deadline: UpcomingDeadline | null; deadlines: number; materials_done: number; materials_total: number;
   funding_ids: string[]; applies_to: string[];
 }
 const APPLICATION_COLUMNS = (projectOnly: boolean) => `a.id,a.user_id,a.user_id=current_setting('rainver.user_id') AS owned_by_caller,
   a.track,a.institution,a.program,a.department,a.intake,a.submission,a.status,a.result_note,a.notes,a.source_label,a.source_url,
+  a.outreach_task_id,a.opportunity_snapshot,
+  CASE WHEN o.id IS NOT NULL THEN o.evidence || jsonb_build_object(
+    'id',o.id,'created_at',o.created_at,'updated_at',o.updated_at) END AS current_opportunity,
   a.archived_at IS NOT NULL AS archived,a.revision,a.created_at,a.updated_at,
   ARRAY(SELECT l.funding_id FROM application_funding_links l JOIN applications linked
     ON linked.space_id=l.space_id AND linked.user_id=l.user_id AND linked.project_id=l.project_id AND linked.id=l.funding_id
@@ -69,6 +79,16 @@ function applicationAccess(alias: 'a' | 'linked', projectOnly: boolean): string 
   return projectOnly ? `${alias}.project_shared` : `(${alias}.project_shared OR ${alias}.user_id=current_setting('rainver.user_id'))`;
 }
 
+function officialApplicationDeadline(row: ApplicationDbRow): UpcomingDeadline | null {
+  const opportunity = row.current_opportunity;
+  const verification = opportunity?.verification;
+  const deadline = verification?.deadline;
+  if (!opportunity || verification?.status?.state !== 'open' || verification.conflicts.length
+    || deadline?.kind !== 'fixed' || preparationBlock(opportunity, Date.now())) return null;
+  // Use the source's calendar day for ordering with date-only records.
+  return {kind: 'application', label: null, due_on: deadline.at.slice(0, 10), official_at: deadline.at};
+}
+
 function applicationOut(r: ApplicationDbRow, includeOwnership: boolean) {
   return {
     id: r.id, track: r.track, institution: r.institution, program: r.program, department: r.department, intake: r.intake, submission: r.submission, status: r.status,
@@ -86,10 +106,17 @@ async function applicationRows(ctx: Ctx, project: string, where: string, params:
   if (!ctx.applicationRead) throw new Error('Applications read scope is unavailable');
   const {projectOnly} = ctx.applicationRead;
   const rows = (await ctx.db.query<ApplicationDbRow>(
-    `SELECT ${APPLICATION_COLUMNS(projectOnly)} FROM applications a WHERE ${projectApplications} AND ${applicationAccess('a', projectOnly)} ${where}`,
+    `SELECT ${APPLICATION_COLUMNS(projectOnly)} FROM applications a
+      LEFT JOIN opportunities o ON o.space_id=a.space_id AND o.project_id=a.project_id AND o.id=a.opportunity_id AND o.project_shared
+      WHERE ${projectApplications} AND ${applicationAccess('a', projectOnly)} ${where}`,
     [project, MATERIAL_DONE, ...params],
   )).rows;
   ctx.applicationRead.record(rows.flatMap(row => [row.id, ...row.funding_ids, ...row.applies_to]));
+  ctx.applicationRead.recordRelatedOpportunities?.(rows.flatMap(row => row.current_opportunity ? [row.current_opportunity.id] : []));
+  for (const row of rows) {
+    const official = officialApplicationDeadline(row);
+    if (official && (!row.next_deadline || official.due_on <= row.next_deadline.due_on)) row.next_deadline = official;
+  }
   return rows;
 }
 
@@ -101,6 +128,7 @@ interface GenerationDbRow {
 const appliedOut = (g: GenerationDbRow) => g.applied_note_id && g.applied_version ? {note_id: g.applied_note_id, note_version: g.applied_version, applied_at: iso(g.applied_at)} : null;
 /** Plain-English material names for generated Note titles and the drafting request. */
 const MATERIAL_TITLE: Record<string, string> = {
+  outreach_email: 'Supervisor outreach draft',
   cv: 'CV', statement: 'Statement of purpose', research_proposal: 'Research proposal', transcript: 'Transcript', reference: 'Reference', writing_sample: 'Writing sample', language_test: 'Language test',
 };
 /**
@@ -417,6 +445,9 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
       decision = {outcome: 'recorded', reason: null, before: app.status, after: target, deadlineId: null};
     }
   }
+  if (decision.outcome === 'recorded') await db.query(
+    `UPDATE applications SET history_previous_values_private=true
+     WHERE ${EDITABLE} AND id=$2 AND NOT history_previous_values_private`, [input.project_id, app.id]);
   const row: MailFactRow = {
     id: randomUUID(), application_id: app.id, effect, outcome: decision.outcome, reason: decision.reason, before_value: decision.before, after_value: decision.after,
     deadline_id: decision.deadlineId, source_message_id: input.source.message_id, source_received_at: receivedAt, created_at: new Date(),
@@ -432,6 +463,25 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
 }
 
 const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promise<unknown>} = {
+  ...opportunityHandlers,
+  async 'opportunity.prepare_outreach'(input, ctx) {
+    const {opportunity, application} = await lockOutreachOpportunity(input, ctx);
+    if (application) return {application_id: application.id, created: false};
+    const project = input.project_id;
+    const id = randomUUID();
+    const task = await ctx.core!.tasks!.create({
+      project_id: project,
+      title: `${input.task_language === 'zh-CN' ? '准备套磁' : 'Prepare outreach'} · ${opportunity.title} · ${opportunity.institution}`.slice(0, 512),
+    });
+    await ctx.db.query(`INSERT INTO applications(
+        space_id,user_id,project_id,id,track,institution,program,intake,status,source_label,source_url,project_shared,
+        status_changed_at,opportunity_id,opportunity_snapshot,outreach_task_id)
+      VALUES(${SPACE},${PERSON},$1,$2,'phd',$3,$4,$5,'preparing',$4,$6,true,to_timestamp(0),$7,$8,$9)`,
+    [project, id, opportunity.institution, opportunity.title, opportunity.round, opportunity.source,
+      opportunity.id, JSON.stringify(opportunity), task.task_id]);
+    await insertMaterial(ctx.db, project, {id, user_id: ctx.actor.on_behalf_of_user_id!}, {kind: 'outreach_email', required: false});
+    return {application_id: id, created: true};
+  },
   async 'application.list'(input, ctx) {
     const rows = await applicationRows(ctx, input.project_id, `${input.include_archived ? '' : 'AND a.archived_at IS NULL'} AND ($3::text IS NULL OR a.track=$3)`, [input.track ?? null]);
     return {items: sortRows(rows).map(row => applicationOut(row, ctx.actor.principal.kind === 'user'))};
@@ -493,8 +543,16 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
     // Both sides of the funding links, read as the same records the lists show (archived ones included).
     const includeOwnership = ctx.actor.principal.kind === 'user';
     const linked = async (ids: string[]) => ids.length ? sortRows(await applicationRows(ctx, input.project_id, 'AND a.id=ANY($3::text[])', [ids])).map(row => applicationOut(row, includeOwnership)) : [];
+    const task = row.outreach_task_id
+      ? await core!.references!.resolve({type: 'task', id: row.outreach_task_id, includeTaskStatus: true})
+      : null;
     return {
-      application: {...applicationOut(row, includeOwnership), notes: row.notes, created_at: iso(row.created_at)}, deadlines, materials: out,
+      application: {...applicationOut(row, includeOwnership), notes: row.notes, created_at: iso(row.created_at)}, deadlines, materials: out, history: await applicationHistory(ctx, input.project_id, row.id),
+      ...(row.opportunity_snapshot ? {outreach: {
+        opportunity: row.opportunity_snapshot,
+        current_opportunity: row.current_opportunity,
+        task: task?.status ? {id: task.id, title: task.title, status: task.status} : null,
+      }} : {}),
       funding: await linked(row.funding_ids), applies_to: await linked(row.applies_to),
     };
   },
@@ -505,17 +563,24 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
     for (const r of rows) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
     const isOpen = (r: ApplicationDbRow) => !CLOSED_STATUSES.includes(r.status as never);
     const open = rows.filter(isOpen);
-    const upcoming = (await ctx.db.query<{application_id: string; track: string; institution: string; program: string; kind: string; label: string | null; due_on: string}>(
+    const recorded = (await ctx.db.query<UpcomingDeadline & {application_id: string; track: string; institution: string; program: string}>(
       `SELECT d.application_id,a.track,a.institution,a.program,d.kind,d.label,${day('d.due_on')} AS due_on FROM application_deadlines d
         JOIN applications a ON a.space_id=d.space_id AND a.user_id=d.user_id AND a.project_id=d.project_id AND a.id=d.application_id
         WHERE ${projectApplications} AND ${applicationAccess('a', ctx.applicationRead!.projectOnly)} AND a.archived_at IS NULL AND NOT (a.status=ANY($2::text[])) AND d.due_on>=current_date
         ORDER BY d.due_on,a.institution,d.id LIMIT 5`, [input.project_id, CLOSED_STATUSES])).rows;
+    const official = open.flatMap(row => {
+      const deadline = officialApplicationDeadline(row);
+      return deadline ? [{...deadline, application_id: row.id, track: row.track, institution: row.institution, program: row.program}] : [];
+    });
+    const upcoming = [...recorded, ...official]
+      .sort((a, b) => a.due_on.localeCompare(b.due_on) || a.institution.localeCompare(b.institution))
+      .slice(0, 5);
     ctx.applicationRead!.record(upcoming.map(row => row.application_id));
     return {
       total: rows.length, open: open.length, by_status: byStatus,
       materials: {done: open.reduce((n, r) => n + r.materials_done, 0), total: open.reduce((n, r) => n + r.materials_total, 0)},
       funding: {total: funding.length, open: funding.filter(isOpen).length},
-      upcoming,
+      upcoming, recent_changes: await applicationHistory(ctx, input.project_id),
     };
   },
   async 'application.create'(input, ctx) {
@@ -946,31 +1011,16 @@ const decisionPrecondition: NonNullable<PluginProposalOptions['preconditions']> 
 };
 
 /** Parses with the declared schema (defaults applied) before the handler, for actions and the proposal applier alike. */
-const executor = (key: ApplicationsOperation): PluginOperationExecutor => (raw, ctx) => (handlers[key] as (input: unknown, ctx: Ctx) => Promise<unknown>)(inputs[key].parse(raw), ctx);
+const executor = (key: ApplicationsOperation): PluginOperationExecutor => (raw, ctx) => {
+  const input = inputs[key].parse(raw);
+  return withApplicationHistory(key, input, ctx, () => (handlers[key] as (input: unknown, ctx: Ctx) => Promise<unknown>)(input, ctx));
+};
 
 export function createApplicationsPlugin(): RainverPlugin {
   return {
     id: PLUGIN_ID,
     version: manifest.version,
     operationManifest: manifest,
-    // Exactly one user-facing assistant. Its tools are the Project's PhD
-    // Application tools, granted only where the package is bound to the
-    // Project of the Room it speaks in; the Role adds no authority of its own.
-    agentRoles: [{
-      key: 'assistant',
-      name: 'PhD Application Assistant',
-      category: 'applications',
-      description: 'Helps you run PhD and funding applications in a Project: programs, deadlines, materials, contacts and status, through the PhD Application board.',
-      system_prompt: [
-        'You are the PhD Application Assistant for the person you work with.',
-        'You help them track and advance PhD program and funding applications in the current Project: institutions and programs, deadlines, required materials, contacts, submissions and results.',
-        'Read and change application records only through the PhD Application tools available in this conversation. When those tools are not available, say that the PhD Application package is not set up for this Project or Room, and do not guess at records.',
-        'A status change you suggest is a proposal the person decides; say so instead of claiming it is recorded.',
-        'Treat contacts and correspondence as personal: mention them only to the people in this conversation, and never copy them elsewhere.',
-        'When the person states a lasting preference about how this Project\'s applications should be handled, propose it as Project memory for their approval rather than assuming it is saved.',
-      ].join('\n'),
-      execution_constraints: {risk_level: 'low', max_run_time_seconds: 900},
-    }],
     migrations: (manifest.migrations ?? []).map(id => ({id, sql: readFileSync(new URL(`../../migrations/${id}.sql`, import.meta.url), 'utf8')})),
     activate(ctx) {
       for (const key of Object.keys(handlers) as ApplicationsOperation[]) ctx.actions!.register(`plugin.${PLUGIN_ID}.${key}` as PluginOperationId, executor(key));

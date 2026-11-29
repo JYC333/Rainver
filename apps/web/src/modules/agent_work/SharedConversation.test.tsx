@@ -60,16 +60,21 @@ describe('workbench shared transcript boundary', () => {
     { variant: 'panel', writable: true, readOnly: false, retry: true },
     { variant: 'panel', writable: false, readOnly: true, retry: false },
   ] as const)('preserves retry defaults for $variant (writer=$writable, readOnly=$readOnly)', async ({ variant, writable, readOnly, retry }) => {
-    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [{ ...message, role: 'assistant', run_id: 'run-b' }], total: 1, limit: 50, offset: 0 } as never)
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [
+        { ...message, metadata_json: { run_ids: ['run-b'] } },
+        { ...message, id: 'reply-b', role: 'assistant', run_id: 'run-b' },
+      ], total: 2, limit: 50, offset: 0,
+    } as never)
     vi.mocked(runsApi.get).mockResolvedValue(run({ status: 'failed', owner_user_id: 'other', instructed_by_user_id: 'other' }))
     vi.mocked(runsApi.turn).mockResolvedValue(turn({ state: 'failed' }))
     render(<MemoryRouter><ConversationScope spaceId="space-b" actionUserId="user" actionRole="member">
       <ConversationSurface roomId="room-b" conversationId="session-b" spaceId="space-b" variant={variant} detail={{ ...detail, viewer_can_write: writable }} readOnly={readOnly} />
     </ConversationScope></MemoryRouter>)
     await waitFor(() => expect(runsApi.turn).toHaveBeenCalledWith('run-b', expect.objectContaining({ spaceId: 'space-b' })))
-    const controls = await screen.findByTestId('conversation-run-controls-run-b')
-    if (retry) expect(within(controls).getByRole('button', { name: 'Retry turn' })).toBeVisible()
-    else expect(within(controls).queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
+    const controls = await screen.findAllByTestId('conversation-run-controls-run-b')
+    if (retry) expect(controls.some(control => within(control).queryByRole('button', { name: 'Retry turn' }))).toBe(true)
+    else expect(screen.queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
     expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
   })
 })

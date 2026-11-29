@@ -52,7 +52,7 @@ export function workspaceStateRefusal(blocker:string){
 export async function workspaceActionApplicability(db:Queryable,id:string,actor:OperationActor,assessment?:{publication:CleanupPublication;discard:DiscardAssessment},recoveryBlockers=new Map<string,Promise<string|null>>()){
  const f=(await db.query<{state:string;generation:number;current_generation:number;workspace_id:string;workspace_state:string;native:boolean;pending:boolean;status:string|null;active:boolean;checkpoint_pending:boolean;checkpoint_blocked:boolean;exhausted:boolean;saved:boolean}>(`SELECT c.state,c.generation,w.generation AS current_generation,c.workspace_id,w.state AS workspace_state,
   COALESCE((h.capabilities_json->>'native_workspace_integration')::boolean,false) AS native,
-  COALESCE(c.verification_json->'native_progress'->>'status','')='pending' AS pending,m.status,
+  COALESCE(c.verification_json->'native_progress'->>'status','') IN ('pending','waiting_for_target') AS pending,m.status,
   EXISTS(SELECT 1 FROM execution_workspace_runs b JOIN runs r ON r.id=b.run_id AND r.space_id=b.space_id WHERE b.change_set_id=c.id AND r.status IN ('queued','running','cancelling','waiting_for_review','waiting_for_dependency')) AS active,
   EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.change_set_id=c.id AND b.checkpoint_state NOT IN ('saved','blocked')) AS checkpoint_pending,
   EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.change_set_id=c.id AND b.checkpoint_state='blocked') AS checkpoint_blocked,

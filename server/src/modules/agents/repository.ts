@@ -1,5 +1,9 @@
+import { AgentSystemResourcesSchema, type AgentSystemResources } from "@rainver/protocol";
+import { declaredRoleSystemResources } from "../runtimeContext/roleSystemResources.js";
+import { roleSystemSkillPackage } from "../skills/builtinPackages.js";
+import { systemDataPack } from "../dataPacks/catalog.js";
 import { randomUUID } from "node:crypto";
-import { AgentMutationError } from "./agentMutationError.js";
+import { AgentMutationError, basisChanged } from "./agentMutationError.js";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { HttpError, withQueryableTransaction, type SpaceUserIdentity } from "../routeUtils/common.js";
@@ -28,7 +32,7 @@ import {
 } from "../access/contentAccessTypes.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
-import { assertAgentOwner, canChangeAgent, canConfigureAssistant } from "./agentAccess.js";
+import { assertAgentOwner, canChangeAgent, canConfigureAssistant, canConfigureAgentResources } from "./agentAccess.js";
 import { canReadProject } from "../projects/access.js";
 import { PgProjectAgentRepository } from "../projects/projectAgents.js";
 import {
@@ -43,6 +47,7 @@ import {
 import {
   RUNTIME_PROFILE_COLUMNS,
   assertBackendModeBinding,
+  assertRuntimeProfileExpectation,
   clearDefaultRuntimeProfile,
   getRuntimeProfileRecord,
   hostRuntimeProfileName,
@@ -57,6 +62,7 @@ import {
   type AgentRuntimeProfileOut,
   type AgentRuntimeProfileRecord,
   type HostRuntimeProfileTarget,
+  type RuntimeProfileWriteExpectation,
 } from "./runtimeProfileAdmission.js";
 export type {
   AgentRuntimeProfileOut,
@@ -154,6 +160,8 @@ export interface AgentOut {
   } | null;
   runtime_key: string | null;
   system_prompt: string | null;
+  /** Set only when the viewer's access withholds `system_prompt`. */
+  system_prompt_withheld?: true;
   created_at: unknown;
   updated_at: unknown;
 }
@@ -426,6 +434,19 @@ export class PgAgentChatRepository {
     return new PgAgentChatRepository(getDbPool(config.databaseUrl));
   }
 
+  async getPersonalAssistantForWechat(spaceId: string, userId: string, agentId: string): Promise<AgentChatRecord | null> {
+    const result = await this.db.query<AgentChatRecord>(
+      `SELECT a.id, a.space_id, a.name, a.current_version_id, '{}'::jsonb AS tool_permissions_json
+         FROM agents a JOIN spaces s ON s.id=a.space_id
+         JOIN users u ON u.id=s.created_by_user_id AND u.status='active'
+         JOIN space_memberships m ON m.space_id=s.id AND m.user_id=u.id AND m.status='active'
+        WHERE a.space_id=$1 AND u.id=$2 AND a.id=$3 AND s.type='personal'
+          AND a.project_id IS NULL AND a.agent_kind='system_assistant' AND a.status='active'`,
+      [spaceId, userId, agentId],
+    );
+    return result.rows[0] ?? null;
+  }
+
   async getAgentForChat(
     spaceId: string,
     userId: string,
@@ -637,6 +658,11 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     }
   }
 
+  async getDetailVisible(spaceId: string, userId: string, agentId: string): Promise<AgentOut | null> {
+    return await this.getVisible(spaceId, userId, agentId)
+      ?? await this.getVisibleSystemAssistant(spaceId, userId, agentId);
+  }
+
   async getVisible(spaceId: string, userId: string, agentId: string): Promise<AgentOut | null> {
     const result = await this.pool.query<WithAccessLevel<AgentRecord>>(
       `SELECT ${agentSelectColumns("$3")}
@@ -651,6 +677,31 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       [spaceId, agentId, userId],
     );
     return result.rows[0] ? agentOut(result.rows[0]) : null;
+  }
+
+  /**
+   * A managed Assistant's single-Agent read. `getVisible` deliberately keeps
+   * the kind out of the generic Agent read; this is the same instance the
+   * system-assistant entry returns, under the read boundary its runtime
+   * profiles already use: a Project's Assistant to that Project's readers, the
+   * Space's own Assistant to the person who configures it.
+   */
+  async getVisibleSystemAssistant(spaceId: string, userId: string, agentId: string): Promise<AgentOut | null> {
+    const found = await this.pool.query<{ project_id: string | null }>(
+      `SELECT project_id FROM agents
+        WHERE space_id = $1 AND id = $2
+          AND agent_kind = 'system_assistant' AND status = 'active'
+        LIMIT 1`,
+      [spaceId, agentId],
+    );
+    const target = found.rows[0];
+    if (!target) return null;
+    const readable = target.project_id
+      ? await canReadProject(this.pool, spaceId, target.project_id, userId)
+      : await canConfigureAssistant(this.pool, { spaceId, userId }, { projectId: null });
+    if (!readable) return null;
+    const assistant = await this.getSystemAssistantInTransaction(this.pool, spaceId, target.project_id, userId);
+    return assistant?.id === agentId ? assistant : null;
   }
 
   /**
@@ -844,6 +895,13 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       enabled?: boolean;
       isDefault?: boolean;
       actorUserId?: string;
+      /**
+       * Facts the caller chose against, checked on the row locked here: a
+       * quick switch picked from one Provider's catalog for the default
+       * Profile must not land on a Profile that is no longer default or is
+       * now bound elsewhere.
+       */
+      expected?: RuntimeProfileWriteExpectation;
     },
   ): Promise<AgentRuntimeProfileOut> {
     const runtimeConfigPatch = patch.runtimeConfigJson ?? null;
@@ -852,6 +910,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       await lockAgentForRuntimeProfileWrite(client, spaceId, agentId);
       const existing = await getRuntimeProfileRecord(client, spaceId, agentId, profileId, true);
       if (!existing) throw new HttpError(404, "Runtime profile not found");
+      assertRuntimeProfileExpectation(existing, patch.expected);
 
       const existingRuntimeConfig = strippedOptionBag(existing.runtime_config_json);
       const existingRuntimePolicy = strippedOptionBag(existing.runtime_policy_json);
@@ -1013,9 +1072,26 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     });
   }
 
+  private validateSystemResources(value: unknown, role: string | null | undefined, previous?: unknown): AgentSystemResources {
+    const parsed = AgentSystemResourcesSchema.safeParse(value);
+    if (!parsed.success) throw new AgentMutationError(422, "Invalid autonomous resources");
+    const prior = declaredRoleSystemResources(previous);
+    const skills = [...new Set(parsed.data.skills)];
+    const dataPacks = [...new Set(parsed.data.data_packs)];
+    if (skills.some(key => !prior.skills.includes(key) && !roleSystemSkillPackage(key, role))
+      || dataPacks.some(id => !prior.data_packs.includes(id) && !systemDataPack(id, role))) {
+      throw new AgentMutationError(422, "A selected resource does not apply to this Agent");
+    }
+    return { skills, data_packs: dataPacks };
+  }
+
   async createInTransaction(client: Queryable, input: AgentCreateInput): Promise<AgentOut> {
     if (input.visibility && !isContentVisibility(input.visibility)) {
       throw new AgentMutationError(422, "Invalid visibility");
+    }
+    const contextPolicy = { ...input.contextPolicyJson };
+    if (Object.hasOwn(contextPolicy, "system_resources")) {
+      contextPolicy.system_resources = this.validateSystemResources(contextPolicy.system_resources, input.sourceRole?.roleId);
     }
     const template = await client.query<{
       runtime_key: string;
@@ -1082,7 +1158,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       modelName,
       runtimeConfigJson,
       actorUserId: input.userId,
-      contextPolicyJson: input.contextPolicyJson ?? {},
+      contextPolicyJson: contextPolicy,
       memoryPolicyJson: input.memoryPolicyJson ?? DEFAULT_MEMORY_POLICY,
       capabilitiesJson: input.capabilitiesJson ?? [],
       toolPermissionsJson: input.toolPermissionsJson ?? {},
@@ -1243,12 +1319,39 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       outputSchemaJson?: Record<string, unknown> | null;
       riskLevel?: "low" | "medium" | "high" | "critical";
       maxRunTimeSeconds?: number;
+      /**
+       * The version the caller built this edit on. A whole-field edit (tools,
+       * schedule) composed from an older version would otherwise overwrite a
+       * newer one; it is compared on the Agent row locked here.
+       */
+      expectedCurrentVersionId?: string;
+      systemResources?: AgentSystemResources;
     },
   ): Promise<AgentOut> {
-    await assertAgentOwner(this.pool, { spaceId, userId: patch.userId }, agentId);
+    const identity = { spaceId, userId: patch.userId };
+    if (!patch.systemResources) await assertAgentOwner(this.pool, identity, agentId);
     return withQueryableTransaction(this.pool, async (client) => {
       const current = await this.lockCurrentVersion(client, spaceId, agentId);
       if (!current) throw new HttpError(404, "Agent has no current version");
+      if (patch.expectedCurrentVersionId !== undefined && patch.expectedCurrentVersionId !== current.id) {
+        throw basisChanged("This Agent's configuration changed since it was read; reload and edit again");
+      }
+      let contextPolicy = patch.contextPolicyJson ?? current.context_policy_json;
+      if (patch.systemResources) {
+        if (!await canConfigureAgentResources(client, identity, agentId)) throw new HttpError(404, "Agent not found");
+        if (!patch.expectedCurrentVersionId
+          || Object.keys(patch).some(key => !["userId", "systemResources", "expectedCurrentVersionId"].includes(key))) {
+          throw new AgentMutationError(422, "Resource edits require a current AgentVersion and only the resource field");
+        }
+        contextPolicy = { ...current.context_policy_json, system_resources: patch.systemResources };
+      }
+      if ((patch.systemResources || patch.contextPolicyJson) && Object.hasOwn(contextPolicy, "system_resources")) {
+        const role = (await client.query<{ source_role_id: string | null }>(
+          "SELECT source_role_id FROM agents WHERE space_id=$1 AND id=$2", [spaceId, agentId],
+        )).rows[0]?.source_role_id;
+        const resources = this.validateSystemResources(contextPolicy.system_resources, role, current.context_policy_json);
+        contextPolicy = { ...contextPolicy, system_resources: resources };
+      }
       const now = new Date().toISOString();
       if (Object.hasOwn(patch, "name") || Object.hasOwn(patch, "description")) {
         await client.query(
@@ -1270,7 +1373,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
       const versionPatch: Partial<AgentVersionRecord> = {
         system_prompt: Object.hasOwn(patch, "systemPrompt") ? patch.systemPrompt ?? null : current.system_prompt,
         prompt_provenance_json: Object.hasOwn(patch, "systemPrompt") ? null : current.prompt_provenance_json,
-        context_policy_json: patch.contextPolicyJson ?? current.context_policy_json,
+        context_policy_json: contextPolicy,
         memory_policy_json: patch.memoryPolicyJson ?? current.memory_policy_json,
         tool_policy_json: patch.toolPolicyJson ?? current.tool_policy_json,
         output_policy_json: patch.outputPolicyJson ?? current.output_policy_json,
@@ -1288,6 +1391,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
         riskLevel: versionPatch.risk_level ?? DEFAULT_AGENT_RISK_LEVEL,
         maxRunTimeSeconds: versionPatch.max_run_time_seconds ?? DEFAULT_AGENT_MAX_RUN_TIME_SECONDS,
         contextPolicyJson: versionPatch.context_policy_json ?? {},
+        followsSeedKey: patch.systemResources ? current.follows_seed_key : null,
         memoryPolicyJson: versionPatch.memory_policy_json ?? DEFAULT_MEMORY_POLICY,
         capabilitiesJson: current.capabilities_json,
         toolPermissionsJson: current.tool_permissions_json,
@@ -1448,12 +1552,17 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     );
 
     const current = await this.lockCurrentVersion(client, input.spaceId, input.agentId, "system_assistant");
+    // An explicitly configured resource list (including an empty list) is
+    // carried across seed releases alongside the new seed's other policy.
+    const contextPolicy = current && Object.hasOwn(current.context_policy_json, "system_resources")
+      ? { ...input.contextPolicyJson, system_resources: current.context_policy_json.system_resources }
+      : input.contextPolicyJson;
     const equal = current
       && current.system_prompt === input.systemPrompt
       && current.risk_level === input.riskLevel
       && current.max_run_time_seconds === input.maxRunTimeSeconds
       && stableJsonStringify(current.prompt_provenance_json) === stableJsonStringify(input.promptProvenanceJson)
-      && stableJsonStringify(current.context_policy_json) === stableJsonStringify(input.contextPolicyJson)
+      && stableJsonStringify(current.context_policy_json) === stableJsonStringify(contextPolicy)
       && stableJsonStringify(current.memory_policy_json) === stableJsonStringify(input.memoryPolicyJson)
       && stableJsonStringify(current.capabilities_json) === stableJsonStringify(input.capabilitiesJson)
       && stableJsonStringify(current.tool_permissions_json) === stableJsonStringify(input.toolPermissionsJson)
@@ -1499,7 +1608,7 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
         riskLevel: input.riskLevel,
         maxRunTimeSeconds: input.maxRunTimeSeconds,
         followsSeedKey: input.followsSeedKey ?? null,
-        contextPolicyJson: input.contextPolicyJson,
+        contextPolicyJson: contextPolicy,
         memoryPolicyJson: input.memoryPolicyJson,
         capabilitiesJson: input.capabilitiesJson,
         toolPermissionsJson: input.toolPermissionsJson,
@@ -1786,11 +1895,26 @@ ${DEFAULT_RUNTIME_PROFILE_JOIN}
     if (!found.rows[0]) throw new HttpError(404, "Agent not found");
   }
 
+  /**
+   * The access level of a version read. A managed Assistant is read through
+   * its own boundary (`getVisibleSystemAssistant`: a Project's to its readers,
+   * the Space's to its configurer), projected at the level that read computed,
+   * so a viewer it withholds the guide from gets no `system_prompt` here either.
+   */
   private async requireReadableAgent(
     spaceId: string,
     userId: string,
     agentId: string,
   ): Promise<ContentAccessLevel> {
+    const kind = await this.pool.query<{ agent_kind: string }>(
+      `SELECT agent_kind FROM agents WHERE space_id = $1 AND id = $2 LIMIT 1`,
+      [spaceId, agentId],
+    );
+    if (kind.rows[0]?.agent_kind === "system_assistant") {
+      const assistant = await this.getVisibleSystemAssistant(spaceId, userId, agentId);
+      if (!assistant) throw new HttpError(404, "Agent not found");
+      return assistant.system_prompt_withheld ? "summary" : "full";
+    }
     await this.requireAgent(spaceId, agentId);
     const decision = await contentDecisionFromDb(
       this.pool,

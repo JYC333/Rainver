@@ -2,7 +2,7 @@ import {lockActivePerson} from '../../access/activePerson.js';
 import {lockProjectAudience} from '../../projects/access.js';
 import {OperationalAlertService} from '../../notifications/index.js';
 import {prepareThemeOriginals} from './themePreparation.js';
-import {validBusinessTime,safeBusinessCursor} from './watermark.js';
+import {latestBusinessTime,validBusinessTime,safeBusinessCursor} from './watermark.js';
 import {preflightGoalSource} from './preflight.js';
 import {associateGoalItems} from './goalItems.js';
 import {applyTopicJudgment} from './topicJudgment.js';
@@ -75,9 +75,8 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   // Members recorded from already-stored rows advance the watermark by their
   // persisted publication time, never by re-reading handler output.
   const memberTimes=run.memberItemIds?.length?(await tx.query<{occurred_at:string|null}>(`SELECT occurred_at FROM source_items WHERE space_id=$1 AND id=ANY($2::varchar[])`,[g.space_id,run.memberItemIds])).rows.map(r=>r.occurred_at?new Date(r.occurred_at).toISOString():null):[];
-  const base=[b.cursor_json.watermark,b.cursor_json.pending_watermark,...output.items.map(i=>i.published_at)].filter((t):t is string=>validBusinessTime(t));
-  const newest=base.reduce((m,t)=>Math.max(m,Date.parse(t)),-Infinity);
-  const times=[...base,...memberTimes.filter((t):t is string=>validBusinessTime(t)&&Date.parse(t)>newest)].filter((t):t is string=>validBusinessTime(t)).sort((a,b)=>Date.parse(a)-Date.parse(b));
+  const base=latestBusinessTime([b.cursor_json.watermark,b.cursor_json.pending_watermark,...output.items.map(i=>i.published_at)]);
+  const watermark=latestBusinessTime(memberTimes,base===null?-Infinity:Date.parse(base))??base;
   const {watermark:untrusted,pending_watermark:untrustedPending,...continuation}=safeBusinessCursor(run.cursor);
   const pendingPage=Number(run.cursor.remaining_count)>0 || run.cursor.unrecoverable_remainder===true;
   // The first-collection window ends only when this response is fully
@@ -88,7 +87,7 @@ export async function materializeGoalBatch(db:Pool,config:ServerConfig,g:GoalRow
   const baselineWindow=!history&&baseline&&(pendingPage||moreUpstream)?'open':'complete';
   const windowCursor=baselineWindow==='open'?{baseline_window:'open',baseline_pages:pagesDone}:{baseline_window:'complete'};
   const {baseline_pages:_pages,...rest}=continuation as Record<string,unknown>;
-  const cursor=pendingPage?{...rest,...(validBusinessTime(b.cursor_json.watermark)?{watermark:b.cursor_json.watermark}:{}),pending_watermark:times.at(-1)??null,...windowCursor}:{...rest,...(times.length?{watermark:times.at(-1)}:{}),...windowCursor};
+  const cursor=pendingPage?{...rest,...(validBusinessTime(b.cursor_json.watermark)?{watermark:b.cursor_json.watermark}:{}),pending_watermark:watermark,...windowCursor}:{...rest,...(watermark===null?{}:{watermark}),...windowCursor};
   if(run.cursor.unrecoverable_remainder===true)await tx.query(`UPDATE source_goal_bindings SET gaps_json=gaps_json || $2::jsonb WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(gaps_json) gap WHERE gap->>'reason'='source_recipe_truncated' AND gap->>'revision'=$3)`,[b.id,JSON.stringify([{from:{watermark:b.cursor_json.watermark??null},at:new Date().toISOString(),status:'unrecoverable',reason:'source_recipe_truncated',recoverable:false,revision:String(b.revision)}]),String(b.revision)]);
   if(!history)await tx.query(`UPDATE source_goal_bindings SET cursor_json=$3,status='active',failures=0,fixture_json=COALESCE(fixture_json,'{}'::jsonb)-'collection_error',last_success_at=now(),retry_at=NULL,updated_at=now() WHERE id=$1 AND lease_token=$2`,[b.id,token,cursor]);
   if(!history)await prepareThemeOriginals(tx,config,identity,g.id,memberIds,runId);

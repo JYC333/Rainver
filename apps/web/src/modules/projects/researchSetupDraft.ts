@@ -97,12 +97,7 @@ function sessionKey(userId: string, projectId: string, workflowScope: string): s
   return `rainver:research-setup-session:${userId}:${projectId}:${workflowScope}`
 }
 
-function dropLegacySession(projectId: string, workflowScope: string): void {
-  try { window.localStorage.removeItem(`rainver:research-setup-session:${projectId}:${workflowScope}`) } catch { /* ignore */ }
-}
-
 export function loadResearchSetupSession(userId: string | undefined, projectId: string, workflowScope: string): ResearchSetupSession | null {
-  dropLegacySession(projectId, workflowScope)
   if (!userId) return null
   try {
     const raw = window.localStorage.getItem(sessionKey(userId, projectId, workflowScope))
@@ -117,7 +112,6 @@ export function loadResearchSetupSession(userId: string | undefined, projectId: 
 }
 
 export function saveResearchSetupSession(userId: string | undefined, projectId: string, workflowScope: string, session: ResearchSetupSession): void {
-  dropLegacySession(projectId, workflowScope)
   if (!userId) return
   try {
     window.localStorage.setItem(sessionKey(userId, projectId, workflowScope), JSON.stringify(session))
@@ -127,7 +121,6 @@ export function saveResearchSetupSession(userId: string | undefined, projectId: 
 }
 
 export function clearResearchSetupSession(userId: string | undefined, projectId: string, workflowScope: string): void {
-  dropLegacySession(projectId, workflowScope)
   if (!userId) return
   try {
     window.localStorage.removeItem(sessionKey(userId, projectId, workflowScope))

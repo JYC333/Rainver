@@ -33,6 +33,15 @@ it('shows one account quota with both connections and refreshes one accessible o
   expect(screen.getByText('2 connections')).toBeInTheDocument()
   await waitFor(() => expect(hostsApi.refreshUsage).toHaveBeenCalledWith('online-host', 'claude_code', 'managed:1'))
 })
+it('probes only the clicked account after the initial sweep', async () => {
+  vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [pool, other] })
+  view()
+  await settled()
+  vi.mocked(hostsApi.refreshUsage).mockClear()
+  await userEvent.click(within(card(pool.label)).getByRole('button', { name: 'Refresh quota' }))
+  await settled()
+  expect(hostsApi.refreshUsage).toHaveBeenCalledExactlyOnceWith('online-host', 'claude_code', 'managed:1')
+})
 it('keeps every card and the last reading when one pool cannot be refreshed right now, with its own retry', async () => {
   vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [pool, other] })
   view()

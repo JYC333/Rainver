@@ -22,6 +22,7 @@ function SkillsLibrary({ spaceId }: { spaceId: string | null }) {
   const [packages, setPackages] = useState<SkillPackage[]>([])
   const [total, setTotal] = useState(0)
   const [selected, setSelected] = useState<string | null>(null)
+  const [historyPackageId, setHistoryPackageId] = useState<{ rootId: string; releaseId: string } | null>(null)
   const [query, setQuery] = useState('')
   const [importing, setImporting] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -58,6 +59,7 @@ function SkillsLibrary({ spaceId }: { spaceId: string | null }) {
   if (!spaceId) return <p className="p-6">{t('management_ui.skills.select_space')}</p>
   const filtered = packages.filter(pkg => `${pkg.package_name} ${pkg.source?.url ?? ''}`.toLowerCase().includes(query.toLowerCase()))
   const selectedPackage = filtered.find(pkg => pkg.id === selected) ?? filtered[0]
+  const releaseId = historyPackageId?.rootId === selectedPackage?.id ? historyPackageId?.releaseId : undefined
   const importButton = <Button onClick={() => setImporting(true)}><Plus className="mr-2 size-4" />{t('skill_packages.import_title')}</Button>
   return <div className="mx-auto w-full max-w-6xl space-y-6 p-4 md:p-6">
     <header className="flex flex-wrap items-start justify-between gap-4">
@@ -78,18 +80,20 @@ function SkillsLibrary({ spaceId }: { spaceId: string | null }) {
           </div>
           <div className="max-h-[60dvh] overflow-y-auto p-2">
             {filtered.length === 0 && <p className="p-4 text-sm text-muted-foreground">{t('skill_packages.no_matches')}</p>}
-            {filtered.map(pkg => <button type="button" key={pkg.id} aria-pressed={selectedPackage?.id === pkg.id} onClick={() => setSelected(pkg.id)}
+            {filtered.map(pkg => <button type="button" key={pkg.id} aria-pressed={selectedPackage?.id === pkg.id} onClick={() => { setSelected(pkg.id); setHistoryPackageId(null) }}
               className={`mb-1 w-full rounded-md border px-3 py-3 text-left transition-colors ${selectedPackage?.id === pkg.id ? 'border-primary/30 bg-primary/5' : 'border-transparent hover:bg-muted/50'}`}>
-              <span className="mb-2 flex items-start justify-between gap-2"><span className="min-w-0 break-words text-sm font-medium">{pkg.package_name}</span><StatusBadge status={pkg.status} label={t(`skill_packages.status_${pkg.status}`)} /></span>
+              <span className="mb-2 flex items-start justify-between gap-2"><span className="min-w-0 break-words text-sm font-medium">{pkg.package_name}{pkg.version && <span className="block text-xs text-muted-foreground">{pkg.version}</span>}</span><StatusBadge status={pkg.status} label={t(`skill_packages.status_${pkg.status}`)} /></span>
               <span className="block truncate font-mono text-xs text-muted-foreground">{String(pkg.manifest_json.package_hash ?? '').slice(0, 12)}</span>
             </button>)}
           </div>
           {packages.length < total && <div className="border-t p-2"><Button variant="ghost" className="w-full" disabled={loadingMore || loading} onClick={loadMore}>{loadingMore && <Loader2 className="mr-2 size-4 animate-spin" />}{t('skill_packages.more')}</Button></div>}
         </Card>
-        {selectedPackage && <SkillPackagePanel key={`${selectedPackage.id}:${revision}`} spaceId={spaceId} packageId={selectedPackage.id} onChanged={() => setRefresh(value => value + 1)} />}
+        {selectedPackage && <SkillPackagePanel key={`${releaseId ?? selectedPackage.id}:${revision}`}
+          spaceId={spaceId} packageId={releaseId ?? selectedPackage.id}
+          onVersion={id => setHistoryPackageId({ rootId: selectedPackage.id, releaseId: id })} onChanged={() => setRefresh(value => value + 1)} />}
       </div>}
     {importing && <SkillImportDialog spaceId={spaceId} onClose={() => setImporting(false)} onImported={pkg => {
-      setImporting(false); setSelected(pkg.id); setQuery(''); setPackages(items => [pkg, ...items.filter(item => item.id !== pkg.id)]); setRefresh(value => value + 1)
+      setImporting(false); setSelected(pkg.id); setHistoryPackageId(null); setQuery(''); setPackages(items => [pkg, ...items.filter(item => item.id !== pkg.id)]); setRefresh(value => value + 1)
     }} />}
   </div>
 }

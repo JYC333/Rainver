@@ -127,7 +127,7 @@ affordances on the composer are coming-soon UI, not backends.
 
 **Extracted design**
 - Browser extension / clipboard capture (no local store; always POST).
-- Voice transcription before `raw_content`.
+- Voice transcription for Activity Capture before `raw_content` (conversation drafts already support Groq).
 - File and image capture.
 - Background “Memory Curator” that proposes memory / knowledge / card /
   task from raw captures.
@@ -302,7 +302,7 @@ sharing, no cross-instance federation, and no `PersonalView` /
 imported CLI sessions exist. A person's own Gmail account can be connected
 read-only, with owner-private new-mail monitors, Gmail summaries and on-demand
 Agent reads (`server/src/modules/sources/gmail/`;
-[sources.md](../modules/sources.md), ADR 0032/0033). Internal Knowledge/Memory
+[sources.md](../modules/sources.md), ADR 0033). Internal Knowledge/Memory
 vector recall uses pgvector. There is no connector marketplace, no web
 crawler, no IM or chat-channel adapter, no mail provider other than Gmail,
 no mail send/modify path, and no vector index over an external corpus.

@@ -14,6 +14,14 @@ import type { RuntimeStateBoundary } from "../runtimeAdapters/specs.js";
  * Retire an entry when the registry starts carrying this itself.
  */
 export const ACP_AGENT_STATE_BOUNDARIES: Readonly<Record<string, RuntimeStateBoundary>> = {
+  cursor: {
+    // On the Linux Host, Cursor's file login is under XDG_CONFIG_HOME;
+    // configuration and project/session data have independent selectors.
+    env: { CURSOR_CONFIG_DIR: ".cursor", CURSOR_DATA_DIR: ".cursor" },
+    home_subdir: ".config",
+    credential_file: "cursor/auth.json",
+    shared_credential_env: "XDG_CONFIG_HOME",
+  },
   "antigravity-acp": {
     env: { RAINVER_ANTIGRAVITY_STATE_DIR: ".gemini" },
     home_subdir: ".gemini/antigravity-cli",

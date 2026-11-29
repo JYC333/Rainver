@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type {
   CustomSourceHandlerInput,
   CustomSourcePolicyEnvelope,
@@ -292,7 +293,7 @@ async function failExtractionJob(db: Queryable, run: QueuedRunRow, errorCode: st
   if (!run.extraction_job_id) return;
   await db.query(
     `UPDATE extraction_jobs SET status = 'failed', completed_at = $2, error_code = $3 WHERE id = $1`,
-    [run.extraction_job_id, new Date().toISOString(), errorCode.slice(0, 64)],
+    [run.extraction_job_id, new Date().toISOString(), excerptHead(errorCode, 64)],
   );
 }
 
@@ -318,7 +319,7 @@ async function completeExtractionJob(
       result.itemsCreated + result.itemsUpdated,
       result.itemsCreated,
       result.itemsUpdated,
-      result.errors.length > 0 ? result.errors.join("; ").slice(0, 512) : null,
+      result.errors.length > 0 ? excerptHead(result.errors.join("; "), 512) : null,
     ],
   );
 }
@@ -329,7 +330,7 @@ async function recordRunFailure(db: Queryable, run: QueuedRunRow, error: unknown
     `UPDATE source_handler_runs SET status = 'failed', failure_class = 'worker_error', completed_at = $2 WHERE id = $1`,
     [run.id, new Date().toISOString()],
   );
-  await failExtractionJob(db, run, message.slice(0, 64));
+  await failExtractionJob(db, run, message);
   await db.query(
     `UPDATE source_connections SET last_handler_run_id = $1 WHERE id = $2 AND space_id = $3`,
     [run.id, run.source_connection_id, run.space_id],

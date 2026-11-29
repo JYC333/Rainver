@@ -6,7 +6,7 @@ import { computeNextRunAt } from '../../automations/schedule.js';
 import { PgSchedulerTaskStore } from '../../scheduler/taskStore.js';
 import { MONITORING_TASK } from '../../sources/monitoring/schedule.js';
 import { prepareMonitoringRecent } from '../../sources/monitoring/recent.js';
-import { reconcileStoppedMonitoring, stoppedMonitoringJob } from './lifecycle.js';
+import { reconcileStoppedMonitoring, setMonitoringPausedLocked, stoppedMonitoringJob } from './lifecycle.js';
 import { contentDecisionFromDb } from '../../access/contentAccessQuery.js';
 import { inheritContentAccessGrants } from '../../access/contentAccessInheritance.js';
 import { monitoringDetailsOnly } from './details.js';
@@ -386,10 +386,7 @@ export class ProjectMonitoringService {
     return withQueryableTransaction(this.db, async tx => {
       await assertProjectWriter(tx, identity.spaceId, projectId, identity.userId);
       await lockActiveProjectForMutation(tx, identity.spaceId, projectId);
-      const r = await tx.query(`UPDATE projects SET information_monitoring_paused=$4,updated_at=now() WHERE id=$1 AND space_id=$2 AND active_information_monitoring_version_id=$3 RETURNING id`, [projectId, identity.spaceId, expected, paused ? 1 : 0]);
-      if (!r.rows[0]) throw new MonitoringControlError(409, 'Monitoring version changed');
-      const version = await getVersion(tx, identity.spaceId, projectId, expected);
-      await tx.query(`UPDATE scheduler_tasks SET status=$4,metadata_json=(metadata_json-'retry_after')||'{"blocked_reason":null}'::jsonb,updated_at=now() WHERE task_type=$1 AND task_key=$2 AND space_id=$3`, [MONITORING_TASK, projectId, identity.spaceId, paused || !versionOut(version).config.schedule ? 'paused' : 'active']);
+      await setMonitoringPausedLocked(tx, identity.spaceId, projectId, { paused, expectedVersionId: expected });
       return {
         paused
       };

@@ -125,13 +125,24 @@ export const projectResearchApi = {
       // This receipt's own answer: another concurrent turn may own latest_refinement.
       const answer=turn?.status==='complete'?session?.messages.find(message=>message.role==='assistant'&&message.turn_index===turn.turn_index&&message.status==='complete')?.refinement:undefined
       if(session&&answer)return {...answer,assessment_session:session} as ProjectResearchQuestionRefinementResponse
-      if(!turn||turn.status==='failed')throw new Error([...(turn?.processing_events??[])].reverse().find(event=>event.status==='failed')?.message??'Question assessment did not complete')
+      if(!turn||turn.status==='failed'){
+        const events=turn?.processing_events??[]
+        let message: string | undefined
+        for(let i=events.length-1;i>=0;i--){
+          const event=events[i]
+          if(event.status!=='failed')continue
+          message=event.message
+          break
+        }
+        throw new Error(message??'Question assessment did not complete')
+      }
       return READ_PENDING
     })
   },
-  questionAssessment: (projectId: string, threadId: string) =>
+  questionAssessment: (projectId: string, threadId: string, signal?: AbortSignal) =>
     get<ProjectResearchQuestionAssessmentSession | null>(
       `/projects/${encodeURIComponent(projectId)}/research/question/assessment?thread_id=${encodeURIComponent(threadId)}`,
+      { signal },
     ),
   questionAssessmentConfirmations: (projectId: string, threadId: string) =>
     get<ProjectResearchQuestionAssessmentConfirmation[]>(
@@ -169,7 +180,10 @@ export const projectResearchApi = {
       receipt.source_channel_ids.length?get<SourceChannel[]>('/sources/channels',scope):Promise.resolve([] as SourceChannel[]),
       receipt.source_binding_ids.length?get<ProjectSourceBinding[]>(`/projects/${project}/sources/bindings`,scope):Promise.resolve([] as ProjectSourceBinding[]),
     ])
-    const sourceChannels=channels.filter(c=>receipt.source_channel_ids.includes(c.id)),sourceBindings=bindings.filter(b=>receipt.source_binding_ids.includes(b.id))
+    const channelIds = new Set(receipt.source_channel_ids)
+    const bindingIds = new Set(receipt.source_binding_ids)
+    const sourceChannels = channels.filter(channel => channelIds.has(channel.id))
+    const sourceBindings = bindings.filter(binding => bindingIds.has(binding.id))
     return {workflow:workflows.find(w=>w.id===receipt.workflow_id)??null,operation,source_channel:sourceChannels[0]??null,source_channels:sourceChannels,source_binding:sourceBindings[0]??null,source_bindings:sourceBindings,status:operation.status==='completed'?'succeeded':operation.status} as ProjectResearchInitialIntakeResponse
   },
   workflows: (projectId: string) =>

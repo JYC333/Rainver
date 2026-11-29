@@ -109,7 +109,9 @@ export default function ProviderSelector({
     if (!value?.provider_id) { setModels([]); setModelsFor(null); return }
     const providerId = value.provider_id
     let current = true
-    providersApi.models(providerId)
+    const minimax = providers.some(p => p.id === providerId && p.provider_type === 'minimax')
+    const request = minimax ? providersApi.models(providerId, true) : providersApi.models(providerId)
+    request
       .then(r => { if (current) { setModels(r.models); setModelsFor(providerId) } })
       .catch(() => {
         if (!current) return
@@ -134,6 +136,7 @@ export default function ProviderSelector({
   }
 
   const hasSelectableProvider = providers.some(isSelectable)
+  const selectedMiniMax = providers.some(p => p.id === value?.provider_id && p.provider_type === 'minimax')
 
   if (providers.length === 0 || (required && !hasSelectableProvider)) {
     return (
@@ -179,7 +182,7 @@ export default function ProviderSelector({
             const p = providers.find(x => x.id === id)
             onChange({
               provider_id: id,
-              model: p ? (defaultModelForProvider?.(p) ?? p.default_model ?? '') : '',
+              model: p ? (defaultModelForProvider?.(p) ?? (p.provider_type === 'minimax' ? '' : p.default_model ?? '')) : '',
             })
           }}
           className="flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm disabled:cursor-not-allowed disabled:opacity-60"
@@ -212,6 +215,8 @@ export default function ProviderSelector({
               {value.model && !models.includes(value.model) && <option value={value.model}>{value.model}</option>}
               {models.map(m => <option key={m} value={m}>{m}</option>)}
             </select>
+          ) : selectedMiniMax ? (
+            <p className="text-xs text-muted-foreground">{modelsFor === value.provider_id ? (value.model || 'No MiniMax models available') : 'Loading MiniMax models…'}</p>
           ) : (
             <input
               disabled={disabled}

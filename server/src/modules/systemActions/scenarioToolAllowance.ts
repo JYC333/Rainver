@@ -109,6 +109,7 @@ export const CONVERSATION_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   // A member's read of mail delegated to them (ADR 0035 §4): offered only where such a delegation exists for
   // the conversation's Project; every read is confined to the owner's scope and rechecked at release.
   "source.gmail.delegated.read",
+  "calendar.event.create",
 ];
 
 /** Added only for a turn whose persisted message owns text resources. */
@@ -151,6 +152,8 @@ const ROOM_PROJECT_TOOL_ALLOWANCE: readonly SystemActionId[] = [
   "board.configure",
   "task.move_to_column",
   "workspace.change.get",
+  "workspace.development_verification.request",
+  "workspace.development_verification.get",
   "workspace.change.list",
   "workspace.change.complete",
   "workspace.change.abandon",
@@ -206,6 +209,11 @@ const ROOM_PROJECT_TOOL_ALLOWANCE: readonly SystemActionId[] = [
  * Agent-eligible operations.
  */
 export const PROJECT_APPLICATIONS_TOOL_ALLOWANCE: readonly PluginOperationId[] = [
+  "plugin.phd_application.opportunity.list",
+  "plugin.phd_application.opportunity_search.list",
+  "plugin.phd_application.opportunity_search.get",
+  "plugin.phd_application.opportunity_search.save",
+  "plugin.phd_application.opportunity_schedule.draft",
   "plugin.phd_application.application.list",
   "plugin.phd_application.application.get",
   "plugin.phd_application.application.summary",
@@ -339,6 +347,7 @@ export function conversationToolGrantInput(scope: {
   project_id?: string | null;
   has_input_resources?: boolean;
   delegated?: boolean;
+  phdCompanion?: boolean;
 }): {
   capabilities_json: ScenarioToolId[];
   scenario_tool_allowance: readonly ScenarioToolId[];
@@ -349,13 +358,22 @@ export function conversationToolGrantInput(scope: {
   const baseAllowance = scope.room_id || scope.project_id
     ? ROOM_CONVERSATION_TOOL_ALLOWANCE
     : CONVERSATION_TOOL_ALLOWANCE;
-  const scopedAllowance = scope.delegated ? baseAllowance.filter(id=>!["room.defaults.save","conversation.execution.initialize","conversation.session_config.save"].includes(id)) : baseAllowance;
+  const allowed = scope.room_id || scope.delegated ? baseAllowance : [...baseAllowance, "host.subscription_quota.read" as const];
+  const scopedAllowance = scope.delegated
+    ? allowed.filter(id => ![
+      "room.defaults.save", "conversation.execution.initialize", "conversation.session_config.save", "calendar.event.create",
+      "workspace.development_verification.request", "workspace.development_verification.get",
+    ].includes(id))
+    : allowed;
   // Project-bound package tools only where the Run has a Project to reach them in.
   const projectAllowance: readonly ScenarioToolId[] = scope.project_id
     ? [...scopedAllowance, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE]
     : scopedAllowance;
-  const allowance = scope.has_input_resources
-    ? [...projectAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]
+  const roomAllowance: readonly ScenarioToolId[] = scope.project_id && scope.room_id && !scope.delegated && scope.phdCompanion
+    ? [...projectAllowance, "project.reading.read_public"]
     : projectAllowance;
+  const allowance = scope.has_input_resources
+    ? [...roomAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]
+    : roomAllowance;
   return { capabilities_json: [...allowance], scenario_tool_allowance: allowance };
 }

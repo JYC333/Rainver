@@ -1,3 +1,4 @@
+import { postgresFixtureCommand } from "./support/pgFixtureCommand.js";
 import { runTool as callRunTool } from "./support/runTool.js";
 import { startLocalToolBridge } from "../../packages/agent-cli/dist/localBridge.js";
 import {getPluginControlPool,getOperationAuditPool} from '../src/db/pool.js';
@@ -9,10 +10,10 @@ import { mkdtemp, writeFile, mkdir, copyFile, symlink, rm } from 'node:fs/promis
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync, execFile } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { stripTypeScriptTypes } from 'node:module';
-import { afterEach, beforeEach, it, describe, expect, inject, vi } from 'vitest';
+import { afterEach, beforeEach, it, describe, expect, vi } from 'vitest';
 import type { RainverPlugin } from '@rainver/protocol';
 import { useTestDatabase } from './support/testDatabase.js';
 import { waitForBlockedBy, waitForLockWaiter } from './support/lockWait.js';
@@ -27,7 +28,7 @@ import { loadConfig } from '../src/config.js';
 import { systemActionsModule } from '../src/modules/systemActions/index.js';
 import { runsModule } from '../src/modules/runs/index.js';
 import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
-import { applyOperationPluginEnabledIn, registerPluginScopeCleanupHandler, setOperationPluginEnabled, __setPluginScopeOwnerTickForTests, pluginScopeOwnerTick, pluginScopeOwnerInstance, pluginScopeHoldCurrent, pluginScopeLeaseCheck, retainPluginScopeHold } from '../src/modules/plugins/lifecycle.js';
+import { applyOperationPluginEnabledIn, registerPluginScopeCleanupHandler, setOperationPluginEnabled, __setPluginScopeOwnerTickForTests, pluginScopeOwnerTick, pluginScopeOwnerInstance, pluginScopeHoldCurrent, pluginScopeLeaseCheck, retainPluginScopeHold, pluginCleanupStatuses } from '../src/modules/plugins/lifecycle.js';
 import { lockOperationPluginScope, operationPluginEnabled } from '../src/modules/plugins/operationEnablement.js';
 import { pluginServiceFor } from '../src/modules/plugins/service.js';
 import { loadSystemActionRegistry } from '../src/modules/systemActions/registry.js';
@@ -1353,6 +1354,18 @@ describe('operation package lifecycle through canonical consumers', () => {
     expect(await setOperationPluginEnabled(config, plugin.id, space, user, false)).toMatchObject({cleanup_pending: false});
     expect(observed.filter(x => x === 'txn-disposed')).toEqual(['txn-disposed']);
   });
+  it('reports the latest cleanup attempt when local time repeats at the end of daylight saving', async () => {
+    await withTransaction(db.pool, async client => {
+      await client.query("SET LOCAL TIME ZONE 'America/New_York'");
+      await client.query(`INSERT INTO official_plugin_scope_holds
+        (id,plugin_id,space_id,user_id,owner_instance,state,release_plugin_id,release_round,attempts,next_attempt_at,created_at,updated_at,last_attempt_at)
+        SELECT gen_random_uuid(),$1,$2,$3,gen_random_uuid()::text,'releasing',$1,$4,1,now(),now(),now(),attempted_at
+        FROM unnest($5::timestamptz[]) AS attempts(attempted_at)`,
+      [plugin.id, space, user, randomUUID(), ['2026-11-01T01:30:00-04:00', '2026-11-01T01:10:00-05:00']]);
+      const statuses = await pluginCleanupStatuses(client, config, space, user);
+      expect(statuses.get(plugin.id)?.last_attempt_at).toBe('2026-11-01T06:10:00.000Z');
+    });
+  });
   it('visits every foreign owner in rotation: twenty live owners in need of attention never starve a crashed one, a DB fault settles nothing', async () => {
     const live = Array.from({length: 20}, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
     const crashed = 'ffffffff-0000-4000-8000-000000000000';
@@ -1835,11 +1848,9 @@ describe('operation package lifecycle through canonical consumers', () => {
     await call('write', {
       value: 'restored'
     });
-    const context = inject('sharedPostgres'),
-      uri = new URL(db.connectionUri);
-    if (!context.containerId) throw new Error('Test container identity missing');
-    const dump = execFileSync('docker', ['exec', context.containerId, 'pg_dump', '-U', decodeURIComponent(uri.username), '-d', uri.pathname.slice(1), '-Fc', '--schema=plugin_operation_probe']);
-    execFileSync('docker', ['exec', '-i', context.containerId, 'pg_restore', '-U', decodeURIComponent(uri.username), '-d', uri.pathname.slice(1), '--clean', '--if-exists', '--no-owner', '--no-acl'], {
+    const postgres = postgresFixtureCommand(db.connectionUri);
+    const dump = postgres.exec("pg_dump", ["-Fc", "--schema=plugin_operation_probe"]);
+    postgres.exec("pg_restore", ["--clean", "--if-exists", "--no-owner", "--no-acl"], {
       input: dump
     });
     expect((await db.pool.query("SELECT r.rolname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_roles r ON r.oid=c.relowner WHERE n.nspname='plugin_operation_probe' AND c.relname='records'")).rows[0].rolname).not.toBe('rainver_plugin_operation_probe_ddl');

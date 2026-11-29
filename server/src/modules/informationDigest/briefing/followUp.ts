@@ -1,7 +1,8 @@
+import { excerptHead } from "../../../text.js";
 import type { BriefingFollowUpPreview, ThreadReferencePick } from "@rainver/protocol";
 import { dateIso, HttpError, type Queryable, type SpaceUserIdentity } from "../../routeUtils/common.js";
 import { fenced, roomAudience, type ResolvedThreadReference } from "../../rooms/threadReferences.js";
-import type { BriefingScopeAdapter } from "./contract.js";
+import { type BriefingScopeAdapter } from "./contract.js";
 import type { BriefingExecution } from "./execution.js";
 import { authorizedHighlight, renderHighlight, scopeLabelOf } from "./highlight.js";
 import { PgBriefingRepository } from "./repository.js";
@@ -71,13 +72,13 @@ export async function resolveBriefingHighlightReference(
   const body = renderHighlight(target, await scopeLabelOf(db, row));
   const clipped = body.length > limit;
   return {
-    content: fenced(header, clipped ? `${body.slice(0, limit - 1)}…` : body, "external_untrusted"),
+    content: fenced(header, clipped ? `${excerptHead(body, limit - 1)}…` : body, "external_untrusted"),
     provenance: {
       kind: "briefing_highlight",
       source_id: row.id,
       highlight: target.index,
       source_room_id: null,
-      source_title: target.highlight.title.slice(0, 200),
+      source_title: excerptHead(target.highlight.title, 200),
       item_ids: target.evidence.map((entry) => entry.source_item_id),
       trust: "external_untrusted",
       clipped,

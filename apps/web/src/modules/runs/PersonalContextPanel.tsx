@@ -55,9 +55,17 @@ function safeMetadataBoolean(meta: Record<string, unknown> | null | undefined, k
 }
 
 function latestGrantForRun(grants: PersonalMemoryGrantResponse[], runId: string) {
-  return grants
-    .filter(g => g.target_run_id === runId)
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0] ?? null
+  let latest: PersonalMemoryGrantResponse | null = null
+  let latestTime = -Infinity
+  for (const grant of grants) {
+    if (grant.target_run_id !== runId) continue
+    const createdAt = Date.parse(grant.created_at)
+    if (!latest || createdAt > latestTime) {
+      latest = grant
+      latestTime = createdAt
+    }
+  }
+  return latest
 }
 
 interface PersonalContextPanelProps {

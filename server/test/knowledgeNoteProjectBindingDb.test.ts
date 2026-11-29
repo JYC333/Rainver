@@ -77,6 +77,30 @@ async function roleOf(noteId: string): Promise<{ project_role: string | null; ro
 }
 
 describe("note project binding by placement (real Postgres)", () => {
+
+  it("lists project-owned and placed notes once, with ordinary note visibility", async () => {
+    const repository = new PgKnowledgeRepository(db.pool);
+    const projectId = await makeProject("Applications");
+    const otherProject = await makeProject("Unrelated");
+    const folder = await withTransaction(db.pool, tx => ensureProjectNotesFolder(tx, SPACE, projectId));
+    const placed = await repository.createNote(identity, { title: "Placed", collection_id: folder }) as { id: string };
+    const unplaced = await repository.createNote(identity, { title: "Unplaced", primary_project_id: projectId }) as { id: string };
+    // A legacy project-owned Note can predate the automatic owning placement.
+    await db.pool.query("DELETE FROM note_collection_items WHERE note_id=$1", [unplaced.id]);
+    await repository.createNote(identity, { title: "Other project", primary_project_id: otherProject });
+    await repository.createNote(identity, { title: "Personal" });
+
+    const filters = { projectId, collectionIds: [folder], collectionId: null, status: "active", q: null, limit: 50, offset: 0 };
+    const placement = await repository.listNotes(identity, filters);
+    expect(placement.items).toMatchObject([{ id: placed.id }]);
+    const combined = await repository.listNotes(identity, { ...filters, includeProjectNotes: true });
+    expect(combined.total).toBe(2);
+    expect((combined.items as { id: string }[]).map(note => note.id).sort()).toEqual([placed.id, unplaced.id].sort());
+
+    const unrelated = await repository.listNotes({ ...identity, userId: randomUUID() }, { ...filters, includeProjectNotes: true });
+    expect(unrelated.items).toEqual([]);
+  });
+
   it("binds a note to the Project when it is first placed in its subtree", async () => {
     if (!db.available) return;
     const repository = new PgKnowledgeRepository(db.pool);

@@ -44,6 +44,9 @@ Browser sign-out clears local authenticated state immediately and records an
 opaque pending intent until Better Auth confirms sign-out. A reload or reconnect
 retries the intent before resolving identity. The browser's sign-in and
 registration entries settle any pending sign-out before requesting a new session.
+The public `GET /api/v1/auth/config` returns instance settings even when a
+tab still names its old account after the browser has applied the sign-out
+cookies. Sign-in and account-scoped requests still enforce the account handle.
 
 ## Several accounts in one browser
 
@@ -393,7 +396,7 @@ boundary. Do not add a second token issuer or change token semantics.
 
 See [SECURITY_AND_ACCESS_BOUNDARIES.md](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md),
 [DATABASE_AND_TRANSACTIONS.md](../architecture/DATABASE_AND_TRANSACTIONS.md),
-and [ADR 0023](../decisions/0023-authentication-foundation-schema-epoch.md)
+and [ADR 0025](../decisions/0025-unpublished-migration-squash.md#historical-schema-epochs)
 for the current access, transaction, and schema-epoch boundaries.
 
 Reuse / Dependency Check (browser accounts): Better Auth's `multiSession`

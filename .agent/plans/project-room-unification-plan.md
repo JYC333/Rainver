@@ -1,14 +1,14 @@
 # Project Room unification: phases
 
 A working plan, not authority (CLAUDE.md "Repo Rules"). The owner's request on 2026-11-24 has three parts; this file
-records how they were staged and what remains. Current behavior lives in the module guides and ADR 0038.
+records how they were staged and what remains. Current behavior lives in the module guides and ADR 0018 §6.
 
 ## 1. One Room model, conversation audience (Phase 1: implemented)
 
 - Implemented: a Room is single- or multi-person by its human audience, and its Agent count is independent of that.
   An invitation chooses `share_history`, off by default. Activation atomically freezes the existing conversations and
   opens a shared conversation. One audience predicate gates every conversation-scoped path, and Agent notes record
-  their conversation. See [ADR 0038](../decisions/0038-conversation-audience-on-room-join.md) and `modules/rooms.md`,
+  their conversation. See [ADR 0018](../decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join) and `modules/rooms.md`,
   "Conversation audience". Tests: `server/test/roomConversationAudienceDb.test.ts`.
 
 ## 2. Right sidebar (Phase 2: implemented)

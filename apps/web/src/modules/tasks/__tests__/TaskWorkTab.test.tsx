@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import TaskWorkTab from '../TaskWorkTab'
@@ -50,6 +50,17 @@ describe('Task work tab', () => {
   it('names what is missing before the Task can close', async () => {
     renderTab()
     expect(await screen.findByText(/No evaluation has accepted the result/)).toBeInTheDocument()
+  })
+
+  it('keeps the latest Work view when an earlier refresh returns last', async () => {
+    let finishOlder!: (value: TaskWorkView) => void
+    vi.mocked(tasksApi.work).mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+    const page = render(<MemoryRouter><TaskWorkTab taskId="task-1" refreshToken={0} /></MemoryRouter>)
+    page.rerender(<MemoryRouter><TaskWorkTab taskId="task-1" refreshToken={1} /></MemoryRouter>)
+    await screen.findByText('Test User')
+    await act(async () => finishOlder(view({ responsible: { kind: 'user', id: 'user-2', display_name: 'Previous owner' } })))
+    expect(screen.getByText('Test User')).toBeVisible()
+    expect(screen.queryByText('Previous owner')).not.toBeInTheDocument()
   })
 
   it('reloads the Work view when the page asks it to', async () => {

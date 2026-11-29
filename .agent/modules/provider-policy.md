@@ -145,6 +145,14 @@ or Codex provider binding are in `runs/remoteProviderBinding.ts`. No Profile
 can select the mode that reaches them. Do not treat those builders as a live
 path.
 
+Provider creation saves the connection without typed model IDs. The provider edit card
+requests the live model catalog and falls back to configured choices. Choosing Default
+clears the explicit model override. Save connection changes before selecting from its catalog.
+The Provider selector requests a fresh chat catalog when MiniMax is selected,
+using the same official regional origin and the authorized Provider credential.
+It falls back to the configured catalog when discovery is unavailable. A new,
+unset model takes the first returned option; saved model selections remain pinned.
+
 For an OpenCode `model_provider` Profile the Provider row remains the source of
 truth, and its vendor protocol picks the endpoint: an `anthropic_messages`
 vendor uses `config_json.claude_compatible_base_url` on an `anthropic`-route

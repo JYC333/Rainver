@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { goalCollectionReadableSql } from "../../sources/goals/itemVisibility.js";
 import { ReadingPreferences } from "../readingPreferences.js";
@@ -135,8 +136,8 @@ export function personalBriefingScope(spaceId: string, userId: string): Briefing
       );
       return goals.rows.map((goal): BriefingContextEntry => ({
         kind: "personal_focus",
-        label: goal.title === "Following" ? "Following" : `Following: ${goal.title}`.slice(0, 200),
-        text: (goal.intent && goal.intent !== goal.title ? `${goal.title} — ${goal.intent}` : goal.title).slice(0, 1200),
+        label: goal.title === "Following" ? "Following" : excerptHead(`Following: ${goal.title}`, 200),
+        text: excerptHead(goal.intent && goal.intent !== goal.title ? `${goal.title} — ${goal.intent}` : goal.title, 1200),
         source: { type: "goal", id: goal.id, revision: new Date(goal.updated_at).toISOString() },
       }));
     },

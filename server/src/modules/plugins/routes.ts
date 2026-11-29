@@ -9,10 +9,9 @@ import { pluginCleanupStatuses } from "./lifecycle.js";
 
 export function registerRoutes(app: FastifyInstance, { config }: ModuleContext): void {
   const plugin = { pluginId: "plugin_id" };
-  // Retained write URLs bound to `plugin.*` (`settingsOperations.ts`). `/install` answers a
-  // system command receipt; its `{ install, item }` is released by the command status read.
+  // Retained write URLs bound to `plugin.*` (`settingsOperations.ts`). Official packages are
+  // installed offline only (`offline.ts`); there is no install URL.
   registerOperationAdapters(app, config, [
-    { method: "POST", url: "/api/v1/plugins/:pluginId/install", operation: "official_plugin.install", params: plugin },
     { method: "POST", url: "/api/v1/plugins/:pluginId/enable", operation: "official_plugin.enable", params: plugin, around: pluginTransitionAround(config, true) },
     { method: "POST", url: "/api/v1/plugins/:pluginId/disable", operation: "official_plugin.disable", params: plugin, around: pluginTransitionAround(config, false) },
     { method: "PATCH", url: "/api/v1/plugins/:pluginId/settings", operation: "official_plugin.settings.update", params: plugin },

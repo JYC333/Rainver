@@ -106,11 +106,8 @@ for (const packageRoot of packages) {
   }
 }
 
-// The loader imports only packages this build compiled from in-repo source
-// (plus registry descriptors); a package cannot admit itself by its manifest.
-// `operation_packages` records, from this trusted build, which compiled
-// packages are operation packages, so the server admits an index-only package
-// by category before it imports anything.
+// The loader admits packages from the intersection of these two build lists
+// before import. A package cannot admit itself through its manifest.
 const operationIds = [];
 for (const id of builtIds) {
   if (await isOperationPackage(id)) operationIds.push(id);

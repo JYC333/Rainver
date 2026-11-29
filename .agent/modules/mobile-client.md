@@ -109,6 +109,9 @@ the shared accessible dialog, closes on selection, and scrolls within the viewpo
 The authenticated Shell is fixed by its four viewport edges with a shrinkable main
 scroll area; the document does not scroll behind its bottom navigation. Mobile
 Agent Work uses an accessible red dot only when unread/needs-you is nonzero.
+On phones the Agent Work list starts with filters and notification settings
+collapsed; an opened work detail uses the shared mobile conversation viewport
+(see [Agent Attention](agent-attention.md#web-workbench)).
 Project conversation history contains scroll chaining; mobile conversation cards
 use dynamic viewport height instead of the desktop 640px minimum.
 

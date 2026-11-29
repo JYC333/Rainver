@@ -180,6 +180,48 @@ describe('Sources page', () => {
     expect(followedRegion).toHaveTextContent('Outside Review · Systems monitor')
   })
 
+  it('does not restore a followed row after the Sources refresh was refused', async () => {
+    vi.mocked(sourcesApi.recommendations).mockResolvedValueOnce([{
+      ...source({ id: 'recommended', name: 'Pending monitor' }),
+      subscription_status: 'pending', recommendation_message: null, last_notified_at: null,
+    }])
+    let finishFollow!: () => void
+    vi.mocked(sourcesApi.decideRecommendation).mockImplementationOnce(() => new Promise(resolve => {
+      finishFollow = () => resolve({ source_channel_id: 'recommended', status: 'subscribed', updated_at: '' })
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Follow' }))
+    vi.mocked(sourcesApi.channels).mockRejectedValueOnce(new ApiRequestError('Space access revoked', 403))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Space access revoked'))
+    expect(screen.queryByText(/Pending monitor/)).not.toBeInTheDocument()
+    vi.mocked(sourcesApi.followed).mockResolvedValueOnce([{
+      ...source({ id: 'recommended', name: 'Confirmed by server' }), subscription_status: 'subscribed',
+    }])
+    await act(async () => finishFollow())
+    expect(await screen.findByText(/Confirmed by server/)).toBeVisible()
+    expect(screen.queryByText(/Pending monitor/)).not.toBeInTheDocument()
+    expect(toast.success).not.toHaveBeenCalledWith('Source followed')
+  })
+
+  it('ignores a followed list that arrives after a newer refresh', async () => {
+    type Followed = Awaited<ReturnType<typeof sourcesApi.followed>>
+    let finishOlder!: (rows: Followed) => void
+    const followed = { ...source({ id: 'shared', name: 'Old followed monitor' }), subscription_status: 'subscribed' as const }
+    vi.mocked(sourcesApi.followed)
+      .mockImplementationOnce(() => new Promise(resolve => { finishOlder = resolve }))
+      .mockResolvedValueOnce([{ ...followed, name: 'New followed monitor' }])
+    renderPage()
+    const refresh = await screen.findByRole('button', { name: 'Refresh' })
+    await waitFor(() => expect(refresh).toBeEnabled())
+    fireEvent.click(refresh)
+    const region = await screen.findByRole('region', { name: 'Followed sources' })
+    await waitFor(() => expect(region).toHaveTextContent('New followed monitor'))
+    await act(async () => finishOlder([followed]))
+    expect(region).toHaveTextContent('New followed monitor')
+    expect(region).not.toHaveTextContent('Old followed monitor')
+  })
+
   it('still shows the page when only the followed list fails to load, in either language', async () => {
     vi.mocked(sourcesApi.followed).mockRejectedValue(new Error('Followed unavailable'))
     renderPage()
@@ -216,6 +258,26 @@ describe('Sources page', () => {
     await waitFor(() => expect(sourcesApi.setChannelSubscription).toHaveBeenCalledWith('channel-shared', 'muted'))
     expect(await screen.findByRole('button', { name: 'Follow again' })).toBeInTheDocument()
   })
+  it('keeps a pending monitor busy when a second monitor finishes', async () => {
+    const first = source()
+    const second = source({ id: 'second', name: 'Second monitor' })
+    vi.mocked(sourcesApi.channels).mockResolvedValue([first, second])
+    let finishFirst!: () => void
+    vi.mocked(sourcesApi.updateChannel)
+      .mockImplementationOnce(() => new Promise(resolve => { finishFirst = () => resolve(first) }))
+      .mockResolvedValueOnce(second)
+    renderPage()
+    const pause = await screen.findAllByRole('button', { name: 'Pause' })
+    fireEvent.click(pause[0]!)
+    await act(async () => { fireEvent.click(pause[1]!) })
+    const current = screen.getAllByRole('button', { name: 'Pause' })
+    expect(sourcesApi.updateChannel).toHaveBeenCalledWith('second', { status: 'paused' })
+    expect(current[0]).toBeDisabled()
+    expect(current[1]).toBeEnabled()
+    await act(async () => finishFirst())
+    expect(screen.getAllByRole('button', { name: 'Pause' })[0]).toBeEnabled()
+  })
+
   it('reports queued dispatch on the parent Source surface without claiming completion',async()=>{
     renderPage();await screen.findByText('Agent memory');
     vi.mocked(sourcesApi.scanChannel).mockResolvedValue({id:'job-1'} as never);

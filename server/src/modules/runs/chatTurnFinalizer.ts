@@ -1,3 +1,4 @@
+import { WECHAT_MODEL_UNAVAILABLE } from "./wechatReplyStatus.js";
 import type {
   AssistantMessage,
   ChatTurnCompletion,
@@ -108,6 +109,8 @@ export async function finalizeChatTurn(
 
   const digest = gmailDigestRunContext(run);
   let outcome = chatOutcome(run);
+  const wechatReply = recordValue(run.model_override_json).wechat_reply === true;
+  if (wechatReply && !outcome.ok) outcome = { ok: false, error: WECHAT_MODEL_UNAVAILABLE, errorCode: outcome.errorCode };
   // Proposals belong to Runs, not Projects. Direct chat deliberately has no
   // Project and still needs the same decision card as a Room turn.
   const allActionPreviews = await (deps.loadActionPreviews ?? loadProjectChatActionPreviews)(
@@ -208,6 +211,7 @@ export async function finalizeChatTurn(
               ...(persistedActionPreviews.length > 0 ? { action_previews: persistedActionPreviews } : {}),
             },
           },
+          { wechatPersonal: recordValue(run.model_override_json).wechat_personal_reply === true },
         );
     if (!stored) {
       throw new Error(
@@ -234,7 +238,7 @@ export async function finalizeChatTurn(
       session_id: metadata.session_id,
       sender_agent_id: metadata.agent_id,
       run_id: run.id,
-      content: `Room task failed (${outcome.errorCode}): ${outcome.error}`.slice(
+      content: wechatReply ? outcome.error : `Room task failed (${outcome.errorCode}): ${outcome.error}`.slice(
         0,
         2_000,
       ),

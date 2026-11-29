@@ -142,7 +142,7 @@ async function writeHostUsage(pool: Pool, hostId: string, runtimeKey: string, in
  * probe; that always ends it. Unknown text keeps the reading: the admission
  * gate must not lose a 90 % reading to a probe it could not interpret.
  */
-const TRANSIENT_USAGE_FAILURE = /offline|did not answer|in time|before the check ended|unreachable|being upgraded|retry in a moment|could not (?:start|be started)|HTTP (?:408|429|5\d\d)\b/i;
+const TRANSIENT_USAGE_FAILURE = /offline|Cursor quota is temporarily unavailable|did not answer|in time|before the check ended|unreachable|being upgraded|retry in a moment|could not (?:start|be started)|HTTP (?:408|429|5\d\d)\b/i;
 const LOGIN_USAGE_FAILURE = /log ?in|logged|sign(?:ed)? ?in|expired|scope|unauthori[sz]ed|forbidden|authenticat|HTTP 40[13]\b|\b40[13]\b|not have .+ installed|reinstall|account changed|no subscription quota/i;
 export function usageFailureEndsReading(quota: Pick<HostUsageQuota, "account" | "error">): boolean {
   if (quota.account === null) return true;
@@ -264,12 +264,15 @@ async function probeAndCache(
  * left out: a probe may not report them, and they keep their own clocks.
  */
 function sweepMeasuredAt(row: HostUsageRow): number {
-  const rowClock = new Date(row.checked_at).getTime();
-  const clocks = quotaWindows(row.quota)
-    .filter(window => !/^(five_hour|seven_day)_[a-z0-9_]+$/.test(window.id))
-    .map(window => Date.parse(row.quota.window_checked_at?.[window.id] ?? row.checked_at))
-    .filter(Number.isFinite);
-  return clocks.length ? Math.min(rowClock, ...clocks) : rowClock;
+  let oldest = new Date(row.checked_at).getTime();
+  for (const window of quotaWindows(row.quota)) {
+    if (/^(five_hour|seven_day)_[a-z0-9_]+$/.test(window.id)) continue;
+    const measuredAt = row.quota.window_checked_at?.[window.id];
+    if (measuredAt == null) continue; // The row clock already participates at full precision.
+    const clock = Date.parse(measuredAt);
+    if (Number.isFinite(clock)) oldest = Math.min(oldest, clock);
+  }
+  return oldest;
 }
 
 /**

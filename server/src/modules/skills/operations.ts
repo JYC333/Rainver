@@ -1,3 +1,5 @@
+import type {ServerConfig} from "../../config.js";
+import {assertLibraryPackageVisible} from "./libraryAccess.js";
 import {SKILL_LOCAL_OPERATION_SCHEMAS,type OperationActor,type OperationInput,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import {HttpError} from '../routeUtils/common.js';
 import {hidden,markedRefusal} from '../systemActions/operations/errors.js';
@@ -9,12 +11,13 @@ import {SkillsService} from './service.js';
 import {lockSkillScopeAuthority} from './scopeAuthority.js';
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 type Input=OperationInput<'skill.overlay.upsert'>|OperationInput<'skill.binding.propose'>|OperationInput<'skill.review.propose'>;
-export function skillLocalRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration[]{
+export function skillLocalRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>, config:ServerConfig):OperationRegistration[]{
  return (Object.keys(SKILL_LOCAL_OPERATION_SCHEMAS) as (keyof typeof SKILL_LOCAL_OPERATION_SCHEMAS)[]).map(id=>({
   definition:definitions.get(id)!,successStatus:id==='skill.review.propose'?(out)=>(out as {created:boolean}).created?201:200:id==='skill.binding.propose'?201:200,
   async resolve(_db,raw,a){const i=raw as Input;return {authority:`space:${a.space_id}`,targets:{skill_package_id:i.skill_package_id},resourceType:'skill_package',resourceId:i.skill_package_id};},
   async authorize(db,raw,a){
    const i=raw as Input;
+   await assertLibraryPackageVisible(db,config,person(a),i.skill_package_id);
    // Transition admission precedes domain/permission locks, as on apply.
    if(id==='skill.review.propose')await lockSkillReviewProposals(db,a.space_id,[i.skill_package_id],true);
    const binding=id==='skill.review.propose'?(i as OperationInput<'skill.review.propose'>).binding:undefined;

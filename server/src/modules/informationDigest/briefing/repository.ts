@@ -1,7 +1,8 @@
+import { excerptHead } from "../../../text.js";
 import { randomUUID } from "node:crypto";
 import type { BriefingCoverage, BriefingKind, BriefingOutcome, BriefingStatus } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
-import type { BriefingScope } from "./contract.js";
+import { type BriefingScope } from "./contract.js";
 import type { BriefingManifest, PreviousInput } from "./manifest.js";
 
 export interface BriefingRow {
@@ -271,7 +272,9 @@ export class PgBriefingRepository {
         input.protocolVersion, manifest.input_hash, manifest.context_hash, input.requestKey, input.status, input.outcome,
         input.requestedByUserId, input.agentId, input.runtimeProfileId,
         JSON.stringify(manifest.context.map(({ key, kind, label, text, source }) => ({ key, kind, label, text, source }))),
-        JSON.stringify(manifest.coverage), input.errorCode ?? null, input.errorMessage ?? null, now, input.requestHash ?? null,
+        JSON.stringify(manifest.coverage),
+        input.errorCode == null ? null : excerptHead(input.errorCode, 64),
+        input.errorMessage == null ? null : excerptHead(input.errorMessage, 2000), now, input.requestHash ?? null,
         JSON.stringify(manifest.comparison_entries),
       ],
     );
@@ -326,7 +329,7 @@ export class PgBriefingRepository {
          (SELECT COALESCE(max(version), 0) + 1 FROM information_briefings WHERE space_id = $2::varchar AND scope_key = $6::varchar),
          $8,$9,$10,'delta',$11,'','',$12,'blocked',0,$13,$16,$17,'{}'::jsonb,$14,$15,$18::jsonb,now(),now(),now())`,
       [id, scope.spaceId, scope.type, scope.projectId, scope.ownerUserId, scope.key, kind, day.date, day.digestId, day.cutoff,
-        "information_briefing.v1", `blocked:${day.date}:${id}`, userId, code, message.slice(0, 2000),
+        "information_briefing.v1", `blocked:${day.date}:${id}`, userId, excerptHead(code, 64), excerptHead(message, 2000),
         request.agent_id, request.runtime_profile_id, JSON.stringify(request)],
     );
     return id;
@@ -337,7 +340,7 @@ export class PgBriefingRepository {
     await this.db.query(
       `UPDATE information_briefings SET error_code = $3, error_message = $4, updated_at = now()
         WHERE space_id = $1 AND id = $2 AND status = 'blocked'`,
-      [spaceId, id, code.slice(0, 64), message.slice(0, 2000)],
+      [spaceId, id, excerptHead(code, 64), excerptHead(message, 2000)],
     );
   }
 
@@ -405,7 +408,7 @@ export class PgBriefingRepository {
               error_code = $6, error_message = $7, completed_at = now(), updated_at = now()
         WHERE space_id = $1 AND id = $2 AND run_id = $3 AND status = 'queued'`,
       [spaceId, id, runId, outcome.status, outcome.result ? JSON.stringify(outcome.result) : null,
-        outcome.errorCode ?? null, outcome.errorMessage?.slice(0, 2000) ?? null],
+        outcome.errorCode == null ? null : excerptHead(outcome.errorCode, 64), outcome.errorMessage == null ? null : excerptHead(outcome.errorMessage, 2000)],
     );
     return result.rowCount === 1;
   }

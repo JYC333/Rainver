@@ -32,7 +32,7 @@ All durable-data API routes require authentication via `resolveIdentity()`
 
 All other routes, including system-metadata endpoints, are auth-gated:
 
-- `GET /api/v1/auth/browser-accounts`, `POST /api/v1/auth/browser-accounts/switch` — the accounts this browser is signed in to and the choice of the active one, judged by Better Auth per HttpOnly cookie; responses name people only, never a session id or token ([auth guide](../modules/auth.md#several-accounts-in-one-browser)). Any API request whose `X-Rainver-Account` names another account than the browser's selected one is refused with 409 `account_switched` before its route runs.
+- `GET /api/v1/auth/browser-accounts`, `POST /api/v1/auth/browser-accounts/switch` — the accounts this browser is signed in to and the choice of the active one, judged by Better Auth per HttpOnly cookie; responses name people only, never a session id or token ([auth guide](../modules/auth.md#several-accounts-in-one-browser)). The gateway refuses stale tab account handles with 409 `account_switched` before dispatch. Sign-out remains available to stale tabs, and the public `GET /api/v1/auth/config` serves the same instance configuration during account transitions.
 - `GET /api/v1/auth/reauth/status` — reports only whether the current user's signed recent-auth grant remains valid and when it expires; the browser uses it to gate Security-page controls, while each sensitive mutation still enforces the grant server-side.
 - `POST /api/v1/auth/admin/invitations` — instance-admin only; creates an email-bound account invitation, never a shared-Space membership or administrator grant.
 - `POST /api/v1/invitations/accept` (core `space.invitation.accept`) — an active account may consume only an unexpired, available invitation addressed to its own normalized email; Space membership (if present) and token consumption commit together. Instance-only invitations grant no membership. The token reaches the idempotency store only as a keyed digest, and a replayed receipt is released only while the person is still an active member of that Space.
@@ -395,7 +395,7 @@ monitor draft (`OWNER_ONLY_PROPOSAL_TYPES`), the Gmail match reminder
 (`OWNER_ONLY_ALERT_KINDS`), the Run that drafted such a proposal (its trace,
 turn, I/O and tool results name the draft), a Run that may read the owner's
 mail (`OWNER_ONLY_RUN_TOOLS`) and every later Run of a conversation holding
-sensitive reads (`sensitive_conversation`, ADR 0032): what a person is waiting for in
+sensitive reads (`sensitive_conversation`, [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing)): what a person is waiting for in
 their own mailbox, where an oversight read is itself the disclosure. Only the
 owner manages such a row's access, and it is never widened (409
 `owner_only_content`). Readers that do not use the
@@ -496,7 +496,7 @@ admit an admin who is a member of the Project but not the Room. Every read of
 Room-derived output therefore carries `roomRunReadAccessSql` alongside
 the content predicate (which also ANDs the Run's conversation audience,
 `roomConversationAudienceSql`, for a conversation frozen when someone joined
-without its history, [ADR 0038](../decisions/0038-conversation-audience-on-room-join.md)), so a list cannot show what its detail page then 404s
+without its history, [ADR 0018](../decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join)), so a list cannot show what its detail page then 404s
 on. It is applied by `runs.listRuns` and `runs.getVisibleRun`; the Home and
 cross-space Run lists and the failed-run count, and the Home Proposal and
 Artifact lists (`access/contentAccessSql.ts`'s `runReadSql`,
@@ -918,6 +918,34 @@ supply authority. Summary-only members cannot expose messages or human questions
 counts never include hidden members. Reading rows do not restore revoked access
 and grant no business write authority. See [Agent Attention](../modules/agent-attention.md).
 
+The WeChat connector is also person-scoped. The active binding identifies one
+person independently of any browsed Space. Project names, Task status counts and visible unfinished titles
+come from each source Space's current membership and Project/Task visibility.
+The member copy-out setting governs cross-Space relocation independently of
+access through the bound account. Enterable conversations additionally require the source Room
+roster, the Conversation audience and initialized execution context. The bridge
+checks source authority before sending, including between parts. The managed
+personal Run receives no cross-Space authority from these reads. A selected
+Room handles the person's message under its own existing authority. A structured
+personal-model intent supplies only the requested operation and a name from the
+current input. For Project request forwarding, the numbered offer holds the sealed original.
+Only a successfully delivered offer can be consumed. Consumption, receipt
+deduplication, permission revalidation and Room enqueue share the receive
+transaction, and the usual Room dispatch authority applies at release. See
+[Notifications](../modules/notifications.md#personal-and-project-conversations-over-wechat).
+
+Named WeChat lookup uses the server's personal lexical registry. A lexical
+command or a validated personal-model intent can identify the lookup. The
+server applies the original input's no-export restriction before retrieval.
+The lookup confirmation phrase applies only on the personal route. Only short
+results with current source and Space permission can leave the server, under
+the same generation fence as the physical reply. Team lookup egress requires
+advance confirmation scoped to the rendered result and notification settings.
+The shared egress ledger records pointer metadata per Team Space and emits
+pointer-only notifications when enabled. Link-only delivery writes no content
+read audit. The owner-only result endpoint pins the current connector row and
+rechecks resource access within its own read transaction.
+
 ### 8c. Targeted Publications
 
 `/publications` never resolves a live source resource for a target Space. Publishing
@@ -1077,8 +1105,7 @@ retrieval and runtime-context injection) are attributed in
 Implementation and tests:
 [OFFICIAL_OPTIONAL_MODULES](OFFICIAL_OPTIONAL_MODULES.md#agent-data-access-adr-0030).
 
-Core Sources tools take the same path ([ADR 0032](../decisions/0032-gmail-on-demand-agent-read.md),
-[ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md)):
+Core Sources tools take the same path ([ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md#6-in-place-reads-and-inherited-scope)):
 `source.gmail.mail.read` is a sensitive read and search offered in every
 ordinary conversation of a Project (the owner's private one, a Room, the
 mainline) in the mailbox owner's own turn after their opt-in, under the
@@ -1105,7 +1132,11 @@ read does not mark the conversation for isolation. Every later Run of that
 conversation inherits the read's taint regardless of its Host or isolation, so
 it too refuses outward writes and materializes nothing, and `memory.remember` /
 `memory.revise` refuse outright: mail-derived history never leaves its Project
-through Memory or an outward action. For a person's explicit request to cancel
+through Memory or an outward action. For PhD Application writes within that
+Project, the mailbox owner's manual turn can use their renewed on-demand
+consent for the same mailbox connection and Project. The original read
+provenance stays in the conversation and every Run reader must still read the
+Project. For a person's explicit request to cancel
 a duplicate, a manual Run may cancel a shared, unstarted Task within the
 verified Gmail Project with current Project-writer authority. Under the Task
 row lock, the core checks for execution and publication dependencies and
@@ -1134,20 +1165,20 @@ confirms them again. An application-update automation
 delivers only into the owner's own private conversation (never a Room, whose
 history a later member reads), pinned to the Agent and the model its card showed —
 chosen from what the owner's own conversation offers and launched as that
-conversation launches its turns (ADR 0036, 0037) — applied strictly: an
+conversation launches its turns (ADR 0034 §3) — applied strictly: an
 unavailable model stops it, and mail is released only to a Run on exactly the
 frozen runtime, Provider, launch-bound lease model and session options, for the
 request's own current launch; no proof of which model answered is required, and
 once the runtime explicitly reports a fallback (its adapter catalog's declared
 notice) the round reads and records nothing more and posts nothing, its owner
 getting one notice that what was handed out before cannot be taken back
-(ADR 0037), counted from the report's receipt and enforced at each release's, fact's
+(ADR 0034 §4), counted from the report's receipt and enforced at each release's, fact's
 and flag's commit boundary (a step that committed first stays; nothing sent is
 withdrawn); an automation confirmed under an
 earlier commitment (a ModelProvider isolated to its lease, or a runtime-native one
 gated on proof of the answering model) waits for a new card instead of being
 widened, and none of its queued or running rounds starts, reads, records or settles; the shared vendor-session safety
-of ADR 0036 §11–§16 still applies to every launch) and to the rule version in force
+in [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing) applies to every launch) and to the rule version in force
 (a new card ends the earlier version's Run, counting no attempt); its Run may make one write after reading
 the mail, `plugin.phd_application.mail_fact.apply`, admitted only for a message
 frozen for and released to it, an effect the owner allowed and no sensitive read
@@ -1155,7 +1186,10 @@ besides the owner's own mail of that Project, and never a person's decision,
 deletion or anything sent. Its ledger (`mail_fact.list`) is answered only to the
 owner or into their private conversation, and a Run that receives it (or the
 automation's `.list`) holds it as a sensitive read of the owner's mail, so its
-outward writes stay refused; only a new card resumes it. A conversation in which a
+outward writes stay refused; only a new card resumes it. General application
+history in detail and Overview excludes these effects and Applications writes
+from Runs with sensitive reads. Project-shared facts and ADR 0034
+notices retain their respective audience checks. A conversation in which a
 Run read sensitive **plugin** data carries it forward: later Runs inherit the
 taint, are owner-only and launch isolated or fail before launch. A direct chat
 that may read is admitted into its own Session's host container (thread,
@@ -1166,7 +1200,7 @@ own profile and cwd, with nothing shared writable, and resumes only the vendor
 session it was handed when that is still the thread's current pointer, bound
 to an isolated launch of its thread in the same profile; its context reset
 resets that Session's own thread, for its owner only
-([Sources → On-demand Agent reads](../modules/sources.md#on-demand-agent-reads-adr-0032-adr-0033-6)).
+([Sources → On-demand Agent reads](../modules/sources.md#on-demand-agent-reads)).
 
 ## 9. Credential, Provider, and Runtime Secrecy
 

@@ -149,6 +149,7 @@ export const ConversationExecutionRuntimeProfileSchema = z.object({
   agent_id: IdSchema,
   agent_name: z.string().trim().min(1),
   runtime_profile_id: IdSchema.nullable(),
+  profile_name: z.string().trim().min(1).optional(),
   runtime_key: z.string().trim().min(1),
   runtime_installation: z.string().trim().min(1).nullable(),
   execution_host_id: IdSchema.nullable(),

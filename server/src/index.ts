@@ -8,6 +8,7 @@
  */
 
 import { buildServer } from "./server.js";
+import { runShutdownSteps } from "./shutdown.js";
 import {
   collectConfigDiagnostics,
   ConfigError,
@@ -80,45 +81,64 @@ async function main(): Promise<void> {
   );
 
   let background: ReturnType<typeof startBackgroundServices> | null = null;
-  let providerProxy: Awaited<ReturnType<typeof startProviderProxyServer>> | null = null;
+  let proxyStartup: ReturnType<typeof startProviderProxyServer> | null = null;
+  let httpStartup: Promise<string> | null = null;
+  let acpRefresh: ReturnType<typeof startAcpAgentSpecRefresh> = null;
 
-  const shutdown = async (signal: string): Promise<void> => {
-    app.log.info(`[server] received ${signal}, shutting down`);
-    if (background) {
-      await background.worker?.stop();
-      await background.scheduler.stop();
-    }
-    if (providerProxy) {
-      await providerProxy.close();
-    }
-    await app.close();
-    if (config.databaseUrl) await closeDbPool(config.databaseUrl);
-    process.exit(0);
+  let shuttingDown = false;
+  const shutdown = async (reason: string, startupFailed = false): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    app.log.info(`[server] shutting down (${reason})`);
+    const exitCode = await runShutdownSteps([
+      { name: "ACP adapter refresh", run: () => acpRefresh?.stop() },
+      { name: "worker", run: () => background?.worker?.stop() },
+      { name: "scheduler", run: () => background?.scheduler.stop() },
+      { name: "provider proxy", run: async () => {
+        const proxy = await proxyStartup?.catch(() => null);
+        await proxy?.close();
+      } },
+      { name: "HTTP server", run: async () => {
+        await httpStartup?.catch(() => undefined);
+        await app.close();
+      } },
+      { name: "database pool", run: () => {
+        if (config.databaseUrl) return closeDbPool(config.databaseUrl);
+      } },
+    ], (step, error) => app.log.error(error, `[server] failed to stop ${step}`));
+    process.exit(startupFailed ? 1 : exitCode);
   };
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   try {
-    providerProxy = await startProviderProxyServer(config);
+    proxyStartup = startProviderProxyServer(config);
+    const providerProxy = await proxyStartup;
+    if (shuttingDown) return;
     app.log.info(`[server] provider proxy listening on ${providerProxy.baseUrl}`);
-    await app.listen({ host: config.host, port: config.port });
+    httpStartup = app.listen({ host: config.host, port: config.port });
+    await httpStartup;
   } catch (err) {
-    await providerProxy?.close();
     app.log.error(err, "[server] failed to start");
-    process.exit(1);
+    if (shuttingDown) return;
+    await shutdown("startup failure", true);
+    return;
   }
 
-  startAcpAgentSpecRefresh(config, { error: (message) => app.log.error(message) });
+  if (shuttingDown) return;
+  acpRefresh = startAcpAgentSpecRefresh(config, { error: (message) => app.log.error(message) });
   if (config.databaseUrl) {
     const db = getDbPool(config.databaseUrl);
     await new PgWorkspaceLocationRepository(db).refreshServerLocations(config.workspaceRoot).catch((err) => {
       app.log.error(err, "[workspace-locations] server Location refresh failed");
     });
+    if (shuttingDown) return;
     // The instance's own execution host registers itself: the daemon inside
     // `sandbox-runner` is waiting on this file and cannot come up without it.
     await publishBuiltinHostCredential(db, config, (message) => app.log.info(message)).catch((err) => {
       app.log.error(err, "[hosts] could not publish the built-in host credential");
     });
+    if (shuttingDown) return;
     void runBuiltInSeeds(db, {
       info: (msg) => app.log.info(msg),
       error: (err, msg) => app.log.error(err, msg),

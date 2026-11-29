@@ -7,7 +7,7 @@ import {
 } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
 import { useSpace } from '../../contexts/SpaceContext'
-import { dropStorageKey, scopedUserStorageKey } from '../../lib/sessionResidue'
+import { scopedUserStorageKey } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import type {
   InquiryThread, Project, ProjectOperation, ProjectResearchCheckpoint,
@@ -43,9 +43,17 @@ function researchWorkflowForThread(
   workflows: ProjectResearchWorkflow[],
   threadId: string,
 ): ProjectResearchWorkflow | null {
-  return workflows
-    .filter(workflow => workflow.status !== 'archived' && researchWorkflowThreadId(workflow) === threadId)
-    .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at))[0] ?? null
+  let latest: ProjectResearchWorkflow | null = null
+  let latestTime = -Infinity
+  for (const workflow of workflows) {
+    if (workflow.status === 'archived' || researchWorkflowThreadId(workflow) !== threadId) continue
+    const updatedAt = Date.parse(workflow.updated_at)
+    if (latest === null || updatedAt > latestTime) {
+      latest = workflow
+      latestTime = updatedAt
+    }
+  }
+  return latest
 }
 
 function upsertById<T extends { id: string }>(current: T[], next: T): T[] {
@@ -114,18 +122,12 @@ interface ProjectResearchController {
  * Research is an Area. Do not mount this hook on the Project Overview.
  * Overview is an aggregation layer over Areas and does not host one.
  */
-function legacyResearchWorkflowKey(projectId: string): string {
-  return `project:${projectId}:research-workflow`
-}
-
 function readStoredResearchWorkflowId(userId: string | undefined, projectId: string): string | null {
-  dropStorageKey(window.localStorage, legacyResearchWorkflowKey(projectId))
   if (!userId) return null
   try { return window.localStorage.getItem(scopedUserStorageKey('research-workflow', userId, projectId)) } catch { return null }
 }
 
 function writeStoredResearchWorkflowId(userId: string | undefined, projectId: string, workflowId: string): void {
-  dropStorageKey(window.localStorage, legacyResearchWorkflowKey(projectId))
   if (!userId) return
   try { window.localStorage.setItem(scopedUserStorageKey('research-workflow', userId, projectId), workflowId) } catch { /* private mode */ }
 }

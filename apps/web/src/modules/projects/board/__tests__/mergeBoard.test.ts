@@ -52,16 +52,21 @@ describe('folding a Board read into the one already drawn', () => {
     expect(next.cards[0]).toBe(drawn.cards[0])
     expect(next.cards[1]).not.toBe(drawn.cards[1])
     expect(next.cards[1]?.column_key).toBe('done')
+    expect(next.columns[0]).not.toBe(drawn.columns[0])
+    expect(next.columns.map(column => column.count)).toEqual([1, 1])
+    expect(mergeBoard(next, board([card('a', 'inbox'), card('b', 'done', '2026-09-08T01:00:00.000Z')]))).toBe(next)
   })
 
-  it('compares columns one at a time, and settles once the move is drawn', () => {
-    const drawn = board([card('a', 'inbox'), card('b', 'inbox')])
-    const moved = board([card('a', 'inbox'), card('b', 'done', '2026-09-08T01:00:00.000Z')])
-    const next = mergeBoard(drawn, moved)
-    expect(next.columns[0]).not.toBe(drawn.columns[0])
+  it('keeps unchanged column and Board metadata references', () => {
+    const drawn = board([card('a', 'inbox')])
+    const next = board([card('a', 'inbox')])
+    next.columns[0] = { ...next.columns[0]!, label: 'Renamed' }
+    const merged = mergeBoard(drawn, next)
 
-    const quiet = mergeBoard(next, board([card('a', 'inbox'), card('b', 'done', '2026-09-08T01:00:00.000Z')]))
-    expect(quiet).toBe(next)
+    expect(merged.columns[0]).toBe(next.columns[0])
+    expect(merged.columns[1]).toBe(drawn.columns[1])
+    expect(merged.project).toBe(drawn.project)
+    expect(merged.filters).toBe(drawn.filters)
   })
 
   it('notices a card that was added and one that was removed', () => {
@@ -73,6 +78,15 @@ describe('folding a Board read into the one already drawn', () => {
     const removed = mergeBoard(added, board([card('c', 'inbox')]))
     expect(removed.cards).toHaveLength(1)
     expect(removed.cards[0]).toBe(added.cards[1])
+  })
+
+  it('follows reordered cards while reusing their references', () => {
+    const drawn = board([card('a', 'inbox'), card('b', 'inbox')])
+    const merged = mergeBoard(drawn, board([card('b', 'inbox'), card('a', 'inbox')]))
+
+    expect(merged.cards).not.toBe(drawn.cards)
+    expect(merged.cards[0]).toBe(drawn.cards[1])
+    expect(merged.cards[1]).toBe(drawn.cards[0])
   })
 
   it('takes the read whole on the first paint', () => {

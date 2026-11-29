@@ -11,8 +11,13 @@ type CollectionRun=NonNullable<SourceGoalDetail['native_runs']>[number]
 /** Never subscribe using an inaccessible collection's private Run identifier. */
 export function activeCollectionRun(detail:SourceGoalDetail):CollectionRun|undefined{
  const visible=new Set<string>()
+ const bindingsById=new Map<string,SourceGoalDetail['bindings'][number]>()
+ for(const binding of detail.bindings){
+  if(!bindingsById.has(binding.id))bindingsById.set(binding.id,binding)
+ }
  for(const audit of detail.runs){
-  const binding=detail.bindings.find(b=>b.id===audit.binding_id)
+  if(typeof audit.binding_id!=='string')continue
+  const binding=bindingsById.get(audit.binding_id)
   if(!binding||'unavailable'in binding)continue
   const result=audit.result_json as {native_run_id?:unknown}|null
   if(typeof result?.native_run_id==='string')visible.add(result.native_run_id)
@@ -63,8 +68,12 @@ export function TopicCollectionProgress({run,spaceId,onReload}:{run:CollectionRu
   return()=>{controller.abort();clearTimeout(retry)}
  },[run.id,spaceId])
  useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),30000);return()=>clearInterval(timer)},[])
- const tools=turn?.parts.filter(p=>p.type==='tool_call')??[]
- const latestText=turn?.parts.filter(p=>p.type==='text'&&p.text.trim()).slice(-1)[0]
+ const tools:Extract<RunTurn['parts'][number],{type:'tool_call'}>[]=[]
+ let latestText:Extract<RunTurn['parts'][number],{type:'text'}>|undefined
+ for(const part of turn?.parts??[]){
+  if(part.type==='tool_call')tools.push(part)
+  else if(part.type==='text'&&part.text.trim())latestText=part
+ }
  const waiting=turn?.state==='blocked'||['waiting_for_review','waiting_for_dependency'].includes(run.status)
  const phase=turn?.state==='failed'?'failed':turn?.state==='done'||run.phase==='validating'?'saving':run.status==='cancelling'?'stopping':waiting?'waiting':run.status==='queued'&&!turn?.parts.length?'queued':'working'
  const quiet=phase==='working'&&lastActivity!==null&&now-lastActivity>=5*60_000

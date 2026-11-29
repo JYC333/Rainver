@@ -36,9 +36,10 @@ export async function offerEarlierHistoryExtension(
     }),
   );
   const history = objectValue(input.operationProgress).history;
-  const earliestCovered = [...coverage, optionalString(objectValue(history).from) ?? ""]
-    .filter((value) => value.length > 0)
-    .sort()[0];
+  const earliestCovered = coverage.reduce(
+    (earliest, from) => !earliest || from < earliest ? from : earliest,
+    optionalString(objectValue(history).from),
+  );
   if (!earliestCovered) return null;
   if (Date.parse(earliestCovered) <= Date.parse(ARXIV_HISTORY_FLOOR)) return null;
 

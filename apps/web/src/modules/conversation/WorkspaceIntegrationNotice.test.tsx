@@ -5,8 +5,6 @@ import type {RoomMessage} from '../../types/api'
 import {WorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
 import {ConversationScope} from './ConversationScope'
 import {runsApi} from '../../api/client'
-import {run} from '../agent_work/fixtures.test-support'
-import {workspaceChange} from '../runs/workspaceFixtures.test-support'
 import i18n from '../../i18n'
 
 vi.mock('../../api/client',()=>({runsApi:{get:vi.fn(),status:vi.fn()}}))
@@ -23,24 +21,12 @@ it('explains repair, verification, publication and the concrete next step withou
  expect(screen.getByRole('link',{name:'Run details'})).toHaveAttribute('href','/spaces/source/runs/origin')
  expect(runsApi.get).not.toHaveBeenCalled()
 })
-it('enriches an old generic notice from the same authorized attempt and reads its repair separately',async()=>{
- vi.mocked(runsApi.get).mockImplementation(async id=>id==='repair'?run({id:'repair',space_id:'source'}):run({id:'origin',space_id:'source',workspace_changes:[workspaceChange({integration_id:'integration',attempt_id:'attempt',integration_status:'verification_failed',candidate_commit:'c'.repeat(40),resolution_run_id:'repair',integration_detail:{error:'verification_unconfigured'}})]}))
- render(<MemoryRouter><ConversationScope spaceId="source"><WorkspaceIntegrationNotice message={message({run_id:'origin',integration_id:'integration',outcome:'verification_failed'})}/></ConversationScope></MemoryRouter>)
- expect(await screen.findByText(/No verification checks ran/)).toBeVisible()
- expect(await screen.findByText('The integration Agent Run finished successfully.')).toBeVisible()
- expect(runsApi.get).toHaveBeenCalledWith('origin',expect.objectContaining({spaceId:'source'}))
-})
-it('does not apply a newer attempt to an old notice',async()=>{
- vi.mocked(runsApi.get).mockResolvedValue(run({id:'origin',space_id:'source',workspace_changes:[workspaceChange({integration_id:'integration',attempt_id:'new-attempt',integration_status:'merged'})]}))
- render(<MemoryRouter><ConversationScope spaceId="source"><WorkspaceIntegrationNotice message={message({run_id:'origin',integration_id:'integration'})}/></ConversationScope></MemoryRouter>)
- expect(await screen.findByText(/newer integration attempt exists/)).toBeVisible()
- expect(screen.queryByText('Changes integrated into dev')).not.toBeInTheDocument()
-})
-it('reports an unavailable legacy read without claiming it succeeded',async()=>{
- vi.mocked(runsApi.get).mockRejectedValue(new Error('permission unavailable'))
+it('shows an unavailable result for invalid details without querying a Run or showing recovery actions',()=>{
  render(<MemoryRouter><WorkspaceIntegrationNotice message={message({run_id:'origin',integration_id:'integration'})}/></MemoryRouter>)
- expect(await screen.findByText(/result could not be read/)).toBeVisible()
- expect(screen.queryByText(/Candidate verification passed/)).not.toBeInTheDocument()
+ expect(screen.getByText('The recorded integration result is unavailable.')).toBeVisible()
+ expect(screen.queryByRole('link',{name:'Run details'})).not.toBeInTheDocument()
+ expect(screen.queryByRole('button')).not.toBeInTheDocument()
+ expect(runsApi.get).not.toHaveBeenCalled()
 })
 it('localizes an actual integration success and keeps its recorded verification count',async()=>{
  await i18n.changeLanguage('zh-CN')

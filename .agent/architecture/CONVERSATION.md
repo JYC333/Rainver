@@ -26,7 +26,9 @@ an additional current message; the immutable original trigger is unchanged.
 Current membership, message authority, Setup and execution-control checks still
 apply. Skill mounts/tool grants cannot expand on an already running process.
 Acknowledgement and outcome are recorded; unconfirmed input is never retried
-automatically. Ended turns refuse injection and ordinary Room FIFO stays intact.
+automatically. The composer clears the delivery notice when the server confirms
+receipt, including delivery on resume. Ended turns refuse injection and
+ordinary Room FIFO stays intact.
 The process-local channel shares cancellation's worker-affinity requirement.
 
 In a Room, ordinary Send uses this channel when
@@ -83,6 +85,81 @@ assistant message is 1:1 with its Run. `metadata_json.run_ids` is the separate
 Room fan-out case, written only onto the dispatching message — a person's
 message, or the system row a continuation writes — when one send addressed
 several Agents.
+
+## Voice drafts
+
+The instance administrator selects a provider and compatible model under
+Instance Settings → Voice transcription and enters its API key. The server
+registry publishes supported provider and model options and dispatches
+transcription to the selected adapter. Groq currently offers Whisper Large V3
+and Whisper Large V3 Turbo. Existing settings default to Groq and Whisper
+Large V3. A model change keeps the provider credential. Switching providers
+requires that provider's credential before enabling transcription. The instance starts with transcription disabled. Saving a key
+and enabling transcription makes the microphone available across Spaces in
+writable shared Web composers on supported secure browser origins. Reopen an
+already mounted conversation to refresh button availability. The server checks
+the instance switch before buffering audio and again before calling Groq.
+Per server process, one upload or transcription can be active per account and
+four across the instance. The rolling minute allows six attempts per account
+and sixteen across the instance. The server needs direct HTTPS access to Groq.
+
+The browser records WebM, Ogg, or MP4 audio and uploads it only when recording
+ends. Recordings stop after five minutes and uploads are capped at 10 MiB.
+The authenticated `GET /api/v1/conversation-inputs/voice` returns
+`{ available }`. The corresponding multipart `POST` accepts a single
+`file` and returns `{ text }`. The Groq adapter sends audio to its fixed
+transcription URL with the selected model and a 45-second timeout. Audio stays
+in memory during the request. While recording, the composer shows live
+microphone levels. Clicking the left half or reaching the five-minute limit
+ends recording and appends the final text to the editable draft, with focus
+restored to the editor. Escape cancels the active recording or transcription
+and keeps the conversation and its draft open.
+Clicking the right half (Send) or pressing Enter with focus on the recording
+area ends recording and, once the final text is
+available, submits it with the existing draft through the regular conversation
+send flow without inserting the transcript into the editor. The usual send
+permissions and attachment checks still apply. The default recording shortcut
+is Alt/Option+Shift+V. It works in the focused conversation and also without
+editor focus when only one conversation is visible. Dialogs, menus and unrelated
+text inputs keep their own keyboard handling.
+Settings → Keyboard shortcuts captures and tests a replacement from keyboard
+events in a focused dialog. Standalone modifiers fire on release only when
+pressed alone. Tab and Escape remain available for dialog navigation and
+cancellation. Bindings are scoped to the current account and browser and
+follow the browser's sign-out cleanup policy. On small touch screens,
+a separate control switches between the compact keyboard editor and a
+single-row hold-to-talk control. The editor is hidden in hold mode, retaining
+its draft for the switch back.
+Releasing a press sends after transcription; sliding up before release or a
+cancelled touch discards the recording.
+
+Instance administrators can enable light transcript cleanup and select a chat
+API provider and model they own in their personal Space, in Instance Settings
+→ Voice transcription. Saving the binding authorizes only this feature to
+spend the credential, through the provider's home Space. An active admin,
+personal Space ownership, enabled home grant, API key and model are checked
+again before sending. The requesting Space controls egress. Cleanup uses the
+versioned `system.voice.transcript_cleanup` prompt and the existing model
+credential authorization and metering path. Only the transcript and prompt
+are sent to the cleanup model, subject to the Space's external egress policy.
+Cleanup makes one attempt for at most 1,200 characters with a fixed
+four-second deadline. This is a user wait limit and a trial setting. Compare
+latency samples within the same configured model before tuning it. Longer input, unavailable models and
+implausibly short or long output, and JSON or fenced wrappers fall back to the raw transcript. The HTTP
+request returns one final draft fragment. Audio and draft content are never
+included in cleanup diagnostic logs. Caller cancellation and the cleanup
+deadline do not count against credential health. The built-in Prompt is
+registered by the normal startup seed. Until seeded, cleanup uses the raw
+transcript.
+
+Reuse / Dependency Check: reuse the conversation composer and account-scoped
+HTTP transport, the gateway's multipart parser, the admin instance settings
+operation, scoped settings store and credential encryption. The instance setting
+stores the provider selection, model and encrypted key. Admin responses
+expose the selection, supported options, enabled state and key presence.
+Only the transcription transport resolves plaintext. The cleanup stage reuses the Prompt Library and existing Provider task policy and completion APIs. Browser MediaRecorder
+and server Fetch/FormData cover this request. Adding a provider requires a
+server adapter and its model list, with no browser recording changes.
 
 ## Long message drafts
 
@@ -328,6 +405,131 @@ The server writes an SSE keepalive comment on every turn poll, even when no
 part or state changed, so long commands and approval waits do not leave the
 response idle. Comments do not change the turn cursor or create transcript parts.
 
+A dropped connection is not the turn ending: the Run keeps going on the server.
+Direct chat follows its turn with `followTurn` (`apps/web/src/api/conversation.ts`).
+It opens the stream again after a network failure, a 5xx, an ending before
+`done`/`failed` (including one while blocked) or a stream that closed without a
+frame. Each new connection starts from a fresh snapshot. The follow ends only
+on the server's settled state, a 4xx refusal or cancellation; no number of
+broken connections makes a turn failed, because a person shown a failure sends
+the turn again. The wait between connections doubles from one second to ten
+and starts over only when a connection brought news: a frame after its opening
+snapshot, an opening snapshot that differs from the previous one, or a
+connection that stayed open for fifteen seconds. An opening snapshot alone is
+not news, since every connection sends one. The browser coming back online
+ends a wait at once. After three connections in a row without news the panel
+says once that it is still retrying. The keyed turn command is never resent by
+the follow.
+
+Every reader of a turn stream (`readTurnStream`: the direct-chat follow, the
+Room surface, Source and Topic progress) stops at the first settled frame —
+an opening snapshot or a state change that says `done` or `failed` — and
+cancels the body. The server sends nothing after it, so a connection that
+breaks between that frame and the close still ends the turn as the server
+settled it, and the follow does not reconnect: a refusal on such a reconnect
+would otherwise show a finished turn as failed.
+
+How a turn ended and reading its saved reply are separate. Once the stream
+says `done`, `readTurnReply` reads the conversation's messages for the reply,
+again after a broken connection or a 5xx, and a few times while the row is
+absent. A refused read is a `TurnReplyRefusedError`: the turn stays finished
+with what was streamed, and the panel reports the refusal through
+`onReadError`. A send and a followed turn settle the same way and both carry
+the reply's cards, produced Artifacts and Gmail result.
+
+Reopening a direct conversation reads the newest Run of every person message
+that no reply names — its own Run or its latest retry, for up to the twenty
+newest such messages. A retry of an earlier failed turn is recorded on that
+earlier message, and a turn held on quota hands the conversation back, so the
+last message alone does not say whether something is still running. A turn
+the server reports as failed is shown on the person’s message through its Run
+controls, even if there is no persisted reply. Other turns are followed,
+and every followed turn holds the composer for itself until it settles. A Run
+is followed once per request lifetime. Retries use the same path.
+
+A send or a retry whose outcome the client did not learn — no answer, a 5xx,
+or `idempotency_in_progress` — keeps its idempotency key: sending the identical
+request again replays the recorded receipt instead of starting a second Run
+or, for a first message, a second conversation, and replaces what the earlier
+attempt left on screen. Any other answer is the server's refusal, which is
+kept against its key, so the next attempt uses a new one
+(`isCommandOutcomeUnknown`). A changed draft is a new submission. The direct
+panel keeps one key per unconfirmed submission, by request fingerprint (Space,
+Agent and the whole request, conversation included), so trying another draft
+in between keeps the first one's key; a key leaves when the server accepts or
+refuses its submission. The keys live as long as the panel, which is keyed by
+Space, Agent, destination and viewer. At most eight unconfirmed submissions are
+held: a ninth different one is not sent, and the person is asked to send one of
+them again or reload the conversation first. None is dropped to make room,
+since a dropped key would let its submission run a second time. A first
+message (no conversation yet) is stricter: it may have created a conversation
+the panel has not heard of, and another draft accepted meanwhile would move the
+panel into that draft's conversation, where the first message's fingerprint no
+longer matches its key and it would run again. While a first message is
+unconfirmed, the composer says so and only that identical request is sent,
+under its key. **Send first message again** reuses the captured request,
+including its attachment references and runtime selections. On acceptance,
+fields edited since the original send and new attachments stay in the draft
+that moves to the accepted conversation. The pending request lives in the panel
+until the server answers or the panel closes.
+
+Retry re-executes only a Run whose execution `failed`. A `succeeded` or
+`degraded` Run carried its instruction out, and what it did stays done, so it
+is never run again — also when its reply was not delivered and its turn reads
+`failed` (`chat_completed` failed, including a finalization completed as
+failed after its bounded attempts). `agent.chat.retry` and
+`room.message.retry` both refuse such a Run with
+`COMPLETED_TURN_NOT_RETRIED` (`turnReadModel.ts`); the web offers Retry only
+on a `failed` Run, and on a completed Run whose turn failed it says that the
+reply was not delivered and a new message continues the conversation. Only the
+newest Run of a direct message offers Retry, and `agent.chat.retry` refuses, under
+the conversation lock, a failed Run that a retry already replaced — whether
+that retry is running, succeeded or failed in turn. Room Retry redispatches
+the original message as a batch. Every current recipient must have execution
+status `failed`; replaced Runs and delegated children are excluded. A
+`succeeded` or `degraded` sibling blocks the batch with a 409. The web
+requires the originating message and all current recipient statuses before
+offering Retry.
+
+The Room surface keeps reconnecting through its poll, without a notice for an
+interruption. A broken stream leaves what was streamed on screen and marks it
+stale: the next poll streams a live Run again, and a Run that has settled is
+read back even though a turn is held for it. A succeeded Run whose turn still
+reads `working` with no reply on the page is not settled as finished; it is
+read again with the next polls (at most six) so a finalizer failure can still
+show. A 401/403/404 on one Run or its stream removes that Run and its live
+turn, including a blocked one, and the Run is not asked for again in that
+request lifetime: the messages still name it, but it gets no turn in the
+timeline. A read of the Run that was already out when it was refused does not
+bring it back. A settled Run that can be read while its turn is refused stays —
+it still places its Agent and its delegation group — but the turn is not read
+again and says that its work is withheld, as a summary-only Run's does;
+summary-only Runs are never streamed or read back as turns.
+
+A 401/403/404 on a read of the conversation's messages is a different thing:
+the conversation itself is no longer the viewer's to read. The surface drops
+everything it holds of it (messages, queued messages, Runs and turns,
+discussions, live deliveries and the cached page), ends its streams, disowns
+reads already in flight, stops polling and reports the refusal once through
+`onReadError`; its subscription line is not read again either. The Room page
+then drops the Room it holds, leaves the conversation and reads the Room again;
+only the newest such read reports, so a late refusal of a Room the person has
+left never shows on the Room they moved to, nor on another page once they leave
+the Rooms page. The Project sidecar immediately clears the Room name, members,
+Room list, conversations and selection. It forgets the remembered conversation
+and stops polling the old Room before reading the Project's Room again. One
+loss of access starts one reload even if several reads report it, and responses
+from the prior poll are discarded (`useRoomConversationRefresh` starts over
+on each reload). A 5xx on the first reload read leaves the old Room cleared
+and its polls stopped. A confirmed refusal of a chosen Room clears that Room
+choice and falls back to the mainline. An open navigator reads its Room list
+again. A refused mainline is the Project's own refusal: it is
+read once, reported, and the chosen Room is kept.
+`useRoomConversationRefresh` stops listing a Room it is refused and hands the
+refusal to the same handlers. A failed connection or a 5xx is never treated as
+a refusal: the sidecar keeps the chosen Room and reports the failure. Settled Runs are not read again on each poll, so a Run withdrawn
+after it settled leaves the screen with its conversation or the next reload.
+
 ## What each turn reads
 
 A Room turn's reading model is bound to the action that created it, never to a
@@ -393,8 +595,10 @@ outside the scrolling transcript, above the composer, so later specialist replie
 cannot push unfinished work out of view. It names queued, working, cancelling and
 blocked Agents using the existing Run/Turn facts; it adds no polling or execution
 state. Successful settled delegated reply bodies default to a native disclosure;
-failures, blocked/live turns, questions and action cards remain visible. Ordinary
-participant replies and discussion replies are not folded merely by author.
+failed or blocked/live turns and questions remain visible. A failed tool call
+without a Proposal stays inside the settled reply disclosure and does not split
+the batch. Other visible action cards still split it. Ordinary participant
+replies and discussion replies are not folded merely by author.
 `ConversationComposer` is the common input frame used by direct Agent
 chat, the Room page, and the Project sidecar; it owns runtime-control layout,
 focus treatment, and submission. Room injects its mention-capable editor while
@@ -489,8 +693,9 @@ failures still use the authoritative Run failure or actionable notice:
   while keeping the existing terminal turn state.
 
 Room, sidecar and direct conversation scrolling reuse `use-stick-to-bottom`
-through the shared Conversation components. Reading above the tail stops
-following; a return-to-bottom control resumes it. Opening process/tool/log
+through the shared Conversation components. Room, Project sidecar and the Room panel in Agent Work
+follow transcript resizes instantly while pinned to the newest message.
+Reading above the tail stops following; a return-to-bottom control resumes it. Opening process/tool/log
 disclosures pauses following so newly expanded content does not move past the
 reader.
 
@@ -503,7 +708,9 @@ do not replace Rainver's React surfaces or Run authority. No dependency added.
 Completed action previews attached to older or newer assistant messages are
 also hidden from the conversation. They are execution records without a
 decision to make; proposed and decided Proposal cards, and failed action cards,
-remain visible through the shared viewer filter used by Room and direct chat.
+remain accessible through the shared viewer filter used by Room and direct chat.
+A settled delegated reply in a Room puts failures without a Proposal inside
+its own disclosure.
 Nothing about a Run appears under the person's message. Run links are not part
 of the shared conversation rendering.
 
@@ -532,6 +739,12 @@ heartbeat, installation/login/ACP and workspace checks. A changed Profile defaul
 does not select a different Profile, and a runtime edit does not move the Host or
 Primary Workspace. Other configuration-only snapshots keep their existing rules.
 
+The draft Runtime environment lists one row per participating Agent. Repeated
+entries for the same profile ID appear once. Distinct profiles with the same
+runtime and installation stay selectable. The picker shows their saved profile
+names and CLI installation, with a default marker where applicable. Model
+selection is available in the Agents tab.
+
 The execution context records the Primary Workspace's Git branch, commit,
 and readiness as observed at initialization, for display and audit only. No
 send compares the current checkout to it: the vendor CLI works in the
@@ -552,9 +765,15 @@ way its finished reply is. When one message starts several serialized Runs,
 each Agent gets one named turn in the timeline: the first can work while later
 recipients say "Waiting for previous Agent" rather than three simultaneous
 "Working" labels. Stop, Retry and change controls stay with that Agent's turn
-or reply, never duplicated beneath the person's message. Names come from each
-Run's `agent_id` resolved against the roster. Failed turns can be retried with an idempotency key using
-the original persisted input and execution pin; the retry links new Run ids to
+or reply, never duplicated beneath the person's message. The Changes summary and
+workspace detail use the same saved integration phase. A finished Agent can
+leave a merge waiting for the target; the change stays live until publication
+settles and the server posts its result. Stop disappears for a
+Run once its turn is settled or its saved reply records a terminal status,
+even if the Run list is still catching up. Names come from each Run's
+`agent_id` resolved against the roster. A batch whose current recipients
+all failed can be retried with an idempotency key using the original persisted
+input and execution pin; the retry links new Run ids to
 the original user message rather than adding a duplicate message. The prior
 failed Agent reply remains as audit evidence but is marked `retry_superseded`
 and leaves the shared visible-transcript predicate, so Room history
@@ -658,8 +877,15 @@ Unrelated recipients and separate delegation groups keep their own positions;
 technical serialization parent pointers alone never form a delegation group.
 Missing Run relations remain ungrouped until loaded. Persisted message order
 is unchanged; each Run's own reply replaces its live row without duplication.
+The latest request's current work rows appear at the end of the transcript, so
+an older cancellation or reply arriving late cannot appear below them.
+Discussion work keeps its placement inside the discussion.
 A Run that has settled while its live turn is still `working` keeps its row
 until the chat finalizer publishes the reply.
+Consecutive settled delegated replies without actions or questions share a
+collapsed count row. Attached live rows and workspace summaries remain outside the collapsed group. Expanding it reveals the original
+per-Agent cards. Ordinary messages and discussion segment boundaries break
+the group.
 The delegated-by label follows Run identity rather than the display anchor.
 
 The first message page includes the Room's visible active Run IDs for the whole
@@ -673,10 +899,10 @@ hint is hidden. A Run of a discussion wave started by a hidden trigger, when
 nothing else places it, renders after that discussion's last loaded segment;
 a discussion with no loaded segment leaves it to the rule above (its group's
 anchor, else the transcript end). The client also refreshes
-known nonterminal Runs as they finish. Each authorized Run has its own Stop, so
-an older quota/dependency wait can be ended without stopping its replacement.
-Distinct active turns stay visible and repeated Agent names include creation
-time. A new message alone does not cancel earlier authorized work.
+known nonterminal Runs as they finish. The activity bar shows only the latest
+request, including its delegations, and at most one status per Agent. It hides
+when that request settles. Earlier work remains in the transcript and a new
+message alone does not cancel it. Activity controls still target their exact Run.
 
 A message sent while a turn is running is not refused: the composer sends it
 with `queue: true` (unless it has attachments), and a 202 shows it at the end
@@ -749,12 +975,29 @@ its route Space, and direct `ChatPanel` binds to `agent.space_id`.
 `ConversationScope` carries that source Space and the panel's abort signal through
 message paging, discussions/quota, Run reads/turn streams, backend catalogs,
 preflight, file/image input, knowledge retrieval and live Proposal decisions.
+Room history accepts one older-page request per current window. A replaced
+window discards the old page result, including when the latest page is short
+or no longer overlaps the previous latest page. Access refusals still apply to the same
+session and account lifetime. An overlapping older page keeps the
+version already shown. A latest-page refresh preserves a known beginning of
+history as long as that oldest message remains loaded. A transient failure leaves history intact
+and allows another attempt.
 `ConversationLink` resolves logical links in that source Space without changing
 URL active Space or the global API context. Existing callers without an explicit
 source keep the API's active-Space default.
 
-Changing an existing destination remounts the request lifetime and aborts its reads, streams
-and pending commands. Late message pages and accepted Proposal callbacks cannot
+Changing an existing destination remounts the request lifetime and aborts its
+reads and streams. A submitted Room or direct message waits for its durable
+command receipt independently of that panel. The shared draft hook consumes the
+accepted submission before message read-back or stream updates, including after
+navigation, and preserves newer edits. A reopened composer waits for a pending
+receipt before restoring the same destination's draft. An unconfirmed send is
+retained for recovery. A surface that only restored a draft does not save it
+again on debounce or close, so it cannot bring back text accepted from another
+surface for the same destination. The Room composer stops showing the send as
+pending at receipt time and allows drafting while it reads back the transcript.
+Source Goal setup resumes a recorded pending message
+from an explicit conversation action, leaving the composer for new text. Late message pages and accepted Proposal callbacks cannot
 update the previous destination's parent. Binding an uninitialized Room draft to its first Session preserves its typed
 text and picked references. Direct chat preserves its live stream
 when its own accepted send supplies a new Session id; selecting another Session,
@@ -791,13 +1034,11 @@ creation, verification status and target publication, with a concrete next step.
 Raw instructions, private repair output and Host diagnostics are excluded.
 
 `WorkspaceIntegrationNotice` renders that body at the ordinary system-message
-level, with localized copy and source-Space Run links. Historical generic notices
-can enrich the same integration attempt through the canonical authorized Run
-reader and existing `useRun`; newer attempts never overwrite the old outcome.
-Missing/denied reads stay explicit. No model-generated follow-up, nested chat,
-custom execution watcher, command route or implicit retry is introduced. Direct
-chat reuses `usePeriodicRefresh` for visible, idle Session reads and appends only
-new integration system messages, preserving streaming replies and message IDs.
+level, with localized copy and source-Space Run links. The recorded structured
+details supply the outcome and action targets. Missing or invalid details show
+an unavailable state with no action targets. Direct chat reuses
+`usePeriodicRefresh` for visible, idle Session reads and appends only new
+integration system messages, preserving streaming replies and message IDs.
 
 RoomMessageComposer and ConversationInputComposer both pass the source scope to
 session file search and Folder tree/location/snapshot reads. Search cancellation
@@ -888,7 +1129,8 @@ Workspace raster images open in the same preview dialog. Workspace migration
 fails explicitly rather than silently opening another checkout.
 Resolving a file reference does not open a loading dialog: workspace text
 navigates directly once authorized. Only returned preview content or a read
-error opens the dialog.
+error opens the dialog. The file title stays above the preview body while a long
+text file scrolls within the dialog.
 
 For a temporary image or text preview, the Agent copies the file into its
 Run's `RAINVER_OUTPUT_DIR` and uses
@@ -1023,8 +1265,8 @@ and `parent_unverified` otherwise; a parent Run's success is never read as
 adoption. A read-only turn with no batch and no recorded diff shows nothing; a
 failed workspace read or a missing diff upload is shown as unavailable, never as
 no changes. Approval, stop, resume, retry and quota controls stay with their Run
-and are never folded into this summary. A separate collapsed pending-work line
-lists unfinished batches of the conversation that no mounted summary is
+and are never folded into this summary. A separate collapsed pending-work line at the end of the transcript, after
+current Run content, lists unfinished batches of the conversation that no mounted summary is
 displaying (older pages, failed turns, retained generations, unadopted
 children). Each summary reports the batches it actually shows; one that is
 checking, failed to read a Run, or is not rendered claims none, so a blocked
@@ -1209,8 +1451,10 @@ Narrow installed iPhone PWAs share `core/useIPhonePwaViewport` geometry with the
 normal-page Shell: `100vh` normal flow at rest (the device-verified C probe),
 unzoomed visual height for keyboard-sized overlap, then C after dismissal. This
 keeps Room/sidecar/drawer sizing from restoring the shorter resting API height.
-The common composer frame marks its input so the iPhone PWA mode can apply an
-actual 16px focus size without changing Reader typography or desktop editors.
+Narrow conversation composers keep a stable 16px CSS font for the focus zoom
+guard and scale the editor, placeholder and reference backdrop together to the
+app's 14px visual size. The editor width compensates for the scale. Both focus
+states use the same geometry, and the page still allows user zoom.
 
 The Room drawer focuses its dialog container on open, preserving the Radix focus
 trap and close-focus restoration without automatically activating search/keyboard.
@@ -1226,7 +1470,9 @@ Space/person/role/Room/conversation/permission scope, cleared with session resid
 It reuses use-stick-to-bottom, restoring an explicit reading offset only away
 from the tail; desktop following is unchanged. Shared Room drafts opt into the
 existing epoch-guarded unmount flush so immediate close/switch does not lose the
-last debounced edit. No second conversation stays mounted for this purpose.
+last debounced edit. A Room send consumes its accepted draft before parent
+callbacks can close the composer. New edits and unsubmitted attachments are
+retained. No second conversation stays mounted for this purpose.
 
 Mobile Room navigation exposes whole-thread carry only for the selected existing
 conversation, using the same thread reference and audience as the desktop entry.
@@ -1278,9 +1524,10 @@ cached: Runs, live turns, queued messages and discussions hydrate from the
 authoritative page exactly as on a first visit, and the transcript opens at
 its latest message as before.
 
-A 401, 403 or 404 from either read drops the conversation's copy. If the full
-read is refused after the probe passed, the unconfirmed cached messages are
-removed from the screen. Known access changes (a supplied permission
+A 401, 403 or 404 from either read drops the conversation's copy and
+everything else the surface holds of the conversation, whether it was shown
+from the cache or from an earlier authoritative read (see "The turn stream").
+Known access changes (a supplied permission
 transition, removing a member, transferring ownership, archiving or unarchiving or
 deleting a conversation), logout, a 401 and another tab's logout
 (`registerInMemoryResidue`) drop entries. Each read carries a ticket of the
@@ -1297,7 +1544,18 @@ for older messages. Their time element exposes the original timestamp and a
 full local date and time.
 
 Open conversations refresh while visible and catch up on return to the foreground.
+Send, discussion, and queue receipts invalidate earlier list reads.
+A pending timer read can be retried after three intervals and is canceled after
+six intervals or when its polling subscription ends.
 Foreground and timer refreshes share a minimum interval of 2.5 seconds while
-a Run is active and 5 seconds otherwise. Transient network failures retry quietly.
-Three consecutive refresh failures
+a Run is active and 5 seconds otherwise. Failed connections and 5xx answers retry
+quietly. Three consecutive refresh failures
 show one localized notice, and a successful message read resets the count.
+
+The newest message page keeps the server's transcript order. An overlapping full
+page replaces the loaded window from its first shared message onward and keeps
+the older prefix. A short or disjoint page starts a fresh window. After Retry
+is accepted, the next successful latest-page read replaces the visible window
+even when a poll or stream refresh wins the race. Superseded failures leave the
+transcript, older messages that fill the page appear at their server positions,
+and responses to older-page requests from before Retry are dropped.

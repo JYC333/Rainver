@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import * as protocol from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
@@ -258,7 +259,7 @@ async function runOne(db: Queryable, config: ServerConfig, job: PendingRecipeJob
           result.itemsCreated + result.itemsUpdated,
           result.itemsCreated,
           result.itemsUpdated,
-          result.errors.length > 0 ? result.errors.join("; ").slice(0, 512) : null,
+          result.errors.length > 0 ? excerptHead(result.errors.join("; "), 512) : null,
         ],
       );
       if (result.status === "succeeded" && result.itemsCreated > 0) {
@@ -296,7 +297,7 @@ async function failJob(db: Queryable, job: PendingRecipeJobRow, message: string)
     `UPDATE extraction_jobs
         SET status = 'failed', completed_at = $2, error_code = $3, error_message = $4
       WHERE id = $1 AND status IN ('pending', 'running')`,
-    [job.id, new Date().toISOString(), message.slice(0, 64), message.slice(0, 512)],
+    [job.id, new Date().toISOString(), excerptHead(message, 64), excerptHead(message, 512)],
   );
 }
 

@@ -181,6 +181,7 @@ export class PgConversationBackendRepository {
          SELECT run.model_override_json->'acp_session_config' FROM runs run
           WHERE run.space_id = binding.space_id AND run.session_id = binding.session_id
             AND run.agent_id = binding.agent_id AND run.model_override_json ? 'acp_session_config'
+            AND run.model_override_json->'wechat_reply' IS DISTINCT FROM 'true'::jsonb
           ORDER BY run.created_at DESC, run.id DESC LIMIT 1
        )) AS config FROM session_conversation_backends binding
         WHERE binding.space_id = $1 AND binding.session_id = $2 AND binding.agent_id = $3`,
@@ -371,6 +372,7 @@ export class PgConversationBackendRepository {
     session_id: string;
     agent_id: string;
     requested?: { runtime_profile_id: string } | null;
+    usePinnedRuntime?: true;
   }): Promise<ResolvedConversationBackend> {
     const session = await this.db.query<{ project_id: string | null }>(
       `SELECT project_id FROM sessions WHERE space_id = $1 AND id = $2`,
@@ -386,7 +388,7 @@ export class PgConversationBackendRepository {
     if (participation.rowCount) throw new ConversationBackendError("Agent is not participating in this Conversation; explicitly add it in Conversation settings first",409);
 
     const initialized = await this.isInitialized(input.space_id, input.session_id);
-    if(initialized)await rebindConversationRuntime(this.db,{spaceId:input.space_id,userId:input.user_id,sessionId:input.session_id,agentId:input.agent_id,requestedProfileId:input.requested?.runtime_profile_id});
+    if(initialized && !input.usePinnedRuntime)await rebindConversationRuntime(this.db,{spaceId:input.space_id,userId:input.user_id,sessionId:input.session_id,agentId:input.agent_id,requestedProfileId:input.requested?.runtime_profile_id});
     // Once initialized, the Conversation-scoped binding is authoritative.
     // Never let a member's user-scoped Room binding shadow the pinned runtime.
     const existing = initialized
@@ -424,6 +426,31 @@ export class PgConversationBackendRepository {
         .find((candidate) => candidate.runtime_profile_id === existing.runtime_profile_id);
       return { ...existing, session_config_options: option?.session_config_options ?? [], prompt_capabilities: option?.prompt_capabilities ?? null };
     }
+    return this.selectBinding(input, projectId, existing);
+  }
+
+  /** The caller has admitted the owned WeChat Session and claimed its turn.
+   * Its connector selection supplies the backend for each turn.
+   */
+  async selectWechatPersonalBinding(input: {
+    space_id: string;
+    user_id: string;
+    session_id: string;
+    agent_id: string;
+    requested: { runtime_profile_id: string };
+  }) {
+    const previous = await this.findResolvedBinding(input.space_id, input.user_id, input.session_id, input.agent_id);
+    const backend = await this.selectBinding(input, null, null);
+    return { previous, backend };
+  }
+
+  private async selectBinding(input: {
+    space_id: string;
+    user_id: string;
+    session_id: string;
+    agent_id: string;
+    requested?: { runtime_profile_id: string } | null;
+  }, projectId: string | null, existing: ResolvedConversationBackend | null): Promise<ResolvedConversationBackend> {
     const options = await this.listOptions(
       input.space_id,
       input.user_id,
@@ -543,7 +570,7 @@ export class PgConversationBackendRepository {
     return row ? projectRuntimeProfileSnapshot(row) : null;
   }
 
-  private async findConversationResolvedBinding(
+  async findConversationResolvedBinding(
     spaceId: string,
     sessionId: string,
     agentId: string,

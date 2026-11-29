@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, RefreshCw, Undo2 } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
+import { useSpace } from '../../contexts/SpaceContext'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import type { ProjectWorkUpdate } from '../../types/api'
@@ -23,6 +25,14 @@ import { inProjectHref } from './taskHref'
  */
 export default function ProjectUpdatesPage() {
   const { projectId = '' } = useParams()
+  const { userId, activeSpaceId } = useSpace()
+  return <ProjectUpdates key={JSON.stringify([userId, activeSpaceId, projectId])} projectId={projectId} />
+}
+
+function ProjectUpdates({ projectId }: { projectId: string }) {
+  const version = useRef(0)
+  const paging = useRef(false)
+  const mounted = useRef(false)
   const [items, setItems] = useState<ProjectWorkUpdate[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -32,62 +42,90 @@ export default function ProjectUpdatesPage() {
   const [draft, setDraft] = useState('')
   const [posting, setPosting] = useState(false)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
-  const [undoing, setUndoing] = useState<string | null>(null)
-
-  const undo = useCallback(async (eventId: string) => {
-    setUndoing(eventId)
-    try {
-      await projectsApi.undoUpdate(projectId, eventId)
-      // Reload rather than patch: the reversal is its own update, and the
-      // reversed one now reads as undone.
-      await load()
-      toast.success('Undone')
-    } catch (error) {
-      toast.error(errMsg(error))
-    } finally {
-      setUndoing(null)
-    }
-    // `load` is declared below; the dependency is intentionally the stable id.
-  }, [projectId]) // eslint-disable-line react-hooks/exhaustive-deps
+  const [undoing, setUndoing] = useState(false)
+  const undoPending = useRef(false)
 
   const load = useCallback(async (nextCursor?: string) => {
+    if (!mounted.current || (nextCursor && paging.current)) return
+    const requestVersion = nextCursor ? version.current : ++version.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && requestVersion === version.current && epoch === sessionEpoch()
     if (!nextCursor) {
+      paging.current = false
+      setLoadingMore(false)
       setFailed(false)
       // Held until the retry answers. Do not flash the empty state. That would
       // read as a confident all-clear.
       setLoading(true)
     } else {
+      paging.current = true
       setLoadingMore(true)
     }
     try {
       const page = await projectsApi.updates(projectId, nextCursor ? { cursor: nextCursor } : {})
+      if (!isCurrent()) return
       setItems(current => (nextCursor ? [...current, ...page.items] : page.items))
       setCursor(page.next_cursor)
       setCanWrite(page.viewer_can_write)
     } catch (error) {
+      if (!isCurrent()) return
       // Only a failed first page leaves the state unknown. A failed "load
       // more" leaves what is already on screen true, so it stays.
       if (!nextCursor) setFailed(true)
       toast.error(errMsg(error))
     } finally {
-      setLoading(false)
-      setLoadingMore(false)
+      if (isCurrent()) {
+        paging.current = false
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [projectId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      version.current++
+    }
+  }, [load])
+
+  const undo = useCallback(async (eventId: string) => {
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch()
+    if (undoPending.current) return
+    undoPending.current = true
+    setUndoing(true)
+    try {
+      await projectsApi.undoUpdate(projectId, eventId)
+      if (!isCurrent()) return
+      // Reload rather than patch: the reversal is its own update, and the
+      // reversed one now reads as undone.
+      await load()
+      if (isCurrent()) toast.success('Undone')
+    } catch (error) {
+      if (isCurrent()) toast.error(errMsg(error))
+    } finally {
+      undoPending.current = false
+      if (isCurrent()) setUndoing(false)
+    }
+  }, [projectId, load])
 
   const post = useCallback(async () => {
     if (!draft.trim()) return
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch()
     setPosting(true)
     try {
       await projectsApi.postUpdate(projectId, { summary: draft.trim() })
-      setDraft('')
+      if (!isCurrent()) return
+      setDraft(current => current === draft ? '' : current)
       await load()
     } catch (error) {
-      toast.error(errMsg(error))
+      if (isCurrent()) toast.error(errMsg(error))
     } finally {
-      setPosting(false)
+      if (isCurrent()) setPosting(false)
     }
   }, [projectId, draft, load])
 
@@ -252,7 +290,7 @@ function UndoControl({
   update, busy, canWrite, onUndo,
 }: {
   update: Pick<UpdateRow, 'id' | 'undo'>
-  busy: string | null
+  busy: boolean
   canWrite: boolean
   onUndo: (eventId: string) => void | Promise<void>
 }) {
@@ -268,7 +306,7 @@ function UndoControl({
       size="sm"
       variant="ghost"
       className="h-6 px-2 text-[11px]"
-      disabled={busy === update.id}
+      disabled={busy}
       onClick={() => void onUndo(update.id)}
     >
       <Undo2 className="mr-1 size-3" />

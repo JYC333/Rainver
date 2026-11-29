@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, LogIn, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { hostsApi } from '../../api/client'
@@ -70,7 +70,9 @@ export default function HostExecutionTargetPicker({
   const { t } = useAppTranslation()
   const [targets, setTargets] = useState<HostExecutionTarget[]>([])
   const [adapterCatalog, setAdapterCatalog] = useState<HostRuntimeDefinitionOption[]>([])
-  const [loading, setLoading] = useState(Boolean(projectId))
+  // The target list is read on mount with or without a Project, so the first
+  // frame is already loading: nothing is "not available" or "not in your list" yet.
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [installing, setInstalling] = useState<string | null>(null)
   const [registerOpen, setRegisterOpen] = useState(false)
@@ -82,6 +84,24 @@ export default function HostExecutionTargetPicker({
   const [draftRuntimeKey, setDraftRuntimeKey] = useState(value?.runtime_key ?? '')
   const [draftMode, setDraftMode] = useState<'location' | 'managed'>(value?.workspace_mode ?? 'location')
   const [serverProvisioning, setServerProvisioning] = useState<HostRuntimeProvisioningStatus | null>(null)
+
+  // This mount's lifetime. A parent remounts the picker (a new `key`) whenever
+  // the value it edits is reseeded, so a request this mount started and that
+  // answers after it was replaced belongs to a target nobody edits any more.
+  // Its own unmount is the only reliable signal: a key or seed can recur
+  // (Profile A → B → A), and the new mount is not the one that asked.
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  // Within one mount, the person's own choices. Every Host, workspace mode,
+  // Location, runtime or installation choice starts a new generation, so an
+  // Install that answers (or whose reread answers) after any of them selects
+  // nothing: its Host, runtime and workspace are no longer what is chosen.
+  // A count, not a comparison of values: switching away and back to the
+  // original choice is still a newer choice than the one the Install saw.
+  const selectionGeneration = useRef(0)
 
   const reload = useCallback(async () => {
     setLoading(true)
@@ -189,6 +209,7 @@ export default function HostExecutionTargetPicker({
   }
 
   function selectHost(nextHostId: string) {
+    selectionGeneration.current += 1
     const nextTarget = targets.find(item => item.host_id === nextHostId)
     const nextLocation = managedOnly ? undefined
       : nextTarget?.locations.find(location => location.execution_ready) ?? nextTarget?.locations[0]
@@ -216,6 +237,7 @@ export default function HostExecutionTargetPicker({
   }
 
   function selectMode(nextMode: 'location' | 'managed') {
+    selectionGeneration.current += 1
     setDraftMode(nextMode)
     const nextLocationId = nextMode === 'managed' ? null : locations.find(location => location.execution_ready)?.id ?? locations[0]?.id ?? null
     setDraftLocationId(nextLocationId ?? '')
@@ -223,11 +245,13 @@ export default function HostExecutionTargetPicker({
   }
 
   function selectLocation(nextLocationId: string) {
+    selectionGeneration.current += 1
     setDraftLocationId(nextLocationId)
     if (selectedAdapter && installations[0]) emitSelection('location', nextLocationId, runtimeKey, value?.installation ?? installations[0].id)
   }
 
   function selectAdapter(nextRuntimeKey: string) {
+    selectionGeneration.current += 1
     setDraftRuntimeKey(nextRuntimeKey)
     onRuntimeChange?.(nextRuntimeKey)
     const nextAdapter = adapters.find(item => item.runtime_key === nextRuntimeKey)
@@ -238,6 +262,7 @@ export default function HostExecutionTargetPicker({
 
   function selectInstallation(nextInstallationId: string) {
     if (!hostId || !runtimeKey || !nextInstallationId) return
+    selectionGeneration.current += 1
     emitSelection(workspaceMode, workspaceMode === 'managed' ? null : locationId, runtimeKey, nextInstallationId)
   }
 
@@ -247,6 +272,7 @@ export default function HostExecutionTargetPicker({
     try {
       await hostsApi.registerWorkspace(hostId, { path: registerPath, project_id: projectId, name: registerName.trim() })
       toast.success('Directory registered on the host')
+      if (!mounted.current) return
       setRegisterOpen(false)
       setRegisterName('')
       await reload()
@@ -260,11 +286,18 @@ export default function HostExecutionTargetPicker({
   async function install() {
     if (!hostId || !runtimeKey) return
     setInstalling(runtimeKey)
+    const generation = selectionGeneration.current
     try {
       const result = await hostsApi.installRuntime(hostId, runtimeKey)
       if (!result.ok) throw new Error(result.error ?? 'Runtime installation failed')
-      await reload()
-      if (result.installation) emitSelection(workspaceMode, workspaceMode === 'managed' ? null : locationId, runtimeKey, result.installation)
+      // Installed on the Host either way; only a live mount rereads, and it
+      // selects the copy only while the person's choice is still the one this
+      // Install was for. A replaced mount, or a newer choice in this one, would
+      // otherwise have its Host, runtime, workspace and provider overwritten.
+      if (mounted.current) {
+        await reload()
+        if (mounted.current && selectionGeneration.current === generation && result.installation) emitSelection(workspaceMode, workspaceMode === 'managed' ? null : locationId, runtimeKey, result.installation)
+      }
       toast.success(`${selectedAdapter?.display_name ?? runtimeKey} installed`)
     } catch (caught) {
       toast.error(errMsg(caught))
@@ -280,9 +313,14 @@ export default function HostExecutionTargetPicker({
     // reason rather than as a choice whose selection resolves to nothing.
     ...(serverTarget
       ? []
-      : [{ value: 'server', label: 'Server Runtime · not available yet', disabled: true }]),
+      // While the list loads nothing is known to be unavailable yet.
+      : [{ value: 'server', label: loading ? 'Server Runtime' : 'Server Runtime · not available yet', disabled: true }]),
+    // A saved Host this viewer cannot list (another person's paired machine) is
+    // named generically: its id is not a label, and its status is not guessed.
+    // Only a list that loaded can say it is not there; while it loads or after
+    // it failed, the Host is just the saved one.
     ...(value?.host_id && !targets.some(item => item.host_id === value.host_id)
-      ? [{ value: value.host_id, label: `${value.host_id} · unavailable`, disabled: true }]
+      ? [{ value: value.host_id, label: t(loading || error ? 'management_ui.host_target.saved_host' : 'management_ui.host_target.unlisted_host'), disabled: true }]
       : []),
     ...targets.map(item => ({ value: item.host_id, label: `${item.host_name} · ${item.host_online === false ? 'offline' : 'online'}` })),
   ]
@@ -323,7 +361,7 @@ export default function HostExecutionTargetPicker({
       )}
       {error && (
         <div className="flex items-center justify-between gap-2 text-xs text-destructive">
-          <span>{error}</span>
+          <span className="min-w-0 break-words [overflow-wrap:anywhere]">{error}</span>
           <Button type="button" size="sm" variant="ghost" onClick={() => void reload()}><RefreshCw className="size-3.5" /></Button>
         </div>
       )}
@@ -389,9 +427,16 @@ export default function HostExecutionTargetPicker({
           {selectedAdapter && (installations.length > 0 || selectedInstallationUnreported) ? (
             <Select
               ariaLabel="Runtime installation"
-              value={value?.installation ?? installations[0]?.id ?? ''}
+              // Only the bound selection is shown as chosen. With none bound —
+              // an Install that answered after a newer choice lists its copy
+              // without selecting it — the first copy is not the selection, and
+              // showing it as one would let Save fail on a target that looks set.
+              value={value?.installation ?? ''}
               onChange={selectInstallation}
               options={[
+                ...(!value?.installation
+                  ? [{ value: '', label: t('management_ui.host_target.choose_installation'), disabled: true }]
+                  : []),
                 ...(selectedInstallationUnreported && value?.installation
                   ? [{ value: value.installation, label: `${value.installation} · not currently reported`, disabled: true }]
                   : []),

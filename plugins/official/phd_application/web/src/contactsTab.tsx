@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { blank, Field, k, Notice, today, touch, useOperations, type Ctx } from './viewKit';
+import { ContactHistory } from './contactHistory';
 import { LinkPicker } from './linkPicker';
-import { recordName, tabOf, type Application, type Contact, type ContactEvent, type Open } from './records';
+import { recordName, tabOf, type Application, type Contact, type Open } from './records';
 import { CONTACT_CHANNELS, CONTACT_DIRECTIONS, CONTACT_RESPONSES, CONTACT_ROLES } from '../../domain';
 
 /**
@@ -13,14 +14,15 @@ import { CONTACT_CHANNELS, CONTACT_DIRECTIONS, CONTACT_RESPONSES, CONTACT_ROLES 
  */
 export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | null; onOpen: Open }) {
   const canEdit = ctx.projectCanWrite !== false;
-  const { ui } = ctx, { Button, Input, Textarea, Select, Badge, t, formatDay } = ui;
+  const { ui } = ctx, { Button, Input, Textarea, Select, Badge, Tabs, TabsList, TabsTrigger, TabsContent, t, formatDay } = ui;
   const { query, command, reason } = useOperations(ctx);
   const [contacts, setContacts] = useState<Contact[] | null>(null), [failed, setFailed] = useState(false);
   const [applications, setApplications] = useState<Application[]>([]);
   const empty = { name: '', role: 'supervisor', email: '', affiliation: '', note: '', application_ids: [] as string[] };
   const [adding, setAdding] = useState(false), [form, setForm] = useState(empty);
   const [editing, setEditing] = useState<(typeof empty & { id: string }) | null>(null);
-  const [open, setOpen] = useState<string | null>(focus), [events, setEvents] = useState<ContactEvent[]>([]);
+  const [open, setOpen] = useState<string | null>(focus), [historyRevision, refreshHistory] = useState(0);
+  const [category, setCategory] = useState('supervisor');
   const [entry, setEntry] = useState({ occurred_on: today(), channel: 'email', direction: 'outbound', response: 'awaiting', summary: '', next_step: '' });
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
   const load = useCallback(async () => {
@@ -32,18 +34,15 @@ export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | 
       setContacts(list.items); setApplications(apps.items); setFailed(false);
     } catch { setFailed(true); }
   }, [query]);
-  const loadEvents = useCallback(async (contactId: string) => {
-    try { setEvents((await query<{ items: ContactEvent[] }>('contact.list_events', { contact_id: contactId })).items); } catch { setEvents([]); }
-  }, [query]);
   useEffect(() => { void load(); }, [load, ctx.projectRevision]);
   // Opened from an application: show that contact's history and bring it into view.
   const loaded = contacts !== null;
   useEffect(() => {
     if (!focus || !loaded) return;
     setOpen(focus);
+    if (contacts?.some(contact => contact.id === focus && contact.role !== 'supervisor')) setCategory('other');
     document.getElementById(`plugin-phd-application-contact-${focus}`)?.scrollIntoView({ block: 'nearest' });
   }, [focus, loaded]);
-  useEffect(() => { if (open) void loadEvents(open); }, [open, loadEvents, ctx.projectRevision]);
   const run = async (name: string, input: Record<string, unknown>) => {
     setBusy(true); setError(''); setNotice('');
     try { await command(name, input); setNotice(t(k('saved'))); await load(); return true; } catch (e) { setError(reason(e)); await load(); return false; } finally { setBusy(false); }
@@ -63,12 +62,20 @@ export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | 
     <Field label={t(k('contact_note'))}><Textarea value={value.note} onChange={e => set({ note: e.target.value })} /></Field>
   </>;
   const fields = (value: typeof empty) => ({ name: value.name.trim(), role: value.role, email: blank(value.email), affiliation: blank(value.affiliation), note: blank(value.note), application_ids: value.application_ids });
-  return <section className="space-y-3" aria-label={t(k('project_contacts'))}>
+  const visible = contacts?.filter(contact => (contact.role === 'supervisor') === (category === 'supervisor'));
+  const changeCategory = (target: string) => { setCategory(target); setOpen(null); setAdding(false); setEditing(null); };
+  return <section className="space-y-3"  aria-label={t(k('project_contacts'))}>
+    <Tabs value={category} onValueChange={changeCategory} className="space-y-3">
+      <TabsList aria-label={t(k('project_contacts'))} className="h-auto max-w-full flex-wrap justify-start">
+        <TabsTrigger value="supervisor" className={touch}>{t(k('supervisors'))}</TabsTrigger>
+        <TabsTrigger value="other" className={touch}>{t(k('other_contacts'))}</TabsTrigger>
+      </TabsList>
+    <TabsContent value={category} className="space-y-3">
     <p className="text-sm text-muted-foreground">{t(k('project_contacts_hint'))}</p>
     <Notice text={notice} /><Notice text={error} tone="alert" />
-    {failed ? <Notice text={t(k('load_failed'))} tone="alert" /> : contacts === null ? <p role="status" className="text-sm text-muted-foreground">{t(k('loading'))}</p>
-      : contacts.length === 0 ? <p className="text-sm text-muted-foreground">{t(k('no_contacts'))}</p>
-      : <ul className="space-y-2">{contacts.map(c => {
+    {failed ? <Notice text={t(k('load_failed'))} tone="alert" /> : visible === undefined ? <p role="status" className="text-sm text-muted-foreground">{t(k('loading'))}</p>
+      : visible.length === 0 ? <p className="text-sm text-muted-foreground">{t(k('no_contacts'))}</p>
+      : <ul className="space-y-2">{visible.map(c => {
         const locked = frozen(c.application_ids);
         return <li key={c.id} id={`plugin-phd-application-contact-${c.id}`} className="space-y-2 rounded-md border border-border p-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -87,13 +94,14 @@ export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | 
           {canEdit && editing?.id === c.id && <div className="space-y-3 border-t border-border pt-3">
             {details(editing, patch => setEditing(x => x && { ...x, ...patch }))}
             <div className="flex flex-wrap gap-2">
-              <Button className={touch} size="sm" disabled={busy || !editing.name.trim() || frozen(editing.application_ids)} onClick={async () => { if (await run('contact.update', { contact_id: c.id, ...fields(editing) })) setEditing(null); }}>{t(k('save'))}</Button>
+              <Button className={touch} size="sm" disabled={busy || !editing.name.trim() || frozen(editing.application_ids)} onClick={async () => { if (await run('contact.update', { contact_id: c.id, ...fields(editing) })) {
+                setEditing(null); setCategory(editing.role === 'supervisor' ? 'supervisor' : 'other');
+              } }}>{t(k('save'))}</Button>
               <Button className={touch} size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(null)}>{t(k('cancel'))}</Button>
             </div>
           </div>}
           {open === c.id && <div className="space-y-3 border-t border-border pt-3">
-            {events.length ? <ol className="space-y-2">{events.map(e => <li key={e.id} className="rounded-md bg-muted p-2 text-xs"><span className="font-medium">{formatDay(e.occurred_on)} · {t(k(`channel.${e.channel}`))} · {t(k(`direction.${e.direction}`))} · {t(k(`response.${e.response}`))}</span><span className="mt-1 block whitespace-pre-wrap break-words text-sm">{e.summary}</span>{e.next_step && <span className="mt-1 block text-muted-foreground">{t(k('next_step'))}: {e.next_step}</span>}</li>)}</ol>
-              : <p className="text-xs text-muted-foreground">{t(k('no_events'))}</p>}
+            <ContactHistory key={c.id} ctx={ctx} contactId={c.id} revision={historyRevision} />
             {canEdit && !locked && <>
               <p className="text-xs text-muted-foreground">{t(k('log_hint'))}</p>
               <div className="grid gap-3 md:grid-cols-4">
@@ -106,7 +114,7 @@ export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | 
               <Field label={t(k('next_step'))}><Input className={touch} value={entry.next_step} onChange={e => setEntry(v => ({ ...v, next_step: e.target.value }))} /></Field>
               <Button className={touch} size="sm" variant="outline" disabled={busy || !entry.summary.trim() || !entry.occurred_on} onClick={async () => {
                 if (await run('contact.log_event', { contact_id: c.id, occurred_on: entry.occurred_on, channel: entry.channel, direction: entry.direction, response: entry.response, summary: entry.summary.trim(), next_step: blank(entry.next_step) })) {
-                  setEntry(v => ({ ...v, summary: '', next_step: '' })); void loadEvents(c.id);
+                  setEntry(v => ({ ...v, summary: '', next_step: '' })); refreshHistory(value => value + 1);
                 }
               }}>{t(k('log_event'))}</Button>
             </>}
@@ -116,9 +124,11 @@ export function ContactsTab({ ctx, focus, onOpen }: { ctx: Ctx; focus: string | 
     {canEdit && (adding ? <div className="space-y-3 rounded-md border border-border p-3">
       {details(form, patch => setForm(f => ({ ...f, ...patch })))}
       <div className="flex flex-wrap gap-2">
-        <Button className={touch} size="sm" disabled={busy || !form.name.trim()} onClick={async () => { if (await run('contact.create', fields(form))) { setAdding(false); setForm(empty); } }}>{t(k('save'))}</Button>
+        <Button className={touch} size="sm" disabled={busy || !form.name.trim()} onClick={async () => { if (await run('contact.create', fields(form))) { setAdding(false); setForm(empty); setCategory(form.role === 'supervisor' ? 'supervisor' : 'other'); } }}>{t(k('save'))}</Button>
         <Button className={touch} size="sm" variant="ghost" onClick={() => setAdding(false)}>{t(k('cancel'))}</Button>
       </div>
-    </div> : <Button className={touch} size="sm" variant="outline" onClick={() => { setForm(empty); setAdding(true); }}>{t(k('add_contact'))}</Button>)}
+    </div> : <Button className={touch} size="sm" variant="outline" onClick={() => { setForm({ ...empty, role: category === 'supervisor' ? 'supervisor' : 'referee' }); setAdding(true); }}>{t(k('add_contact'))}</Button>)}
+    </TabsContent>
+    </Tabs>
   </section>;
 }

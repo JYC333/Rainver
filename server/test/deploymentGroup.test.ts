@@ -470,8 +470,7 @@ describe("deployment authority", () => {
     await service().heartbeat(beat());
     const terminal = stageEvent({ stage: "health", status: "succeeded", terminal: true }, "e-final");
 
-    // The first attempt has ended the job but not committed; the retry reads
-    // no event yet and then finds the job no longer running.
+    // The retry must wait for the first delivery before checking its event id.
     const firstAttempt = await db.pool.connect();
     try {
       await firstAttempt.query("BEGIN");
@@ -490,6 +489,31 @@ describe("deployment authority", () => {
       await firstAttempt.query("ROLLBACK").catch(() => undefined);
       firstAttempt.release();
     }
+  });
+
+  it("keeps stage reports idempotent through the internal HTTP route", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    const server = app;
+    const job = await service().createJob("update", ADMIN);
+    await service().heartbeat(beat());
+    const body = stageEvent({ stage: "health", status: "succeeded", terminal: true }, "e-http");
+    const submit = () => server.inject({
+      method: "POST",
+      url: `/internal/deployment/jobs/${job.id}/events`,
+      headers: internal,
+      payload: body,
+    });
+    const results = await Promise.all([submit(), submit()]);
+    for (const response of results) {
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        job: { id: job.id, status: "succeeded", current_stage: "health" },
+        events: [{ event_id: body.event_id, seq: 0, stage: "health", status: "succeeded" }],
+      });
+    }
+    const status = await service().status();
+    expect(status.active_job).toBeNull();
+    expect(status.last_job?.id).toBe(job.id);
   });
 
   it("names the failure with the end of the stage's own output", async (ctx) => {
@@ -681,8 +705,8 @@ describe("deployment authority", () => {
     expect((await db.pool.query(`SELECT id FROM deployment_jobs`)).rowCount).toBe(0);
   });
 
-  it("counts running Runs for the drain and defers unattended Runs while an update waits", async (ctx) => {
-    if (!db.available) return ctx.skip();
+  it("counts running and cancelling Runs for the drain and defers unattended Runs while an update waits", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
     const now = new Date().toISOString();
     // A separate owner: the admin row already exists from the auth fixture.
     const owner = randomUUID();
@@ -710,12 +734,18 @@ describe("deployment authority", () => {
     }
 
     const automationRun = await seedQueuedRun("automation");
+    const activeRun = randomUUID();
     await db.pool.query(
       `INSERT INTO runs (id, space_id, agent_id, agent_version_id, run_type, trigger_origin, status, mode, owner_user_id, visibility, created_at, updated_at, execution_kind, runtime_profile_id, runtime_profile_selection_source, runtime_key, runtime_profile_snapshot_json)
        VALUES ($1, $2, $3, $4, 'agent', 'manual', 'running', 'live', $5, 'space_shared', $6, $6, 'agent', (SELECT p.id FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE), 'default', (SELECT p.runtime_key FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE), (SELECT jsonb_build_object('id', p.id, 'runtime_key', p.runtime_key, 'backend_mode', p.backend_mode, 'model_provider_id', p.model_provider_id, 'model_name', p.model_name, 'runtime_config_json', p.runtime_config_json, 'runtime_policy_json', p.runtime_policy_json) FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE))`,
-      [randomUUID(), SPACE, AGENT, AGENT_VERSION, owner, now],
+      [activeRun, SPACE, AGENT, AGENT_VERSION, owner, now],
     );
-    expect(await service().drain()).toEqual({ running_runs: 1 });
+    const drain = () => app!.inject({ method: "GET", url: "/internal/deployment/drain", headers: internal });
+    expect((await drain()).json()).toEqual({ running_runs: 1 });
+    await db.pool.query("UPDATE runs SET status='cancelling' WHERE id=$1", [activeRun]);
+    expect((await drain()).json()).toEqual({ running_runs: 1 });
+    await db.pool.query("UPDATE runs SET status='cancelled' WHERE id=$1", [activeRun]);
+    expect((await drain()).json()).toEqual({ running_runs: 0 });
 
     const registry = new JobHandlerRegistry();
     registerAgentRunHandler(registry, config());

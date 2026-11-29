@@ -1,4 +1,6 @@
 import { describe, expect, it, beforeEach } from 'vitest'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { useConversationDraft } from './useConversationDraft'
 import {
   clearConversationDraft,
   draftFileSearchQuery,
@@ -18,6 +20,36 @@ describe('draftFileSearchQuery', () => {
 
 describe('conversation drafts', () => {
   beforeEach(() => sessionStorage.clear())
+
+  it('does not recreate accepted text when a second editor flushes the same restored draft', async () => {
+    const destination = 'room:room-1:session-1'
+    writeConversationDraft({ destination, text: 'The submitted message', input_parts: [] })
+    const options = { destination, initialValue: () => '', textOf: (text: string) => text,
+      withText: (_previous: string, text: string) => text, flushOnUnmount: true }
+    const previous = renderHook(() => useConversationDraft(options))
+    await waitFor(() => expect(previous.result.current.value).toBe('The submitted message'))
+    const active = renderHook(() => useConversationDraft(options))
+    await waitFor(() => expect(active.result.current.value).toBe('The submitted message'))
+    act(() => { active.result.current.beginSubmission(active.result.current.draftRef.current).accept() })
+    expect(readConversationDraft(destination)).toBeNull()
+
+    previous.unmount()
+    expect(readConversationDraft(destination)).toBeNull()
+  })
+
+  it('keeps a newer draft another editor saved while the receipt was pending', async () => {
+    const destination = 'room:room-1:session-1'
+    const options = { destination, initialValue: () => '', textOf: (text: string) => text,
+      withText: (_previous: string, text: string) => text, flushOnUnmount: true }
+    const oldEditor = renderHook(() => useConversationDraft(options))
+    act(() => oldEditor.result.current.setValue('Submitted message'))
+    const receipt = oldEditor.result.current.beginSubmission(oldEditor.result.current.draftRef.current)
+    writeConversationDraft({ destination, edit_id: 'new-editor', text: 'New unsent draft', input_parts: [] })
+    act(() => { receipt.accept() })
+    expect(oldEditor.result.current.value).toBe('')
+    oldEditor.unmount()
+    expect(readConversationDraft(destination)).toMatchObject({ edit_id: 'new-editor', text: 'New unsent draft' })
+  })
 
   it('round-trips a destination-scoped text and logical input draft', () => {
     writeConversationDraft({

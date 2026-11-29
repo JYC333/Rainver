@@ -33,7 +33,7 @@ import { enqueueTaskMerges } from "../hosts/taskMerges.js";
 const NON_EXECUTION_TASK_RUN_ROLES = ["planning", "review", "merge"] as const;
 
 /** Statuses that mean this Run is no longer advancing on its own. */
-export const SETTLED_RUN_STATUSES = [
+const SETTLED_RUN_STATUSES = [
   "succeeded",
   "degraded",
   "failed",
@@ -190,11 +190,8 @@ export function outcomeForRun(
  * Settle every Task linked to this Run, if nothing else is still running for
  * them.
  *
- * Runs inside the caller's transaction. A terminal transition cannot race a
- * new Run in behind the decision, because this writes the Task row and the
- * dispatch admission takes `SELECT … FOR UPDATE` on that same row — under
- * READ COMMITTED the two serialize. The invariant rests on the Task row.
- * Do not add a second lock for it.
+ * Project locks precede Task locks, as in dispatch admission. The Task
+ * lock serializes the settlement decision with new execution Run links.
  */
 export async function settleTasksForRun(
   db: Queryable,
@@ -211,20 +208,54 @@ async function settleTasksForRunIn(
   spaceId: string,
   runId: string,
 ): Promise<readonly string[]> {
+  const observed = await db.query<{ id: string; project_id: string | null }>(
+    `SELECT t.id, t.project_id FROM tasks t
+      WHERE t.space_id = $1 AND t.deleted_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM task_runs tr
+          JOIN runs r ON r.id = tr.run_id AND r.space_id = tr.space_id
+          WHERE tr.space_id = t.space_id AND tr.task_id = t.id AND tr.run_id = $2
+            AND tr.role <> ALL ($3::text[]) AND r.mode <> 'dry_run'
+        )`,
+    [spaceId, runId, NON_EXECUTION_TASK_RUN_ROLES],
+  );
+  if (observed.rows.length === 0) return [];
+
+  const projectByTask = new Map(observed.rows.map((task) => [task.id, task.project_id]));
+  const projectIds = [...new Set(observed.rows.flatMap(({ project_id }) => project_id ? [project_id] : []))];
+  if (projectIds.length > 0) {
+    // The event FK takes KEY SHARE on Project. Take that lock before any
+    // Task lock so it cannot deadlock with a Project writer admitting a Run.
+    // In-flight work can still settle after its Project is archived.
+    await db.query(
+      `SELECT id FROM projects WHERE space_id = $1 AND id = ANY($2::varchar[])
+        ORDER BY id FOR KEY SHARE`,
+      [spaceId, projectIds],
+    );
+  }
+
+  const locked = await db.query<{ id: string; project_id: string | null }>(
+    `SELECT id, project_id FROM tasks
+      WHERE space_id = $1 AND id = ANY($2::varchar[]) AND deleted_at IS NULL
+      ORDER BY id FOR UPDATE`,
+    [spaceId, [...projectByTask.keys()]],
+  );
+  if (locked.rows.some((task) => task.project_id !== projectByTask.get(task.id))) {
+    // Retry through finalization so the new Project is locked in order.
+    throw Object.assign(new Error("Task Project changed during Run settlement"), { code: "40001" });
+  }
+  if (locked.rows.length === 0) return [];
+
+  // Read the Run set in a separate statement. At READ COMMITTED, a statement
+  // waiting for a row lock retains its original snapshot for other tables.
+
   const candidates = await db.query<LatestRunRow>(
-    `WITH linked AS (
-       SELECT DISTINCT tr.task_id
-         FROM task_runs tr
-         JOIN runs r ON r.id = tr.run_id AND r.space_id = tr.space_id
-        WHERE tr.space_id = $1 AND tr.run_id = $2
-          AND tr.role <> ALL ($4::text[])
-          AND r.mode <> 'dry_run'
-     ), settleable AS (
+    `WITH settleable AS (
        -- Every execution Run of the Task has stopped advancing. A Run still
        -- queued, running, or recovering from a crash means the Task is not
        -- finished being worked on, whatever this particular Run did.
        SELECT l.task_id
-         FROM linked l
+         FROM unnest($2::varchar[]) AS l(task_id)
         WHERE NOT EXISTS (
           SELECT 1
             FROM task_runs tr
@@ -293,9 +324,8 @@ async function settleTasksForRunIn(
                 WHERE e.space_id = $1 AND e.subject_type = 'task' AND e.subject_id = t.id
                   AND e.event_kind = 'task.flow_changed'
                   AND e.data_json->>'to' = 'waiting_for_review'
-             ), '-infinity'::timestamptz)))
-      FOR UPDATE OF t`,
-    [spaceId, runId, SETTLED_RUN_STATUSES, NON_EXECUTION_TASK_RUN_ROLES],
+             ), '-infinity'::timestamptz)))`,
+    [spaceId, locked.rows.map(({ id }) => id), SETTLED_RUN_STATUSES, NON_EXECUTION_TASK_RUN_ROLES],
   );
 
   if (candidates.rows.length === 0) return [];
@@ -312,7 +342,7 @@ async function settleTasksForRunIn(
       missing,
     );
 
-    // The row is locked by the candidate query, so its status is the one the
+    // The row was locked before the candidate query, so its status is the one the
     // guards above saw. The event is written only once the row has moved:
     // an event for a change that did not happen would still commit.
     const updated = await db.query<{ id: string }>(

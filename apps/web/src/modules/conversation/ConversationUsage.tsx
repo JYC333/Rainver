@@ -46,28 +46,53 @@ function formatReset(value:string){
 
 export function ConversationUsage({quota,selectedAgents,agents,scope,userId,onRefresh}:{quota:RoomConversationQuota|null;selectedAgents:string[];agents:Array<{id:string;name:string}>;scope:RequestOptions;userId:string;onRefresh:()=>void}){
   const {t}=useAppTranslation()
-  const [open,setOpen]=useState(false),[mobile,setMobile]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('')
+  const [open,setOpen]=useState(false),[mobile,setMobile]=useState(false)
+  const [refreshes,setRefreshes]=useState<Record<string,{busy:boolean;error?:string}>>({})
   const pref=scopedUserStorageKey('quota-numbers',userId,scope.spaceId??'')
   const [numbers,setNumbers]=useState(()=>{try{return sessionStorage.getItem(pref)!=='false'}catch{return true}})
   useEffect(()=>{if(typeof window.matchMedia!=='function')return;const media=window.matchMedia('(max-width: 639px)');const change=()=>setMobile(media.matches);change();media.addEventListener('change',change);return()=>media.removeEventListener('change',change)},[])
   const accounts=useMemo(()=>usageAccounts(quota?.logins??[]),[quota])
-  const selected=accounts.filter(a=>!selectedAgents.length||selectedAgents.some(id=>a.agents.has(id)))
-  const other=accounts.filter(a=>!selected.includes(a))
-  const fullest=(a:typeof accounts[number])=>Math.max(-1,...[...a.windows.values()].map(w=>w.utilization??-1))
-  selected.sort((a,b)=>fullest(b)-fullest(a)||a.key.localeCompare(b.key))
-  other.sort((a,b)=>fullest(b)-fullest(a)||a.key.localeCompare(b.key))
+  const selected: typeof accounts = []
+  const other: typeof accounts = []
+  const peakUsage = new Map<string, number>()
+  for (const account of accounts) {
+    let peak = -1
+    for (const window of account.windows.values()) peak = Math.max(peak, window.utilization ?? -1)
+    peakUsage.set(account.key, peak)
+    if (!selectedAgents.length || selectedAgents.some(id => account.agents.has(id))) selected.push(account)
+    else other.push(account)
+  }
+  const compareAccounts = (a: typeof accounts[number], b: typeof accounts[number]) =>
+    peakUsage.get(b.key)! - peakUsage.get(a.key)! || a.key.localeCompare(b.key)
+  selected.sort(compareAccounts)
+  other.sort(compareAccounts)
   // With no shared account meter, name one native allowance explicitly; never invent an overall total.
-  const primary=selected.flatMap(a=>{
-    const windows=[...a.windows.values()]
-    const account=windows.filter(w=>w.group==='account')
-    return (account.length?account:windows.filter(w=>w.group==='native')).filter(w=>w.utilization!==null)
-  }).sort((a,b)=>(b.utilization??-1)-(a.utilization??-1)||a.id.localeCompare(b.id))[0]
+  let primary: Window | undefined
+  for (const account of selected) {
+    const group = [...account.windows.values()].some(window => window.group === 'account') ? 'account' : 'native'
+    for (const window of account.windows.values()) {
+      if (window.group !== group || window.utilization === null) continue
+      if (!primary || (window.utilization - (primary.utilization ?? -1) || primary.id.localeCompare(window.id)) > 0) {
+        primary = window
+      }
+    }
+  }
   const value=primary?.utilization??null
   const summary=value===null?t('conversation_ui.usage.unknown'):`${primary?.group==='native'?`${primary.label}: `:''}${t('conversation_ui.usage.used',{pct:Math.round(value)})}`
   const trigger=<Button type="button" variant="ghost" size="sm" aria-label={`${t('conversation_ui.usage.title')}: ${summary}`} title={summary}><UsageRing value={value}/>{numbers&&<span className="tabular-nums">{value===null?'—':`${Math.round(value)}%`}</span>}</Button>
   const windowLabel=(window:Window)=>{
     const kind=window.id==='five_hour'?'session':window.id==='seven_day'?'week':window.id
     return kind==='session'||kind==='week'?t(`conversation_ui.usage.${kind}`):window.label
+  }
+  async function refreshAccount(key:string,target:NonNullable<Login['refresh_target']>){
+    setRefreshes(previous=>({...previous,[key]:{busy:true}}))
+    try{
+      const result=await hostsApi.refreshUsage(target.host_id,target.runtime_key,target.installation,undefined,scope)
+      onRefresh()
+      setRefreshes(previous=>({...previous,[key]:{busy:false,error:result.quota?.error??undefined}}))
+    }catch(error){
+      setRefreshes(previous=>({...previous,[key]:{busy:false,error:errMsg(error)}}))
+    }
   }
   const row=(a:typeof accounts[number])=><section key={a.key} className="space-y-2 rounded-md border border-border p-3">
     <p className="break-words text-sm font-medium">{a.label}</p>
@@ -83,13 +108,13 @@ export function ConversationUsage({quota,selectedAgents,agents,scope,userId,onRe
       const warning=windows.some(w=>w.utilization!==null&&w.utilization>=(quota?.warn_pct??70))
       return group==='third_party'||group==='other'?<details key={group}><summary className="cursor-pointer text-xs">{t(`conversation_ui.usage.${group==='other'?'other_windows':group}`)} ({windows.length}){warning&&<span className="ml-2 text-warning">{t('conversation_ui.usage.attention')}</span>}</summary>{meters}</details>:<div key={group}>{group==='native'&&<><p className="text-xs font-medium">{t('conversation_ui.usage.native')}</p><p className="text-xs text-muted-foreground">{t('conversation_ui.usage.independent')}</p></>}{meters}</div>
     })}{!a.windows.size&&<p className="text-xs text-muted-foreground">{t('conversation_ui.usage.unknown')}</p>}</div>
-    {a.target&&<Button size="sm" variant="outline" disabled={busy} onClick={async()=>{setBusy(true);setError('');try{await hostsApi.refreshUsage(a.target!.host_id,a.target!.runtime_key,a.target!.installation,undefined,scope);onRefresh()}catch(e){setError(errMsg(e))}finally{setBusy(false)}}}>{busy?t('conversation_ui.usage.refreshing'):t('conversation_ui.usage.refresh')}</Button>}
+    {refreshes[a.key]?.error&&<p role="alert" className="text-xs text-destructive">{refreshes[a.key].error}</p>}
+    {a.target&&<Button size="sm" variant="outline" disabled={refreshes[a.key]?.busy} onClick={()=>void refreshAccount(a.key,a.target!)}>{refreshes[a.key]?.busy?t('conversation_ui.usage.refreshing'):t('conversation_ui.usage.refresh')}</Button>}
   </section>
   const content=<div className="space-y-3">
     <p className="text-xs text-muted-foreground">{t('conversation_ui.usage.hint')}</p>
     {/* An action label names what the click does, so it carries no aria-pressed: a pressed "Hide…" would read as the opposite state. */}
     <Button type="button" size="sm" variant="outline" onClick={()=>{setNumbers(!numbers);try{sessionStorage.setItem(pref,String(!numbers))}catch{}}}>{t(numbers?'conversation_ui.usage.hide_numbers':'conversation_ui.usage.show_numbers')}</Button>
-    {error&&<p role="alert" className="text-xs text-destructive">{error}</p>}
     <div className="max-h-[50dvh] space-y-2 overflow-y-auto overscroll-contain">{selected.length?selected.map(row):<p className="text-sm text-muted-foreground">{t('conversation_ui.usage.empty')}</p>}
       {other.map(row)}
     </div>

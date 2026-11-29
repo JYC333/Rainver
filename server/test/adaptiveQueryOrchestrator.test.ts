@@ -341,23 +341,37 @@ describe("AdaptiveQueryOrchestrator", () => {
       expect(retriedAttempt).toBeTruthy();
     });
 
-    it("restarts a selected plan from the attempt that was selected, not from a later step that failed its preview", async () => {
+    it.each([true, false])("prefers the selected attempt, then the latest observed attempt (selected: %s)", async (hasSelection) => {
       const store = new FakeStore(["arxiv"]);
       store.seedSelected("arxiv");
       const plan = store.provider_plans()[0]!;
       const selected = plan.attempts[0]!;
-      // A broaden step tried after the selection, never observed: the plan
-      // kept the selected attempt and this one carries only its error.
+      if (!hasSelection) {
+        plan.status = "unavailable";
+        plan.selected_attempt_id = null;
+      }
       plan.attempts.push({
         ...selected,
-        id: "later-broaden",
+        id: "later-observed",
         sequence: 2,
-        direction: "broaden",
+        direction: "narrow",
         semantic_query: { ...selected.semantic_query, qualifiers: [] },
+        observation: observation(25),
+        score: null,
+        decision: null,
+        error_class: null,
+      });
+
+      const latestObserved = plan.attempts[1]!;
+      plan.attempts.push({
+        ...selected,
+        id: "unobserved-tail",
+        sequence: 3,
+        semantic_query: { ...selected.semantic_query, expansions: [] },
         observation: null,
         score: null,
         decision: null,
-        error_class: "timeout",
+        error_class: null,
       });
 
       const orchestrator = new AdaptiveQueryOrchestrator({} as Queryable, {} as ServerConfig, {
@@ -372,7 +386,7 @@ describe("AdaptiveQueryOrchestrator", () => {
       });
 
       const retried = store.attempts.find((attempt) => attempt.providerPlanId === plan.id && attempt.round === 1);
-      expect(retried?.semanticQuery).toEqual(selected.semantic_query);
+      expect(retried?.semanticQuery).toEqual((hasSelection ? selected : latestObserved).semantic_query);
     });
 
     it("continues a retried plan's attempts in a new round instead of colliding with round 0's sequence", async () => {
@@ -592,7 +606,7 @@ class FakeStore {
     return { nextRound: priorRounds.length > 0 ? Math.max(...priorRounds) + 1 : 0 };
   }
   async finalizeStrategy() { this.finalized = true; this.strategy.status = "selected"; return "selected" as const; }
-  async getStrategy() { return this.strategy; }
+  async getStrategy() { return structuredClone(this.strategy); }
 }
 
 function input(providers: ResearchProviderKey[]) {

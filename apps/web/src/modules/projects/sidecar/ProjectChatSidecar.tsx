@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { CONVERSATION_MAX_FILE_SNAPSHOT_BYTES } from '@rainver/protocol'
 import { projectsApi, roomsApi } from '../../../api/client'
 import { errMsg } from '../../../lib/utils'
+import { isConversationAccessRefusal } from '../../../lib/conversationPageCache'
 import { useAppTranslation } from '../../../i18n'
 import { SpaceLink as Link } from '../../../core/spaceNav'
 import type { ConversationExecutionSummary, ProjectOverview, ProjectRoomSummary, Room, RoomConversation as RoomConversationRecord } from '../../../types/api'
@@ -206,14 +207,16 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
   const [reloadToken, setReloadToken] = useState(0)
   const [navigatorTab, setNavigatorTab] = useState<SidecarTab>('conversations')
   const [rooms, setRooms] = useState<ProjectRoomSummary[] | null>(null)
+  // Bumped when a refusal drops the Room list, so an open navigator reads it again.
+  const [roomsRevision, setRoomsRevision] = useState(0)
   const [roomsFailure, setRoomsFailure] = useState<string | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [conversations, setConversations] = useState<RoomConversationRecord[]>([])
   const unreadConversations = useUnreadConversations(spaceId, projectId, open && !onRoomsArea)
-  useRoomConversationRefresh(open && !onRoomsArea ? room?.id ?? null : null, setConversations, requestScope)
   const [sessionId, setSessionId] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [ProjectSidecarConversation, setConversationComponent] = useState<SidecarConversation | null>(() => loadedConversation)
+  const [recipient, setRecipient] = useState<{ projectId: string; roomId: string; agentId: string } | null>(null)
   const [executionReady, setExecutionReady] = useState(false)
   const [executionSummary, setExecutionSummary] = useState<ConversationExecutionSummary | null>(null)
   const { selectedFolderId, setConversationFolderIds, currentFileAttachment } = useProjectFolderConversation()
@@ -249,6 +252,7 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
       const detail = (event as CustomEvent<ProjectChatOpenDetail>).detail
       if (!detail || detail.projectId !== projectId) return
       pendingConversation.current = detail.conversationId ?? null
+      setRecipient(detail.recipientAgentId ? { projectId, roomId: detail.roomId, agentId: detail.recipientAgentId } : null)
       writeStored(roomKey, detail.roomId)
       setChosenRoomId(detail.roomId)
       setReloadToken(value => value + 1)
@@ -271,12 +275,44 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
       if (active) setRoomsFailure(errMsg(error))
     })
     return () => { active = false }
-  }, [projectId, requestScope, open, onRoomsArea, navigatorOpen])
+  }, [projectId, requestScope, open, onRoomsArea, navigatorOpen, roomsRevision])
   useEffect(() => { if (!mobile) writeStored(openKey, String(desktopOpen)) }, [openKey, desktopOpen, mobile])
 
+  /**
+   * Set by a refusal until the reload it started has settled. Meanwhile a list
+   * the poll asked for under the lost access is not shown, and a second report
+   * of the same loss (the conversation and the list poll both see it) starts no
+   * second reload.
+   */
+  const refusalReload = useRef(false)
   useEffect(() => {
     if (!projectId || !open || onRoomsArea) return
     let active = true
+    /** A refused chosen Room hands the panel to the mainline: the next read is that one's. */
+    let superseded = false
+    /**
+     * The Room shown here was refused. Nothing read under the earlier access
+     * stays: its name, members, the Room list and the conversations go, and
+     * without a Room the list poll stops — also when the read that follows
+     * fails for another reason.
+     */
+    const dropRefusedRoom = () => {
+      setRoom(null)
+      setRoomOtherMembers([])
+      // A refusal's reload already dropped the Room list and asked for it again.
+      if (!refusalReload.current) {
+        setRooms(null)
+        setRoomsRevision(value => value + 1)
+      }
+      setConversations([])
+      setSessionId('')
+    }
+    const leaveChosenRoom = () => {
+      dropRefusedRoom()
+      writeStored(roomKey, '')
+      setChosenRoomId(null)
+      superseded = true
+    }
     loadConversation().then(component => { if (active) setConversationComponent(() => component) }, error => {
       if (!active) return
       setFailure(errMsg(error))
@@ -286,9 +322,15 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     setExecutionReady(false)
     setExecutionSummary(null)
     void (async () => {
+      let projectRefused = false
       try {
         setFailure(null)
-        const mainline = await projectsApi.mainlineRoom(projectId, requestScope)
+        const mainline = await projectsApi.mainlineRoom(projectId, requestScope).catch(error => {
+          // The Project's own Room refused: the Project, not a chosen Room, is
+          // out of reach, so the choice is kept and nothing is read again.
+          if (isConversationAccessRefusal(error)) projectRefused = true
+          throw error
+        })
         if (!active) return
         // Opening the Project enrols the viewer in its mainline if they were
         // not yet; the server does that, so a member who joined the Project
@@ -297,15 +339,25 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
         let otherMembers: string[] = []
         if (chosenRoomId && chosenRoomId !== mainline.room.id) {
           // A chosen Room is read as the viewer; one they left, or that was
-          // archived, falls back to the mainline rather than failing.
-          const detail = await roomsApi.get(chosenRoomId, requestScope).catch(() => null)
+          // archived, falls back to the mainline rather than failing. Only a
+          // refusal says that. A failed connection or a 5xx says nothing about
+          // the Room, so the choice is kept and the failure is reported:
+          // falling back would forget the Room, and show the mainline to
+          // somebody about to write into the one they chose.
+          const detail = await roomsApi.get(chosenRoomId, requestScope).catch(error => {
+            if (isConversationAccessRefusal(error)) return null
+            throw error
+          })
           if (!active) return
-          if (detail && detail.room.project_id === projectId) {
-            current = detail.room
-            otherMembers = detail.other_member_names ?? []
-          } else {
-            writeStored(roomKey, '')
+          if (!detail || detail.room.project_id !== projectId) {
+            // Forgotten here as well as in storage: a reload that still named
+            // it would ask for it again, and a failed connection on that read
+            // would take the mainline away from the panel.
+            leaveChosenRoom()
+            return
           }
+          current = detail.room
+          otherMembers = detail.other_member_names ?? []
         }
         setRoom(current)
         setRoomOtherMembers(otherMembers)
@@ -324,6 +376,13 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
         setSessionId(chosen?.id ?? '')
       } catch (error) {
         if (!active) return
+        if (isConversationAccessRefusal(error)) {
+          // The Room itself is refused, not one conversation in it. A refused
+          // chosen Room hands the panel to the mainline; a refused mainline
+          // is the failure itself.
+          dropRefusedRoom()
+          if (chosenRoomId && !projectRefused) { leaveChosenRoom(); return }
+        }
         // Distinguished from "no conversation yet": the mainline read can now
         // fail outright (a Project without one is a broken invariant the
         // server reports as 500), and rendering that as an empty state with a
@@ -331,11 +390,47 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
         setFailure(errMsg(error))
         toast.error(errMsg(error))
       } finally {
-        if (active) setLoading(false)
+        if (active && !superseded) {
+          refusalReload.current = false
+          setLoading(false)
+        }
       }
     })()
     return () => { active = false }
   }, [projectId, requestScope, open, onRoomsArea, chosenRoomId, roomKey, reloadToken])
+
+  /**
+   * The Room shown here, or the conversation open in it, was refused to this
+   * viewer (401/403/404) after the panel had read it. The panel drops the
+   * list and the selection it holds, forgets the remembered conversation, and
+   * reads the Project's Room again — which settles on a conversation the
+   * viewer can still read, the mainline, or the failure itself.
+   *
+   * Which of the two was refused is not known yet, so nothing read under the
+   * earlier access stays on screen until that read says: the Room's name,
+   * members and Room list go too, which stops the list poll of the old Room —
+   * also when the read fails for another reason (a 5xx). The chosen Room is
+   * kept: only a refusal of the Room itself forgets it.
+   */
+  const conversationUnreadable = useCallback((error: unknown) => {
+    if (!isConversationAccessRefusal(error) || refusalReload.current) return
+    refusalReload.current = true
+    if (room) writeStored(conversationKey(room.id), '')
+    setRoom(null)
+    setRoomOtherMembers([])
+    setRooms(null)
+    setRoomsRevision(value => value + 1)
+    setConversations([])
+    setSessionId('')
+    setExecutionReady(false)
+    setExecutionSummary(null)
+    setReloadToken(token => token + 1)
+  }, [room])
+  const refreshConversations = useCallback((items: RoomConversationRecord[]) => {
+    if (!refusalReload.current) setConversations(items)
+  }, [])
+  // Restarted by every reload, which disowns a list read already out.
+  useRoomConversationRefresh(open && !onRoomsArea ? room?.id ?? null : null, refreshConversations, requestScope, conversationUnreadable, reloadToken)
 
   const selectConversation = useCallback((id: string) => {
     setExecutionReady(false)
@@ -562,6 +657,8 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
               projectId={projectId}
               roomId={room.id}
               sessionId={sessionId}
+              recipientAgentId={recipient?.projectId === projectId && recipient.roomId === room.id ? recipient.agentId : undefined}
+              onClearRecipient={() => setRecipient(null)}
               conversations={conversations}
               executionReady={executionReady}
               executionSummary={executionSummary}
@@ -584,6 +681,7 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
               onNewConversation={startThread}
               onReadyChange={setExecutionReady}
               onSummaryChange={setExecutionSummary}
+              onReadError={conversationUnreadable}
               onConversationUpdated={conversation => {
                 // Keep the selected Conversation's server metadata current
                 // after a send or an explicit setup action.

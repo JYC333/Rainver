@@ -6,7 +6,7 @@ import type {Artifact,Run} from '../../types/api'
 import {Button} from '../../components/ui/button'
 import {useAppTranslation} from '../../i18n'
 import {ConversationLink as Link,useConversationScope} from './ConversationScope'
-import {WorkspaceChangeList,type WorkspaceChangeEntryView} from '../runs/WorkspaceChangeList'
+import {WorkspaceChangeList,workspaceIntegrationProgressKey,type WorkspaceChangeEntryView} from '../runs/WorkspaceChangeList'
 import {useRunWorkspaceChanges} from '../runs/useRunWorkspaceChanges'
 
 const DIFF_ATTEMPTS=5,DIFF_DELAY_MS=700
@@ -47,8 +47,9 @@ type Tone='attention'|'progress'|'neutral'
 /** One status phrase per batch, ordered by how much it needs a person. */
 function changeStatus(c:WorkspaceChangeView,runActive:boolean):{key:string;rank:number;tone:Tone;target?:string}|null{
  // Live batch and Run facts before the recorded retention reading (see workspaceChangeLabelKey).
- if(c.state==='blocked'||c.cleanup_state==='blocked'||c.retention?.state==='blocked')return {key:'attention',rank:0,tone:'attention'}
- if(['ready','integrating'].includes(c.state))return {key:'integrating',rank:1,tone:'progress'}
+ if(c.state==='blocked'||c.lifecycle?.phase==='blocked'||c.state==='open'&&c.integration_detail?.checkpoint_blocked===true)return {key:'attention',rank:0,tone:'attention'}
+ const progress=workspaceIntegrationProgressKey(c)
+ if(progress)return {key:progress,rank:1,tone:'progress'}
  if(c.retention?.state==='missing'&&c.state==='open'&&!runActive)return {key:'missing',rank:0,tone:'attention'}
  if(c.state==='open'&&!c.source_commit)return {key:'unsaved',rank:2,tone:'progress'}
  // Nothing saved beyond its base: no private result that could contradict the target.
@@ -77,7 +78,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
  const byId=useMemo(()=>new Map(runs.map(run=>[run.id,run])),[runs])
  const multipleAgents=new Set(runs.map(run=>run.agent_id)).size>1
  const entries:WorkspaceChangeEntryView[]=workspace.entries
-  .filter(e=>!exclude?.has(e.change.change_set_id)&&!(e.change.state==='no_changes'&&e.change.cleanup_state!=='blocked'))
+  .filter(e=>!exclude?.has(e.change.change_set_id)&&!(e.change.state==='no_changes'&&!['awaiting_release','cleanup','blocked'].includes(e.change.lifecycle?.phase??'')))
   .map(e=>({...e,agentLabel:multipleAgents?agentName?.(byId.get(e.runId)!):undefined}))
  const diffList=runs.flatMap(run=>diffs[run.id]?{run,...diffs[run.id]!}:[])
  const recorded=diffList.filter(d=>d.state==='ready'||d.state==='truncated')
@@ -93,7 +94,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
 
  const statuses=entries.map(e=>changeStatus(e.change,Boolean(e.runActive))).filter((s):s is NonNullable<typeof s>=>s!==null).sort((a,b)=>a.rank-b.rank)
  const phrases=[...new Map(statuses.map(s=>[s.key,s])).values()].slice(0,2)
-  .map(s=>t(`agent_workspaces_ui.turn_summary.status.${s.key==='merged'&&!s.target?'merged_plain':s.key}`,{target:s.target??''}))
+  .map(s=>s.key.startsWith('workspace_ui.')?t(s.key):t(`agent_workspaces_ui.turn_summary.status.${s.key==='merged'&&!s.target?'merged_plain':s.key}`,{target:s.target??''}))
  if(workspace.error)phrases.unshift(t('agent_workspaces_ui.turn_summary.status.read_failed'))
  if(!phrases.length)phrases.push(t(unavailable.length&&!recorded.length?'agent_workspaces_ui.turn_summary.status.diff_unavailable':'agent_workspaces_ui.turn_summary.status.recorded'))
  const tone:Tone=workspace.error||statuses[0]?.tone==='attention'?'attention':statuses[0]?.tone??'neutral'
@@ -101,7 +102,7 @@ export function TurnWorkspaceSummary({runs,projectId,exclude,agentName,onPresent
   <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-1.5 [&::-webkit-details-marker]:hidden">
    <FileDiff className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true"/>
    <span className="font-medium">{t('agent_workspaces_ui.turn_summary.title')}</span>
-   <span className={`min-w-0 break-words ${tone==='attention'?'font-medium text-warning':'text-muted-foreground'}`} role={tone==='attention'?'status':undefined}>· {phrases.join(' · ')}</span>
+   <span className={`min-w-0 break-words ${tone==='attention'?'font-medium text-warning':'text-muted-foreground'}`} aria-live="polite">· {phrases.join(' · ')}</span>
    {entries.length>1&&<span className="text-muted-foreground">· {t('agent_workspaces_ui.turn_summary.batches',{count:entries.length})}</span>}
   </summary>
   <div className="mt-2 space-y-3 border-t border-border pt-2">

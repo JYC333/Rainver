@@ -2,7 +2,7 @@ import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { saveConversationModelSwitch, conversationModelSwitchAllowed } from "../src/modules/sessions/conversationQuotaPolicy.js";
 import { conversationTurnTaken } from "../src/modules/sessions/conversationRuntimeSessionRepository.js";
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedConversationMessages, seedRun, seedServerHost, seedSpaceMember, seedSpaceOwnerProject } from "./support/domainSeeds.js";
@@ -13,9 +13,9 @@ import { acpAgentRuntimeAdapterSpec } from "../src/modules/acpAgents/service.js"
 import { setDynamicRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/dynamicSpecs.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
 import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
-import { admitAgentOriginRun, continueHeldRuns, enqueueWhenTurnFree, releaseHeldRuns } from "../src/modules/rooms/quotaGate.js";
+import { admitAgentOriginRun, conversationQuota, continueHeldRuns, enqueueWhenTurnFree, releaseHeldRuns } from "../src/modules/rooms/quotaGate.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
-import { updateQuotaRecovery } from "../src/modules/rooms/quotaRecovery.js";
+import { prepareQuotaRecovery, updateQuotaRecovery } from "../src/modules/rooms/quotaRecovery.js";
 import { liveQuotaSource } from "../src/modules/rooms/subscriptionLogins.js";
 import { withDbTransaction } from "../src/modules/routeUtils/common.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
@@ -286,6 +286,60 @@ describe("interrupted quota recovery", () => {
     const next = new Date(now.getTime() + 16 * 60_000);
     const fresh = { read: async () => ({ window: { kind: "session" as const, utilization: 1, resets_at: null }, checked_at: next.toISOString() }) };
     expect(await releaseHeldRuns(db.pool, { source: fresh, now: next })).toBe(1);
+  });
+
+  it("keeps Cursor billing-cycle display and cached clocks after a refusal", async ctx => {
+    if (!db.available) return ctx.skip();
+    await db.pool.query("UPDATE host_threads SET runtime_key = 'acp_cursor' WHERE id = $1", [THREAD]);
+    await db.pool.query("UPDATE runs SET runtime_key = 'acp_cursor', error_message = 'Model quota exhausted' WHERE id = $1", [RUN]);
+    const login = { host_id: HOST, host_name: "Server", runtime_key: "acp_cursor", installation: "managed:1.0.0" };
+    const source = liveQuotaSource(null);
+    expect(await source.read(db.pool, login)).toEqual({ window: null, checked_at: null });
+
+    const checkedAt = new Date(Date.now() - 120_000).toISOString();
+    const measuredAt = new Date(Date.now() - 180_000).toISOString();
+    const resets = `Resets ${new Date(Date.now() + 14 * 86400_000).toISOString()}`;
+    await db.pool.query(
+      `INSERT INTO host_runtime_usage (host_id, runtime_key, installation, quota_json, checked_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [HOST, login.runtime_key, login.installation, JSON.stringify({
+        available: true, session_pct: null, session_resets: null, week_pct: null, week_resets: null,
+        error: "Cursor quota is temporarily unavailable until the CLI refreshes its expiring or expired access token.",
+        windows: [{ id: "cursor_billing_cycle", scope: "account", label: "Billing cycle", used_pct: 42, resets }],
+        window_checked_at: { cursor_billing_cycle: measuredAt },
+      }), checkedAt],
+    );
+    expect(await source.read(db.pool, login)).toEqual({ window: null, checked_at: checkedAt });
+    const quota = await conversationQuota(db.pool, SPACE, SESSION, USER);
+    expect(quota.holds).toEqual([]);
+    expect(quota.logins).toHaveLength(1);
+    expect(quota.logins[0]).toMatchObject({
+      window: null, windows: [], checked_at: checkedAt,
+      display_windows: [{ id: "cursor_billing_cycle", label: "Billing cycle", group: "account",
+        utilization: 42, resets, checked_at: measuredAt }],
+    });
+  });
+
+  it("admits Cursor without a quota read and does not park a refusal on that login", async ctx => {
+    if (!db.available) return ctx.skip();
+    await db.pool.query("UPDATE host_threads SET runtime_key = 'acp_cursor' WHERE id = $1", [THREAD]);
+    await db.pool.query("UPDATE runs SET runtime_key = 'acp_cursor' WHERE id = $1", [RUN]);
+    const run = (await new PgRunRepository(db.pool).getRun(SPACE, RUN))!;
+    expect(await prepareQuotaRecovery(db.pool, run, 2)).toBeNull();
+
+    // The failed attempt represents a previous vendor refusal on this installation.
+    await db.pool.query("UPDATE runs SET status = 'queued', ended_at = NULL WHERE id = $1", [RUN]);
+    const source = { read: vi.fn(async () => ({
+      window: { kind: "session" as const, utilization: 100, resets_at: null },
+      checked_at: new Date().toISOString(),
+    })) };
+    expect(await withDbTransaction(db.pool, client => admitAgentOriginRun(client, {
+      spaceId: SPACE, runId: RUN, source,
+      job: { user_id: USER, agent_id: AGENT, project_folder_id: null, payload: { run_id: RUN } },
+    }))).toBe("admitted");
+    expect(source.read).not.toHaveBeenCalled();
+    expect(await marker()).toBeNull();
+    expect(await jobs()).toHaveLength(1);
   });
 
   it("keeps a cancelled continuation paused through FIFO, reserve overrides and an old job", async ctx => {

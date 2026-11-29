@@ -60,6 +60,29 @@ artifact's production context remains unchanged.
   not-found/not-accessible state. A transient detail read failure has its own
   error state rather than claiming that the object is missing.
 
+## Project document originals
+
+A person who can write an active Project can submit one PDF or DOCX up to
+10 MiB to `POST /api/v1/projects/{project_id}/artifacts/documents` with the
+`file` multipart field and an idempotency key. The route checks Project read and
+write access before requesting the multipart file. The user-only
+`artifact.document.upload` command rechecks authority under the Project write
+lock, records the policy audit, writes the exact bytes under managed Artifact
+storage and registers a private `project_document` Artifact. File names are display metadata.
+The receipt contains only the Artifact ID.
+
+The `project_id` and `documents_only=true` list filters find file-backed
+originals in a readable Project, including previously produced files with
+matching MIME types or generic MIME and a PDF/DOCX storage extension.
+`GET /api/v1/artifacts/{artifact_id}/export?project_id=...` checks exact Project
+scope, current Project access and the Artifact's full-content access, then
+returns the original as an attachment. The new Artifact type requires current
+Project read access even on an unscoped Artifact URL. Uploads are neither
+rendered nor extracted. Storage follows the existing Artifact backup path.
+A server interruption before the row commits may leave an unreachable file
+under a generated name. This upload path provides no delete or replace action,
+per-Project original-file quota, or orphan-file collection.
+
 ## Plugin core port
 
 An operation plugin that declares `artifacts.create` can create one private

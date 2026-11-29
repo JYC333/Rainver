@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
+import { renderToString } from 'react-dom/server'
 import HostExecutionTargetPicker, { type HostExecutionSelection } from '../HostExecutionTargetPicker'
 
 const mockedApi = vi.hoisted(() => ({
@@ -291,10 +292,47 @@ describe('HostExecutionTargetPicker', () => {
   })
 
   it('offers a managed workspace without a Project Location', async () => {
-    render(<HostExecutionTargetPicker projectId={null} value={null} onChange={() => undefined} />)
+    function SpaceLevel() {
+      const [value, setValue] = React.useState<HostExecutionSelection | null>(null)
+      return <HostExecutionTargetPicker projectId={null} value={value} onChange={setValue} />
+    }
+    render(<SpaceLevel />)
     fireEvent.click(await screen.findByLabelText('Execution host'))
     fireEvent.click(screen.getByRole('option', { name: 'Workstation · online' }))
     fireEvent.change(await screen.findByLabelText('Workspace mode'), { target: { value: 'managed' } })
     expect(await screen.findByLabelText('Runtime installation')).toHaveTextContent('own')
+  })
+
+  it('calls a saved Host "not in your list" only after the list loaded, never while it loads or after it failed', async () => {
+    const saved: HostExecutionSelection = { host_id: 'other-host', workspace_location_id: null, workspace_mode: 'managed', runtime_key: 'opencode', installation: 'managed:1' }
+    let answer: (value: unknown) => void = () => {}
+    mockedApi.executionTargets.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    mockedApi.listRuntimeDefinitions.mockResolvedValue({ items: [] })
+    render(<Harness initialValue={saved} />)
+    const host = await screen.findByRole('button', { name: 'Execution host' })
+    expect(host).toHaveTextContent('Saved execution host')
+    expect(host).not.toHaveTextContent('not in your available list')
+    answer({ targets: [] })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Execution host' })).toHaveTextContent('Saved execution host (not in your available list)'))
+  })
+
+  it('names a saved Host neutrally when the target list failed to load', async () => {
+    const saved: HostExecutionSelection = { host_id: 'host-1', workspace_location_id: null, workspace_mode: 'managed', runtime_key: 'opencode', installation: 'managed:1' }
+    mockedApi.executionTargets.mockRejectedValue(new Error('targets unavailable'))
+    mockedApi.listRuntimeDefinitions.mockResolvedValue({ items: [] })
+    render(<Harness initialValue={saved} />)
+    expect(await screen.findByText('targets unavailable')).toBeInTheDocument()
+    const host = screen.getByRole('button', { name: 'Execution host' })
+    expect(host).toHaveTextContent('Saved execution host')
+    expect(host).not.toHaveTextContent('not in your available list')
+  })
+
+  it('says nothing is unlisted or unavailable in its first frame, before the target list is read, without a Project too', () => {
+    const saved: HostExecutionSelection = { host_id: 'other-host', workspace_location_id: null, workspace_mode: 'managed', runtime_key: 'opencode', installation: 'managed:1' }
+    // The first frame is what renders before any effect (the list read) runs.
+    const html = renderToString(<HostExecutionTargetPicker projectId={null} value={saved} onChange={() => undefined} />)
+    expect(html).toContain('Saved execution host')
+    expect(html).not.toContain('not in your available list')
+    expect(html).not.toContain('not available yet')
   })
 })

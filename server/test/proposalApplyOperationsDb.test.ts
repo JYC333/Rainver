@@ -1,3 +1,4 @@
+import { proposalRevisionSql } from "../src/modules/proposals/proposalRevision.js";
 import {EvolvableAssetRepository} from '../src/modules/evolution/assetRepository.js';
 import {insertKnowledgeItem} from './support/knowledgeFixtures.js';
 import {insertMemoryEntry} from './support/memoryFixtures.js';
@@ -275,12 +276,31 @@ describe('formal external effect and Bundle intents',()=>{
  });
  it('queues apply and rollback on core receipts, executes via the existing Job owner and replays each key',async()=>{
   const config=await patchFixture(),key=randomUUID();
-  const accepted=await send(key);expect(accepted.statusCode,accepted.body).toBe(202);
+  const revision = async () => (await db.pool.query<{ revision: string }>(
+    `SELECT ${proposalRevisionSql("p")} AS revision FROM proposals p WHERE p.id=$1`, [proposal],
+  )).rows[0]!.revision;
+  const stale = await revision();
+  await db.pool.query("UPDATE proposals SET summary='Updated summary' WHERE id=$1", [proposal]);
+  const refused = await send(randomUUID(), { expected_revision: stale });
+  expect(refused.statusCode, refused.body).toBe(409);
+  expect(refused.json().error.metadata).toMatchObject({ code: "proposal_revision_changed" });
+  expect((await db.pool.query("SELECT id FROM code_patch_decisions")).rows).toHaveLength(0);
+  expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='code_patch_decision'")).rows).toHaveLength(0);
+
+  const body = { expected_revision: await revision() };
+  const accepted=await send(key,body);expect(accepted.statusCode,accepted.body).toBe(202);
   expect(await readFile(join(root,'one.txt'),'utf8')).toBe('before');
   const intent=accepted.json().data.result;
-  expect((await send(key)).json().data).toEqual(accepted.json().data);
+  expect((await send(key,body)).json().data).toEqual(accepted.json().data);
+  const different = await send(key, { expected_revision: stale });
+  expect(different.statusCode, different.body).toBe(422);
+  expect(different.json().error.code).toBe("idempotency_key_reused");
   await executeCodePatchDecision(config,intent.id,space);
   expect(await readFile(join(root,'one.txt'),'utf8')).toBe('after');
+  expect((await send(key,body)).json().data).toEqual(accepted.json().data);
+  const completed = await send(randomUUID(), body);
+  expect(completed.statusCode, completed.body).toBe(200);
+  expect(completed.json().data.result_type).toBe("code_patch_apply");
   const rollbackKey=randomUUID(),rollback=()=>app.inject({method:'POST',url:`/api/v1/proposals/${proposal}/rollback`,payload:{},headers:{'idempotency-key':rollbackKey}});
   const result=await rollback();expect(result.statusCode,result.body).toBe(202);
   expect((await rollback()).json().data).toEqual(result.json().data);

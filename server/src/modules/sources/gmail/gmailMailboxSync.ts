@@ -91,7 +91,7 @@ export class GmailSyncError extends Error {
 }
 
 export type GmailSyncOutcome =
-  | { status: "synced"; newMatches: number; more: boolean }
+  | { status: "synced"; newMatches: number; more: boolean; applicationRecoveryCompleted?: true }
   | { status: "busy" | "idle" | "inactive" | "gone" | "superseded" | "waiting" }
   | { status: "failed"; code: string };
 
@@ -149,6 +149,7 @@ interface Claim {
   nowMs: number;
   rules: ClaimedRule[];
   automations: ClaimedAutomation[];
+  applicationRecovery: { automation: ClaimedAutomation; afterMs: number } | null;
 }
 
 /** Codes that mean this sync lost its authority (not Google load): never swallowed by the watch step. */
@@ -211,11 +212,16 @@ async function claim(config: ServerConfig, db: Queryable, connectionId: string):
     const criteria = parseGmailMonitorCriteria(rule.criteria);
     return criteria ? [{ id: rule.id, version: rule.version, criteria, activeSinceMs: ms(rule.active_since)! }] : [];
   });
-  const automations = (await db.query<{ id: string; covered_until: string | Date; version: string; sent_from: string | null }>(
-    `SELECT d.id,d.covered_until,d.proposal_id || '/' || d.covered_until::text AS version,d.runtime_binding->>'sent_from' AS sent_from FROM gmail_digests d
-       JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_id=d.gmail_connection_id
+  const automationRows = (await db.query<{ id: string; covered_until: string | Date; version: string; sent_from: string | null; mail_recovery_after: string | Date | null }>(
+    `SELECT d.id,d.covered_until,d.proposal_id || '/' || d.covered_until::text AS version,d.runtime_binding->>'sent_from' AS sent_from,d.mail_recovery_after
+       FROM gmail_digests d
+       JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_id=d.gmail_connection_id AND g.connection_generation=$2
       WHERE d.gmail_connection_id=$1 AND d.kind='application' AND d.status='active' ORDER BY d.created_at,d.id`,
-    [connectionId])).rows.map((row) => ({ id: row.id, version: row.version, activeSinceMs: ms(row.covered_until)!, sentFromMs: ms(row.sent_from) }));
+    [connectionId, connection.generation])).rows;
+  const automationOf = (row: typeof automationRows[number]): ClaimedAutomation => ({ id: row.id, version: row.version,
+    activeSinceMs: ms(row.covered_until)!, sentFromMs: ms(row.sent_from) });
+  const automations = automationRows.map(automationOf);
+  const recovery = automationRows.find((row) => row.mail_recovery_after !== null);
   if (!rules.length && !automations.length) return park(null, "idle");
   const leaseId = randomUUID();
   await db.query(
@@ -233,6 +239,7 @@ async function claim(config: ServerConfig, db: Queryable, connectionId: string):
     renewWatch: config.gmailPush !== null && (watchRetry === null || watchRetry <= nowMs)
       && (watchExpires === null || watchExpires - nowMs < GMAIL_SYNC_LIMITS.watchRenewBeforeMs || row.watch_error_code !== null),
     nowMs, rules, automations,
+    applicationRecovery: recovery ? { automation: automationOf(recovery), afterMs: ms(recovery.mail_recovery_after)! } : null,
   };
 }
 
@@ -242,6 +249,14 @@ async function recheck(db: Queryable, current: Claim): Promise<void> {
   if (!locked || !locked.personActive) throw new GmailSyncError("gmail_authority_revoked");
   if (!locked.connection || locked.connection.status !== "active" || locked.connection.generation !== current.generation) throw new GmailSyncError("gmail_connection_changed");
   if (locked.row.lease_id !== current.leaseId) throw new GmailSyncError("gmail_sync_superseded");
+  const recovery = current.applicationRecovery;
+  if (recovery && !(await db.query(`SELECT 1 FROM gmail_digests d
+    JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_id=$1 AND g.connection_generation=$2
+    WHERE d.id=$3 AND d.gmail_connection_id=$1 AND d.status='active' AND d.mail_recovery_after IS NOT NULL
+      AND (d.proposal_id || '/' || d.covered_until::text)=$4`,
+  [current.connectionId, current.generation, recovery.automation.id, recovery.automation.version])).rows.length) {
+    throw new GmailSyncError("gmail_sync_superseded");
+  }
 }
 
 interface Fetched {
@@ -255,6 +270,7 @@ interface Fetched {
   matches: { ruleId: string; messageId: string }[];
   /** New inbox messages for the claimed application-update automations (ids and receipt times only). */
   mailItems: { digestId: string; messageId: string; receivedMs: number }[];
+  applicationRecovery?: { automation: ClaimedAutomation; partial: boolean };
 }
 
 /** What the `users.watch` step did, recorded apart from the sync result. */
@@ -375,10 +391,20 @@ function transport(config: ServerConfig, scope: GmailPageScope, current: Claim) 
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const obj = (value: unknown): Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function oldestActiveSince(current: Pick<Claim, "rules" | "automations">): number {
+  let oldest = Infinity;
+  for (const rule of current.rules) oldest = Math.min(oldest, rule.activeSinceMs);
+  for (const automation of current.automations) oldest = Math.min(oldest, automation.activeSinceMs);
+  return oldest;
+}
+
 async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): Promise<Fetched> {
   const seen = new Set<string>();
   const matches: Fetched["matches"] = [];
   const mailItems: Fetched["mailItems"] = [];
+  const recovery = current.applicationRecovery;
+  const rules = recovery ? [] : current.rules;
+  const automations = recovery ? [recovery.automation] : current.automations;
   const readMetadata = async (messageId: string) => {
     const response = await io.get(gmailMessageMetadataUrl(messageId));
     seen.add(messageId);
@@ -388,17 +414,38 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
     const receivedMs = typeof message.internalDate === "string" && /^[0-9]{1,16}$/.test(message.internalDate) ? Number(message.internalDate) : null;
     const headers = obj(message.payload).headers;
     const header = { from: headerValue(headers, "From"), subject: headerValue(headers, "Subject"), labelIds };
-    for (const rule of current.rules) {
+    for (const rule of rules) {
       if (receivedMs !== null && receivedMs >= rule.activeSinceMs && gmailMonitorMatches(rule.criteria, header)) matches.push({ ruleId: rule.id, messageId });
     }
     if (receivedMs !== null && !labelIds.some((label) => GMAIL_AGENT_EXCLUDED_LABELS.has(label))) {
       const sent = labelIds.includes("SENT");
-      for (const automation of current.automations) {
+      for (const automation of automations) {
         const eligible = sent ? automation.sentFromMs !== null && receivedMs >= automation.sentFromMs : labelIds.includes("INBOX");
         if (eligible && receivedMs >= automation.activeSinceMs) mailItems.push({ digestId: automation.id, messageId, receivedMs });
       }
     }
   };
+  const scanRecentMail = async (wanted: number) => {
+    const floor = current.nowMs - GMAIL_SYNC_LIMITS.recoveryMaxDays * 86_400_000;
+    const after = Math.max(wanted, floor);
+    // Gmail's after: has second granularity. Per-rule receipt time and the
+    // mail ledger absorb the overlap.
+    const page = await io.get(gmailRecoveryListUrl({ afterEpochSeconds: Math.floor(after / 1000) - 1 }));
+    if (page.kind === "not_found") throw new GmailSyncError("gmail_upstream_error");
+    for (const message of list(page.json.messages)) {
+      const id = gmailId(obj(message).id);
+      if (!id || seen.has(id)) continue;
+      if (seen.size >= GMAIL_SYNC_LIMITS.messagesPerSync || seen.size > 0 && !io.canContinue()) return { from: after, partial: true };
+      await readMetadata(id);
+    }
+    return { from: after, partial: typeof page.json.nextPageToken === "string" };
+  };
+  if (recovery) {
+    const scan = await scanRecentMail(recovery.afterMs);
+    return { nextState: current.state, historyId: current.historyId, recoveryAfterMs: current.recoveryAfterMs,
+      recoveryPartial: null, more: true, record: current.record, matches, mailItems,
+      applicationRecovery: { automation: recovery.automation, partial: scan.partial || scan.from > recovery.afterMs } };
+  }
   let fetched: Omit<Fetched, "matches" | "mailItems">;
   if (current.state === "ok" && current.historyId) {
     let token: string | null = null;
@@ -446,7 +493,7 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
     if (expired) {
       // Recovery starts at the last success (minus clock skew), never before the
       // oldest still-active monitor was accepted; the scan bound applies later.
-      const oldest = Math.min(...current.rules.map((rule) => rule.activeSinceMs), ...current.automations.map((automation) => automation.activeSinceMs));
+      const oldest = oldestActiveSince(current);
       const from = Math.max(oldest, (current.lastSuccessMs ?? current.nowMs) - 10 * 60_000);
       return { nextState: "recovering", historyId: current.historyId, recoveryAfterMs: from, recoveryPartial: null, more: true, record: null, matches: [], mailItems: [] };
     }
@@ -455,28 +502,15 @@ async function fetchChanges(io: ReturnType<typeof transport>, current: Claim): P
     // Baseline or recovery: the position first, so mail arriving during the scan is history the next sync reads.
     const profile = await io.get(gmailProfileUrl());
     if (profile.kind === "not_found" || !isHistoryId(profile.json.historyId)) throw new GmailSyncError("gmail_upstream_error");
-    const oldest = Math.min(...current.rules.map((rule) => rule.activeSinceMs), ...current.automations.map((automation) => automation.activeSinceMs));
+    const oldest = oldestActiveSince(current);
     const wanted = current.state === "recovering" && current.recoveryAfterMs !== null ? current.recoveryAfterMs : oldest;
-    const floor = current.nowMs - GMAIL_SYNC_LIMITS.recoveryMaxDays * 86_400_000;
-    let partial = wanted < floor;
-    const after = Math.max(wanted, floor);
-    // Gmail's `after:` has second granularity; the ledger and `active_since` absorb the overlap.
-    const page = await io.get(gmailRecoveryListUrl({ afterEpochSeconds: Math.floor(after / 1000) - 1 }));
-    if (page.kind === "ok") {
-      for (const message of list(page.json.messages)) {
-        const id = gmailId(obj(message).id);
-        if (!id || seen.has(id)) continue;
-        if (seen.size >= GMAIL_SYNC_LIMITS.messagesPerSync || seen.size > 0 && !io.canContinue()) { partial = true; break; }
-        await readMetadata(id);
-      }
-      if (typeof page.json.nextPageToken === "string") partial = true;
-    }
+    const scan = await scanRecentMail(wanted);
     const position = profile.json.historyId as string;
     fetched = {
       nextState: "ok",
       historyId: current.historyId && !historyIdGreater(position, current.historyId) ? current.historyId : position,
       recoveryAfterMs: null,
-      recoveryPartial: partial,
+      recoveryPartial: scan.partial || scan.from > wanted,
       more: false,
       record: null,
     };
@@ -541,12 +575,30 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
          SELECT d.id,m.message_id,d.space_id,d.owner_user_id,m.received_at,$6::timestamptz,'pending',0,$6::timestamptz
            FROM m JOIN gmail_digests d ON d.id=m.digest_id AND d.gmail_connection_id=$5 AND d.kind='application' AND d.status='active'
                 AND (d.proposal_id || '/' || d.covered_until::text)=m.version
+           JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_id=$5 AND g.connection_generation=$7
          ON CONFLICT DO NOTHING RETURNING 1
        ) SELECT count(*)::int AS n FROM ins`,
       [fetched.mailItems.map((item) => item.digestId), fetched.mailItems.map((item) => item.messageId),
         fetched.mailItems.map((item) => iso(item.receivedMs)), fetched.mailItems.map((item) => automationVersion.get(item.digestId)!),
-        current.connectionId, locked.row.now])).rows[0];
+        current.connectionId, locked.row.now, current.generation])).rows[0];
     newMatches += inserted?.n ?? 0;
+  }
+  if (fetched.applicationRecovery) {
+    const { automation, partial } = fetched.applicationRecovery;
+    await db.query(`UPDATE gmail_digests d SET mail_recovery_after=NULL,mail_recovery_partial=$3,updated_at=$4
+      WHERE d.id=$1 AND d.status='active' AND d.mail_recovery_after IS NOT NULL
+        AND (d.proposal_id || '/' || d.covered_until::text)=$2
+        AND EXISTS (SELECT 1 FROM plugin_data_grants g WHERE g.id=d.grant_id AND g.status='active'
+          AND g.connection_id=$5 AND g.connection_generation=$6)`,
+    [automation.id, automation.version, partial, locked.row.now, current.connectionId, current.generation]);
+    // A dated scan restores only this rule. Keep the mailbox's history and
+    // in-record progress for every other rule, then request the regular sync.
+    await db.query(`UPDATE gmail_mailbox_sync_states SET sync_requested_at=$2,
+      lease_id=CASE WHEN $3 THEN lease_id ELSE NULL END,
+      lease_until=CASE WHEN $3 THEN $4::timestamptz ELSE NULL END,
+      retry_not_before=NULL,failure_count=0,updated_at=$2 WHERE gmail_connection_id=$1`,
+    [current.connectionId, locked.row.now, keepLease, iso(nowMs + GMAIL_SYNC_LIMITS.leaseMs)]);
+    return { status: "synced", newMatches, more: true, applicationRecoveryCompleted: true };
   }
   const stored = locked.row.history_id;
   const storedRecord = locked.row.record_history_id !== null && locked.row.record_offset > 0
@@ -559,9 +611,9 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
     `SELECT id,active_since::text AS version FROM gmail_monitor_rules WHERE gmail_connection_id=$1 AND status='active'`,
     [current.connectionId])).rows.some((row) => versionOf.get(row.id) !== row.version)
     || (await db.query<{ id: string; version: string }>(
-      `SELECT d.id,d.proposal_id || '/' || d.covered_until::text AS version FROM gmail_digests d JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active'
+      `SELECT d.id,d.proposal_id || '/' || d.covered_until::text AS version FROM gmail_digests d JOIN plugin_data_grants g ON g.id=d.grant_id AND g.status='active' AND g.connection_generation=$2
         WHERE d.gmail_connection_id=$1 AND d.kind='application' AND d.status='active'`,
-      [current.connectionId])).rows.some((row) => automationVersion.get(row.id) !== row.version);
+      [current.connectionId,current.generation])).rows.some((row) => automationVersion.get(row.id) !== row.version);
   const restarted = locked.row.state === "baseline" && current.state !== "baseline";
   if (unseen || restarted) {
     // The row keeps the state it had; a range is read again rather than skipped.
@@ -631,8 +683,9 @@ async function settleFailure(db: Queryable, current: Claim, error: GmailSyncErro
   // A reconnect (new generation) supersedes this sync: its failure describes the old authority and
   // must not put the reconnected connection behind a stale code or retry floor. Only the lease goes.
   const generation = (await db.query<{ generation: number }>(`SELECT generation FROM gmail_connections WHERE id=$1`, [current.connectionId])).rows[0]?.generation;
-  if (generation !== undefined && generation !== current.generation) {
-    await db.query(`UPDATE gmail_mailbox_sync_states SET lease_id=NULL,lease_until=NULL,updated_at=clock_timestamp() WHERE gmail_connection_id=$1 AND lease_id=$2`,
+  if (error.code === "gmail_sync_superseded" || (generation !== undefined && generation !== current.generation)) {
+    await db.query(`UPDATE gmail_mailbox_sync_states SET lease_id=NULL,lease_until=NULL,
+      sync_requested_at=COALESCE(sync_requested_at,clock_timestamp()),updated_at=clock_timestamp() WHERE gmail_connection_id=$1 AND lease_id=$2`,
       [current.connectionId, current.leaseId]);
     return;
   }
@@ -660,9 +713,12 @@ export async function syncGmailMailbox(config: ServerConfig, pool: Pool, connect
   const fail = async (error: unknown): Promise<GmailSyncOutcome> => {
     const known = error instanceof GmailSyncError ? error : new GmailSyncError("gmail_upstream_error");
     try { await withGmailReadTransaction(fresh(), (tx) => settleFailure(tx, current, known)); } catch { /* the lease expires */ }
+    if (known.code === "gmail_sync_superseded") return { status: "superseded" };
     return { status: "failed", code: known.code };
   };
-  const topic = current.renewWatch && config.gmailPush ? config.gmailPush.topicName : null;
+  // Recovery is followed by a regular sync, which renews the watch if due.
+  const topic = current.renewWatch && config.gmailPush && !current.applicationRecovery
+    ? config.gmailPush.topicName : null;
   let outcome: GmailSyncOutcome;
   try {
     const fetched = await fetchChanges(transport(config, scope, current), current);

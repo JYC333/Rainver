@@ -1,3 +1,5 @@
+import { ORDINARY_EXTRACTION_JOB_SQL } from "./extractionJobScope.js";
+import { excerptHead } from "../../text.js";
 import {SourceDispatchBusyError} from './sourceDispatchExecution.js';
 import {storeSourceReaderArtifact,saveSourceReadingDocument} from './materialProcessing/documents.js';
 import { observePage } from './monitoring/pageObservation.js';
@@ -127,14 +129,6 @@ const JOB_COLUMNS = `
   job_type, status, metadata_json
 `;
 
-export const ORDINARY_EXTRACTION_JOB_SQL = `
-  COALESCE(metadata_json->>'material_processing', 'false') <> 'true'
-  AND COALESCE(metadata_json->>'implementation', '') <> 'recipe'
-  AND NOT EXISTS (
-    SELECT 1 FROM source_handler_runs shr WHERE shr.extraction_job_id = extraction_jobs.id
-  )
-`;
-
 const CONNECTION_SCAN_CHILD_JOB_LIMIT = 25;
 export const SOURCE_EXTRACTION_LOCK_PREFIX = "source-extraction:";
 
@@ -237,12 +231,6 @@ export class SourceExtractionWorker {
         await this.queueBackfillContinuationIfNeeded(job, connectionScanResult);
       } else if (job.job_type === "manual_url" || job.job_type === "extract_text") {
         await this.executeTextExtraction(job);
-        await emitSourcePostProcessingDeepAnalysisEvent(this.db, {
-          spaceId: job.space_id,
-          sourceChannelId: stringValue(record(job.metadata_json).source_channel_id),
-          sourceItemId: job.source_item_id,
-          metadata: job.metadata_json,
-        });
       } else if (job.job_type === "snapshot") {
         await this.executeSnapshot(job);
       } else if (
@@ -255,7 +243,20 @@ export class SourceExtractionWorker {
       } else {
         throw new HttpError(422, `Unsupported pending job_type: ${job.job_type}`);
       }
-      await this.finishJob(jobId, spaceId, "succeeded", null, null);
+      if (job.job_type === "manual_url" || job.job_type === "extract_text") {
+        await withQueryableTransaction(this.db, async (tx) => {
+          // The status update serializes against writers that append follow-ups to running jobs.
+          const metadata = await this.finishJob(jobId, spaceId, "succeeded", null, null, tx);
+          await emitSourcePostProcessingDeepAnalysisEvent(tx, {
+            spaceId,
+            sourceChannelId: stringValue(record(metadata).source_channel_id),
+            sourceItemId: job.source_item_id,
+            metadata,
+          });
+        });
+      } else {
+        await this.finishJob(jobId, spaceId, "succeeded", null, null);
+      }
       runChildrenAfterSuccess = job.job_type === "connection_scan";
     } catch (error) {
       this.sessionSignal?.throwIfAborted();
@@ -381,17 +382,20 @@ export class SourceExtractionWorker {
     status: string,
     errorCode: string | null,
     errorMessage: string | null,
-  ): Promise<void> {
+    db: Queryable = this.db,
+  ): Promise<ExtractionJobRow["metadata_json"]> {
     const now = new Date().toISOString();
-    await this.db.query(
+    const result = await db.query<Pick<ExtractionJobRow, "metadata_json">>(
       `UPDATE extraction_jobs
           SET status = $3,
               completed_at = $4,
               error_code = $5,
               error_message = $6
-        WHERE id = $1 AND space_id = $2`,
+        WHERE id = $1 AND space_id = $2
+        RETURNING metadata_json`,
       [jobId, spaceId, status, now, errorCode, errorMessage],
     );
+    return result.rows[0]?.metadata_json ?? null;
   }
 
   private async executeConnectionScan(job: ExtractionJobRow): Promise<{ seen: number; page_size: number; narrowable: boolean }> {
@@ -507,7 +511,7 @@ export class SourceExtractionWorker {
     if (observation) {
       const plan = await this.db.query<{max_items:number}>(`SELECT (strategy_json->>'max_items')::int AS max_items FROM source_backfill_plans WHERE id=$1 AND space_id=$2`,[record(job.metadata_json).source_backfill_plan_id,job.space_id]);
       const observationCap = Math.min(10000,Math.max(0,Number(plan.rows[0]?.max_items ?? 0)));
-      observationItems = handler.parseResponse(raw).slice(0,observationCap).map(item=>({...item,title:item.title.slice(0,1024),excerpt:item.excerpt?.slice(0,2048) ?? null,metadata:{feed_type:connection.connector_key}}));
+      observationItems = handler.parseResponse(raw).slice(0,observationCap).map(item=>({...item,title:excerptHead(item.title,1024),excerpt:item.excerpt == null ? null : excerptHead(item.excerpt,2048),metadata:{feed_type:connection.connector_key}}));
       await withQueryableTransaction(this.db,async tx=>{
         await tx.query(`UPDATE extraction_jobs SET metadata_json=metadata_json||jsonb_build_object('observation_items',$3::jsonb) WHERE id=$1 AND space_id=$2`,[job.id,job.space_id,JSON.stringify(observationItems)]);
         await tx.query(`UPDATE source_backfill_segments SET window_json=window_json||jsonb_build_object('observation_job_id',$3::text) WHERE id=$1 AND space_id=$2`,[record(job.metadata_json).source_backfill_segment_id,job.space_id,job.id]);
@@ -794,8 +798,8 @@ export class SourceExtractionWorker {
 
   private async upsertScannedItemLocked(input: SourceScanItemInput, conflictRetry = false): Promise<{ itemId: string; created: boolean }> {
     const now = input.capturedAt;
-    const author = input.author?.slice(0, 512) ?? null;
-    const excerpt = input.excerpt?.slice(0, 2048) ?? null;
+    const author = input.author == null ? null : excerptHead(input.author, 512);
+    const excerpt = input.excerpt == null ? null : excerptHead(input.excerpt, 2048);
     const arxivId = stringValue(input.metadata.arxiv_id);
     const doi = normalizeDoi(stringValue(input.metadata.doi));
     const existing = await this.db.query<{ id: string; content_state: string | null }>(
@@ -880,7 +884,7 @@ export class SourceExtractionWorker {
           input.job.space_id,
           input.connection.id,
           input.itemType,
-          input.title.slice(0, 1024),
+          excerptHead(input.title, 1024),
           input.sourceUri,
           input.canonicalUri,
           sourceDomain(input.canonicalUri ?? input.sourceUri ?? ""),
@@ -943,7 +947,7 @@ export class SourceExtractionWorker {
         [
           input.job.space_id,
           itemId,
-          input.title.slice(0, 1024),
+          excerptHead(input.title, 1024),
           input.sourceUri,
           input.canonicalUri,
           sourceDomain(input.canonicalUri ?? input.sourceUri ?? ""),
@@ -1080,7 +1084,7 @@ export class SourceExtractionWorker {
       sourceObjectId: item.id,
       evidenceType: "document",
       title: item.title ?? "Extracted text",
-      contentExcerpt: text.slice(0, 4000),
+      contentExcerpt: excerptHead(text, 4000),
       contentHash,
       artifactId,
       sourceUri: item.source_uri,
@@ -1230,7 +1234,7 @@ export class SourceExtractionWorker {
         sourceType,
         sourceId,
         payload.title,
-        payload.excerpt,
+        excerptHead(payload.excerpt, 2048),
         JSON.stringify({ capture_method: "internal", job_id: job.id }),
         now,
         payload.ownerUserId,
@@ -1314,7 +1318,7 @@ export class SourceExtractionWorker {
       if (!activity) throw new HttpError(404, "Activity record not found");
       return {
         title: activity.title ?? "Activity",
-        excerpt: (activity.content ?? "").slice(0, 4000),
+        excerpt: excerptHead(activity.content ?? "", 4000),
         evidenceType: "event",
         ownerUserId: activity.owner_user_id,
         visibility: activity.visibility,
@@ -1333,7 +1337,7 @@ export class SourceExtractionWorker {
       if (!artifact) throw new HttpError(404, "Artifact not found");
       return {
         title: artifact.title ?? "Artifact",
-        excerpt: (artifact.content ?? "").slice(0, 4000),
+        excerpt: excerptHead(artifact.content ?? "", 4000),
         evidenceType: "artifact",
         ownerUserId: artifact.owner_user_id,
         visibility: artifact.visibility,
@@ -1357,7 +1361,7 @@ export class SourceExtractionWorker {
         title: event.event_type ?? "Run event",
         // run_events carries the readable text in `summary` and structured
         // detail in `metadata_json`; prefer the former as the evidence excerpt.
-        excerpt: (event.summary?.trim() || JSON.stringify(event.metadata_json ?? {})).slice(0, 4000),
+        excerpt: excerptHead(event.summary?.trim() || JSON.stringify(event.metadata_json ?? {}), 4000),
         evidenceType: "event",
         ownerUserId: event.owner_user_id,
         visibility: event.visibility,
@@ -1391,7 +1395,7 @@ export class SourceExtractionWorker {
       if (!response.ok) {
         throw new HttpError(502, `Failed to fetch source URL (${response.status})`);
       }
-      return { response, readerContent: null, contentMeta: {} };
+      return { response, readerContent: null, contentMeta: {fetched_url: response.finalUrl} };
     }
 
     const candidates: Array<{ url: string; format: "html" | "pdf" | "auto" }> = [
@@ -1439,11 +1443,12 @@ export class SourceExtractionWorker {
           response,
           readerContent,
           contentMeta: {
+            fetched_url: response.finalUrl,
             content_source_format: format,
             content_source_url: candidate.url,
             arxiv_id: arxivRef.baseId,
             ...(htmlFallbackReason
-              ? { fallback_from: "html", fallback_reason: htmlFallbackReason.slice(0, 300) }
+              ? { fallback_from: "html", fallback_reason: excerptHead(htmlFallbackReason, 300) }
               : {}),
           },
         };
@@ -1754,7 +1759,7 @@ export class SourceExtractionWorker {
       [
         artifactId,
         spaceId,
-        title.slice(0, 512),
+        excerptHead(title, 512),
         relPath,
         input.mimeType,
         JSON.stringify([format]),

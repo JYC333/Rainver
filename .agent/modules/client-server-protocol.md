@@ -73,6 +73,12 @@ runtime usability. This read projection discloses no hidden Agent's metadata and
 grants no write authority; initialize rechecks permissions and participant CAS.
 Clients without that optional field use only disclosed bindings/candidates.
 
+Voice drafts use authenticated `GET /api/v1/conversation-inputs/voice` for
+availability and multipart `POST` to the same URL for a single audio
+`file` (10 MiB maximum). The response contains `text` for the editable
+draft. Instance-wide configuration is managed by the instance administrator.
+
+
 Conversation message requests accept a trimmed `content`/`message` string plus
 an ordered `input_parts` array. Text-only requests remain compatible; an
 image-only request is valid when the selected runtime/model explicitly supports
@@ -473,3 +479,9 @@ native report. The Automation-owned `fire-requests/:jobId` reader supplies the
 current-authorized result and distinguishes pending/completed/failed/unknown.
 The web client's `fire` method waits through that reader; `requestFire` and
 `fireRequest` expose the asynchronous contract. See [automations](automations.md).
+
+## Calendar API usage
+
+The [Calendar module](calendar.md) reads the visible date range with explicit
+Space and time-zone context. Its editor sends keyed HTTP writes through the
+shared operation transport and rereads the range on success.

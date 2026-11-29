@@ -8,9 +8,12 @@ export function researchWorkflowForDisplayFrom(
     const selected = workflows.find(workflow => workflow.id === selectedWorkflowId)
     if (selected) return selected
   }
-  return workflows.find(workflow => workflow.status === 'active')
-    ?? workflows
-      .filter(workflow => workflow.status !== 'archived')
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
-    ?? null
+  let latest: ProjectResearchWorkflow | null = null
+  for (const workflow of workflows) {
+    if (workflow.status === 'active') return workflow
+    if (workflow.status !== 'archived' && (!latest || workflow.updated_at.localeCompare(latest.updated_at) > 0)) {
+      latest = workflow
+    }
+  }
+  return latest
 }

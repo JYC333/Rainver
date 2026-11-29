@@ -74,7 +74,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     if (!(await requireInstanceAdmin(context.config, identity, reply))) return reply;
-    return reply.send(await new InstanceOperationsSettingsService(context.config).get());
+    return reply.send(await new InstanceOperationsSettingsService(context.config).get(identity.userId));
   });
 }
 

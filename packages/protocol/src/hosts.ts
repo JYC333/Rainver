@@ -1,3 +1,4 @@
+import { DevelopmentVerificationHostCapabilitySchema } from "./developmentVerification.js";
 import { ExecutionWorkspaceRefSchema, ExecutionWorkspaceCapabilitySchema } from "./executionWorkspaces.js";
 /**
  * Execution-host contracts: what a paired host can run, and what a dispatch
@@ -177,6 +178,7 @@ export type RuntimeInstallation = z.infer<typeof RuntimeInstallationSchema>;
 export const HostCapabilitiesSchema = z.object({
   execution_workspaces: ExecutionWorkspaceCapabilitySchema.optional(),
   native_workspace_integration:z.literal(true).optional(),
+  development_verification: DevelopmentVerificationHostCapabilitySchema.optional(),
   /** Native integration supports the `rebase` publication strategy. */
   native_workspace_rebase:z.literal(true).optional(),
   antigravity_own_updates: z.literal(true).optional(),

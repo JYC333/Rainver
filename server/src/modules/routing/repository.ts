@@ -8,6 +8,7 @@ import {
   type ProviderEligibilityRow,
 } from "../providers/eligibility.js";
 import { contractRecord } from "../runs/contractSnapshot.js";
+import { managedExecutionPolicyFromContract } from "../policy/managedExecutionPolicy.js";
 import { EXECUTION_CONTROLLER_LOST } from "../runs/retryPolicy.js";
 import type { AgentRunRecord, RunRecord } from "../runs/runRepositoryTypes.js";
 import type { Queryable } from "../routeUtils/common.js";
@@ -287,12 +288,15 @@ export class PgRouteDecisionRepository {
     // `host_dispatch_permitted`, not this filter, decides whether the
     // responsible user may dispatch there, so the refusal appears in the
     // persisted decision instead of an empty candidate set.
-    const candidates = allCandidates.filter((candidate) => pinnedHostThread
-      ? candidate.host_bound === true
-        && candidate.execution_host_id === pinnedHostThread!.execution_host_id
-        && candidate.workspace_mode === pinnedHostThread!.workspace_mode
-        && candidate.workspace_location_id === pinnedHostThread!.workspace_location_id
-      : candidate.host_bound === true);
+    const nativeSearch = run.trigger_origin === "automation"
+      && managedExecutionPolicyFromContract(run.contract_snapshot_json)?.managed_execution === "phd_search";
+    const candidates = allCandidates.filter((candidate) => candidate.host_bound === true
+      && (!nativeSearch || candidate.backend_mode === "runtime_native")
+      && (!pinnedHostThread || (
+        candidate.execution_host_id === pinnedHostThread.execution_host_id
+        && candidate.workspace_mode === pinnedHostThread.workspace_mode
+        && candidate.workspace_location_id === pinnedHostThread.workspace_location_id
+      )));
     const attemptNumber = await this.currentAttemptNumber(run);
     const retryRoute = attemptNumber > 1 ? await this.retryRouteContext(run, attemptNumber) : null;
     const decision = this.selector.select({

@@ -158,7 +158,8 @@ class FakeClient {
       const rows = run?.space_id === params[0] ? [run as Row] : [];
       return { rows, rowCount: rows.length };
     }
-    if (sql.includes("FROM rooms WHERE space_id = $1 AND id = $2 FOR SHARE")
+    if ((sql.includes("SELECT project.id FROM rooms room") && sql.includes("FOR KEY SHARE OF project"))
+      || sql.includes("FROM rooms WHERE space_id = $1 AND id = $2 FOR SHARE")
       || sql.includes("FROM rooms WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE")
       || sql.includes("FROM run_events pending")) {
       return { rows: [], rowCount: 0 };

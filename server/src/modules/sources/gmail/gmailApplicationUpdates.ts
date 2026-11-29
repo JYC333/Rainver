@@ -70,6 +70,7 @@ import {
 } from "./gmailDigests.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
+import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
 
 const PROPOSE = "source.gmail.application_updates.propose" as const;
 const LIST = "source.gmail.application_updates.list" as const;
@@ -125,7 +126,7 @@ const EFFECT_LABEL: Record<GmailApplicationUpdateEffect, string> = {
 
 /** What the one card tells the owner before they decide (shown only to them). */
 export function applicationUpdatesCardSummary(payload: {
-  mailbox_email: string; effects: readonly GmailApplicationUpdateEffect[]; binding: Pick<GmailDigestRuntimeBinding, "agent_name" | "model_label"> | null; change?: boolean; audience?: GmailCardAudience | null; include_sent?: boolean;
+  mailbox_email: string; effects: readonly GmailApplicationUpdateEffect[]; binding: Pick<GmailDigestRuntimeBinding, "agent_name" | "model_label"> | null; change?: boolean; audience?: GmailCardAudience | null; include_sent?: boolean; recover_failed_delivery?: true;
 }): string {
   const facts = payload.effects.map((effect) => EFFECT_LABEL[effect]).join(", ");
   // ADR 0036: what runs is chosen on the card, independent of the conversation it was asked in.
@@ -138,7 +139,9 @@ export function applicationUpdatesCardSummary(payload: {
   const choose = payload.binding ? "" : " No Agent and model is chosen yet: choose one that can run it before accepting.";
   // ADR 0037: launched as that conversation launches its turns; a runtime's explicit fallback report stops the round.
   const fallback = " It runs as your own conversation with that Agent runs. If its runtime reports that it answered with another model, that round stops, posts nothing and you get one notice; what was already handed out before the report cannot be taken back.";
-  return `${head}${where} Accepting, declining or withdrawing, archiving, deleting and sending are never automatic. It runs only on the Agent and model you accept here; changing them is a new card.${fallback}${choose}${payload.change ? " This changes your existing automation for this mailbox and Project." : ""}`;
+  const recovery = payload.recover_failed_delivery
+    ? ` If automatic delivery paused after repeated Run failures and the same mailbox consent is still active, accepting also checks mail since the last successful delivery or the start of that consent, whichever is later. The check looks back up to ${GMAIL_SYNC_LIMITS.recoveryMaxDays} days and up to ${GMAIL_SYNC_LIMITS.recoveryPageSize} recent messages. Previously processed messages keep their recorded outcome.` : "";
+  return `${head}${where} Accepting, declining or withdrawing, archiving, deleting and sending are never automatic. It runs only on the Agent and model you accept here; changing them is a new card.${fallback}${choose}${payload.change ? " This changes your existing automation for this mailbox and Project." : ""}${recovery}`;
 }
 
 /** What `draftOnly` returns instead of inserting the card: the part one combined card (`gmail_setup`) carries. */
@@ -187,12 +190,14 @@ export async function proposeGmailApplicationUpdates(db: Queryable, config: Serv
       [existing ? { agentId: existing.agent_id, binding: existing.runtime_binding } : null, { agentId: run.agent_id!, binding: drafting }]);
     const audience = shared ? await gmailCardAudience(tx, { spaceId, sessionId: run.session_id!, readers: turn.conversation.readers, isMainline: turn.conversation.isMainline }) : null;
     const binding = preset?.binding ?? null;
-    const summary = applicationUpdatesCardSummary({ mailbox_email: connection.mailbox_email, effects, binding, change, audience, include_sent: true });
+    const recoverFailedDelivery = change ? true as const : undefined;
+    const summary = applicationUpdatesCardSummary({ mailbox_email: connection.mailbox_email, effects, binding, change, audience, include_sent: true, recover_failed_delivery: recoverFailedDelivery });
     const payload = {
       proposal_type: "gmail_digest_create", action_id: PROPOSE, kind: "application", connection_id: connection.id, connection_generation: connection.generation,
       mailbox_email: connection.mailbox_email, project_id: projectId, session_id: run.session_id, agent_id: preset?.agentId ?? run.agent_id,
       local_time: null, time_zone: null, shared_conversation: shared, effects, include_sent: true, runtime_binding: binding, ...(audience ? { audience } : {}),
       replaces_digest_id: existing?.id ?? null, replaces_proposal_id: existing?.proposal_id ?? null,
+      ...(recoverFailedDelivery ? { recover_failed_delivery: true } : {}),
     };
     if (options.draftOnly) {
       options.draftOnly({ payload, summary, change });

@@ -1125,7 +1125,8 @@ async function invokeProviderWithPool(
         }
         const decision = error.resilience;
         if (body.single_attempt) {
-          await recordFailure(store, candidate, decision);
+          // Caller cancellation is not evidence of a bad credential.
+          if (!body.signal?.aborted) await recordFailure(store, candidate, decision);
           throw error;
         }
         if (decision.failure_class === "permanent") {
@@ -2156,38 +2157,49 @@ function isNumberArray(value: unknown): value is number[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "number" && Number.isFinite(entry));
 }
 
+/** Official regional endpoints only. Never send a key to a catalog on another origin. */
+function miniMaxModelsUrl(provider: ProviderInfo): string | null {
+  if (provider.provider_type !== "minimax" || !provider.base_url) return null;
+  const match = /^https:\/\/(api\.(?:minimaxi\.com|minimax\.io))\/(?:anthropic|v1)\/?$/.exec(provider.base_url);
+  return match ? `https://${match[1]}/v1/models` : null;
+}
+
 export async function listProviderModels(
   store: ProviderCommandStore,
   spaceId: string,
   providerId: string,
   subjectUserId: string | null,
   spend: CredentialSpendBasis,
+  preferLive = false,
 ): Promise<{ models: string[]; source: "configured" | "live" }> {
   const configured = await store.listConfiguredModels(spaceId, providerId);
-  if (configured.length > 0) return { models: configured, source: "configured" };
-  await store.authorizeCredentialSpend(spaceId, providerId, spend);
-  const target = await store.getInvocationTarget(spaceId, providerId, subjectUserId);
-  const provider = target.provider;
-  const apiKey = target.candidates.find((c) => c.api_key)?.api_key ?? null;
-  if (provider.provider_type === "ollama" && provider.base_url) {
-    const data = (await parseJsonResponse(
-      await fetchProviderResponse(target.network_profile, `${provider.base_url.replace(/\/+$/, "")}/api/tags`),
-    )) as { models?: Array<{ name?: string }> };
-    return {
-      models: (data.models ?? []).map((m) => m.name).filter((m): m is string => Boolean(m)),
-      source: "live",
-    };
+  const fallback = { models: configured, source: "configured" as const };
+  if (!preferLive && configured.length > 0) return fallback;
+  try {
+    await store.authorizeCredentialSpend(spaceId, providerId, spend);
+    const target = await store.getInvocationTarget(spaceId, providerId, subjectUserId);
+    const provider = target.provider;
+    const apiKey = target.candidates.find(candidate => candidate.api_key)?.api_key;
+    const miniMaxUrl = miniMaxModelsUrl(provider);
+    const ollama = provider.provider_type === "ollama" && provider.base_url;
+    const openAi = ["openai", "openrouter", "openai_compatible"].includes(provider.provider_type);
+    const url = miniMaxUrl ?? (ollama
+      ? `${provider.base_url!.replace(/\/+$/, "")}/api/tags`
+      : openAi ? `${openAiBase(provider)}/models` : null);
+    if (!url || (miniMaxUrl && (!preferLive || !apiKey))) return fallback;
+    const data = await parseJsonResponse(await fetchProviderResponse(target.network_profile, url, {
+      headers: !ollama && apiKey ? { authorization: `Bearer ${apiKey}` } : undefined,
+      redirect: "error",
+      signal: AbortSignal.timeout(5_000),
+    })) as { models?: Array<{ name?: string }>; data?: Array<{ id?: string }> };
+    const entries = ollama ? data?.models : data?.data;
+    const models = Array.isArray(entries) ? [...new Set(entries.map(entry =>
+      ollama ? (entry as { name?: string })?.name : (entry as { id?: string })?.id,
+    ).filter((id): id is string => typeof id === "string" && Boolean(id.trim())
+      && (!miniMaxUrl || /^MiniMax-M\d[\w.-]*$/i.test(id))))] : [];
+    return models.length ? { models, source: "live" } : fallback;
+  } catch (error) {
+    if (preferLive) return fallback;
+    throw error;
   }
-  if (["openai", "openrouter", "openai_compatible"].includes(provider.provider_type)) {
-    const headers: Record<string, string> = {};
-    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-    const data = (await parseJsonResponse(
-      await fetchProviderResponse(target.network_profile, `${openAiBase(provider)}/models`, { headers }),
-    )) as { data?: Array<{ id?: string }> };
-    return {
-      models: (data.data ?? []).map((m) => m.id).filter((m): m is string => Boolean(m)),
-      source: "live",
-    };
-  }
-  return { models: [], source: "configured" };
 }

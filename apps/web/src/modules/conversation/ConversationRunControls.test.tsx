@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Artifact, Run } from '../../types/api'
@@ -85,6 +85,49 @@ describe('ConversationRunControls', () => {
     runsApiMock.artifacts.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 })
     runsApiMock.get.mockResolvedValue(run({ status: 'cancelled' }))
     runsApiMock.authorizationRequests.mockResolvedValue([])
+  })
+
+  it('waits for the current cancellation poll before starting another', async () => {
+    vi.useFakeTimers()
+    try {
+      const cancelling = run({ status: 'cancelling' })
+      let fail!: (error: Error) => void
+      runsApiMock.get.mockResolvedValue(cancelling)
+      runsApiMock.get.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+      const view = render(<MemoryRouter><ConversationRunControls runId={cancelling.id} run={cancelling} /></MemoryRouter>)
+
+      view.rerender(<MemoryRouter><ConversationRunControls runId={cancelling.id} run={{ ...cancelling }} /></MemoryRouter>)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1400) })
+      expect(runsApiMock.get).toHaveBeenCalledTimes(1)
+      await act(async () => { fail(new Error('Temporary read failure')) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+      expect(runsApiMock.get).toHaveBeenCalledTimes(2)
+      view.unmount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+      expect(runsApiMock.get).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels an in-flight poll when the parent supplies a terminal Run', async () => {
+    vi.useFakeTimers()
+    try {
+      const cancelling = run({ status: 'cancelling' })
+      let finish!: (value: Run) => void
+      runsApiMock.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      const view = render(<MemoryRouter><ConversationRunControls runId={cancelling.id} run={cancelling} /></MemoryRouter>)
+      const signal = runsApiMock.get.mock.lastCall?.[1].signal
+      expect(signal?.aborted).toBe(false)
+
+      view.rerender(<MemoryRouter><ConversationRunControls runId={cancelling.id} run={run({ status: 'cancelled' })} /></MemoryRouter>)
+      expect(signal?.aborted).toBe(true)
+      await act(async () => { finish(cancelling); await vi.advanceTimersByTimeAsync(1400) })
+      expect(screen.getByText(/Turn cancelled; partial output is retained/)).toBeInTheDocument()
+      expect(runsApiMock.get).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('stops the selected old waiting run without stopping the replacement', async () => {
@@ -279,6 +322,13 @@ describe('ConversationRunControls', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('backend changed')
     expect(onRetry).toHaveBeenCalledWith('run-1')
   })
+  it.each(['succeeded', 'degraded'] as const)('offers no retry for a %s Run whose turn failed, and says why', status => {
+    // Its reply could not be delivered, but the Run carried its instruction out: the server refuses to run it again.
+    render(<MemoryRouter><ConversationRunControls runId="run-1" run={run({ status })} onRetry={vi.fn()} turnFailed /></MemoryRouter>)
+    expect(screen.queryByRole('button', { name: /retry turn/i })).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent(/not run again/i)
+  })
+
   it('approves the exact authorization in its source Space without generic resume', async () => {
     runsApiMock.authorizationRequests.mockResolvedValue([{ id: 'authorization-b', status: 'pending', reason: 'Allow this operation' }])
     runsApiMock.get.mockResolvedValue(run({ status: 'running' }))

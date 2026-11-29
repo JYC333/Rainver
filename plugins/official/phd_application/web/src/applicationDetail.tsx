@@ -1,9 +1,13 @@
+import { ApplicationHistory } from './applicationHistory';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { blank, Field, k, Notice, touch, useOperations, type Ctx } from './viewKit';
+import { ContactHistory } from './contactHistory';
+import { blank, deadlineLabel, Field, k, Notice, TaskStatusBadge, touch, useOperations, type Ctx } from './viewKit';
 import { MaterialNotes } from './materialNotes';
+import { preparationBlock, type Opportunity } from '../../discovery';
+import { OpportunityEvidence } from './opportunitiesView';
 import { LinkPicker } from './linkPicker';
 import { recordName, statusVariant, tabOf, type Application, type Contact, type Detail, type Open } from './records';
-import { DEADLINE_KINDS, DECISION_STATUSES, FUNDING_SUBMISSIONS, MATERIAL_KINDS, MATERIAL_STATUSES, PROGRESS_STATUSES } from '../../domain';
+import { DEADLINE_KINDS, DECISION_STATUSES, FUNDING_SUBMISSIONS, MATERIAL_KINDS, MATERIAL_STATUSES, PERSON_DECIDED_STATUSES, PROGRESS_STATUSES } from '../../domain';
 
 /**
  * One program application or funding record, created and read the same way from
@@ -113,14 +117,48 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
   const canEdit = ctx.projectCanWrite !== false;
   const editable = canEdit && !a.archived;
   const funding = a.track === 'funding', automatic = a.submission === 'automatic';
-  const decisions = DECISION_STATUSES.filter(v => !(automatic && v === 'submitted'));
+  const decisions = DECISION_STATUSES.filter(v => v !== 'submitted' || (!automatic && a.status !== 'offer'));
   const sourceUrl = a.source?.url && /^https?:\/\//i.test(a.source.url) ? a.source.url : null;
+  const offerDeadline = a.status === 'offer' ? detail.deadlines
+    .filter(deadline => deadline.kind === 'decision')
+    .sort((first, second) => first.due_on.localeCompare(second.due_on))[0] : undefined;
+  const result = PERSON_DECIDED_STATUSES.some(status => status === a.status);
   return <div className="space-y-4">
     <header><h3 className="break-words text-xl font-semibold">{a.program}</h3><p className="text-sm text-muted-foreground">{a.institution}</p></header>
+    <ui.Card className="mb-0"><ui.CardContent className="space-y-3">
+      <dl className="grid gap-3 text-sm sm:grid-cols-3">
+        <div><dt className="text-xs text-muted-foreground">{t(k('current_status'))}</dt><dd><Badge variant={statusVariant(a.status)}>{t(k(`status.${a.status}`))}</Badge></dd></div>
+        <div><dt className="text-xs text-muted-foreground">{t(k('next_deadline'))}</dt><dd>{a.next_deadline ? deadlineLabel(ui, a.next_deadline) : t(k('no_deadline'))}</dd></div>
+        <div><dt className="text-xs text-muted-foreground">{t(k('materials'))}</dt><dd>{automatic ? t(k('no_checklist')) : t(k('materials_progress'), a.materials)}</dd></div>
+      </dl>
+      {a.status === 'offer' && <div className="space-y-1 text-sm">
+        <Badge variant="warning">{t(k('offer_awaiting_response'))}</Badge>
+        {offerDeadline && <p>{deadlineLabel(ui, offerDeadline)} {offerDeadline.task_id && <ui.TaskLink id={offerDeadline.task_id}>{t(k('open_task'))}</ui.TaskLink>}</p>}
+      </div>}
+      {result && <p className="text-sm font-medium">{t(k('confirmed_result'), { result: t(k(`status.${a.status}`)) })}</p>}
+      {a.result_note && <p className="break-words text-sm text-muted-foreground">{a.result_note}</p>}
+    </ui.CardContent></ui.Card>
     <Notice text={notice} />{proposal && <ProposalLink id={proposal} />}<Notice text={error} tone="alert" />
+    {detail.outreach && <ui.Card><ui.CardContent className="space-y-3">
+      <ui.CardTitle>{t(k('outreach_title'))}</ui.CardTitle>
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        {detail.outreach.task ? <>
+          <ui.TaskLink id={detail.outreach.task.id}>{detail.outreach.task.title || t(k('outreach_task'))}</ui.TaskLink>
+          <TaskStatusBadge ctx={ctx} status={detail.outreach.task.status} />
+        </> : <Notice text={t(k('outreach_task_unavailable'))} />}
+      </div>
+      <div className="space-y-2 text-sm">
+        <a className="break-words underline underline-offset-4" href={detail.outreach.opportunity.source} target="_blank" rel="noreferrer">{detail.outreach.opportunity.title}</a>
+        {detail.outreach.current_opportunity && <CurrentOpportunityEvidence ctx={ctx} item={detail.outreach.current_opportunity} original={detail.outreach.opportunity} />}
+        {!detail.outreach.current_opportunity && <OpportunityEvidence ctx={ctx} item={detail.outreach.opportunity} />}
+      </div>
+      {editable && <>
+        {ui.renderAgentSetup({ label: k('research_outreach'), setupLabel: k('set_up_outreach_assistant'), setupEntry: 'board' })}
+        <Notice text={t(k('outreach_draft_hint'))} />
+      </>}
+    </ui.CardContent></ui.Card>}
     <section className="space-y-3" aria-label={t(k('status_section'))}>
       <h4 className="text-sm font-semibold">{t(k('status_section'))}</h4>
-      <p className="text-sm">{t(k('current_status'))}: <Badge variant={statusVariant(a.status)}>{t(k(`status.${a.status}`))}</Badge>{a.result_note && <span className="ml-2 text-xs text-muted-foreground">{a.result_note}</span>}</p>
       <Field label={t(k('result_note'))}><Input className={touch} disabled={!editable} value={resultNote} onChange={e => setResultNote(e.target.value)} /></Field>
       <div className="grid gap-3 md:grid-cols-2">
         <div className="space-y-2"><Field label={t(k('progress_label'))}><Select ariaLabel={t(k('progress_label'))} disabled={!editable} value={progress} onChange={setProgress} options={PROGRESS_STATUSES.map(v => ({ value: v, label: t(k(`status.${v}`)) }))} /></Field>
@@ -205,6 +243,7 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
       </div>
     </section>}
     <RelatedContacts ctx={ctx} applicationId={a.id} onOpen={onOpen} />
+    <ApplicationHistory ctx={ctx} events={detail.history} />
     <section className="space-y-3 border-t border-border pt-4" aria-label={t(k('facts'))}>
       <h4 className="text-sm font-semibold">{t(k('facts'))}</h4>
       <div className="grid gap-3 md:grid-cols-2">
@@ -240,7 +279,7 @@ function LinkedRecords({ ctx, detail, candidates, target, setTarget, busy, onOpe
   ctx: Ctx; detail: Detail; candidates: Application[]; target: string; setTarget: (id: string) => void; busy: boolean; onOpen: Open;
   onLink: (id: string) => Promise<boolean>; onUnlink: (id: string) => Promise<boolean>;
 }) {
-  const { Button, Badge, Select, t, formatDay } = ctx.ui;
+  const { Button, Badge, Select, t } = ctx.ui;
   const a = detail.application, funding = a.track === 'funding';
   const rows = funding ? detail.applies_to : detail.funding;
   const canEdit = ctx.projectCanWrite !== false;
@@ -254,7 +293,7 @@ function LinkedRecords({ ctx, detail, candidates, target, setTarget, busy, onOpe
           <Badge variant={statusVariant(r.status)}>{t(k(`status.${r.status}`))}</Badge>
           {r.submission && <span>{t(k(`submission.${r.submission}`))}</span>}
           {r.archived && <Badge variant="outline">{t(k('archived'))}</Badge>}
-          <span>{r.next_deadline ? `${formatDay(r.next_deadline.due_on)} · ${r.next_deadline.label || t(k(`deadline_kind.${r.next_deadline.kind}`))}` : t(k('no_deadline'))}</span>
+          <span>{r.next_deadline ? deadlineLabel(ctx.ui, r.next_deadline) : t(k('no_deadline'))}</span>
           {r.submission !== 'automatic' && <span>{t(k('materials_progress'), r.materials)}</span>}
         </span>
       </span>
@@ -278,18 +317,51 @@ function RelatedContacts({ ctx, applicationId, onOpen }: { ctx: Ctx; application
   const { Button, Badge, t, formatDay } = ctx.ui;
   const { query } = useOperations(ctx);
   const [items, setItems] = useState<Contact[] | null>(null), [failed, setFailed] = useState(false);
+  const [history, setHistory] = useState<string | null>(null);
   useEffect(() => { void query<{ items: Contact[] }>('contact.list', { application_id: applicationId }).then(r => { setItems(r.items); setFailed(false); }, () => setFailed(true)); }, [query, applicationId, ctx.projectRevision]);
   return <section className="space-y-3 border-t border-border pt-4" aria-label={t(k('related_contacts'))}>
     <div className="space-y-1"><h4 className="text-sm font-semibold">{t(k('related_contacts'))}</h4><p className="text-xs text-muted-foreground">{t(k('related_contacts_hint'))}</p></div>
     {failed ? <Notice text={t(k('contacts_unavailable'))} /> : items === null ? <p role="status" className="text-sm text-muted-foreground">{t(k('loading'))}</p>
       : items.length === 0 ? <p className="text-sm text-muted-foreground">{t(k('no_related_contacts'))}</p>
-      : <ul className="space-y-2">{items.map(c => <li key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3 text-sm">
+      : <ul className="space-y-2">{items.map(c => <li key={c.id} className="rounded-md border border-border p-3 text-sm"><div className="flex flex-wrap items-center justify-between gap-2">
         <span className="min-w-0 break-words"><span className="font-medium">{c.name}</span> <span className="text-xs text-muted-foreground">{t(k(`role.${c.role}`))}{c.affiliation ? ` · ${c.affiliation}` : ''}</span></span>
         <span className="flex flex-wrap items-center gap-2">
           {c.last_event ? <Badge variant={c.last_event.response === 'positive' ? 'success' : c.last_event.response === 'negative' ? 'destructive' : c.last_event.response === 'awaiting' ? 'warning' : 'muted'}>{t(k(`response.${c.last_event.response}`))} · {formatDay(c.last_event.occurred_on)}</Badge> : <Badge variant="muted">{t(k('not_contacted'))}</Badge>}
+          <Button className={touch} size="sm" variant="ghost" aria-expanded={history === c.id} onClick={() => setHistory(current => current === c.id ? null : c.id)}>{history === c.id ? t(k('hide_history')) : t(k('history'), { count: c.events })}</Button>
           <Button className={touch} size="sm" variant="outline" onClick={() => onOpen('contacts', { id: c.id })}>{t(k('open_contact'))}</Button>
         </span>
+        </div>
+        {history === c.id && <div className="mt-3"><ContactHistory key={c.id} ctx={ctx} contactId={c.id} /></div>}
       </li>)}</ul>}
     <Button className={touch} size="sm" variant="ghost" onClick={() => onOpen('contacts', {})}>{t(k('manage_contacts'))}</Button>
   </section>;
+}
+
+function CurrentOpportunityEvidence({ctx, item, original}: {ctx: Ctx; item: Opportunity; original: Opportunity}) {
+  const {t, formatInstant} = ctx.ui;
+  const block = preparationBlock(item, Date.now());
+  const before = original.verification?.deadline;
+  const after = item.verification?.deadline;
+  const rescheduled = before?.kind === 'fixed' && after?.kind === 'fixed'
+    && Date.parse(before.at) !== Date.parse(after.at);
+  return <>
+    {block && <Notice text={t(k(`errors.opportunity_${block}`))} />}
+    {rescheduled && <dl className="space-y-1 text-sm">
+      <div className="flex flex-wrap gap-x-2">
+        <dt>{t(k('original_official_deadline'))}</dt>
+        <dd><time dateTime={before.at}>{formatInstant(before.at)}</time></dd>
+      </div>
+      <div className="flex flex-wrap gap-x-2">
+        <dt>{t(k('current_official_deadline'))}</dt>
+        <dd><time dateTime={after.at}>{formatInstant(after.at)}</time></dd>
+      </div>
+      <div>
+        <dt className="sr-only">{t(k('official_deadline_source'))}</dt>
+        <dd><a className="break-words underline underline-offset-4" href={after.evidence.url} target="_blank" rel="noreferrer">
+          {t(k('official_deadline_source'))}
+        </a></dd>
+      </div>
+    </dl>}
+    <OpportunityEvidence ctx={ctx} item={item} />
+  </>;
 }

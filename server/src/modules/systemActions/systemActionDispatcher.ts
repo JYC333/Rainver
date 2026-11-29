@@ -233,11 +233,14 @@ export class SystemActionDispatcher {
       {
         invalidInputExecutors:new Map([['source.material.submit',async(input)=>{const {submitMaterialResults}=await import('../sources/materialProcessing/submission.js');return submitMaterialResults(config,run,input);}]]),
         onValidated: (definition, _input, context) => emitActionEvent(definition, "action_invoked", context),
-        onCompleted: (definition, result, context) =>
-          emitActionEvent(definition, "action_completed", context, {
+        onCompleted: async (definition, result, context) => {
+          // The public original executor commits its own attempt-bound receipt before releasing it.
+          if (definition.id === "project.reading.read_public") return;
+          await emitActionEvent(definition, "action_completed", context, {
             policy_decision_record_id: result.policy_decision_record_id,
             ...((result.output as { summary?: Record<string, unknown> }).summary ?? {}),
-          }),
+          });
+        },
         onFailed: (definition, error, context) =>
           emitActionEvent(definition, "action_completed", context, {
             ok: false,

@@ -1,4 +1,4 @@
-import { Unzip, UnzipInflate, unzipSync } from "fflate";
+import { Unzip, UnzipInflate, visitZipDirectory } from "../archives/zip.js";
 import { HttpError } from "../routeUtils/common.js";
 import { isPlatformMetadataPath } from "./skillPackagePaths.js";
 
@@ -19,12 +19,11 @@ export function readSkillArchive(encoded: string): Array<{ path: string; content
   // Let the same ZIP library read the complete central directory without inflating.
   const expected = new Map<string, number>();
   try {
-    unzipSync(archive, { filter(file) {
+    visitZipDirectory(archive, file => {
       if (expected.size >= MAX_ARCHIVE_ENTRIES || expected.has(file.name)) throw new HttpError(422, "Invalid or duplicate ZIP entry");
       if (file.originalSize > 256 * 1024) throw new HttpError(413, "Skill package file is too large");
       expected.set(file.name, file.originalSize);
-      return false;
-    } });
+    });
   } catch (error) {
     if (error instanceof HttpError) throw error;
     throw new HttpError(422, "Invalid or incomplete Skill ZIP archive");

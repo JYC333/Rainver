@@ -56,10 +56,15 @@ function sceneItems(
     return (logical === path || logical.startsWith(`${path}/`)) &&
       [...new URLSearchParams(query)].every(([key, value]) => searchParams.get(key) === value)
   }
-  const bestLen = Math.max(-1, ...routeItems.filter(it => matches(it.to)).map(it => it.to.length))
-  return routeItems.map(it => ({
-    to: spaceHref(spaceId, it.to), label: it.label, depth: it.depth,
-    active: matches(it.to) && it.to.length === bestLen,
+  let bestLen = -1
+  const matched = routeItems.map(item => {
+    const isMatch = matches(item.to)
+    if (isMatch) bestLen = Math.max(bestLen, item.to.length)
+    return { item, isMatch }
+  })
+  return matched.map(({ item, isMatch }) => ({
+    to: spaceHref(spaceId, item.to), label: item.label, depth: item.depth,
+    active: isMatch && item.to.length === bestLen,
   }))
 }
 

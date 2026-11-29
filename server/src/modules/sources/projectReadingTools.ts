@@ -15,6 +15,8 @@ import { projectReadingRecords } from '../reader/readingRecords.js';
 import { normalizeSourceConnectionReadGovernance } from './sourceConsent.js';
 import type { SourceConnectionRow } from './sourceRepositoryRows.js';
 import { assertReadingRunEgress } from './readingMethods/context.js';
+import { readPublicOriginal } from './publicOriginalRead.js';
+import { currentWebOriginal, evidenceAttempt, originalReadReceipt } from './webOriginal.js';
 import { loadSourceConnectionIdsForTargets, sourceConnectionIdsFromMetadata } from '../retrieval/sourcePolicy.js';
 
 /** Project conversations read the same retained materials as Reading, without
@@ -45,7 +47,7 @@ export class ProjectReadingTools {
     return audience;
   }
 
-  private async document(itemId: string, snapshotId?: string) {
+  async document(itemId: string, snapshotId?: string) {
     const audience = await this.scope(itemId);
     const type = snapshotId ? 'source_snapshot' : 'source_item';
     const id = snapshotId ?? itemId;
@@ -127,18 +129,38 @@ export class ProjectReadingTools {
     return { item_id: input.item_id, items, next_offset: page.next_offset, truncated: page.truncated };
   }
 
-  async read(input: { item_id: string; snapshot_id: string; offset?: number; limit?: number }) {
+  async read(input: Parameters<ProjectReadingTools['readWithEvidence']>[0]) {
+    return (await this.readWithEvidence(input)).result;
+  }
+
+  async readWithEvidence(input: { item_id: string; snapshot_id: string; offset?: number; limit?: number }) {
+    // Freeze the attempt before reading so a delayed body cannot issue a
+    // usable reference after this Run is relaunched.
+    const attempt = this.run.status === 'running' && await evidenceAttempt(this.db, this.run.space_id, this.run.id);
     const doc = await this.document(input.item_id, input.snapshot_id);
-    const offset = input.offset ?? 0, end = offset + (input.limit ?? 12000);
-    return { item_id: input.item_id, snapshot_id: input.snapshot_id, title: doc.title, source_uri: doc.source_uri,
-      text: doc.plain_text.slice(offset, end), content_hash: doc.content_hash, provenance: doc.reading_info,
-      next_offset: end < doc.plain_text.length ? end : null, truncated: end < doc.plain_text.length };
+    const offset = input.offset ?? 0, limit = input.limit ?? 12000, end = offset + limit;
+    const text = doc.plain_text.slice(offset, end);
+    const origin = attempt && text && await currentWebOriginal(this.db, this.run.space_id, (await this.scope()).map(member => member.user_id),
+      input.item_id, input.snapshot_id, doc.artifact_id);
+    const receipt = origin && attempt && originalReadReceipt({...attempt, item_id: input.item_id, snapshot_id: input.snapshot_id,
+      artifact_id: doc.artifact_id!, content_hash: origin.content_hash}, text, offset, limit);
+    return { result: { item_id: input.item_id, snapshot_id: input.snapshot_id, title: doc.title, source_uri: doc.source_uri,
+      text, content_hash: doc.content_hash, provenance: doc.reading_info,
+      ...(receipt && origin ? {original_evidence: {ref: receipt.id, url: origin.url, captured_at: origin.captured_at}} : {}),
+      next_offset: end < doc.plain_text.length ? end : null, truncated: end < doc.plain_text.length }, receipt };
   }
 }
 
 export function registerProjectReadingTools(executors: Map<SystemActionId, SystemActionExecutor>, config: ServerConfig, run: RunRecord) {
-  const service = new ProjectReadingTools(getDbPool(config.databaseUrl!), config, run);
-  for (const operation of ['list', 'records', 'read'] as const) {
+  const db = getDbPool(config.databaseUrl!);
+  const service = new ProjectReadingTools(db, config, run);
+  executors.set('project.reading.read_public', (input, context) => readPublicOriginal(db, config, run, input as never, context));
+  executors.set('project.reading.read', async input => {
+    const {result, receipt} = await service.readWithEvidence(input as never);
+    return {modelResult: {ok: true, tool: 'project.reading.read', ...result},
+      summary: {tool_name: 'project.reading.read', ok: true, ...(receipt ? {original_read: receipt} : {})}};
+  });
+  for (const operation of ['list', 'records'] as const) {
     const action = `project.reading.${operation}` as const;
     executors.set(action, async input => ({ modelResult: { ok: true, tool: action, ...await service[operation](input as never) }, summary: { tool_name: action, ok: true } }));
   }

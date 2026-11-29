@@ -1,6 +1,14 @@
+import {persistRunContextTaint} from '../src/modules/runs/contextTaint.js';
+import {outboundGuard} from '../src/modules/sources/outboundUrlSafety.js';
+import {SourceExtractionWorker} from '../src/modules/sources/extractionWorker.js';
+import {publicAddressGuard} from './support/outboundGuard.js';
+import {OperationalAlertService} from '../src/modules/notifications/operationalAlerts.js';
+import {seedPhdSearchRuntime} from './support/phdSearchRuntime.js';
+import {PgRouteDecisionRepository} from '../src/modules/routing/repository.js';
+import {activityModule} from '../src/modules/activity/index.js';
 import { runTool as callRunTool } from "./support/runTool.js";
 import {randomUUID} from 'node:crypto';
-import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
@@ -10,20 +18,41 @@ import {getOfficialPlugin} from '../src/modules/plugins/registry.js';
 import {withTransaction} from '../src/db/tx.js';
 import {loadConfig} from '../src/config.js';
 import {useTestDatabase} from './support/testDatabase.js';
-import {seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
+import {seedAgentWithVersion, seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
+import {seedTestModelProvider} from './support/providerTaskFixture.js';
+import {PgProjectAgentRepository} from '../src/modules/projects/projectAgents.js';
+import {ProjectOverviewService} from '../src/modules/projects/overviewService.js';
+import {registerAutomationsProjectIntegration} from '../src/modules/automations/projectIntegration.js';
+import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {runsModule} from '../src/modules/runs/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {CliAgentToolTransport} from '../src/modules/runs/cliToolTransport.js';
 import {PgRunToolIdentityRepository} from '../src/modules/runs/runToolIdentityRepository.js';
-import type {AgentRunRecord} from '../src/modules/runs/repository.js';
+import {PgRunRepository, type AgentRunRecord} from '../src/modules/runs/repository.js';
+import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
+import {scanPhdSearchSchedules} from '../src/modules/plugins/phdSearchSchedule.js';
+import {scanPhdApplicationReminders} from '../src/modules/plugins/phdApplicationReminders.js';
 import type {OperationToolResponse} from '../src/modules/systemActions/operations/agentResult.js';
 import {pruneOperationRequests} from '../src/modules/systemActions/operations/retention.js';
 import {PgTaskRepository} from '../src/modules/tasks/repository.js';
 import {lockSourceRetrievalReleaseBatch, sourceRetrievalReleaseProjects} from '../src/modules/sources/retrievalReleaseLocks.js';
 import {loadProjectChatActionPreviews} from '../src/modules/agents/projectChatActionPreviews.js';
+import {pluginRoleAgentRefusal} from '../src/modules/plugins/agentRoleAdmission.js';
+import {ConversationExecutionContextService} from '../src/modules/sessions/executionContextService.js';
+import {RoomService} from '../src/modules/rooms/service.js';
+import {RoomRosterService} from '../src/modules/rooms/rosterService.js';
 import {pluginToolPins} from '../src/modules/plugins/dataAccess.js';
+
+async function enableWechatForProject(db: { query: typeof import('pg').Pool.prototype.query }, spaceId: string, projectId: string, userId: string) {
+  // Queue admission only. Connector transport and encrypted binding are covered
+  // by projectNotificationsDb.test.ts.
+  await db.query(`INSERT INTO personal_notification_connectors (user_id, channel, generation, secret_ref, ready)
+    VALUES ($1, 'wechat', $2, 'test-binding', true)`, [userId, randomUUID()]);
+  await db.query(`INSERT INTO project_notification_preferences (project_id, space_id, user_id, wechat_enabled)
+    VALUES ($1, $2, $3, true)`, [projectId, spaceId, userId]);
+}
 
 /**
  * The bundled application management package (`plugins/official/phd_application`,
@@ -33,7 +62,7 @@ import {pluginToolPins} from '../src/modules/plugins/dataAccess.js';
  */
 const db = useTestDatabase(import.meta.filename);
 const pid = 'phd_application';
-const opId = (name: string) => name.startsWith('task.') || name.startsWith('knowledge.') ? name : `plugin.${pid}.${name}`;
+const opId = (name: string) => name.startsWith('task.') || name.startsWith('knowledge.') || name.startsWith('project.reading.') ? name : `plugin.${pid}.${name}`;
 const plugin = BUILT_IN_PLUGINS.find(p => p.id === pid) as RainverPlugin;
 let host: PluginHost, space: string, owner: string, writer: string, viewer: string, projectA: string, projectB: string, config: ReturnType<typeof loadConfig>, app: ReturnType<typeof buildModuleServer>;
 
@@ -55,7 +84,7 @@ beforeEach(async () => {
   await addPerson(writer, 'member');
   await addPerson(viewer, 'viewer');
   config = loadConfig({SERVER_DATABASE_URL: db.connectionUri});
-  app = buildModuleServer(config, [systemActionsModule, runsModule]);
+  app = buildModuleServer(config, [systemActionsModule, runsModule, activityModule]);
   host = new PluginHost([plugin]);
   host.activate(app, config);
   await app.ready();
@@ -64,7 +93,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { __setAuthIdentityForTests(null); await app?.close(); });
 const as = (user: string) => __setAuthIdentityForTests({spaceId: space, userId: user});
-const action = (id: string, payload: Record<string, unknown>, key = randomUUID()) => app.inject({method: 'POST', url: `/api/v1/actions/${id}`, headers: {'idempotency-key': key}, payload});
+const action = (id: string, payload: Record<string, unknown>, key: string = randomUUID()) => app.inject({method: 'POST', url: `/api/v1/actions/${id}`, headers: {'idempotency-key': key}, payload});
 const query = (id: string, input: Record<string, unknown>) => app.inject({method: 'GET', url: `/api/v1/queries/${id}?input=${encodeURIComponent(JSON.stringify(input))}`});
 const command = (name: string, input: Record<string, unknown>, project = projectA) => action(opId(name), {project_id: project, ...input});
 const read = (name: string, input: Record<string, unknown> = {}, project = projectA) => query(opId(name), {project_id: project, ...input});
@@ -76,9 +105,9 @@ const ok = async <T = any>(response: Promise<{statusCode: number; body: string; 
 const bind = (project: string) => ok(action('official_plugin.project_binding.bind', {plugin_id: pid, project_id: project}));
 const future = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
 const rows = async (table: string) => (await db.pool.query(`SELECT * FROM plugin_phd_application.${table} WHERE space_id=$1 ORDER BY created_at,id`, [space])).rows;
-async function agentRun(user: string, project: string | null, tools: string[], session: string | null = null) {
+async function agentRun(user: string, project: string | null, tools: string[], session: string | null = null, existing?: {id: string; version_id: string}) {
   const runId = randomUUID();
-  await seedRun(db.pool, {id: runId, space, owner: user, agent: randomUUID(), version: randomUUID()});
+  await seedRun(db.pool, {id: runId, space, owner: user, agent: existing?.id ?? randomUUID(), version: existing?.version_id ?? randomUUID(), existingAgent: !!existing});
   const grants = tools.map(t => ({action_id: opId(t), approval_behavior: 'none' as const, side_effecting: true}));
   await db.pool.query(`UPDATE runs SET status='running',trigger_origin='manual',instructed_by_user_id=$2,owner_user_id=$2,visibility='private',project_id=$3,permission_snapshot_json=$4::jsonb,session_id=$5 WHERE id=$1`,
     [runId, user, project, JSON.stringify({tool_grants: grants, plugin_tool_pins: pluginToolPins(config, grants)}), session]);
@@ -89,6 +118,141 @@ const agentCall = async (runId: string, name: string, args: Record<string, unkno
   const run = (await db.pool.query<AgentRunRecord>('SELECT * FROM runs WHERE id=$1', [runId])).rows[0]!;
   return (await new CliAgentToolTransport(config, {actionEventSink: async () => {}}).call(run, {id: randomUUID(), name: opId(name), arguments: args})) as OperationToolResponse;
 };
+async function readOriginal(runId: string, item: string, snapshot: string, limit?: number) {
+  const run = (await db.pool.query<AgentRunRecord>('SELECT * FROM runs WHERE id=$1', [runId])).rows[0]!;
+  return await new CliAgentToolTransport(config).call(run, {
+    id: randomUUID(), name: 'project.reading.read', arguments: {item_id: item, snapshot_id: snapshot, limit},
+  }) as {ok: boolean; original_evidence?: {ref: string; url: string; captured_at: string}};
+}
+
+async function publicReadFixture(runId: string, requested: string, destination: string, text: string) {
+  const identity = new PgRunToolIdentityRepository(db.pool);
+  const launch = randomUUID();
+  await db.pool.query("UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1 AND status='running'", [runId, launch]);
+  const token = await identity.issue({id: runId, space_id: space}, 60_000, null, launch);
+  const call = (name: string, args: object) => callRunTool(config, runId, token, name, args);
+  const pin = vi.spyOn(outboundGuard, 'pin').mockImplementation(publicAddressGuard.pin);
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  try {
+    const tools = await callRunTool(config, runId, token);
+    expect(tools.json().tools).toEqual(expect.arrayContaining([expect.objectContaining({name: 'project.reading.read_public'})]));
+    for (const unsafe of ['http://127.0.0.1/private', destination + '&access_token=secret', destination + '&x-api-key=hidden', destination + '&client_api_key=hidden', destination + '&rlkey=hidden']) {
+      const refused = await call('project.reading.read_public', {url: unsafe});
+      expect(refused.json()).toMatchObject({ok: false});
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    fetch.mockResolvedValueOnce(new Response(null, {status: 302, headers: {location: 'https://example.edu/private?sig=secret'}}));
+    expect((await call('project.reading.read_public', {url: requested})).json()).toMatchObject({ok: false});
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockClear()
+      .mockResolvedValueOnce(new Response(null, {status: 302, headers: {location: destination}}))
+      .mockResolvedValueOnce(new Response(text, {headers: {'content-type': 'text/html'}}));
+    const response = await call('project.reading.read_public', {url: requested});
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({ok: true, original_evidence: {url: destination}});
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([requested, destination]);
+    await expectPublicReceipt(runId, response.json());
+    return {ref: response.json().original_evidence.ref as string, call, original: response.json()};
+  } finally {
+    fetch.mockRestore();
+    pin.mockRestore();
+  }
+}
+
+async function expectPublicReceipt(runId: string, original: {
+  text: string; requested_url: string; original_evidence: {ref: string; url: string; captured_at: string};
+}) {
+  const {ref, url, captured_at} = original.original_evidence;
+  const events = await db.pool.query(`SELECT metadata_json->'public_original_read' AS receipt FROM run_events
+    WHERE run_id=$1 AND event_type='action_completed' AND status='succeeded'
+      AND metadata_json->>'action_id'='project.reading.read_public'
+      AND metadata_json #>> '{public_original_read,id}'=$2`, [runId, ref]);
+  expect(events.rows).toEqual([{receipt: expect.objectContaining({
+    id: ref, url, captured_at, requested_url: original.requested_url, text: original.text,
+  })}]);
+}
+
+async function capturePage(project: string, source: string, text: string, at?: string,
+  options: {item?: string; response?: Response} = {}) {
+  const item = options.item ?? randomUUID();
+  if (!options.item) await db.pool.query(`INSERT INTO source_items
+    (id,space_id,project_id,owner_user_id,created_by_user_id,visibility,item_type,title,source_uri,content_state,
+     retention_policy,first_seen_at,last_seen_at,created_at,updated_at)
+    VALUES($1,$2,$3,$4,$4,'space_shared','external_url','Official page',$5,'metadata_only','full_text',now(),now(),now(),now())`,
+  [item, space, project, owner, `${source}/fixture/${item}`]);
+  const job = randomUUID();
+  await db.pool.query(`INSERT INTO extraction_jobs(id,space_id,source_item_id,job_type,status,metadata_json,created_at)
+    VALUES($1,$2,$3,'extract_text','pending','{}',now())`, [job, space, item]);
+  const fetch = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response(null, {status: 302, headers: {location: source}}))
+    .mockResolvedValueOnce(options.response ?? new Response(text, {headers: {'content-type': 'text/plain'}}));
+  try {
+    const result = await new SourceExtractionWorker(db.pool, config, publicAddressGuard).runPendingJob(job, space);
+    if (options.response && !options.response.ok) {
+      expect(result.status).toBe('failed');
+      return {item, snapshot: ''};
+    }
+    expect(result.status).toBe('succeeded');
+  } finally { fetch.mockRestore(); }
+  const {rows: [row]} = await db.pool.query<{id: string}>(
+    "SELECT id FROM source_snapshots WHERE space_id=$1 AND metadata_json->>'job_id'=$2 AND snapshot_type='extracted'", [space, job]);
+  expect(row).toBeDefined();
+  if (at) await db.pool.query('UPDATE source_snapshots SET captured_at=$2 WHERE id=$1', [row!.id, at]);
+  return {item, snapshot: row!.id};
+}
+
+type EvidenceFixture = {
+  verification?: {
+    checked_at: string;
+    status?: {state: string; evidence: {excerpt: string}};
+    eligibility?: {excerpt: string};
+    funding?: {excerpt: string};
+    deadline?: {evidence: {excerpt: string}};
+    conflicts: {excerpt: string}[];
+  };
+};
+async function proveSearch(run: string, project: string, source: string, results: unknown[]) {
+  const byTime = new Map<string, Set<string>>();
+  const parsed = results as EvidenceFixture[];
+  for (const {verification: v} of parsed) {
+    if (!v) continue;
+    const excerpts = byTime.get(v.checked_at) ?? new Set();
+    for (const quote of [v.status?.evidence, v.eligibility, v.funding, v.deadline?.evidence, ...v.conflicts]) {
+      if (quote) excerpts.add(quote.excerpt);
+    }
+    byTime.set(v.checked_at, excerpts);
+  }
+  if (!byTime.size) byTime.set(new Date(Date.now() - 1000).toISOString(), new Set(['Official programme page']));
+  const refs = new Map<string, string>();
+  for (const [at, excerpts] of byTime) {
+    const {item, snapshot} = await capturePage(project, source, [...excerpts].join('\n'), at);
+    const read = await readOriginal(run, item, snapshot);
+    expect(read).toMatchObject({ok: true, original_evidence: {url: source}});
+    refs.set(at, read.original_evidence!.ref);
+  }
+  const evidenced = parsed.map(candidate => {
+    const v = candidate.verification;
+    if (!v) return candidate;
+    const evidence_ref = refs.get(v.checked_at)!;
+    const quote = <T extends object>(value: T) => ({...value, evidence_ref});
+    return {...candidate, verification: {...v,
+      ...(v.status ? {status: {...v.status, evidence: quote(v.status.evidence)}} : {}),
+      ...(v.eligibility ? {eligibility: quote(v.eligibility)} : {}),
+      ...(v.funding ? {funding: quote(v.funding)} : {}),
+      ...(v.deadline ? {deadline: {...v.deadline, evidence: quote(v.deadline.evidence)}} : {}),
+      conflicts: v.conflicts.map(quote),
+    }};
+  });
+  return {source_evidence_refs: [...refs.values()], results: evidenced};
+}
+async function saveEvidence(source: string, results: unknown[]) {
+  const run = await agentRun(owner, projectA, ['opportunity_search.save', 'project.reading.read']);
+  const evidence = await proveSearch(run, projectA, source, results);
+  const response = await agentCall(run, 'opportunity_search.save', {criteria: ['Systems'], sources: [source], coverage_gaps: [], ...evidence});
+  expect(response.httpStatus, JSON.stringify(response.body)).toBe(200);
+  return response.body.data as {created: number; existing: number; batch_id: string; outcome: string};
+}
+
 /** A Room conversation in Project A that every listed person reads. */
 async function sharedRoom(users: string[]) {
   const room = randomUUID(), session = randomUUID();
@@ -102,6 +266,605 @@ const proposalStatus = async (id: string) => (await db.pool.query<{status: strin
 const phd = {institution: 'ETH Zurich', program: 'PhD in Computer Science', department: 'Systems Group', intake: 'Fall 2027', source: {label: 'Department call', url: 'https://example.edu/phd'}};
 
 describe('PhD Application package (PhD track)', () => {
+  it('freezes a search, claims one scheduled slot, and saves its results once under live authority', async () => {
+    const project = await action('project.create', {name: 'Recurring PhD search', setup: 'phd_application'});
+    expect(project.statusCode, project.body).toBe(201);
+    const projectId = project.json().data.id as string;
+    const source = 'https://example.edu/systems?jobId=SYS1';
+    const search = {project_id: projectId, criteria: ['Distributed systems'], sources: [source], coverage_gaps: [], results: []};
+    const batch = await ok(action(opId('opportunity_search.save'), search));
+    const input = {project_id: projectId, schedule: {batch_id: batch.batch_id, frequency: 'daily', timezone: 'Europe/London'}};
+    const configure = () => ok(action(opId('opportunity_schedule.configure'), input));
+    const invalid = await action(opId('opportunity_schedule.configure'), {
+      ...input, schedule: {...input.schedule, timezone: 'Invalid/Zone'},
+    });
+    expect(reason(invalid)).toBe('invalid_timezone');
+    expect(reason(await action(opId('opportunity_schedule.configure'), input))).toBe('opportunity_search_runtime_unavailable');
+    const {rows: [assistant]} = await db.pool.query<{id: string}>(
+      "SELECT id FROM agents WHERE space_id=$1 AND source_role_id='phd_application.assistant'", [space]);
+    const profile = await seedPhdSearchRuntime(db.pool, space, assistant!.id);
+    const configured = await configure();
+    expect(configured).toMatchObject({criteria: search.criteria, batch_id: batch.batch_id, frequency: 'daily', timezone: 'Europe/London'});
+    expect(await configure()).toEqual(configured);
+    const fire = new Date(configured.next_run_at as string);
+    await Promise.all([scanPhdSearchSchedules(config, fire), scanPhdSearchSchedules(config, fire)]);
+    const scheduled = (await db.pool.query<AgentRunRecord>("SELECT * FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectId])).rows;
+    expect(scheduled).toHaveLength(1);
+    const [run] = scheduled;
+    expect(await new PgRunRepository(db.pool, config).checkRunExecutionAuthorization(run!)).toEqual({allowed: true});
+    expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='agent_run' AND payload_json->>'run_id'=$1", [run!.id])).rows).toHaveLength(1);
+    // Route through the production selector. The model tool calls below use
+    // synthetic observations, without starting a vendor runtime or network search.
+    const routed = await new PgRouteDecisionRepository(db.pool).routeRun(run!);
+    expect(routed.runtime_profile_id).toBe(profile);
+    expect(routed.runtime_profile_snapshot_json).toMatchObject({backend_mode: 'runtime_native'});
+    expect((await new PgRunRepository(db.pool, config).claimRunExecution({run_id: run!.id, space_id: space,
+      started_at: new Date().toISOString()})).outcome).toBe('started');
+    const busySlot = new Date((await configure()).next_run_at);
+    const failedAdmission = vi.spyOn(PgProjectAgentRepository.prototype, 'projectUsesAgent')
+      .mockRejectedValueOnce(new Error('Temporary Project Agent lookup failure'));
+    try {
+      await expect(scanPhdSearchSchedules(config, busySlot)).rejects.toThrow('PhD search scheduling failed');
+    } finally {
+      failedAdmission.mockRestore();
+    }
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({
+      outcome: 'queued', next_run_at: busySlot.toISOString(),
+    });
+    const altered = await agentCall(run!.id, 'opportunity_search.save', {...search, criteria: ['Changed']});
+    expect(altered.httpStatus, JSON.stringify(altered.body)).toBe(422);
+    const quote = {url: source, excerpt: 'Official announcement'};
+    const candidate = {institution: 'Example University', title: 'Fully funded Systems PhD', reference: 'SYS1', round: 'Fall 2028',
+      source, fit: 'strong', fit_reason: 'Systems', verification: {checked_at: new Date().toISOString(), status: {state: 'open', evidence: quote},
+        eligibility: quote, funding: quote, deadline: {kind: 'rolling', evidence: quote}, conflicts: []}};
+    expect(await rows('opportunities')).toEqual([]);
+    expect((await db.pool.query('SELECT id FROM source_items WHERE project_id=$1', [projectId])).rows).toEqual([]);
+    const entry = 'https://jobs.example.edu/redirect?job=SYS1';
+    const {ref} = await publicReadFixture(run!.id, entry, source, '<main><h1>Official announcement</h1></main>');
+    const official = {...quote, evidence_ref: ref};
+    const submission = {...search, sources: [entry], results: [{...candidate, verification: {
+      ...candidate.verification, status: {state: 'open', evidence: official}, eligibility: official, funding: official,
+      deadline: {kind: 'rolling', evidence: official},
+    }}]};
+    await enableWechatForProject(db.pool, space, projectId, owner);
+    const saved = await agentCall(run!.id, 'opportunity_search.save', submission);
+    expect(saved.httpStatus, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body).toMatchObject({data: {outcome: 'completed'}});
+    expect((await agentCall(run!.id, 'opportunity_search.save', submission)).httpStatus).toBe(409);
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({outcome: 'saved'});
+    await db.pool.query(`UPDATE scheduler_tasks SET state_json=state_json-'last_success'
+      WHERE task_type='phd_opportunity_search' AND metadata_json->>'project_id'=$1`, [projectId]);
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({
+      last_success: {at: expect.any(String), new_count: null, coverage_gaps: 0},
+    });
+    expect((await db.pool.query("SELECT user_id,title FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_opportunity_update'", [projectId])).rows)
+      .toEqual([{user_id: owner, title: 'New verified PhD matches (1)'}]);
+    expect((await db.pool.query('SELECT user_id FROM project_notification_deliveries WHERE project_id=$1', [projectId])).rows)
+      .toEqual([{user_id: owner}]);
+    const inbox = await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectId}`});
+    expect(inbox.json()).toEqual(expect.arrayContaining([expect.objectContaining({
+      title: 'New verified PhD matches (1)',
+      target_path: expect.stringMatching(/opportunities\?batch=[a-z0-9-]+$/),
+    })]));
+
+    const busyCheck = new Date(+busySlot + 60_000);
+    await Promise.all([scanPhdSearchSchedules(config, busyCheck), scanPhdSearchSchedules(config, busyCheck)]);
+    const advanced = await configure();
+    expect(advanced.outcome).toBe('saved');
+    expect(Date.parse(advanced.next_run_at)).toBeGreaterThan(busySlot.getTime());
+    await scanPhdSearchSchedules(config, new Date(busySlot.valueOf() + 60_000));
+    expect((await db.pool.query("SELECT id FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectId])).rows).toHaveLength(1);
+    const delayedSlot = new Date(advanced.next_run_at);
+    const endedAfterSlot = new Date(delayedSlot.valueOf() + 60_000);
+    await db.pool.query("UPDATE runs SET status='succeeded', ended_at=$2 WHERE id=$1", [run!.id, endedAfterSlot]);
+    await scanPhdSearchSchedules(config, endedAfterSlot);
+    expect((await db.pool.query("SELECT id FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectId])).rows).toHaveLength(1);
+    const enqueueSlot = new Date((await configure()).next_run_at);
+    const realEnqueue = PgJobQueueRepository.prototype.enqueue;
+    const fault = vi.spyOn(PgJobQueueRepository.prototype, 'enqueue').mockImplementationOnce(async function (this: PgJobQueueRepository, input) {
+      await realEnqueue.call(this, input);
+      throw new Error('Injected enqueue failure');
+    });
+    try {
+      await expect(scanPhdSearchSchedules(config, enqueueSlot)).rejects.toThrow('PhD search scheduling failed');
+    } finally {
+      fault.mockRestore();
+    }
+    expect((await db.pool.query("SELECT id FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectId])).rows).toHaveLength(1);
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({outcome: 'failed'});
+    const afterFailure = new Date((await configure()).next_run_at);
+    expect(+afterFailure).toBeGreaterThan(+enqueueSlot);
+    await scanPhdSearchSchedules(config, afterFailure);
+    const newer = (await db.pool.query<AgentRunRecord>("SELECT * FROM runs WHERE project_id=$1 AND trigger_origin='automation' AND id<>$2", [projectId, run!.id])).rows[0]!;
+    await ok(action('official_plugin.project_binding.unbind', {plugin_id: pid, project_id: projectId}));
+    expect(await new PgRunRepository(db.pool, config).checkRunExecutionAuthorization(newer)).toMatchObject({allowed: false});
+    expect((await new PgRunRepository(db.pool, config).claimRunExecution({run_id: newer.id, space_id: space,
+      started_at: new Date().toISOString()})).outcome).toBe('authorization_rejected');
+    await bind(projectId);
+    await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [newer.id]);
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({outcome: 'queued'});
+    await scanPhdSearchSchedules(config, new Date(afterFailure.getTime() + 1000));
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({
+      outcome: 'failed', failure_reason: 'round_ended_without_batch',
+    });
+    expect((await ok(read('opportunity_search.list', {}, projectId))).items).toHaveLength(2);
+    await ok(action(opId('opportunity_schedule.configure'), {project_id: projectId, schedule: null}));
+    expect(await new PgRunRepository(db.pool, config).checkRunExecutionAuthorization(newer)).toMatchObject({allowed: false});
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({status: 'paused', next_run_at: null});
+    const resumed = await configure();
+    await db.pool.query('UPDATE agent_runtime_profiles SET enabled=false,is_default=false WHERE id=$1', [profile]);
+    await scanPhdSearchSchedules(config, new Date(resumed.next_run_at));
+    expect(await ok(read('opportunity_schedule.get', {}, projectId))).toMatchObject({
+      status: 'paused', next_run_at: null, outcome: 'unavailable',
+    });
+  });
+
+  it('starts a confirmed exploratory scope without a batch and updates the same schedule under live authority', async () => {
+    const project = await action('project.create', {name: 'Managed PhD search', setup: 'phd_application'});
+    expect(project.statusCode, project.body).toBe(201);
+    const projectId = project.json().data.id as string;
+    const schedule = (name: string, input: Record<string, unknown>, key?: string) =>
+      action(opId(`opportunity_schedule.${name}`), {project_id: projectId, ...input}, key);
+    const get = () => ok(read('opportunity_schedule.get', {}, projectId));
+    const {rows: [assistant]} = await db.pool.query<{id: string}>(
+      "SELECT id FROM agents WHERE space_id=$1 AND source_role_id='phd_application.assistant'", [space]);
+    expect(await ok(read('opportunity_schedule.readiness', {}, projectId))).toBe('runtime_unavailable');
+    await seedPhdSearchRuntime(db.pool, space, assistant!.id);
+    expect(await ok(read('opportunity_schedule.readiness', {}, projectId))).toBe('ready');
+    const preset = await ok(read('opportunity_schedule.preset', {}, projectId));
+    expect(preset.sources[0]).toBe('https://www.ukri.org/');
+    expect(preset.sources).toContain('https://euraxess.ec.europa.eu/jobs/search');
+    expect((await ok(read('opportunity_search.list', {}, projectId))).items).toEqual([]);
+    const selection = {expected_revision: null, scope_kind: 'exploratory', criteria: ['Explore systems', 'Explore security'],
+      source_preset: preset.id, frequency: 'weekly', timezone: 'Europe/London'};
+    const draft = await ok(read('opportunity_schedule.draft', {criteria: selection.criteria, scope_kind: selection.scope_kind}, projectId));
+    const review = new URL(draft.href, 'https://rainver.example');
+    expect(JSON.parse(review.searchParams.get('search_plan')!)).toEqual({criteria: selection.criteria, scope_kind: selection.scope_kind});
+    const planningRun = await agentRun(owner, projectId, ['opportunity_schedule.draft']);
+    expect((await agentCall(planningRun, 'opportunity_schedule.draft', {project_id: projectId,
+      criteria: selection.criteria, scope_kind: selection.scope_kind})).httpStatus).toBe(200);
+    expect(await get()).toBeNull();
+    const key = randomUUID();
+    const confirmed = await ok(schedule('confirm', selection, key));
+    expect(confirmed).toMatchObject({batch_id: null, status: 'active', scope_kind: 'exploratory', immediate_pending: true});
+    expect(await ok(schedule('confirm', selection, key))).toEqual(confirmed);
+    expect(reason(await schedule('confirm', selection))).toBe('opportunity_search_schedule_changed');
+    const tick = (at: string) => scanPhdSearchSchedules(config, new Date(at));
+    const runs = async () => (await db.pool.query<AgentRunRecord>(
+      "SELECT * FROM runs WHERE project_id=$1 AND trigger_origin='automation' ORDER BY created_at,id", [projectId])).rows;
+    const enqueue = vi.spyOn(PgJobQueueRepository.prototype, 'enqueue').mockRejectedValueOnce(new Error('Temporary queue failure'));
+    try {
+      await expect(tick(confirmed.next_run_at)).rejects.toThrow('PhD search scheduling failed');
+    } finally {
+      enqueue.mockRestore();
+    }
+    expect(await runs()).toHaveLength(0);
+    const retry = await get();
+    expect(retry).toMatchObject({immediate_pending: true, outcome: 'failed', failure_reason: 'enqueue_failed'});
+    expect(Date.parse(retry.next_run_at)).toBeGreaterThan(Date.parse(confirmed.next_run_at));
+    await Promise.all([tick(retry.next_run_at), tick(retry.next_run_at)]);
+    const [first] = await runs();
+    expect(await runs()).toHaveLength(1);
+    const repository = new PgRunRepository(db.pool, config);
+    await new PgRouteDecisionRepository(db.pool).routeRun(first);
+    expect((await repository.claimRunExecution({run_id: first.id, space_id: space, started_at: new Date().toISOString()})).outcome).toBe('started');
+    const search = {project_id: projectId, criteria: selection.criteria, scope_kind: 'specific', sources: ['https://example.edu/systems'], coverage_gaps: [], results: []};
+    expect((await agentCall(first.id, 'opportunity_search.save', {...search, ...await proveSearch(first.id, projectId, search.sources[0]!, [])})).httpStatus).toBe(200);
+    expect(await get()).toMatchObject({last_success: {new_count: 0, coverage_gaps: 0}, consecutive_failures: 0});
+    const rowId = async () => (await db.pool.query<{id: string}>(
+      "SELECT id FROM scheduler_tasks WHERE task_type='phd_opportunity_search' AND space_id=$1", [space])).rows[0]?.id;
+    const scheduleId = await rowId();
+
+    const changed = await ok(schedule('confirm', {...selection, expected_revision: confirmed.revision,
+      scope_kind: 'specific', criteria: ['Distributed systems']}));
+    expect(await rowId()).toBe(scheduleId);
+    expect(await repository.checkRunExecutionAuthorization(first)).toMatchObject({allowed: false, error_code: 'phd_search_revoked'});
+    expect((await agentCall(first.id, 'opportunity_search.save', search)).httpStatus).toBeGreaterThanOrEqual(400);
+    await tick(changed.next_run_at);
+    expect(await runs()).toHaveLength(1);
+    expect(await get()).toMatchObject({immediate_pending: true});
+    await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [first.id]);
+    await tick((await get()).next_run_at);
+    const [, second] = await runs();
+    expect(await runs()).toHaveLength(2);
+
+    // A changed role cannot turn a scheduled Run into an ordinary Room Run.
+    await db.pool.query('UPDATE agents SET source_role_id=NULL,source_role_version_id=NULL WHERE id=$1', [assistant!.id]);
+    expect(await repository.checkRunExecutionAuthorization(second)).toMatchObject({allowed: false, error_code: 'phd_search_revoked'});
+    await db.pool.query("UPDATE agents SET source_role_id='phd_application.assistant',source_role_version_id='fixture' WHERE id=$1", [assistant!.id]);
+    const paused = await ok(schedule('control', {action: 'pause', expected_revision: changed.revision}));
+    expect(paused).toMatchObject({status: 'paused', next_run_at: null});
+    expect(reason(await schedule('control', {action: 'run_now', expected_revision: paused.revision}))).toBe('opportunity_search_paused');
+    const resumed = await ok(schedule('control', {action: 'resume', expected_revision: paused.revision}));
+    expect(await repository.checkRunExecutionAuthorization(second)).toMatchObject({allowed: false, error_code: 'phd_search_revoked'});
+    expect(reason(await schedule('control', {action: 'run_now', expected_revision: resumed.revision}))).toBe('opportunity_search_busy');
+    await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE id=$1", [second.id]);
+    expect(await get()).toMatchObject({outcome: null, last_success: {new_count: 0, coverage_gaps: 0}});
+    const immediate = await ok(schedule('control', {action: 'run_now', expected_revision: resumed.revision}));
+    expect(reason(await schedule('control', {action: 'run_now', expected_revision: resumed.revision}))).toBe('opportunity_search_schedule_changed');
+    await Promise.all([tick(immediate.next_run_at), tick(immediate.next_run_at)]);
+    expect(await runs()).toHaveLength(3);
+    const {items: [savedBatch]} = await ok(read('opportunity_search.list', {}, projectId));
+    expect(savedBatch).toMatchObject({criteria: selection.criteria, scope_kind: 'exploratory'});
+    expect(await ok(read('opportunity_search.get', {batch_id: savedBatch.id}, projectId)))
+      .toMatchObject({scope_kind: 'exploratory'});
+    expect(reason(await schedule('configure', {schedule: {
+      batch_id: savedBatch.id, frequency: 'daily', timezone: 'UTC',
+    }}))).toBe('opportunity_search_schedule_changed');
+    expect(reason(await schedule('configure', {schedule: null}))).toBe('opportunity_search_schedule_changed');
+    expect(await get()).toMatchObject({revision: immediate.revision, status: 'active', batch_id: null, outcome: 'queued'});
+
+    const third = (await runs())[2]!;
+    await new PgRouteDecisionRepository(db.pool).routeRun(third);
+    expect((await repository.claimRunExecution({run_id: third.id, space_id: space, started_at: new Date().toISOString()})).outcome).toBe('started');
+    const replacementInput = {...selection, expected_revision: immediate.revision, criteria: [...selection.criteria].reverse()};
+    const replacementKey = randomUUID();
+    const replacement = await ok(schedule('confirm', replacementInput, replacementKey));
+    expect(replacement.criteria).toEqual([...selection.criteria].reverse());
+    expect(replacement.revision).not.toBe(immediate.revision);
+    await tick(replacement.next_run_at);
+    const firstWait = await get();
+    expect(firstWait).toMatchObject({immediate_pending: true, failure_reason: null});
+    expect(await ok(schedule('confirm', replacementInput, replacementKey))).toEqual(replacement);
+    expect(await ok(schedule('confirm', {...replacementInput, expected_revision: replacement.revision}))).toEqual(firstWait);
+    const oldLimit = new Date(Date.parse(replacement.next_run_at) + 10 * 60_000).toISOString();
+    const amendedInput = {...replacementInput, expected_revision: replacement.revision, timezone: 'UTC'};
+    const amended = await ok(schedule('confirm', amendedInput));
+    expect(amended.revision).not.toBe(replacement.revision);
+    expect(reason(await schedule('confirm', amendedInput))).toBe('opportunity_search_schedule_changed');
+    await Promise.all([tick(oldLimit), tick(oldLimit)]);
+    const renewedWait = await get();
+    expect(renewedWait).toMatchObject({revision: amended.revision, status: 'active', immediate_pending: true, failure_reason: null});
+    expect(renewedWait.next_run_at).toBe(new Date(Date.parse(oldLimit) + 60_000).toISOString());
+    const waitLimit = Date.parse(oldLimit) + 10 * 60_000;
+    await tick(new Date(waitLimit - 1).toISOString());
+    expect(await runs()).toHaveLength(3);
+    expect(await get()).toMatchObject({status: 'active', next_run_at: new Date(waitLimit).toISOString()});
+    await Promise.all([tick(new Date(waitLimit).toISOString()), tick(new Date(waitLimit).toISOString())]);
+    const stalled = await get();
+    expect(stalled).toMatchObject({status: 'paused', outcome: 'failed', failure_reason: 'previous_round_stalled',
+      immediate_pending: false, consecutive_failures: 1, auto_paused: true, next_run_at: null});
+    expect(await runs()).toHaveLength(3);
+    expect(await rowId()).toBe(scheduleId);
+    expect(reason(await schedule('control', {action: 'resume', expected_revision: stalled.revision})))
+      .toBe('opportunity_search_previous_round_stalled');
+    expect(reason(await schedule('confirm', {...amendedInput, expected_revision: stalled.revision, frequency: 'daily'})))
+      .toBe('opportunity_search_previous_round_stalled');
+    expect(await get()).toEqual(stalled);
+    expect((await agentCall(third.id, 'opportunity_search.save', {...search, criteria: ['Distributed systems']})).httpStatus).toBeGreaterThanOrEqual(400);
+    expect((await db.pool.query("SELECT id FROM activity_records WHERE project_id=$1 AND payload_json->>'search_schedule'='true'", [projectId])).rows)
+      .toHaveLength(1);
+    expect((await db.pool.query('SELECT id FROM project_notification_deliveries WHERE project_id=$1', [projectId])).rows).toEqual([]);
+    const stopped = await ok(action('run.stop', {run_id: third.id}));
+    expect(stopped).toMatchObject({run_id: third.id, status: 'cancelling'});
+    expect(await repository.getRun(space, third.id)).toMatchObject({status: 'cancelled', ended_at: expect.anything()});
+    const recovered = await ok(schedule('control', {action: 'resume', expected_revision: stalled.revision}));
+    expect(recovered).toMatchObject({status: 'active', failure_reason: null, consecutive_failures: 0, immediate_pending: true});
+    await Promise.all([tick(recovered.next_run_at), tick(recovered.next_run_at)]);
+    expect(await runs()).toHaveLength(4);
+    expect(await get()).toMatchObject({revision: recovered.revision, outcome: 'queued', immediate_pending: false});
+    expect((await ok(read('opportunity_search.list', {}, projectId))).items).toHaveLength(1);
+    await ok(schedule('control', {action: 'pause', expected_revision: recovered.revision}));
+  });
+
+  it('does not promote a first limited batch after resume or the next enqueue', async () => {
+    await bind(projectA);
+    const assistant = randomUUID();
+    await seedAgentWithVersion(db.pool, {space, owner, agent: assistant, version: randomUUID()});
+    await db.pool.query("UPDATE agents SET source_role_id='phd_application.assistant',source_role_version_id='fixture' WHERE id=$1", [assistant]);
+    await new PgProjectAgentRepository(db.pool).upsertActive({spaceId: space, projectId: projectA, agentId: assistant, userId: owner});
+    await seedPhdSearchRuntime(db.pool, space, assistant);
+    const criteria = ['Systems'];
+    const state = await ok(command('opportunity_schedule.confirm', {expected_revision: null, criteria, scope_kind: 'specific',
+      source_preset: 'uk_then_europe', frequency: 'weekly', timezone: 'UTC'}));
+    await scanPhdSearchSchedules(config, new Date(state.next_run_at));
+    const repository = new PgRunRepository(db.pool, config);
+    const run = (await db.pool.query<AgentRunRecord>("SELECT * FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectA])).rows[0]!;
+    await new PgRouteDecisionRepository(db.pool).routeRun(run);
+    expect((await repository.claimRunExecution({run_id: run.id, space_id: space, started_at: state.next_run_at})).outcome).toBe('started');
+    const limited = await agentCall(run.id, 'opportunity_search.save', {
+      project_id: projectA, criteria, sources: [], coverage_gaps: [], results: [],
+    });
+    expect(limited.body).toMatchObject({data: {outcome: 'search_limited'}});
+    await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [run.id]);
+    const get = () => ok(read('opportunity_schedule.get'));
+    expect(await get()).toMatchObject({last_success: null, failure_reason: 'search_limited'});
+    const paused = await ok(command('opportunity_schedule.control', {action: 'pause', expected_revision: state.revision}));
+    const resumed = await ok(command('opportunity_schedule.control', {action: 'resume', expected_revision: paused.revision}));
+    expect(resumed).toMatchObject({last_success: null});
+    await scanPhdSearchSchedules(config, new Date(resumed.next_run_at));
+    expect(await get()).toMatchObject({last_success: null, outcome: 'queued'});
+    expect((await rows('opportunity_searches'))).toMatchObject([{evidence: {outcome: 'search_limited'}}]);
+    await ok(command('opportunity_schedule.control', {action: 'pause', expected_revision: resumed.revision}));
+  });
+
+  it('bounds consecutive failed rounds, retains coverage, and privately links recovery without WeChat', async () => {
+    // This Project predates the dedicated PhD setup. Bind its plugin and
+    // attach the existing companion just as setup on an ordinary Project does.
+    const projectId = projectA;
+    const assistant = randomUUID();
+    await bind(projectId);
+    await seedAgentWithVersion(db.pool, {space, owner, agent: assistant, version: randomUUID()});
+    await db.pool.query("UPDATE agents SET source_role_id='phd_application.assistant',source_role_version_id='fixture' WHERE id=$1", [assistant]);
+    await new PgProjectAgentRepository(db.pool).upsertActive({spaceId: space, projectId, agentId: assistant, userId: owner});
+    await seedPhdSearchRuntime(db.pool, space, assistant);
+    const get = () => ok(read('opportunity_schedule.get', {}, projectId));
+    const control = (actionName: string, expected_revision: string) => ok(action(opId('opportunity_schedule.control'),
+      {project_id: projectId, action: actionName, expected_revision}));
+    await enableWechatForProject(db.pool, space, projectId, owner);
+    const criteria = ['Funded systems PhDs'];
+    let state = await ok(action(opId('opportunity_schedule.confirm'), {
+      project_id: projectId, expected_revision: null, criteria, scope_kind: 'specific',
+      source_preset: 'uk_then_europe', frequency: 'weekly', timezone: 'UTC',
+    }));
+    const repository = new PgRunRepository(db.pool, config);
+    for (let index = 0; index <= 3; index++) {
+      const at = new Date(state.next_run_at);
+      await scanPhdSearchSchedules(config, at);
+      const {rows: [run]} = await db.pool.query<AgentRunRecord>(
+        "SELECT * FROM runs WHERE project_id=$1 AND ended_at IS NULL AND trigger_origin='automation'", [projectId]);
+      if (index === 0) {
+        await new PgRouteDecisionRepository(db.pool).routeRun(run);
+        expect((await repository.claimRunExecution({run_id: run.id, space_id: space, started_at: at.toISOString()})).outcome).toBe('started');
+        const result = await agentCall(run.id, 'opportunity_search.save', {
+          project_id: projectId, criteria, sources: ['https://example.edu/systems'],
+          coverage_gaps: ['A second department could not be reached'], ...await proveSearch(run.id, projectId, 'https://example.edu/systems', []),
+        });
+        expect(result.httpStatus).toBe(200);
+      } else if (index === 1) {
+        await new PgRouteDecisionRepository(db.pool).routeRun(run);
+        expect((await repository.claimRunExecution({run_id: run.id, space_id: space, started_at: at.toISOString()})).outcome).toBe('started');
+        const input = {project_id: projectId, criteria, sources: [], coverage_gaps: [], results: []};
+        const limited = await agentCall(run.id, 'opportunity_search.save', input);
+        expect(limited.httpStatus, JSON.stringify(limited.body)).toBe(200);
+        expect(limited.body).toMatchObject({data: {outcome: 'search_limited'}});
+        expect((await agentCall(run.id, 'opportunity_search.save', input)).httpStatus).toBe(409);
+        expect(await get()).toMatchObject({
+          outcome: 'failed', failure_reason: 'search_limited', consecutive_failures: 1,
+          last_success: {new_count: 0, coverage_gaps: 1},
+        });
+      }
+      await db.pool.query("UPDATE runs SET status=$2,ended_at=$3 WHERE id=$1",
+        [run.id, index === 0 ? 'succeeded' : 'failed', new Date(+at + 1000)]);
+      if (index > 1) expect(await get()).toMatchObject({
+        outcome: 'queued', failure_reason: null, consecutive_failures: index - 1,
+      });
+      await Promise.all([scanPhdSearchSchedules(config, new Date(+at + 2000)), scanPhdSearchSchedules(config, new Date(+at + 2000))]);
+      state = await get();
+      expect(state).toMatchObject({consecutive_failures: index, last_success: {new_count: 0, coverage_gaps: 1},
+        auto_paused: index === 3, status: index === 3 ? 'paused' : 'active'});
+    }
+    expect(state.next_run_at).toBeNull();
+    const notices = await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectId}`});
+    expect(notices.json().filter((item: {title: string}) => item.title === 'PhD opportunity search paused'))
+      .toEqual([expect.objectContaining({target_path: `/projects/${projectId}/plugins/phd_application/opportunities`})]);
+    expect((await db.pool.query('SELECT id FROM project_notification_deliveries WHERE project_id=$1', [projectId])).rows).toEqual([]);
+    const resumed = await control('resume', state.revision);
+    expect(resumed).toMatchObject({status: 'active', auto_paused: false, consecutive_failures: 0});
+    await control('pause', resumed.revision);
+  });
+
+  it('defers recoverable pre-enqueue failures without starving later due schedules', async () => {
+    const agent = randomUUID();
+    await seedAgentWithVersion(db.pool, {space, owner, agent, version: randomUUID()});
+    await db.pool.query("UPDATE agents SET source_role_id='phd_application.assistant',source_role_version_id='fixture' WHERE id=$1", [agent]);
+    await seedPhdSearchRuntime(db.pool, space, agent);
+    const fire = new Date('2030-01-03T10:00:00Z');
+    const projects: string[] = [];
+    for (let i = 0; i < 25; i++) {
+      const projectId = randomUUID();
+      projects.push(projectId);
+      await db.pool.query(`INSERT INTO projects(id,space_id,owner_user_id,name,status,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'active',now(),now())`, [projectId, space, owner, `Scheduled project ${i}`]);
+      await bind(projectId);
+      await new PgProjectAgentRepository(db.pool).upsertActive({spaceId: space, projectId, agentId: agent, userId: owner});
+      const batch = await ok(command('opportunity_search.save', {
+        criteria: ['Systems'], sources: ['https://example.edu/phd'], coverage_gaps: [], results: [],
+      }, projectId));
+      await ok(command('opportunity_schedule.configure', {
+        schedule: {batch_id: batch.batch_id, frequency: 'daily', timezone: 'UTC'},
+      }, projectId));
+      await db.pool.query(`UPDATE scheduler_tasks SET next_run_at=$2
+        WHERE task_type='phd_opportunity_search' AND metadata_json->>'project_id'=$1`,
+      [projectId, new Date(+fire - (25 - i) * 60_000)]);
+    }
+    const listCandidates = PgRouteDecisionRepository.prototype.listCandidates;
+    const fault = vi.spyOn(PgRouteDecisionRepository.prototype, 'listCandidates').mockImplementation(async function (
+      this: PgRouteDecisionRepository, ...args: Parameters<typeof listCandidates>
+    ) {
+      await listCandidates.apply(this, args);
+      throw new Error('Temporary routing lookup failure');
+    });
+    try {
+      await expect(scanPhdSearchSchedules(config, fire)).rejects.toMatchObject({
+        errors: Array.from({length: 20}, () => expect.objectContaining({message: 'Temporary routing lookup failure'})),
+      });
+    } finally {
+      fault.mockRestore();
+    }
+    const queuedProjects = async () => (await db.pool.query<{project_id: string}>(`
+      SELECT project_id FROM runs WHERE space_id=$1 AND trigger_origin='automation' ORDER BY project_id`, [space]))
+      .rows.map(row => row.project_id);
+    expect(await queuedProjects()).toEqual([]);
+    await Promise.all([scanPhdSearchSchedules(config, fire), scanPhdSearchSchedules(config, fire)]);
+    expect(await queuedProjects()).toEqual(projects.slice(20).sort());
+    await Promise.all([scanPhdSearchSchedules(config, new Date(+fire + 60_000)),
+      scanPhdSearchSchedules(config, new Date(+fire + 60_000))]);
+    expect(await queuedProjects()).toEqual([...projects].sort());
+    const {rows: [remaining]} = await db.pool.query(`SELECT count(*)::int AS count FROM scheduler_tasks
+      WHERE space_id=$1 AND task_type='phd_opportunity_search' AND metadata_json ? 'retry_after'`, [space]);
+    expect(remaining!.count).toBe(0);
+
+    // An old slot that was busy does not consume a later elapsed slot after downtime.
+    const project = projects[0]!;
+    await db.pool.query(`UPDATE runs SET status='failed',ended_at='2030-01-04T09:05:00Z'
+      WHERE project_id=$1 AND trigger_origin='automation'`, [project]);
+    const recovery = new Date('2030-01-06T10:00:00Z');
+    // All 25 schedules are due and a single scan handles at most 20.
+    await scanPhdSearchSchedules(config, recovery);
+    await scanPhdSearchSchedules(config, recovery);
+    expect(await queuedProjects()).toEqual([...projects, project].sort());
+  });
+
+  it('refuses oversight-only Agents and rechecks the native backend at routing', async () => {
+    await bind(projectA);
+    const agent = randomUUID();
+    await seedAgentWithVersion(db.pool, {space, owner: writer, agent, version: randomUUID()});
+    await db.pool.query("UPDATE agents SET source_role_id='phd_application.assistant',source_role_version_id='fixture',visibility='private' WHERE id=$1", [agent]);
+    await db.pool.query("UPDATE spaces SET oversight_mode='full' WHERE id=$1", [space]);
+    await new PgProjectAgentRepository(db.pool).upsertActive({spaceId: space, projectId: projectA, agentId: agent, userId: writer});
+    const profile = await seedPhdSearchRuntime(db.pool, space, agent);
+    const batch = await ok(command('opportunity_search.save', {
+      criteria: ['Systems'], sources: ['https://example.edu/phd'], coverage_gaps: [], results: [],
+    }));
+    const schedule = {schedule: {batch_id: batch.batch_id, frequency: 'daily', timezone: 'UTC'}};
+    expect(await contentDecisionFromDb(db.pool, {spaceId: space, userId: owner}, 'agent', agent)).not.toBe('deny');
+    expect(reason(await command('opportunity_schedule.configure', schedule))).toBe('opportunity_search_agent_unavailable');
+    await db.pool.query("UPDATE agents SET visibility='space_shared' WHERE id=$1", [agent]);
+    const configured = await ok(command('opportunity_schedule.configure', schedule));
+    await scanPhdSearchSchedules(config, new Date(configured.next_run_at));
+    const {rows: [run]} = await db.pool.query<AgentRunRecord>("SELECT * FROM runs WHERE project_id=$1 AND trigger_origin='automation'", [projectA]);
+    const provider = await seedTestModelProvider(db.pool, {space, owner});
+    await db.pool.query(`UPDATE agent_runtime_profiles
+      SET backend_mode='model_provider', model_provider_id=$2, model_name='test-model' WHERE id=$1`, [profile, provider]);
+    const router = new PgRouteDecisionRepository(db.pool);
+    expect(await router.listCandidates(space, agent, owner)).toEqual(expect.arrayContaining([
+      expect.objectContaining({runtime_profile_id: profile, backend_mode: 'model_provider', host_bound: true}),
+    ]));
+    await expect(router.routeRun(run!)).rejects.toMatchObject({code: 'route_no_candidate'});
+    expect((await db.pool.query('SELECT model_provider_id FROM runs WHERE id=$1', [run!.id])).rows)
+      .toEqual([{model_provider_id: null}]);
+  });
+
+  it('deduplicates deadline, interview and Task reminders and queues WeChat only for an opted-in recipient', async () => {
+    await bind(projectA);
+    const due = new Date().toISOString().slice(0, 10);
+    const tick = new Date(due + 'T00:00:00Z');
+    const dueAt = new Date(tick.getTime() - 60_000).toISOString();
+    await ok(command('application.create', {...phd, create_tasks: true, deadlines: [{kind: 'application', due_on: due}]}));
+    const {application_id: interview} = await ok(command('application.create', {
+      ...phd, program: 'Interview example', deadlines: [{kind: 'interview', due_on: due}],
+    }));
+    const task = await action('task.create', {project_id: projectA, title: 'Due on the Board', due_at: dueAt});
+    expect(task.statusCode, task.body).toBe(201);
+    const taskId = task.json().data.task_id;
+    await ok(action('task.update', {task_id: taskId, assigned_user_id: writer}));
+    await enableWechatForProject(db.pool, space, projectA, owner);
+    await scanPhdApplicationReminders(config, tick);
+    await scanPhdApplicationReminders(config, tick);
+    expect((await db.pool.query('SELECT user_id FROM project_notification_deliveries WHERE project_id=$1', [projectA])).rows)
+      .toEqual(Array.from({length: 3}, () => ({user_id: owner})));
+    const reminders = async () => (await db.pool.query("SELECT user_id,title FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_application_reminder' ORDER BY title,user_id=$2 DESC", [projectA, owner])).rows;
+    expect(await reminders()).toEqual([
+      {user_id: owner, title: 'PhD application deadline coming up'},
+      {user_id: owner, title: 'PhD interview coming up'},
+      {user_id: owner, title: 'Project task due'},
+      {user_id: writer, title: 'Project task due'},
+    ]);
+    const inbox = await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectA}`});
+    expect(inbox.statusCode, inbox.body).toBe(200);
+    expect(inbox.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({title: 'Project task due', target_path: expect.stringMatching(/\/tasks\//)}),
+      expect.objectContaining({title: 'PhD application deadline coming up', target_path: expect.stringMatching(/board\?record=/)}),
+    ]));
+    const alerts = new OperationalAlertService(db.pool);
+    const outreach = async (title: string, status: 'ready' | 'withdrawn') => {
+      const source = 'https://example.edu/phd';
+      const {batch_id} = await ok(command('opportunity_search.save', {
+        criteria: ['Systems'], sources: [source], coverage_gaps: [],
+        results: [{institution: phd.institution, title, reference: title, round: '2027', source, fit: 'possible', fit_reason: 'Systems'}],
+      }));
+      const batch = await ok(read('opportunity_search.get', {batch_id}));
+      const {application_id} = await ok(command('opportunity.prepare_outreach', {
+        batch_id, opportunity_id: batch.results[0].id, batch_result_index: 0,
+      }));
+      const {rows: [linked]} = await db.pool.query<{outreach_task_id: string}>(`
+        UPDATE plugin_phd_application.applications SET status=$2 WHERE id=$1 RETURNING outreach_task_id`,
+      [application_id, status]);
+      const id = linked!.outreach_task_id;
+      await db.pool.query('UPDATE tasks SET due_at=$2 WHERE id=$1', [id, dueAt]);
+      return id;
+    };
+    const readyTask = await outreach('Open outreach', 'ready');
+    const withdrawnTask = await outreach('Withdrawn outreach', 'withdrawn');
+    await scanPhdApplicationReminders(config, tick);
+    expect((await db.pool.query('SELECT source_task_id FROM activity_records WHERE source_task_id=ANY($1::text[])',
+      [[readyTask, withdrawnTask]])).rows).toEqual([{source_task_id: readyTask}]);
+    await ok(action('task.update', {task_id: withdrawnTask, assigned_user_id: owner}));
+    await scanPhdApplicationReminders(config, tick);
+    expect((await db.pool.query('SELECT user_id FROM activity_records WHERE source_task_id=$1', [withdrawnTask])).rows)
+      .toEqual([{user_id: owner}]);
+
+    // More notices than pool connections still resolve under the request's own scope.
+    for (let i = 0; i < 30; i++) {
+      await alerts.emit({spaceId: space, projectId: projectA, userId: owner, kind: 'phd_application_reminder',
+        dedupeKey: randomUUID(), title: `Interview follow-up ${i}`, message: 'Private reminder', payload: {application_id: interview}});
+    }
+    const batchInbox = (await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectA}&limit=200`})).json();
+    const followUps = batchInbox.filter((item: {title: string}) => item.title.startsWith('Interview follow-up'));
+    expect(followUps).toHaveLength(30);
+    expect(followUps.every((item: {target_path: string}) =>
+      item.target_path === `/projects/${projectA}/plugins/phd_application/board?record=${interview}`)).toBe(true);
+    registerAutomationsProjectIntegration();
+    const identity = {spaceId: space, userId: owner};
+    const {batch_id: batchId} = await ok(command('opportunity_search.save', {
+      criteria: ['Systems'], sources: ['https://example.edu/phd'], coverage_gaps: [], results: [],
+    }));
+    const notices = [
+      {kind: 'gmail_monitor_matches', title: 'Private Gmail matches', message: 'Private Gmail summary'},
+      {kind: 'phd_opportunity_update', title: 'Private PhD search update', message: 'Private search summary', payload: {batch_id: batchId}},
+    ] as const;
+    for (const notice of notices) {
+      await alerts.emit({...notice, spaceId: space, projectId: projectA, userId: owner, dedupeKey: randomUUID()});
+    }
+    await alerts.emit({spaceId: space, projectId: projectA, kind: 'automation_fire_failed',
+      dedupeKey: randomUUID(), title: 'Shared automation alert', message: 'Shared status'});
+
+    const boardPath = `/projects/${projectA}/plugins/phd_application/board?record=${interview}`;
+    const batchPath = `/projects/${projectA}/plugins/phd_application/opportunities?batch=${batchId}`;
+    const ownerInbox = (await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectA}&limit=200`})).json();
+    expect(ownerInbox).toEqual(expect.arrayContaining([
+      expect.objectContaining({title: notices[0].title, content: notices[0].message}),
+      expect.objectContaining({title: notices[1].title, target_path: batchPath}),
+    ]));
+    const pulse = await ProjectOverviewService.fromConfig(config).getOverview(identity, projectA, "personal");
+    expect(pulse.attention).toEqual(expect.arrayContaining([
+      expect.objectContaining({title: notices[0].title, summary: notices[0].message}),
+      expect.objectContaining({title: notices[1].title, summary: notices[1].message, href: batchPath}),
+      expect.objectContaining({href: boardPath}),
+    ]));
+    await withTransaction(db.pool, async client => {
+      const roomOverview = await new ProjectOverviewService(client, config).getOverview(identity, projectA, "shared");
+      expect(roomOverview.attention).toEqual([expect.objectContaining({title: 'Shared automation alert'})]);
+    });
+    const taskPath = `/projects/${projectA}/tasks/${taskId}`;
+    await alerts.emit({spaceId: space, projectId: projectA, userId: writer, kind: 'phd_application_reminder',
+      dedupeKey: randomUUID(), title: 'Task pointer', message: 'Task reminder', sourceTaskId: taskId});
+    const urlOnlyAlerts = [['Task URL', `/spaces/${space}${taskPath}`], ['Application URL', `/spaces/${space}${boardPath}`],
+      ['Search URL', `/spaces/${space}${batchPath}`], ['Foreign link', '//example.invalid/evil'],
+      ['Wrong Project', `/spaces/${space}/projects/${projectB}/tasks/${taskId}`]];
+    for (const [title, href] of urlOnlyAlerts) {
+      await alerts.emit({spaceId: space, projectId: projectA, userId: writer, kind: 'phd_application_reminder',
+        dedupeKey: randomUUID(), title, message: title, payload: {href}});
+    }
+    const activity = async () => (await app.inject({method: 'GET', url: '/api/v1/activity'})).json();
+    as(writer);
+    expect(await activity()).toEqual(expect.arrayContaining([
+      expect.objectContaining({title: 'Task pointer', target_path: taskPath}),
+      ...urlOnlyAlerts.map(([title]) => expect.objectContaining({title, target_path: null})),
+    ]));
+    const writerTitles = (await activity()).map((item: {title: string}) => item.title);
+    for (const title of ['PhD interview coming up', ...notices.map(notice => notice.title)]) {
+      expect(writerTitles).not.toContain(title);
+    }
+    await db.pool.query("UPDATE project_members SET status='revoked' WHERE space_id=$1 AND project_id=$2 AND user_id=$3", [space, projectA, writer]);
+    await db.pool.query('UPDATE tasks SET due_at=$2 WHERE id=$1', [taskId, new Date(tick.getTime() + 60_000)]);
+    expect((await activity()).find((item: {title: string}) => item.title === 'Task pointer')?.target_path ?? null).toBeNull();
+    as(owner);
+    await scanPhdApplicationReminders(config, new Date(tick.getTime() + 120_000));
+    expect((await reminders()).filter(value => value.user_id === writer && value.title === 'Project task due')).toHaveLength(1);
+  });
+
   it('ships as a disabled-by-default Project-level package; contacts are personal, applications normal', async () => {
     const descriptor = getOfficialPlugin(pid, config)!;
     expect(descriptor).toMatchObject({project_binding: 'required', default_enabled: false, scope: 'space'});
@@ -110,6 +873,615 @@ describe('PhD Application package (PhD track)', () => {
     expect(plugin.operationManifest!.core_ports).toEqual(['tasks.create', 'references.resolve', 'notes.read', 'notes.draft']);
     // Every entry is closed until an owner-level person binds the Project.
     expect((await command('application.create', phd)).statusCode).toBe(404);
+  });
+
+  it('provisions the plugin, role and draft in the same idempotent Project creation', async () => {
+    const key = randomUUID(), input = {name: 'Doctoral search', setup: 'phd_application'};
+    const first = await action('project.create', input, key);
+    expect(first.statusCode, first.body).toBe(201);
+    const id = first.json().data.id as string;
+    expect((await action('project.create', input, key)).json()).toEqual(first.json());
+    expect((await db.pool.query(`SELECT binding.status, agent.source_role_id, roster.role, session.title
+      FROM official_plugin_project_bindings binding
+      JOIN rooms room ON room.project_id=binding.project_id AND room.is_mainline
+      JOIN room_agent_members roster ON roster.room_id=room.id
+      JOIN agents agent ON agent.id=roster.agent_id
+      JOIN sessions session ON session.room_id=room.id AND session.metadata_json->>'execution_setup_started'='true'
+      WHERE binding.project_id=$1 AND binding.plugin_id=$2 AND agent.access_project_id=$1`, [id, pid])).rows)
+      .toEqual([{status: 'bound', source_role_id: 'phd_application.assistant', role: 'member', title: 'PhD Application'}]);
+    const mainline = await db.pool.query(`SELECT room.id, room.conversation_defaults_json, agent.agent_kind
+      FROM rooms room JOIN room_agent_members member ON member.room_id=room.id AND member.role='manager'
+      JOIN agents agent ON agent.id=member.agent_id WHERE room.project_id=$1 AND room.is_mainline`, [id]);
+    expect(mainline.rows).toMatchObject([{agent_kind: 'system_assistant', conversation_defaults_json: [{participating: false}]}]);
+    const beforeRollback = await db.pool.query(`SELECT
+      (SELECT count(*) FROM rooms WHERE space_id=$1) AS rooms,
+      (SELECT count(*) FROM agents WHERE space_id=$1) AS agents`, [space]);
+    expect(await ok(read('opportunity.list', {}, id))).toEqual({items: []});
+
+    const roster = await db.pool.query(`SELECT a.id, a.agent_kind, a.current_version_id AS version_id, s.id AS session_id
+      FROM room_agent_members m JOIN agents a ON a.id=m.agent_id JOIN sessions s ON s.room_id=m.room_id
+      WHERE m.room_id=$1`, [mainline.rows[0].id]);
+    const specialist = roster.rows.find(agent => agent.agent_kind === 'standard');
+    const manager = roster.rows.find(agent => agent.agent_kind === 'system_assistant');
+    const admission = (agent_id: string) => pluginRoleAgentRefusal(db.pool, config, {
+      space_id: space, instructed_by_user_id: owner, project_id: id, session_id: specialist.session_id, agent_id,
+    });
+    expect(await admission(specialist.id)).toBeNull();
+    const run = await agentRun(owner, id, ['opportunity_search.save'], specialist.session_id, specialist);
+    const saved = await agentCall(run, 'opportunity_search.save', {
+      criteria: ['Distributed systems'], sources: ['https://example.edu/phd'], coverage_gaps: ['No open calls'], results: [],
+    });
+    expect(saved.httpStatus, JSON.stringify(saved.body)).toBe(200);
+    expect(saved.body).toMatchObject({data: {created: 0, existing: 0}});
+    await ok(action('official_plugin.project_binding.unbind', {plugin_id: pid, project_id: id}));
+    expect(await admission(specialist.id)).toMatchObject({error_code: 'plugin_agent_project_unbound'});
+    expect(await admission(manager.id)).toBeNull();
+    await bind(id);
+    await withTransaction(db.pool, tx => pluginServiceFor(config).disablePlugin(tx, pid, space, owner));
+    expect(await admission(specialist.id)).toMatchObject({error_code: 'plugin_agent_plugin_disabled'});
+    expect(await admission(manager.id)).toBeNull();
+    const disabledInput = {...input, name: 'Doctoral search by a Space member'};
+    as(writer);
+    const refused = await action('project.create', disabledInput);
+    expect(refused.statusCode, refused.body).toBe(409);
+    expect((await db.pool.query('SELECT id FROM projects WHERE space_id=$1 AND name=$2', [space, disabledInput.name])).rows).toEqual([]);
+    as(owner);
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    expect(await admission(specialist.id)).toBeNull();
+
+    await db.pool.query(`CREATE FUNCTION fail_phd_draft() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic draft failure'; END $$`);
+    await db.pool.query('CREATE TRIGGER fail_phd_draft BEFORE INSERT ON sessions FOR EACH ROW EXECUTE FUNCTION fail_phd_draft()');
+    const retryKey = randomUUID(), retryInput = {...input, name: 'Rollback doctoral search'};
+    try {
+      expect((await action('project.create', retryInput, retryKey)).statusCode).toBe(500);
+      expect((await db.pool.query('SELECT id FROM projects WHERE space_id=$1 AND name=$2', [space, retryInput.name])).rows).toEqual([]);
+      expect((await db.pool.query('SELECT id FROM official_plugin_project_bindings WHERE space_id=$1', [space])).rows).toHaveLength(1);
+      expect((await db.pool.query(`SELECT
+        (SELECT count(*) FROM rooms WHERE space_id=$1) AS rooms,
+        (SELECT count(*) FROM agents WHERE space_id=$1) AS agents`, [space])).rows).toEqual(beforeRollback.rows);
+    } finally {
+      await db.pool.query('DROP TRIGGER fail_phd_draft ON sessions');
+      await db.pool.query('DROP FUNCTION fail_phd_draft()');
+    }
+    expect((await action('project.create', retryInput, retryKey)).statusCode).toBe(201);
+    await new RoomRosterService(db.pool).removeAgent({spaceId: space, userId: owner}, mainline.rows[0].id, specialist.id);
+    expect((await db.pool.query(`SELECT role FROM room_agent_members WHERE room_id=$1 AND status='active'`, [mainline.rows[0].id])).rows)
+      .toEqual([{role: 'manager'}]);
+    await ok(action('project.update', {project_id: id, settings_json: {overview_template: null, other: 'kept'}}));
+    const ordinary = await action('project.create', {name: 'Ordinary Project', settings_json: {overview_template: pid, other: 'initial'}});
+    expect(ordinary.statusCode).toBe(201);
+    const ordinaryId = ordinary.json().data.id;
+    await ok(action('project.update', {project_id: ordinaryId, settings_json: {overview_template: pid, other: 'updated'}}));
+    const projectSettings = async (projectId: string) => (await db.pool.query('SELECT settings_json FROM projects WHERE id=$1', [projectId])).rows[0].settings_json;
+    expect(await projectSettings(id)).toEqual({overview_template: pid, other: 'kept'});
+    expect(await projectSettings(ordinaryId)).toEqual({other: 'updated'});
+    expect((await db.pool.query('SELECT id FROM official_plugin_project_bindings WHERE project_id=$1', [ordinary.json().data.id])).rows).toEqual([]);
+    expect((await db.pool.query('SELECT id FROM sessions WHERE project_id=$1', [ordinary.json().data.id])).rows).toEqual([]);
+    as(writer);
+    const recovered = await action('project.create', disabledInput);
+    expect(recovered.statusCode, recovered.body).toBe(201);
+  });
+
+  it('saves search evidence once and deduplicates across writers within a recruitment round', async () => {
+    await bind(projectA);
+    await bind(projectB);
+    const source = 'https://example.edu/doctoral/position-17', evidence = {url: source, excerpt: 'Rolling admission until the role is filled'};
+    const result = {institution: 'Example University', title: 'PhD in Systems', reference: 'Position 17', round: '2027 intake',
+      source, fit: 'strong', fit_reason: 'Distributed systems',
+      verification: {checked_at: new Date(Date.now() - 60_000).toISOString(),
+        status: {state: 'open', evidence}, eligibility: {...evidence, excerpt: 'Masters in engineering'},
+        funding: {...evidence, excerpt: 'Full studentship'}, deadline: {kind: 'rolling', evidence}, conflicts: []}};
+    const {verification: _verification, ...candidate} = result;
+    const duplicate = {...candidate, institution: '  EXAMPLE UNIVERSITY', reference: 'position   17'};
+    const input = {project_id: projectA, criteria: ['Distributed systems'], sources: [source], coverage_gaps: [], results: [duplicate, result]};
+    const key = randomUUID();
+    const first = await ok(action(opId('opportunity_search.save'), input, key));
+    expect(first).toMatchObject({created: 1, existing: 0, href: expect.stringContaining('/opportunities?batch=')});
+    expect(await ok(action(opId('opportunity_search.save'), input, key))).toEqual(first);
+
+    as(writer);
+    const second = await ok(command('opportunity_search.save', {...input, results: [duplicate, {...result, round: '2028 intake'}]}));
+    expect(second).toMatchObject({created: 1, existing: 1});
+    const opportunities = await ok(read('opportunity.list'));
+    expect(opportunities.items.find((item: {round: string}) => item.round === result.round)).not.toHaveProperty('verification');
+
+    as(viewer);
+    expect((await ok(read('opportunity.list'))).items).toHaveLength(2);
+    expect((await ok(read('opportunity_search.list'))).items).toHaveLength(2);
+    const snapshot = await ok(read('opportunity_search.get', {batch_id: first.batch_id}));
+    expect(snapshot).toMatchObject({criteria: input.criteria, sources: input.sources, outcome: 'search_limited', results: [{title: result.title}, {title: duplicate.title}]});
+    expect(snapshot.results[0].id).toBe(snapshot.results[1].id);
+    expect((await command('opportunity_search.save', input)).statusCode).toBe(404);
+
+    as(owner);
+    expect((await ok(read('opportunity.list', {}, projectB))).items).toEqual([]);
+    expect((await read('opportunity_search.get', {batch_id: first.batch_id}, projectB)).statusCode).toBe(422);
+
+    const session = await sharedRoom([owner, writer, viewer]);
+    const run = await agentRun(writer, projectA, ['opportunity_search.save', 'opportunity.list'], session);
+    const lead = {...candidate, reference: 'Position 18'};
+    const fromAgent = await agentCall(run, 'opportunity_search.save', {
+      criteria: input.criteria, sources: input.sources, coverage_gaps: [], results: [lead],
+    });
+    expect(fromAgent.httpStatus, JSON.stringify(fromAgent.body)).toBe(200);
+    expect(fromAgent.body).toMatchObject({data: {created: 1, existing: 0}});
+    const ranked = await agentCall(run, 'opportunity.list', {});
+    expect(ranked.httpStatus, JSON.stringify(ranked.body)).toBe(200);
+    const rankedItems = (ranked.body.data as {items: {reference: string}[]}).items;
+    expect(rankedItems.map(item => item.reference.toLowerCase().replace(/\s+/g, ' ')))
+      .toEqual(['position 18', 'position 17', 'position 17']);
+  });
+
+  it('reads public originals through a manual zero-Sources Run and counts final URLs even without declared sources', async () => {
+    const created = await action('project.create', {name: 'Manual PhD search', setup: 'phd_application'});
+    expect(created.statusCode, created.body).toBe(201);
+    const project = created.json().data.id as string;
+    const {rows: [assistant]} = await db.pool.query<{id: string; room_id: string; session_id: string; manager_id: string}>(`
+      SELECT a.id, r.id AS room_id, s.id AS session_id, manager.agent_id AS manager_id
+      FROM agents a JOIN room_agent_members m ON m.agent_id=a.id
+      JOIN rooms r ON r.id=m.room_id JOIN sessions s ON s.room_id=r.id
+      JOIN room_agent_members manager ON manager.room_id=r.id AND manager.role='manager' AND manager.status='active'
+      WHERE r.project_id=$1 AND a.source_role_id='phd_application.assistant'`, [project]);
+    const profile = await seedPhdSearchRuntime(db.pool, space, assistant!.id);
+    const managerProfile = await seedPhdSearchRuntime(db.pool, space, assistant!.manager_id);
+    const {rows: [runtime]} = await db.pool.query<{execution_host_id: string}>(
+      'SELECT execution_host_id FROM agent_runtime_profiles WHERE id=$1', [profile]);
+    await new ConversationExecutionContextService(db.pool).initialize({spaceId: space, userId: owner}, assistant!.session_id, {
+      selection: {execution_host_id: runtime!.execution_host_id, primary: {kind: 'managed'}},
+      participant_agent_ids: [assistant!.manager_id, assistant!.id],
+      runtime: {agent_id: assistant!.manager_id, runtime_profile_id: managerProfile, runtime_key: 'opencode', runtime_installation: 'managed:1.0.0'},
+      additional_runtimes: [{agent_id: assistant!.id, runtime_profile_id: profile, runtime_key: 'opencode', runtime_installation: 'managed:1.0.0'}],
+    });
+    const content = 'Read the official vacancy for this search.';
+    const sent = await new RoomService(config, db.pool).sendMessage({spaceId: space, userId: owner}, assistant!.room_id, assistant!.session_id, {
+      content, routing_mode: 'direct', recipient_segments: [{recipient_agent_ids: [assistant!.id], content}],
+      backends: [{agent_id: assistant!.id, runtime_profile_id: profile}],
+    });
+    expect(sent.run_ids).toHaveLength(1);
+    const [run] = sent.run_ids as [string];
+    const runs = new PgRunRepository(db.pool, config);
+    await new PgRouteDecisionRepository(db.pool).routeRun((await runs.getAgentRun(space, run))!);
+    expect((await runs.claimRunExecution({run_id: run, space_id: space, started_at: new Date().toISOString()})).outcome).toBe('started');
+    const source = 'https://example.edu/vacancy?jobId=12';
+    const entry = 'https://jobs.example.edu/apply?job=12';
+    const prefix = 'Applications for this vacancy have closed. [REDACTED_SECRET] ';
+    const secret = 'sk-syntheticfixture0123456789';
+    const padding = 'x'.repeat(11999 - prefix.length);
+    const body = `<main><p>Applications for this vacancy have closed. ${secret} ${padding}😀 confirmed.</p></main>`;
+    const {ref, call, original} = await publicReadFixture(run, entry, source, body);
+    expect(original.text).toBe(prefix + padding);
+    expect(original).toMatchObject({next_offset: 11999, truncated: true});
+    expect(JSON.stringify(original)).not.toContain(secret);
+
+    const pin = vi.spyOn(outboundGuard, 'pin').mockImplementation(publicAddressGuard.pin);
+    const page = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body, {headers: {'content-type': 'text/html'}}));
+    try {
+      const continuation = (await call('project.reading.read_public', {url: source, offset: original.next_offset})).json();
+      expect(continuation).toMatchObject({ok: true, text: '😀 confirmed.', next_offset: null, truncated: false});
+      await expectPublicReceipt(run, continuation);
+      const unaligned = (await call('project.reading.read_public', {url: source, offset: 12000})).json();
+      expect(unaligned).toMatchObject({ok: true, text: ' confirmed.'});
+      await expectPublicReceipt(run, unaligned);
+      await db.pool.query(`ALTER TABLE run_events ADD CONSTRAINT fixture_refuse_public_receipt
+        CHECK (NOT metadata_json ? 'public_original_read') NOT VALID`);
+      try {
+        const failed = (await call('project.reading.read_public', {url: source})).json();
+        expect(failed).toMatchObject({ok: false, error: 'The public original receipt could not be recorded'});
+        expect(failed).not.toHaveProperty('original_evidence');
+        expect(failed).not.toHaveProperty('text');
+      } finally {
+        await db.pool.query('ALTER TABLE run_events DROP CONSTRAINT fixture_refuse_public_receipt');
+      }
+    } finally {
+      page.mockRestore();
+      pin.mockRestore();
+    }
+    const save = (input: object) => call(opId('opportunity_search.save'),
+      {project_id: project, criteria: ['Systems'], sources: [], coverage_gaps: [], results: [], ...input});
+    const candidate = {institution: 'Example University', title: 'Systems PhD', reference: 'SYS12', round: '2027',
+      source, fit: 'possible', fit_reason: 'Systems', verification: {checked_at: new Date().toISOString(),
+        status: {state: 'closed', evidence: {url: source, excerpt: 'Applications for this vacancy have closed.', evidence_ref: ref}},
+        conflicts: []}};
+    const response = await save({results: [candidate]});
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toMatchObject({data: {outcome: 'completed'}});
+    const batch = await ok(read('opportunity_search.get', {batch_id: response.json().data.batch_id}, project));
+    expect(batch).toMatchObject({checked_sources: [{url: source, requested_urls: [entry], evidence_ref: ref}], results: [{verification: {status: candidate.verification.status}}]});
+    expect((await db.pool.query('SELECT id FROM source_items WHERE project_id=$1', [project])).rows).toEqual([]);
+    const copied = await agentRun(owner, project, ['opportunity_search.save']);
+    expect((await agentCall(copied, 'opportunity_search.save', {
+      criteria: ['Systems'], sources: [entry], coverage_gaps: [], results: [], source_evidence_refs: [ref],
+    })).body).toMatchObject({data: {outcome: 'search_limited'}});
+    await withTransaction(db.pool, tx => persistRunContextTaint(tx, {
+      runId: run, spaceId: space, instructingUserId: owner, runVisibility: 'private', items: [],
+      pluginReads: [{plugin_id: 'core:gmail', owner_user_id: owner, data_class: 'sensitive'}],
+    }));
+    // A stale explicit grant on an ordinary Agent still authorizes no outbound request.
+    const staleGrant = await agentRun(owner, project, ['project.reading.read_public']);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected outbound request'));
+    try {
+      expect((await call('project.reading.read_public', {url: source})).json()).toMatchObject({ok: false});
+      expect(await agentCall(staleGrant, 'project.reading.read_public', {url: source})).toMatchObject({ok: false});
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('only admits the current Run’s delivered public original and distinguishes coverage outcomes', async () => {
+    await bind(projectA);
+    await bind(projectB);
+    const source = 'https://example.edu/evidence';
+    const excerpts = ['Applications are open', 'Masters required', 'Tuition and stipend', 'Open until filled'];
+    const page = await capturePage(projectA, source, excerpts.join('\n'));
+    const tools = ['opportunity_search.save', 'project.reading.read'];
+    const run = await agentRun(owner, projectA, tools);
+    const noNetwork = await agentCall(run, 'opportunity_search.save', {criteria: ['Systems'], sources: [], coverage_gaps: [], results: []});
+    expect(noNetwork.body).toMatchObject({data: {outcome: 'search_limited', created: 0}});
+    const launch = randomUUID();
+    await db.pool.query('UPDATE run_attempts SET launch_id=$2 WHERE run_id=$1', [run, launch]);
+    const identity = new PgRunToolIdentityRepository(db.pool);
+    const token = await identity.issue({id: run, space_id: space}, 60_000, null, launch);
+    const readPage = async () => {
+      const response = await callRunTool(config, run, token, 'project.reading.read', {item_id: page.item, snapshot_id: page.snapshot});
+      expect(response.statusCode, response.body).toBe(200);
+      return response.json();
+    };
+    const first = (await readPage()).original_evidence!;
+    expect(first).toMatchObject({url: source, captured_at: expect.any(String)});
+    const quote = (index: number, ref = first.ref) => ({url: source, excerpt: excerpts[index], evidence_ref: ref});
+    const candidate = {institution: 'Example University', title: 'Systems PhD', reference: 'SYSTEMS', round: '2027',
+      source: 'https://invented.example/title', fit: 'strong', fit_reason: 'Distributed systems',
+      verification: {checked_at: '2099-01-01T00:00:00Z', status: {state: 'open', evidence: quote(0)},
+        eligibility: quote(1), funding: quote(2), deadline: {kind: 'rolling', evidence: quote(3)}, conflicts: []}};
+    const save = async (runId: string, refs: string[], results: unknown[] = [], sources = [source]) => {
+      const result = await agentCall(runId, 'opportunity_search.save', {
+        criteria: ['Systems'], sources, coverage_gaps: [], source_evidence_refs: refs, results,
+      });
+      expect(result.httpStatus, JSON.stringify(result.body)).toBe(200);
+      const data = result.body.data as {batch_id: string; outcome: string};
+      return {outcome: data.outcome, batch: await ok(read('opportunity_search.get', {batch_id: data.batch_id}))};
+    };
+
+    const zero = await callRunTool(config, run, token, opId('opportunity_search.save'), {
+      criteria: ['Systems'], sources: [source], coverage_gaps: [], source_evidence_refs: [first.ref], results: [],
+    });
+    expect(zero.statusCode, zero.body).toBe(200);
+    expect(zero.json()).toMatchObject({data: {outcome: 'completed'}});
+    expect(await ok(read('opportunity_search.get', {batch_id: zero.json().data.batch_id}))).toMatchObject({
+      results: [], checked_sources: [{url: source, evidence_ref: first.ref}],
+    });
+    const full = await save(run, [first.ref], [candidate]);
+    const [saved] = full.batch.results;
+    expect(full.outcome).toBe('completed');
+    expect(saved).toMatchObject({source, verification: {checked_at: first.captured_at}});
+    expect(saved.verification).toMatchObject({
+      status: {state: 'open', evidence: quote(0)}, eligibility: quote(1),
+      funding: quote(2), deadline: {kind: 'rolling', evidence: quote(3)},
+    });
+
+    const partialRead = (await readOriginal(run, page.item, page.snapshot, excerpts[0]!.length)).original_evidence!;
+    const partial = await save(run, [partialRead.ref], [{...candidate, verification: {
+      ...candidate.verification, status: {state: 'open', evidence: quote(0, partialRead.ref)},
+      eligibility: quote(1, partialRead.ref), funding: {...quote(2), excerpt: 'Fabricated stipend'},
+      deadline: {kind: 'rolling', evidence: {...quote(3), url: 'https://other.example/evidence'}},
+    }}], [source, 'https://other.example/evidence']);
+    expect(partial.outcome).toBe('coverage_incomplete');
+    expect(partial.batch.results[0].verification).toEqual({checked_at: first.captured_at, status: {state: 'open', evidence: quote(0, partialRead.ref)}, conflicts: []});
+
+    const otherRun = await agentRun(owner, projectA, tools);
+    const copied = await save(otherRun, [first.ref], [candidate]);
+    expect(copied.outcome).toBe('search_limited');
+    expect(copied.batch.results[0]).not.toHaveProperty('verification');
+    const otherProject = await agentRun(owner, projectB, tools);
+    expect(await readOriginal(otherProject, page.item, page.snapshot)).not.toHaveProperty('original_evidence');
+    const wrongProject = await agentCall(run, 'opportunity_search.save', {
+      project_id: projectB, criteria: ['Systems'], sources: [source], coverage_gaps: [], source_evidence_refs: [first.ref], results: [candidate],
+    });
+    expect(wrongProject.httpStatus).toBe(404);
+
+    await db.pool.query("UPDATE source_items SET access_level='summary' WHERE id=$1", [page.item]);
+    const summaryRun = await agentRun(viewer, projectA, ['project.reading.read']);
+    expect(await readOriginal(summaryRun, page.item, page.snapshot)).not.toHaveProperty('original_evidence');
+    expect((await save(run, [first.ref], [candidate])).outcome).toBe('search_limited');
+    await db.pool.query("UPDATE source_items SET access_level='full' WHERE id=$1", [page.item]);
+    expect((await save(run, [first.ref], [candidate])).outcome).toBe('completed');
+
+    const {agentReadingDocument, saveSourceReadingDocument} = await import('../src/modules/sources/materialProcessing/documents.js');
+    const analysis = await saveSourceReadingDocument(db.pool, {spaceId: space, itemId: page.item, agentProvided: true,
+      document: agentReadingDocument({kind: 'article', format: 'agent_summary', syntax: 'plain', text: excerpts.join(' '), sources: [source]}, source)});
+    expect(await readOriginal(run, page.item, analysis.snapshotId)).toMatchObject({ok: true});
+    expect((await readOriginal(run, page.item, analysis.snapshotId)).original_evidence).toBeUndefined();
+
+    await capturePage(projectA, source, '', undefined, {item: page.item, response: new Response('Not found', {status: 404})});
+    expect((await save(run, [first.ref], [candidate])).outcome).toBe('search_limited');
+    const replacement = await capturePage(projectA, source, excerpts.join('\n'), undefined, {item: page.item});
+    expect((await readPage()).original_evidence).toBeUndefined();
+    const fresh = (await readOriginal(run, replacement.item, replacement.snapshot)).original_evidence!;
+    expect(fresh).toBeDefined();
+    expect((await save(run, [first.ref], [candidate])).outcome).toBe('search_limited');
+    await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,created_at,updated_at)
+      VALUES($1,$2,$3,2,'running',now(),now())`, [randomUUID(), space, run]);
+    expect((await save(run, [fresh.ref])).outcome).toBe('search_limited');
+    expect((await ok(read('opportunity.list'))).items[0]).toMatchObject(saved);
+  });
+
+  it('keeps pre-reference batches readable as historical evidence', async () => {
+    await bind(projectA);
+    const source = 'https://example.edu/legacy';
+    const quote = {url: source, excerpt: 'Historical statement'};
+    const now = new Date().toISOString();
+    const result = {id: randomUUID(), institution: 'Example University', reference: 'LEGACY', round: '2027', title: 'Legacy programme',
+      source, fit: 'strong', fit_reason: 'Systems', created_at: now, updated_at: now,
+      verification: {checked_at: now, status: {state: 'open', evidence: quote}, eligibility: quote,
+        funding: quote, deadline: {kind: 'rolling', evidence: quote}, conflicts: []}};
+    const batchId = randomUUID();
+    await db.pool.query(`INSERT INTO plugin_phd_application.opportunity_searches(space_id,user_id,project_id,id,evidence)
+      VALUES($1,$2,$3,$4,$5)`, [space, owner, projectA, batchId, JSON.stringify({
+      criteria: ['Legacy criteria'], sources: [source], coverage_gaps: [], results: [result],
+    })]);
+    const batch = await ok(read('opportunity_search.get', {batch_id: batchId}));
+    expect(batch.results).toEqual([result]);
+    expect(batch).not.toHaveProperty('outcome');
+    expect(batch.results[0].verification.status.evidence).not.toHaveProperty('evidence_ref');
+  });
+
+  it('serializes overlapping batches and keeps independent observation times for retained facts', async () => {
+    await bind(projectA);
+    const source = 'https://example.edu/program';
+    const evidence = {url: source, excerpt: 'Funded and accepting applications'};
+    const time = Date.now() - 60_000;
+    const checked_at = new Date(time).toISOString();
+    const lead = {institution: 'Example University', title: 'Original lead', reference: 'R1', round: '2027', source, fit: 'strong', fit_reason: 'Systems'};
+    const complete = {...lead, title: 'Confirmed call', verification: {checked_at, status: {state: 'open', evidence}, eligibility: evidence, funding: evidence, deadline: {kind: 'rolling', evidence}, conflicts: []}};
+    const partial = {...lead, verification: {checked_at: new Date(time + 1000).toISOString(), funding: evidence, conflicts: []}};
+    const save = (results: unknown[]) => saveEvidence(source, results);
+    const second = {...lead, reference: 'R2'};
+    const firstRun = await agentRun(owner, projectA, ['opportunity_search.save', 'project.reading.read']);
+    const secondRun = await agentRun(owner, projectA, ['opportunity_search.save', 'project.reading.read']);
+    const firstEvidence = await proveSearch(firstRun, projectA, source, [lead, second]);
+    const secondEvidence = await proveSearch(secondRun, projectA, source, [second, complete]);
+    const concurrent = await Promise.all([[firstRun, firstEvidence], [secondRun, secondEvidence]].map(async ([run, evidence]) => {
+      const response = await agentCall(run as string, 'opportunity_search.save', {
+        criteria: ['Systems'], sources: [source], coverage_gaps: [], ...evidence as typeof firstEvidence,
+      });
+      expect(response.httpStatus, JSON.stringify(response.body)).toBe(200);
+      return response.body.data as {created: number};
+    }));
+    expect(concurrent.reduce((sum, item) => sum + item.created, 0)).toBe(2);
+    const saved = (await ok(read('opportunity.list'))).items;
+    expect(saved[0]).toMatchObject(complete);
+    const equal = {...complete, title: 'Unsubstantiated rewrite'};
+    const replay = await save([partial, equal, {...second, title: 'Another lead'}]);
+    expect(replay).toMatchObject({created: 0, existing: 2});
+    expect((await ok(read('opportunity.list'))).items.find((item: {reference: string}) => item.reference === 'R1')).toMatchObject({
+      title: complete.title,
+      evidence_times: {status: checked_at, eligibility: checked_at, deadline: checked_at},
+      verification: {...complete.verification, checked_at: partial.verification.checked_at},
+    });
+    const status = {state: 'closed', evidence: {...evidence, excerpt: 'This call has been withdrawn'}};
+    const closure = {...lead, verification: {checked_at: partial.verification.checked_at, status, conflicts: []}};
+    const closed = await save([closure]);
+    await save([{...lead, fit_reason: 'Official page inaccessible'}]);
+    expect((await ok(read('opportunity.list'))).items.find((item: {reference: string}) => item.reference === 'R1')).toMatchObject({
+      ...complete, evidence_times: {eligibility: checked_at, deadline: checked_at},
+      verification: {...complete.verification, checked_at: partial.verification.checked_at, status},
+    });
+    expect((await ok(read('opportunity_search.get', {batch_id: closed.batch_id}))).results[0]).toMatchObject({...closure, fit: 'possible'});
+    const freshRound = [complete, closure].map(item => ({...item, round: '2028'}));
+    await save(freshRound);
+    expect((await ok(read('opportunity.list'))).items.find((item: {round: string}) => item.round === '2028')).toMatchObject({
+      verification: {...complete.verification, checked_at: partial.verification.checked_at, status},
+    });
+  });
+
+  it('ranks expired opportunities with conflicts after live results before taking the first 100', async () => {
+    await bind(projectA);
+    const source = 'https://example.edu/program';
+    const evidence = {url: source, excerpt: 'Application deadline'};
+    const deadline = '2020-02-01T00:00:00Z';
+    const base = {institution: 'Example University', title: 'Systems PhD', round: '2020', source, fit: 'strong', fit_reason: 'Systems'};
+    const expired = Array.from({length: 100}, (_, index) => ({
+      ...base,
+      reference: `expired-${index}`,
+      verification: {
+        checked_at: '2020-01-02T00:00:00Z',
+        deadline: {kind: 'fixed', at: deadline, evidence},
+        conflicts: [{url: source, excerpt: 'An alternative deadline was reported'}],
+      },
+    }));
+    const save = (results: unknown[]) => saveEvidence(source, results);
+    for (const candidate of expired) await db.pool.query(`INSERT INTO plugin_phd_application.opportunities
+      (space_id,user_id,project_id,id,identity,evidence) VALUES($1,$2,$3,$4,$5,$6)`,
+    [space, owner, projectA, randomUUID(), candidate.reference, JSON.stringify(candidate)]);
+    expect(await save([
+      {...base, reference: 'live-partial', fit: 'possible', verification: {
+        checked_at: new Date().toISOString(), funding: evidence, conflicts: [],
+      }},
+      {...base, reference: 'live-lead'},
+    ])).toMatchObject({created: 2, existing: 0});
+
+    const historic = [
+      {reference: 'older-full', verification: {checked_at: new Date().toISOString(), status: {state: 'open', evidence},
+        eligibility: evidence, funding: evidence, deadline: {kind: 'rolling', evidence}, conflicts: []}},
+      {reference: 'older-partial', verification: {checked_at: new Date().toISOString(), funding: evidence, conflicts: []}},
+    ];
+    for (const candidate of historic) await db.pool.query(`INSERT INTO plugin_phd_application.opportunities
+      (space_id,user_id,project_id,id,identity,evidence) VALUES($1,$2,$3,$4,$5,$6)`,
+    [space, owner, projectA, randomUUID(), candidate.reference, JSON.stringify({...base, ...candidate})]);
+    const {items} = await ok(read('opportunity.list'));
+    expect(items).toHaveLength(100);
+    expect(items.slice(0, 4)).toMatchObject([
+      {reference: 'older-full'}, {reference: 'older-partial'}, {reference: 'live-partial'}, {reference: 'live-lead'},
+    ]);
+    for (const item of items.slice(4)) {
+      expect(item).toMatchObject({
+        reference: expect.stringMatching(/^expired-/),
+        verification: {deadline: {at: deadline}, conflicts: [expect.objectContaining({url: source})]},
+      });
+    }
+    expect(await ok(read('opportunity.list'))).toEqual({items});
+  });
+
+  it('checks current status under the conversion lock and keeps prior batches inspectable', async () => {
+    await bind(projectA);
+    const source = 'https://example.edu/phd';
+    const evidence = {url: source, excerpt: 'Applications open'};
+    const time = Date.now() - 60_000;
+    const at = (seconds: number) => new Date(time + seconds * 1000).toISOString();
+    const candidate = {
+      institution: 'Example University', title: 'Original programme name', reference: 'SYS2', round: '2027',
+      source, fit: 'strong', fit_reason: 'Systems',
+    };
+    const observed = (seconds: number, status: string, excerpt = evidence.excerpt) => ({
+      checked_at: at(seconds), status: {state: status, evidence: {...evidence, excerpt}}, conflicts: [],
+    });
+    const save = (result: unknown) => saveEvidence(source, [result]);
+    const original = await save({...candidate, verification: observed(0, 'open')});
+    const readBatch = (batch_id: string) => ok(read('opportunity_search.get', {batch_id}));
+    const opportunity_id = (await readBatch(original.batch_id)).results[0].id;
+    const input = {opportunity_id, batch_id: original.batch_id, batch_result_index: 0};
+    const closed = await save({...candidate, verification: observed(2, 'closed', 'This call was withdrawn')});
+    await save({...candidate, verification: observed(1, 'open')});
+    await save({...candidate, verification: {...observed(3, 'open'), conflicts: [evidence]}});
+    const disputed = {...candidate, verification: {...observed(4, 'open'), eligibility: evidence}};
+    const disputeRun = await agentRun(owner, projectA, ['opportunity_search.save', 'project.reading.read']);
+    const proof = await proveSearch(disputeRun, projectA, source, [disputed]);
+    const checked = (proof.results[0] as typeof disputed).verification;
+    const unverifiable = await agentCall(disputeRun, 'opportunity_search.save', {
+      criteria: ['Systems'], sources: [source], coverage_gaps: [], ...proof,
+      results: [{...disputed, verification: {...checked, conflicts: [{url: source, excerpt: 'Fabricated contrary statement'}]}}],
+    });
+    expect(unverifiable.body).toMatchObject({data: {outcome: 'coverage_incomplete'}});
+    expect((await ok(read('opportunity.list'))).items[0]).toMatchObject({
+      unconfirmed_conflict: true, verification: {status: {state: 'closed'}, conflicts: [evidence]},
+    });
+    await save({...candidate, verification: {checked_at: at(5), funding: evidence, conflicts: []}});
+    expect((await readBatch(original.batch_id)).results[0]).toMatchObject({
+      verification: observed(0, 'open'), current_preparation_block: 'closed',
+    });
+    expect(reason(await command('opportunity.prepare_outreach', input))).toBe('opportunity_closed');
+    expect(await rows('applications')).toHaveLength(0);
+
+    await save({...candidate, fit: 'ineligible', fit_reason: 'Restricted citizenship', verification: {
+      checked_at: at(6), eligibility: {...evidence, excerpt: 'Restricted citizenship'}, conflicts: [],
+    }});
+    await save({...candidate, verification: observed(4, 'open')});
+    expect(reason(await command('opportunity.prepare_outreach', input))).toBe('opportunity_ineligible');
+    expect((await readBatch(closed.batch_id)).results[0]).toMatchObject({current_preparation_block: 'ineligible'});
+
+    const firstDeadline = {kind: 'fixed', at: '2099-01-01T11:00:00Z', evidence};
+    const current = {...candidate, title: 'Updated programme name', verification: {
+      ...observed(7, 'open'), eligibility: evidence, funding: evidence, deadline: firstDeadline,
+    }};
+    await save(current);
+    expect((await readBatch(closed.batch_id)).results[0]).toMatchObject({
+      verification: observed(2, 'closed', 'This call was withdrawn'), current_preparation_block: null,
+    });
+    const {application_id} = await ok(command('opportunity.prepare_outreach', input));
+    const {rows: [task]} = await db.pool.query<{id: string}>('SELECT id FROM tasks WHERE space_id=$1 AND project_id=$2', [space, projectA]);
+    const userDueAt = '2099-01-02T09:00:00.000Z';
+    await ok(action('task.update', {task_id: task!.id, due_at: userDueAt}));
+    expect((await ok(read('application.summary'))).upcoming).toMatchObject([{application_id, official_at: firstDeadline.at}]);
+    await ok(command('application.update_status', {application_id, status: 'planning'}));
+    const revisedDeadline = {...firstDeadline, at: '2099-01-05T12:00:00Z', evidence: {...evidence, excerpt: 'Deadline extended'}};
+    await save({...current, verification: {checked_at: at(8), deadline: revisedDeadline, conflicts: []}});
+    await save({...current, verification: {checked_at: at(8), deadline: revisedDeadline, conflicts: []}});
+    await save({...candidate});
+    const notices = async () => (await db.pool.query<{user_id: string; title: string; content: string}>(
+      "SELECT user_id,title,content FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_opportunity_update' ORDER BY occurred_at", [projectA])).rows;
+    expect(await notices()).toEqual([{user_id: owner, title: 'Official PhD deadline changed',
+      content: expect.stringContaining(`${firstDeadline.at} → ${revisedDeadline.at}. Official source: ${source}`)}]);
+    await scanPhdApplicationReminders(config, new Date('2098-12-31T12:00:00Z'));
+    expect((await db.pool.query("SELECT id FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_application_reminder'", [projectA])).rows).toHaveLength(0);
+    await scanPhdApplicationReminders(config, new Date('2099-01-05T00:00:00Z'));
+    expect((await db.pool.query("SELECT content FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_application_reminder'", [projectA])).rows)
+      .toEqual([{content: expect.stringContaining(revisedDeadline.at.replace('Z', '.000Z'))}]);
+    const preserved = (await db.pool.query<{due_at: Date}>('SELECT due_at FROM tasks WHERE id=$1', [task!.id])).rows[0];
+    expect(preserved?.due_at.toISOString()).toBe(userDueAt);
+    expect((await ok(read('application.summary'))).upcoming).toMatchObject([{application_id, official_at: revisedDeadline.at}]);
+    expect((await ok(read('application.list'))).items).toMatchObject([{id: application_id, next_deadline: {official_at: revisedDeadline.at}}]);
+    expect(await ok(read('application.get', {application_id}))).toMatchObject({
+      outreach: {
+        opportunity: current,
+        current_opportunity: {evidence_times: {status: at(7)}, verification: {deadline: revisedDeadline}},
+      },
+    });
+    await ok(command('application.update_status', {application_id, status: 'ready'}));
+    await save({...current, verification: observed(9, 'closed', 'Programme closed again')});
+    expect(await notices()).toMatchObject([{title: 'Official PhD deadline changed'}, {user_id: owner, title: 'PhD opportunity closed or withdrawn'}]);
+    expect(await ok(command('opportunity.prepare_outreach', input))).toEqual({application_id, created: false});
+    expect((await ok(read('application.summary'))).upcoming).toEqual([]);
+    expect(await ok(read('application.get', {application_id}))).toMatchObject({
+      application: {program: current.title},
+      outreach: {opportunity: current, current_opportunity: {
+        evidence_times: {deadline: at(8)},
+        verification: {...observed(9, 'closed', 'Programme closed again'), deadline: revisedDeadline},
+      }},
+    });
+    await ok(command('application.update_status', {application_id, status: 'rejected'}));
+    await save({...current, verification: {...observed(10, 'open'), deadline: firstDeadline}});
+    await save({...current, verification: observed(11, 'closed', 'Closed again')});
+    expect(await notices()).toHaveLength(2);
+    await ok(command('application.update_status', {application_id, status: 'ready'}));
+    const ready = await ok(read('application.get', {application_id}));
+    await ok(command('application.update', {application_id, revision: ready.application.revision, archived: true}));
+    await save({...current, verification: {...observed(12, 'open'), deadline: revisedDeadline}});
+    await save({...current, verification: observed(13, 'closed', 'Closed after archiving')});
+    expect(await notices()).toHaveLength(2);
+  });
+
+  it('converts one saved opportunity into one shared application, undated Core Task and draft material', async () => {
+    await bind(projectA);
+    await bind(projectB);
+    const source = 'https://example.edu/phd';
+    const candidate = {
+      institution: 'Example University', title: 'PhD in systems', reference: 'SYS1', round: '2027', source,
+      fit: 'strong', fit_reason: 'Systems', verification: {
+        checked_at: new Date(Date.now() - 1000).toISOString(),
+        status: {state: 'open', evidence: {url: source, excerpt: 'Applications open'}}, conflicts: [],
+      },
+    };
+    const saved = await saveEvidence(source, [candidate]);
+    const original = (await ok(read('opportunity_search.get', {batch_id: saved.batch_id}))).results[0];
+    const input = {opportunity_id: original.id, batch_id: saved.batch_id, batch_result_index: 0};
+    expect((await command('opportunity.prepare_outreach', input, projectB)).statusCode).toBe(422);
+    as(viewer);
+    expect((await command('opportunity.prepare_outreach', input)).statusCode).toBe(404);
+    as(writer);
+    expect((await command('opportunity.prepare_outreach', {...input, batch_id: randomUUID()})).statusCode).toBe(422);
+    expect((await command('opportunity.prepare_outreach', {...input, batch_result_index: 1})).statusCode).toBe(422);
+    const [first, second] = await Promise.all([
+      ok(command('opportunity.prepare_outreach', input)),
+      ok(command('opportunity.prepare_outreach', {opportunity_id: original.id})),
+    ]);
+    expect([first.created, second.created].sort()).toEqual([false, true]);
+    expect(first.application_id).toBe(second.application_id);
+    const application_id = first.application_id as string;
+    const taskRows = (await db.pool.query('SELECT id, status, due_at FROM tasks WHERE space_id=$1 AND project_id=$2', [space, projectA])).rows;
+    expect(taskRows).toEqual([{id: expect.any(String), status: expect.any(String), due_at: null}]);
+    const task = taskRows[0];
+    as(viewer);
+    const detail = await ok(read('application.get', {application_id}));
+    expect(detail).toMatchObject({
+      application: {status: 'preparing', source: {url: source}},
+      outreach: {opportunity: original, task: {id: task.id, status: task.status}},
+      materials: [{kind: 'outreach_email', status: 'todo'}],
+    });
+    expect((await ok(read('opportunity.list'))).items[0]).toMatchObject({application_id});
+    expect((await ok(read('opportunity_search.get', {batch_id: saved.batch_id}))).results[0]).toEqual({...original, application_id});
+    expect((await command('application.update_status', {application_id, status: 'interview'})).statusCode).toBe(404);
+    as(writer);
+    await ok(action('task.set_status', {task_id: task.id, status: 'done'}));
+    expect((await ok(read('application.get', {application_id})))).toMatchObject({
+      application: {status: 'preparing'}, outreach: {task: {id: task.id, status: 'done'}},
+    });
+    as(owner);
+    await ok(command('application.update_status', {application_id, status: 'interview'}));
+    expect(await ok(command('opportunity.prepare_outreach', input))).toEqual({application_id, created: false});
+    expect((await ok(read('application.get', {application_id}))).application.status).toBe('interview');
+    expect(await rows('applications')).toHaveLength(1);
   });
 
   it('a person runs an application end to end: deadlines as Board Tasks, checklist, references, progress and an approved decision', async () => {
@@ -156,6 +1528,82 @@ describe('PhD Application package (PhD track)', () => {
     await ok(action('proposal.accept', {proposal_id: accept.json().proposal_id}));
     const reverted = await command('application.update_status', {application_id: created.application_id, status: 'preparing'});
     expect(reverted.json().error).toMatchObject({code: 'operation_conflict', metadata: {reason: 'status_decided'}});
+  });
+
+  it('records application changes once and reads them under live Project and record permissions', async () => {
+    await bind(projectA);
+    const {application_id} = await ok(command('application.create', {...phd, checklist: 'empty'}));
+    const detail = () => ok(read('application.get', {application_id}));
+    const statusInput = {project_id: projectA, application_id, status: 'ready'};
+    const key = randomUUID();
+    await ok(action(opId('application.update_status'), statusInput, key));
+    await ok(action(opId('application.update_status'), statusInput, key));
+    await ok(command('application.update_status', {application_id, status: 'ready'}));
+    expect((await detail()).history).toEqual([
+      expect.objectContaining({source: 'user', actor_id: owner, changes: [{area: 'application', field: 'status', before: 'planning', after: 'ready'}]}),
+      expect.objectContaining({operation: 'application.create'}),
+    ]);
+
+    as(writer);
+    await ok(command('deadline.add', {application_id, kind: 'interview', due_on: future(10), label: 'private deadline text'}));
+    await ok(command('contact.create', {application_ids: [application_id], name: 'Reference', role: 'referee', email: 'private@example.test'}));
+    as(owner);
+    const pending = await command('application.propose_status', {application_id, status: 'submitted', result_note: ' private portal receipt '});
+    expect(pending.statusCode).toBe(202);
+    expect((await detail()).history.every((entry: {source: string}) => entry.source !== 'proposal')).toBe(true);
+    await ok(action('proposal.accept', {proposal_id: pending.json().proposal_id}));
+    as(viewer);
+    const history = (await detail()).history;
+    expect(history).toEqual(expect.arrayContaining([
+      expect.objectContaining({source: 'proposal', actor_id: owner, changes: expect.arrayContaining([
+        {area: 'application', field: 'status', before: 'ready', after: 'submitted'},
+      ])}),
+      expect.objectContaining({actor_id: writer, changes: expect.arrayContaining([
+        {area: 'deadline', field: 'added', before: null, after: future(10)},
+      ])}),
+      expect.objectContaining({changes: [{area: 'contact', field: 'added', before: null, after: 'referee'}]}),
+    ]));
+    expect(JSON.stringify(history)).not.toMatch(/private@example|private portal receipt|private deadline text/);
+    expect((await ok(read('application.summary'))).recent_changes).toEqual(history);
+
+    // Model a legacy private record and a later share. Earlier private writes stay private.
+    await db.pool.query('UPDATE plugin_phd_application.applications SET project_shared=false WHERE space_id=$1 AND id=$2', [space, application_id]);
+    expect((await read('application.get', {application_id})).statusCode).toBe(422);
+    expect((await ok(read('application.summary'))).recent_changes).toEqual([]);
+    as(owner);
+    await ok(command('deadline.add', {application_id, kind: 'other', due_on: future(30)}));
+    expect((await detail()).history).toHaveLength(history.length + 1);
+    await ok(command('application.share', {application_ids: [application_id]}));
+    as(viewer);
+    expect((await detail()).history).toEqual(history);
+
+    // A contact linked to both a private and shared application remains private on both.
+    as(owner);
+    const personal = await ok(command('application.create', {...phd, program: 'Private test application', checklist: 'empty'}));
+    await db.pool.query('UPDATE plugin_phd_application.applications SET project_shared=false WHERE space_id=$1 AND id=$2', [space, personal.application_id]);
+    const contact = await ok(command('contact.create', {
+      application_ids: [application_id, personal.application_id], name: 'Private referee', role: 'referee',
+    }));
+    await ok(command('contact.update', {contact_id: contact.contact_id, role: 'supervisor'}));
+    expect((await detail()).history[0]).toMatchObject({changes: [{area: 'contact', field: 'role', before: 'referee', after: 'supervisor'}]});
+    as(viewer);
+    expect((await detail()).history).toEqual(history);
+  });
+
+  it('rolls back the application mutation if history cannot be appended', async () => {
+    await bind(projectA);
+    const {application_id} = await ok(command('application.create', {...phd, checklist: 'empty'}));
+    await db.pool.query(`ALTER TABLE plugin_phd_application.application_history
+      ADD CONSTRAINT test_history_failure CHECK (operation <> 'application.update_status') NOT VALID`);
+    try {
+      const result = await command('application.update_status', {application_id, status: 'ready'});
+      expect(result.statusCode).toBe(500);
+      const detail = await ok(read('application.get', {application_id}));
+      expect(detail.application).toMatchObject({status: 'planning', revision: 1});
+      expect(detail.history).toHaveLength(1);
+    } finally {
+      await db.pool.query('ALTER TABLE plugin_phd_application.application_history DROP CONSTRAINT test_history_failure');
+    }
   });
 
   it('refuses script links, other Projects and archived records', async () => {
@@ -663,7 +2111,7 @@ describe('PhD Application package (PhD track)', () => {
     expect((await agentCall(run, 'application.list', {project_id: projectB})).httpStatus).toBe(404);
   });
 
-  it('allows a verified owner Gmail read to feed a shared application in the same Project', async () => {
+  it('allows a verified owner Gmail read to feed a shared application and explains blocked status and contact writes', async () => {
     await bind(projectA);
     await bind(projectB);
     const [credential, connection, grant] = [randomUUID(), randomUUID(), randomUUID()];
@@ -672,11 +2120,11 @@ describe('PhD Application package (PhD track)', () => {
       VALUES($1,$2,$3,'test-sub','me@example.test',$4,'active',1,'[]',now(),true,now(),now())`, [connection, space, owner, credential]);
     await db.pool.query(`INSERT INTO plugin_data_grants(id,space_id,plugin_id,toolset,data_class,scope,data_owner_user_id,granted_by_user_id,plugin_version,authority_hash,expanded_json,status,project_id,connection_id,connection_generation,purpose,created_at,updated_at)
       VALUES($1,$2,'core:gmail','read','sensitive','project',$3,$3,'1','test','[]','active',$4,$5,1,'on_demand_read',now(),now())`, [grant, space, owner, projectA, connection]);
-    const session = await sharedRoom([owner, viewer]);
-    const run = await agentRun(owner, projectA, ['application.create', 'application.update_status', 'application.record_submission', 'application.propose_status', 'contact.create', 'deadline.add', 'material.link_note', 'material.add_source', 'library.add', 'library.update', 'task.create', 'task.update', 'task.create_batch', 'knowledge.note.create'], session);
+    const session = await sharedRoom([owner, writer, viewer]);
+    const run = await agentRun(owner, projectA, ['application.create', 'application.update_status', 'application.record_submission', 'application.propose_status', 'contact.create', 'contact.log_event', 'deadline.add', 'material.link_note', 'material.add_source', 'library.add', 'library.update', 'task.create', 'task.update', 'task.create_batch', 'knowledge.note.create'], session);
     const gmailRead = {plugin_id: 'core:gmail', data_class: 'sensitive', owner_user_id: owner, gmail_scope: {project_id: projectA, grant_id: grant}};
-    const setReads = (reads: unknown[]) => db.pool.query("UPDATE runs SET context_taint_json=$2::jsonb WHERE id=$1",
-      [run, JSON.stringify({schema_version: 1, narrowest_visibility: 'private', plugin_reads: reads})]);
+    const setReads = (reads: unknown[], runId = run) => db.pool.query("UPDATE runs SET context_taint_json=$2::jsonb WHERE id=$1",
+      [runId, JSON.stringify({schema_version: 1, narrowest_visibility: 'private', plugin_reads: reads})]);
     const input = {...phd, project_id: projectA};
     await setReads([gmailRead]);
     expect((await agentCall(run, 'application.create', {...input, project_id: projectB})).httpStatus).toBe(404);
@@ -702,6 +2150,9 @@ describe('PhD Application package (PhD track)', () => {
     const contact = {project_id: projectA, application_ids: [application_id], name: 'Example Supervisor', role: 'supervisor'};
     const createdContact = await agentCall(run, 'contact.create', contact);
     expect(createdContact.httpStatus, JSON.stringify(createdContact.body)).toBe(200);
+    const contact_id = (createdContact.body.data as {contact_id: string}).contact_id;
+    const correspondence = {project_id: projectA, contact_id, occurred_on: future(0), channel: 'email', direction: 'outbound', response: 'awaiting', summary: 'Sent research interests'};
+    expect((await agentCall(run, 'contact.log_event', correspondence)).httpStatus).toBe(200);
     const submission = await agentCall(run, 'application.record_submission', {...owned, evidence: 'Verified portal receipt'});
     expect(submission.httpStatus, JSON.stringify(submission.body)).toBe(200);
     expect((await agentCall(run, 'application.update_status', {...owned, status: 'interview'})).httpStatus).toBe(200);
@@ -714,15 +2165,62 @@ describe('PhD Application package (PhD track)', () => {
     const note_id = (note.body.data as {id: string}).id;
     const detail = await ok(read('application.get', {application_id}));
     const material_id = detail.materials[0].id as string;
+    expect(detail.application.status).toBe('interview');
+    expect(detail.deadlines).toContainEqual(expect.objectContaining({kind: 'interview', due_on: future(3)}));
+    expect(detail.history).toEqual([]);
+    expect((await ok(read('application.summary'))).recent_changes).toEqual([]);
     const linkedNote = await agentCall(run, 'material.link_note', {project_id: projectA, material_id, note_id});
     expect(linkedNote.httpStatus, JSON.stringify(linkedNote.body)).toBe(200);
     expect((await agentCall(run, 'material.add_source', {project_id: projectA, material_id, note_id})).httpStatus).toBe(200);
+    as(viewer);
+    const visibleHistory = (await ok(read('application.get', {application_id}))).history;
+    expect(visibleHistory).toEqual([]);
+    expect((await ok(read('application.summary'))).recent_changes).toEqual([]);
+    as(owner);
     const library = await agentCall(run, 'library.add', {project_id: projectA, note_id, kind: 'cv'});
     expect(library.httpStatus, JSON.stringify(library.body)).toBe(200);
     expect((await agentCall(run, 'library.update', {project_id: projectA, item_id: (library.body.data as {item_id: string}).item_id, label: 'Team CV'})).httpStatus).toBe(200);
+    const manual = await ok(command('application.update_status', {...owned, status: 'offer'}));
+    expect(manual.status).toBe('offer');
+    const afterManual = await ok(read('application.get', {application_id}));
+    expect(afterManual.history).toEqual([expect.objectContaining({operation: 'application.update_status',
+      changes: [{area: 'application', field: 'status', before: null, after: 'offer'}]})]);
     const decision = await agentCall(run, 'application.propose_status', {...owned, status: 'accepted'});
     expect(decision).toMatchObject({httpStatus: 202, body: {status: 'pending_approval'}});
+    const proposal = (await db.pool.query(`SELECT id,payload_json FROM proposals WHERE created_by_run_id=$1
+      AND proposal_type='plugin.phd_application.application.decide'`, [run])).rows[0];
+    expect(proposal?.payload_json).toMatchObject({suppress_application_history: true});
+    await ok(action('proposal.accept', {proposal_id: proposal.id}));
+    const approved = await ok(read('application.get', {application_id}));
+    expect(approved.application.status).toBe('accepted');
+    expect(approved.history).toEqual(afterManual.history);
+
+    const peer = await agentRun(writer, projectA, ['application.update_status', 'contact.log_event'], session);
+    await setReads([gmailRead], peer);
+    const statusInput = {...owned, status: 'rejected'};
+    const statusBlocked = await agentCall(peer, 'application.update_status', statusInput);
+    const contactBlocked = await agentCall(peer, 'contact.log_event', correspondence);
+    for (const refusal of [statusBlocked, contactBlocked]) {
+      expect(refusal).toMatchObject({
+        httpStatus: 409,
+        body: {error: {code: 'operation_conflict', metadata: {code: 'phd_application_restricted_context'}, retryable: false}},
+        summary: {error_message: expect.stringMatching(/restricted data.*mailbox owner.*same mailbox and Project.*this conversation.*Project editor/)},
+      });
+      expect(JSON.stringify(refusal)).not.toMatch(/me@example\.test|Sent research interests/);
+    }
+    const unknownTarget = await agentCall(peer, 'application.update_status', {...statusInput, application_id: randomUUID()});
+    expect(unknownTarget.body.error).toMatchObject({message: statusBlocked.summary.error_message, metadata: {code: 'phd_application_restricted_context'}});
+    const foreignProject = await agentCall(peer, 'application.update_status', {...statusInput, project_id: projectB});
+    expect(foreignProject).toMatchObject({httpStatus: 404, body: {error: {code: 'operation_not_found', metadata: {}}}});
+    const audit = await db.pool.query('SELECT decision, audit_code FROM policy_decision_records WHERE id=$1',
+      [statusBlocked.body.policy_decision_record_id]);
+    expect(audit.rows).toEqual([{decision: 'deny', audit_code: 'sensitive_plugin_read_egress_blocked'}]);
     await db.pool.query("UPDATE gmail_connections SET agent_read_enabled=false WHERE id=$1", [connection]);
+    expect(await agentCall(run, 'contact.log_event', correspondence)).toMatchObject({
+      httpStatus: 409, body: {error: {metadata: {code: 'phd_application_restricted_context'}}},
+    });
+    expect(await rows('application_contact_events')).toHaveLength(1);
+    expect((await ok(read('application.get', {application_id}))).application.status).toBe('accepted');
     expect((await agentCall(run, 'application.create', input)).httpStatus).toBe(404);
     expect((await agentCall(run, 'contact.create', contact)).httpStatus).toBe(404);
     expect(await rows('applications')).toHaveLength(1);

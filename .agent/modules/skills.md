@@ -18,12 +18,21 @@ bindings. There are no capability definitions, packs, conversion APIs or product
 - `builtinPackages.ts`: code-owned immutable releases, synced per Space at
   startup and new-Space bootstrap. Uses the existing `source_type = 'builtin'`
   kind, pure package builder and snapshot writer. No import/review path and no
-  bindings are seeded. The shipped catalog is empty; the only example is a
-  test fixture. Release upgrades retain old bytes and binding pins.
+  bindings are seeded. The shipped catalog holds `phd-opportunity-discovery`
+  (`builtin/`), a Role system Skill admitted for `phd_application.assistant`
+  through `agent_roles`; the test sample is a fixture. Release upgrades retain
+  old bytes and binding pins. `roleSystemSkillPackage` and
+  `builtinSkillPackageId` serve `runtimeContext/roleSystemResources.ts`, which
+  delivers it without a binding (see the Skill system guide, "Role system Skills").
+  `roleInternalSkillKeys` / `isRoleInternalSkillPackage` mark every retained
+  release of such a key Role-internal: never enabled by a binding, selected or
+  delivered as a selection.
 - `skillPackageContent.ts`: integrity-checked original files, deliverable only
   after review. New bytes require a new immutable package.
 - `skillBindings.ts`: Space, user, Project and Agent bindings to immutable package
-  versions; narrower disabled bindings suppress broader enabled bindings.
+  versions; narrower disabled bindings suppress broader enabled bindings. A
+  Role-internal package refuses enabling (proposal and apply) and its existing
+  bindings are never effective.
 - `selectedSkills.ts`: the single library resolver, including canonical explicit
   message selections. `runtimeSkillProvider.ts` is a thin Run-scope adapter.
 - `proposalApplier.ts`: review (`skill_import_approve`) and library bindings
@@ -46,6 +55,30 @@ See [Skills, Tools, And Workflows](../architecture/CAPABILITY_WORKFLOW_SKILL_SYS
 [Runtime Context](runtime-context.md), [BOUNDARIES](../BOUNDARIES.md) and
 [ADR 0009](../decisions/0009-capability-workflow-open-skill-system.md).
 
+## System resource libraries
+
+**Agents → Skills** and **Agents → Data Packs** are peer navigation entries.
+`GET /api/v1/system-resources` reads system resource choices and details for
+the active Space. The authority is Space membership plus the resource scope.
+Role-specific resources require a readable active Agent of the matching Role;
+plugin companions also require current enablement, Project binding and an
+eligible Room. The Skill library list, index, package details, files, bindings, overlays
+and proposal entry points use the same visibility rule for Role-internal releases.
+The library index reads its active Space overlays with the package rows.
+Agent references follow the linked Agent detail's read boundary.
+`GET /api/v1/system-resources/options` returns only names and keys for the blank
+form or an admitted public catalog Role. Plugin Role creation retains its Project setup path. The panels show the
+current release, historical releases, Rainver as maintainer, and visible
+Agents whose current version actually references that resource.
+
+System resource publication stays in source. Skills reuse the builtin package
+seeder and immutable package IDs. Data Packs use stable pack IDs and immutable
+publication rows keyed by the globally unique catalog pair of pack ID and
+release version (B31). The current pointer is maintained by code. For a release,
+add the new bytes with a new version and SHA-256, retain the previous release,
+and update the current pointer. The shared Space library is read-only for
+system publication. Existing explicit Skill selections remain pinned.
+
 ## Verification
 
 Real PostgreSQL fixtures cover approval/binding, original-byte integrity,
@@ -59,7 +92,11 @@ new versions, immutable prior rows, Space isolation and no automatic bindings;
 `runtimeContextDeliveryDb.test.ts` proves acceptance through the existing
 binding proposal service reaches a Run's authorized Delivery without import
 review, including after a shipped version upgrade. Web library tests cover
-English/Chinese source labels, absent import/review controls and binding requests.
+English/Chinese source labels, absent import/review controls and binding requests,
+and a Role-internal package's panel without scope controls. A Role-internal
+fixture there covers refused enabling (filed and earlier-filed), ignored existing
+bindings, selector, admission and stored-selection delivery for the current
+and a retained release, beside an ordinary builtin and an imported package.
 
 ## Reuse / Dependency Check
 

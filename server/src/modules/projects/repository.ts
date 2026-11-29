@@ -1,3 +1,4 @@
+import { setMonitoringPausedLocked } from "./monitoring/lifecycle.js";
 import { PgRoomRosterRepository } from "../rooms/rosterRepository.js";
 import {ProjectManagementMutationError} from './managementErrors.js';
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
@@ -164,10 +165,13 @@ export class PgProjectRepository {
   // 0019) — what kind of work it is shows in its goal and in what it comes to
   // hold. Sources are bound from the Project's Sources Area afterwards, never
   // here.
-  async create(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async create(identity: SpaceUserIdentity, body: Record<string, unknown>, setup?: 'phd_application'): Promise<Record<string, unknown>> {
     const name = requiredString(body.name, "name");
     const now = new Date().toISOString();
     const projectId = randomUUID();
+    const settings = {...optionalObject(body.settings_json)};
+    delete settings.overview_template;
+    if (setup) settings.overview_template = setup;
     return withQueryableTransaction(this.db, async (db) => {
       const result = await db.query<ProjectRow>(
         `INSERT INTO projects (
@@ -183,7 +187,7 @@ export class PgProjectRepository {
           name,
           optionalString(body.description),
           optionalString(body.current_focus),
-          JSON.stringify(optionalObject(body.settings_json) ?? {}),
+          JSON.stringify(settings),
           now,
         ],
       ).catch(rethrowActiveNameConflict);
@@ -277,6 +281,10 @@ export class PgProjectRepository {
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId, { allowArchived: true });
     const current = await this.lockProjectRow(identity.spaceId, projectId);
     if (!current) throw new HttpError(404, "Project not found");
+    const existingSettings = objectValue(current.settings_json);
+    const settings = {...(optionalObject(body.settings_json) ?? existingSettings)};
+    delete settings.overview_template;
+    if (existingSettings.overview_template === 'phd_application') settings.overview_template = 'phd_application';
     const status = optionalString(body.status) ?? current.status;
     if (!["active", "archived"].includes(status)) throw new HttpError(422, "status must be active or archived");
     const now = new Date().toISOString();
@@ -302,7 +310,7 @@ export class PgProjectRepository {
         body.description === undefined ? current.description : optionalString(body.description),
         status,
         body.current_focus === undefined ? current.current_focus : optionalString(body.current_focus),
-        JSON.stringify(optionalObject(body.settings_json) ?? objectValue(current.settings_json)),
+        JSON.stringify(settings),
         now,
       ],
     ).catch(rethrowActiveNameConflict);
@@ -815,6 +823,7 @@ export class PgProjectRepository {
    */
   private async pauseArchivedProjectActivity(identity: SpaceUserIdentity, projectId: string, now: string): Promise<void> {
     const spaceId = identity.spaceId;
+    await setMonitoringPausedLocked(this.db, spaceId, projectId, { paused: true, archivedAt: now });
     await this.db.query(
       `UPDATE automations
           SET status = 'paused', updated_at = $3
@@ -1029,6 +1038,8 @@ function projectToOut(
     status: row.status === "deleted" ? "archived" : row.status,
     current_focus: row.current_focus,
     focus_area_id: row.focus_area_id,
+    ...(currentUserCanRead && optionalObject(row.settings_json)?.overview_template === 'phd_application'
+      ? { overview_template: 'phd_application' } : {}),
     settings_json: includeSettings
       ? (row.settings_json === null ? null : objectValue(row.settings_json))
       : null,

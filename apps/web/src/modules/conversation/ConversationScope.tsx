@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, forwardRef, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { LinkProps } from 'react-router-dom'
 import type { RequestOptions } from '../../api/client'
 import { SpaceLink } from '../../core/spaceNav'
@@ -28,7 +28,7 @@ function RequestLifetime({ spaceId, actionUserId, actionRole, children }: { spac
 export const useConversationScope = () => useContext(Scope)
 
 /** Already-scoped destinations pass through SpaceLink without changing URL active Space. */
-export function ConversationLink({ to, ...props }: LinkProps) {
+export const ConversationLink = forwardRef<HTMLAnchorElement, LinkProps>(function ConversationLink({ to, ...props }, ref) {
   const { spaceId } = useConversationScope()
-  return <SpaceLink to={typeof to === 'string' && spaceId ? spacePath(spaceId, to) : to} {...props} />
-}
+  return <SpaceLink ref={ref} to={typeof to === 'string' && spaceId ? spacePath(spaceId, to) : to} {...props} />
+})

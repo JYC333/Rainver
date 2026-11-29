@@ -10,6 +10,7 @@ import { PgRunRepository, type RunRecord } from "../runs/repository.js";
 import { runOutputResult } from "../runs/orchestrationResults.js";
 import { RoomService } from "../rooms/service.js";
 import { agentOriginContinuation } from "../rooms/discussionService.js";
+import { delegationTaskIsTerminal } from "./collaborationBudgetRepository.js";
 import { isRetryableRoomPostError } from "../rooms/messageQueue.js";
 import { lockGroupLifecycleScope } from "./lifecycleLocks.js";
 import { PgAgentGroupRepository, type RunDelegationRecord } from "./repository.js";
@@ -204,6 +205,10 @@ export class AgentGroupRunLifecycleProjector {
     if (!group?.room_id || !group.session_id) return;
     await input.client.query("SAVEPOINT room_delegation_continuation");
     try {
+      if (await delegationTaskIsTerminal(input.client, group, input.delegation)) {
+        await input.client.query("RELEASE SAVEPOINT room_delegation_continuation");
+        return;
+      }
       await new RoomService(this.config, this.pool).continueAfterDomainEventInTransaction(
         input.client,
         { spaceId: group.space_id, userId: group.manager_user_id },

@@ -49,9 +49,9 @@ wait_for_terminal() {
   local run_id="$1"
   local attempt status
   for ((attempt = 1; attempt <= POLL_LIMIT; attempt += 1)); do
-    status="$(api GET "/runs/$run_id" | jq -r '.status')"
+    status="$(api GET "/runs/$run_id/status" | jq -r '.status')"
     case "$status" in
-      succeeded|failed|cancelled|degraded|orphaned|waiting_for_review)
+      succeeded|failed|cancelled|degraded|waiting_for_review)
         printf '%s\n' "$status"
         return 0
         ;;
@@ -78,12 +78,12 @@ wait_for_active() {
   local run_id="$1"
   local attempt status
   for ((attempt = 1; attempt <= POLL_LIMIT; attempt += 1)); do
-    status="$(api GET "/runs/$run_id" | jq -r '.status')"
+    status="$(api GET "/runs/$run_id/status" | jq -r '.status')"
     case "$status" in
       running|cancelling)
         return 0
         ;;
-      succeeded|failed|cancelled|degraded|orphaned|waiting_for_review)
+      succeeded|failed|cancelled|degraded|waiting_for_review)
         echo "Run became terminal/reviewable before cancellation: $run_id ($status)" >&2
         return 1
         ;;

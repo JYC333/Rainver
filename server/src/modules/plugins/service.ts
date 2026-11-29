@@ -15,7 +15,10 @@ import {
 import { HttpError } from "../routeUtils/common.js";
 
 function contractReady(descriptor:OfficialPluginDescriptor,install:PluginInstallRow|null,expected?:string){
- return !descriptor.operation_api||!!install&&install.installed_version===descriptor.version&&install.manifest_json?.operation_api===1&&install.manifest_json.operation_contract===expected;
+  return !!install
+    && install.installed_version === descriptor.version
+    && install.manifest_json?.operation_api === 1
+    && install.manifest_json.operation_contract === expected;
 }
 function rowToEffective(
   descriptor: OfficialPluginDescriptor,
@@ -26,7 +29,12 @@ function rowToEffective(
 ): OfficialPluginEffectiveState {
   const ready=contractReady(descriptor,install,expected);
   const installed = install?.status === "active" && (install.lifecycle_state??"installed")==="installed"&&!pending&&ready;
-  const lifecycle=descriptor.operation_api?{lifecycle_state:pending?"pending_dependency":!ready&&install?"migration_pending":install?.lifecycle_state??"registered",lifecycle_error:install?.lifecycle_error??null}:{};
+  const lifecycle = {
+    lifecycle_state: pending ? "pending_dependency"
+      : !ready && install ? "migration_pending"
+      : install?.lifecycle_state ?? "registered",
+    lifecycle_error: install?.lifecycle_error ?? null,
+  } as const;
   if (!row) {
     return {
       ...lifecycle,
@@ -83,9 +91,14 @@ function rowMatchesDescriptor(
   return row.space_id !== null && row.user_id === null;
 }
 
+interface PluginServiceContext {
+  config: ServerConfig;
+  listPlugins(db: Queryable, spaceId: string, userId: string): Promise<OfficialPluginListItem[]>;
+}
+
 export const pluginService = {
-  config:undefined as ServerConfig|undefined,
   async listPlugins(
+    this: PluginServiceContext,
     db: Queryable,
     spaceId: string,
     userId: string,
@@ -106,6 +119,7 @@ export const pluginService = {
   },
 
   async getEffectiveMap(
+    this: PluginServiceContext,
     db: Queryable,
     spaceId: string,
     userId: string,
@@ -119,6 +133,7 @@ export const pluginService = {
   },
 
   async getPlugin(
+    this: PluginServiceContext,
     db: Queryable,
     pluginId: string,
     spaceId: string,
@@ -135,6 +150,7 @@ export const pluginService = {
   },
 
   async enablePlugin(
+    this: PluginServiceContext,
     db: Queryable,
     pluginId: string,
     spaceId: string,
@@ -162,6 +178,7 @@ export const pluginService = {
   },
 
   async disablePlugin(
+    this: PluginServiceContext,
     db: Queryable,
     pluginId: string,
     spaceId: string,
@@ -184,6 +201,7 @@ export const pluginService = {
   },
 
   async patchSettings(
+    this: PluginServiceContext,
     db: Queryable,
     pluginId: string,
     spaceId: string,
@@ -211,6 +229,7 @@ export const pluginService = {
 
   /** Check whether a plugin is enabled for the given space/user. Used by guards. */
   async isEnabled(
+    this: PluginServiceContext,
     db: Queryable,
     pluginId: string,
     spaceId: string,
@@ -235,5 +254,7 @@ export const pluginService = {
   },
 };
 
-/** Config-local descriptor view. The legacy singleton intentionally sees core descriptors only. */
-export function pluginServiceFor(config?:ServerConfig){return {...pluginService,config};}
+/** Config-local view of the registered operation package descriptors. */
+export function pluginServiceFor(config: ServerConfig) {
+  return { ...pluginService, config };
+}

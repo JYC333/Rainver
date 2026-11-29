@@ -1,8 +1,5 @@
 /**
- * Outbound notification/webhook egress module.
- *
- * Policy-gated by server config and disabled unless an explicit webhook
- * allowlist is configured.
+ * Notification Inbox pointers, personal channels, and policy-gated webhooks.
  */
 
 import type { ServerModule } from "../../gateway/routeRegistry.js";
@@ -24,3 +21,6 @@ export {
   type OperationalAlertInput,
   type OperationalAlertPort,
 } from "./operationalAlerts.js";
+
+export { emitProjectNotification } from "./projectDelivery.js";
+export { WechatRoomBridge } from "./wechatRoomBridge.js";

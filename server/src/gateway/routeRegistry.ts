@@ -16,6 +16,7 @@ import type { FastifyInstance } from "fastify";
 import { createConfigSnapshot, type ConfigSnapshot, type ServerConfig } from "../config.js";
 import { systemModule } from "../modules/system/index.js";
 import { authModule } from "../modules/auth/index.js";
+import { calendarModule } from "../modules/calendar/index.js";
 import { spacesModule } from "../modules/spaces/index.js";
 import { catalogModule } from "../modules/catalog/index.js";
 import { skillsModule } from "../modules/skills/index.js";
@@ -120,6 +121,7 @@ export const SERVER_MODULES: readonly ServerModule[] = [
   systemActionsModule,
   authModule,
   spacesModule,
+  calendarModule,
   catalogModule,
   skillsModule,
   streamingModule,

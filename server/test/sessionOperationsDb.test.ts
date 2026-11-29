@@ -28,6 +28,12 @@ beforeEach(async()=>{
 afterEach(async()=>{__setAuthIdentityForTests(null);await app.close();});
 
 describe('direct session commands (real PostgreSQL)',()=>{
+ it('refuses the reserved WeChat session marker as invalid input',async()=>{
+  const response=await send('POST','/api/v1/actions/session.create',{title:'Notes',metadata:{wechat_personal:true}});
+  expect(response.statusCode,response.body).toBe(422);
+  expect(response.json().error.code).toBe('operation_invalid_input');
+  expect((await db.pool.query('SELECT id FROM sessions WHERE user_id=$1',[user])).rows).toEqual([]);
+ });
  it('places, writes, reflects and deletes a conversation with one key per intent',async()=>{
   const key=randomUUID(),created=await send('POST','/api/v1/sessions',{title:'Notes'},key);
   expect(created.statusCode,created.body).toBe(201);

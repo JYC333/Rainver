@@ -47,6 +47,19 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
 
+it('bounds manual URL titles without changing the saved address', async () => {
+  const title = 'x'.repeat(1023);
+  const url = 'https://example.test/' + 'y'.repeat(1200);
+  for (const body of [{url: 'https://example.test/titled', title: title + '😀z'}, {url}]) {
+    const result = await call('source.item.save_url', body);
+    expect(result.statusCode, result.body).toBe(201);
+  }
+  expect(await rows('SELECT title,source_uri,canonical_uri FROM source_items WHERE space_id=$1 ORDER BY source_uri COLLATE "C"',[personal])).toEqual([
+    {title, source_uri: 'https://example.test/titled', canonical_uri: 'https://example.test/titled'},
+    {title: url.slice(0, 1024), source_uri: url, canonical_uri: url},
+  ]);
+});
+
 it('saves a context-free URL once into Personal across REST/generic replay, with an identity-only receipt',async()=>{
   const key=randomUUID(),body={url:'https://example.test/paper#frag',title:'PRIVATE TITLE',queue_content:true};
   const first=await rest('POST','/api/v1/sources/items/manual-url',body,key);

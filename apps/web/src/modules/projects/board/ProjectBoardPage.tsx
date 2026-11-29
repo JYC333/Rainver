@@ -11,16 +11,18 @@ import { laneKeyboardCoordinates } from './laneKeyboardCoordinates'
 import { laneCollisionDetection } from './laneCollisionDetection'
 import { applyCardMove, mergeBoard } from './mergeBoard'
 import { toast } from 'sonner'
-import { agentsApi, projectsApi, tasksApi } from '../../../api/client'
+import { agentsApi, ApiRequestError, projectsApi, tasksApi } from '../../../api/client'
 import TaskCreateForm from '../../tasks/TaskCreateForm'
 import type { AgentOut } from '../../../types/api'
 import { blockedCompletion, completionReasonLabel, moveCardStatus } from './completionOverride'
+import { sessionEpoch } from '../../../lib/sessionResidue'
 import { errMsg } from '../../../lib/utils'
 import type { ProjectBoard, ProjectBoardCard } from '../../../types/api'
 import { Button } from '../../../components/ui/button'
 import { Badge } from '../../../components/ui/badge'
 import { Skeleton } from '../../../components/ui/skeleton'
 import { EmptyState } from '../../../components/ui/empty-state'
+import { useSpace } from '../../../contexts/SpaceContext'
 import { useProjectLiveRefresh } from '../../../hooks/useProjectLiveRefresh'
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
@@ -39,7 +41,8 @@ const FILTER_LABELS: Record<BoardFilter, string> = {
 
 export default function ProjectBoardPage() {
   const { projectId = '' } = useParams()
-  return <ProjectBoardContent key={projectId} projectId={projectId}/>
+  const { userId, activeSpaceId } = useSpace()
+  return <ProjectBoardContent key={JSON.stringify([userId, activeSpaceId, projectId])} projectId={projectId}/>
 }
 
 function ProjectBoardContent({projectId}:{projectId:string}) {
@@ -48,7 +51,10 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
   const [removingColumn,setRemovingColumn]=useState<ProjectBoard['columns'][number]|null>(null)
   const [columnSaving,setColumnSaving]=useState(false)
   const columnPending=useRef(false)
+  const pendingMoves = useRef(new Set<string>())
+  const refreshOwed = useRef(false)
   const loadVersion=useRef(0)
+  const appliedVersion=useRef(0)
   const [cardAction,setCardAction]=useState<{card:ProjectBoardCard;mode:'edit'|'delete'}|null>(null)
   const [createColumn,setCreateColumn]=useState<ProjectBoard['columns'][number]|null>(null)
   const onCardAction=useCallback((card:ProjectBoardCard,mode:'edit'|'delete')=>setCardAction({card,mode}),[])
@@ -70,34 +76,55 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     useSensor(KeyboardSensor, { coordinateGetter: laneKeyboardCoordinates }),
   )
 
-  // A response for the Project the person has already left must not be
-  // painted under the new Project's header.
-  const showingRef = useRef(projectId)
+  const mounted = useRef(false)
   const load = useCallback(async (quiet = false) => {
-    if(columnPending.current)return
-    const version=loadVersion.current
-    showingRef.current = projectId
+    if (!mounted.current) return
+    if (columnPending.current || pendingMoves.current.size) {
+      refreshOwed.current = true
+      return
+    }
+    refreshOwed.current = false
+    const version = ++loadVersion.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && version > appliedVersion.current && epoch === sessionEpoch()
     if (!quiet) setLoading(true)
     try {
       const next = await projectsApi.getBoard(projectId)
-      if (showingRef.current !== projectId || version!==loadVersion.current) return
-      // Folded in rather than replaced: a read where nothing moved returns the
-      // very same object and sets no state, and a read where one card moved
-      // keeps every other card's identity so only its lane re-renders.
+      if (!isCurrent()) return
+      appliedVersion.current = version
+      setLoading(false)
+      // A read without changes keeps the same board and card identities.
       setBoard(current => mergeBoard(current, next))
     } catch (error) {
-      // A background refresh that fails keeps what is drawn rather than
-      // toasting on every invalidation while the server is away.
-      if (showingRef.current === projectId && !quiet) toast.error(errMsg(error))
-    } finally {
-      if (showingRef.current === projectId) setLoading(false)
+      if (!isCurrent()) return
+      if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) {
+        appliedVersion.current = version
+        setBoard(null)
+        setLoading(false)
+      }
+      if (!quiet) {
+        toast.error(errMsg(error))
+        setLoading(false)
+      }
     }
   }, [projectId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      appliedVersion.current = ++loadVersion.current
+    }
+  }, [load])
   // Agent-created, updated and closed Tasks arrive through the shared Project stream.
   const refresh = useCallback(() => load(true), [load])
   useProjectLiveRefresh(projectId,refresh)
+
+  const refreshAfterCardWrite = useCallback(() => {
+    appliedVersion.current = loadVersion.current
+    return load(true)
+  }, [load])
 
   const visibleCards = useMemo(() => {
     if (!board) return []
@@ -120,18 +147,25 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     acknowledged?: string[],
   ) => {
     const destination=board?.columns.find(c=>c.key===toStatus)
-    if(!destination?.status_key)return
+    if(!destination?.status_key || columnPending.current || pendingMoves.current.has(card.id)) return
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch()
+    pendingMoves.current.add(card.id)
+    if (loadVersion.current > appliedVersion.current) refreshOwed.current = true
+    appliedVersion.current = loadVersion.current
     // Draw the card where it was dropped before the request goes out, and put
     // it back if the server refuses. Do not re-read through the loading path.
     // That replaces the whole Board with a skeleton on every drag.
     setBoard(current => (current ? applyCardMove(current, card.id, toStatus) : current))
     try {
       await moveCardStatus(card.id,{column_key:destination.key,columns_revision:board!.columns_revision},crypto.randomUUID(),acknowledged)
-      setBlockedClose(null)
+      if (!isCurrent()) return
+      setBlockedClose(current => current?.card.id === card.id ? null : current)
       // Quiet: the optimistic move is already drawn, and `mergeBoard` touches
       // only what the server decided differently.
-      await load(true)
+      await refreshAfterCardWrite()
     } catch (error) {
+      if (!isCurrent()) return
       // Back to its lane with the status it had: a blocked card shares the
       // In Progress lane, and must come back blocked, not in progress.
       setBoard(current => {
@@ -145,13 +179,16 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
         return
       }
       toast.error(errMsg(error))
+    } finally {
+      pendingMoves.current.delete(card.id)
+      if (isCurrent() && refreshOwed.current && !pendingMoves.current.size) void load(true)
     }
-  }, [load,board])
+  }, [refreshAfterCardWrite,load,board])
 
   const saveColumns=useCallback(async(columns:ProjectBoard['columns'],moves:Record<string,string>={})=>{
-    if(!board||columnPending.current)throw new Error(t('board_ui.saving'))
+    if(!board||columnPending.current||pendingMoves.current.size)throw new Error(t('board_ui.saving'))
     columnPending.current=true
-    loadVersion.current++
+    appliedVersion.current = ++loadVersion.current
     setColumnSaving(true)
     try {
       const next=await projectsApi.configureBoard(projectId,BoardConfigurationInputSchema.parse({
@@ -161,11 +198,12 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
       }),crypto.randomUUID())
       setBoard(next)
     } finally {
-      loadVersion.current++
+      appliedVersion.current = ++loadVersion.current
       columnPending.current=false
       setColumnSaving(false)
+      if (refreshOwed.current) void load(true)
     }
-  },[board,projectId,t])
+  },[board,load,projectId,t])
 
   const onDragStart = useCallback((event: DragStartEvent) => {
     if(event.active.data.current?.type==='column'){
@@ -182,7 +220,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     const toStatus = event.over?.id
     if (typeof toStatus !== 'string'||columnPending.current) return
     if(event.active.data?.current?.type==='column'){
-      if(!board)return
+      if(!board||pendingMoves.current.size)return
       const columns=board.columns.filter(c=>c.status_key)
       const from=columns.findIndex(c=>c.key===event.active.data?.current?.key)
       const to=columns.findIndex(c=>c.key===toStatus)
@@ -219,8 +257,8 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
     setCreating(false)
     // Quiet for the same reason a move is: the new card arrives in its lane
     // without the rest of the Board blinking through a skeleton.
-    await load(true)
-  }, [projectId, load, createColumn])
+    await refreshAfterCardWrite()
+  }, [projectId, refreshAfterCardWrite, createColumn])
 
   if (loading) return <div className="p-6 space-y-3"><Skeleton className="h-8 w-64" /><Skeleton className="h-64 w-full" /></div>
   if (!board) {
@@ -254,7 +292,7 @@ function ProjectBoardContent({projectId}:{projectId:string}) {
 
       {removingColumn&&<BoardColumnRemoval column={removingColumn} columns={board.columns} disabled={columnSaving}
         onClose={()=>setRemovingColumn(null)} onDelete={async target=>{await saveColumns(board.columns.filter(c=>c.key!==removingColumn.key),{[removingColumn.key]:target});setRemovingColumn(null)}}/>}
-      {cardAction&&<BoardTaskEditor key={cardAction.card.id+cardAction.mode} {...cardAction} onClose={()=>setCardAction(null)} onSaved={()=>{setCardAction(null);void load(true)}}/>}
+      {cardAction&&<BoardTaskEditor key={cardAction.card.id+cardAction.mode} {...cardAction} onClose={()=>setCardAction(null)} onSaved={()=>{setCardAction(null);void refreshAfterCardWrite()}}/>}
       <Dialog open={creating} onOpenChange={setCreating}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
           <DialogHeader>

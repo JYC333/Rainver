@@ -1,3 +1,4 @@
+import { runOriginalEvidence } from '../sources/runOriginalEvidence.js';
 import { operationPackageIdentity } from './packageIdentity.js';
 import { GMAIL_APPLICATION_FACT_ACTION, GMAIL_APPLICATION_FACTS_LIST_ACTION, pluginFrontendEntries, pluginRefusalOf, PluginOperationManifestSchema, type OperationActor, type RainverPlugin, type OfficialPluginDescriptor, type PolicyActionDefinition, type RegisteredSystemActionDefinition as SystemActionDefinition, type PluginOperationId, type PluginOperationContext, type PluginOperationExecutor, type PluginOperationManifest } from '@rainver/protocol';
 import { proposalApproval } from './proposalContributions.js';
@@ -7,7 +8,9 @@ import type { ServerConfig } from '../../config.js';
 import type { OperationRegistration } from '../systemActions/operations/types.js';
 import { operationPluginEnabled, lockOperationPluginScope } from './operationEnablement.js';
 import { hidden, OperationError, OperationRefusal } from '../systemActions/operations/errors.js';
-import { withPluginDb } from './operationDb.js';
+import { phdSearchNotices } from './phdSearchNotices.js';
+import { configurePhdSearchSchedule, controlPhdSearchSchedule, phdSearchReadiness, readPhdSearchSchedule, scheduledPhdSearchSave, SEARCH_SAVE } from './phdSearchSchedule.js';
+import { pluginHostWrite, withPluginDb } from './operationDb.js';
 import type { Queryable } from '../routeUtils/common.js';
 import { registerOperationDescriptors } from './registry.js';
 import { applicationProjectContactReads, perReaderRead, pluginDataFacts, runScenario, sharedAudience, UNKNOWN_AUDIENCE } from './dataAccess.js';
@@ -15,8 +18,9 @@ import { pluginCorePorts } from './corePorts.js';
 import { APPLICATION_DRAFT_PREVIEW, assertOutputWithinClass, attachReleaseFacts, isApplicationDraftAction, readReleaseFacts, releasePluginResult, type PluginReference } from './releaseGate.js';
 import { canonical } from '../systemActions/operations/repository.js';
 import { assertPluginProjectAudience, assertPluginProjectTarget } from './projectBindings.js';
-import { assertProjectReadableLocked, canReadProject, lockAgentProjectBeforeActor } from '../projects/access.js';
+import { assertProjectReadableLocked, canReadProject, canWriteProject, lockAgentProjectBeforeActor } from '../projects/access.js';
 import { notifyProjectChanged } from '../projects/liveUpdates.js';
+import { suppressApplicationHistory } from './egress.js';
 import { applicationProjectQueries, releaseApplicationReads } from './applicationReadRelease.js';
 const packages = new WeakMap<ServerConfig, readonly RainverPlugin[]>();
 export function operationPackages(config?: ServerConfig) {
@@ -126,7 +130,14 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         // Run, ADR 0034): pinned first, `application.update` held the Run FOR SHARE while waiting for the Project
         // that the same Run's `application.list`/`.get` release held FOR SHARE while waiting for the Run FOR UPDATE.
         // `mail_fact.apply` is one of these commands; authorize rechecks it all under the locks.
-        if (o.kind === 'command' && project) await lockAgentProjectBeforeActor(db, actor, project);
+        if (o.kind === 'command' && project) {
+          await lockAgentProjectBeforeActor(db, actor, project);
+          if (m.id === 'phd_application' && o.id.startsWith('plugin.phd_application.opportunity_schedule.')
+            && actor.principal.kind === 'user' && await canWriteProject(db, actor.space_id, project, actor.principal.id)) {
+            await db.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL FOR UPDATE', [project, actor.space_id]);
+            await lockOperationPluginScope(db, m.id, actor.space_id, actor.principal.id, config);
+          }
+        }
         return {
           authority: project ? `${base}:project:${project}` : base,
           targets: {
@@ -166,6 +177,7 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
             if (selection.model_provider_id || selection.model) throw hidden();
           }
         }
+        if (o.id === SEARCH_SAVE) await scheduledPhdSearchSave(db, actor, projectOf(input)!, (input as {criteria: string[]}).criteria);
         const facts = await pluginDataFacts(db, config, actor, o.id, o.kind === 'command');
         if (facts === 'pin_mismatch') throw new OperationError('operation_not_granted', 403);
         if (facts) scope.policyFacts = {plugin_data_class: facts.dataClass, plugin_data_consent: facts.consent, plugin_data_requestable: facts.requestable, ...(facts.isolated === false ? {plugin_data_isolated: false} : {})};
@@ -187,15 +199,35 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         if (o.side_effects === 'proposal') throw new OperationError('operation_approval_mapping_unavailable', 503);
         const references: PluginReference[] = [];
         const bound = m.project_binding && projectOf(input) ? {project_id: projectOf(input)!} : {};
+        const slot = o.id === SEARCH_SAVE ? await scheduledPhdSearchSave(db, actor, bound.project_id!, (input as {criteria: string[]}).criteria) : null;
+        if (slot?.batchId) throw new OperationRefusal(409, 'plugins', 'This round already has a saved batch', {reason: 'opportunity_search_already_saved'});
+        const suppressHistory = o.kind === 'command' && o.id !== GMAIL_APPLICATION_FACT_ACTION
+          ? await suppressApplicationHistory(db, m.id, actor) : undefined;
         const run = async (viewer: OperationActor, collect: PluginReference[] | null, applicationRead?: PluginOperationContext['applicationRead']) => {
           const settings = (await pluginServiceFor(config).getPlugin(db, m.id, viewer.space_id, viewer.on_behalf_of_user_id!)).effective.settings;
-          const raw = await withPluginDb(db, m.id, viewer, pdb => executors.get(o.id)!(input, {
+          const executionInput = slot ? {...input as object, scope_kind: slot.scopeKind} : input;
+          const raw = await withPluginDb(db, m.id, viewer, pdb => executors.get(o.id)!(executionInput, {
             settings,
+            ...(o.id === SEARCH_SAVE ? {
+              phdSearchNotices: phdSearchNotices(pdb, config, viewer, bound.project_id!, !!slot),
+              originalEvidence: refs => pluginHostWrite(pdb, host => runOriginalEvidence(host, config, viewer, bound.project_id!, refs)),
+            } : {}),
+            ...(m.id === 'phd_application' && o.id.startsWith('plugin.phd_application.opportunity_schedule.') && bound.project_id ? {
+              phdSearchSchedule: {
+                readiness: () => pluginHostWrite(pdb, host => phdSearchReadiness(host, config, viewer, bound.project_id!)),
+                read: () => pluginHostWrite(pdb, host => readPhdSearchSchedule(host, bound.project_id!, viewer.on_behalf_of_user_id!)),
+                configure: (selection, expectedRevision) => pluginHostWrite(pdb, host =>
+                  configurePhdSearchSchedule(host, viewer, bound.project_id!, selection, expectedRevision, config)),
+                control: (action, revision) => pluginHostWrite(pdb, host =>
+                  controlPhdSearchSchedule(host, viewer, bound.project_id!, action, revision, config)),
+              },
+            } : {}),
             jobs: background?.intents(pdb, {
               spaceId: viewer.space_id,
               userId: viewer.on_behalf_of_user_id!
             }),
             db: pdb,
+            ...(suppressHistory ? {suppressApplicationHistory: suppressHistory} : {}),
             ...(applicationRead ? {applicationRead} : {}),
             core: collect ? pluginCorePorts(pdb, config, m, viewer, o.data_class, {kind: o.kind, references: collect, ...(m.project_binding ? {projectId: projectOf(input)} : {})}) : undefined,
             actor: Object.freeze({
@@ -226,12 +258,14 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
           }
           const ids = new Set<string>();
           const related = new Set<string>();
+          const opportunities = new Set<string>();
           const raw = await run(actor, references, {
             projectOnly,
             record: values => { for (const value of values) ids.add(value); },
             recordRelatedApplications: values => { for (const value of values) related.add(value); },
+            recordRelatedOpportunities: values => { for (const value of values) opportunities.add(value); },
           }).catch(error => { throw projectOnly && pluginRefusalOf(error) ? hidden() : error; });
-          attachReleaseFacts(raw, {v: 1, references, ...bound, applicationIds: [...ids], applicationRelatedIds: [...related], applicationProjectOnly: projectOnly, ...(audience ? {audience} : {})});
+          attachReleaseFacts(raw, {v: 1, references, ...bound, applicationIds: [...ids], applicationRelatedIds: [...related], opportunityRelatedIds: [...opportunities], applicationProjectOnly: projectOnly, ...(audience ? {audience} : {})});
           return raw;
         }
         // caller_owned rows belong to the person who wrote them, whatever their data class, so every
@@ -261,6 +295,10 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
           }
         }
         const raw = await run(actor, references);
+        if (slot) {
+          const saved = raw as {batch_id: string; created: number; coverage_gaps: number; outcome: string};
+          await slot.finish(saved.batch_id, saved.created, saved.coverage_gaps, saved.outcome, config);
+        }
         if (m.id === 'phd_application' && o.side_effects === 'durable' && bound.project_id) {
           await notifyProjectChanged(db, actor.space_id, bound.project_id);
         }
@@ -311,6 +349,7 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
                 (release.actor.principal.kind === 'agent' && applicationProjectContactReads.has(o.id) && !consent?.grantId);
               await releaseApplicationReads(audit, release.actor, project!, o.id, facts.applicationIds, facts.audience, projectOnly, consent);
               if (facts.applicationRelatedIds?.length) await releaseApplicationReads(audit, release.actor, project!, o.id, facts.applicationRelatedIds, facts.audience, projectOnly, undefined, 'applications');
+              if (facts.opportunityRelatedIds?.length) await releaseApplicationReads(audit, release.actor, project!, o.id, facts.opportunityRelatedIds, facts.audience, projectOnly, undefined, 'opportunities');
             } else if (audience.length) await assertPluginProjectAudience(audit, release.actor.space_id, project!, audience);
           })().catch(() => { throw new OperationError('operation_audit_unavailable', 503, true); });
         }
@@ -355,11 +394,9 @@ export async function assertPluginEnabled(db: Queryable, plugin: RainverPlugin, 
 }
 export function installOperationContributions(config: ServerConfig, plugins: readonly RainverPlugin[], registrations: readonly OperationRegistration[]): () => void {
   if (contributions.has(config)) throw new Error('Plugin operation composition already installed');
-  const operationPlugins = plugins.filter(p => p.operationManifest);
-  const facts = new Map(operationPlugins.map(p => [p.id, Object.freeze({plugin: p, manifest: validateOperationPlugin(p), identity: operationPackageIdentity(p)})]));
-  const release = registerOperationDescriptors(config, operationPlugins.map(operationDescriptor), operationPlugins.filter(p => !registrations.some(r => r.definition.owning_module === `plugin.${p.id}`)).map(p => p.id), new Map([...facts].map(([id, f]) => [id, f.identity])));
-  // Legacy packages remain descriptor/dependency targets, never operation contracts.
-  packages.set(config, operationPlugins);
+  const facts = new Map(plugins.map(p => [p.id, Object.freeze({plugin: p, manifest: validateOperationPlugin(p), identity: operationPackageIdentity(p)})]));
+  const release = registerOperationDescriptors(config, plugins.map(operationDescriptor), plugins.filter(p => !registrations.some(r => r.definition.owning_module === `plugin.${p.id}`)).map(p => p.id), new Map([...facts].map(([id, f]) => [id, f.identity])));
+  packages.set(config, plugins);
   packageFacts.set(config, facts);
   contributions.set(config, registrations);
   const operationPolicies: PolicyActionDefinition[] = registrations.map(r => ({

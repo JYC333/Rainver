@@ -104,10 +104,10 @@ export function RoomRosterPanel({
   const owner = detail.user_members.find(member => member.role === 'owner' && member.status === 'active')
   const isOwner = owner?.user_id === userId
   const activeUserIds = useMemo(
-    () => detail.user_members.filter(member => member.status === 'active').map(member => member.user_id),
+    () => new Set(detail.user_members.filter(member => member.status === 'active').map(member => member.user_id)),
     [detail.user_members],
   )
-  const inviteableUsers = projectReaders.filter(reader => !activeUserIds.includes(reader.user_id))
+  const inviteableUsers = projectReaders.filter(reader => !activeUserIds.has(reader.user_id))
   const nameOf = (id: string) => personLabel(spaceMembers.find(member => member.user_id === id) ?? projectReaders.find(reader => reader.user_id === id) ?? { user_id: id })
   /**
    * Project write authority, which is what `withRoomWriter` requires — and so
@@ -166,7 +166,7 @@ export function RoomRosterPanel({
   }
 
   function privateShareIds(): string[] {
-    return activeUserIds.filter(id => id !== userId)
+    return [...activeUserIds].filter(id => id !== userId)
   }
 
   async function addExisting(candidate: Pick<RoomAgentCandidate, 'agent_id' | 'name' | 'private' | 'host_state_archive_available'>) {
@@ -451,7 +451,7 @@ export function RoomRosterPanel({
             client is not told which of those the viewer is, so the button stays
             where it was: offered to a member of a Room whose owner may be
             suspended, and answered by the server. */}
-        {!isOwner && activeUserIds.includes(userId) && (
+        {!isOwner && activeUserIds.has(userId) && (
           <Button variant="outline" size="sm" className="w-full text-xs" disabled={busy} onClick={() => void claimOwner()}>
             {t('collab_ui.roster.claim')}
           </Button>
@@ -504,7 +504,7 @@ export function RoomRosterPanel({
                 {candidates.some(candidate => candidate.agent_id === member.agent_id && candidate.owner_user_id === userId) && <Button asChild variant="ghost" size="sm" aria-label={t('collab_ui.roster.configure', { name: member.agent_name })}>
                   <Link to={`/agents/${member.agent_id}`}><Settings2 className="size-3.5" /></Link>
                 </Button>}
-                {detail.viewer_can_write && activeUserIds.includes(userId) && candidates.filter(candidate => candidate.agent_id === member.agent_id && candidate.private
+                {detail.viewer_can_write && activeUserIds.has(userId) && candidates.filter(candidate => candidate.agent_id === member.agent_id && candidate.private
                   && candidate.owner_user_id === userId && privateShareIds().some(id => !candidate.shared_with_user_ids.includes(id))).map(candidate => (
                   <Button key={candidate.agent_id} variant="ghost" size="sm" disabled={busy} onClick={() => void addExisting(candidate)}>
                     {t('collab_ui.roster.authorize_members')}

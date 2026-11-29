@@ -252,7 +252,7 @@ function normalizeBudgetSources(
   // same deterministic resolution and audit metadata.
   const legacy: RunBudgetSource = {
     source: { kind: source.kind, id: source.id ?? null },
-    precedence: finiteNumberOrNull(input?.budget_precedence),
+    precedence: normalizeBudgetPrecedence(input?.budget_precedence),
     max_runs: positiveIntegerOrNull(input?.max_runs),
     max_attempts: positiveIntegerOrNull(input?.max_attempts),
     max_cost: nonNegativeNumberOrNull(input?.max_cost),
@@ -264,12 +264,16 @@ function normalizeBudgetSources(
   return [legacy, ...explicit];
 }
 
+function normalizeBudgetPrecedence(value: number | null | undefined): number | null {
+  const precedence = finiteNumberOrNull(value);
+  return precedence === null ? null : Math.max(0, Math.floor(precedence));
+}
+
 function normalizeBudgetSource(input: RunBudgetSource): RunBudgetSource | null {
   if (!input || !input.source || !isSourceKind(input.source.kind)) return null;
-  const precedence = finiteNumberOrNull(input.precedence);
   return {
     source: { kind: input.source.kind, id: input.source.id ?? null },
-    precedence: precedence !== null ? Math.max(0, Math.floor(precedence)) : null,
+    precedence: normalizeBudgetPrecedence(input.precedence),
     max_runs: positiveIntegerOrNull(input.max_runs),
     max_attempts: positiveIntegerOrNull(input.max_attempts),
     max_cost: nonNegativeNumberOrNull(input.max_cost),
@@ -285,6 +289,14 @@ export function resolveBudgetSources(sources: RunBudgetSource[]): {
   return resolveBudget(
     sources.map((source) => normalizeBudgetSource(source)).filter(Boolean) as RunBudgetSource[],
   );
+}
+
+export function highestPrecedenceBudgetSources(candidates: RunBudgetSource[]): RunBudgetSource[] {
+  let highest: number | null = null;
+  for (const { precedence } of candidates) {
+    if (precedence != null && (highest === null || precedence > highest)) highest = precedence;
+  }
+  return highest === null ? candidates : candidates.filter((source) => source.precedence === highest);
 }
 
 function resolveBudget(sources: RunBudgetSource[]): {
@@ -305,10 +317,7 @@ function resolveBudget(sources: RunBudgetSource[]): {
       selected[dimension] = null;
       continue;
     }
-    const explicit = candidates.filter((source) => source.precedence !== null && source.precedence !== undefined);
-    const eligible = explicit.length > 0
-      ? explicit.filter((source) => source.precedence === Math.max(...explicit.map((item) => item.precedence as number)))
-      : candidates;
+    const eligible = highestPrecedenceBudgetSources(candidates);
     // Caps are always strictest within the selected precedence tier. This
     // makes ties deterministic and prevents a second carrier from widening a
     // budget that the owner explicitly set.

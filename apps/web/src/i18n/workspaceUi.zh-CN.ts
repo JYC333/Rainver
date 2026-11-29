@@ -17,6 +17,7 @@ export const workspaceUiZhCN = {
 
       retained_pending_checkpoint: '未完成的快照和可能存在的本地文件已保留，没有发布修改，也没有请求删除文件。',
       "reconcile": "核对是否已合入",
+      integration_progress: { preparing: '正在准备合并…', resolving: '正在解决合并冲突…', verifying: '正在验证合并…', waiting_target: '正在等待目标目录空闲…', publishing: '正在发布改动…', merging: '正在合并…' },
       "reconciling": "正在核对目标",
       "no_saved_difference": "没有已保存的差异",
       "in_target": "内容已在目标分支中",
@@ -55,6 +56,7 @@ export const workspaceUiZhCN = {
         native_candidate_has_unresolved_changes: "仍有冲突标记或 Git 完整性问题，Agent 可以继续修复。",
         native_preparation_preserves_local_files: "待合入文件与本地准备文件重叠，已保留这些文件供 Agent 处理。",
         native_integration_run_not_active: "原执行已停止，可在对话中继续处理。",
+        location_busy: '目标目录正在使用中。已保存验证过的提交，目录空闲后可重试合并。',
         integration_not_finished_in_current_session: "Agent 在整合完成前结束了本轮，修改已保留。",
         execution_host_native_integration_update_required: "更新并重连执行 Host 后，可启用当前 Agent 会话中的整合。",
         execution_host_native_rebase_update_required: "更新并重连执行 Host 后，才能用 rebase 方式合入。",
@@ -187,6 +189,11 @@ export const workspaceUiZhCN = {
 },
     providers: {
       card: {
+        model_default: '默认',
+        models_loading: '正在加载模型列表…',
+        models_configured: '暂时无法获取实时模型列表，显示已保存的选项。',
+        models_save_connection: '保存连接改动后，重新打开编辑以加载模型。',
+        models_after_add: '添加供应商后会加载可选模型。',
         base_url_required: '必须填写 Base URL',
         updated: '已更新提供方',
         granted: '已授权提供方',

@@ -73,7 +73,7 @@ migration runner for them. See Non-Goals below.
 `SERVER_MODULES` in `routeRegistry.ts` continues to list every core server module unconditionally. The `plugins` ServerModule owns the official optional module control plane. Product feature code for bundled official plugins is activated separately through `PluginHost`; runtime behavior is still gated by the plugin guard.
 
 ### Official Optional Module is a product control-plane object
-`OfficialPluginDescriptor` is a pure data descriptor (no functions). It lives in `server/src/modules/plugins/registry.ts` (static in-memory) and `packages/protocol/src/plugins.ts` (shared wire types). It does not replace or extend `ServerModule`.
+`OfficialPluginDescriptor` is a pure data descriptor (no functions). The host derives it from the operation manifest and registers it by server configuration in `server/src/modules/plugins/registry.ts`. Its wire type lives in `packages/protocol/src/plugins.ts`. It does not replace or extend `ServerModule`.
 
 ### Plugin frontend source lives with the plugin package
 Official plugin frontend pages live under `plugins/official/<plugin_id>/web/src/`.
@@ -87,17 +87,18 @@ The shared `PluginSlot` injects the host APIs. Plugin web source must not import
 There is no remote package download. Built-in official plugin source lives in
 this monorepo under `plugins/official/*`, is compiled into
 `server/dist/official-plugins/*`, loaded by `builtInPlugins.ts`, and activated
-by `PluginHost` at startup. A plugin is catalog-visible first, then
-`POST /api/v1/plugins/:id/install` (`official_plugin.install`, a system command:
-instance admin, its multi-statement migrations run in the worker's own
-transaction together with the command's settlement, read through
-`GET /api/v1/system/commands/:commandId`; the worker share-locks the issuer's
-user and membership rows before its authority check and holds them until the
-install commits, so a concurrent disable, membership removal or instance-admin
-revocation either commits first and the install is refused, or waits for the
-install's commit) runs its plugin-owned schema migrations and
-writes `plugin_installs`/`plugin_migrations`, and only then can
-`POST /api/v1/plugins/:id/enable` (`official_plugin.enable`) enable it for a user or space.
+by `PluginHost` at startup. A plugin is catalog-visible first; the instance
+administrator's offline installer (`offline.ts`, see
+[operation manifest platform](#operation-manifest-platform)) runs its
+plugin-owned schema migrations and writes `plugin_installs`/`plugin_migrations`,
+and only then can `POST /api/v1/plugins/:id/enable` (`official_plugin.enable`)
+enable it for a user or space. There is no online install: the
+`official_plugin.install` command, its URL and the legacy public-table
+installer were removed once every bundled package was an operation package,
+and the Plugins page shows the offline notice for a package not installed. The
+`plugin_install` system-command kind stays in the schema so intents admitted
+before then remain readable; its worker settles any such intent as a definite
+refusal (`plugin_install_refused`), never an install.
 Enable, disable and settings are keyed operation-core commands at their declared
 scope (B53); an operation package's process-local effects are admitted under
 durable scope holds and released by their owning process only after a disable
@@ -137,16 +138,14 @@ Each descriptor declares `default_enabled: boolean`. If no enablement row exists
 - **Scheduled behavior**: disabled modules must not run scheduled work for disabled scopes. User-scoped scheduled tasks fan out only to enabled users.
 - **Context contribution**: disabled modules must not contribute to context assembly
 - **AI/memory integration**: disabled modules must not generate memory proposals or activity records
-- **Routes**: routes for disabled modules still exist (PluginHost registers bundled plugin routes at startup) but respond with `plugin_disabled` error via the plugin guard. Frontend navigating to a disabled module path sees a disabled page.
+- **Operations**: a disabled module's operations stay in the catalog but are refused by the operation core's enablement check; its Jobs, schedules and proposal executors are gated by the lifecycle. Frontend navigating to a disabled module path sees a disabled page.
 - **Data**: disabling a module does not delete its data. Disable is not uninstall.
 
-### Plugin guard
-`requireOfficialPluginEnabled(config, request, reply, { pluginId, spaceId?, userId? })` (exported from `server/src/modules/plugins/guards.ts`; returns `false` after sending the error response) and `ctx.http.pluginGuard()` (for PluginHost routes) are reusable helpers for backend routes to fail-closed when a plugin is disabled.
-
-Response for disabled plugin (403):
-```json
-{ "detail": "Plugin is not enabled", "error_code": "plugin_disabled", "plugin_id": "finance_ledger" }
-```
+### Enablement gate
+There is no route-level plugin guard: a plugin has no raw HTTP route. Its
+operations, Jobs, schedules and proposal executors are gated by
+`operationPluginEnabled` in the operation core and the plugin lifecycle, which
+fail closed when the package is disabled or no longer composed.
 
 Response for unknown plugin (404):
 ```json
@@ -165,7 +164,10 @@ Response for a plugin that is not installed (403):
 ### Migrations
 Core plugin control-plane schema (`official_plugin_enablements`, `official_plugin_events`, `official_plugin_scope_holds` (0026), `plugin_installs`, and `plugin_migrations`) uses the standard `server/migrations/` append-only chain.
 
-Plugin-owned domain tables do not live in the core baseline. The `diary` operation package owns `plugin_diary.entries` and `plugin_diary.reflections` through its generated operation migration; an existing database's retired `public.diary_entries` / `public.diary_reflections` are adopted once by the offline installer and left in place (see [Diary package](#diary-package)). The `finance_ledger` operation package owns its ledger and import/export tables in `plugin_finance_ledger`. The offline installer adopts the retired public Finance tables once. See [Finance ledger package](#finance-ledger-package).
+Plugin-owned domain tables live in the package schemas. The generated
+operation migrations initialize `plugin_diary` and `plugin_finance_ledger`.
+The offline installer leaves retired public tables in place. See
+[Diary package](#diary-package) and [Finance ledger package](#finance-ledger-package).
 
 The shared operator `cutover` command discovers merged plugin migrations in the
 selected image. The offline converter uses the package's install advisory lock
@@ -264,20 +266,20 @@ An official optional module may contribute to these extension points:
 
 | Contribution point | Status | How |
 |---|---|---|
-| Backend route surface | Implemented | Via `PluginHost` + `ctx.http.pluginGuard()` |
+| Backend operations | Implemented | `ctx.actions.register()` for each declared operation; reached through the action catalog, gated by enablement. No raw route port |
 | Frontend module entry | Implemented | Package `operationManifest.ts` declares placements and `web/src/operationViews.tsx` provides the views. `manifestCatalog` contributes navigation entries and `PluginSlot` renders the declared view. |
 | Settings | Opaque JSON in the enablement row | `settings_json` field |
-| Job handlers | Implemented | `ctx.jobs.register()`; host wraps handlers with enablement gating |
-| Scheduled tasks | Implemented | `ctx.scheduler.register()`; task code must fan out only to enabled scopes |
-| Proposal types/appliers | Implemented | `ctx.proposals.register()`; host wraps appliers with enablement gating and passes the proposal's business subject (linked requester, else owner/creator) as `proposal.user_id`, never the approver; a `user`-scope plugin proposal is refused unless that subject is the approver |
+| Job handlers | Implemented | `ctx.lifecycle.jobs.register()`; the lifecycle gates them by enablement |
+| Scheduled tasks | Implemented | `ctx.lifecycle` schedules; fanned out only to enabled scopes |
+| Proposal types/appliers | Implemented | `ctx.lifecycle.proposals.register()` with canonical proposal schemas (`proposalContributions.ts`); gated by enablement |
 | Context providers | Not wired | No registration point; legacy `include_in_context` has no consumer and operation descriptors declare `never` (ADR 0030 §10) |
 | Core objects | Implemented (operation plugins) | Declared typed `core_ports` only; see [Agent data access](#agent-data-access-adr-0030) |
 | Activity sources | Not wired | No registration point |
 | Memory proposal generators | Not wired | No registration point |
 | Artifacts | Core port only | `artifacts.create` typed core port for operation plugins; no contribution type |
-| Agent Roles | Implemented | `RainverPlugin.agentRoles` (`PluginAgentRole`: key, name, description, system prompt, optional tool/memory policy and execution constraints). Kept off the operation manifest, so the admitted operation contract hash is unchanged. The core lists each Role as `<pluginId>.<key>` (`source_plugin_id`) only for an active Project (`GET /agent-roles?project_id=`, `agentRoles/routes.ts`) the viewer reads, while `operationPluginEnabled` holds for them and, for a Project-bound package, the plugin is bound to that Project. It is a Project-specific assistant: the global Role library and New Agent never offer it, and only the plugin's own page in that Project (`PluginAgentSetup`) creates or reuses it and picks its Room, through the ordinary Room add and its share confirmation. `agent.role.instantiate` creates an ordinary Agent with that source Role and the plugin's prompt; it refuses a plugin Role without a Project (422), in a Project where the plugin is unbound or not enabled for the person, re-read after the plugin scope (shared), Project and binding locks in bind's order (404, the binding read `FOR SHARE`), and without Project write authority. Agents already created from it are kept and managed from My Agents ([agents](../modules/agents.md), "My Agents"). PhD Application contributes exactly one Role, `phd_application.assistant`. |
-| Assistant setup | Implemented (host UI) | For a bound Project-level plugin that contributes a Role, `PluginSlot` renders the host's `PluginAgentSetup` above the `project.area` view. The person picks one of their Rooms in the Project, then reuses an Agent from that Role that the Room's own candidate list offers them (`GET /rooms/:id/agent-candidates?source_role_id=`, the server's filter over the whole eligible set, read to its last page), or creates one from the Role with the Project prefilled (a created Agent is reused if the add is retried). Until that list for the chosen Room has loaded nothing is offered and Set up stays off; a failed read says so and offers Retry, so a slow or failed read never falls through to creating a second assistant. An explicit choice to create a new one survives a Room change. The ordinary Room add follows and completes the Project link. When the add needs its owner's Room-only share (a private Agent, or one whose home is another Project, including a Room of one), the server refuses with `private_agent_share_confirmation_required`, the exact `member_ids` and the same people by name (`members`, read in the refusing transaction); the dialog names them and the confirmation sends that list back unchanged, as the Room roster does. If the Room's people changed meanwhile (even to the same number) the server refuses again with the new list and the dialog says the people changed. On success the chat panel opens on that Room (`openProjectChat`, which re-reads a Room already shown) and the card names the Room it was just set up in. Once set up the card offers only Change; it never creates a Room, and there is no chat button of its own. Whether it is already set up is decided before the card shows anything: from every Agent of the Role the viewer reads (`GET /agents?source_role_id=`, read to its last page) and the Project's Rooms, so a Project already set up never flashes the setup form. With no such Agent no Room is read. A Role list or Room that cannot be read leaves the answer unknown: the card says so and offers Retry, never the setup form or nothing, and a reload after setup keeps the card. A reload keeps the chosen Room only while it is still one of the Project's. Only the latest check applies, so one that finishes late (another Project, a reload after setup) never overwrites it. |
-| Companion Agent admission | Implemented | An Agent created from a plugin's Role (`source_role_id` = `<pluginId>.<key>`; catalog Role keys carry no dot) exists for that plugin's work, so it runs only where that work is set up now, whether or not a turn calls a plugin tool (`plugins/agentRoleAdmission.ts`): its Run has an active Project the instructing person reads, the plugin is enabled for that person (`operationPluginEnabled`, fail-closed when the package is no longer composed) and bound to that Project, and the Run is in a Room of that Project that authorizes the Agent for this person now (`roomAgentUseSql`, inside the Run conversation's audience). The Room and conversation are the Run's placement (`runExecutionPlacement`, `rooms/agentUsageSql.ts`: the Run Group's Room, else its conversation's; its own conversation, else the Group's), the one resolution Run claim and cross-Project plugin entry also use, so a Run with or without a Run Group is decided alike. It is asked when a Run is dispatched and claimed (`checkRunExecutionAuthorization`, refusals `plugin_agent_project_required` / `_project_unavailable` / `_plugin_disabled` / `_project_unbound` / `_room_unauthorized` settle the Run with a readable message), at every tool call of its Run (`SystemActionDispatcher.dispatch`, gateway actions such as retrieval, delegation and conversation history included, refused with that `error_code`) and at every operation it invokes (`OperationExecutor.admit`, a 409 with that reason), so a direct chat or Run outside a Project is not run and an unbind stops a Run already going on at its next action. Where the decision leads to an effect it is taken under locks (`lockPluginRoleAgentAdmission`: the plugin scope `FOR SHARE`, which a disable holds for update, and the Project binding `FOR SHARE`, which an unbind holds for update): Run claim takes them after the Room execution boundary and holds them until the Run is `running`, every operation command takes them inside its transaction before the person/Run pin, after its Project `FOR UPDATE` and the Room boundary (`assertPluginRoleAgentAdmittedLocked`), and every gated result release (`OperationExecutor`, before the operation's `releaseGate`; fresh query or command results and receipt replays, same-Project and cross-Project Agents alike) takes them in its release transaction after the Project `FOR SHARE` and the Room boundary, so a Room removal or audience freeze committed between a read-only query and its release withholds the result with the 409 refusal. An unbind, disable or Room withdrawal either commits first and refuses the claim or command, or waits for it. It only admits: once admitted the Agent keeps the ordinary assistant capabilities its Role and Run grant, and every other Agent is unaffected (`server/test/pluginAgentRolesDb.test.ts`). A turn already streaming with no further action is not interrupted. |
+| Agent Roles | Implemented | Each official Role is a single `catalog/agent_roles/<key>/role.yaml` with its prompt and policies. The core lists a qualified key `<pluginId>.<key>` (`source_plugin_id`) only for an active Project (`GET /agent-roles?project_id=`, `agentRoles/routes.ts`) the viewer reads, while `operationPluginEnabled` holds for them and, for a Project-bound package, the plugin is bound to that Project. It is a Project-specific assistant: the global Role library and New Agent never offer it, and only the plugin's own page in that Project (`PluginAgentSetup`) creates or reuses it and picks its Room, through the ordinary Room add and its share confirmation. `agent.role.instantiate` creates an ordinary Agent with that source Role and the plugin's prompt; it refuses a plugin Role without a Project (422), in a Project where the plugin is unbound or not enabled for the person, re-read after the plugin scope (shared), Project and binding locks in bind's order (404, the binding read `FOR SHARE`), and without Project write authority. Agents already created from it are kept and managed from My Agents ([agents](../modules/agents.md), "My Agents"). PhD Application contributes exactly one Role, `phd_application.assistant` (v1). Its single definition covers identity, goals, responsibilities, inputs, task routing, evidence, permissions, delivery and degradation. It defines follow-up and materials preparation over the existing PhD Application tools. Opportunity discovery and verification is wired end to end: the Role declares the builtin Role system Skill `phd-opportunity-discovery` and the Data Pack `phd_opportunity_sources` (recruitment and funding entry points, school and department entry points, regional position terms). Runtime Context delivers both to its Agents without a binding or explicit selection. The Agent verifies open status, eligibility, funding and deadline on official pages, separates verified results from leads, and, if the pack is missing, searches official sites with the web tools the Run allows and states the gap ([runtime-context](../modules/runtime-context.md#role-system-skills-and-data-packs)). Agents on older Role releases can adopt the current release from Applications, which names an earlier-release Agent and never picks it by default ([agents](../modules/agents.md#adopting-a-new-role-release)). |
+| Assistant setup | Implemented (host UI) | For a bound Project-level plugin that contributes a Role, `PluginSlot` renders the host's `PluginAgentSetup` above the `project.area` view. The person picks one of their Rooms in the Project, then reuses an Agent from that Role that the Room's own candidate list offers them (`GET /rooms/:id/agent-candidates?source_role_id=`, the server's filter over the whole eligible set, read to its last page), or creates one from the Role with the Project prefilled (a created Agent is reused if the add is retried). Until that list for the chosen Room has loaded nothing is offered and Set up stays off; a failed read says so and offers Retry, so a slow or failed read never falls through to creating a second assistant. An explicit choice to create a new one survives a Room change. The ordinary Room add follows and completes the Project link. When the add needs its owner's Room-only share (a private Agent, or one whose home is another Project, including a Room of one), the server refuses with `private_agent_share_confirmation_required`, the exact `member_ids` and the same people by name (`members`, read in the refusing transaction); the dialog names them and the confirmation sends that list back unchanged, as the Room roster does. If the Room's people changed meanwhile (even to the same number) the server refuses again with the new list and the dialog says the people changed. On success the chat panel opens on that Room (`openProjectChat`, which re-reads a Room already shown) and the card names the Room it was just set up in. Once set up the card offers only Change; it never creates a Room, and there is no chat button of its own. Whether it is already set up is decided before the card shows anything: from every Agent of the Role the viewer reads (`GET /agents?source_role_id=`, read to its last page) and the Project's Rooms, so a Project already set up never flashes the setup form. With no such Agent no Room is read. A Role list or Room that cannot be read leaves the answer unknown: the card says so and offers Retry, never the setup form or nothing, and a reload after setup keeps the card. A reload keeps the chosen Room only while it is still one of the Project's. Only the latest check applies, so one that finishes late (another Project, a reload after setup) never overwrites it. Each visit (plugin × Project × mount) ends in the commit that switches or removes the card (a layout cleanup, so a transition's deferred passive cleanup cannot let an answer resume first); nothing an ended visit started adds an Agent or opens a Room. |
+| Companion Agent admission | Implemented | An Agent created from a plugin's Role (`source_role_id` = `<pluginId>.<key>`; catalog Role keys carry no dot) exists for that plugin's work, so it runs only where that work is set up now, whether or not a turn calls a plugin tool (`plugins/agentRoleAdmission.ts`): its Run has an active Project the instructing person reads, the plugin is enabled for that person (`operationPluginEnabled`, fail-closed when the package is no longer composed) and bound to that Project, and the Run is in a Room of that Project that authorizes the Agent for this person now (`roomAgentUseSql`, inside the Run conversation's audience). The Room and conversation are the Run's placement (`runExecutionPlacement`, `rooms/agentUsageSql.ts`: the Run Group's Room, else its conversation's; its own conversation, else the Group's), the one resolution Run claim and cross-Project plugin entry also use, so a Run with or without a Run Group is decided alike. It is asked when a Run is dispatched and claimed (`checkRunExecutionAuthorization`, refusals `plugin_agent_project_required` / `_project_unavailable` / `_plugin_disabled` / `_project_unbound` / `_room_unauthorized` settle the Run with a readable message), at every tool call of its Run (`SystemActionDispatcher.dispatch`, gateway actions such as retrieval, delegation and conversation history included, refused with that `error_code`) and at every operation it invokes (`OperationExecutor.admit`, a 409 with that reason); its Role's system Skill and Data Pack reach a turn only while it is admitted (Runtime Context acquisition and preview, and the preview-release and Delivery gates under the same locks, `runtimeContext/roleSystemResources.ts`), so a direct chat or Run outside a Project is not run and an unbind stops a Run already going on at its next action. Where the decision leads to an effect it is taken under locks (`lockPluginRoleAgentAdmission`: the plugin scope `FOR SHARE`, which a disable holds for update, and the Project binding `FOR SHARE`, which an unbind holds for update): Run claim takes them after the Room execution boundary and holds them until the Run is `running`, every operation command takes them inside its transaction before the person/Run pin, after its Project `FOR UPDATE` and the Room boundary (`assertPluginRoleAgentAdmittedLocked`), and every gated result release (`OperationExecutor`, before the operation's `releaseGate`; fresh query or command results and receipt replays, same-Project and cross-Project Agents alike) takes them in its release transaction after the Project `FOR SHARE` and the Room boundary, so a Room removal or audience freeze committed between a read-only query and its release withholds the result with the 409 refusal. An unbind, disable or Room withdrawal either commits first and refuses the claim or command, or waits for it. It only admits: once admitted the Agent keeps the ordinary assistant capabilities its Role and Run grant, and every other Agent is unaffected (`server/test/pluginAgentRolesDb.test.ts`). A turn already streaming with no further action is not interrupted. |
 
 Any other contribution type preserves the same fail-closed enablement rule.
 
@@ -301,9 +303,8 @@ returns a disposer; the retained host wrappers check disposal before use.
 
 Core literal IDs/fixtures stay intact beside `PluginOperationId`. Operations,
 policy actions, descriptors, expected package contracts and lifecycle services
-are config-local. A loader without config returns only core/static legacy IDs;
-Agent grant building, policy approval lookup and canonical apply pass their
-actual config. Two server configs cannot grant each other's plugin operations.
+are config-local. Descriptor reads require a server configuration. Agent grant
+building, policy approval lookup and canonical apply pass their actual config. Two server configs cannot grant each other's plugin operations.
 Manifest-derived descriptors default disabled. Admission, catalog listing,
 immutable grant construction and replay require current membership, enabled
 scope/dependencies, installed version/state and the offline installation's exact
@@ -636,9 +637,8 @@ classification), `corePorts.ts` (typed ports); attribution store
 
 `plugins/operationMigrations.ts` owns the explicit offline transaction. Packages
 from the compiled image are ordered by dependency, reject missing dependencies,
-and must list exactly their generated migrations. Installed legacy IDs are
-excluded from this path: their applied public migrations are not rewritten or
-moved. Only an explicit later migration/inventory may change those packages.
+and must list exactly their generated migrations. Previously applied public
+migrations are retained in the server migration chain.
 
 A nonwaiting session advisory lock protects the full install/failure-journal
 window; DDL also takes the matching transaction lock with bounded `lock_timeout`.
@@ -1005,13 +1005,12 @@ The following are out of scope for the current implementation:
 | Path | Role |
 |---|---|
 | `packages/protocol/src/plugins.ts` | Shared descriptor/state/request and PluginHost contract types |
-| `server/src/modules/plugins/registry.ts` | Static legacy and config-local manifest descriptors (in-memory) |
+| `server/src/modules/plugins/registry.ts` | Config-local manifest descriptors (in-memory) |
 | `server/src/modules/plugins/builtInPlugins.ts` | Runtime official plugin artifact loader entrypoint |
-| `server/src/modules/plugins/packageLoader.ts` | Loads compiled official plugin package artifacts: before any import it admits only directories named by a registry descriptor or, for operation packages, by the build index `packages.json` that `build-official-plugins.mjs` writes for the packages it compiled (only ids in its `operation_packages`, the category that build observed; an older index without that list admits nothing by itself, and a descriptor package is unaffected); a package manifest never admits itself, its id must equal its directory, and its `server.main` must resolve (after symlinks) inside its own package |
-| `server/src/modules/plugins/host/` | PluginHost and host context/ports |
+| `server/src/modules/plugins/packageLoader.ts` | Loads compiled official plugin package artifacts: the built-in loader admits only directories in the intersection of `packages` and `operation_packages` in the trusted `packages.json` emitted by `build-official-plugins.mjs` before import (an index without `operation_packages` admits no packages); a package manifest never admits itself, its id must equal its directory, and its `server.main` must resolve (after symlinks) inside its own package. An admitted runtime must provide an operation manifest to enter the loaded package list |
+| `server/src/modules/plugins/host/` | PluginHost (operation packages only) and its activation context |
 | `server/src/modules/plugins/repository.ts` | DB access for install, migration, enablement, and event rows |
 | `server/src/modules/plugins/service.ts` | Business logic: list, enable, disable, settings patch |
-| `server/src/modules/plugins/installer.ts` | Legacy public-table installer (manifest packages refused) |
 | `server/src/modules/plugins/operationMigrations.ts` | Offline operation-package migration/failure journal |
 | `server/src/modules/plugins/roleReconcile.ts` | Offline schema owners/role/ACL recovery |
 | `server/src/modules/plugins/projectBindings.ts` | Project bindings: the per-entry host Project gate, bind/unbind writer and list read |
@@ -1022,8 +1021,7 @@ The following are out of scope for the current implementation:
 | `server/src/modules/plugins/schedules.ts` | Canonical scheduler scope fanout |
 | `server/src/modules/plugins/proposalContributions.ts` | Canonical proposal schemas/applier wrappers |
 | `server/src/modules/plugins/routes.ts` | HTTP routes: GET/POST/PATCH /api/v1/plugins/* |
-| `server/src/modules/plugins/guards.ts` | `requireOfficialPluginEnabled()` reusable guard |
-| `server/src/modules/plugins/index.ts` | Module facade: exports pluginsModule + guard |
+| `server/src/modules/plugins/index.ts` | Exports the core pluginsModule for the server route registry |
 | `plugins/official/diary/` | Diary operation package: `operationManifest.ts`, `schema.ts` + `drizzle.config.ts`, migrations, `server/src/index.ts`, `web/src/operationViews.tsx` (the editor page over `opsApi.ts`) |
 | `plugins/official/finance_ledger/` | Bundled finance ledger plugin package source, manifest, server runtime, web page, and migrations |
 | `plugins/official/phd_application/` | PhD Application package: `operationManifest.ts`, `domain.ts`, `schema.ts` + `drizzle.config.ts`, migrations, `server/src/index.ts`, `web/src/operationViews.tsx` |
@@ -1182,11 +1180,11 @@ the approval request is recorded; migration `0028` backfills it from retained
 requests and from the `{proposal_type,input,requester}` payload only
 `approval.create` writes), when the receipt is an `operation_failure`, or when the
 Proposal type is still an approval-mapped registration. `result_type` alone is
-not origin evidence: legacy host appliers (`ctx.proposals.register`) may also
-return `plugin_proposal`, and unlinked receipts keep their ordinary replay.
+not origin evidence: Proposals accepted by the removed legacy host appliers
+also carry `plugin_proposal`, and unlinked receipts keep their ordinary replay.
 `PgProposalApplyService.fromConfig` installs these decision hooks even when no
 operation package is registered, so after an uninstall — including when an
-independent legacy applier still handles the same Proposal type — the assembled
+independent applier outside any operation registration still handles the same Proposal type — the assembled
 `proposal.accept` replay still consults the marker and refuses (410). Without
 such an applier, the earlier `operation_accept_authorize` apply policy
 (unregistered Proposal type) or `proposal.accept`'s own authorization may refuse
@@ -1270,8 +1268,306 @@ institution) is its first *track* and `funding` (a scholarship, studentship or
 grant) its second (`domain.ts`: `APPLICATION_TRACKS`, `TRACK_CONFIG`,
 `FUNDING_SUBMISSIONS`); both use the same records and operations, and a later
 job track adds a configuration entry the same way. It is disabled by default.
-The four-area revision (programs by institution, funding, material library,
-contacts tab; below) was implemented 2026-11-18 and is privately saved, not deployed.
+The bound Project has a PhD Overview and separate Opportunities, Applications,
+Supervisors and Materials entries. Applications has program and funding tabs.
+Tasks opens the Project Board. Materials opens the original Notes and Files &
+Code surfaces, with workspace management reachable from its Files tab. Rooms
+and the Project conversation panel support dialogue. Unbound Projects keep
+their ordinary overview and navigation.
+
+### Dedicated creation and manual opportunity discovery
+
+From Projects, open **New project**. If PhD Application is enabled in this
+Space, the name-only form includes a **Project type** button group, defaulting to
+**Standard project**. Selecting **PhD application** requests dedicated onboarding. Plugin enablement is managed separately. Instance installation stays
+offline. The core `project.create` operation accepts the optional
+`setup: "phd_application"` onboarding instruction. It commits the core Project,
+Brief and mainline, package binding, Project-scoped Role Agent, roster and initial
+conversation draft in one transaction. The Room manager is the managed Project
+Assistant. The Role Agent is a replaceable member and is opt-in for new
+conversations. The discovery shortcut addresses it explicitly and selects it
+for draft preflight. In an initialized conversation where it has not joined,
+the recipient prompt points to Conversation settings. Retrying the same
+creation request with its idempotency key recovers the receipt. A failed
+provisioning transaction leaves no partial Project. Conversation runtime
+preflight still requires an available authorized Host and backend.
+
+The dedicated creation path selects the PhD Overview. The repository reserves
+`settings_json.overview_template` for onboarding. General Project creation
+discards the supplied key and general edits preserve the stored PhD marker.
+A regular Project bound
+later keeps its Pulse and gains the plugin's Areas. The PhD Overview opens with upcoming application deadlines and interviews from
+`application.summary`, plus due and undated open Tasks from the authorized
+Project Board. New opportunities follow, along with application and funding
+progress. It uses Project change invalidation to reread those sources.
+
+For manual discovery, open the assistant from the Overview or Opportunities
+and ask for a search. The Role's system Skill takes this turn's request first,
+fills gaps from confirmed Project preferences, and asks about a material
+conflict unless the request explicitly sets a one-search exception. Enduring
+preferences use the existing proposal flow. The Skill uses the Sources Data
+Pack for leads and only the Run's granted tools for search and verification.
+It saves a completed search by default, links to its saved preview, and gives
+the results in the conversation if persistence fails or the tools are absent.
+A saved batch distinguishes search limited (no authorized original for any
+listed page), coverage incomplete (some original coverage, with gaps or
+unsupported checks), and completed. Only the completed case with zero results
+shows the normal zero-result message. Earlier batches keep their original
+observations and display old excerpts as historical evidence.
+
+| Operation | Result |
+| --- | --- |
+| `opportunity.list` | Up to 100 opportunities selected by evidence class, match and recency |
+| `opportunity_search.list` | Up to 30 recent batches with actual criteria, searched sources, gaps and counts |
+| `opportunity_search.get` | One batch's original observations, including official URLs, excerpts and check times |
+| `opportunity_search.save` | Atomic batch and opportunity upsert, with preview link and new/existing counts |
+| `opportunity.prepare_outreach` | Person-only command with an opportunity ID and optional preview batch and result position. Returns the linked application ID and whether it was created |
+
+All have the `plugin.phd_application.` prefix and the usual Project, binding,
+Space enablement, actor and live audience checks. A Project reader can preview
+shared records. A writer can save a search. Use only public-source evidence and
+Project-shareable criteria. Gmail and private source access retain their own
+grants. A verified classification requires official evidence for open status,
+eligibility, funding and the deadline condition with no conflict. The Agent checks those four claims and the official authority of each page.
+The same writer serves manual and recurring discovery. For every quoted check
+it requires the exact final URL, a passage of at least eight characters
+present in the delivered original text, and a reference from the current
+Run attempt. When the reference comes from retained Reading, the host
+rechecks the underlying Source on save. A model-supplied check date cannot update a fact.
+Batches retain the checked-page references and each rankable observation.
+An unsupported check is omitted, so an unsupported closure or deadline cannot
+replace an established fact. See [Source material processing](SOURCE_MATERIAL_PROCESSING.md#original-evidence-from-project-reading).
+An elapsed fixed deadline places an opportunity in the closed class before
+the 100-item selection, even when its verification also records a conflict.
+Complete current verification sorts first, followed by complete historical
+evidence, partial observations, leads and closed opportunities. Within each
+class, match, most recent update and ID determine the order.
+
+Opportunity identity is the normalized institution, stable official reference
+and recruitment round within a Project. Another observation in the same round
+keeps the record ID. Status, eligibility, funding and deadlines merge against their own Source capture times. A definite official closure or withdrawal can replace the
+open status when the page only provides that fact. A later explicit open
+observation without conflicts can reopen the opportunity. At equal times,
+closure and evidenced ineligibility take precedence. A disputed deadline
+does not replace a retained deadline. An unconfirmed conflict is marked
+without retaining its unsupported excerpt. It preserves existing eligibility
+fit and prevents reopening an established closure. Carried-forward fields keep their own
+check times. An inaccessible page supplies a coverage gap and no closure
+evidence. An unchecked lead does not overwrite an existing row. Same-batch duplicates share the record ID and
+each observation remains visible in the batch. The receipt counts distinct
+opportunities. The shared record keeps its saved timestamp, while
+the batch always retains its original snapshot. A different round creates a
+new record. The database enforces uniqueness.
+
+### Supervisor outreach from a saved opportunity
+
+Choose **Prepare outreach** from an opportunity card or saved search preview.
+The same command creates a shared PhD application in **Preparing**, keeps the
+official link and a snapshot of the locked current evidence, adds optional **Supervisor
+outreach draft** material, and creates one undated Core Task. An opportunity
+lock and a database uniqueness constraint cover concurrent conversion and
+commit the application, material and Task together. A preview selects the
+opportunity by identity and retains the evidence from that batch. Conversion
+checks the locked current record and refuses a closure, ineligibility or
+elapsed deadline. Later clicks open the same application, including an archived
+one, and preserve its stage. Readers can open the existing link. Only Project
+writers can convert or edit it.
+
+Application detail shows the Task's title and current status through the
+existing Core reference gate. The Project Board and Overview read that same
+Task. Completing it removes it from the Overview's open work and leaves the
+application stage as it was.
+
+Application detail also reads the linked opportunity's current state. When a
+verified fixed official deadline moves within its recruitment round, the detail
+shows the preparation snapshot's date, the current date and the official source.
+Applications and the Overview use the exact current official instant for
+upcoming deadlines on an open and eligible opportunity. Independently recorded
+application deadlines and Core Task dates keep their own records. The Operation
+Core rechecks Project audience and the linked opportunity before releasing
+the current source evidence. This projection uses the existing opportunity and
+application link and adds no migration.
+
+From the application, open **Research with the assistant** and ask about
+the programme's supervisors or labs. It opens the normal Project conversation
+with the existing PhD assistant selected, or links to assistant setup. In a dedicated PhD Project, setup is at the top of
+Overview. In an ordinary Project with the plugin bound, setup is on the
+Applications list. The Project's Gmail configuration is on that list. The
+assistant works with the browsing tools granted to that Run. Review citations
+and add or pin accessible Notes in the outreach material's **Notes and drafts**
+panel to generate and review a private draft using the existing Note workflow.
+The material stays on the application. Note access and generation provider
+admission, audience and Gmail grants remain governed by their own owners.
+### Recurring opportunity search and reminders
+
+**Opportunities → Recurring search** opens a confirmation form for one plan
+per person and Project. **Change schedule** starts with the current criteria.
+**Schedule this search** starts a draft with the batch's public criteria and
+recorded scope. Older batches without scope open as focused searches. The
+draft starts with the current cadence and time zone when a plan exists, and
+warns before replacement. It uses the public source preset. The person must
+confirm the draft. The comparison shows ordered criteria and the previous and
+proposed scope. A reorder is a change.
+
+The Opportunities assistant shortcut opens the same Project Room and targets
+the placed PhD Application Assistant in both an existing plugin-bound Project
+and a dedicated Project. In conversation the discovery Skill starts from the
+accepted Brief and approved Project preferences. It clarifies material
+uncertainties as needed, with no required turn count. Exploration names public
+topics, regions or source priorities and states the limits that apply to each
+round.
+The assistant's draft link opens the same Opportunities form with the proposed
+public criteria. The draft adds no plan or Run. The person can edit the scope,
+review differences from the current plan, see the public source preset and
+choose daily or Monday execution at 09:00 in an IANA time zone. The readiness
+check reports the scheduler, instance drain, eligible companion and routable
+host-bound runtime-native profile. It does not make a vendor call or verify
+public browsing.
+
+| Operation | Behavior |
+| --- | --- |
+| `opportunity_schedule.draft` | Return a read-only review link for public criteria and the focused or exploratory scope. Project and plugin release gates apply to the link. |
+| `opportunity_schedule.get` | Read the caller's plan, revision, frozen criteria, next slot, pending immediate request, latest outcome and last successful round. |
+| `opportunity_schedule.readiness` | Check the scheduler and the caller's eligible companion and runtime profile. |
+| `opportunity_schedule.preset` | Read the UK-first, Europe-supplementary discovery entry points. |
+| `opportunity_schedule.configure` | Legacy batch-based configuration and pause for new or legacy plans. Once managed, the plan requires revision-checked confirmation or control. |
+| `opportunity_schedule.confirm` | Confirm a focused or exploratory public scope and cadence. Pass the current `expected_revision`, or null for a new plan. |
+| `opportunity_schedule.control` | Pause, resume or request an immediate round with the current revision. |
+
+The draft query is in the standard Project conversation tool allowance.
+The Run's Project, live audience, package binding and read authority still
+govern the call. The other schedule operations are person-only. Managed confirmation needs
+no saved batch or generic Source binding. The preset provides leads, and
+searches use official pages for verification and record pages actually checked.
+
+Confirmation updates the original scheduler row. A new or changed managed
+plan requests its first round on the next scheduler scan. A replay with the
+same idempotency key returns its original receipt. Confirming an unchanged
+active plan with the current revision preserves its slot and wait deadline.
+A change creates a new revision and starts a fresh waiting window at the first
+busy scan. Each busy scan retries after one minute, up to ten minutes from
+the first busy scan for that request. The plan retains the preceding Run as
+a concurrency barrier throughout.
+If the preceding Run is still open when a scan reaches the deadline, the
+plan pauses. Confirm and Resume require that Run to end first. The owner can
+request a stop for a queued or running round in Runs, and contact an instance
+administrator if it stays open. Resume after the stall queues the pending
+search for the next scan. Manual pause clears pending requests and ordinary
+resume restores the chosen cadence. Run now requests an immediate round and
+returns `opportunity_search_busy` if an earlier round is still open and no
+immediate request is pending. Managed writes with a missing or stale
+revision return `opportunity_search_schedule_changed`. Pause and plan
+changes revoke the previous Run's save authority. Runs and batches remain in
+the existing history stores under their existing access rules.
+
+Opportunities shows the pending or queued round, next execution and last
+successful batch. The saved new-opportunity count and actual coverage gaps
+distinguish a successful zero from partial coverage; a round without a batch
+is a failure. The scheduler persists terminal failures ahead of the next
+regular slot. Until that reconciliation the plan shows the last persisted
+outcome. At three consecutive failures, on lost runtime or authority, or when
+the previous Run blocks an immediate request for ten minutes, it automatically
+pauses. When the owner still has
+access, one private in-app alert per pause links to Opportunities and gives a
+recovery step. Schedule status and recovery text follow the web locale. Stored
+activity alert text uses English because the web locale is browser-local.
+Resume clears the failure streak. These alerts are independent of
+WeChat; new verified matches, deadlines and other existing alerts continue to
+use the existing delivery preferences.
+
+This built-in host feature uses `scheduler_tasks`, the Automations cron
+evaluator and the ordinary Agent Run queue. A Project lock serializes the due
+slot with confirmation and pause. A slot queues one private, bounded Run using
+the first eligible active PhD companion placed in that Project. Companion
+admission for that Run is tied to the current slot, its scheduling person and
+the Agent's current Project placement. Binding, enablement, Project write
+access and Agent access are checked again at dispatch and tool entry. Space
+oversight alone does not authorize running the Agent.
+The Run has the opportunity read and save tools and Project Reading tools.
+The PhD companion directly addressed in its Project Room and its scheduled
+search Run can use the credential-free public original reader with zero Sources.
+Both requested and final URLs count towards coverage when a read followed a
+redirect. Valid original references also count when the attempted URL list is
+empty. The Role Skill and Data Pack guide public discovery where the selected
+runtime permits it. The save operation enforces the scheduled Run's exact
+frozen criteria and uses the same original evidence check, opportunity
+identity and evidence merge as a manual Run. The batch
+records the scheduled plan's frozen scope. A manual search may supply the
+scope it used, including the exploration bounds in its public criteria. A
+successful slot records one batch and one inbox digest if it inserted strong
+verified matches. The digest goes only to the person who confirmed that schedule.
+A round without original coverage saves a search-limited batch and records
+a failed slot while preserving the last successful batch across resuming and
+re-enqueueing. Leads and recovery steps remain visible in the batch. It
+cannot emit a verified-match or evidence-change notice. A coverage-incomplete slot
+with original coverage records its gaps in the success history. A failed Run
+leaves existing opportunities and the last successful batch available. Below the failure limit the next normal slot stays scheduled, or a
+transient enqueue failure retries an immediate request after one minute.
+If a preceding Run is still in flight at a due slot, the scheduler skips that
+slot and advances to the next regular 09:00 occurrence, even if the preceding
+Run finishes before the scheduler checks the slot. After a scheduler outage
+that spans several slots, only the latest elapsed slot is considered. The
+in-flight Run keeps its save authorization and outcome. A recoverable scan
+error defers that unchanged slot for one minute. The scheduler orders retries
+by their retry time and other due rows by their scheduled time. The core
+automation scheduler flag controls both ticks. Scheduled search uses the host
+runtime's own authorization.
+
+The application owner receives an in-app notice when current official evidence
+moves a fixed deadline or establishes closure while their linked application is
+in progress, including Planning and Ready. Archived and terminal applications
+receive neither update. A date-change notice includes the old date, new date and
+official source. The reminder tick reads the current opportunity date, so future alerts
+follow changes, including withdrawal. Previously delivered alerts remain history.
+It also reads independently recorded application and interview dates and alerts
+the application owner during the preceding 24 hours. Date-only application
+records use midnight UTC for scheduling and display just the recorded date. A
+dated, open Core Task is announced to its assigned person when due, with one
+day of catch-up. An unassigned Task linked by a deadline or outreach record
+from an in-progress, unarchived application is announced to that application's
+owner. The tick reads the Core Task's own date. Day, instant and recipient are
+included in reminder deduplication.
+Delivery uses private activity alerts under live recipient authority. Search,
+deadline, interview and Task alerts use the existing Project notification
+path. In-app delivery is available by default, and WeChat uses the person's
+existing opted-in Project preference and ready connector. Project Pulse
+and Activity Inbox resolve notices to application records, search batches or
+Core Tasks under current access, batching plugin lookups per response under
+the recipient's scope. Private PhD alerts are excluded from Room prompt
+context. Task reminders reuse the core source Task reference. Historical links
+are recognized only in their original Space and
+Project and are rebuilt from validated identifiers.
+
+The shared PostgreSQL tests cover replay and unchanged confirmation, a
+changed plan crossing the old deadline, the ten-minute boundary, concurrent
+scans, stale saves, the owner's Run stop, resumption, and batch scope.
+They also exercise audience and reminder deduplication and official date and
+closure transitions. The Chromium fixture uses the built web app with the
+real test server and PostgreSQL. At 1280 px it checks readiness, confirmation,
+a conversation draft, pause, resume and Run now. At 390 px it checks a batch
+with recorded scope, the focused fallback for a legacy batch, the visible
+scope and ordered-criteria differences, and navigation from Opportunities
+into an existing Project conversation and its draft form. It also follows a
+reminder from Project Pulse and Activity Inbox. The conversation message in
+the browser is seeded with a real draft endpoint link. A separate database
+test invokes the same tool as an Agent in an existing Project Room. The
+fixtures use synthetic runtime and evidence data without live vendor sessions,
+network search or WeChat delivery.
+
+**Reuse / Dependency Check.** Uses the core Project, Room, Role and conversation
+writers, the plugin binding and Operation Core release gate, Project Board and
+application queries, scoped UI controls and the existing Role Skill/Data Pack.
+PostgreSQL uniqueness and transactions, Drizzle, Zod and the existing Chromium
+fixtures cover persistence and verification. Outreach uses the existing Core Task
+create/reference ports and the normal Room and Note draft paths. The current official deadline uses the existing application read models and
+their release audit. Recurrence uses the existing scheduler task store, cron
+parser, Run queue, plugin scope locks and private activity alert writer.
+Managed scope and immediate requests extend the same scheduler row, Run
+contract and operation idempotency receipts. The plugin owns the source
+preset and scope validation. The existing scheduler provides the needed
+durability and locking. The background reminder reads use the plugin database role and the Core Task
+content-access check. No new dependency is required.
+
 
 **Package.** Space-scope enablement, `project_binding: 'required'`,
 `data_access: 'caller_owned'`, `permissions.agent: true`, no Jobs or schedules,
@@ -1282,8 +1578,15 @@ runtime (`server/src/index.ts`, compiled to
 `server.main`) and the bundled views (`web/src/operationViews.tsx`). Schema
 `plugin_phd_application` is authored in `schema.ts` and generated by drizzle-kit
 (command in [COMMANDS](../COMMANDS.md)). `migrations/0000_phd_application_baseline.sql`
-is a plain drizzle-kit baseline of that schema; a fresh installation records that
-one migration. The former package's published migration
+is the original Drizzle baseline. The appended
+`0001_opportunity_discovery.sql` creates the opportunity and search-batch
+tables. `0002_outreach_preparation.sql` adds the opportunity link and
+evidence snapshot to applications with the Core Task reference.
+`0003_application_history.sql` adds the application change journal.
+`0004_application_history_privacy.sql` backfills the journal's previous-value
+protection for applications with recorded Gmail facts. The offline package
+installer applies the complete chain on a fresh install. Conversion from the
+retired Applications package is offline and operator-managed. Its published migration
 `0000_applications_and_mail_facts.sql` (the original Applications chain, contact-link
 adoption, submission-history backfills, Project collaboration changes and the mail
 fact ledger, with its original SQL boundaries and IDs) is frozen byte for byte in
@@ -1333,9 +1636,18 @@ checks.
 Contact details and communication history carry the `personal` data class
 (ADR 0030). The host admits shared contacts through the Project read and audit
 gates. An Agent in a solo Run needs standing personal consent to also read
-the person's legacy private contacts. Contact writes return only IDs. An
-Agent reaches these tools through the Runs Rainver creates in a
-Project — a direct chat, a Room message, its delegated child and a Task
+the person's legacy private contacts. Contact writes return only IDs. When
+Project write authority passes but the sensitive-read policy blocks an Agent's
+`application.update_status` or `contact.log_event`, the tool and Run
+diagnostics return a fixed, non-retryable 409
+(`phd_application_restricted_context`). The guidance describes manual entry by
+a Project editor and, for Gmail, renewed access for the mailbox owner. An
+owner's manual turn can continue an existing conversation, including a shared
+Room, after they renew on-demand consent for the same mailbox connection and
+Project. Every Run reader must still read the Project. The earlier reads keep
+their original consent as provenance. The message carries no record or
+mailbox details. Hidden Project access failures retain the usual 404. An Agent reaches these tools through
+the Runs Rainver creates in a Project — a direct chat, a Room message, its delegated child and a Task
 dispatched to a Workspace Location on the built-in or a paired Host declare
 `PROJECT_APPLICATIONS_TOOL_ALLOWANCE` (`systemActions/scenarioToolAllowance.ts`,
 the package's Agent-eligible operations named one by one, not a plugin
@@ -1565,7 +1877,7 @@ and `PROJECT_APPLICATIONS_TOOL_ALLOWANCE` never offers it. The handler locks the
 decides against current state: a replay of the same message, effect and application returns the
 first outcome (`replayed: true`); every outcome also returns `project_shared`, `institution` and `program`, which
 the host uses only to keep a recorded fact on an application the Project reads for the notice of an automation
-enabled from a shared conversation ([ADR 0035](../decisions/0035-gmail-shared-project-scope.md) §1); an archived application (`application_archived`) or a revision other
+enabled from a shared conversation ([ADR 0034](../decisions/0034-gmail-application-updates.md#2-private-execution-and-shared-results)); an archived application (`application_archived`) or a revision other
 than `expected_revision` (`revision_conflict`, not stored) writes nothing; a status (`under_review`,
 `interview`, `waitlisted`, `offer`, `rejected`) moves only forward along `EXTERNAL_RESULT_RANK`
 (`status_regression`), never from `accepted`/`declined`/`withdrawn` (`status_decided`) and never over a
@@ -1607,31 +1919,149 @@ so a separately compiled package matches. Reasons: `application_not_found`,
 throw stays an internal error. The views translate reasons; they never show
 server text.
 
-**Web.** Entries `board` (`project.area`, Project navigation “Applications” /
-“申请”; still the one Project entry) and `summary` (`project.overview.card`, after
-the Project goal; adds the open funding count and funding deadlines). The board
-has four tabs through the host's shared Radix tabs (`ui.Tabs`/`TabsList`/
-`TabsTrigger`/`TabsContent`, added to the plugin UI kit in `slotTypes.ts` /
-`PluginSlot.tsx`): **Programs** / 院校申请 (default; `operationViews.tsx`), program
+**Web.** The bundled frontend declares a Project layout in
+`web/src/projectLayout.ts`. When the Project selects this overview template and
+the package is enabled and effectively bound for the viewer, the Project index
+uses the plugin's `summary` view in place of the general Pulse content. The shared
+Project header, goal, settings and Room sidecar stay available. The sidebar orders
+Overview, Opportunities, Applications, Supervisors, Materials, Tasks, Agents and
+Rooms, then Updates. Materials is the daily entry for Notes and Files. The
+ordinary Notes and Files & Code URLs remain available, including existing
+links to individual Notes, Folder settings, Agent workspaces and file paths.
+This layout is an explicit exception to the general Project navigation policy.
+Inquiry, Sources/Reading and Decisions keep their routes and contextual links.
+Updates can link to an Inquiry thread, Project Settings opens Source settings,
+and the Problem workspace links to Decision records. Disabling or unbinding
+restores the standard Project overview and navigation. If loading or rendering
+the summary fails, Pulse is shown with a retry control. A failed browser chunk
+uses the shared build-check and reload panel. Slot reads and operations continue
+to enforce Project and plugin access.
+
+Reuse and dependency check for this layout: the shared controls, Notes client,
+Project Folder client, Save to Folder, Project Task links and Proposal review
+satisfy the workflow. The Slot supplies scoped Project document operations. The
+Notes listing adds a generic union filter for Project ownership and notebook
+placement. No new content store, file writer, plugin schema or dependency is
+needed. Later correspondence and preparation work can use the existing contact
+events, opportunity/outreach operations and exact Core Task IDs.
+
+The plugin chooses where to render the shared Agent setup and Room conversation
+shortcuts. Its bundled layout declares which list entry hosts Gmail application
+updates and which detail parameter hides the panel. The host mounts that panel
+after the slot checks access. Setup appears on the application list, the
+opportunity shortcut on Overview and Opportunities, and the outreach shortcut
+on an application record. The shortcuts use the
+Project Room sidecar on desktop and on mobile.
+
+The Applications area (`board`) uses the host's shared Radix tabs
+(`ui.Tabs`/`TabsList`/`TabsTrigger`/`TabsContent`): **Programs** / 院校申请
+(default; `operationViews.tsx`), program
 applications grouped under an institution heading, each program its own card;
 **Scholarships & funding** / 奖学金与资助, funding records with an all / linked /
 independent filter, the programs each applies to and a create form (name, funder,
-separate/automatic, the program applications it applies to); **My materials** /
-我的材料库 (`libraryTab.tsx`), library entries with kind, current version, *Open in
-Notes*, stale-use count and every use with its pinned or reviewed version and an
-*Open* to the record, plus registering a Note by id; **Supervisors & contacts** /
-导师与联系人 (`contactsTab.tsx`), the former Project-wide list, each contact with
-its linked records (buttons that open them), a multi-application picker
-(`linkPicker.tsx`; an archived application appears only while linked and can only
-be cleared) and the history/log form. The Project overview card title links to the Applications area. In the area, each program or funding card title links to a dedicated, reloadable record view
-(`applicationDetail.tsx`) for either track, ordered progress/decision (no
-`submitted` for automatic funding) → linked records (a program's **Funding**, a
+separate/automatic, the program applications it applies to).
+
+**Materials** has Notes, Files, PDF & Word and Material library tabs. Notes includes active
+Project-owned Notes and readable placements in the Project notebook, including
+Notes with no application or library association. The Note picker uses the same
+list for checklist and library links, and creates Notes through the ordinary
+Project notebook and Notes operations. Existing links use the shared editor and
+version history. Material library retains kind, pinned and reviewed versions,
+stale uses and links to the application records. Existing private Note references
+continue to use their own access checks.
+
+Files lists authorized active Project Folders and their server-paged directory
+trees. Opening an entry uses the original Files & Code file route, editor,
+preview and retained revisions. Workspace management opens Files & Code as
+well. A local upload can create a new UTF-8 text file up to 1 MiB with consistent
+line endings, preserving a UTF-8 BOM and LF or CRLF. It saves the exact
+private recovery draft via the existing Save to Folder operation, with its
+write, location, no-overwrite, audit and revision checks. A failed canonical
+save can leave an owner-scoped draft for recovery in Files & Code.
+
+PDF & Word lists downloadable, file-backed documents in this Project through
+the host's Artifact reader. Project writers can upload a local PDF or DOCX up
+to 10 MiB. The resulting Artifact is private by default. Download original uses
+the existing Artifact export and lets the browser or device open the unchanged
+file. The host port binds all three calls to the current Project and Space.
+Only a bundled, declared Project Area receives document capabilities. The
+Applications entry declares Notes for its checklist picker. The Materials
+entry declares Notes, Project Folder files and originals. The upload route
+checks current Project read and write access before requesting the multipart
+file, and Operation Core repeats the write checks under the Project lock.
+Material Notes, checklist references and Project Folder edits keep their own
+writers and permission gates.
+
+Reuse / Dependency Check. The document tab uses the existing shared controls,
+Operation Core, managed Artifact storage and authenticated list/export paths.
+Fastify multipart and the installed fflate ZIP-directory reader cover transport
+and format checks. The upload operation is generic and has no dependency on the
+PhD package.
+
+### Application change history
+
+**Application history** in a record detail shows up to 50 recent entries and
+**Recent application changes** on the PhD Overview links directly to one of
+the latest eight visible entries. The history starts with changes after the
+migration. It covers application facts and progress, decisions, deadlines,
+checklist changes, funding links, related contacts and official opportunity
+deadline updates. Manual edits, assistant commands, applied decisions and
+automatic updates are labelled with their source. Approved decisions are
+attributed to the approver. Pending, refused, unchanged and replayed actions
+leave no duplicate entry. The package compares affected records and appends
+history in the existing Project write transaction. A failed append rolls back
+the corresponding mutation.
+
+Both reads use current Project and application access. History originally
+written about a private application remains owner-only if the application is
+later shared. Shared history preserves structured values and records free-text
+edits by field only. It omits email addresses, message identifiers, message
+content, attachments, Note titles, Note contents and core reference IDs.
+Changes to private contacts remain private to the contact owner. All Gmail
+automation effects stay in the existing owner-only `mail_fact.list` ledger,
+whose Agent reads go through the live audience gate and record a sensitive
+Gmail read. Detail and Overview exclude legacy automatic Gmail entries before
+pagination. Current shared facts and separately authorized Gmail notices still
+use their existing access checks. The host also suppresses journal entries for
+Applications commands originating in a Run with a sensitive read, including
+authorized on-demand Gmail writes. A decision proposal carries that
+suppression through approval. The journal omits previous values on affected
+applications so a later ordinary edit cannot republish the value it replaced.
+A person entering a fact directly uses the normal manual edit path, which
+has no mailbox provenance. Linked material references, source Notes, reviews
+and saved drafts have private, content-free entries available to the acting
+person in the browser. The Project's general Updates feed,
+existing undo controls and schedules retain their existing behavior.
+Application history is a read-only journal, with no generic undo.
+
+Uploading an original to Materials does not attach it to an application.
+Binary replacement, deletion, a dedicated storage quota and orphan-file
+cleanup are outside this release. Originals use the managed Artifact storage
+and backup lifecycle.
+
+Reuse / Dependency Check. History reuses PluginDb within Operation Core's
+write transaction, the canonical proposal applier and current Project and
+application read gates. The plugin's own journal records application-specific
+diffs. The browser uses the existing application detail, Project Overview,
+navigation links and shared controls. No dependency was added.
+
+**Supervisors** opens the supervisor roster, with a peer tab for referees and
+other contacts. Contacts and correspondence can be created before any
+application exists. Each contact has linked records, the multi-application
+picker (`linkPicker.tsx`) and correspondence history. An archived application
+appears in the picker only while already linked. The Project overview card title links to the Applications area. In the area, each program or funding card title links to a dedicated, reloadable record view
+(`applicationDetail.tsx`) for either track. Its summary shows current status,
+next deadline, checklist progress, an offer awaiting a reply with its decision
+deadline and existing Task link, or the confirmed outcome and result note.
+Acceptance and decline still use the existing proposal and application revision
+checks. The detail continues with progress/decision (no `submitted` for
+automatic funding or an open offer) → linked records (a program's **Funding**, a
 funding record's **Applies to**: status, mode, next deadline, checklist, *Open* in
 its own tab — the same record — *Unlink*, linking another active one and *New
 funding for this application*, which opens the funding tab with that program
 preselected) → deadlines (add, edit kind/label/date, remove) → checklist (a note
-instead for automatic funding) → related contacts (read-only, *Open in contacts*
-focuses the contact and its history) → editable details (funder/name/mode for
+instead for automatic funding) → related contacts (expand correspondence in place, or use
+*Open in contacts* to focus the same record) → editable details (funder/name/mode for
 funding). Each material row has a **Notes and drafts** disclosure
 (`web/src/materialNotes.tsx`; shared helpers in `web/src/viewKit.tsx`): the linked
 Note with its current version, a Reviewed / Not reviewed badge and the reviewed
@@ -1764,8 +2194,9 @@ grant input lists and calls them, an unbound Project refused, contacts listed fo
 reading only after the Space owner's personal consent and never as writes; the
 allowance equal to the manifest's Agent-eligible operations);
 `server/test/applicationsPluginFrontendDb.test.ts` (Chromium, normal web
-bundle, real server/PG: overview card beside the goal, navigation entry, Area with
-the four tabs and Programs selected, institution groups,
+bundle, real server/PG: name-only PhD creation inside New project when the plugin is enabled,
+Overview and its navigation, batch evidence preview, separate domain entries,
+Programs selected in Applications, institution groups,
 create/proposal/checklist from the UI, related contacts in the detail, the overview card's Area link,
 deadline edit, *New funding for this application* opening the funding tab
 pre-linked and the created record's *Applies to* opening back to the program,
@@ -1775,7 +2206,7 @@ level; a program renamed to another institution and a funding record unlinked un
 “Linked to a program” and relinked under “Independent” each staying open with its
 *Saved* feedback until closed; registering a Note in the library and seeing its pinned use; archiving
 with “Show archived” on closing open deadline and material link editors, the
-contacts tab adding a Project-level contact, disable/re-enable
+Contacts entry adding a Project-level contact, disable/re-enable
 announced in the tab closing and reopening the Project entry without reload,
 unbind closing the Area;
 dark/light, English/Chinese, 1280 px and 390 px, no horizontal overflow,
@@ -1793,7 +2224,7 @@ private Note* and showing why; dark/light, English/Chinese, 1280 px and 390 px, 
 touch targets on phone; screenshots prefixed `materials-`).
 
 **Not in this package yet.** Templates, PDF/Word export, sending or submitting
-anything, automatic opportunity intake (automatic updates of existing records from Gmail are above), timeline/calendar view, a Note picker
+anything, automatic application creation from discovered opportunities, timeline/calendar view, a Note picker
 (Notes and sources are linked by id), an Agent contact proposal,
 Relations/organization records, default landing Area, cross-Project views.
 

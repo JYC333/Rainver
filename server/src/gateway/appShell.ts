@@ -121,7 +121,10 @@ export function registerGatewayConventions(app: FastifyInstance, config: ServerC
     }
     // A tab loaded for one of this browser's accounts must not act as another
     // after a switch elsewhere; signing out stays possible from any tab.
-    if (request.url.startsWith("/api/") && !request.url.startsWith("/api/v1/auth/logout") && staleAccountTab(request)) {
+    // Login can request this instance-wide configuration after the browser
+    // clears its cookies but before the tab observes sign-out confirmation.
+    const publicAuthConfig = request.method === "GET" && request.routeOptions.url === "/api/v1/auth/config";
+    if (request.url.startsWith("/api/") && !request.url.startsWith("/api/v1/auth/logout") && !publicAuthConfig && staleAccountTab(request)) {
       return reply.code(409).header("x-rainver-account-switched", "1").send({ code: "account_switched", message: "This browser switched to another account; reload the page" });
     }
   });

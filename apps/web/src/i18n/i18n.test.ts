@@ -21,8 +21,9 @@ function interpolationNames(value: string): string[] {
 function messages(bundle: Record<string, string>): Record<string, string[]> {
   const result: Record<string, string[]> = {}
   for (const [key, value] of Object.entries(bundle)) {
-    const plural = interpolationNames(value).includes('count')
-    const message = plural ? key.replace(/_(?:zero|one|two|few|many|other)$/, '') : key
+    const base = key.replace(/_(?:zero|one|two|few|many|other)$/, '')
+    const plural = interpolationNames(value).includes('count') || Object.prototype.hasOwnProperty.call(bundle, `${base}_other`)
+    const message = plural ? base : key
     const variants = result[message] ??= []
     variants.push(value)
   }

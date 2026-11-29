@@ -160,6 +160,13 @@
       "version": "7",
       "when": 1795553433214,
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "tag": "0023_project_notifications_and_connectors",
+      "version": "7",
+      "when": 1795979454722,
+      "breakpoints": true
     }
   ],
   "version": "7",

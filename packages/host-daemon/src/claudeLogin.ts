@@ -1,0 +1,142 @@
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { filterAmbientEnv } from "./providerBinding.js";
+
+const exec = promisify(execFile);
+const REFRESH_WINDOW_MS = 5 * 60_000;
+const REFRESH_TIMEOUT_MS = 35_000;
+const RETRY_DELAY_MS = 30_000;
+const MAX_FILE_BYTES = 128 * 1024;
+const HOST_NETWORK_ENV = [
+  "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+  "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+] as const;
+
+export type ClaudeLoginReadiness = "ready" | "login_required" | "login_refresh_unavailable";
+type ReadinessFailure = Exclude<ClaudeLoginReadiness, "ready">;
+
+interface LoginMetadata {
+  generation: string;
+  accessExpiresAt: number;
+  canRefresh: boolean;
+}
+
+const pending = new Map<string, Promise<ClaudeLoginReadiness>>();
+const recentFailures = new Map<string, { generation: string; until: number; result: ReadinessFailure }>();
+
+async function readLogin(storage: string): Promise<LoginMetadata | null> {
+  let file;
+  try {
+    file = await open(join(storage, ".credentials.json"), constants.O_RDONLY | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) throw new Error("Invalid Claude login file");
+    const contents = Buffer.alloc(stat.size);
+    const { bytesRead } = await file.read(contents, 0, contents.length, 0);
+    const oauth = JSON.parse(contents.toString("utf8", 0, bytesRead))?.claudeAiOauth;
+    const hasAccess = typeof oauth?.accessToken === "string" && oauth.accessToken.length > 0;
+    const hasRefresh = typeof oauth?.refreshToken === "string" && oauth.refreshToken.length > 0;
+    if (!hasAccess && !hasRefresh) return null;
+    return {
+      generation: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`,
+      accessExpiresAt: hasAccess && Number.isFinite(oauth.expiresAt) ? oauth.expiresAt : 0,
+      canRefresh: hasRefresh && (!Number.isFinite(oauth.refreshTokenExpiresAt) || oauth.refreshTokenExpiresAt > Date.now()),
+    };
+  } finally {
+    await file.close();
+  }
+}
+
+async function vendorRefusedRefresh(path: string): Promise<boolean> {
+  try {
+    const file = await open(path, "r");
+    try {
+      const { size } = await file.stat();
+      const tail = Buffer.alloc(Math.min(size, MAX_FILE_BYTES));
+      const { bytesRead } = await file.read(tail, 0, tail.length, Math.max(0, size - tail.length));
+      // Claude 2.1.332 can exit zero and print loggedIn=true after the
+      // OAuth endpoint rejected renewal. Only use its explicit auth
+      // diagnostics; generic network and storage failures stay retryable.
+      return /OAuth refresh failed(?: \(expected\))?:[^\n]*(?:\binvalid_grant\b|\bstatus code (?:400|401)\b)|OAuth refresh token is no longer valid/i
+        .test(tail.toString("utf8", 0, bytesRead));
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function refreshWithClaude(executable: string, storage: string): Promise<boolean> {
+  const scratch = await mkdtemp(join(tmpdir(), "rainver-claude-auth-"));
+  const diagnostics = join(scratch, "auth.log");
+  const env = filterAmbientEnv(process.env);
+  delete env.SSH_AUTH_SOCK;
+  for (const key of HOST_NETWORK_ENV) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  try {
+    // A fixed authentication command gets only its installation's credential
+    // store. Agent settings, workspaces and tool channels are outside this call.
+    await exec(executable, ["--setting-sources", "", "--debug-file", diagnostics, "auth", "status", "--json"], {
+      cwd: scratch,
+      env: {
+        ...env,
+        HOME: scratch,
+        CLAUDE_CONFIG_DIR: scratch,
+        CLAUDE_SECURESTORAGE_CONFIG_DIR: storage,
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        DISABLE_AUTOUPDATER: "1",
+      },
+      timeout: REFRESH_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: MAX_FILE_BYTES,
+    }).catch(() => undefined);
+    return await vendorRefusedRefresh(diagnostics);
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function ensureReady(storage: string, executable: string): Promise<ClaudeLoginReadiness> {
+  const before = await readLogin(storage);
+  const now = Date.now();
+  if (!before || (!before.canRefresh && before.accessExpiresAt <= now)) return "login_required";
+  if (before.accessExpiresAt > now + REFRESH_WINDOW_MS || !before.canRefresh) return "ready";
+
+  const recent = recentFailures.get(storage);
+  if (recent && recent.generation === before.generation && recent.until > now) {
+    return before.accessExpiresAt > now ? "ready" : recent.result;
+  }
+  recentFailures.delete(storage);
+  const refused = await refreshWithClaude(executable, storage);
+  // The canonical file is the authority, including when a native CLI or an
+  // interactive sign-in updated it while this command held its native lock.
+  const after = await readLogin(storage);
+  if (!after) return "login_required";
+  if (after.generation !== before.generation && after.accessExpiresAt > Date.now()) return "ready";
+  const result = refused || !after.canRefresh ? "login_required" : "login_refresh_unavailable";
+  recentFailures.set(storage, { generation: after.generation, until: Date.now() + RETRY_DELAY_MS, result });
+  return after.accessExpiresAt > Date.now() ? "ready" : result;
+}
+
+/** Called before bubblewrap binds the credential file's current inode. */
+export async function prepareClaudeLogin(storage: string, executable: string): Promise<ClaudeLoginReadiness> {
+  const canonical = await realpath(storage).catch(() => storage);
+  const prior = pending.get(canonical);
+  if (prior) return prior;
+  const preparation = ensureReady(canonical, executable)
+    .catch(() => "login_refresh_unavailable" as const)
+    .finally(() => pending.delete(canonical));
+  pending.set(canonical, preparation);
+  return preparation;
+}

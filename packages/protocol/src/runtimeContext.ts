@@ -657,9 +657,10 @@ export const InvocationDeliverySchema = z.object({
     content: z.string().refine((content) => content.trim().length > 0, "content cannot be blank"),
     source_item_ids: z.array(z.string().min(1)).min(1),
   }).strict()),
+  /** Up to four explicit selections plus up to four Role system Skills. */
   skill_packages: z.array(z.object({
     source_item_id: z.string().min(1), content: SkillPackageContentSchema,
-  }).strict()).max(4).optional(),
+  }).strict()).max(8).optional(),
   control_ref: RefSchema,
   sandbox_ref: RefSchema.nullable(),
   tool_grant_refs: z.array(RefSchema),

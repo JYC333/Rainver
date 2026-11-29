@@ -110,8 +110,12 @@ export function projectWorks(input: {
     const reasons: AgentAttentionReason[] = [];
     const reads: AgentAttentionReadState[] = [];
     const owners = { reasons: new Map<AgentAttentionReason, string | null>(), reads: new Map<AgentAttentionReadState, string | null>() };
-    const times = runs.map(r => r.ended_at ?? r.started_at ?? r.created_at);
-    if (task) times.push(task.updated_at);
+    let lastActivity = -Infinity;
+    const recordActivity = (timestamp: number) => {
+      lastActivity = lastActivity > timestamp ? lastActivity : timestamp;
+    };
+    for (const run of runs) recordActivity(Date.parse(run.ended_at ?? run.started_at ?? run.created_at));
+    if (task) recordActivity(Date.parse(task.updated_at));
     const readAt = new Map<AgentAttentionReadState, number>();
     const decidedAt = new Map<AgentAttentionReadState, number>();
     /** Chat-ordered subjects and the Session (`space:session`) whose transcript orders them. */
@@ -127,9 +131,10 @@ export function projectWorks(input: {
       }));
       reads.push(state);
       owners.reads.set(state, run?.id ?? null);
-      readAt.set(state, Date.parse(at));
+      const timestamp = Date.parse(at);
+      readAt.set(state, timestamp);
       if (stored) decidedAt.set(state, Date.parse(stored.updated_at));
-      times.push(at);
+      recordActivity(timestamp);
       // A delegated child's own result is not a reply in its parent's transcript.
       const session = run && run.session_readable ? sessionOf(run) : null;
       if (session && (subject.kind === "message" || subject.kind === "run_result" && !delegated(run!))) chat.set(state, `${run!.space_id}:${session}`);
@@ -213,7 +218,13 @@ export function projectWorks(input: {
       // Content delivery owns successful Following results. Existing stored Run
       // unread flags must not keep creating reminders for background checks.
       const quietResult = run.reading_background && !['failed', 'degraded', 'cancelled', 'orphaned'].includes(run.status) && !run.question_open;
-      if (quietResult) continue;
+      // Handoff results remain in execution history. The owning turn, after
+      // its delegation results settle and the final reply is delivered, owns
+      // the completion subject. A human question remains immediately actionable.
+      const turn = runTurnState(run.status, run.chat_completed, run.is_chat_turn);
+      const awaitingCompletion = delegated(run) || run.pending_delegations || run.superseded_by_delegation_continuation
+        || turn === 'working' || turn === 'blocked';
+      if (quietResult || (!run.question_open && awaitingCompletion)) continue;
       if (full && run.message_id && run.message_revision && run.message_at) {
         add({
           kind: "message",
@@ -251,7 +262,11 @@ export function projectWorks(input: {
       state.manual_unread = false;
     }
     reads.sort((a, b) => `${a.subject.kind}:${subjectId(a.subject)}`.localeCompare(`${b.subject.kind}:${subjectId(b.subject)}`));
-    reasons.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    // Keep the existing wire order without serializing each reason on every comparison.
+    const orderedReasons = reasons.length > 1
+      ? reasons.map(value => ({ value, key: JSON.stringify(value) }))
+        .sort((a, b) => a.key.localeCompare(b.key)).map(({ value }) => value)
+      : reasons;
     const unread = reads.some(s => s.unread);
     const active = current.some(r => runTurnState(r.status, r.chat_completed, r.is_chat_turn) === 'working' && r.status !== 'queued' && r.status !== 'waiting_for_dependency' && !waits.get(r.id));
     const queued = current.some(r => r.status === "queued" || r.status === "waiting_for_dependency");
@@ -309,6 +324,7 @@ export function projectWorks(input: {
       work_key: key,
       space_id: first.space_id,
       project_id: task?.project_id ?? first.project_id,
+      project_name: (task?.project_id ? task.project_name : first.project_name) ?? null,
       title: task?.title ?? first.session_title ?? first.group_title ?? "Agent work",
       source_run_id: visibleRunId(task?.source_run_id),
       access_level: runs.every(r => r.access_level === 'full') ? 'full' : 'summary',
@@ -327,14 +343,14 @@ export function projectWorks(input: {
       task_status: task?.status ?? null,
       task_completed_at: task?.completed_at ? iso(task.completed_at) : null,
       runs: dtoRuns,
-      reasons,
+      reasons: orderedReasons,
       read_states: reads,
       unread,
       unread_session_ids: [...new Set([
         ...(identity.kind === 'session' && unread ? [identity.source_id] : []),
         ...[...chat].filter(([state]) => state.unread).map(([, session]) => session.slice(first.space_id.length + 1)),
       ])].sort(),
-      last_activity_at: iso(times.reduce((a, b) => Date.parse(a) > Date.parse(b) ? a : b)),
+      last_activity_at: new Date(lastActivity).toISOString(),
       visible_run_count: runs.length,
       runs_next_cursor: null,
       operations: identity.kind === 'task' ? [{

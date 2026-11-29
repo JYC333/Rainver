@@ -1,4 +1,5 @@
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
+import type { ServerConfig } from "../../config.js";
 
 export type ProjectAttentionSeverity = "low" | "normal" | "high" | "critical";
 
@@ -29,12 +30,15 @@ export interface ProjectAttentionItem {
   href: string;
 }
 
+export type ProjectAttentionAudience = "personal" | "shared";
+
 export interface ProjectAttentionAdapter {
   areaKind: string;
   listAttentionItems(
     db: Queryable,
     identity: SpaceUserIdentity,
     projectId: string,
+    options: { audience: ProjectAttentionAudience; config?: ServerConfig },
   ): Promise<ProjectAttentionItem[]>;
 }
 

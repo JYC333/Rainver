@@ -142,7 +142,7 @@ function appliedCodePatchFiles(payload: Record<string, unknown> | null): Array<{
   return parsed;
 }
 
-interface ProposalAcceptOptions {
+export interface ProposalAcceptOptions {
   confirmIncompletePatch?: boolean;
   /** Only the bundle coordinator may apply a proposal while it owns the member row. */
   allowBundleMemberDecision?: boolean;
@@ -225,7 +225,7 @@ export class PgProposalApplyService {
   ): PgProposalApplyService {
     const registry=createDefaultProposalApplierRegistry(contributor??pluginProposalContributor(config));
     // The decision hooks stay installed with an empty Operation registry: an independent applier
-    // (a legacy host plugin) must not bypass the durable-origin replay gate of a pruned request.
+    // (any contributor outside an operation registration) must not bypass the durable-origin replay gate of a pruned request.
     return operationProposalService(config,registry,new Map(pluginOperations(config).map(o=>[o.definition.id,o])));
   }
 
@@ -311,6 +311,7 @@ export class PgProposalApplyService {
     const proposal=await authorizeProposalDecision(db,await this.getProposalForUpdate(db,id),identity,phase==='apply'?'accept':'rollback');
     if(!proposal||proposal.proposal_type!=='code_patch'||proposal.preview)throw new ProposalApplyHttpError(404,'Proposal not found');
     if(phase==='apply'&&proposal.expired)throw new ProposalApplyHttpError(409,'Proposal decision no longer available');
+    if (phase === 'apply') await assertExpectedProposalRevision(db, proposal, options.expectedRevision);
     if(phase==='apply')await this.assertBundleMemberMayBeDecided(db,id,options.allowBundleMemberDecision===true);
     if(phase==='apply'){
       if((await db.query('SELECT id FROM operation_idempotency WHERE space_id=$1 AND proposal_id=$2',[identity.spaceId,id])).rows.length&&!this.decisionHooks)throw new OperationError('operation_approval_mapping_unavailable',503);
@@ -410,9 +411,7 @@ export class PgProposalApplyService {
       // What the decider was shown, compared under the row lock: a card changed since (another tab, a choice saved
       // in between) is refused, so exactly the shown revision is what applies.
       const revisionConfirmed = options.expectedRevision !== undefined;
-      if (revisionConfirmed && await proposalRevision(client, proposal.space_id, proposal.id) !== options.expectedRevision) {
-        throw new ProposalApplyHttpError(409, { code: "proposal_revision_changed", message: "This card changed since it was shown to you. Review it again, then accept." });
-      }
+      await assertExpectedProposalRevision(client, proposal, options.expectedRevision);
       if (reportDependencyKey(proposal.proposal_type, proposal.payload_json) !== reportDependencies) {
         throw new ProposalApplyHttpError(409, "The report this proposal derives from changed; review it again");
       }
@@ -1213,6 +1212,14 @@ function skippedChangesForDetail(payload: Record<string, unknown>): unknown[] {
   if (Array.isArray(payload.skipped_changes)) return payload.skipped_changes;
   if (Array.isArray(payload.skipped)) return payload.skipped;
   return [];
+}
+
+async function assertExpectedProposalRevision(
+  db: Queryable, proposal: { space_id: string; id: string }, expected: string | undefined,
+): Promise<void> {
+  if (expected !== undefined && await proposalRevision(db, proposal.space_id, proposal.id) !== expected) {
+    throw new ProposalApplyHttpError(409, { code: "proposal_revision_changed", message: "This card changed since it was shown to you. Review it again, then accept." });
+  }
 }
 
 async function proposalRevision(client: Queryable, spaceId: string, proposalId: string): Promise<string | null> {

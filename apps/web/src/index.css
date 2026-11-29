@@ -178,6 +178,25 @@ html, body, #root {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 
+/* Expand only the thumb paint, keeping both track dimensions fixed. */
+@media (hover: hover) and (pointer: fine) {
+  @supports selector(::-webkit-scrollbar) {
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-thumb {
+      border: 0 solid transparent;
+      background-clip: padding-box;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:vertical { border-inline-width: 3px; }
+    ::-webkit-scrollbar-thumb:horizontal { border-block-width: 3px; }
+    ::-webkit-scrollbar-thumb:hover,
+    ::-webkit-scrollbar-thumb:active { border-width: 0; }
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    * { scrollbar-width: thin; }
+  }
+}
+
 /* Code / pre */
 pre {
   background: var(--background);
@@ -302,38 +321,6 @@ pre {
 .note-tab--active .note-tab__hover {
   display: none;
 }
-
-.note-tabs-strip {
-  scrollbar-width: none;
-  scrollbar-color: transparent transparent;
-}
-
-.note-tabs-strip:hover {
-  scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
-}
-
-.note-tabs-strip::-webkit-scrollbar {
-  height: 0;
-}
-
-.note-tabs-strip:hover::-webkit-scrollbar {
-  height: 6px;
-}
-
-.note-tabs-strip::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.note-tabs-strip::-webkit-scrollbar-thumb {
-  border-radius: 3px;
-  background: transparent;
-}
-
-.note-tabs-strip:hover::-webkit-scrollbar-thumb {
-  background: var(--border);
-}
-
 
 .rich-text-editor-surface > * + * {
   margin-top: 0.75rem;
@@ -746,6 +733,10 @@ html[data-reader-focus] :has(> [data-project-navigation]) { grid-template-column
     min-width: 44px;
     min-height: 44px;
   }
+  /* A labelled checkbox row is the hit area of its small native box. */
+  .reading-touch label:has(> input[type="checkbox"]) {
+    min-height: 44px;
+  }
 }
 
 /* Visible keyboard focus on everything the Reader makes focusable. */
@@ -943,20 +934,36 @@ html[data-iphone-pwa] [data-dialog-overlay] {
   bottom: auto;
   height: calc(max(100dvh, var(--app-pwa-height, 100dvh)) + max(0px, var(--app-pwa-top, 0px)));
 }
-html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), textarea),
-html[data-iphone-pwa] [data-conversation-input] [contenteditable=true] {
+html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), textarea) {
   font-size: 16px;
 }
 /* Focus zoom protection must not depend on installation/UA detection, including
    portal search fields and ordinary Safari tabs. Wide mouse UI stays unchanged. */
 @media (max-width: 1023px) and (pointer: coarse) {
-  :is(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), textarea),
-  [data-conversation-input] [contenteditable=true] { font-size: 16px; }
+  :is(input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), textarea) { font-size: 16px; }
 }
 
 /* Breakpoint based conversation mode, including browser tabs. Shell alone
    owns safe areas. CSS never mounts another ConversationSurface. */
 @media (max-width: 1023px) {
+  /* Render the 16px editable text at the app's 14px visual size, in both
+     focus states. Expand the layout width before scaling so it still fills
+     the composer. Autocomplete is portalled outside this clipping boundary. */
+  [data-conversation-input] .conversation-editor-content :is([contenteditable][role="textbox"], textarea) {
+    min-height: 44px;
+  }
+  .conversation-editor-viewport { overflow: clip; }
+  .conversation-editor-content {
+    --conversation-editor-scale: 0.875;
+    width: calc(100% / var(--conversation-editor-scale));
+    transform: scale(var(--conversation-editor-scale));
+    transform-origin: top left;
+  }
+  [data-conversation-input] :is([contenteditable][role="textbox"], textarea, [data-conversation-placeholder], [data-conversation-draft-backdrop]) {
+    font-size: 16px;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
   html[data-mobile-conversation] .app-safe-shell {
     top: var(--conversation-visual-top, 0px); bottom: auto;
     height: var(--conversation-visual-height, 100dvh);
@@ -1002,8 +1009,18 @@ html[data-iphone-pwa] [data-conversation-input] [contenteditable=true] {
     display: flex; align-items: center; justify-content: center;
   }
 }
+/* The editor stays mounted so switching back restores the same draft. */
+[data-conversation-input]:has([data-voice-hold]) > :not([data-conversation-controls]),
+[data-conversation-controls]:has([data-voice-hold]) > :not(:has([data-voice-hold])),
+[data-conversation-controls]:has([data-voice-hold]) > :has([data-voice-hold]) > :not([data-voice-hold]) {
+  display: none;
+}
+[data-conversation-controls]:has([data-voice-hold]) { padding: 0; }
+
 @media (max-width: 1023px) {
   html[data-mobile-conversation] [data-conversation-controls] { position: sticky; bottom: 0; background: var(--background); }
+  /* The recording stop button is positioned against the entire composer. */
+  html[data-mobile-conversation] [data-conversation-controls]:has([data-voice-stop]) { position: static; }
   html[data-mobile-conversation] [data-conversation-composer] {
     min-height: 0; max-height: calc(var(--conversation-visual-height, 100dvh) * 0.45); overflow-y: auto; overscroll-behavior: contain;
   }

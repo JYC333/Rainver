@@ -71,7 +71,6 @@ export const SETTINGS_COMMAND_OPERATION_SCHEMAS={
   'provider.test':{input:z.object(provider).strict(),output:SystemCommandReceiptSchema},
   'provider.plan_usage.refresh':{input:z.object(provider).strict(),output:SystemCommandReceiptSchema},
   'provider.subscription.quota.refresh':{input:z.object(provider).strict(),output:SystemCommandReceiptSchema},
-  'official_plugin.install':{input:z.object({plugin_id:key}).strict(),output:SystemCommandReceiptSchema},
   'system.backup.create':{input:z.object({}).strict(),output:SystemCommandReceiptSchema},
   'notification.webhook.dispatch':{input:z.object({target_url:z.string().min(1).max(2048),event_type:z.string().min(1).max(120),payload:z.unknown().optional()}).strict(),output:SystemCommandReceiptSchema},
 } as const;
@@ -114,7 +113,6 @@ export const SETTINGS_OPERATION_TITLES:Record<SettingsCommandOperationId|Setting
   'provider.test':'Test a Provider connection',
   'provider.plan_usage.refresh':"Read an API Provider's plan usage",
   'provider.subscription.quota.refresh':"Read a managed subscription's quota",
-  'official_plugin.install':'Install an official plugin package',
   'system.backup.create':'Create a manual instance backup',
   'notification.webhook.dispatch':'Send a notification webhook',
   'provider.create':'Create a model Provider',
@@ -151,7 +149,6 @@ export const SETTINGS_COMMAND_OPERATION_KIND:Record<SettingsCommandOperationId,S
   'provider.test':'provider_test',
   'provider.plan_usage.refresh':'provider_plan_usage_refresh',
   'provider.subscription.quota.refresh':'provider_subscription_quota_refresh',
-  'official_plugin.install':'plugin_install',
   'system.backup.create':'backup_manual',
   'notification.webhook.dispatch':'webhook_dispatch',
 };

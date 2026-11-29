@@ -19,29 +19,21 @@ interface OfficialPluginPackageManifest {
   };
 }
 
-interface LoadOfficialPluginPackagesOptions {
-  /** Descriptor-registry ids; with it, only admitted directories are imported. */
-  allowedPluginIds?: readonly string[];
-  /** Also admit packages the build's `packages.json` records as operation packages. */
-  includeOperationPlugins?:boolean;
-}
-
 /**
  * Written by `server/scripts/build-official-plugins.mjs` for packages it
  * compiled from `plugins/official/*`; its `operation_packages` names those it
  * found to be operation packages. An index without that list (an older build)
  * admits nothing on its own: rebuild to load its operation packages.
  */
-export const OFFICIAL_PLUGIN_BUILD_INDEX = "packages.json";
+const OFFICIAL_PLUGIN_BUILD_INDEX = "packages.json";
 const PACKAGE_ID = /^[a-z][a-z0-9_]*$/;
 
-export function defaultOfficialPluginArtifactRoot(): string {
+function defaultOfficialPluginArtifactRoot(): string {
   return resolve(process.env.SERVER_OFFICIAL_PLUGINS_DIR ?? resolve(process.cwd(), "dist", "official-plugins"));
 }
 
 export async function loadOfficialPluginPackages(
   root = defaultOfficialPluginArtifactRoot(),
-  options: LoadOfficialPluginPackagesOptions = {},
 ): Promise<readonly RainverPlugin[]> {
   if (!existsSync(root)) {
     throw new Error(
@@ -49,18 +41,14 @@ export async function loadOfficialPluginPackages(
     );
   }
 
-  const descriptorIds = options.allowedPluginIds ? new Set(options.allowedPluginIds) : null;
-  // Admission comes from the descriptor registry and the trusted build index,
-  // never from a package's own manifest, and is decided before any import.
-  const admitted = descriptorIds
-    ? new Set([...descriptorIds, ...(options.includeOperationPlugins ? readBuildIndex(root) : [])])
-    : null;
+  // Only the trusted build index can admit a package, before any import.
+  const admitted = new Set(readBuildIndex(root));
 
   // Dirent.isDirectory() is false for symlinks, so a linked directory is never a package.
   const packages = readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
-    .filter((name) => !admitted || admitted.has(name))
+    .filter((name) => admitted.has(name))
     .filter((name) => existsSync(join(root, name, "plugin.json")))
     .sort();
 
@@ -71,9 +59,9 @@ export async function loadOfficialPluginPackages(
     if (manifest.id !== name) {
       throw new Error(`Official plugin manifest id ${manifest.id} does not match its directory ${name}`);
     }
-    const plugin=await loadOfficialPluginPackage(packageRoot, manifest);
+    const plugin = await loadOfficialPluginPackage(packageRoot, manifest);
     // Defense in depth: the build index already admitted this one as an operation package.
-    if(descriptorIds&&!descriptorIds.has(plugin.id)&&!plugin.operationManifest)continue;
+    if (!plugin.operationManifest) continue;
     plugins.push(plugin);
   }
   return plugins;
@@ -95,7 +83,7 @@ function readBuildIndex(root: string): readonly string[] {
 
 async function loadOfficialPluginPackage(
   packageRoot: string,
-  manifest = parseManifest(packageRoot),
+  manifest: OfficialPluginPackageManifest,
 ): Promise<RainverPlugin> {
   const modulePath = resolve(packageRoot, manifest.server.main);
   if (!existsSync(modulePath)) {

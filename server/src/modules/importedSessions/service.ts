@@ -344,6 +344,7 @@ export class ImportedSessionService {
       installation,
     });
 
+    const retrySessions = new Set(retrySessionIds);
     const replays: AmbientSessionImport[] = [];
     const result = await sharedHostConnectionRegistry.requestAmbientImport(
       target.host_id,
@@ -353,7 +354,7 @@ export class ImportedSessionService {
         installation,
         session_ids: input.session_ids ?? null,
         retry_session_ids: retrySessionIds,
-        unchanged: held.filter((entry) => !retrySessionIds.includes(entry.session_id)),
+        unchanged: held.filter((entry) => !retrySessions.has(entry.session_id)),
         window_days: AMBIENT_DEFAULT_WINDOW_DAYS,
         max_sessions: AMBIENT_DEFAULT_MAX_SESSIONS,
         limits: AMBIENT_TRIM_LIMITS,

@@ -3,12 +3,11 @@
 # the compiled CLI and the migration files it will use after restore.
 set -eu
 
-# Older compatible images print the command list with exit 2 for --help.
 # Invoking help does not connect to the target DB or grant any privileges.
 status=0
 commands="$(node dist/db/migrateCli.js --help 2>&1)" || status=$?
 case "$status:$commands" in
-  0:*plugin-reconcile*runtime-roles-reconcile*|2:*plugin-reconcile*runtime-roles-reconcile*) ;;
+  0:*plugin-reconcile*runtime-roles-reconcile*) ;;
   *) echo "ERROR: the selected server image lacks the restore reconciliation commands." >&2; exit 1 ;;
 esac
 

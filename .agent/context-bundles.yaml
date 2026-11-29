@@ -271,11 +271,13 @@ skills:
     - .agent/BOUNDARIES.md
   code_roots:
     - server/src/modules/skills
+    - server/src/modules/dataPacks
     - server/src/modules/projectResearch
     - server/src/modules/runtimeContext
     - server/src/modules/runtimeAdapters
     - packages/protocol/src/skills.ts
     - apps/web/src/modules/skills
+    - apps/web/src/modules/data_packs
     - server/test/skillProposalApplier.test.ts
 
 proposals:

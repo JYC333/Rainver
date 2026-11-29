@@ -124,6 +124,7 @@ export class PgSessionRepository {
         WHERE s.space_id = $1
           AND s.user_id = $2
           AND s.room_id IS NULL
+          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
           AND (
             s.project_id IS NULL
             OR ${projectReadAccessSql("s.space_id", "s.project_id", "$2")}
@@ -136,6 +137,7 @@ export class PgSessionRepository {
         WHERE s.space_id = $1
           AND s.user_id = $2
           AND s.room_id IS NULL
+          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
           AND (
             s.project_id IS NULL
             OR ${projectReadAccessSql("s.space_id", "s.project_id", "$2")}
@@ -153,6 +155,29 @@ export class PgSessionRepository {
     };
   }
 
+  async findOwnHistory(userId: string, title: string, limit: number) {
+    return (await this.db.query<{ id: string; space_id: string; room_id: string | null }>(
+      `SELECT s.id, s.space_id, s.room_id
+         FROM sessions s
+         JOIN space_memberships sm ON sm.space_id=s.space_id AND sm.user_id=$1 AND sm.status='active'
+         JOIN users u ON u.id=sm.user_id AND u.status='active'
+        WHERE s.status='active' AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
+          AND ($2 = '' OR strpos(lower(s.title), lower($2)) > 0)
+          AND (s.project_id IS NULL OR ${projectReadAccessSql("s.space_id", "s.project_id", "$1")})
+          AND (
+            (s.room_id IS NULL AND s.user_id=$1)
+            OR (
+              EXISTS (SELECT 1 FROM rooms r JOIN room_user_members rm
+                ON rm.room_id=r.id AND rm.space_id=r.space_id AND rm.user_id=$1 AND rm.status='active'
+                WHERE r.id=s.room_id AND r.space_id=s.space_id AND r.project_id=s.project_id AND r.status='active')
+              AND ${roomConversationAudienceSql("s.space_id", "s.id", "$1")}
+            )
+          )
+        ORDER BY (lower(s.title)=lower($2)) DESC,s.updated_at DESC,s.id
+        LIMIT $3`, [userId, title, limit],
+    )).rows;
+  }
+
   async getSession(
     spaceId: string,
     userId: string,
@@ -164,6 +189,7 @@ export class PgSessionRepository {
           AND s.space_id = $2
           AND s.user_id = $3
           AND s.room_id IS NULL
+          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
           AND (
             s.project_id IS NULL
             OR ${projectReadAccessSql("s.space_id", "s.project_id", "$3")}
@@ -173,6 +199,19 @@ export class PgSessionRepository {
     );
     const row = result.rows[0];
     return row ? sessionToOut(row) : null;
+  }
+
+  async getWechatPersonalSession(spaceId: string, userId: string, sessionId?: string): Promise<SessionOut | null> {
+    const result = await this.db.query<SessionRow>(
+      `${sessionSelectSql()}
+        WHERE s.space_id=$1 AND s.user_id=$2 AND s.status='active'
+          AND s.project_id IS NULL AND s.room_id IS NULL AND s.project_folder_id IS NULL
+          AND s.metadata_json->'wechat_personal'='true'::jsonb
+          AND ($3::varchar IS NULL OR s.id=$3)
+        ORDER BY s.created_at,s.id LIMIT 1`,
+      [spaceId, userId, sessionId ?? null],
+    );
+    return result.rows[0] ? sessionToOut(result.rows[0]) : null;
   }
 
   async getRoomConversation(
@@ -611,6 +650,11 @@ export class PgSessionRepository {
       [input.space_id, input.room_id, input.viewer_user_id],
     );
     return result.rows[0] ? sessionToOut(result.rows[0]) : null;
+  }
+
+  async addWechatPersonalMessage(spaceId: string, userId: string, sessionId: string, content: string): Promise<MessageOut | null> {
+    if (!await this.getWechatPersonalSession(spaceId, userId, sessionId)) return null;
+    return this.insertAttributedMessage(spaceId, userId, sessionId, { role: "user", content });
   }
 
   async addMessage(
@@ -1077,8 +1121,11 @@ export class PgSessionRepository {
     sessionId: string,
     runId: string,
     input: Omit<AddMessageInput, "role">,
+    options?: { wechatPersonal: boolean },
   ): Promise<MessageOut | null> {
-    const session = await this.getSession(spaceId, userId, sessionId);
+    const session = options?.wechatPersonal
+      ? await this.getWechatPersonalSession(spaceId, userId, sessionId)
+      : await this.getSession(spaceId, userId, sessionId);
     if (!session) return null;
     const now = new Date().toISOString();
     await this.lockConversationForAppend(spaceId, sessionId);

@@ -260,7 +260,7 @@ export class ConversationInputService {
   }): Promise<ConversationInputFileSearchResponse> {
     throwIfAborted(input.signal);
     const contextRepository = new PgConversationExecutionContextRepository(this.db);
-    const session = await contextRepository.getVisibleSession({ spaceId: input.spaceId, userId: input.userId }, input.sessionId);
+    const session = await contextRepository.getVisibleSession({ spaceId: input.spaceId, userId: input.userId }, input.sessionId, { excludeWechatPersonal: true });
     if (!session) throw new ConversationInputError(404, "conversation not found");
     if (!session.project_id) throw new ConversationInputError(422, "file search requires a Project conversation");
     const context = await contextRepository.getContext(input.spaceId, input.sessionId);

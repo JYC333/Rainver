@@ -22,6 +22,7 @@ import { helloInfo } from "../api.js";
 import { builtinCredentialPath, configDir, loadConfig, removeConfig, workspacesRoot } from "../config.js";
 import { adoptBuiltinCredential } from "../builtinRegistration.js";
 import { runHostCommand } from "../commandRun.js";
+import { cleanInterruptedDevelopmentVerifications, runDevelopmentVerification } from "../developmentVerification.js";
 import { deleteTaskBranch, settleTaskRun, sweepTaskWorktrees } from "../taskWorktree.js";
 import { abortTaskMerge, continueTaskMerge, finishTaskMerge, prepareTaskMerge } from "../taskMerge.js";
 import { probeUsage } from "../usageProbe.js";
@@ -254,6 +255,9 @@ async function runServiceHeld(options: { log?: (line: string) => void } = {}): P
   // proxy that says what they may reach and records what they did.
   if (config.trust === "strict") {
     setEgressProxy(await startEgressProxy(log), config.server_url);
+  }
+  if (config.trust === "trusted") {
+    await cleanInterruptedDevelopmentVerifications().catch(() => log("Development verification container cleanup could not reach Docker"));
   }
   let reconnectDelay = RECONNECT_BASE_DELAY_MS;
   let reconnectCeiling = RECONNECT_MAX_DELAY_MS;
@@ -581,7 +585,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           handleStdin(frame);
           return;
         case "stdin_close":
-          handleStdinClose(frame);
+          handleStdinClose(frame, log);
           return;
         case "skill_scan": {
           void scanGlobalSkills().then(result => sink.send({ type: "skill_scan_result", request_id: frame.request_id, ok: true, result, error: null }))
@@ -658,6 +662,16 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           // recipe can run for minutes, and the socket must keep carrying
           // heartbeats and Run frames while it does.
           void (async () => {
+            if (frame.development_verification) {
+              const result = await runDevelopmentVerification(frame.run_id, frame.development_verification);
+              sink.send({
+                type: "command_result", request_id: frame.request_id,
+                exit_code: result.status === "passed" ? 0 : 1, stdout: "", stderr: "",
+                timed_out: result.reason === "verification_timed_out", error: result.reason,
+                development_verification: result,
+              });
+              return;
+            }
             const result = await runHostCommand(
               {
                 request_id: frame.request_id,

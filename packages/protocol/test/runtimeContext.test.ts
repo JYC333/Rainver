@@ -492,6 +492,18 @@ describe("runtime context contracts", () => {
     };
     expect(InvocationDeliverySchema.safeParse(withSkill).success).toBe(true);
     expect(InvocationDeliverySchema.safeParse({ ...withSkill, skill_packages: [skill, skill] }).success).toBe(false);
+    // Four explicit selections plus up to four Role system Skills; never more than eight.
+    const many = (count: number) => {
+      const ids = Array.from({ length: count }, (_, index) => `skill-item-${index}`);
+      return { ...delivery,
+        planned_items: [...delivery.planned_items, ...ids.map(item_id => ({ item_id, semantic_role: "delegated_instruction" as const, required: true }))],
+        message_blocks: [...delivery.message_blocks, ...ids.map(id => ({ semantic_role: "delegated_instruction" as const, content: "Read Skill", source_item_ids: [id] }))],
+        skill_packages: ids.map((source_item_id, index) => ({ source_item_id, content: { ...skill.content, skill_package_id: `package-${index}` } })),
+      };
+    };
+    expect(InvocationDeliverySchema.safeParse(many(5)).success).toBe(true);
+    expect(InvocationDeliverySchema.safeParse(many(8)).success).toBe(true);
+    expect(InvocationDeliverySchema.safeParse(many(9)).success).toBe(false);
     expect(InvocationDeliverySchema.safeParse({
       ...delivery,
       audit_refs: { ...delivery.audit_refs, delivery_id: "delivery-2" },

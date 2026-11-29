@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from 'react'
 import { useStickToBottom } from 'use-stick-to-bottom'
 
 export function useConversationScroll(key: string | null, ready: boolean) {
-  const scrolling = useStickToBottom({ initial: 'instant', resize: 'smooth' })
+  const scrolling = useStickToBottom({ initial: 'instant', resize: 'instant' })
   const { scrollRef, scrollToBottom } = scrolling
   const positionedKey = useRef<string | null>(null)
 

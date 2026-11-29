@@ -64,6 +64,10 @@ CodePatchSnapshot:
 4. `proposal.status = "accepted"`, `reviewed_at`/`reviewed_by` set, commit — durable write completes. No separate approval-event row is created for normal accept/reject. `ProposalApproval` rows are distinct egress approval metadata (written via `/proposals/{id}/approvals/egress-granting-user`). The registered `egress_review` applier requires every owner named by the target's current context taint to have an active approval before it publishes the target.
 5. For `code_patch` proposals, a `CodePatchSnapshot` (pre-apply file content) is persisted inside the apply transaction. The user can later call `POST /api/v1/proposals/{id}/rollback` to restore files to their pre-apply state while the snapshot is within its retention window and status is `available`. Rollback has the reach every proposal decision has (`authorizeProposalDecision`: same Space, the state the decision acts on, readable, and inside a readable Room for a Run's proposal) plus the same `proposal.apply` role gate and `project_folder.write_patch` check as accept; a caller who can only read the accepted proposal cannot write the snapshot back. It refuses (409) when an applied file no longer hashes to what the patch wrote (`applied_files`), sets the proposal's status to `rolled_back`, and its activity — like the apply activity — takes the proposal's own visibility.
 
+Standalone Code Patch accept checks an explicit `expected_revision` against the
+locked Proposal before queuing a new decision. An authorized same-key replay
+returns its stored receipt.
+
 Formal accept/rollback and Bundle decisions now join the core owner's sorted dependency keys, audit, receipt, canonical typed writes and required Job intent; file IO stays with the existing Job owner.
 The eight writer owners reuse their transaction ports; follow-up Task no longer acquires a pool, and egress consent rows stay locked through commit. Frozen requester and current approver remain distinct.
 Decision preparation and work use the same explicit domain error classifier;

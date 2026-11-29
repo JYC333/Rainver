@@ -5,6 +5,7 @@ import type {
   CustomSourceHandlerOutput,
   SourcePolicyEnvelope,
 } from "@rainver/protocol";
+import { excerptHead } from "../../../text.js";
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { inheritContentAccessGrants } from "../../access/contentAccessInheritance.js";
@@ -198,7 +199,7 @@ export class CustomSourceMaterializationService {
         await this.reindexItemForRetrieval(run.spaceId, itemId, "custom_source_materialization");
       } catch (error) {
         errors.push(
-          `items[${index}] (${item.external_id}): ${error instanceof Error ? error.message : String(error)}`,
+          `items[${index}] (${excerptHead(item.external_id, 128)}): ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
@@ -244,9 +245,9 @@ export class CustomSourceMaterializationService {
       ...(run.goal?{goal_id:run.goal.id,goal_binding_id:run.goal.bindingId,goal_binding_revision:run.goal.bindingRevision,goal_implementation_sha256:run.goal.implementationSha256,goal_version_id:run.handlerVersionId,goal_run_id:run.runId,capture_method:descriptor.captureMethod}:{}),
     });
     // Column limits: title varchar(1024), excerpt varchar(2048), author varchar(512).
-    const title = item.title.slice(0, 1024);
-    const excerpt = projectAnalysis?null:item.excerpt?.slice(0, 2048) ?? null;
-    const author = item.author?.slice(0, 512) ?? null;
+    const title = excerptHead(item.title, 1024);
+    const excerpt = projectAnalysis || item.excerpt == null ? null : excerptHead(item.excerpt, 2048);
+    const author = item.author == null ? null : excerptHead(item.author, 512);
 
     if (existing.rows[0]) {
       const itemId = existing.rows[0].id;
@@ -463,8 +464,8 @@ export class CustomSourceMaterializationService {
       sourceObjectType: "source_item",
       sourceObjectId: sourceItemId,
       evidenceType: normalizeEvidenceType(evidence.evidence_type),
-      title: evidence.title.slice(0, 1024),
-      contentExcerpt: evidence.content_excerpt?.slice(0, 4096) ?? null,
+      title: excerptHead(evidence.title, 1024),
+      contentExcerpt: evidence.content_excerpt == null ? null : excerptHead(evidence.content_excerpt, 4096),
       contentHash: evidence.content_excerpt ? sha256(evidence.content_excerpt) : null,
       trustLevel: "untrusted",
       extractionMethod: descriptor.captureMethod,

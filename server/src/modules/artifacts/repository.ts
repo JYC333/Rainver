@@ -2,12 +2,13 @@ import {assertResearchArtifactReadable} from '../projectResearch/reportAccess.js
 import {ResearchCallContentUnavailable} from '../projectResearch/researchCallAccess.js';
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import type { ReadStream } from "node:fs";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import type { Queryable } from "../proposals/repository.js";
-import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
+import { PROJECT_DOCUMENT_MIME } from "@rainver/protocol";
+import { contentAccessLevelSql, contentReadSql, projectReadAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { recordDetailRead } from "../contentAccess/audit.js";
@@ -78,6 +79,7 @@ interface ArtifactFilters {
   projectId?: string | null;
   projectFolderId?: string | null;
   includeSystemArchives?: boolean;
+  documentsOnly?: boolean;
 }
 
 interface ArtifactListFilters extends ArtifactFilters {
@@ -158,7 +160,11 @@ export class PgArtifactRepository {
     );
     const rows = result.rows.filter((row) => row.id != null) as Array<WithAccessLevel<ArtifactRow>>;
     return {
-      items: await Promise.all(rows.map(async row=>artifactToOut(await this.gateResearchOrigin(spaceId,userId,row,"artifact list read"),false))),
+      items: await Promise.all(rows.map(async row => {
+        const visible = await this.gateResearchOrigin(spaceId, userId, row, "artifact list read");
+        const out = artifactToOut(visible, false);
+        return filters.documentsOnly && bodyWithheld(visible.effective_access_level) ? { ...out, exportable: false } : out;
+      })),
       total: numberValue(result.rows[0]?.total) ?? 0,
       limit: filters.limit,
       offset: filters.offset,
@@ -203,9 +209,10 @@ export class PgArtifactRepository {
     userId: string,
     artifactId: string,
     projectFolderId?: string | null,
+    projectId?: string | null,
   ): Promise<ArtifactExport | null> {
-    const row = await this.loadVisibleRow(spaceId, userId, artifactId);
-    if (!row || bodyWithheld(row.effective_access_level)) return null;
+    const row = await this.loadVisibleRow(spaceId, userId, artifactId, projectId);
+    if (!row || bodyWithheld(row.effective_access_level) || (projectId && !row.exportable)) return null;
     await recordDetailRead(this.db, {
       spaceId,
       viewerUserId: userId,
@@ -213,9 +220,12 @@ export class PgArtifactRepository {
       resourceId: artifactId,
     });
     const artifact = artifactToOut(row, true);
-    const filename = exportFilename(artifact.title);
-    const mediaType = artifact.mime_type ?? "application/octet-stream";
-    if (artifact.content) {
+    const documentFormat = projectId ? originalFormat(artifact) : null;
+    if (projectId && !documentFormat) return null;
+    let filename = exportFilename(artifact.title);
+    if (documentFormat && extname(filename).toLowerCase() !== `.${documentFormat}`) filename += `.${documentFormat}`;
+    const mediaType = documentFormat ? PROJECT_DOCUMENT_MIME[documentFormat] : artifact.mime_type ?? "application/octet-stream";
+    if (!documentFormat && artifact.content) {
       return {
         artifact,
         filename,
@@ -250,8 +260,9 @@ export class PgArtifactRepository {
     spaceId: string,
     userId: string,
     artifactId: string,
+    projectId?: string | null,
   ): Promise<WithAccessLevel<ArtifactRow> | null> {
-    const row = await loadDetailRow(this.db, spaceId, userId, artifactId);
+    const row = await loadDetailRow(this.db, spaceId, userId, artifactId, projectId);
     return row?this.gateResearchOrigin(spaceId,userId,row,"artifact detail read"):null;
   }
   private async gateResearchOrigin(spaceId:string,userId:string,row:WithAccessLevel<ArtifactRow>,auditReason:string):Promise<WithAccessLevel<ArtifactRow>>{
@@ -264,15 +275,16 @@ export class PgArtifactRepository {
 
 /** The detail reader's row gate: content ACL, the producing Run's Room and
  * the Source-derived gate (`sourceDerivedArtifactReadableClause`). */
-async function loadDetailRow(db: Queryable, spaceId: string, userId: string, artifactId: string): Promise<WithAccessLevel<ArtifactRow> | null> {
+async function loadDetailRow(db: Queryable, spaceId: string, userId: string, artifactId: string, projectId?: string | null): Promise<WithAccessLevel<ArtifactRow> | null> {
   const result = await db.query<WithAccessLevel<ArtifactRow>>(
     `${artifactSelectSql("$3")}
       WHERE a.id = $1
         AND a.space_id = $2
         AND ${contentReadSql("artifact", "a", "$3")}
         AND ${roomRunReadAccessSql("a.run_id", "a.space_id", "$3")}
-        AND ${sourceDerivedArtifactReadableClause("a", "$3")}`,
-    [artifactId, spaceId, userId],
+        AND ${sourceDerivedArtifactReadableClause("a", "$3")}
+        ${projectId ? `AND a.project_id = $4 AND ${projectReadAccessSql("a.space_id", "a.project_id", "$3")}` : ""}`,
+    projectId ? [artifactId, spaceId, userId, projectId] : [artifactId, spaceId, userId],
   );
   return result.rows[0] ?? null;
 }
@@ -323,6 +335,23 @@ export class ArtifactNotExportableError extends Error {
   readonly statusCode = 404;
 }
 
+function documentFilter(param: string): string {
+  return `a.storage_path IS NOT NULL AND a.exportable AND (
+    a.mime_type = ANY(${param}::text[])
+    OR (COALESCE(a.mime_type, 'application/octet-stream') = 'application/octet-stream'
+      AND a.storage_path ~* '[.](pdf|docx)$')
+  )`;
+}
+
+function originalFormat(artifact: ArtifactOut): keyof typeof PROJECT_DOCUMENT_MIME | null {
+  if (!artifact.storage_path) return null;
+  if (artifact.mime_type === PROJECT_DOCUMENT_MIME.pdf) return "pdf";
+  if (artifact.mime_type === PROJECT_DOCUMENT_MIME.docx) return "docx";
+  if (artifact.mime_type && artifact.mime_type !== "application/octet-stream") return null;
+  const extension = extname(artifact.storage_path).toLowerCase();
+  return extension === ".pdf" ? "pdf" : extension === ".docx" ? "docx" : null;
+}
+
 function buildWhere(
   spaceId: string,
   userId: string,
@@ -341,9 +370,11 @@ function buildWhere(
     sourceDerivedArtifactReadableClause("a", "$2"),
   ];
   if (!filters.includeSystemArchives) clauses.push(`a.surface_role <> 'system_archive'`);
+  if (filters.documentsOnly) clauses.push(documentFilter(add(Object.values(PROJECT_DOCUMENT_MIME))));
   if (filters.artifactType) clauses.push(`a.artifact_type = ${add(filters.artifactType)}`);
   if (filters.runId) clauses.push(`a.run_id = ${add(filters.runId)}`);
   if (filters.projectId) clauses.push(`a.project_id = ${add(filters.projectId)}`);
+  if (filters.documentsOnly && filters.projectId) clauses.push(projectReadAccessSql("a.space_id", "a.project_id", "$2"));
   if (workspaceParam) clauses.push(`a.project_folder_id = ${workspaceParam}`);
   return { whereSql: `WHERE ${clauses.join(" AND ")}`, params };
 }
@@ -364,6 +395,7 @@ function candidateWhere(
   };
   const clauses = [`a.space_id = $1`];
   if (!filters.includeSystemArchives) clauses.push(`a.surface_role <> 'system_archive'`);
+  if (filters.documentsOnly) clauses.push(documentFilter(add(Object.values(PROJECT_DOCUMENT_MIME))));
   if (filters.artifactType) clauses.push(`a.artifact_type = ${add(filters.artifactType)}`);
   if (filters.runId) clauses.push(`a.run_id = ${add(filters.runId)}`);
   if (filters.projectId) clauses.push(`a.project_id = ${add(filters.projectId)}`);

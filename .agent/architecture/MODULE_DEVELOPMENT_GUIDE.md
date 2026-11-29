@@ -188,8 +188,8 @@ For new operation-manifest packages, follow the
 [operation manifest platform](OFFICIAL_OPTIONAL_MODULES.md#operation-manifest-platform):
 manifest-derived descriptors/config-local registry, P1 invocation PluginDb,
 `ctx.actions`/`ctx.lifecycle`, named host Job intents, canonical proposal schemas,
-and explicit offline migration/reconcile. Raw legacy HTTP/Jobs/DB ports below
-are unavailable to those packages. Domain SQL must enforce host Space/person
+and explicit offline migration/reconcile. There are no raw HTTP/Jobs/DB host
+ports. Domain SQL must enforce host Space/person
 GUC predicates; caller_owned is not RLS or an automatic B11 exemption. Frontend manifest/Project slots are implemented in P2 stage 3 (stage and final whole-P2 dual review passed).
 Use one browser-safe operationManifest.ts and a bundled operationViews.tsx; the
 host derives entries and binds local components. New package authors must use
@@ -201,38 +201,37 @@ package tsconfig; do not copy the legacy src-only root when importing a shared
 root declaration. Existing legacy configurations are not rewritten. The protocol PluginViewContext
 lets plugin UI define its own structural UI port without importing app internals.
 
-Legacy steps (historical registration path):
-1. Add an `OfficialPluginDescriptor` under `server/src/modules/plugins/official/<pluginId>.ts`.
-2. Register the descriptor in `server/src/modules/plugins/registry.ts`.
-3. If the plugin contributes runtime behavior, create `plugins/official/<plugin-id>/`.
-4. Export an `RainverPlugin` whose `activate(ctx)` synchronously registers routes, jobs,
-   schedulers, and proposal appliers, then returns `{ activated: true }`.
-5. Ensure the plugin package has `plugin.json` and `server/tsconfig.json`; `server/scripts/build-official-plugins.mjs` compiles it into `server/dist/official-plugins/<plugin-id>/`, and `server/src/modules/plugins/builtInPlugins.ts` loads that artifact at startup.
-6. In plugin routes, call `ctx.http.pluginGuard(request, reply)` before returning any real content.
-   Disabled state returns `{ error_code: "plugin_disabled" }`.
-7. Add plugin-owned SQL files under `plugins/official/<plugin-id>/migrations/`,
+Package steps:
+1. Create `plugins/official/<plugin-id>/` with an `operationManifest.ts`; the
+   activated manifest derives the optional-module descriptor. `PluginHost`
+   refuses a package without an operation manifest (the legacy descriptor,
+   route, job, scheduler and proposal ports were removed once every package was
+   an operation package).
+2. Export a `RainverPlugin` whose `activate(ctx)` synchronously registers each
+   declared operation through `ctx.actions` and its Jobs, schedules and proposal
+   executors through `ctx.lifecycle`, then returns `{ activated: true }`.
+3. Ensure the plugin package has `plugin.json` and `server/tsconfig.json`; `server/scripts/build-official-plugins.mjs` compiles it into `server/dist/official-plugins/<plugin-id>/`, and `server/src/modules/plugins/builtInPlugins.ts` loads that artifact at startup.
+4. Add plugin-owned SQL files under `plugins/official/<plugin-id>/migrations/`,
    load them from the runtime plugin, and expose them through
-   `RainverPlugin.migrations`; the installer runs them, not `activate()`.
-8. Put plugin-owned frontend pages under `plugins/official/<plugin-id>/web/src/`.
+   `RainverPlugin.migrations`; the offline installer runs them, not `activate()`.
+5. Put plugin-owned frontend pages under `plugins/official/<plugin-id>/web/src/`.
    Plugin frontend source must define the host API it needs and must not import
    `apps/web/src` directly.
-9. Add a frontend entry with `source: 'official_plugin'`, `pluginId: '<id>'`, `enabled: false`
+6. Add a frontend entry with `source: 'official_plugin'`, `pluginId: '<id>'`, `enabled: false`
    in `apps/web/src/modules/registry.ts`, and lazy-import an app-owned adapter under
    `apps/web/src/plugins/<plugin-id>/`. The adapter imports the plugin page factory
    and injects frontend host APIs. Runtime state is overlaid from backend.
-10. Use `useEffectivePlugins()` hook to show/hide UI elements based on backend state.
+7. Use `useEffectivePlugins()` hook to show/hide UI elements based on backend state.
     Every mounted reader shares one read per signed-in session, person and Space
     (mount, focus and the 30 s refresh join it; a plugin-state announcement or
     `refresh()` supersedes it), so adding a reader adds no request.
-11. Add core migrations only for control-plane tables shared by all plugins; plugin-owned
+8. Add core migrations only for control-plane tables shared by all plugins; plugin-owned
     domain tables belong to installer-managed plugin migrations.
-12. See `.agent/architecture/OFFICIAL_OPTIONAL_MODULES.md` and ADR 0006 for full context.
+9. See `.agent/architecture/OFFICIAL_OPTIONAL_MODULES.md` and ADR 0006 for full context.
 
 Implemented contribution points:
-- Routes through `ctx.fastify` plus `ctx.http.pluginGuard()`.
-- Job handlers through `ctx.jobs.register()`; the host wraps handlers with enablement checks.
-- Scheduled tasks through `ctx.scheduler.register()`; task code must fan out only to enabled scopes.
-- Proposal appliers through `ctx.proposals.register()`; the host wraps appliers with enablement checks.
+- Operations through `ctx.actions.register()`, reached through the action catalog; the operation core applies enablement.
+- Job handlers, schedules and proposal executors through `ctx.lifecycle`; the lifecycle gates them by enablement and fans schedules out only to enabled scopes.
 
 Deferred contribution points:
 - Context providers must not contribute when disabled.

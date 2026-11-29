@@ -756,7 +756,10 @@ export function registerPluginScopeCleanupHandler(registry: JobHandlerRegistry, 
         return { settled: true, released: Number(counts.released), owner_gone: Number(counts.owner_gone) };
       }
       const ownRetry = left.filter(h => mine.includes(h.owner_instance) && !h.needs_attention);
-      if (ownRetry.length) throw new JobDeferredError('Plugin scope cleanup waits for its retry', Math.min(OWNER_LOST_GRACE_MS, Math.max(1000, Math.min(...ownRetry.map(h => h.due_in_ms)))));
+      if (ownRetry.length) {
+        const nextRetry = ownRetry.reduce((earliest, hold) => Math.min(earliest, hold.due_in_ms), Infinity);
+        throw new JobDeferredError('Plugin scope cleanup waits for its retry', Math.min(OWNER_LOST_GRACE_MS, Math.max(1000, nextRetry)));
+      }
       // Another owner still working, or a free lease inside its grace period: wait for it.
       if (left.some(h => !mine.includes(h.owner_instance) && (!h.needs_attention || h.owner_lost_at))) throw new JobDeferredError('Plugin scope cleanup waits for its owner', OWNER_LOST_GRACE_MS);
       throw new Error('Plugin scope cleanup did not release every resource');
@@ -833,15 +836,22 @@ export async function pluginCleanupStatuses(db: Queryable, config: ServerConfig,
   const rows = (await db.query<{ release_plugin_id: string; space_id: string; user_id: string; retryable: boolean; awaiting_restart: boolean; last_attempt_at: string | null }>(
     `SELECT release_plugin_id,space_id,user_id,
         (needs_attention AND owner_lost_at IS NULL AND last_outcome IS DISTINCT FROM 'registering') AS retryable,
-        (last_outcome IS NOT DISTINCT FROM 'registering' AND owner_lost_at IS NULL) AS awaiting_restart,last_attempt_at::text AS last_attempt_at
+        (last_outcome IS NOT DISTINCT FROM 'registering' AND owner_lost_at IS NULL) AS awaiting_restart,
+        to_char(last_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS last_attempt_at
       FROM official_plugin_scope_holds WHERE state='releasing' AND (space_id=$1 OR user_id=$2)`, [space, user])).rows;
   const out = new Map<string, OfficialPluginCleanupStatus>();
   for (const descriptor of listOfficialPlugins(config)) {
     const mine = rows.filter(r => r.release_plugin_id === descriptor.id && (descriptor.scope === 'user' ? r.user_id === user : admin && r.space_id === space));
     if (!mine.length) continue;
-    const restart = mine.filter(r => r.awaiting_restart).length;
-    const attention = mine.filter(r => r.retryable).length;
-    const last = mine.map(r => r.last_attempt_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
+    let restart = 0;
+    let attention = 0;
+    let last: string | null = null;
+    for (const row of mine) {
+      if (row.awaiting_restart) restart += 1;
+      if (row.retryable) attention += 1;
+      const attemptedAt = row.last_attempt_at;
+      if (attemptedAt && (last === null || attemptedAt > last)) last = attemptedAt;
+    }
     out.set(descriptor.id, {
       state: attention ? 'needs_attention' : restart ? 'awaiting_restart' : 'pending',
       pending: mine.length - attention - restart, attention, awaiting_restart: restart,

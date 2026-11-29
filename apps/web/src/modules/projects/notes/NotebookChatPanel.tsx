@@ -8,7 +8,7 @@ import { Select } from '../../../components/ui/select'
 import { errMsg } from '../../../lib/utils'
 import { defaultModelProvider } from '../../providers/defaultProvider'
 import { useAuth } from '../../../contexts/AuthContext'
-import { dropStorageKey, scopedUserStorageKey } from '../../../lib/sessionResidue'
+import { scopedUserStorageKey } from '../../../lib/sessionResidue'
 
 interface NotebookEdit { note_id: string; version: number; conflict: boolean }
 interface ChatMessage {
@@ -24,13 +24,11 @@ function notebookSessionKey(userId: string, projectId: string) {
 }
 
 function readNotebookSessionId(userId: string | undefined, projectId: string): string | undefined {
-  dropStorageKey(window.localStorage, `project-notebook-chat-session:${projectId}`)
   if (!userId) return undefined
   try { return window.localStorage.getItem(notebookSessionKey(userId, projectId)) ?? undefined } catch { return undefined }
 }
 
 function writeNotebookSessionId(userId: string | undefined, projectId: string, sessionId: string): void {
-  dropStorageKey(window.localStorage, `project-notebook-chat-session:${projectId}`)
   if (!userId) return
   try { window.localStorage.setItem(notebookSessionKey(userId, projectId), sessionId) } catch { /* ignore */ }
 }
@@ -93,8 +91,8 @@ export function NotebookChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  async function send() {
-    const message = input.trim()
+  async function send(text = input) {
+    const message = text.trim()
     if (!message || sending || loadingHistory || !provider) return
     setInput('')
     setMessages(m => [...m, { role: 'user', content: message }])
@@ -143,6 +141,7 @@ export function NotebookChatPanel({
           input={input}
           onInputChange={setInput}
           onSend={() => void send()}
+          onVoiceSend={text => void send([input.trim(), text].filter(Boolean).join('\n\n'))}
           placeholder="Ask about or update the project's notes…"
           emptyTitle="Discuss the notes"
           emptyDescription="Ask a question or ask for an update — edits are applied immediately and can be undone."

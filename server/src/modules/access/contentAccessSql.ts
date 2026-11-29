@@ -242,6 +242,11 @@ function contentScopeSql(
   userExpr: string,
 ): string {
   const conditions: string[] = [];
+  if (definition.resourceType === "artifact") {
+    // Original uploads are Project-contained, including for the uploader and selected-user grants.
+    conditions.push(`(${alias}.artifact_type <> 'project_document'
+      OR ${projectReadAccessSql(`${alias}.space_id`, `${alias}.project_id`, userExpr)})`);
+  }
   if (definition.projectColumn) {
     const projectExpr = `${alias}.${definition.projectColumn}`;
     // The share term is appended only when the resource declares one. An

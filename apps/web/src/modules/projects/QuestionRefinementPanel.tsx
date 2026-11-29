@@ -251,22 +251,30 @@ export function QuestionRefinementPanel({ projectId, thread, linkedDraftWorkflow
 
   useEffect(() => {
     if (!refining) return
-    let cancelled = false
+    const controller = new AbortController()
+    let inFlight = false
     const poll = async () => {
+      if (inFlight) return
+      inFlight = true
       try {
-        const session = await projectResearchApi.questionAssessment(projectId, thread.id)
-        if (cancelled || !session || !activeMessageRef.current) return
-        const latestUserMessage = [...session.messages].reverse().find(message => message.role === 'user')
-        if (latestUserMessage?.content !== activeMessageRef.current) return
-        setMessages(conversationMessages(session))
+        const session = await projectResearchApi.questionAssessment(projectId, thread.id, controller.signal)
+        if (controller.signal.aborted || !session || !activeMessageRef.current) return
+        for (let index = session.messages.length - 1; index >= 0; index--) {
+          const message = session.messages[index]
+          if (message.role !== 'user') continue
+          if (message.content === activeMessageRef.current) setMessages(conversationMessages(session))
+          break
+        }
       } catch {
         // The foreground request remains authoritative. Polling only exposes
         // durable progress while that request is still running.
+      } finally {
+        inFlight = false
       }
     }
     const timer = window.setInterval(() => void poll(), 500)
     return () => {
-      cancelled = true
+      controller.abort()
       window.clearInterval(timer)
     }
   }, [projectId, refining, thread.id])

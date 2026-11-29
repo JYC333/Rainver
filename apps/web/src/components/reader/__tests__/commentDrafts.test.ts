@@ -41,6 +41,24 @@ describe('comment draft expiry', () => {
     expect(commentDraftsVersion()).toBeGreaterThan(before)
   })
 
+  it('only notifies on a blank write if it clears a draft or prunes expired work', () => {
+    writeCommentDraft(scope(), 'old', 'Old draft')
+    const before = commentDraftsVersion()
+    writeCommentDraft(scope(), 'missing', '  ')
+    expect(commentDraftsVersion()).toBe(before)
+
+    vi.setSystemTime(Date.now() + COMMENT_DRAFT_MAX_AGE_MS + 1)
+    writeCommentDraft(scope(), 'missing', '  ')
+    expect(commentDraftsVersion()).toBe(before + 1)
+    expect(__commentDraftCountForTests()).toBe(0)
+
+    writeCommentDraft(scope(), 'live', 'Live draft')
+    const beforeClearing = commentDraftsVersion()
+    writeCommentDraft(scope(), 'live', '  ')
+    expect(commentDraftsVersion()).toBe(beforeClearing + 1)
+    expect(readCommentDrafts(scope())).toEqual({})
+  })
+
   it('asks before unload only while a live draft exists', () => {
     const unload = () => { const event = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented }
     expect(unload()).toBe(false)
@@ -55,16 +73,20 @@ describe('comment draft expiry', () => {
       writeCommentDraft(scope(`doc-${index}`), 'ann', `Draft ${index}`)
       vi.advanceTimersByTime(1000)
     }
-    writeCommentDraft(scope('doc-0'), 'ann', 'Touched again')
+    writeCommentDraft(scope('doc-0'), 'ann-new', 'New annotation draft')
+    vi.advanceTimersByTime(1000)
+    writeCommentDraft(scope('doc-1'), 'ann', 'Edited draft')
     vi.advanceTimersByTime(1000)
     const listener = vi.fn()
     const stop = subscribeCommentDrafts(listener)
     writeCommentDraft(scope('doc-new'), 'ann', 'One too many')
-    expect(listener).toHaveBeenCalled()
-    expect(readCommentDrafts(scope('doc-1'))).toEqual({})
-    expect(readCommentDrafts(scope('doc-0'))).toEqual({ ann: 'Touched again' })
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(readCommentDrafts(scope('doc-2'))).toEqual({})
+    expect(readCommentDrafts(scope('doc-1'))).toEqual({ ann: 'Edited draft' })
+    expect(readCommentDrafts(scope('doc-0'))).toEqual({ ann: 'Draft 0', 'ann-new': 'New annotation draft' })
     expect(readCommentDrafts(scope('doc-new'))).toEqual({ ann: 'One too many' })
-    expect(__commentDraftCountForTests()).toBe(COMMENT_DRAFT_MAX_DOCUMENTS)
+    // One surviving document contains two drafts.
+    expect(__commentDraftCountForTests()).toBe(COMMENT_DRAFT_MAX_DOCUMENTS + 1)
     stop()
   })
 })
@@ -79,6 +101,14 @@ describe('comment send ownership', () => {
     expect(finishCommentSend(claim, true)).toBe(true)
     expect(commentSending(scope(), 'ann-1')).toBe(false)
     expect(readCommentDrafts(scope())).toEqual({ 'ann-1': 'First version, edited while sending' })
+  })
+
+  it('clears only the matching annotation after a successful send', () => {
+    writeCommentDraft(scope(), 'ann-1', ' Sent text ')
+    writeCommentDraft(scope(), 'ann-2', 'Other draft')
+    const claim = beginCommentSend(scope(), 'ann-1', 'Sent text')!
+    expect(finishCommentSend(claim, true)).toBe(true)
+    expect(readCommentDrafts(scope())).toEqual({ 'ann-2': 'Other draft' })
   })
 
   it('keeps the draft for a retry when the send fails', () => {

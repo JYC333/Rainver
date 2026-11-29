@@ -1,4 +1,4 @@
-import { describe,expect,it } from "vitest";
+import { afterEach,describe,expect,it } from "vitest";
 import { sourceConnectorRegistry } from "../src/modules/sources/catalog/sourceConnectorRegistry.js";
 import { SourceBackfillExecutionService } from "../src/modules/sources/sourceBackfillExecutionService.js";
 import { backfillPageItemLimit, nextBackfillWindow } from "../src/modules/sources/sourceBackfillPageFetch.js";
@@ -6,6 +6,7 @@ import type { Queryable } from "../src/modules/routeUtils/common.js";
 import { vi } from "vitest";
 
 describe("source backfill extraction windows",()=>{
+  afterEach(() => vi.useRealTimers());
   it("adds the approved date window to arXiv scans",()=>{
     const url=sourceConnectorRegistry.get("arxiv_api").buildBackfillRequest({ endpoint_url: "https://export.arxiv.org/api/query?search_query=cat%3Acs.AI", compiled_query: { search_query: "cat:cs.AI", monitoring_field: "submittedDate" } }, { from: "2026-01-02T03:04:05.000Z", to: "2026-02-03T04:05:06.000Z", max_items: 17 }, {} ).url;
     const parsed=new URL(url);
@@ -96,33 +97,40 @@ describe("source backfill extraction windows",()=>{
     expect(parsed.searchParams.get("sortOrder")).toBe("descending");
   });
 
-  it("defers a retryable extraction failure and preserves safe diagnostics", async () => {
+  it("pauses until the earliest segment retry and preserves the first failure diagnostics", async () => {
     const query = vi.fn(async (sql: string, _params?: readonly unknown[]) => {
       if (sql.startsWith("SELECT s.id AS segment_id")) {
-        return {
-          rows: [{
-            segment_id: "segment-1",
-            extraction_job_id: "job-1",
-            window_json: {},
-            status: "failed",
-            items_created: 0,
-            items_updated: 0,
-            error_code: "503",
-            error_message: "arXiv history import failed after 2 attempts",
-            metadata_json: {
-              failure_diagnostics: {
-                provider_key: "arxiv",
-                provider_display_name: "arXiv",
-                connector_key: "arxiv_api",
-                upstream_status: 500,
-                attempts: 2,
-                retryable: true,
-                failure_kind: "upstream_http",
-              },
+        const first = {
+          segment_id: "segment-1",
+          extraction_job_id: "job-1",
+          window_json: {},
+          status: "failed",
+          items_created: 0,
+          items_updated: 0,
+          error_code: "503",
+          error_message: "arXiv history import failed after 2 attempts",
+          metadata_json: {
+            failure_diagnostics: {
+              provider_key: "arxiv",
+              provider_display_name: "arXiv",
+              connector_key: "arxiv_api",
+              upstream_status: 500,
+              attempts: 2,
+              retryable: true,
+              failure_kind: "upstream_http",
             },
-            attempt_count: 1,
-          }],
-          rowCount: 1,
+          },
+          attempt_count: 2,
+        };
+        return {
+          rows: [
+            first,
+            { ...first, segment_id: "segment-2", extraction_job_id: "job-2", attempt_count: 1,
+              metadata_json: { failure_diagnostics: { retryable: true, upstream_status: 502 } } },
+            { ...first, segment_id: "segment-3", extraction_job_id: "job-3", attempt_count: 3,
+              metadata_json: { failure_diagnostics: { retryable: true, upstream_status: 504 } } },
+          ],
+          rowCount: 3,
         };
       }
       if (sql.startsWith("SELECT id FROM source_channels")) return { rows: [{ id: "channel-1" }], rowCount: 1 };
@@ -135,6 +143,8 @@ describe("source backfill extraction windows",()=>{
       return { rows: [], rowCount: 0 };
     });
 
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-01-02T03:04:05.000Z"));
     await new SourceBackfillExecutionService({ query } as Queryable).reconcile("space-1", "plan-1");
 
     const failureWrite = query.mock.calls.find(([sql]) =>
@@ -157,10 +167,12 @@ describe("source backfill extraction windows",()=>{
         failure_kind: "upstream_http",
       },
     });
-    expect(query).toHaveBeenCalledWith(
-      expect.stringContaining("SET status='paused', next_eligible_at=$3"),
-      ["plan-1", "space-1", expect.any(String), expect.any(String)],
-    );
+    const pause = query.mock.calls.find(([sql]) => sql.includes("SET status='paused', next_eligible_at=$3"));
+    expect(pause?.[1]).toEqual(["plan-1", "space-1", "2026-01-02T03:05:05.000Z", expect.any(String)]);
+    expect(JSON.parse(String(pause?.[1]?.[3]))).toMatchObject({
+      next_retry_at: "2026-01-02T03:05:05.000Z",
+      diagnostics: { upstream_status: 500 },
+    });
   });
 
   it("starts a Project Research plan from the user's start action without a proposal", async () => {

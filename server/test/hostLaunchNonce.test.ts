@@ -101,13 +101,14 @@ describe("launch nonce routing", () => {
     registry.sendStdin("host-1", "run-1", "offline");
     registry.registerConnection("host-1", second, false, true);
     registry.sendStdin("host-1", "run-1", "after replay");
-    registry.sendStdinClose("host-1", "run-1");
+    registry.sendStdinClose("host-1", "run-1", "stale-launch");
+    registry.sendStdinClose("host-1", "run-1", launchId);
     expect(second.sent).toEqual([]);
     registry.receiveReconnectedRun("host-1", second, {type: "run_reconnect_state", run_id: "run-1", launch_id: launchId, phase: "launched"});
     expect(second.sent).toEqual([
       { type: "stdin", run_id: "run-1", value: "offline" },
       { type: "stdin", run_id: "run-1", value: "after replay" },
-      { type: "stdin_close", run_id: "run-1" },
+      { type: "stdin_close", run_id: "run-1", launch_id: launchId },
     ]);
     registry.receiveComplete("host-1", "run-1", { exit_code: 0, timed_out: false, error: null }, launchId);
     await expect(completed).resolves.toMatchObject({ exit_code: 0 });

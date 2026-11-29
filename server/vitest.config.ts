@@ -22,12 +22,14 @@ function listTestFiles(dir: string): string[] {
   });
 }
 const testFiles = listTestFiles("test");
-// Reviewed imports: Node filesystem/YAML only, or config.ts (Node builtins).
+// Reviewed runtime imports require no integration setup.
 // Unreviewed files conservatively retain integration setup.
-const pureFiles = [
+export const pureFiles = [
   "test/agentGuides.test.ts", "test/composeConfig.test.ts", "test/config.test.ts", "test/testHygiene.test.ts",
   "test/boundaries.test.ts", "test/frontendProxy.test.ts",
   "test/projectReadingQualityFixture.test.ts",
+  // Briefing excerpt rendering uses only protocol constants and pure formatting.
+  "test/informationBriefingPrompt.test.ts",
   // Imports only the type of the Sources broker route; no runtime dependency.
   // Gmail text normalization: Node Buffer/TextDecoder and the Sources stripHtml helper only.
   "test/gmailMessageText.test.ts",
@@ -36,6 +38,8 @@ const pureFiles = [
   "test/gmailSyncContract.test.ts",
   // Shell-only archive fixtures provide their own fake docker executable.
   "test/backupHardeningOps.test.ts",
+  // The frontend image hook operates on a temporary asset store.
+  "test/frontendAssetRetention.test.ts",
 ];
 const mockingFiles = testFiles.filter((file) => readFileSync(file, "utf8").includes("vi.mock("));
 

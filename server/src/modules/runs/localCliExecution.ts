@@ -1,4 +1,4 @@
-import type { CanonicalUsage } from "@rainver/protocol";
+import type { CanonicalModelUsage, CanonicalUsage, HostDaemonFrameOf } from "@rainver/protocol";
 import type { AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 
 export interface CliExecutionResult {
@@ -8,6 +8,7 @@ export interface CliExecutionResult {
   stdout: string;
   stderr: string;
   timed_out: boolean;
+  startup_failure?: HostDaemonFrameOf<"complete">["startup_failure"];
   /** Executing Host's effective CLI timezone, never the control plane's. */
   time_zone?: string;
   native_runtime_version?: string | null;
@@ -120,12 +121,15 @@ export interface CliStdioController {
     failure?: AcpRuntimeFailure;
     resume_handshake_failed?: boolean;
     resume_unanswered?: boolean;
+    retained_model_handoff_required?: true;
     text: string;
     /** One prompt's complete assistant text, with no earlier message or other Agent work. */
     single_text_reply?: boolean;
+    /** Runtime evidence for the current answer, independent of configured model selection. */
+    reply_model?: string;
     external_session_id?: string | null;
     usage?: CanonicalUsage | null;
-    model_usage?: Array<{ model: string; usage: CanonicalUsage }>;
+    model_usage?: CanonicalModelUsage[];
     subscription_quota?: {
       status: string;
       rate_limit_type: string;

@@ -31,17 +31,18 @@ export function ImportedSessionTranscript({ records, pickable, picked, onPickedC
   onPickedChange: (recordId: string, next: boolean) => void
 }) {
   const { t } = useAppTranslation()
+  const pickedIds = new Set(picked)
   const row = (record: ImportedSessionRecord) => <RecordRow
     key={record.id}
     record={record}
     pickable={pickable}
-    picked={picked.includes(record.id)}
+    picked={pickedIds.has(record.id)}
     onPickedChange={next => onPickedChange(record.id, next)}
   />
   return <div className="space-y-2">
     {transcriptEntries(records).map(entry => {
       if (entry.kind === 'message') return row(entry.record)
-      const selected = entry.records.filter(record => picked.includes(record.id)).length
+      const selected = entry.records.filter(record => pickedIds.has(record.id)).length
       return <Collapsible key={entry.records[0]!.id} className="min-w-0" data-testid="imported-activity">
         <CollapsibleTrigger asChild>
           <Button variant="ghost" size="sm" className="group h-auto max-w-full justify-start whitespace-normal py-2 text-left">

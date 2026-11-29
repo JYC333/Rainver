@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import {mkdir} from 'node:fs/promises'
 import {after,before,test} from 'node:test'
 import {chromium} from 'playwright-core'
-import {preview} from 'vite'
+import {createServer,preview} from 'vite'
 let server,browser,baseUrl
 const config={objective:'Agent 的可靠性与长期记忆',include:['reliability'],exclude:['advertising'],source_channel_id:'source-monitor',from:'2026-09-24T00:00:00Z',to:'2026-10-24T00:00:00Z',total_candidates:30,batch:{candidates:30,pages:3,source_requests:6,model_runs:6},daily:{candidates:20,pages:2,source_requests:4,model_runs:4},recommendation_count:5,language:'English',timezone:'UTC',evidence_depth:'abstract',agent_id:'agent-monitor'}
 const version={id:'version-monitor',version:1,config,config_hash:'a'.repeat(64),proposal_id:null,backfill_plan_id:'plan-monitor',rule_id:'rule-monitor'}
@@ -81,4 +81,132 @@ test('Project monitoring keeps linked-source settings, candidates and private fe
   console.error(page.url(), (await page.locator('body').innerText()).slice(0, 1800))
   throw error
  } finally { await page.close() }
+})
+
+// ResearchSetupDialog is not mounted by any route of the built app (the
+// production bundle tree-shakes it), so this test serves the real dialog
+// module from a Vite dev server with the same config. Only the auth hook and
+// the space-aware link it imports are stubbed, as in its unit test.
+const setupHarness = {
+ name: 'research-setup-harness',
+ enforce: 'pre',
+ resolveId(source, importer) {
+  if (source === 'virtual:research-setup-harness') return '\0research-setup-harness'
+  if (importer?.endsWith('/modules/projects/ResearchSetupDialog.tsx') && source === '../../contexts/AuthContext') return '\0research-setup-auth'
+  if (importer?.endsWith('/modules/projects/ResearchSetupDialog.tsx') && source === '../../core/spaceNav') return '\0research-setup-link'
+ },
+ load(id) {
+  if (id === '\0research-setup-auth') return "export const useAuth = () => ({ currentUser: { id: 'user-setup' } })"
+  if (id === '\0research-setup-link') return "import { createElement } from 'react'\nexport const SpaceLink = ({ to, ...props }) => createElement('a', { href: to, ...props })"
+  if (id !== '\0research-setup-harness') return
+  return `import { createElement as h, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import '/src/index.css'
+import '/src/i18n'
+import { ResearchSetupDialog } from '/src/modules/projects/ResearchSetupDialog.tsx'
+const draft = { research_question: 'How should agent memory be evaluated?', research_context_version_id: 'context-setup', query_strategy_id: 'strategy-setup', history_mode: 'bounded_range', from: '', to: '', max_items: '50', monitoring_field: 'submittedDate', report_depth: 'quick', question_refine_skipped: false, execution: { model_provider_id: '', model_name: '' } }
+window.__setupOpenChanges = []
+function Harness() {
+ const [open, setOpen] = useState(true)
+ return h('main', null, h('p', null, open ? 'Setup harness: open' : 'Setup harness: closed'), h(ResearchSetupDialog, { projectId: 'project-setup', workflowId: 'workflow-setup', threadId: 'thread-setup', open, draft, busyAction: null, modelProviders: [], providerVendors: [], canAct: true, onOpenChange: next => { window.__setupOpenChanges.push(next); setOpen(next) }, onSave: async () => true, onStart: async () => true }))
+}
+createRoot(document.getElementById('root')).render(h(Harness))`
+ },
+ configureServer(devServer) {
+  devServer.middlewares.use(async (request, response, next) => {
+   if (!request.url?.startsWith('/__research-setup')) return next()
+   const html = await devServer.transformIndexHtml(request.url, '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div id="root"></div><script type="module" src="/@id/__x00__research-setup-harness"></script></body></html>')
+   response.setHeader('Content-Type', 'text/html')
+   response.end(html)
+  })
+ },
+}
+
+test('Shared DatePicker stays operable inside the modal ResearchSetupDialog', async () => {
+ const devServer = await createServer({ mode: 'development', logLevel: 'warn', plugins: [setupHarness], server: { host: '127.0.0.1', hmr: false }, optimizeDeps: { entries: ['src/modules/projects/ResearchSetupDialog.tsx'] } })
+ await devServer.listen()
+ const devUrl = `http://127.0.0.1:${devServer.httpServer.address().port}`
+ try {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 1280, height: 560 }, { width: 390, height: 700 }]) {
+   const page = await browser.newPage({ viewport, serviceWorkers: 'block' })
+   const errors = []
+   const writes = []
+   page.on('pageerror', error => errors.push(error.message))
+   try {
+    await page.route('**/api/v1/**', async route => {
+     const request = route.request()
+     const path = new URL(request.url()).pathname.replace('/api/v1', '')
+     if (request.method() !== 'GET') {
+      writes.push(path)
+      return route.fulfill({ json: { id: 'workflow-setup', state_json: {} } })
+     }
+     if (path === '/sources/custom-source-credentials') return route.fulfill({ json: [] })
+     return route.fulfill({ status: 404, json: { detail: 'Not part of the setup fixture' } })
+    })
+    await page.goto(`${devUrl}/__research-setup`)
+    const setup = page.getByRole('dialog', { name: 'Set up initial material intake', exact: true })
+    await setup.waitFor()
+    await setup.getByRole('navigation', { name: 'Setup steps' }).getByRole('button', { name: /Initial import/ }).click()
+    const trigger = setup.getByRole('button', { name: 'History from', exact: true })
+    const calendar = setup.getByRole('dialog', { name: 'History from', exact: true })
+    const isFocused = locator => locator.evaluate(element => element === document.activeElement)
+    const calendarCloses = () => calendar.waitFor({ state: 'detached', timeout: 3000 }).then(() => true, () => false)
+    const focusInsideSetup = () => setup.evaluate(element => element.contains(document.activeElement) && document.activeElement !== document.body)
+    const placeholder = await trigger.innerText()
+    assert.equal(placeholder.trim(), 'Choose a date')
+
+    // Pointer: open, change month, pick a day. The calendar lives inside the
+    // setup dialog, so the click neither dismisses it nor loses focus.
+    await trigger.click()
+    await calendar.waitFor()
+    assert.equal(await page.getByRole('dialog', { name: 'History from', exact: true }).count(), 1)
+    assert.ok(await calendar.evaluate((element, root) => element.parentElement.closest('[role="dialog"]') === root, await setup.elementHandle()), 'calendar is nested in the setup dialog content')
+    assert.ok(await focusInsideSetup(), 'opening the calendar moves focus into it')
+    await calendar.getByRole('button', { name: 'Next month', exact: true }).click()
+    const day = calendar.locator('[data-date$="-15"]')
+    const picked = await day.getAttribute('data-date')
+    await day.click()
+    assert.ok(await calendarCloses(), `${viewport.width}x${viewport.height}: selecting ${picked} closes the calendar`)
+    const expected = await page.evaluate(value => { const [year, month, date] = value.split('-').map(Number); return new Intl.DateTimeFormat('en', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(year, month - 1, date)) }, picked)
+    assert.equal((await trigger.innerText()).trim(), expected, `${viewport.width}x${viewport.height}: picked ${picked}`)
+    assert.ok(await isFocused(trigger), 'selecting a day returns focus to the trigger')
+    assert.ok(await setup.isVisible(), 'a pointer click inside the calendar keeps the setup dialog open')
+    assert.deepEqual(await page.evaluate(() => window.__setupOpenChanges), [])
+
+    // Keyboard: Tab stays inside the modal, Escape closes only the calendar.
+    await trigger.click()
+    await calendar.waitFor()
+    await page.keyboard.press('Tab')
+    assert.ok(await focusInsideSetup(), 'Tab from the open calendar stays in the setup dialog focus trap')
+    await page.keyboard.press('Escape')
+    assert.deepEqual(await page.evaluate(() => window.__setupOpenChanges), [], 'Escape is consumed by the calendar, not the setup dialog')
+    assert.ok(await calendarCloses(), 'Escape closes the calendar')
+    assert.ok(await isFocused(trigger), 'Escape returns focus to the trigger')
+    assert.ok(await setup.isVisible(), 'the setup dialog stays open after Escape')
+
+    // Tab leaving the whole control closes the calendar and keeps the new focus.
+    await trigger.click()
+    await calendar.waitFor()
+    const control = await trigger.evaluateHandle(element => element.parentElement)
+    let left = false
+    for (let step = 0; step < 60 && !left; step++) {
+     await page.keyboard.press('Tab')
+     left = await control.evaluate(root => !root.contains(document.activeElement))
+    }
+    assert.ok(left, 'Tab reaches a field after the date control')
+    assert.ok(await calendarCloses(), 'Tab out of the control closes the calendar')
+    const after = await page.evaluate(() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.trim().slice(0, 40) }))
+    assert.ok(await focusInsideSetup(), `focus stays on the next setup field ${JSON.stringify(after)}`)
+    assert.ok(!(await isFocused(trigger)), 'closing on Tab does not pull focus back to the trigger')
+    await page.waitForTimeout(100)
+    assert.ok(await control.evaluate(root => !root.contains(document.activeElement)) && await focusInsideSetup(), `focus is kept ${JSON.stringify(after)}`)
+    assert.ok(await setup.isVisible(), 'Tab away keeps the setup dialog open')
+    assert.deepEqual(writes, [], 'date picking does not save the setup')
+    assert.deepEqual(errors, [])
+   } catch (error) {
+    console.error(`${viewport.width}x${viewport.height}`, await page.evaluate(() => ({ changes: window.__setupOpenChanges, active: document.activeElement?.outerHTML.slice(0, 200), calendarOpen: Boolean(document.querySelector('[role="dialog"][aria-label="History from"]')) })).catch(() => null))
+    throw error
+   } finally { await page.close() }
+  }
+ } finally { await devServer.close() }
 })

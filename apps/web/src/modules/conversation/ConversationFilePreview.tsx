@@ -55,11 +55,11 @@ export function ConversationFilePreview({ runId, children }: { runId: string; ch
   return <MarkdownFileContext.Provider value={open}>
     {children}
     <Dialog open={path !== null && (preview !== null || error)} onOpenChange={value => { if (!value) { request.current?.abort(); setPath(null); setPreview(null); setError(false) } }}>
-      <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] w-[95vw] max-w-5xl flex-col overflow-hidden">
-        <DialogTitle className="truncate pr-6">{preview?.name ?? t('file_preview.title')}</DialogTitle>
+      <DialogContent aria-describedby={undefined} className="flex max-h-[90dvh] w-[95vw] max-w-5xl flex-col gap-3 overflow-hidden">
+        <DialogTitle className="shrink-0 truncate pr-6" title={preview?.name}>{preview?.name ?? t('file_preview.title')}</DialogTitle>
         {error ? <div role="alert" className="space-y-3"><p>{t('file_preview.unavailable')}</p><Button variant="outline" onClick={() => path && open(path)}>{t('file_preview.retry')}</Button></div>
           : preview?.kind === 'image' && imageUrl ? <img src={imageUrl} alt={preview.name} className="min-h-0 max-h-[75dvh] max-w-full object-contain" onError={() => setError(true)} />
-          : preview?.kind === 'text' ? <pre className="overflow-auto whitespace-pre-wrap break-words text-sm">{preview.content}</pre>
+          : preview?.kind === 'text' ? <pre className="min-h-0 overflow-auto whitespace-pre-wrap break-words text-sm">{preview.content}</pre>
           : preview?.kind === 'expired' ? <p role="status" className="text-sm text-muted-foreground">{t('file_preview.expired', { date: preview.expired_at ? t('file_preview.expired_date', { date: formatDate(preview.expired_at) }) : '' })}</p>
           : <p role="status">{t('file_preview.loading')}</p>}
       </DialogContent>

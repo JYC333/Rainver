@@ -49,6 +49,31 @@ describe("request id on server-owned routes", () => {
   });
 });
 
+describe("browser account admission", () => {
+  it("serves public login configuration during sign-out while refusing stale account requests", async () => {
+    app = buildServer(loadConfig({}), { logger: false });
+    const publicConfig = await app.inject({ method: "GET", url: "/api/v1/auth/config" });
+    expect(publicConfig.statusCode).toBe(200);
+
+    const headers = { "x-rainver-account": "old-session" };
+    const afterCookieClear = await app.inject({ method: "GET", url: "/api/v1/auth/config", headers });
+    expect(afterCookieClear.statusCode).toBe(200);
+    expect(afterCookieClear.json()).toEqual(publicConfig.json());
+    expect(afterCookieClear.headers["x-rainver-account-switched"]).toBeUndefined();
+
+    const oldIdentity = await app.inject({ method: "GET", url: "/api/v1/me", headers });
+    expect(oldIdentity.statusCode).toBe(409);
+    const staleWrite = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/browser-accounts/switch",
+      headers: { ...headers, cookie: "rainver.active_account=new-session" },
+      payload: { user_id: "another-user" },
+    });
+    expect(staleWrite.statusCode).toBe(409);
+    expect(staleWrite.json().code).toBe("account_switched");
+  });
+});
+
 describe("error envelope for server-owned routes", () => {
   function buildAppWithThrowingRoute(message: string, statusCode?: number) {
     // A static route beats the /api/v1/* wildcard, so this simulates a server-owned

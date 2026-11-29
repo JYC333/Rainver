@@ -64,6 +64,18 @@ function loadPiCatalog(): Promise<PiCatalogModule> {
   return catalogModulePromise;
 }
 
+export async function freeOpenCodeModelIds(values: string[]): Promise<string[]> {
+  const { OPENCODE_MODELS } = await import("@earendil-works/pi-ai/providers/opencode.models");
+  return values.filter(value => {
+    if (!value.startsWith("opencode/")) return false;
+    const id = value.slice("opencode/".length);
+    const model = Object.values(OPENCODE_MODELS).find(entry => entry.id === id);
+    return model?.input.includes("text") === true
+      && model.cost.input === 0 && model.cost.output === 0
+      && model.cost.cacheRead === 0 && model.cost.cacheWrite === 0;
+  });
+}
+
 async function loadApi(protocol: string): Promise<ProviderStreams> {
   if (protocol === "anthropic_messages") {
     const { anthropicMessagesApi } = await import("@earendil-works/pi-ai/api/anthropic-messages.lazy");

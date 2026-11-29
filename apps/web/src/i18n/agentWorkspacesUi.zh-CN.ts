@@ -89,6 +89,7 @@ export const agentWorkspacesUiZhCN: typeof agentWorkspacesUiEn = {
       pending_title_more_one: '本对话有 {{count}}+ 项未完成的工作区改动',
       pending_title_more_other: '本对话有 {{count}}+ 项未完成的工作区改动',
       pending_read_failed: '无法检查本对话是否有未完成的工作区改动。',
+      cleanup_attention: '工作区清理需要处理',
       status: {
         attention: '需要你决定',
         integrating: '合入中…',

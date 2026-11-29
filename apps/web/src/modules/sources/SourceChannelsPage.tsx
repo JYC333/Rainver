@@ -1,7 +1,7 @@
 import {SourceDispatchNotice} from './SourceDispatchNotice'
 import {readingGoalPath} from './sourceGoalNavigation'
 import { SpaceLink as ReadingLink } from '../../core/spaceNav'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { BookOpen, Globe2, KeyRound, Pause, Play, Plus, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
@@ -12,6 +12,7 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import {useSpaceNavigate} from '../../core/spaceNav'
 import { sourceQueryText } from './sourceQueryText'
@@ -100,42 +101,64 @@ function ScopedSourceChannels() {
   const [followed, setFollowed] = useState<FollowedSourceChannel[]>([])
   const [providerFilter, setProviderFilter] = useState('')
   const [search, setSearch] = useState('')
-  const [busyMonitorId, setBusyMonitorId] = useState<string | null>(null)
+  const pendingActions = useRef(new Set<string>())
+  const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(() => new Set())
   const [loading, setLoading] = useState(true)
   const [followedError, setFollowedError] = useState<string | null>(null)
   const { t } = useAppTranslation()
 
+  const loadVersion = useRef(0)
+  const mounted = useRef(false)
+  const accessVersion = useRef(0)
+  const clearLists = useCallback(() => {
+    accessVersion.current++
+    setChannels([])
+    setRecommendations([])
+    setFollowed([])
+  }, [])
   const load = useCallback(async () => {
-    if (!activeSpaceId) return
+    if (!mounted.current || !activeSpaceId) return
+    const version = ++loadVersion.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === loadVersion.current && epoch === sessionEpoch()
+    let refused = false
     setLoading(true)
     // The followed list is its own request: if it fails, the rest of the page
     // still shows, with a note where the list would be.
     setFollowedError(null)
     void sourcesApi.followed()
-      .then(setFollowed)
-      .catch(error => setFollowedError(errMsg(error)))
+      .then(rows => { if (isCurrent() && !refused) setFollowed(rows) })
+      .catch(error => { if (isCurrent() && !refused) setFollowedError(errMsg(error)) })
     try {
       const [providerRows, channelRows, recommendationRows] = await Promise.all([
         sourcesApi.providers(),
         sourcesApi.channels(),
         sourcesApi.recommendations(),
       ])
+      if (!isCurrent()) return
       setProviders(providerRows)
       setChannels(channelRows)
       setRecommendations(recommendationRows)
     } catch (error) {
+      if (!isCurrent()) return
       if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) {
-        setChannels([])
-        setRecommendations([])
-        setFollowed([])
+        refused = true
+        clearLists()
       }
       toast.error(errMsg(error))
     } finally {
-      setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
-  }, [activeSpaceId])
+  }, [activeSpaceId, clearLists])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      loadVersion.current++
+    }
+  }, [load])
 
   const sourceGroups = useMemo(() => groupSources(channels), [channels])
   const visibleSources = useMemo(() => {
@@ -148,84 +171,71 @@ function ScopedSourceChannels() {
     })
   }, [providerFilter, search, sourceGroups])
 
-  async function scan(monitor: SourceChannel) {
-    setBusyMonitorId(monitor.id)
+  async function runAction(id: string, run: (isCurrent: () => boolean) => Promise<void>) {
+    if (pendingActions.current.has(id)) return
+    const epoch = sessionEpoch()
+    const access = accessVersion.current
+    const inScope = () => mounted.current && epoch === sessionEpoch()
+    const isCurrent = () => inScope() && access === accessVersion.current
+    pendingActions.current.add(id)
+    setBusyActions(new Set(pendingActions.current))
     try {
+      let needsRecheck = false
+      await run(() => {
+        const current = isCurrent()
+        needsRecheck = !current && inScope()
+        return current
+      })
+      if (needsRecheck && inScope()) await load()
+    } catch (error) {
+      if (!isCurrent()) return
+      toast.error(errMsg(error))
+      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
+        clearLists()
+        await load()
+      }
+    } finally {
+      pendingActions.current.delete(id)
+      if (inScope()) setBusyActions(new Set(pendingActions.current))
+    }
+  }
+
+  function scan(monitor: SourceChannel) {
+    return runAction(monitor.id, async isCurrent => {
       const job = await sourcesApi.scanChannel(monitor.id)
-      const dispatch=await sourcesApi.runJob(job.id)
-      toast.success(t(dispatch.status==='pending'?'sources_ui.dispatch.queued':'sources_ui.dispatch.ended'))
+      const dispatch = await sourcesApi.runJob(job.id)
+      if (!isCurrent()) return
+      toast.success(t(dispatch.status === 'pending' ? 'sources_ui.dispatch.queued' : 'sources_ui.dispatch.ended'))
       await load()
-    } catch (error) {
-      toast.error(errMsg(error))
-      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
-        setChannels([])
-        setRecommendations([])
-        setFollowed([])
-        await load()
-      }
-    } finally {
-      setBusyMonitorId(null)
-    }
+    })
   }
 
-  async function toggle(monitor: SourceChannel) {
-    setBusyMonitorId(monitor.id)
-    try {
+  function toggle(monitor: SourceChannel) {
+    return runAction(monitor.id, async isCurrent => {
       await sourcesApi.updateChannel(monitor.id, { status: monitor.status === 'active' ? 'paused' : 'active' })
-      await load()
-    } catch (error) {
-      toast.error(errMsg(error))
-      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
-        setChannels([])
-        setRecommendations([])
-        setFollowed([])
-        await load()
-      }
-    } finally {
-      setBusyMonitorId(null)
-    }
+      if (isCurrent()) await load()
+    })
   }
 
-  async function setFollowing(channel: FollowedSourceChannel, status: 'subscribed' | 'muted') {
-    setBusyMonitorId(channel.id)
-    try {
+  function setFollowing(channel: FollowedSourceChannel, status: 'subscribed' | 'muted') {
+    return runAction(channel.id, async isCurrent => {
       await sourcesApi.setChannelSubscription(channel.id, status)
+      if (!isCurrent()) return
       setFollowed(current => current.map(item => item.id === channel.id ? { ...item, subscription_status: status } : item))
       toast.success(status === 'muted' ? t('sources_ui.followed.left_toast') : t('sources_ui.followed.rejoined_toast'))
-    } catch (error) {
-      toast.error(errMsg(error))
-      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
-        setChannels([])
-        setRecommendations([])
-        setFollowed([])
-        await load()
-      }
-    } finally {
-      setBusyMonitorId(null)
-    }
+    })
   }
 
-  async function decideRecommendation(recommendation: SourceRecommendation, decision: 'subscribed' | 'dismissed' | 'muted') {
-    setBusyMonitorId(recommendation.id)
-    try {
+  function decideRecommendation(recommendation: SourceRecommendation, decision: 'subscribed' | 'dismissed' | 'muted') {
+    return runAction(recommendation.id, async isCurrent => {
       await sourcesApi.decideRecommendation(recommendation.id, decision)
+      if (!isCurrent()) return
       setRecommendations(current => current.filter(item => item.id !== recommendation.id))
-      // A followed recommendation is one of the sources this person follows now.
       if (decision === 'subscribed') {
         setFollowed(current => [{ ...recommendation, subscription_status: 'subscribed' as const }, ...current.filter(item => item.id !== recommendation.id)])
       }
       toast.success(decision === 'subscribed' ? 'Source followed' : decision === 'muted' ? 'Source recommendation muted' : 'Recommendation dismissed')
-    } catch (error) {
-      toast.error(errMsg(error))
-      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
-        setChannels([])
-        setRecommendations([])
-        setFollowed([])
-        await load()
-      }
-    } finally {
-      setBusyMonitorId(null)
-    }
+    })
   }
 
   if (!activeSpaceId) return <div className="p-6"><EmptyState title="No space selected" description="Select an operational space to manage sources." /></div>
@@ -258,7 +268,7 @@ function ScopedSourceChannels() {
           </div>
           <div className="space-y-2">
             {followed.map(channel => {
-              const busy = busyMonitorId === channel.id
+              const busy = busyActions.has(channel.id)
               const following = channel.subscription_status === 'subscribed'
               return (
                 <div key={channel.id} className="flex flex-col gap-3 rounded-md border bg-card p-3 md:flex-row md:items-center md:justify-between">
@@ -287,7 +297,7 @@ function ScopedSourceChannels() {
           </div>
           <div className="space-y-2">
             {recommendations.map(recommendation => {
-              const busy = busyMonitorId === recommendation.id
+              const busy = busyActions.has(recommendation.id)
               return (
                 <div key={recommendation.id} className="flex flex-col gap-3 rounded-md border bg-card p-3 md:flex-row md:items-center md:justify-between">
                   <div>
@@ -339,7 +349,7 @@ function ScopedSourceChannels() {
 
               <div className="divide-y rounded-md border border-border">
                 {source.monitors.map(monitor => {
-                  const busy = busyMonitorId === monitor.id
+                  const busy = busyActions.has(monitor.id)
                   return (
                     <div key={monitor.id} className="flex flex-col gap-3 p-3 lg:flex-row lg:items-center lg:justify-between">
                       <div className="min-w-0">

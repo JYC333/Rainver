@@ -40,6 +40,11 @@ authorize restyling unrelated pages.
   Runtime measurements, editor positioning and progress values are legitimate
   dynamic styles, not a way to bypass shared control appearance.
 
+For fine pointers, shared horizontal and vertical scrollbars use thin thumbs
+that expand on hover or drag where supported. The track size stays fixed so
+content does not shift. Browsers without thumb styling use native thin
+scrollbars.
+
 ## 2. Shared controls are the default
 
 | Purpose | Canonical component | Rule |
@@ -49,6 +54,7 @@ authorize restyling unrelated pages.
 | Dropdown | `components/ui/select.tsx` | Use `options`, `value`, `onChange`, accessible label and disabled state; no bare `<select>`. Keyboard: Enter/Space/arrow opens on the selected option, arrows/Home/End move (disabled skipped), Enter chooses and returns to the trigger, Escape closes only the menu (also in a dialog), Tab leaves from the trigger's place in the page |
 | Single/multiline entry | shared `Input` / `Textarea` | Retain token surfaces, border, focus and disabled behaviour |
 | Card/dialog/tabs | shared `Card`, dialog and tabs | Keep shared surface, selection, focus and keyboard conventions |
+| Date entry | `components/ui/date-picker.tsx` | ISO `YYYY-MM-DD` value with an accessible label. By default the calendar renders inline beside its trigger, so a modal Dialog keeps it inside its focus trap and pointer scope. Outside modals, a trigger in a clipping list or narrow column passes `portal` for the shared Radix popover (collision-aware, scrolls within the available height); never pass it inside a modal Dialog. Inline, Escape closes only the calendar (before a Dialog's capture-phase handler), Tab out of the whole control closes it and leaves focus on the new field, and a surrounding `<label>` cannot reopen it after a selection. Arrows move dates across months; Escape and selection return focus to the trigger |
 | Interactive floating detail | `components/ui/popover.tsx` | Use the theme-token Radix surface for source/context cards; keep collision handling and dismissal with Radix. Tooltips remain for noninteractive hints |
 
 Plain underlined links remain suitable inside prose, citations and back navigation.

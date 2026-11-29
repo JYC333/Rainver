@@ -14,6 +14,13 @@ const definition={
  execution_constraints:z.unknown().optional(),
 };
 export const AgentReceiptSchema=z.object({id,space_id:id,agent_id:id}).strict();
+/**
+ * A definition write's receipt names the version its own transaction created.
+ * Optional only so a receipt stored before receipts named it still replays
+ * under its idempotency key; every new transaction must name it (the domain
+ * handler refuses to commit a definition write without a current version).
+ */
+export const AgentDefinitionReceiptSchema=AgentReceiptSchema.extend({created_version_id:id.optional()}).strict();
 export const AgentRuntimeProfileReceiptSchema=z.object({id,space_id:id,agent_id:id,profile_id:id}).strict();
 const runCreate={
  mode:z.string().nullable().optional(),run_type:z.string().nullable().optional(),session_id:id.nullable().optional(),
@@ -21,12 +28,19 @@ const runCreate={
  instruction:z.string().nullable().optional(),scheduled_at:z.string().nullable().optional(),parent_run_id:id.nullable().optional(),
  runtime_profile_id:id.nullable().optional(),capability_id:z.string().nullable().optional(),capabilities_json:z.array(z.unknown()).nullable().optional(),
 };
+export const AgentSystemResourcesSchema=z.object({
+ skills:z.array(z.string().trim().min(1).max(128)).max(4),
+ data_packs:z.array(z.string().trim().min(1).max(64)).max(8),
+}).strict();
+export type AgentSystemResources=z.infer<typeof AgentSystemResourcesSchema>;
+
 export const AGENT_OPERATION_SCHEMAS={
  'agent.create':{input:z.object({project_id:id.nullable().optional(),name:z.string(),role_instruction:text,capabilities_json:z.array(z.unknown()).nullable().optional(),tool_permissions_json:record,...definition}).strict(),output:AgentReceiptSchema},
  'agent.role.instantiate':{input:z.object({role_id:z.string().trim().min(1).max(128),role_version_id:z.string().nullable().optional(),project_id:id.nullable().optional(),name:z.string().nullable().optional(),...definition}).strict(),output:AgentReceiptSchema},
- 'agent.update':{input:z.object({...agent,name:z.string().optional(),role_instruction:text,status:z.string().optional(),...definition}).strict(),output:AgentReceiptSchema},
- 'agent.config.update':{input:z.object({...agent,name:z.string().nullable().optional(),...definition}).strict(),output:AgentReceiptSchema},
- 'agent.version.restore':{input:z.object({...agent,version_id:id}).strict(),output:AgentReceiptSchema.extend({version_id:id}).strict()},
+ 'agent.update':{input:z.object({...agent,name:z.string().optional(),role_instruction:text,status:z.string().optional(),...definition}).strict(),output:AgentReceiptSchema.extend({created_version_id:id.optional()}).strict()},
+ /** `expected_current_version_id`: the version this edit was built on, checked on the locked Agent row (409 when it moved). */
+ 'agent.config.update':{input:z.object({...agent,name:z.string().nullable().optional(),expected_current_version_id:id.optional(),system_resources:AgentSystemResourcesSchema.optional(),...definition}).strict(),output:AgentDefinitionReceiptSchema},
+ 'agent.version.restore':{input:z.object({...agent,version_id:id}).strict(),output:AgentDefinitionReceiptSchema.extend({version_id:id}).strict()},
  'agent.runtime_default.set':{input:SpaceAgentRuntimeDefaultWriteSchema,output:z.object({id,space_id:id}).strict()},
  'agent.assistant_settings.update':{input:z.object({project_id:id.nullable().optional(),response_style:z.string().nullable().optional(),verbosity:z.string().nullable().optional(),default_context_toggles_json:z.record(z.unknown()).nullable().optional(),default_project_id:id.nullable().optional(),proposal_style:z.string().nullable().optional(),model_preferences_json:z.record(z.unknown()).nullable().optional()}).strict(),output:z.object({id,space_id:id,project_id:id.nullable()}).strict()},
  'agent.runtime_profile.create':{input:AgentRuntimeProfileCreateBodySchema.extend(agent).strict(),output:AgentRuntimeProfileReceiptSchema},

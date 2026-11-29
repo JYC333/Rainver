@@ -1,3 +1,4 @@
+import { RevokedResumeResourceError } from "../runtimeContext/resumedResources.js";
 import {admitDelegatedExecutionWorkspace} from '../projectFolders/workspaceAdmission.js';
 import {checkpointWorkspaceRun} from "../hosts/workspaceCheckpoints.js";
 import {ExecutionWorkspaceRefSchema} from "@rainver/protocol";
@@ -1747,7 +1748,7 @@ export class RunOrchestrationService {
     space_id: string;
     requested_by_user_id?: string | null;
     reason?: string | null;
-  }): Promise<RunJobResult> {
+  }, recoverConfirmedStop?: (launchId: string) => Promise<void>): Promise<RunJobResult> {
     const requestedAt = new Date().toISOString();
     const run = await this.repository.getRun(input.space_id, input.run_id);
     if (!run) {
@@ -1819,6 +1820,7 @@ export class RunOrchestrationService {
     const {
       process_terminated: processTerminated,
       confirmed_exit: confirmedExit,
+      confirmed_host_launch_id: confirmedHostLaunchId,
       force_kill_escalated: forceKillEscalated,
       attempt_number: stoppedAttemptNumber,
     } = await this.executionControl.stop(run);
@@ -1856,6 +1858,10 @@ export class RunOrchestrationService {
     });
     if (!updated) {
       const current = await this.repository.getRun(input.space_id, run.id);
+      if (current?.status === "cancelling") {
+        if (confirmedHostLaunchId) await recoverConfirmedStop?.(confirmedHostLaunchId);
+        return { run_id: run.id, status: "cancelling" };
+      }
       return {
         run_id: run.id,
         status: protocolRunStatus(current?.status ?? run.status),
@@ -2404,6 +2410,11 @@ export class RunOrchestrationService {
       );
     } catch (error) {
       await this.cleanupRuntimeContext(prepared, run);
+      // The delivery transaction has rolled back. Retire only the rejected session so
+      // the next turn uses the ordinary fresh-session path, even if the pointer moved.
+      if (error instanceof RevokedResumeResourceError && this.config.databaseUrl) {
+        await error.retireSession(getDbPool(this.config.databaseUrl));
+      }
       throw toRunPreparationError(error, "runtime_context_delivery_failed");
     }
   }
@@ -2817,7 +2828,6 @@ export class RunOrchestrationService {
     if (
       !this.usageRecorder
       || adapterResult.adapter_kind !== "local_cli"
-      || !adapterResult.usage
     ) {
       return;
     }
@@ -3223,12 +3233,12 @@ function outputJsonWithRuntimeUsage(
   adapterResult: RunAdapterResultEnvelope,
 ): Record<string, unknown> {
   const output = recordValue(adapterResult.output_json);
-  if (adapterResult.adapter_kind !== "local_cli" || !adapterResult.usage) return output;
+  if (adapterResult.adapter_kind !== "local_cli" || (!adapterResult.usage && !adapterResult.model_usage?.length)) return output;
   const metadata = recordValue(adapterResult.metadata_json);
   output.runtime_usage = {
     runtime_key: adapterResult.runtime_key,
     external_session_id: stringConfigValue(metadata.external_session_id),
-    usage: adapterResult.usage,
+    usage: adapterResult.usage ?? null,
     model_usage: adapterResult.model_usage ?? [],
   };
   return output;

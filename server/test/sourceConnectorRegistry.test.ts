@@ -35,3 +35,9 @@ describe("central arXiv provider compilation", () => {
     expect(compiled.query).toMatchObject({ search_query: 'cat:cs.AI AND abs:"agent memory"' });
   });
 });
+
+it("retains whole characters in a web page scan excerpt", () => {
+  const prefix = "x".repeat(2047);
+  const [item] = sourceConnectorRegistry.get("web_page").parseResponse(`<p>${prefix}😀</p>`);
+  expect(item?.excerpt).toBe(prefix);
+});

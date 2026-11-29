@@ -46,9 +46,10 @@ export const MAIL_FACT_CONFLICTS = ['application_archived', 'revision_conflict',
 
 /** Statuses after which the application needs no more preparation. */
 export const CLOSED_STATUSES: readonly ApplicationStatus[] = ['rejected', 'accepted', 'declined', 'withdrawn'];
+export const IN_PROGRESS_STATUSES = APPLICATION_STATUSES.filter(status => !CLOSED_STATUSES.includes(status));
 
 export const DEADLINE_KINDS = ['application', 'funding', 'references', 'supervisor_contact', 'interview', 'decision', 'other'] as const;
-export const MATERIAL_KINDS = ['cv', 'statement', 'research_proposal', 'transcript', 'reference', 'writing_sample', 'language_test', 'portfolio', 'other'] as const;
+export const MATERIAL_KINDS = ['cv', 'statement', 'research_proposal', 'transcript', 'reference', 'writing_sample', 'language_test', 'portfolio', 'outreach_email', 'other'] as const;
 export const MATERIAL_STATUSES = ['todo', 'drafting', 'ready', 'submitted', 'waived'] as const;
 /** A material item counts as done when nothing more is needed for it. */
 export const MATERIAL_DONE: readonly string[] = ['ready', 'submitted', 'waived'];

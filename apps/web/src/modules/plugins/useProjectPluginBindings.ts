@@ -34,18 +34,22 @@ export function useProjectPluginBindings(projectId: string | null) {
   const {userId, activeSpaceId, preferredSpaceId} = useSpace()
   const spaceId = activeSpaceId ?? preferredSpaceId ?? ''
   const scope = `${userId}:${spaceId}:${projectId}`
-  const sequence = useRef(0)
+  const activeRead = useRef<AbortController | null>(null)
   const [state, setState] = useState<{scope: string; data: ProjectPluginBindings | null; failed: boolean}>({scope: '', data: null, failed: false})
   const refresh = useCallback(() => {
     if (!projectId || !spaceId) return
-    const call = ++sequence.current, epoch = sessionEpoch()
-    queryOperation('official_plugin.project_binding.list', {project_id: projectId}, {spaceId})
+    activeRead.current?.abort()
+    const controller = new AbortController()
+    activeRead.current = controller
+    const {signal} = controller
+    const epoch = sessionEpoch()
+    queryOperation('official_plugin.project_binding.list', {project_id: projectId}, {spaceId, signal})
       .then(result => {
-        if (call !== sequence.current || epoch !== sessionEpoch()) return
+        if (signal.aborted || epoch !== sessionEpoch()) return
         setState({scope, data: 'status' in result && result.status === 'succeeded' ? result.data : null, failed: !('status' in result && result.status === 'succeeded')})
       })
       .catch(() => {
-        if (call !== sequence.current || epoch !== sessionEpoch()) return
+        if (signal.aborted || epoch !== sessionEpoch()) return
         setState({scope, data: null, failed: true})
       })
   }, [projectId, spaceId, scope])
@@ -55,10 +59,10 @@ export function useProjectPluginBindings(projectId: string | null) {
     // Enabling or disabling a package changes which bindings are effective, as a binding change does.
     const unsubscribeState = onPluginStateChanged(refresh)
     window.addEventListener('focus', refresh)
-    return () => { ++sequence.current; unsubscribe(); unsubscribeState(); window.removeEventListener('focus', refresh) }
+    return () => { activeRead.current?.abort(); unsubscribe(); unsubscribeState(); window.removeEventListener('focus', refresh) }
   }, [refresh, projectId])
-  useEffect(() => registerInMemoryResidue(() => { ++sequence.current; setState({scope: '', data: null, failed: false}) }), [])
+  useEffect(() => registerInMemoryResidue(() => { activeRead.current?.abort(); setState({scope: '', data: null, failed: false}) }), [])
   const current = state.scope === scope ? state : {scope, data: null, failed: false}
   const isBound = useCallback((pluginId: string) => current.data?.items.some(i => i.plugin_id === pluginId && i.effective) ?? false, [current.data])
-  return {bindings: current.data, failed: current.failed, loading: !current.data && !current.failed, refresh, isBound}
+  return {bindings: current.data, failed: current.failed, loading: !current.data && !current.failed, isBound}
 }

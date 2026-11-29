@@ -4,11 +4,16 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedRun, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
+import { RUN_CANCELLATION_RECONCILE_JOB } from "../src/modules/jobs/agentRunGeneration.js";
+import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
+import { JobWorker } from "../src/modules/jobs/worker.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
 import { jobsModule } from "../src/modules/jobs/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
+import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
+import { sharedHostConnectionRegistry, type HostFrameSink } from "../src/modules/hosts/connectionRegistry.js";
 
 /**
  * What the job queue owes the Run behind a job it stops carrying.
@@ -199,6 +204,74 @@ describe("job settlement of the Run behind a job (real Postgres)", () => {
       `SELECT status FROM jobs WHERE id = $1`, [job.id],
     )).rows[0]?.status).toBe("pending");
     expect(await runStatus(runId)).toEqual({ status: "queued", error_code: null });
+  });
+
+  it("reclaims a stopped Host launch before the general Job timeout only after exit and a stale heartbeat", async () => {
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" });
+    const queue = new PgJobQueueRepository(db.pool);
+    const runs = new PgRunRepository(db.pool, config);
+    const runId = randomUUID(), launchId = randomUUID(), hostId = randomUUID();
+    const previousWorker = "previous-worker";
+    await seedRun(db.pool, { id: runId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
+    await db.pool.query(`UPDATE runs SET status='running',started_at=now() WHERE id=$1`, [runId]);
+    await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,launch_id,launch_isolation_json,created_at,updated_at)
+      VALUES ($1,$2,$3,1,'running',$4,jsonb_build_object('host_id',$5::text),now(),now())`, [randomUUID(), SPACE, runId, launchId, hostId]);
+    const job = await queue.enqueue({ job_type: "agent_run", space_id: SPACE, user_id: OWNER, payload: { run_id: runId }, max_attempts: 1 });
+    expect((await queue.claimNextAgentRun(previousWorker))?.id).toBe(job.id);
+    expect(await queue.startJob(job.id, previousWorker)).toBe(true);
+    expect(await runs.tryAcquireExecutionLock({ run_id: runId, worker_id: previousWorker, job_id: job.id })).toBe(true);
+    await runs.markRunCancelling({ run_id: runId, space_id: SPACE, requested_at: new Date().toISOString() });
+    await queue.ensureRunCancellationJob(SPACE, runId);
+
+    const registry = new JobHandlerRegistry();
+    registerAgentRunHandler(registry, config);
+    const cancelWorker = new JobWorker(queue, registry, "cancel-worker", [RUN_CANCELLATION_RECONCILE_JOB]);
+    const makeCancellationDue = () => db.pool.query(`UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE job_type=$1`, [RUN_CANCELLATION_RECONCILE_JOB]);
+    const launchState = async () => (await db.pool.query(`SELECT j.status,l.worker_id FROM jobs j
+        LEFT JOIN run_execution_locks l ON l.job_id=j.id WHERE j.id=$1`, [job.id])).rows[0];
+    const frames: Parameters<HostFrameSink["send"]>[0][] = [];
+    const sink: HostFrameSink = { send(frame) {
+      frames.push(frame);
+      if (frame.type === "terminate" && frame.run_id === runId && frame.launch_id === launchId) {
+        sharedHostConnectionRegistry.receiveComplete(hostId, runId, { exit_code: 1, timed_out: false, error: null }, launchId);
+      }
+    }, close() {} };
+
+    sharedHostConnectionRegistry.registerConnection(hostId, sink);
+    try {
+      expect((await cancelWorker.processOne()).status).toBe("deferred");
+      expect(frames).toHaveLength(1);
+      expect(await launchState()).toEqual({ status: "running", worker_id: previousWorker });
+
+      await db.pool.query(`UPDATE jobs SET heartbeat_at=now()-interval '2 minutes' WHERE id=$1`, [job.id]);
+      expect((await queue.reclaimStuckJobs()).reclaimed_count).toBe(0);
+      await queue.reclaimConfirmedStoppedAgentRun({ spaceId: SPACE, runId, launchId });
+      expect(await launchState()).toEqual({ status: "running", worker_id: previousWorker });
+      await db.pool.query(`UPDATE run_execution_locks SET locked_at=now()-interval '2 minutes' WHERE job_id=$1`, [job.id]);
+      await queue.reclaimConfirmedStoppedAgentRun({ spaceId: SPACE, runId, launchId: randomUUID() });
+      expect(await launchState()).toEqual({ status: "running", worker_id: previousWorker });
+
+      sharedHostConnectionRegistry.unregisterConnection(hostId, sink);
+      await makeCancellationDue();
+      expect((await cancelWorker.processOne()).status).toBe("deferred");
+      expect(await launchState()).toEqual({ status: "running", worker_id: previousWorker });
+
+      sharedHostConnectionRegistry.registerConnection(hostId, sink);
+      await makeCancellationDue();
+      expect((await cancelWorker.processOne()).status).toBe("deferred");
+      expect(await launchState()).toEqual({ status: "pending", worker_id: null });
+      expect(await runStatus(runId)).toMatchObject({ status: "cancelling" });
+
+      const resumedWorker = new JobWorker(queue, registry, "resumed-worker", ["agent_run"]);
+      expect(await resumedWorker.processOne()).toMatchObject({ status: "completed", job_id: job.id });
+      expect(await runStatus(runId)).toEqual({ status: "cancelled", error_code: "run_cancelled" });
+      expect(await launchState()).toEqual({ status: "completed", worker_id: null });
+      expect(await runs.listRunAttempts(SPACE, runId)).toMatchObject([{ launch_id: launchId, status: "cancelled" }]);
+      expect(frames).toHaveLength(3);
+      expect(frames.every(frame => frame.type === "terminate" && frame.launch_id === launchId)).toBe(true);
+    } finally {
+      sharedHostConnectionRegistry.unregisterConnection(hostId, sink);
+    }
   });
 });
 

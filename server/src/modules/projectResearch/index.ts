@@ -22,8 +22,3 @@ export { ProjectResearchRepository } from "./repository.js";
 export { ProjectResearchReportRepository } from "./reportRepository.js";
 export { ProjectResearchOrchestrator, registerProjectResearchHandler } from "./orchestrator.js";
 export { ProjectResearchPipelineService } from "./pipeline/researchPipelineService.js";
-export { ProjectResearchExecutionProfileService } from "./executionProfileService.js";
-export {
-  PROJECT_RESEARCH_SYNTHESIS_PROMPT_KEY,
-  resolveProjectResearchSynthesisPrompt,
-} from "./promptRegistry.js";

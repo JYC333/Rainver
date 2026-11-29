@@ -22,6 +22,7 @@ const EMPTY_SPACES: SpaceWithMembership[] = []
 
 interface SpaceContextValue {
   spaces: SpaceWithMembership[]
+  spacesLoading: boolean
   userId: string
   personalSpaceId: string | null
 
@@ -125,6 +126,7 @@ export function SpaceProvider({ children }: { children: ReactNode }) {
 
   const value: SpaceContextValue = {
     spaces,
+    spacesLoading: membership?.userId !== userId,
     userId,
     personalSpaceId,
     activeSpaceId,

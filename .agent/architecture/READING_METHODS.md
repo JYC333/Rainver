@@ -218,6 +218,10 @@ cannot reactivate its trigger via label activation. Reading touch rules apply on
 coarse pointers/narrow screens; desktop retains shared compact density. Visual
 acceptance includes the parent Reading/Digest card, not just the destination.
 
+While a daily edition or topic analysis is running, its page keeps polling after
+a temporary read error if it still has a snapshot to follow. A 401, 403 or 404
+clears that snapshot and ends polling.
+
 ## Description-driven revisions
 
 The current-method tab first shows the complete effective method and its resolved

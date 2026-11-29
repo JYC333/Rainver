@@ -162,6 +162,14 @@ Plan cause409; stop execution before deleting. Branch cleanup and merge
 withdrawal use the existing durable mechanisms, atomically with `task.deleted`.
 PATCH cannot edit `deleted_at`; use the named deletion action.
 
+The Board keeps the newest successful read in the current session. A failed
+background read leaves an earlier in-flight read eligible unless access was
+refused or a Board write superseded it. Card moves defer Board reads until the
+in-flight moves settle, with one move per card at a time. Column saves and
+card moves cannot overlap in the same Board view.
+
+Task Detail discards superseded reads and their error notices when the Task or
+account changes. Its Work tab also discards superseded refresh results.
 Task Detail provides a destructive confirmation dialog and returns to its
 parent Board/list after success. The Agent action takes a Task ID from
 `task.list` and a reason, preserves trusted Run/actor provenance and applies the

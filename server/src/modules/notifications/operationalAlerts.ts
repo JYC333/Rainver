@@ -5,7 +5,7 @@ import type { Queryable } from "../routeUtils/common.js";
 import { redactEvidenceText, sanitizeEvidenceJson } from "../runs/evidenceRedaction.js";
 
 export interface OperationalAlertInput {
-  kind: "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "autonomous_review_timeout" | "source_annotation_recovery" | "briefing_changes" | "following_updates" | "gmail_monitor_matches";
+  kind: "workspace_integration_completed" | "job_exhausted" | "automation_fire_failed" | "scheduler_task_failed" | "autonomous_review_timeout" | "source_annotation_recovery" | "project_daily_digest" | "briefing_changes" | "following_updates" | "gmail_monitor_matches" | "phd_opportunity_update" | "phd_application_reminder";
   title: string;
   message: string;
   dedupeKey: string;
@@ -13,6 +13,7 @@ export interface OperationalAlertInput {
   userId?: string | null;
   projectId?: string | null;
   sourceRunId?: string | null;
+  sourceTaskId?: string | null;
   payload?: Record<string, unknown>;
   /**
    * When an existing alert under this key comes back to the Inbox. `always`
@@ -46,17 +47,18 @@ export class OperationalAlertService implements OperationalAlertPort {
       `INSERT INTO activity_records (
          id, space_id, user_id, project_id, source_run_id, activity_type, title, content, payload_json,
          occurred_at, created_at, status, updated_at, source_kind, source_trust,
-         visibility, owner_user_id, aggregate_key
+         visibility, owner_user_id, aggregate_key, source_task_id
        ) VALUES (
          $1, $2, $3, $4, $5, 'operational_alert', $6, $7, $8::jsonb,
          $9::timestamptz, $9::timestamptz, 'raw', $9::timestamptz,
-         'system_event', 'internal_system', $10, $3, $11
+         'system_event', 'internal_system', $10, $3, $11, $13
        )
        ON CONFLICT (space_id, aggregate_key) WHERE aggregate_key IS NOT NULL
        DO UPDATE SET user_id = EXCLUDED.user_id,
                      owner_user_id = EXCLUDED.owner_user_id,
                      project_id = EXCLUDED.project_id,
                      source_run_id = EXCLUDED.source_run_id,
+                     source_task_id = EXCLUDED.source_task_id,
                      visibility = EXCLUDED.visibility,
                      title = EXCLUDED.title,
                      content = EXCLUDED.content,
@@ -77,7 +79,15 @@ export class OperationalAlertService implements OperationalAlertPort {
                                      OR activity_records.title IS DISTINCT FROM EXCLUDED.title
                                      OR activity_records.content IS DISTINCT FROM EXCLUDED.content
                                      OR activity_records.payload_json IS DISTINCT FROM EXCLUDED.payload_json
-                                   THEN NULL ELSE activity_records.discarded_at END`,
+                                   THEN NULL ELSE activity_records.discarded_at END
+       WHERE $12::boolean
+          OR (activity_records.user_id, activity_records.owner_user_id, activity_records.project_id,
+              activity_records.source_run_id, activity_records.source_task_id, activity_records.visibility,
+              activity_records.title, activity_records.content, activity_records.payload_json)
+             IS DISTINCT FROM
+             (EXCLUDED.user_id, EXCLUDED.owner_user_id, EXCLUDED.project_id,
+              EXCLUDED.source_run_id, EXCLUDED.source_task_id, EXCLUDED.visibility,
+              EXCLUDED.title, EXCLUDED.content, EXCLUDED.payload_json)`,
       [
         randomUUID(),
         input.spaceId,
@@ -91,6 +101,7 @@ export class OperationalAlertService implements OperationalAlertPort {
         input.userId ? "private" : "space_shared",
         aggregateKey,
         (input.resurface ?? "always") === "always",
+        input.sourceTaskId ?? null,
       ],
     );
   }

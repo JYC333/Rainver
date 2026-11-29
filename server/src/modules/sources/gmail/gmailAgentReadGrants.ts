@@ -88,6 +88,32 @@ export async function gmailAgentReadConsentLive(db: Queryable, input: { spaceId:
   )).rows.length > 0;
 }
 
+/**
+ * Resolve the read's original consent or an explicit renewal of the exact same
+ * mailbox and Project for an in-Project Applications write. The active-grant
+ * unique index gives that scope at most one current consent. Retain the original
+ * read provenance and lock the current authority through the write.
+ */
+export async function gmailApplicationWriteConsents(db: Queryable, input: {
+  spaceId: string; ownerUserId: string; projectId: string; grantIds: readonly string[];
+}): Promise<{ renewed: boolean }[]> {
+  return (await db.query<{ renewed: boolean }>(
+    `SELECT g.id <> original.id AS renewed
+       FROM gmail_connections c
+       JOIN plugin_data_grants g ON g.connection_id=c.id AND g.space_id=c.space_id AND g.data_owner_user_id=c.owner_user_id
+       JOIN plugin_data_grants original
+         ON original.space_id=g.space_id AND original.project_id=g.project_id AND original.connection_id=g.connection_id
+        AND original.data_owner_user_id=g.data_owner_user_id AND original.granted_by_user_id=g.granted_by_user_id
+        AND original.plugin_id=g.plugin_id AND original.toolset=g.toolset AND original.data_class=g.data_class
+        AND original.scope=g.scope AND original.purpose=g.purpose
+      WHERE ${LIVE_SQL} AND g.project_id=$3 AND original.id=ANY($4::varchar[])
+        AND (g.id=original.id OR (original.status='revoked' AND original.connection_generation<=g.connection_generation))
+      ORDER BY c.id,g.id,original.id
+      FOR SHARE OF c,g`,
+    [input.spaceId, input.ownerUserId, input.projectId, input.grantIds],
+  )).rows;
+}
+
 /** A consent's Project, read without a lock, so a release can take the Project lock first. */
 export async function gmailAgentReadConsentProject(db: Queryable, input: { spaceId: string; grantId: string }): Promise<string | null> {
   return (await db.query<{ project_id: string | null }>(`SELECT project_id FROM plugin_data_grants WHERE id=$1 AND space_id=$2 AND plugin_id='${GMAIL_CONSENT_ID}'`, [input.grantId, input.spaceId])).rows[0]?.project_id ?? null;

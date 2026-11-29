@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { ApiRequestError, deploymentApi, networkProfilesApi, pluginsApi, providersApi, setSpaceContext } from '../api/client';
+import { ApiRequestError, deploymentApi, networkProfilesApi, providersApi, setSpaceContext } from '../api/client';
 
 /**
  * Settings / tool configuration commands from the browser (`SYSTEM_ACTIONS.md`
@@ -37,15 +37,15 @@ it('tests a connection through one keyed command and reads its result from that 
 
 it('reports an unprovable outcome as needing attention and never resubmits', async () => {
   vi.mocked(fetch)
-    .mockResolvedValueOnce(response(receipt('plugin_install'), 202))
-    .mockResolvedValueOnce(response(status('plugin_install', 'needs_attention', { error: { code: 'system_command_outcome_unknown', detail: 'did not report' } })));
-  const done = pluginsApi.install('diary', 'install-key').catch((error: unknown) => error);
+    .mockResolvedValueOnce(response(receipt('provider_plan_usage_refresh'), 202))
+    .mockResolvedValueOnce(response(status('provider_plan_usage_refresh', 'needs_attention', { error: { code: 'system_command_outcome_unknown', detail: 'did not report' } })));
+  const done = providersApi.refreshPlanUsage('provider/one', 'usage-key').catch((error: unknown) => error);
   await vi.runAllTimersAsync();
   const error = await done as ApiRequestError;
   expect(error).toBeInstanceOf(ApiRequestError);
   expect(error.message).toMatch(/outcome is unknown/);
   expect(error.payload).toMatchObject({ error: { metadata: { code: 'system_command_outcome_unknown', command_id: 'command/one', status: 'needs_attention' } } });
-  expect(calls().filter((call) => call.method !== 'GET')).toEqual([{ url: '/api/v1/plugins/diary/install', method: 'POST', key: 'install-key', space: 'current-space' }]);
+  expect(calls().filter((call) => call.method !== 'GET')).toEqual([{ url: '/api/v1/providers/provider%2Fone/plan-usage', method: 'POST', key: 'usage-key', space: 'current-space' }]);
 });
 
 it('ends on a refused status read instead of reading on', async () => {

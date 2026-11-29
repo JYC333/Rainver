@@ -1,3 +1,4 @@
+import { excerptHead } from "../../text.js";
 import {assertLegacySourceOwner} from './goals/compatibility.js';
 import {withQueryableTransaction} from '../routeUtils/common.js';
 import { readingStatusSql } from "./readingIdentity.js";
@@ -357,7 +358,7 @@ export class PgSourcesRepository {
           identity.spaceId,
           projectId,
           connectionId,
-          optionalString(body.title) ?? canonical,
+          excerptHead(optionalString(body.title) ?? canonical, 1024),
           url,
           canonical,
           sourceDomain(canonical),
@@ -1216,7 +1217,7 @@ export class PgSourcesRepository {
     if (body.create_knowledge_proposal === true || body.create_knowledge_proposals === true) {
       proposalIds.push(await this.insertSummaryProposal(identity, "knowledge_create", "Summary knowledge", summary, artifactId, evidenceIds, sourceItemIds));
     }
-    return { run_id: `summary:${artifactId}`, artifact_id: artifactId, proposal_ids: proposalIds, status: "succeeded", summary_preview: summary.slice(0, 500) };
+    return { run_id: `summary:${artifactId}`, artifact_id: artifactId, proposal_ids: proposalIds, status: "succeeded", summary_preview: excerptHead(summary, 500) };
   }
 
   private async enforceItemRetentionPolicy(identity: SpaceUserIdentity, item: SourceItemRow, retention: "metadata_only" | "summary_only" | "full_text" | "full_snapshot") {

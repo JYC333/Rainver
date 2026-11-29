@@ -1,3 +1,4 @@
+import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { roomsApi, type RequestOptions } from '../../api/client'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
@@ -58,13 +59,13 @@ export function useConversationQuota(
   const current = useCallback(() => mounted.current && life.current.generation === generation && sessionEpoch() === epoch,
     [epoch, generation])
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback((signal?: AbortSignal) => {
     if (!conversationId) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (!current()) return
     const request = ++sequence.current
-    void roomsApi.conversationQuota(roomId, conversationId, scope)
-      .then(next => { if (request === sequence.current && current()) setHeld({ generation, quota: next }) })
+    return roomsApi.conversationQuota(roomId, conversationId, signal ? { ...scope, signal: mergeAbortSignals(scope.signal, signal) } : scope)
+      .then(next => { if (!signal?.aborted && request === sequence.current && current()) setHeld({ generation, quota: next }) })
       .catch(() => { /* the line is a courtesy; sending does not depend on it */ })
   }, [conversationId, current, generation, roomId, scope])
 

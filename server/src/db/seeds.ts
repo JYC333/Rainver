@@ -1,3 +1,5 @@
+import { publishSystemDataPacks } from "../modules/dataPacks/releases.js";
+import { withTransaction } from "./tx.js";
 import {seedNativeSearchCatalog} from '../modules/sources/catalog/nativeSearchCatalog.js';
 import type { Pool } from "./pool.js";
 import { syncBuiltinPrompts } from "../modules/prompts/builtins.js";
@@ -15,6 +17,11 @@ export async function runBuiltInSeeds(pool: Pool, log: Logger, catalogRoot: stri
     await syncBuiltinSkillPackages(pool, undefined, { error });
   } catch (err) {
     error(err, "[seeds] builtin Skill sync failed; continuing other seeds");
+  }
+  try {
+    await withTransaction(pool, publishSystemDataPacks);
+  } catch (err) {
+    error(err, "[seeds] system Data Pack publication failed; continuing other seeds");
   }
   await seedEvolutionStrategyAssets(pool);
   await seedSourceConnectors(pool);

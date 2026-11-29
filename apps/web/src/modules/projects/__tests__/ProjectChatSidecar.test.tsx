@@ -4,7 +4,7 @@ import { ConversationSurface } from '../../conversation/ConversationSurface'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { useEffect } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectChatSidecar, { focusRefsFor } from '../sidecar/ProjectChatSidecar'
 import { ProjectFolderConversationProvider, useProjectFolderConversation, type CurrentFileAttachment } from '../ProjectFolderConversationContext'
 import { conversationInputApi, projectsApi, proposalsApi, roomsApi, runsApi, sessionsApi } from '../../../api/client'
@@ -435,6 +435,315 @@ describe('Project chat sidecar', () => {
     expect(await screen.findByText('Project has no mainline Room')).toBeInTheDocument()
   })
 
+  it('keeps the chosen Room when reading it only failed, and forgets it when it is refused', async () => {
+    const { ApiRequestError } = await import('../../../test/apiClientMock')
+    const roomKey = `project.sidecar.${PROJECT}.room`
+    // A connection that failed says nothing about the Room. Falling back would
+    // forget the choice and show the mainline to somebody about to write into
+    // the Room they chose.
+    localStorage.setItem(roomKey, 'room-2')
+    vi.mocked(roomsApi.get).mockRejectedValue(new TypeError('Failed to fetch'))
+    const failed = renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+    expect(await screen.findByText('Failed to fetch')).toBeInTheDocument()
+    expect(localStorage.getItem(roomKey)).toBe('room-2')
+    expect(roomsApi.conversations).not.toHaveBeenCalled()
+    failed.unmount()
+
+    // A refusal does: the viewer left that Room, or it was archived.
+    vi.mocked(roomsApi.get).mockRejectedValue(new ApiRequestError('Room not found', 404))
+    renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+    await waitFor(() => expect(roomsApi.conversations).toHaveBeenCalledWith('room-1', { limit: 50 }, expect.any(Object)))
+    expect(localStorage.getItem(roomKey)).toBe('')
+  })
+
+  it('leaves a conversation it is refused and settles on one the viewer can still read', async () => {
+    const { ApiRequestError } = await import('../../../test/apiClientMock')
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      let refused = false
+      vi.mocked(roomsApi.conversations).mockImplementation(async () => ({
+        items: refused ? [{ id: 'conv-1', title: 'Main' }] : [{ id: 'conv-2', title: 'Depth repair' }, { id: 'conv-1', title: 'Main' }],
+        total: refused ? 1 : 2, limit: 50, offset: 0,
+      }) as never)
+      vi.mocked(roomsApi.messages).mockImplementation(async (_room: string, conversationId: string) => {
+        if (conversationId === 'conv-2' && refused) throw new ApiRequestError('Conversation not found', 404)
+        return {
+          items: conversationId === 'conv-2' ? [{ id: 'm-1', session_id: 'conv-2', space_id: 'space-1', user_id: 'u-1', role: 'user', content: 'Protected words', metadata_json: {}, created_at: '2026-01-01T00:00:00Z' }] : [],
+          task_group_ids: [], limit: 50, offset: 0,
+          conversation: { id: conversationId, room_id: 'room-1', title: conversationId === 'conv-2' ? 'Depth repair' : 'Main' },
+        } as never
+      })
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      expect(await screen.findByText('Protected words')).toBeInTheDocument()
+      expect(localStorage.getItem('project.sidecar.room.room-1.conversation')).toBe('conv-2')
+
+      // The viewer's access to this conversation ends; the next refresh is refused.
+      refused = true
+      clock.mockReturnValue(10_000)
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+
+      await waitFor(() => expect(roomsApi.messages).toHaveBeenCalledWith('room-1', 'conv-1', { limit: 50, offset: 0 }, expect.any(Object)))
+      expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
+      await waitFor(() => expect(screen.getByTestId('sidecar-switcher')).toHaveTextContent('Main'))
+      // The Room was read again as the viewer now is, and the refused conversation is not remembered.
+      expect(projectsApi.mainlineRoom).toHaveBeenCalledTimes(2)
+      expect(localStorage.getItem('project.sidecar.room.room-1.conversation')).not.toBe('conv-2')
+      // It is not asked for again.
+      const refusedReads = () => vi.mocked(roomsApi.messages).mock.calls.filter(call => call[1] === 'conv-2').length
+      const reads = refusedReads()
+      clock.mockReturnValue(20_000)
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+      clock.mockReturnValue(30_000)
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+      expect(refusedReads()).toBe(reads)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  describe('after a refusal', () => {
+    const conversationPage = (conversationId: string, content = '') => ({
+      items: content ? [{ id: `m-${conversationId}`, session_id: conversationId, space_id: 'space-1', user_id: 'u-1', role: 'user', content, metadata_json: {}, created_at: '2026-01-01T00:00:00Z' }] : [],
+      task_group_ids: [], limit: 50, offset: 0,
+      conversation: { id: conversationId, room_id: 'room-1', title: conversationId === 'conv-2' ? 'Depth repair' : 'Main' },
+    }) as never
+    const listed = (items: Array<{ id: string; title: string }>) => ({ items, total: items.length, limit: 50, offset: 0 }) as never
+    /** Lets every pending read and timer up to `ms` run, as the page would meanwhile. */
+    const elapse = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    /** The open conversation's next timed refresh (fake time also drives its minimum interval). */
+    const refresh = () => elapse(5_000)
+    beforeEach(async () => {
+      // The panel's conversation is a lazily loaded chunk: loaded on real time, before time is faked.
+      await import('../sidecar/ProjectSidecarConversation')
+      await vi.dynamicImportSettled()
+      vi.useFakeTimers()
+    })
+    afterEach(() => { vi.useRealTimers() })
+
+    it('does not show a list the poll asked for before the refusal', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      let refused = false
+      let answerStalePoll!: (value: unknown) => void
+      vi.mocked(roomsApi.conversations).mockImplementation((async (_room: string, params: { limit: number }) => {
+        // The list poll reads 100 at a time; the panel's own read reads 50.
+        if (params.limit === 100) return new Promise(resolve => { answerStalePoll = resolve })
+        return listed(refused ? [{ id: 'conv-1', title: 'Main' }] : [{ id: 'conv-2', title: 'Depth repair' }, { id: 'conv-1', title: 'Main' }])
+      }) as never)
+      vi.mocked(roomsApi.messages).mockImplementation(async (_room: string, conversationId: string) => {
+        if (conversationId === 'conv-2' && refused) throw new ApiRequestError('Conversation not found', 404)
+        return conversationPage(conversationId, conversationId === 'conv-2' ? 'Protected words' : '')
+      })
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await elapse(50)
+      expect(screen.getByText('Protected words')).toBeInTheDocument()
+      // The list poll asks; before it answers, the open conversation is refused.
+      await elapse(5_000)
+      expect(answerStalePoll).toBeTypeOf('function')
+      refused = true
+      await refresh()
+      await elapse(50)
+      expect(screen.getByTestId('sidecar-switcher')).toHaveTextContent('Main')
+
+      // The list asked for under the access that ended answers now, still naming the refused conversation.
+      await act(async () => { answerStalePoll({ items: [{ id: 'conv-2', title: 'Depth repair' }, { id: 'conv-1', title: 'Main' }], total: 2, limit: 100, offset: 0 }) })
+      await elapse(50)
+      fireEvent.click(screen.getByTestId('sidecar-switcher'))
+      expect(screen.queryByText('Depth repair')).not.toBeInTheDocument()
+    })
+
+    it('drops the Room it is refused, reads it again once and stops listing it', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      let refused = false
+      const refusal = () => new ApiRequestError('Room not found', 404)
+      vi.mocked(roomsApi.messages).mockImplementation(async (_room: string, conversationId: string) => {
+        if (refused) throw refusal()
+        return conversationPage(conversationId, conversationId === 'conv-2' ? 'Protected words' : '')
+      })
+      vi.mocked(roomsApi.conversations).mockImplementation((async () => {
+        if (refused) throw refusal()
+        return listed([{ id: 'conv-2', title: 'Depth repair' }, { id: 'conv-1', title: 'Main' }])
+      }) as never)
+      vi.mocked(projectsApi.mainlineRoom).mockImplementation((async () => {
+        if (refused) throw refusal()
+        return { room: { id: 'room-1', title: 'Project Room', is_mainline: true }, joined: false, viewer_can_write: true }
+      }) as never)
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await elapse(50)
+      expect(screen.getByText('Protected words')).toBeInTheDocument()
+      expect(screen.getByTestId('sidecar-audience')).not.toBeEmptyDOMElement()
+
+      // The viewer lost the Project's Room: the conversation and the list poll both find out.
+      refused = true
+      await refresh()
+      await elapse(5_050)
+
+      expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
+      expect(screen.getByText('Room not found')).toBeInTheDocument()
+      // Its name, members and switcher go with it.
+      expect(screen.getByTestId('sidecar-audience')).toBeEmptyDOMElement()
+      expect(screen.getByTestId('sidecar-switcher')).toBeDisabled()
+      // One loss of access, one reload.
+      expect(projectsApi.mainlineRoom).toHaveBeenCalledTimes(2)
+      // The refused Room's list is not asked for again.
+      const listReads = vi.mocked(roomsApi.conversations).mock.calls.length
+      await elapse(20_000)
+      expect(roomsApi.conversations).toHaveBeenCalledTimes(listReads)
+    })
+
+    /** A chosen Room `room-2` (with Alice) that is refused once `refused()` says so; the mainline answers `mainline`. */
+    const chosenRoomRefusedLater = async (mainline: (call: number) => Promise<unknown>) => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      localStorage.setItem(`project.sidecar.${PROJECT}.room`, 'room-2')
+      let refused = false
+      const refusal = () => new ApiRequestError('Room not found', 404)
+      vi.mocked(roomsApi.get).mockImplementation((async (id: string) => {
+        if (id === 'room-2' && refused) throw refusal()
+        return id === 'room-2'
+          ? { room: { id: 'room-2', project_id: PROJECT, title: 'Design review', is_mainline: false }, other_member_names: ['Alice'], viewer_can_write: true, user_members: [], agent_members: [] }
+          : { room: { id: 'room-1', project_id: PROJECT, title: 'Project Room', is_mainline: true }, other_member_names: [], viewer_can_write: true, user_members: [], agent_members: [] }
+      }) as never)
+      vi.mocked(roomsApi.conversations).mockImplementation((async (roomId: string) => {
+        if (roomId === 'room-2' && refused) throw refusal()
+        return listed(roomId === 'room-2' ? [{ id: 'conv-2', title: 'Depth repair' }] : [{ id: 'conv-1', title: 'Main' }])
+      }) as never)
+      vi.mocked(roomsApi.messages).mockImplementation(async (roomId: string, conversationId: string) => {
+        if (roomId === 'room-2' && refused) throw refusal()
+        return conversationPage(conversationId, roomId === 'room-2' ? 'Protected words' : '')
+      })
+      let mainlineCalls = 0
+      vi.mocked(projectsApi.mainlineRoom).mockImplementation((() => mainline(++mainlineCalls)) as never)
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await elapse(50)
+      expect(screen.getByText('Protected words')).toBeInTheDocument()
+      expect(screen.getByTestId('sidecar-audience')).toHaveTextContent('Alice')
+      return { refuse: () => { refused = true }, mainlineCalls: () => mainlineCalls }
+    }
+    const mainlineRoom = { room: { id: 'room-1', title: 'Project Room', is_mainline: true }, joined: false, viewer_can_write: true }
+
+    it('drops a refused chosen Room even when reading the mainline after it fails', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      // The refusal's reload reads the mainline (call 2), finds the chosen Room refused, and falls back:
+      // that mainline read (call 3) and any after it fail with a 5xx.
+      const state = await chosenRoomRefusedLater(async call => {
+        if (call <= 2) return mainlineRoom
+        throw new ApiRequestError('Service unavailable', 503)
+      })
+      state.refuse()
+      await refresh()
+      await elapse(50)
+
+      expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
+      expect(screen.getByText('Service unavailable')).toBeInTheDocument()
+      // Nothing of the refused Room stays on screen: its name, members and switcher go with it.
+      expect(screen.getByTestId('sidecar-audience')).toBeEmptyDOMElement()
+      expect(screen.queryByText('Design review')).not.toBeInTheDocument()
+      expect(screen.getByTestId('sidecar-switcher')).toBeDisabled()
+      expect(localStorage.getItem(`project.sidecar.${PROJECT}.room`)).toBe('')
+      // And nothing polls it: no list read, no refusal loop reloading the mainline.
+      const listReads = vi.mocked(roomsApi.conversations).mock.calls.length
+      const mainlineReads = state.mainlineCalls()
+      await elapse(20_000)
+      expect(roomsApi.conversations).toHaveBeenCalledTimes(listReads)
+      expect(state.mainlineCalls()).toBe(mainlineReads)
+    })
+
+    it('withholds the Room and stops polling it when the refusal\'s reload fails before it reaches the Room', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      // The first read of the reload (call 2) already fails with a 5xx, so it never learns whether the
+      // Room or only its conversation was refused.
+      const state = await chosenRoomRefusedLater(async call => {
+        if (call <= 1) return mainlineRoom
+        throw new ApiRequestError('Service unavailable', 503)
+      })
+      state.refuse()
+      await refresh()
+      await elapse(50)
+
+      expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
+      expect(screen.getByText('Service unavailable')).toBeInTheDocument()
+      // Nothing read under the earlier access stays: not the Room's name, members or switcher.
+      expect(screen.getByTestId('sidecar-audience')).toBeEmptyDOMElement()
+      expect(screen.queryByText('Design review')).not.toBeInTheDocument()
+      expect(screen.getByTestId('sidecar-switcher')).toBeDisabled()
+      // A 5xx is not a refusal of the Room: the choice is kept for the next read.
+      expect(localStorage.getItem(`project.sidecar.${PROJECT}.room`)).toBe('room-2')
+      // And the old Room is not polled into a refusal and reload loop.
+      const listReads = vi.mocked(roomsApi.conversations).mock.calls.length
+      const mainlineReads = state.mainlineCalls()
+      await elapse(20_000)
+      expect(roomsApi.conversations).toHaveBeenCalledTimes(listReads)
+      expect(state.mainlineCalls()).toBe(mainlineReads)
+    })
+
+    it('reads a refused mainline once and keeps the chosen Room, since the Project is what was refused', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      localStorage.setItem(`project.sidecar.${PROJECT}.room`, 'room-2')
+      vi.mocked(projectsApi.mainlineRoom).mockRejectedValue(new ApiRequestError('Project not found', 404))
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await elapse(50)
+      expect(screen.getByText('Project not found')).toBeInTheDocument()
+      await elapse(20_000)
+      expect(projectsApi.mainlineRoom).toHaveBeenCalledTimes(1)
+      expect(localStorage.getItem(`project.sidecar.${PROJECT}.room`)).toBe('room-2')
+    })
+
+    it('reads the Room list again for an open navigator once a chosen Room is refused', async () => {
+      vi.mocked(projectsApi.rooms).mockResolvedValue({ items: [
+        { room: { id: 'room-1', title: 'Project Room', is_mainline: true }, other_member_names: [], person_count: 1, agent_count: 1, conversation_count: 1, last_activity_at: null },
+        { room: { id: 'room-2', title: 'Design review', is_mainline: false }, other_member_names: ['Alice'], person_count: 2, agent_count: 1, conversation_count: 1, last_activity_at: null },
+      ], total: 2, limit: 100, offset: 0, viewer_can_write: true } as never)
+      const state = await chosenRoomRefusedLater(async () => mainlineRoom)
+      fireEvent.click(screen.getByTestId('sidecar-switcher'))
+      fireEvent.mouseDown(screen.getByRole('tab', { name: 'Rooms' }))
+      await elapse(50)
+      expect(screen.getByRole('button', { name: /Design review/ })).toBeInTheDocument()
+      const roomListReads = vi.mocked(projectsApi.rooms).mock.calls.length
+
+      // The server now lists only what the viewer can still read.
+      vi.mocked(projectsApi.rooms).mockResolvedValue({ items: [
+        { room: { id: 'room-1', title: 'Project Room', is_mainline: true }, other_member_names: [], person_count: 1, agent_count: 1, conversation_count: 1, last_activity_at: null },
+      ], total: 1, limit: 100, offset: 0, viewer_can_write: true } as never)
+      state.refuse()
+      await refresh()
+      await elapse(50)
+      expect(projectsApi.rooms).toHaveBeenCalledTimes(roomListReads + 1)
+      expect(screen.queryByRole('button', { name: /Design review/ })).not.toBeInTheDocument()
+    })
+
+    it('does not ask for a refused chosen Room again on a later reload', async () => {
+      const { ApiRequestError } = await import('../../../test/apiClientMock')
+      localStorage.setItem(`project.sidecar.${PROJECT}.room`, 'room-2')
+      // Only the chosen Room is refused; the mainline (and the surface's read of its detail) is readable.
+      const mainlineDetail = await vi.mocked(roomsApi.get).getMockImplementation()!('room-1')
+      vi.mocked(roomsApi.get).mockImplementation((async (id: string) => {
+        if (id === 'room-2') throw new ApiRequestError('Room not found', 404)
+        return mainlineDetail
+      }) as never)
+      let refused = false
+      vi.mocked(roomsApi.conversations).mockImplementation((async () =>
+        listed(refused ? [{ id: 'conv-1', title: 'Main' }] : [{ id: 'conv-2', title: 'Depth repair' }, { id: 'conv-1', title: 'Main' }])) as never)
+      vi.mocked(roomsApi.messages).mockImplementation(async (_room: string, conversationId: string) => {
+        if (conversationId === 'conv-2' && refused) throw new ApiRequestError('Conversation not found', 404)
+        return conversationPage(conversationId, conversationId === 'conv-2' ? 'Protected words' : '')
+      })
+      renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+      await elapse(50)
+      expect(screen.getByText('Protected words')).toBeInTheDocument()
+      const chosenReads = () => vi.mocked(roomsApi.get).mock.calls.filter(call => call[0] === 'room-2').length
+      expect(chosenReads()).toBe(1)
+
+      // A later reload (here, a conversation refused in the mainline) reads the mainline, not the Room it fell back from.
+      refused = true
+      await refresh()
+      await elapse(50)
+      expect(screen.queryByText('Protected words')).not.toBeInTheDocument()
+      // The first load, the mainline it fell back to, and the refusal's reload.
+      expect(projectsApi.mainlineRoom).toHaveBeenCalledTimes(3)
+      expect(screen.getByTestId('sidecar-switcher')).toHaveTextContent('Main')
+      expect(chosenReads()).toBe(1)
+    })
+  })
+
   it('reads the transcript a bounded number of times', async () => {
     // The panel binds to whatever conversation the reader reports, and the
     // reader reports on every load. Holding that callback in a dependency
@@ -466,6 +775,35 @@ describe('Project chat sidecar', () => {
       focus_refs: [{ type: 'task', id: TASK }],
       queue: true,
     }, expect.any(Object)))
+  })
+
+  it('routes unaddressed text to the assistant explicitly selected by a Project shortcut', async () => {
+    vi.mocked(roomsApi.sendMessage).mockResolvedValue({} as never)
+    const detail = await roomsApi.get('room-1')
+    vi.mocked(roomsApi.get).mockResolvedValue({ ...detail, agent_members: [
+      { role: 'manager', agent_id: 'agent-1', agent_name: 'Project Assistant', agent_kind: 'system_assistant', status: 'active' },
+      { role: 'member', agent_id: 'agent-2', agent_name: 'PhD Assistant', agent_kind: 'standard', status: 'active' },
+    ] } as never)
+    const execution = await sessionsApi.executionContext('conv-2')
+    vi.mocked(sessionsApi.executionContext).mockResolvedValue({ ...execution, summary: {
+      ...execution.summary, runtimes: [
+        execution.summary.runtime!,
+        { ...execution.summary.runtime!, agent_id: 'agent-2', runtime_profile_id: 'runtime-2' },
+      ],
+    } })
+    renderAt(`/spaces/space-1/projects/${PROJECT}/board`)
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalled())
+    act(() => window.dispatchEvent(new CustomEvent('rainver:project-chat-open', {
+      detail: { projectId: PROJECT, roomId: 'room-1', conversationId: 'conv-2', recipientAgentId: 'agent-2' },
+    })))
+    await screen.findByText(/^New messages go to /)
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'Find funded positions' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith('room-1', 'conv-2', expect.objectContaining({
+      recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Find funded positions' }],
+    }), expect.any(Object)))
+    fireEvent.click(screen.getByRole('button', {name: 'Clear recipient'}))
+    expect(screen.queryByText(/^New messages go to /)).not.toBeInTheDocument()
   })
 
   it('routes a mention typed in the panel, the same as the full Room page', async () => {

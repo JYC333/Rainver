@@ -221,7 +221,7 @@ describe('shared conversation input composer', () => {
     // The server admits the decoded body, so the part carries the body's digest,
     // not `file.sha256`, which hashes the bytes on disk (a BOM included).
     expect(parts[0]).toMatchObject({ byte_size: 20, sha256: await sha256Utf8('export const App = 1') })
-    expect(screen.getByLabelText('Message').parentElement).toContainElement(screen.getByLabelText('Referenced files'))
+    expect(screen.getByLabelText('Referenced files')).toContainElement(screen.getByText('src/App.tsx'))
     expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled()
   })
 

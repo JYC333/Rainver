@@ -151,12 +151,16 @@ test('browser timing warnings retain measured value and threshold', () => {
 test('actual package and browser configs retain unlimited runtime and budget reporting', async () => {
   const { loadConfigFromFile } = await import(pathToFileURL(createRequire(join(vitestRoot, 'package.json')).resolve('vite')).href);
   const root = resolve(new URL('../..', import.meta.url).pathname);
+  const browserConfigs = readdirSync(join(root, 'server'))
+    .filter(file => /^vitest\..+-browser\.config\.ts$/.test(file))
+    .sort()
+    .map(file => `server/${file}`);
+  assert.ok(browserConfigs.length > 0, 'Server browser configs must be discovered');
   const configs = [
     'server/vitest.config.ts', 'apps/web/vitest.config.ts',
     ...['agent-cli', 'folder-read', 'host-daemon', 'outbound-guard', 'protocol', 'reader-document']
       .map(name => `packages/${name}/vitest.config.ts`),
-    ...['problem-workspace', 'reading', 'source-goal', 'task-work']
-      .map(name => `server/vitest.${name}-browser.config.ts`),
+    ...browserConfigs,
   ];
   const previous = process.cwd();
   try {

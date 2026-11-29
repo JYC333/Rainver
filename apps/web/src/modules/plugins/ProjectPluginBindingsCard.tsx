@@ -24,7 +24,7 @@ function BindingsCard({ projectId }: { projectId: string }) {
   const { t } = useAppTranslation()
   const { activeSpaceId, preferredSpaceId } = useSpace()
   const spaceId = activeSpaceId ?? preferredSpaceId ?? ''
-  const { bindings, failed, loading, refresh } = useProjectPluginBindings(projectId)
+  const { bindings, failed, loading } = useProjectPluginBindings(projectId)
   const [busy, setBusy] = useState<string | null>(null)
   if (loading || bindings?.items.length === 0) return null
   async function change(pluginId: string, bind: boolean) {
@@ -38,7 +38,6 @@ function BindingsCard({ projectId }: { projectId: string }) {
     } finally {
       setBusy(null)
       announceProjectPluginBindingsChanged(projectId)
-      refresh()
     }
   }
   return (

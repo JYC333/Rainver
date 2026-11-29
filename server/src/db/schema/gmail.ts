@@ -308,6 +308,9 @@ export const gmailDigests = pgTable("gmail_digests", {
 	 * (ADR 0034) and for every digest confirmed since ADR 0035 §3 (a summary waits for a new card without one).
 	 */
 	runtimeBinding: jsonb("runtime_binding"),
+	/** Same-consent application recovery requested by the owner on a new card. Cleared with the mail ledger writes. */
+	mailRecoveryAfter: timestamp("mail_recovery_after", { withTimezone: true, mode: 'string' }),
+	mailRecoveryPartial: boolean("mail_recovery_partial").default(false).notNull(),
 	/**
 	 * Application updates enabled from a Room or the Project mainline (ADR 0035 §1): that shared conversation,
 	 * where only structured results on applications shared with the Project are posted. The automation itself

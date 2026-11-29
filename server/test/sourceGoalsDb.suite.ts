@@ -892,6 +892,19 @@ it('one follow confirmation activates the current plan without a manual preview 
  await db.pool.query(`UPDATE source_goal_bindings SET retry_at=NULL`);await tick();
  state=await followState();expect(state.results).toMatchObject({items_total:2,last_outcome:'no_new',last_new_items:0});
  expect((await db.pool.query('SELECT count(DISTINCT last_goal_run_id)::int n FROM source_goal_items')).rows[0].n).toBe(2);
+ const older = '2026-10-01T00:00:00.000Z';
+ const latest = '2026-10-02T00:00:00.000Z';
+ for (const connection of specs) {
+  await db.pool.query(
+   `UPDATE source_goal_bindings SET last_success_at=CASE WHEN source_connection_id=$2 THEN $3::timestamptz ELSE $4::timestamptz END WHERE goal_id=$1`,
+   [goalId, connection.source_connection_id, latest, older]);
+  expect((await followState()).results.last_success_at).toBe(latest);
+ }
+ const checkedAt = '2026-10-02T00:00:00.123Z';
+ await db.pool.query(
+  `UPDATE source_goal_runs SET ended_at=$2::timestamptz WHERE goal_id=$1 AND version_id=$3 AND binding_id IS NOT NULL AND status IN ('succeeded','insufficient','failed','interrupted')`,
+  [goalId, checkedAt, v.id]);
+ expect((await followState()).results.last_checked_at).toBe(checkedAt);
 });
 it('follow is idempotent per key, rejects a changed replay and serializes concurrent confirmations into one activation',async ctx=>{
  if(!db.available)return ctx.skip();await version();
@@ -1458,7 +1471,7 @@ it('Project change deliveries have independent per-user acknowledgements and rec
 it('a poisoned persisted watermark is recovered before execution with a truthful gap and no lost success history',async ctx=>{
  if(!db.available)return ctx.skip();await version();await service.follow(identity,goalId,{idempotency_key:'recover-watermark'});await tick();const cid=specs[0].source_connection_id;const b=(await db.pool.query('SELECT * FROM source_goal_bindings WHERE goal_id=$1 AND source_connection_id=$2',[goalId,cid])).rows[0];const old=(await db.pool.query('SELECT id,title,reading_body_revision FROM source_items WHERE connection_id=$1',[cid])).rows;
  await db.pool.query("UPDATE source_goal_bindings SET cursor_json=$2,retry_at=NULL WHERE id=$1",[b.id,{watermark:'2099-01-01T00:00:00Z',pending_watermark:'2099-02-01T00:00:00Z',cursor:'poisoned-provider-token',baseline_window:'complete'}]);data[cid]=[item('feed'),{...item('recovered-new'),published_at:'2026-10-27T00:00:00Z'}];const seen:Record<string,unknown>[]=[];const check:GoalExecutionPort={async execute(i,g,s,c,signal){if(s.source_connection_id===cid){seen.push(c);expect(c.watermark).toBe('2026-10-26T00:00:00Z');expect(c.cursor).not.toBe('poisoned-provider-token');}return executor.execute(i,g,s,c,signal);}};
- await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,check);expect(seen.length).toBeGreaterThan(0);expect((await membership(goalId))['https://fixture.test/recovered-new'].delivery_kind).toBe('new_publication');const after=(await db.pool.query('SELECT cursor_json,gaps_json FROM source_goal_bindings WHERE id=$1',[b.id])).rows[0];expect(after.cursor_json.watermark).toBe('2026-10-27T00:00:00Z');expect(after.gaps_json).toEqual(expect.arrayContaining([expect.objectContaining({reason:'source_watermark_recovered',retired_cursor:expect.objectContaining({watermark:'2099-01-01T00:00:00Z'})})]));expect((await db.pool.query('SELECT id,title,reading_body_revision FROM source_items WHERE id=ANY($1::varchar[])',[old.map(r=>r.id)])).rows).toEqual(old);
+ await runSourceGoalTick(db.pool,config,goalId,identity.spaceId,check);expect(seen.length).toBeGreaterThan(0);expect((await membership(goalId))['https://fixture.test/recovered-new'].delivery_kind).toBe('new_publication');const after=(await db.pool.query('SELECT cursor_json,gaps_json FROM source_goal_bindings WHERE id=$1',[b.id])).rows[0];expect(after.cursor_json.watermark).toBe('2026-10-27T00:00:00Z');expect(after.gaps_json).toEqual(expect.arrayContaining([expect.objectContaining({reason:'source_watermark_recovered',from:{watermark:'2026-10-26T00:00:00Z'},retired_cursor:expect.objectContaining({watermark:'2099-01-01T00:00:00Z'})})]));expect((await db.pool.query('SELECT id,title,reading_body_revision FROM source_items WHERE id=ANY($1::varchar[])',[old.map(r=>r.id)])).rows).toEqual(old);
 });
 
 it('two topics sharing one canonical URL acknowledge changes independently and never mutate stored content',async ctx=>{

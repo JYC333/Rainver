@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { deferred } from './deferred.test-support'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectAreaLayout from '../ProjectAreaLayout'
@@ -16,6 +17,7 @@ vi.mock('../../../api/client', () => ({
   projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), get: vi.fn(), getOverview: vi.fn(), operations: vi.fn() },
   tasksApi: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
   agentsApi: { list: vi.fn() },
+  pluginsApi: { effective: vi.fn().mockResolvedValue({ plugins: {} }) },
   automationsApi: { list: vi.fn(), update: vi.fn(), fire: vi.fn() },
   runsApi: { list: vi.fn() },
   projectResearchApi: {
@@ -51,8 +53,8 @@ beforeEach(() => {
     project: { id: 'project-1', name: 'Execution Project', status: 'active' },
     brief: null,
     attention: [
-      { id: 'task:task-1', title: 'Ship release', summary: null, href: '/tasks/task-1', attention_class: 'gate', severity: 'high', source_type: 'task', source_id: 'task-1' },
-      { id: 'operational_alert:alert-1', title: 'Health check failed', summary: 'Deployment is unhealthy', href: '/projects/project-1/operations?alert=alert-1', attention_class: 'gate', severity: 'high', source_type: 'operational_alert', source_id: 'alert-1' },
+      { id: 'task:task-1', area_kind: 'delivery', title: 'Ship release', summary: null, href: '/tasks/task-1', attention_class: 'gate', severity: 'high', source_type: 'task', source_id: 'task-1' },
+      { id: 'operational_alert:alert-1', area_kind: 'operations', title: 'Health check failed', summary: 'Deployment is unhealthy', href: '/projects/project-1/operations?alert=alert-1', attention_class: 'gate', severity: 'high', source_type: 'operational_alert', source_id: 'alert-1' },
     ],
   })
   vi.mocked(tasksApi.list).mockResolvedValue({
@@ -112,6 +114,11 @@ async function waitForLoadedPulseBadge() {
 
 describe('Project execution Areas', () => {
   it('keeps every Project domain reachable through persistent grouped navigation', async () => {
+    const overview = vi.mocked(projectsApi.getOverview)
+    const base = await overview.getMockImplementation()!('project-1')
+    overview.mockResolvedValue({ ...base, attention: [...base.attention,
+      { id: 'workspace:change-1', title: 'Workspace cleanup needs attention', summary: 'repo · Laptop · Refactor login · Workspace #101', reason: 'workspace_cleanup_blocked', area_kind: 'workspaces', href: '/runs/run-1', attention_class: 'gate', severity: 'normal', source_type: 'run', source_id: 'run-1' },
+    ] })
     render(
       <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/board']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <Routes>
@@ -174,6 +181,10 @@ describe('Project execution Areas', () => {
     expect(screen.getByRole('link', { name: /Ship release/ })).toHaveAttribute('href', '/spaces/space-1/projects/project-1/tasks/task-1')
     expect(screen.getByRole('link', { name: /Health check failed/ })).toHaveAttribute('href', '/spaces/space-1/projects/project-1/operations?alert=alert-1')
 
+    const workspaceAlert = screen.getByRole('link', { name: /Workspace cleanup needs attention/ })
+    expect(workspaceAlert).toHaveTextContent('repo · Laptop · Refactor login · Workspace #101')
+    expect(workspaceAlert).not.toHaveTextContent('workspace_cleanup_blocked')
+
     fireEvent.click(screen.getByRole('link', { name: 'Problems' }))
     expect(screen.getByText('Inquiry content')).toBeInTheDocument()
     expect(screen.getByText('Needs attention')).toBeInTheDocument()
@@ -221,6 +232,43 @@ describe('Project execution Areas', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Problems' }))
     expect(await screen.findByText('Inquiry content')).toBeInTheDocument()
     await waitFor(() => expect(screen.getByRole('link', { name: /^Pulse/ })).not.toHaveTextContent('2'))
+  })
+
+  it.each(['success', 'failure'])('discards a stale navigation %s after a newer overview read', async outcome => {
+    const base = await projectsApi.getOverview('project-1')
+    const stale = deferred<typeof base>()
+    const overview = vi.mocked(projectsApi.getOverview)
+    overview.mockClear().mockResolvedValueOnce(base).mockReturnValueOnce(stale.promise)
+
+    render(
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1']}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId" element={<ProjectAreaLayout />}>
+            <Route index element={<div>Overview content</div>} />
+            <Route path="inquiry" element={<div>Inquiry content</div>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>,
+    )
+    fireEvent.click(await screen.findByRole('link', { name: 'Problems' }))
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(2))
+
+    if (outcome === 'success') {
+      overview.mockRejectedValue(Object.assign(new Error('Read revoked'), { status: 403 }))
+      await act(async () => notifyReviewAttentionChanged())
+      expect(screen.queryByRole('link', { name: 'Problems' })).not.toBeInTheDocument()
+      expect(screen.queryByText('Inquiry content')).not.toBeInTheDocument()
+      await act(async () => stale.resolve(base))
+      expect(screen.queryByRole('link', { name: 'Problems' })).not.toBeInTheDocument()
+      expect(screen.queryByText('Inquiry content')).not.toBeInTheDocument()
+    } else {
+      overview.mockResolvedValue({ ...base, attention: [] })
+      await act(async () => notifyReviewAttentionChanged())
+      await act(async () => stale.reject(new Error('Stale navigation failure')))
+      expect(screen.getByRole('link', { name: 'Problems' })).toBeVisible()
+      expect(screen.getByText('Inquiry content')).toBeVisible()
+      expect(screen.queryByText('Ship release')).not.toBeInTheDocument()
+    }
   })
 
   it('refreshes the sidebar attention badge immediately after a review decision event', async () => {

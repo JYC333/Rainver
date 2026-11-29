@@ -61,6 +61,7 @@ ENABLED_USER_OPERATIONS.push(...Object.keys(AGENT_OPERATION_SCHEMAS),...Object.k
   ...Object.keys(AGENT_GROUP_OPERATION_SCHEMAS),...Object.keys(RUN_OPERATION_SCHEMAS),...Object.keys(SESSION_OPERATION_SCHEMAS),...Object.keys(SESSION_QUERY_SCHEMAS));
 // Host block: Host, Location history and imported-session commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(HOST_COMMAND_OPERATION_SCHEMAS),...Object.keys(HOST_DIRECT_OPERATION_SCHEMAS));
+ENABLED_USER_OPERATIONS.push('artifact.document.upload');
 // Settings block: system settings / tool configuration commands (human-only, never grantable).
 ENABLED_USER_OPERATIONS.push(...Object.keys(SETTINGS_COMMAND_OPERATION_SCHEMAS),...Object.keys(SETTINGS_DIRECT_OPERATION_SCHEMAS));
 // Note/Source block: human-only Source item/evidence and Note link/jot commands (explicit, not registry-derived).
@@ -123,6 +124,7 @@ ENABLED_USER_OPERATIONS.push(
  'official_plugin.project_binding.list','official_plugin.project_binding.bind','official_plugin.project_binding.unbind',
  'attention.views.record','attention.read_state.change',
 );
+ENABLED_USER_OPERATIONS.push('calendar.event.create', 'calendar.event.delete', 'calendar.event.update');
 ENABLED_USER_OPERATIONS.sort();
 const db = useTestDatabase(import.meta.filename);
 let space: string, owner: string, project: string, operation: string;

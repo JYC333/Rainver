@@ -3,6 +3,8 @@ import type { ContentVisibility } from "../access/contentAccessTypes.js";
 interface ContextTaintInput {
   ownerUserId: string | null;
   visibility: ContentVisibility;
+  /** The live delivery authorizer proved this is part of the Room's own turn. */
+  roomTurnBaseline?: boolean;
 }
 
 interface RunContextTaintSummary {
@@ -11,6 +13,8 @@ interface RunContextTaintSummary {
   input_owner_user_ids: string[];
   non_instructing_owner_user_ids: string[];
   personal_memory_grant_ids: string[];
+  /** Absence on older summaries means the origin of their input visibility is unknown. */
+  room_reply_baseline_only?: boolean;
   /** Personal/sensitive plugin reads (ADR 0030). Merge-only: no writer removes an entry. */
   plugin_reads?: PluginReadTaint[];
 }
@@ -96,7 +100,25 @@ export function parseRunContextTaint(value: unknown): RunContextTaintSummary | n
     non_instructing_owner_user_ids: stringArray(row.non_instructing_owner_user_ids),
     personal_memory_grant_ids: stringArray(row.personal_memory_grant_ids),
     ...pluginReadsOf(row.plugin_reads),
+    ...(row.room_reply_baseline_only === undefined ? {} : { room_reply_baseline_only: isRoomReplyBaseline(row) }),
   };
+}
+
+/** Requires positive provenance and a complete summary before a Room reply may leave the Space. */
+export function isRoomReplyBaseline(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return row.schema_version === 1 && isVisibility(row.narrowest_visibility)
+    && row.room_reply_baseline_only === true
+    && Array.isArray(row.input_owner_user_ids)
+    && row.input_owner_user_ids.every((owner) => typeof owner === "string" && owner.length > 0)
+    && emptyArray(row.non_instructing_owner_user_ids)
+    && emptyArray(row.personal_memory_grant_ids)
+    && (row.plugin_reads === undefined || emptyArray(row.plugin_reads));
+}
+
+function emptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0;
 }
 
 /**
@@ -210,6 +232,12 @@ export async function persistRunContextTaint(
       ...(previous?.non_instructing_owner_user_ids ?? []),
       ...current.non_instructing_owner_user_ids,
     ]),
+    room_reply_baseline_only: input.items.length > 0
+      && (previous === null || previous.room_reply_baseline_only === true)
+      && input.items.every((item) => item.roomTurnBaseline === true)
+      && !current.non_instructing_owner_user_ids.length
+      && !current.personal_memory_grant_ids.length
+      && !input.pluginReads?.length,
     personal_memory_grant_ids: sortedUnique([
       ...(previous?.personal_memory_grant_ids ?? []),
       ...current.personal_memory_grant_ids,

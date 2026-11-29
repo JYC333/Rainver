@@ -109,6 +109,9 @@ true). A known item routed again (a connection re-scan, extraction finishing)
 does not re-surface a handled or discarded row to `raw`: only a new or
 reactivated link counts as collected.
 
+For operational alerts configured to resurface on change, an identical replay
+keeps the original timestamps and Inbox position.
+
 Briefing change notices (`operational_alert`, `pointer_type =
 briefing_changes`) are private per-recipient pointers: one per briefing scope
 and person, with a generic title and no Project on the row. They open the
@@ -220,3 +223,14 @@ immediate saved-record response. The Activity owner worker alone creates the
 record after file storage, with current authority, mandatory audit and Job
 completion in one transaction. See [Activity](activity.md#file-and-voice-upload)
 for transport bounds, replay, byte privacy and crash cleanup limits.
+
+Project publishers can pair a private Inbox pointer with an optional personal
+WeChat reminder. See [Notifications and personal connectors](notifications.md)
+for preference, delivery and retention behavior.
+
+PhD Application operational alerts open their current destination from the Inbox
+list and alert detail. Core Task pointers and scoped application or batch
+identifiers resolve under current access. The server resolves these destinations
+from `source_task_id`, `application_id`, or `batch_id`. Alerts without a currently readable
+destination still open their own Inbox detail. The view uses the server’s
+resolved path.

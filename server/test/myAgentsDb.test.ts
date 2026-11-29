@@ -38,7 +38,7 @@ let me: string, other: string, team: string, home: string, project: string, hidd
 
 beforeAll(async () => {
   if (!db.available) return;
-  expect(plugin?.agentRoles, 'build the official plugins first (server/scripts/build-official-plugins.mjs)').toHaveLength(1);
+  expect(plugin?.operationManifest, 'build the official plugins first (server/scripts/build-official-plugins.mjs)').toBeDefined();
   await migrateOperationPlugin(db.pool, plugin);
 });
 beforeEach(async () => {

@@ -10,7 +10,7 @@ import { Label } from '../../components/ui/label'
 import { errMsg } from '../../lib/utils'
 import type { InstanceOperationsSettings, InstanceOperationsSettingsUpdate } from '../../types/api'
 
-type Draft = Required<InstanceOperationsSettingsUpdate>
+type Draft = Required<Omit<InstanceOperationsSettingsUpdate, Extract<keyof InstanceOperationsSettingsUpdate, `voice_transcription_${string}`>>>
 
 function draftFrom(settings: InstanceOperationsSettings): Draft {
   return {

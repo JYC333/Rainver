@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RainverPlugin } from "@rainver/protocol";
 import { BUILT_IN_PLUGINS } from "../src/modules/plugins/builtInPlugins.js";
-import { getOfficialPlugin } from "../src/modules/plugins/registry.js";
 
 const financeLedgerPlugin = BUILT_IN_PLUGINS.find((plugin) => plugin.id === "finance_ledger") as RainverPlugin;
 
@@ -41,8 +40,7 @@ const columnsOf = (sql: string, prefix: string, table: string) => {
 };
 
 describe("finance ledger operation package (Plan 7)", () => {
-  it("is a Space-level operation package, no longer a legacy descriptor", () => {
-    expect(getOfficialPlugin("finance_ledger")).toBeUndefined();
+  it("declares a Space-level operation package", () => {
     expect(financeLedgerPlugin.operationManifest).toMatchObject({ id: "finance_ledger", scope: "space", version: "1.0.0", migrations: ["0000_finance_records"] });
   });
 });

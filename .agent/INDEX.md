@@ -183,6 +183,7 @@ are source of truth for active nav and routes. For UI decisions, see the module 
 | [modules/frontend-layout.md](modules/frontend-layout.md) | Rail, scene sidebar, main outlet, mobile tab bar |
 | [modules/client-server-protocol.md](modules/client-server-protocol.md) | REST, host WebSocket, turn SSE. There is no offline queue |
 | [modules/activity-inbox.md](modules/activity-inbox.md) | Activity inbox UI and quick capture |
+| [modules/notifications.md](modules/notifications.md) | Personal connectors, Project notification preferences, and queued iLink delivery |
 | [modules/graph-view.md](modules/graph-view.md) | Shared GraphProjection contract, graph renderer boundary, core Graph page, Project graph lens consumption |
 
 ### Testing Strategy
@@ -200,6 +201,7 @@ Load only the module docs relevant to your task.
 | Task area | Module doc |
 |---|---|
 | Space / user / Project Folder data model | [modules/space.md](modules/space.md) |
+| Personal and Household Calendar storage, permissions and gateway | [modules/calendar.md](modules/calendar.md) |
 | Shared conversation panels, explicit Space and Run controls (`conversation` bundle) | [architecture/CONVERSATION.md](architecture/CONVERSATION.md), [architecture/RUNS_AND_OUTPUTS.md](architecture/RUNS_AND_OUTPUTS.md), [modules/client-server-protocol.md](modules/client-server-protocol.md) |
 | Agent profiles, runs, adapters, work projection contracts | [modules/agents.md](modules/agents.md) |
 | Agent Work personal route (`apps/web/src/modules/agent_work/`), aggregation/SSE, Shell provider, browser delivery, reading state, history and pagination | [modules/agent-attention.md](modules/agent-attention.md) |
@@ -244,10 +246,10 @@ Load only the module docs relevant to your task.
 ADRs record accepted scope, decisions, rationale, and essential trade-offs.
 Keep superseding relationships explicit in both affected records; a later
 number alone does not override unrelated decisions. Keep implementation
-inventories in architecture/module guides and pending work in the deferred
-register. Editing chronology and completed execution steps belong in Git,
-not in rules a coding agent must follow. Preserve unique safety constraints
-when shortening a decision; do not delete an ADR merely because it is old.
+inventories in architecture and module guides, and pending work in the deferred
+register. Update the existing ADR when its decision changes. Record implementation
+fixes and verification in the owning guide, code, tests, and Git. Keep unique
+constraints and rationale when combining records.
 
 | ADR | Summary |
 |---|---|
@@ -268,27 +270,33 @@ when shortening a decision; do not delete an ADR merely because it is old.
 | [0015](decisions/0015-focus-area-classification.md) | Focus area is a user-created classification, not a second access scope: it aggregates Projects/Notes/Knowledge, participates in no access decision, and is told apart from a module by whether the thing needs code. Internal identifier `focus_area`; `domain` is reserved for this codebase's DDD vocabulary |
 | [0016](decisions/0016-control-plane-execution-hosts.md) | An instance is one control plane plus N execution hosts (Machine → ExecutionHost → WorkspaceLocation → logical ProjectFolder; one Folder may have Locations on several hosts); two-tier trust — server host keeps strict sandbox isolation unchanged, a paired personal host runs a thin daemon in trusted-host mode (native execution, no sandbox, own login state); paths are host-owned, never control-plane authority; an execution host's Agent lands changes without per-change review — in place for a turn, on Task completion for a Task Run, gated by the Task's verification (§11) |
 | [0017](decisions/0017-authorization-by-cost-not-authorship.md) | Authorization follows cost, reversibility, exposure and trigger origin — not authorship: an exhaustive hard-gate list (self-modification, reach-widening memory, real checkout, exposure, money above bounded defaults, credentials/deployment, Project direction) is pre-approved per instance; every other Project-internal write executes from a `manual` origin under bounds — the single exception being an Agent writing its own persona on an `agent`-scope entry, a first one as much as a revision, governed by ADR 0003 §5 — (fan-out safety ceiling ≤ 5/turn, narrower conversation pacing under ADR 0019, spend at the pipeline default with the remainder offered once) and is reviewed after via Updates with undo; a default flips from proposal to direct only once that review exists |
-| [0018](decisions/0018-room-as-visibility-boundary.md) | A Room is a visibility boundary, not a topic: its roster answers who may see, per-message recipients answer who is asked. Rooms are an explicit Project entry beside Agents, a separate relation whose Project link grants no Room membership, and a limited Room gives non-members no existence signal. The mainline Room is created with the Project like its Brief v1; Assistant provisioning and Conversation execution setup happen through an explicit draft action before the first message |
+| [0018](decisions/0018-room-as-visibility-boundary.md) | Room visibility, limited Room membership, mainline creation, conversation setup, and frozen conversation audiences when an invitation excludes history |
 | [0019](decisions/0019-project-has-no-type-field.md) | A Project has no type field; its kind is derived from the goal and what it holds, and the conversation advances one step at a time |
 | [0020](decisions/0020-instance-update-through-deployer-pull.md) | Instance update runs through a deployer pull loop: the server keeps a job table and never gains Docker authority; the instance administrator's request is the ADR 0017 approval (no Proposal, no second confirmation); update = latest on the configured channel; soft drain of automation Runs; a failed stage stops the job with no automatic rollback; the deployer never recreates itself |
 | [0021](decisions/0021-files-code-codemirror-drafts-and-input-resources.md) | Files & Code uses CodeMirror for complete text files; PostgreSQL recovery drafts remain private pending state while the Project Folder stays canonical; sent file state freezes as an immutable message resource read lazily through Run-scoped governed tools |
 | [0022](decisions/0022-acp-runtime-authority-and-schema-epoch.md) | AgentRuntimeProfile is the mutable Agent deployment/backend authority; Agent loops use the single ACP adapter, bounded provider work has explicit execution shape, and the pre-release schema epoch is reset once after cutover |
-| [0023](decisions/0023-authentication-foundation-schema-epoch.md) | The completed authentication foundation replaced the provisional auth migrations with a Drizzle-generated baseline; earlier databases had no upgrade path or compatibility shim |
-| [0024](decisions/0024-access-reading-and-execution-integrity-schema-epoch.md) | This release's schema changes were folded into a new Drizzle-generated baseline with the contract steps applied directly; earlier databases are recreated, not upgraded |
-| [0025](decisions/0025-unpublished-migration-squash.md) | Unpublished plan migrations may be squashed into one formal migration, with explicit data-preserving history conversion for existing databases |
+| [0025](decisions/0025-unpublished-migration-squash.md) | Unpublished plan migration squashes preserve data through explicit history conversion. Also records the completed schema epochs and their recreation boundary |
 | [0026](decisions/0026-sources-isolated-request-execution.md) | Sources-only Host execution, OS network/resource containment and shared per-request account/endpoint admission; generated-code product integration remains gated |
 | [0027](decisions/0027-problem-engine-research-separation.md) | Inquiry owns the generic problem method and round close-out; Task Board status is the only Task progress; Research is a bound capability; no runtime compatibility; one-time cutover and retirement of old-model archives |
 | [0029](decisions/0029-isolated-execution-workspaces.md) | Isolated conversation/delegation workspaces, frozen change sets, verified integration and durable cleanup; staged implementation |
 | [0028](decisions/0028-operation-execution-core.md) | Proposed operation executor decision and frozen Plan 1 contracts; runtime not enabled |
-| [0030](decisions/0030-plugin-agent-data-access.md) | Plugin data classes (normal/personal/sensitive), data-owner and Space-owner consent, scenario/audience gates, pinned toolsets with live recheck, taint/egress/Memory inheritance, same-owner Agent read attribution and typed core-object ports |
+| [0030](decisions/0030-plugin-agent-data-access.md) | Plugin data classes, owner consent, audience and release gates, attribution, taint, and vendor session isolation and reset fencing |
 | [0031](decisions/0031-runtime-database-roles.md) | Least-privilege runtime and read-only backup database roles beside the offline owner channel; explicit activation/rollback, restore re-grant |
-| [0032](decisions/0032-gmail-on-demand-agent-read.md) | On-demand Agent reads of the owner's Gmail through ADR 0030's sensitive path: core tool registry, owner opt-in, request bounds, release gate, taint and conversation carry-forward, per-Session host state for sensitive plugin data (consent, offering and isolated launch superseded by 0033) |
-| [0033](decisions/0033-gmail-project-consent-and-private-delivery.md) | Gmail Agent reads: one standing owner consent per Project, mailbox (generation) and purpose replacing per-Run consent; ends on revoke/opt-out/disconnect/reconnect; one management card; in-place reads in every ordinary Project conversation (private, Room, mainline) on the conversation's own runtime, the hand-off and private check withdrawn (old cards history only); later turns keep the Project constraint; daily and monitor-match digests in that conversation, upgrade reconfirmation and explicit owner sharing |
-| [0034](decisions/0034-gmail-application-updates.md) | Automatic Application updates from new Gmail mail: an owner-only digest kind confirmed once on the existing card and connection, pinned Agent and model, every new inbox message read semantically, one host-gated fact command (scope, released message, receipt time, rule effect) plus the package's replay, revision and ordering checks, review flag and per-message failure isolation; decisions, deletions and sends stay with the person |
-| [0035](decisions/0035-gmail-shared-project-scope.md) | Gmail across a shared Project: application updates enabled from a Room or the mainline on a card naming its readers (now and later), run in the owner's private execution conversation, posting only structured results on shared applications; one card for several purposes reusing what is allowed, each kept and ended separately; digests pinned to the configuration their card shows; standing read-only member delegation within an owner-set search scope, rechecked per send and at release; copy states actual limits |
-| [0036](decisions/0036-gmail-application-execution-choice.md) | Gmail application updates: the owner chooses on the card any Agent of the Project (or its Assistant, the default without one) and a model it can prove in the background, chosen in two levels (Agent + runtime configuration, then its model), each unavailable configuration or model with its reason; the card opens even when the asking conversation cannot run it; one check for default, echo, choice and acceptance freezes the choice into the owner's private execution conversation; a change is a new card; a ModelProvider configuration is offered only when production admission and its lease accept it and runs isolated to its lease on the strict Host (today OpenCode), judged by the launch's own facts (never a Workspace Location profile), fails before launch rather than falling back to ordinary egress, never has its isolated session resumed with network (separate CLI directories per channel; a networked resume only on the thread's recorded pointer or parked session, read in one snapshot, proven in the launch's own directory and judged again under the thread lock that binds the launch), and only mail an isolated launch received is settled |
-| [0037](decisions/0037-gmail-application-conversation-launch-and-fallback.md) | Gmail application updates: the card offers exactly what the owner's conversation offers (every picker value, aliases and `default`, or the runtime default; a ModelProvider's lease model) and the automation launches as that conversation does; no proof of the answering model is required (the configuration is still applied strictly); only the runtime's explicit, catalog-declared fallback notice stops a round — later reads, facts and flags refused, nothing posted, one notice saying what was handed out cannot be taken back; the Gmail model-only launch is removed; an isolated ModelProvider automation waits for a new card |
-| [0038](decisions/0038-conversation-audience-on-room-join.md) | Joining a Room without its history (the invitation's `share_history`, off by default) atomically freezes every existing conversation to its current audience and opens one new shared conversation; frozen conversations are never widened, the owner may continue in them, and one conversation-audience predicate gates list, direct read, send, attachments, streams, Run/work-product reads, runtime context and Agent notes (`origin_session_id`) |
+| [0033](decisions/0033-gmail-project-consent-and-private-delivery.md) | Gmail standing Project consent, bounded reads, private diagnostics, summaries, combined setup cards, and delegation within the Project |
+| [0034](decisions/0034-gmail-application-updates.md) | Gmail application updates, including authorization and recovery, private execution with shared structured results, model choice and fallback, and review and settlement |
+
+### Consolidated records
+
+Use these destinations for earlier ADR numbers in Git history and test names.
+
+| Earlier ADR | Current decision |
+|---|---|
+| 0023, 0024 | [0025 historical schema epochs](decisions/0025-unpublished-migration-squash.md#historical-schema-epochs) |
+| 0032 | [0033 Gmail reads](decisions/0033-gmail-project-consent-and-private-delivery.md#6-in-place-reads-and-inherited-scope) and [0030 vendor session isolation](decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing) |
+| 0035 | [0033 combined cards and delegation](decisions/0033-gmail-project-consent-and-private-delivery.md#8-summaries-and-combined-cards) and [0034 shared application results](decisions/0034-gmail-application-updates.md#2-private-execution-and-shared-results) |
+| 0036 | [0034 execution choice](decisions/0034-gmail-application-updates.md#3-owner-chosen-execution) and [0030 vendor session isolation](decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing) |
+| 0037 | [0034 model refusal and fallback](decisions/0034-gmail-application-updates.md#4-model-refusal-and-fallback) |
+| 0038 | [0018 conversation history on Room join](decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join) |
 
 ---
 

@@ -648,7 +648,7 @@ export class ProjectResearchOrchestrator {
     if (coverage.some((range) => range.status === "partial")) {
       throw new ResearchWorkspaceMutationError(409, "Continue the partial history backfill before extending into an earlier range");
     }
-    const currentFrom = coverage.map((range) => range.from).sort()[0] ?? optionalString(objectValue(workflowState.initial_intake).from);
+    const currentFrom = earliestCoverageStart(coverage) ?? optionalString(objectValue(workflowState.initial_intake).from);
     if (!currentFrom) throw new ResearchWorkspaceMutationError(409, "The research workflow has no recorded historical coverage");
     const from = optionalString(body.from);
     const to = optionalString(body.to) ?? currentFrom;
@@ -3303,9 +3303,17 @@ function historicalBackfillStateFromWorkflow(
  * a source can offer, in which case there is no earlier range to extend into.
  */
 function coverageReachesFloor(workflowState: Record<string, unknown>): boolean {
-  const earliest = historyCoverage(workflowState).map((range) => range.from).sort()[0]
+  const earliest = earliestCoverageStart(historyCoverage(workflowState))
     ?? optionalString(objectValue(workflowState.initial_intake).from);
   return earliest !== undefined && earliest !== null && Date.parse(earliest) <= Date.parse(ARXIV_HISTORY_FLOOR);
+}
+
+function earliestCoverageStart(coverage: readonly { from: string }[]): string | undefined {
+  let earliest: string | undefined;
+  for (const { from } of coverage) {
+    if (earliest === undefined || from < earliest) earliest = from;
+  }
+  return earliest;
 }
 
 function historyCoverage(value: unknown): Array<{ from: string; to: string; operation_id: string; status: "pending" | "completed" | "partial" }> {

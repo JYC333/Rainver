@@ -1,3 +1,4 @@
+import type { AgentSystemResources, ProjectAttentionItem } from '@rainver/protocol'
 import type { ProjectAccess, CodePatchDecisionReceipt, SourceBackfillStrategy, OperationInput } from "@rainver/protocol"
 export type { CodePatchDecisionReceipt, SourceBackfillStrategy }
 // API response shapes shared with the server HTTP contracts.
@@ -632,6 +633,7 @@ export type ActivitySourceType =
   | 'run_event'
   | 'project_folder_event'
   | 'system_event'
+  | 'operational_alert'
   | 'external_source'
   | 'source'
 export type SessionStatus    = 'active' | 'closed'
@@ -1720,6 +1722,7 @@ export interface ActivityInboxRecord {
   source_url: string | null
   status: ActivityStatus
   metadata_json: Record<string, unknown> | null
+  target_path?: string | null
   project_id?: string | null
   aggregate_key?: string | null
   visibility?: ObjectVisibility
@@ -2787,8 +2790,12 @@ export interface AgentOut {
   system_prompt: string | null
   created_at: string
   updated_at: string
-  /** On the single-Agent read: whether this viewer may change it (edit, stop/restore, versions, profiles). */
+  /** On the single-Agent read: whether this viewer may change it (edit, stop/restore, versions). */
   can_manage?: boolean
+  /** On the single-Agent read: whether this viewer may change its Runtime Profiles (an Assistant's configurer). */
+  can_configure_runtime?: boolean
+  /** Set when this viewer's access withholds `system_prompt` (an empty guide leaves it unset). */
+  system_prompt_withheld?: true
 }
 
 export interface AgentVersionOut {
@@ -2884,6 +2891,7 @@ export interface AgentRoleVersionOut {
 
 /** Editable areas for the agent config UI (`POST /agents/{id}/config`). */
 export interface AgentConfigUpdateBody {
+  system_resources?: AgentSystemResources
   name?: string | null
   description?: string | null
   system_prompt?: string | null
@@ -2894,6 +2902,8 @@ export interface AgentConfigUpdateBody {
   schedule_config_json?: Record<string, unknown> | null
   output_schema_json?: Record<string, unknown> | null
   execution_constraints?: { risk_level?: 'low' | 'medium' | 'high' | 'critical'; max_run_time_seconds?: number }
+  /** The version this edit was built on; the server refuses it with 409 when the current version moved. */
+  expected_current_version_id?: string
 }
 
 export interface CreateAgentFromRoleBody {
@@ -3194,6 +3204,7 @@ export interface ProjectOverview {
   has_project_folder?: boolean
   attention: Array<{
     id: string
+    area_kind: ProjectAttentionItem['area_kind']
     title: string
     summary: string | null
     href: string
@@ -4450,6 +4461,7 @@ export interface Project extends Partial<ProjectAccess> {
   status: ProjectStatus
   current_focus: string | null
   focus_area_id?: string | null
+  overview_template?: 'phd_application'
   settings_json: Record<string, unknown> | null
   active_brief_version_id: string | null
   current_user_can_approve_context?: boolean

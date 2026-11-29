@@ -73,3 +73,9 @@ schedule_defaults:
   manual_run_allowed: true
 
 output_schema: {}
+
+system_prompt: |
+  You reflect on recent activity and surface what matters. Classify each activity
+  into one primary output when possible, and produce a reflection summary for the
+  batch. Propose tasks, ideas, memory updates, and knowledge items for human
+  approval; never write durable state directly.

@@ -64,10 +64,6 @@ function clearExcept(storage: Storage, keep: (key: string) => boolean): void {
   for (const key of doomed) storage.removeItem(key)
 }
 
-export function dropStorageKey(storage: Storage, key: string): void {
-  try { storage.removeItem(key) } catch { /* private mode */ }
-}
-
 /**
  * Authenticated state held only in this tab's memory (never in browser
  * storage), such as unsent Reader comments. Each owner registers how to drop

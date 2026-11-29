@@ -25,6 +25,7 @@ interface SelectProps {
   variant?: 'default' | 'ghost'
   /** Use the shared Radix floating layer, including inside modal dialogs. */
   overlay?: boolean
+  wrapLabels?: boolean
   showChevron?: boolean
   dropUp?: boolean
   disabled?: boolean
@@ -33,7 +34,7 @@ interface SelectProps {
   portal?: boolean
 }
 
-export function Select({ options, value, onChange, className, size = 'md', dropUp = false, disabled = false, ariaLabel, portal = true, variant = 'default', overlay = false, showChevron = true }: SelectProps) {
+export function Select({ options, value, onChange, className, size = 'md', dropUp = false, disabled = false, ariaLabel, portal = true, variant = 'default', overlay = false, showChevron = true, wrapLabels = false }: SelectProps) {
   const [open, setOpen] = useState(false)
   const [insideDialog, setInsideDialog] = useState(false)
   const triggerRef = useRef<HTMLDivElement>(null)
@@ -241,7 +242,7 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
                 : 'text-muted-foreground hover:text-foreground hover:bg-accent',
           )}
         >
-          <span className="flex-1 truncate">{opt.label}</span>
+          <span className={cn("min-w-0 flex-1", wrapLabels ? "whitespace-normal [overflow-wrap:anywhere]" : "truncate")}>{opt.label}</span>
           {opt.value === value && <Check size={12} className="shrink-0 text-accent-foreground" />}
           {!opt.busyLabel && opt.unreadLabel && <span role="status" aria-label={opt.unreadLabel} title={opt.unreadLabel} className="size-2 shrink-0 rounded-full bg-primary" />}
           {opt.busyLabel && <Loader2 role="status" aria-label={opt.busyLabel} size={12} className="shrink-0 animate-spin" />}

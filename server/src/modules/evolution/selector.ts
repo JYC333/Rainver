@@ -20,13 +20,12 @@ interface EvolutionSelectorInput {
 interface ScoredStrategy {
   strategy: EvolutionStrategyAssetRow;
   score: number;
-  matchedSignals: string[];
-  targetCompatibility: number;
+  confidence: number;
 }
 
 export class EvolutionSelector {
   select(input: EvolutionSelectorInput): EvolutionSelection {
-    const inputSignalTypes = input.signals.map((signal) => signal.signal_type);
+    const inputSignalTypes = new Set(input.signals.map((signal) => signal.signal_type));
     const inputSignalIds = input.signals.map((signal) => signal.id);
     const rejectedReasons: Array<Record<string, unknown>> = [];
     const scored: ScoredStrategy[] = [];
@@ -53,24 +52,25 @@ export class EvolutionSelector {
         continue;
       }
 
-      const matches = strategySignals(strategy).filter((signalType) => inputSignalTypes.includes(signalType));
-      const signalScore = inputSignalTypes.length === 0
+      const matches = strategySignals(strategy).filter((signalType) => inputSignalTypes.has(signalType));
+      const signalScore = input.signals.length === 0
         ? 0.1
-        : Math.min(1, matches.length / Math.max(1, inputSignalTypes.length));
-      const score = (targetCompatibility * 0.35) + (signalScore * 0.45) + (confidenceScore(strategy) * 0.2);
-      scored.push({ strategy, score, matchedSignals: matches, targetCompatibility });
+        : Math.min(1, matches.length / Math.max(1, input.signals.length));
+      const confidence = confidenceScore(strategy);
+      const score = (targetCompatibility * 0.35) + (signalScore * 0.45) + (confidence * 0.2);
+      scored.push({ strategy, score, confidence });
       scoreTrace[strategy.id] = {
         strategy_key: strategy.strategy_key,
         score,
         matched_signal_types: matches,
         target_compatibility: targetCompatibility,
-        confidence_score: confidenceScore(strategy),
+        confidence_score: confidence,
       };
     }
 
     scored.sort((a, b) =>
       b.score - a.score
-      || confidenceScore(b.strategy) - confidenceScore(a.strategy)
+      || b.confidence - a.confidence
       || a.strategy.strategy_key.localeCompare(b.strategy.strategy_key),
     );
     const selected = scored[0]?.strategy ?? null;

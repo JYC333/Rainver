@@ -38,8 +38,9 @@ beforeEach(() => {
 describe('the kept Reading list', () => {
   it('offers neighbours in list order, skipping items the person may only see a summary of', () => {
     const list = sequence([entry('a'), entry('b', { full: false }), entry('c'), entry('d', { full: false })])
-    expect(neighbours(list, at('c'))).toMatchObject({ previous: { source_item_id: 'a' }, next: null })
-    expect(neighbours(list, at('a'))).toMatchObject({ previous: null, next: { source_item_id: 'c' } })
+    expect(neighbours(list, at('c'))).toMatchObject({ index: 2, previous: { source_item_id: 'a' }, next: null })
+    expect(neighbours(list, at('a'))).toMatchObject({ index: 0, previous: null, next: { source_item_id: 'c' } })
+    expect(neighbours(list, at('missing'))).toEqual({ index: -1, previous: null, next: null })
   })
 
   it('belongs to its Space and list address only', () => {

@@ -37,16 +37,26 @@ function candidateLabels(candidates: readonly RoomLiveInputCandidate[], t: Retur
     t(candidate.delivery === 'live' ? 'conversation_ui.surface.live_choice.running' : 'conversation_ui.surface.live_choice.waiting'),
     candidate.delegated ? t('conversation_ui.surface.live_choice.delegated') : null,
   ].filter(Boolean).join(' · '))
-  const repeated = (labels: string[], index: number) => labels.filter(label => label === labels[index]).length > 1
+  const countLabels = (labels: string[]) => {
+    const counts = new Map<string, number>()
+    for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1)
+    return counts
+  }
+  const baseCounts = countLabels(base)
   const timed = base.map((label, index) => {
     const started = candidates[index]!.started_at
-    return repeated(base, index) && started
+    return baseCounts.get(label)! > 1 && started
       ? `${label} · ${t('conversation_ui.surface.live_choice.started', { time: new Date(started).toLocaleString(locale) })}`
       : label
   })
-  return timed.map((label, index) => repeated(timed, index)
-    ? `${label} · ${t('conversation_ui.surface.live_choice.ordinal', { n: timed.slice(0, index + 1).filter(other => other === label).length })}`
-    : label)
+  const timedCounts = countLabels(timed)
+  const ordinals = new Map<string, number>()
+  return timed.map(label => {
+    if (timedCounts.get(label)! === 1) return label
+    const n = (ordinals.get(label) ?? 0) + 1
+    ordinals.set(label, n)
+    return `${label} · ${t('conversation_ui.surface.live_choice.ordinal', { n })}`
+  })
 }
 
 /**
@@ -154,10 +164,11 @@ export function RoomLiveInputStatus({ deliveries, scope, disabled = false, onSta
     setResending(messageId)
     try { await onResend(messageId) } finally { resendingRef.current = false; setResending(null) }
   }, [onResend])
-  if (deliveries.length === 0) return null
+  const visibleDeliveries = deliveries.filter(item => item.state !== 'injected' && item.state !== 'delivered_with_results')
+  if (visibleDeliveries.length === 0) return null
   return (
     <div className="space-y-1">
-      {deliveries.map(item => {
+      {visibleDeliveries.map(item => {
         const agent = item.agent_name ?? t('conversation_ui.surface.live_choice.agent')
         const lost = unreadable.has(item.message_id) && OWED.has(item.state)
         const failed = lost || item.state === 'not_injected' || item.state === 'unconfirmed'

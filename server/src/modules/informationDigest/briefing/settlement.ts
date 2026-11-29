@@ -180,7 +180,7 @@ async function settleVersion(db: Queryable, run: RunRecord, context: NonNullable
       const error = (current.error_json ?? {}) as { error_code?: unknown };
       await repository.settle(row.space_id, row.id, run.id, {
         status: "failed",
-        errorCode: typeof error.error_code === "string" ? error.error_code.slice(0, 64) : "briefing_run_failed",
+        errorCode: typeof error.error_code === "string" ? error.error_code : "briefing_run_failed",
         errorMessage: current.error_message,
       });
       return adapter;

@@ -24,7 +24,7 @@ export function systemSettingsOperationRegistrations(definitions:ReadonlyMap<str
     authorize:(db,_raw,a)=>adminOnly(db,config,user(a)),
     authorizeResult:(db,_raw,a)=>adminOnly(db,config,user(a)),
     policyContext:settingsPolicyContext,
-    fingerprintInput:input=>keyedSecretFingerprint(config,input,['managed_host_proxy_url']),
+    fingerprintInput:input=>keyedSecretFingerprint(config,input,['managed_host_proxy_url','voice_transcription_api_key']),
     async execute(db,raw,a){
       return InstanceOperationsSettingsSchema.parse(await new InstanceOperationsSettingsService(config,db).update(user(a),raw as never));
     },

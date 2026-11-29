@@ -1,4 +1,6 @@
-import {ProjectPluginSlots} from '../plugins/PluginSlot'
+import { ProjectNotificationsDialog } from './ProjectNotificationsDialog'
+import type { ProjectAreaOutletContext } from './ProjectAreaLayout'
+import {PluginSlot, ProjectPluginSlots} from '../plugins/PluginSlot'
 import {ProjectPluginBindingsCard} from '../plugins/ProjectPluginBindingsCard'
 import ProjectMembersDialog from './ProjectMembersDialog'
 import { useState, useEffect, useCallback, useRef, type MouseEvent } from 'react'
@@ -183,7 +185,7 @@ function EditProjectDialog({ project, overview, open, onOpenChange, onSaved }: E
  * a mode selector here: each of those is already on this screen.
  */
 export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged?: () => void } = {}) {
-  const layout = useOutletContext<{ onAccessChanged?: () => void } | null>()
+  const layout = useOutletContext<Partial<ProjectAreaOutletContext> | null>()
   const { t } = useAppTranslation()
   const { projectId } = useParams<{ projectId: string }>()
   const [searchParams] = useSearchParams()
@@ -206,6 +208,7 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false)
   const [archiving, setArchiving] = useState(false)
   const settingsRequest = searchParams.get('settings')
+  const [notificationsOpen, setNotificationsOpen] = useState(false)
   const [runtimeSettingsOpen, setRuntimeSettingsOpen] = useState(false)
 
   useEffect(() => {
@@ -335,6 +338,12 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
   }
 
   const canEdit = project.current_user_can_write === true
+  const pulse = projectId && <ProjectPulse
+    projectId={projectId}
+    overview={kernelOverview}
+    onOverviewChanged={refreshOverview}
+    onDefineGoal={canEdit ? () => setBriefGoalOpen(true) : undefined}
+  />
   return (
     <div className="p-6 space-y-6">
       <Link to="/projects" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors">
@@ -379,6 +388,9 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
           {!accessLimited && <Button variant="outline" size="sm" onClick={() => setRuntimeSettingsOpen(true)}>
             {t('conversation_ui.preflight.runtime_settings')}
           </Button>}
+          {!accessLimited && <Button variant="outline" size="sm" onClick={() => setNotificationsOpen(true)}>
+            {t('notifications.projectTitle')}
+          </Button>}
           {!accessLimited && canEdit && <>
           <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setEditOpen(true)}>
             <SettingsIcon className="size-3.5" />
@@ -401,6 +413,12 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
         {project.current_user_grantable_member_role && <p className="text-sm text-muted-foreground">{t('management_ui.project_members.manager_help')}</p>}
         <Button variant="outline" size="sm" onClick={refreshAccess}>{t('management_ui.project_members.refresh_access')}</Button>
       </Card> : <>
+      {layout?.pluginLayout && <PluginSlot
+        pluginId={layout.pluginLayout.pluginId}
+        entryId={layout.pluginLayout.overview}
+        placement="project.overview.card"
+        fallback={pulse}
+      />}
       {/* What this Project is for, and what it is on right now. */}
       <Card className="p-4">
         <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -436,7 +454,7 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
         </div>
       </Card>
 
-      <ProjectPluginSlots placement="project.overview.card"/>
+      <ProjectPluginSlots placement="project.overview.card" />
 
       {/* Owner-only pending history and manual entry; opening settings is not completion. */}
       {projectId && <ProjectHistoryImport projectId={projectId} />}
@@ -445,20 +463,9 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
              Project writers; readers have no draft to edit. */}
       {projectId && project.current_user_can_write === true && <ProjectPublicSummaryCard projectId={projectId} />}
 
-      {/* The situation, before anyone opens the Board: what is waiting on this
-             person, what is moving, and what has been reported lately. */}
-      {projectId && (
-        <ProjectPulse
-          projectId={projectId}
-          overview={kernelOverview}
-          /* The overview owns the attention list, so acting on an item from
-             Pulse has to reload it here — a suggestion that stays on the list
-             after being taken is the failure the classes exist to prevent. */
-          onOverviewChanged={refreshOverview}
-          onDefineGoal={canEdit ? () => setBriefGoalOpen(true) : undefined}
-        />
-      )}
+      {!layout?.pluginLayout && pulse}
 
+      {notificationsOpen && <ProjectNotificationsDialog key={project.id} projectId={project.id} onClose={() => setNotificationsOpen(false)} />}
       <Dialog open={runtimeSettingsOpen} onOpenChange={setRuntimeSettingsOpen}>
         <DialogContent>
           <DialogHeader>

@@ -86,7 +86,15 @@ no configured Folder test/build commands are required. Evidence is explicitly
 Agent-attested, not an independently repeated test result. No applicable checks
 must be described honestly. The Host compares the captured tree with that
 checked version and rejects unresolved changes before native fast-forward/CAS.
-Target movement returns to the same Agent for another prepare/check cycle.
+Target movement during a live publish returns to the same Agent for another
+prepare/check cycle. A Host-confirmed, checked publication that encounters a
+busy target may hand off its exact target commit, verified tree and frozen plan
+to the existing controlled integration Job while the Run is live. The Job waits
+for that Run to succeed and for its source checkpoint, then rechecks present
+authority, egress, target commit and tree before publication. Cancellation,
+unsuccessful Run completion or target/tree changes stop that handoff.
+The handoff reuses the controlled merge Job, its deferral behavior and the
+existing Host publication checks and CAS.
 Ordinary output validation and materialization still run on the final response;
 a file publication is its own authorized operation, not a deferred consequence
 of that response. Legacy Task acceptance/verification remains unchanged.
@@ -287,7 +295,8 @@ its primary Location (`projectFolders/delegatedWorkspacePlacement.ts`):
 - **Read-only child → review at a frozen version.** On a personal Host that
   advertises `execution_workspaces.shared_review = 1` and verified read-only
   namespaces, a reviewer with no concurrent user of that worktree reads the
-  coordinator's worktree at the coordinator's saved checkpoint
+  coordinator's worktree at its saved checkpoint or the newer saved checkpoint
+  of a successful serial child in the same open batch
   (`ExecutionWorkspaceRef.review_commit`). The Host refuses unless the branch,
   HEAD and a clean tree equal that commit, holds the worktree lease shared (so
   readers run together and no writer, cleanup or release runs beside them) and
@@ -311,7 +320,8 @@ its primary Location (`projectFolders/delegatedWorkspacePlacement.ts`):
   these checks.
 - **Everything else keeps an isolated fork** from the parent checkpoint:
   parallel writers, readers beside a writer of that same tree, attachments,
-  strict or non-capable Hosts. Independent fork writers do not block a frozen
+  strict or non-capable Hosts. Read-only forks use the same verified saved
+  basis as shared reviews. Independent fork writers do not block a frozen
   shared review. Pending reviews also participate in writer placement before
   the Host acquires their shared lease. An unavailable/moved parent, pending or
   blocked checkpoint recovery, or unfinished publication explicitly blocks

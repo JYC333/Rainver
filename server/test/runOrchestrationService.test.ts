@@ -49,6 +49,7 @@ async function completeCodexProtocol(
   text: string,
   sessionId = "session-1",
   version: string | null = null,
+  metering: Record<string, unknown> = { usage: { inputTokens: 12, outputTokens: 3, totalTokens: 20, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 1 } },
 ): Promise<void> {
   if (!controller) throw new Error("expected ACP stdio controller");
   const sent: Record<string, unknown>[] = [];
@@ -109,14 +110,7 @@ async function completeCodexProtocol(
     id: prompt.id,
     result: {
       stopReason: "end_turn",
-      usage: {
-        inputTokens: 12,
-        outputTokens: 3,
-        totalTokens: 20,
-        cachedReadTokens: 4,
-        cachedWriteTokens: 0,
-        thoughtTokens: 1,
-      },
+      ...metering,
     },
   }, send, close);
   const result = controller.result();
@@ -2501,6 +2495,41 @@ describe("RunOrchestrationService", () => {
       command_source: "job",
     })).resolves.toMatchObject({ status: "succeeded" });
     expect(repo.runEvents.some((event) => event.error_code === "managed_tool_degraded")).toBe(false);
+  });
+
+  it("records per-model ACP usage even when the response omits aggregate usage", async () => {
+    const repo = new FakeRepo();
+    const usageObservations: unknown[] = [];
+    repo.run = run({
+      runtime_profile_snapshot_json: DEFAULT_ACP_PROFILE_SNAPSHOT,
+      runtime_key: "codex_cli",
+      model_provider_id: null,
+      required_sandbox_level: "none",
+    });
+    const service = orchestration(repo, {
+      policyEnforcer: allowPolicy,
+      usageRecorder: async (observation) => { usageObservations.push(observation); },
+      hostKindResolver: onBuiltinHost,
+      ...daemonCli({
+        async runCommand(input) {
+          await completeCodexProtocol(input.stdio_controller, "done", "session-1", null, {
+            _meta: { quota: { model_usage: [
+              { model: "model-a", token_count: { inputTokens: 12, outputTokens: 3, totalTokens: 15 } },
+              { model: "model-b", token_count: { inputTokens: 4, outputTokens: 1, totalTokens: 5 } },
+            ] } },
+          });
+          return { returncode: 0, stdout: "done", stderr: "", timed_out: false };
+        },
+      }),
+    });
+
+    await expect(service.executeRun({
+      run_id: "run-1", space_id: "space-1", worker_id: "worker-1", command_source: "job",
+    })).resolves.toMatchObject({ status: "succeeded" });
+    expect(usageObservations).toMatchObject([
+      { model: "model-a", usage_details: { input: 12, output: 3, total: 15 } },
+      { model: "model-b", usage_details: { input: 4, output: 1, total: 5 } },
+    ]);
   });
 
   it("meters the turn that parked a Run on a delegated dependency", async () => {

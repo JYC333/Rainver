@@ -1,11 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ModelProviderOut, ProviderVendorOut } from '../../../api/client'
+import { providersApi, type ModelProviderOut, type ProviderVendorOut } from '../../../api/client'
 import i18n from '../../../i18n'
 import ProviderCard from '../components/ProviderCard'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock('../../../api/client', () => ({ providersApi: { patch: vi.fn(), grant: vi.fn() } }))
+vi.mock('../../../api/client', () => ({ providersApi: { patch: vi.fn(), grant: vi.fn(), models: vi.fn(async () => ({models: ['gpt-4o', 'gpt-4.1'], source: 'live'})) } }))
 vi.mock('../../network_profiles/NetworkProfileSelector', () => ({ default: () => null }))
 
 const vendors: ProviderVendorOut[] = [{
@@ -52,6 +52,18 @@ describe('ProviderCard', () => {
     expect(screen.getByText('Default chat model')).toBeInTheDocument()
   })
 
+  it.each(['gpt-4.1', 'Default'])('saves %s from the provider model list', async choice => {
+    vi.mocked(providersApi.patch).mockResolvedValueOnce(provider)
+    renderCard()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(providersApi.models).toHaveBeenCalledWith(provider.id, true)
+    fireEvent.click(screen.getByRole('button', { name: 'Default chat model' }))
+    fireEvent.click(await screen.findByRole('option', { name: choice }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.patch).toHaveBeenLastCalledWith(provider.id,
+      expect.objectContaining({ default_model: choice === 'Default' ? null : choice })))
+  })
+
   it('reads in Chinese, keeping the provider and model names as written', async () => {
     await i18n.changeLanguage('zh-CN')
     renderCard()
@@ -67,6 +79,6 @@ describe('ProviderCard', () => {
     fireEvent.click(screen.getByRole('button', { name: '编辑' }))
     expect(screen.getByPlaceholderText('替换 API 密钥（可选）')).toBeInTheDocument()
     expect(screen.getByText('默认对话模型')).toBeInTheDocument()
-    expect(screen.getAllByDisplayValue('gpt-4o').length).toBe(2)
+    expect(screen.getByRole('button', { name: '默认对话模型' })).toHaveTextContent('gpt-4o')
   })
 })

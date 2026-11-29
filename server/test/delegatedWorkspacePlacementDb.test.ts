@@ -4,7 +4,7 @@ import {SYSTEM_ACTION_REGISTRY} from '@rainver/protocol';
 import {workspaceActionApplicability} from '../src/modules/projectFolders/workspaceActionRules.js';
 import type {OperationActor} from '@rainver/protocol';
 import {randomUUID} from 'node:crypto';
-import {beforeEach,describe,expect,it} from 'vitest';
+import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject} from './support/domainSeeds.js';
@@ -664,7 +664,14 @@ describe('delegated workspace placement',()=>{
       const nativeRegistry=new JobHandlerRegistry();registerExecutionWorkspaceJobs(nativeRegistry,config,hosts);
       const nativeWorker=new JobWorker(new PgJobQueueRepository(db.pool),nativeRegistry,`native-round-${round}-${i}`,['execution_workspace_native_integrate']);
       const activeNative=async()=>Number((await db.pool.query("SELECT count(*) FROM jobs WHERE job_type='execution_workspace_native_integrate' AND status IN ('pending','claimed','running') AND payload_json->>'change_set_id'=$1",[bound.changeSetId])).rows[0].count);
-      for(let delivery=0;await activeNative()>0&&delivery<20;delivery++)expect(await nativeWorker.processOne()).toMatchObject({status:'completed'});
+      for(let delivery=0;await activeNative()>0&&delivery<20;delivery++){
+       const result=await vi.waitFor(async()=>{
+        const outcome=await nativeWorker.processOne();
+        expect(outcome.status).not.toBe('idle');
+        return outcome;
+       },{timeout:10_000,interval:50});
+       expect(result).toMatchObject({status:'completed'});
+      }
       expect(await activeNative()).toBe(0);
       expect(git(['rev-parse','HEAD'],main.root)).toBe(deliveredHead);
      const processHandle=liveLaunches.get(id)?.process;
@@ -968,6 +975,22 @@ describe('frozen delegated review basis',()=>{
  const C='c'.repeat(40);
  const counts=async()=>(await db.pool.query("SELECT (SELECT count(*) FROM execution_workspaces)::int AS w,(SELECT count(*) FROM workspace_change_sets)::int AS c,(SELECT count(*) FROM execution_workspace_runs)::int AS b")).rows[0];
  beforeEach(async()=>{if(db.available)await capabilities({execution_workspaces:{version:2,reclaim:5,shared_review:1},workspace_read_only:{supported:true,mechanism:'bwrap-v1',reason:null}});});
+
+ it('pins new reviewers to a successful serial child checkpoint in the same batch',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const c=await coordinator();
+  const writer=await child(c.parent,'write','running');
+  expect(await ensurePrimaryExecutionWorkspace(db.pool,await load(writer),HOST,LOCATION)).toMatchObject({sharedWithCoordinator:true});
+  await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1",[writer]);
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved',checkpoint_commit=$2 WHERE run_id=$1",[writer,C]);
+  await db.pool.query("UPDATE execution_workspaces SET head_commit=$2 WHERE id=$1",[c.workspace,C]);
+  const first=await child(c.parent,'read');
+  await expect(ensurePrimaryExecutionWorkspace(db.pool,await load(first),HOST,LOCATION)).rejects.toThrow('workspace_placement_blocked:parent_checkpoint_moved');
+  await db.pool.query("UPDATE workspace_change_sets SET source_commit=$2 WHERE id=$1",[c.changeSet,C]);
+  for(const reviewer of [first,await child(c.parent,'read')]){
+   expect(await ensurePrimaryExecutionWorkspace(db.pool,await load(reviewer),HOST,LOCATION)).toMatchObject({review:{commit:C},ref:{review_commit:C}});
+  }
+ });
 
  it('replays the frozen review verbatim after the coordinator moved instead of re-placing or forking it',async ctx=>{
   if(!db.available)return ctx.skip();

@@ -1,49 +1,19 @@
 import type { ServerConfig } from "../../config.js";
 import type { OfficialPluginDescriptor } from "@rainver/protocol";
 
-/**
- * Static in-memory registry of official optional modules bundled with this
- * codebase. Pure data — no DB access, no side effects.
- *
- * To add a new official optional module:
- *   1. Create its descriptor under `official/<pluginId>.ts`.
- *   2. Add it to OFFICIAL_PLUGINS below.
- *   3. Add its package under `plugins/official/<plugin-id>/` if it contributes
- *      routes, jobs, scheduled tasks, or proposal appliers.
- *   4. Add a frontend entry in the web module registry (apps/web modules/registry.ts).
- *   5. Add installer-managed plugin migrations for any plugin-owned domain tables.
- */
-const OFFICIAL_PLUGINS: readonly OfficialPluginDescriptor[] = [];
-
-/** All registered official plugin descriptors, indexed by id for O(1) lookup. */
-const PLUGIN_MAP = new Map<string, OfficialPluginDescriptor>(
-  OFFICIAL_PLUGINS.map((d) => [d.id, d]),
-);
-
-export function listOfficialPlugins(config?:ServerConfig): readonly OfficialPluginDescriptor[] {
-  return [...OFFICIAL_PLUGINS,...(config ? operationDescriptors.get(config)?.values() ?? [] : [])];
+/** Official descriptors are derived from validated operation packages per server configuration. */
+export function listOfficialPlugins(config: ServerConfig): readonly OfficialPluginDescriptor[] {
+  return [...(operationDescriptors.get(config)?.values() ?? [])];
 }
 
-export function getOfficialPlugin(pluginId: string,config?:ServerConfig): OfficialPluginDescriptor | undefined {
-  return PLUGIN_MAP.get(pluginId) ?? (config ? operationDescriptors.get(config)?.get(pluginId) : undefined);
-}
-
-/** Validates that no two descriptors share the same id. Throws at startup if violated. */
-export function assertPluginRegistryIntegrity(): void {
-  const ids = OFFICIAL_PLUGINS.map((d) => d.id);
-  const seen = new Set<string>();
-  for (const id of ids) {
-    if (seen.has(id)) {
-      throw new Error(`OfficialPluginRegistry: duplicate plugin id "${id}"`);
-    }
-    seen.add(id);
-  }
+export function getOfficialPlugin(pluginId: string, config: ServerConfig): OfficialPluginDescriptor | undefined {
+  return operationDescriptors.get(config)?.get(pluginId);
 }
 
 const contractsByConfig=new WeakMap<ServerConfig,ReadonlyMap<string,string>>();
-export function operationContract(id:string,config?:ServerConfig){return config?contractsByConfig.get(config)?.get(id):undefined;}
+export function operationContract(id:string, config: ServerConfig){return contractsByConfig.get(config)?.get(id);}
 const pendingByConfig=new WeakMap<ServerConfig,ReadonlySet<string>>();
-export function operationPluginPending(id:string,config?:ServerConfig){return !!config&&!!pendingByConfig.get(config)?.has(id);}
+export function operationPluginPending(id:string, config: ServerConfig){return pendingByConfig.get(config)?.has(id) ?? false;}
 const operationDescriptors=new WeakMap<ServerConfig,Map<string,OfficialPluginDescriptor>>();
 export function registerOperationDescriptors(config:ServerConfig,descriptors:readonly OfficialPluginDescriptor[],pending:readonly string[]=[],contracts:ReadonlyMap<string,string>=new Map()):()=>void{
   const ids=new Set<string>();

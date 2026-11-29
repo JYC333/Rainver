@@ -10,12 +10,12 @@ describe("Google sign-in destination", () => {
   it("returns to home or the requested local destination after sign-in", async () => {
     const config = loadConfig({ PUBLIC_BASE_URL: "https://rainver.example.test", GOOGLE_CLIENT_ID: "client", GOOGLE_CLIENT_SECRET: "secret" });
     const app = createServerApp(config, { logger: false });
-    let callbackURL: string | undefined;
+    let signInBody: unknown;
     const runtime = {
       auth: {
         options: { baseURL: config.frontendUrl, basePath: "/api/v1/auth" },
         handler: async (request: Request) => {
-          ({ callbackURL } = await request.json());
+          signInBody = await request.json();
           return Response.json({ url: "https://accounts.google.example/authorize" });
         },
       },
@@ -27,9 +27,10 @@ describe("Google sign-in destination", () => {
         ["/projects?tab=active#recent", "/projects?tab=active#recent"],
         ["//other.example/path", "/home"],
       ]) {
+        signInBody = undefined;
         const reply = await app.inject({ url: `/api/v1/auth/google?next=${encodeURIComponent(next)}` });
         expect(reply.statusCode).toBe(307);
-        expect(callbackURL).toBe(`${config.frontendUrl}${expected}`);
+        expect(signInBody).toMatchObject({ callbackURL: `${config.frontendUrl}${expected}` });
       }
     } finally {
       await app.close();

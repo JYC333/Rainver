@@ -75,4 +75,23 @@ describe("serendipity selection", () => {
     expect(selected[1]?.components.stance_opposition).toBe(1);
     expect(selected[1]?.rationale).toContain("opposite conclusion");
   });
+
+  it("falls back to exploration after higher-priority candidates are used", () => {
+    const distant = candidate({ pool_id: "distant", source_item_id: "distant", target_domain_key: "history" });
+    const selected = selectSerendipity([
+      distant,
+      { ...distant, source_item_id: "distant-duplicate" },
+      candidate({ pool_id: "adjacent", source_item_id: "adjacent", target_domain_key: "software_engineering" }),
+      candidate({ pool_id: "exploration", source_item_id: "exploration", target_domain_key: "history", occurred_at: "2025-01-01T00:00:00Z" }),
+    ], {
+      coveredDomains: ["artificial_intelligence"], depthCounts: {}, genreCounts: {}, stanceByTarget: {},
+    }, "warm", 4, new Date("2026-08-06T23:59:59.999Z"));
+
+    expect(selected.map((item) => [item.candidate.pool_id, item.quotaSlot])).toEqual([
+      ["distant", "serendipity:distant:1"],
+      ["adjacent", "serendipity:adjacent:1"],
+      ["exploration", "serendipity:exploration:2"],
+    ]);
+    expect(selected[2]?.rationale).toContain("exploration direction");
+  });
 });

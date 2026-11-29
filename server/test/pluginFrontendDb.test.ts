@@ -1,3 +1,4 @@
+import { postgresFixtureCommand } from "./support/pgFixtureCommand.js";
 import { agentsModule } from '../src/modules/agents/index.js';
 import { projectFoldersModule } from '../src/modules/projectFolders/index.js';
 import { projectWorkModule } from '../src/modules/projectWork/index.js';
@@ -5,9 +6,9 @@ import { agentAttentionModule } from '../src/modules/agentAttention/index.js';
 import { focusAreasModule } from '../src/modules/focusAreas/index.js';
 import { setOperationPluginEnabled } from '../src/modules/plugins/lifecycle.js';
 import { roomsModule } from '../src/modules/rooms/index.js';
-import { it, expect, inject, afterEach } from 'vitest';
+import { it, expect, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { mkdir } from 'node:fs/promises';
@@ -287,11 +288,8 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
       exact: true
     }).waitFor();
     // Real pg_dump/restore strips role ownership/ACL; host reconcile repairs before a browser reload reads the old data.
-    const context = inject('sharedPostgres'),
-      uri = new URL(db.connectionUri);
-    if (!context.containerId) throw new Error('Shared PG container identity required');
-    const args = ['-U', decodeURIComponent(uri.username), '-d', uri.pathname.slice(1)];
-    const dump = execFileSync('docker', ['exec', context.containerId, 'pg_dump', ...args, '-Fc', '--schema=plugin_operation_probe']);
+    const postgres = postgresFixtureCommand(db.connectionUri);
+    const dump = postgres.exec("pg_dump", ["-Fc", "--schema=plugin_operation_probe"]);
     await field.fill('After dump');
     await page.getByRole('button', {
       name: 'Save',
@@ -300,7 +298,7 @@ it('renders the real Project entry and bundled slot against actual PG/HTTP/propo
     await page.getByText('After dump', {
       exact: true
     }).waitFor();
-    execFileSync('docker', ['exec', '-i', context.containerId, 'pg_restore', ...args, '--clean', '--if-exists', '--no-owner', '--no-acl'], {
+    postgres.exec('pg_restore', ['--clean', '--if-exists', '--no-owner', '--no-acl'], {
       input: dump
     });
     await reconcileOperationPlugins(db.pool, [plugin]);

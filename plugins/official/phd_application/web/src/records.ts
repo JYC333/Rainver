@@ -1,17 +1,23 @@
+import type { HistoryEntry } from '../../operationManifest';
+import type { Opportunity } from '../../discovery';
 import type { MaterialRow } from './materialNotes';
 
 /** Records as the package's operations return them (see operationManifest.ts outputs). */
+export interface UpcomingDeadline { kind: string; label: string | null; due_on: string; official_at?: string }
+
 export interface Application {
   id: string; track: string; institution: string; program: string; department: string | null; intake: string | null; submission: string | null; status: string; result_note: string | null;
   source: { label: string | null; url: string | null } | null; archived: boolean; revision: number; updated_at: string;
-  next_deadline: { kind: string; label: string | null; due_on: string } | null; deadlines: number; materials: { done: number; total: number };
+  next_deadline: UpcomingDeadline | null; deadlines: number; materials: { done: number; total: number };
   funding_ids: string[]; applies_to: string[];
   owned_by_caller?: boolean;
 }
 export interface Detail {
   application: Application & { notes: string | null; created_at: string };
+  outreach?: { opportunity: Opportunity; current_opportunity: Opportunity | null; task: { id: string; title: string | null; status: string } | null };
   deadlines: { id: string; kind: string; label: string | null; due_on: string; task_id: string | null }[];
   materials: MaterialRow[];
+  history: HistoryEntry[];
   funding: Application[];
   applies_to: Application[];
 }

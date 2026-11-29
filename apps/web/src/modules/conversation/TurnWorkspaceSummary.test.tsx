@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { Run } from '../../types/api'
@@ -19,7 +19,7 @@ vi.mock('../../core/spaceNav', () => ({
   SpaceLink: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a>,
 }))
 
-import { agentWorkspacesApi, runsApi, ApiRequestError } from '../../api/client'
+import { agentWorkspacesApi, runsApi, callOperation, ApiRequestError } from '../../api/client'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
 import { ConversationPendingWork } from './ConversationPendingWork'
 import { ConversationScope } from './ConversationScope'
@@ -47,6 +47,28 @@ it('reports a failed workspace read instead of treating it as no changes', async
   const summary = await screen.findByTestId('turn-workspace-summary')
   expect(summary.querySelector('summary')).toHaveTextContent('Status unavailable')
   expect(screen.getByText(/This is not the same as no changes/)).toBeInTheDocument()
+})
+
+it('continues reading pending publication after a transient failure and stops when it merges', async () => {
+  vi.useFakeTimers()
+  try {
+    const pending = workspaceRun({ workspace_changes: [workspaceChange({ state: 'integrating' })] })
+    const merged = workspaceRun({ workspace_changes: [workspaceChange({ state: 'integrated', landing: 'target', cleanup_state: 'cleaned' })] })
+    vi.mocked(runsApi.get).mockResolvedValueOnce(pending)
+      .mockRejectedValueOnce(new ApiRequestError('Bad gateway', 502))
+      .mockResolvedValueOnce(merged)
+    const view = show([pending])
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(screen.getByTestId('turn-workspace-summary')).toHaveTextContent('Status unavailable')
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(screen.getByTestId('turn-workspace-summary').querySelector('summary')).toHaveTextContent('Merged into dev')
+    await act(() => vi.advanceTimersByTimeAsync(6000))
+    expect(runsApi.get).toHaveBeenCalledTimes(3)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('collapses one request group into a single line and lists a shared batch once', async () => {
@@ -91,6 +113,28 @@ it('lists conversation pending work not already shown by a loaded turn, and repo
   vi.mocked(agentWorkspacesApi.conversationChanges).mockRejectedValue(new ApiRequestError('down', 503))
   render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set()} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
   expect(await screen.findByText('Could not check this conversation for unfinished workspace changes.')).toBeInTheDocument()
+})
+
+it('shows a workspace cleanup alert without counting its historical batch as unfinished', async () => {
+  vi.mocked(agentWorkspacesApi.conversationChanges).mockResolvedValue({ items: [
+    { change: workspaceChange({ change_set_id: 'anchor', state: 'integrated', cleanup_state: 'blocked', cleanup_only: true }), run: { id: 'r1', status: 'succeeded', agent_id: null } },
+  ], next_cursor: null })
+  render(<MemoryRouter><ConversationPendingWork conversationId="c" presented={new Set(['anchor'])} refreshToken="1" agentName={() => undefined} /></MemoryRouter>)
+  const line = (await screen.findByTestId('conversation-pending-work')).querySelector('summary')
+  expect(line).toHaveTextContent('Workspace cleanup needs attention')
+  expect(line).not.toHaveTextContent('unfinished workspace change')
+})
+
+it('can retry a checked native publication through the existing integration action', async () => {
+  const change = workspaceChange({ state: 'blocked', native_integration: true, integration_id: 'integration', integration_revision: 4, candidate_commit: 'b'.repeat(40), integration_detail: { error: 'location_busy' } })
+  const turn = workspaceRun({ workspace_changes: [change] })
+  vi.mocked(runsApi.get).mockResolvedValue(turn)
+  vi.mocked(callOperation).mockResolvedValue({ status: 'succeeded', data: {} } as never)
+  show([turn])
+  const retry = await screen.findByRole('button', { name: 'Retry integration' })
+  fireEvent.click(retry)
+  await waitFor(() => expect(retry).toBeEnabled())
+  expect(callOperation).toHaveBeenCalledWith('workspace.integration.retry', { integration_id: 'integration', expected_revision: 4 }, expect.any(String), expect.any(Object))
 })
 
 it('claims only the batches it displays: nothing while checking or after a failed read of that Run', async () => {
@@ -256,4 +300,22 @@ it('lets live Run and batch facts outrank a recorded missing branch (restored, r
     if (change.state !== 'blocked') expect(screen.queryByText(/Branch removed/)).not.toBeInTheDocument()
     view.unmount()
   }
+})
+
+
+it('announces the shared merge phase after the Agent has finished and updates on publication', async () => {
+  vi.useFakeTimers()
+  try {
+    const waiting = workspaceRun({ workspace_changes: [workspaceChange({ state: 'integrating', integration_status: 'queued',
+      integration_detail: { native_progress: { action: 'publish', status: 'waiting_for_target' } } })] })
+    const merged = { ...waiting, workspace_changes: [workspaceChange({ state: 'integrated', landing: 'target', target_ref: 'refs/heads/dev' })] }
+    vi.mocked(runsApi.get).mockResolvedValueOnce(waiting).mockResolvedValue(merged)
+    show([waiting])
+    await act(async () => {})
+    const summary = screen.getByTestId('turn-workspace-summary').querySelector('summary')
+    expect(summary).toHaveTextContent('Waiting for the target checkout')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(summary).toHaveTextContent('Merged into dev')
+    expect(summary).not.toHaveTextContent('Waiting for the target checkout')
+  } finally { vi.useRealTimers() }
 })

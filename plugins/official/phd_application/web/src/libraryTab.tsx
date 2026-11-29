@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ProjectNoteBrowser } from './projectNoteBrowser';
 import { blank, Field, k, Notice, touch, useOperations, type Ctx } from './viewKit';
 import { recordName, tabOf, type LibraryItem, type Open } from './records';
 import { LIBRARY_KINDS } from '../../domain';
@@ -15,6 +16,7 @@ export function LibraryTab({ ctx, onOpen }: { ctx: Ctx; onOpen: Open }) {
   const { ui } = ctx, { Button, Input, Select, Badge, Card, CardContent, t, NoteLink } = ui;
   const { query, command, reason } = useOperations(ctx);
   const [items, setItems] = useState<LibraryItem[] | null>(null), [failed, setFailed] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [form, setForm] = useState({ note_id: '', kind: 'cv', label: '' });
   const [editing, setEditing] = useState<{ id: string; kind: string; label: string } | null>(null);
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState(''), [error, setError] = useState('');
@@ -84,6 +86,10 @@ export function LibraryTab({ ctx, onOpen }: { ctx: Ctx; onOpen: Open }) {
         <Field label={t(k('library_label'))}><Input className={touch} value={form.label} onChange={e => setForm(f => ({ ...f, label: e.target.value }))} /></Field>
         <Button className={touch} size="sm" variant="outline" disabled={busy || !form.note_id.trim()} onClick={async () => { if (await run('library.add', { note_id: form.note_id.trim(), kind: form.kind, label: blank(form.label) })) setForm({ note_id: '', kind: form.kind, label: '' }); }}>{t(k('library_add'))}</Button>
       </div>
+      {ui.projectDocuments && <>
+        <Button className={touch} size="sm" variant="outline" aria-expanded={pickerOpen} onClick={() => setPickerOpen(open => !open)}>{t(k('choose_or_create_note'))}</Button>
+        {pickerOpen && <ProjectNoteBrowser ctx={ctx} disabled={busy} onChoose={id => { setForm(current => ({ ...current, note_id: id })); setPickerOpen(false); }} />}
+      </>}
       <p className="text-xs text-muted-foreground">{t(k('library_add_hint'))}</p>
     </CardContent></Card>}
   </div>;

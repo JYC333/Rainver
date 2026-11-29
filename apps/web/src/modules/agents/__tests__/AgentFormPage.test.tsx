@@ -10,6 +10,7 @@ const mockedApi = vi.hoisted(() => ({
   listProjects: vi.fn(),
   getRole: vi.fn(),
   getRoleVersion: vi.fn(),
+  resourceOptions: vi.fn(),
 }))
 
 vi.mock('../../../api/client', () => ({
@@ -23,6 +24,8 @@ vi.mock('../../../api/client', () => ({
   projectsApi: { list: mockedApi.listProjects },
 }))
 
+vi.mock('../../../api/systemResources', () => ({ listSystemResourceOptions: mockedApi.resourceOptions }))
+
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ activeSpaceId: 'space-1', preferredSpaceId: 'space-1' }),
 }))
@@ -30,6 +33,7 @@ vi.mock('../../../contexts/SpaceContext', () => ({
 describe('AgentFormPage default runtime provisioning', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    mockedApi.resourceOptions.mockResolvedValue({ skills: [], data_packs: [] })
     mockedApi.listProjects.mockResolvedValue({ items: [{ id: 'project-1', name: 'Financial System' }], total: 1, limit: 100, offset: 0 })
     mockedApi.createAgent.mockResolvedValue({ id: 'agent-1' })
     mockedApi.createAgentFromRole.mockResolvedValue({ id: 'agent-2' })
@@ -122,6 +126,39 @@ describe('AgentFormPage default runtime provisioning', () => {
     expect(mockedApi.createAgent).toHaveBeenCalledWith(expect.objectContaining({
       execution_constraints: { risk_level: 'medium' },
     }))
+  })
+
+  it('prefills, removes and re-adds a named Role resource before creating the Agent', async () => {
+    mockedApi.getRole.mockResolvedValue({ id: 'role-1', name: 'Reader', current_version_id: 'version-1' })
+    mockedApi.getRoleVersion.mockResolvedValue({
+      id: 'version-1',
+      execution_constraints: { risk_level: 'low', max_run_time_seconds: 120 },
+      context_policy_json: { system_resources: { skills: ['reader-skill'], data_packs: ['source_pack'] } },
+      output_policy_json: {},
+      tool_policy_json: {},
+    })
+    mockedApi.resourceOptions.mockResolvedValue({
+      skills: [{ id: 'reader-skill', title: 'Reading guide' }],
+      data_packs: [{ id: 'source_pack', title: 'Source reference' }],
+    })
+    render(
+      <MemoryRouter initialEntries={['/agents/roles/role-1/use']}>
+        <Routes><Route path="/agents/roles/:roleId/use" element={<AgentFormPage />} /></Routes>
+      </MemoryRouter>,
+    )
+    const skill = await screen.findByRole('checkbox', { name: 'Reading guide' })
+    const pack = screen.getByRole('checkbox', { name: 'Source reference' })
+    expect(skill).toBeChecked()
+    expect(pack).toBeChecked()
+    fireEvent.click(skill)
+    expect(skill).not.toBeChecked()
+    fireEvent.click(skill)
+    fireEvent.click(pack)
+    expect(mockedApi.resourceOptions).toHaveBeenCalledWith(expect.objectContaining({ spaceId: 'space-1' }), 'role-1')
+    fireEvent.click(screen.getByRole('button', { name: 'Create agent' }))
+    await waitFor(() => expect(mockedApi.createAgentFromRole).toHaveBeenCalledWith('role-1', expect.objectContaining({
+      context_policy_json: expect.objectContaining({ system_resources: { skills: ['reader-skill'], data_packs: [] } }),
+    })))
   })
 
   it('preserves an interval schedule when creating from a role', async () => {

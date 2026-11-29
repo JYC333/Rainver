@@ -212,6 +212,7 @@ export function registerProviderCommandRoutes(
         params(request).configId ?? "",
         identity.userId,
         { kind: "person", user_id: identity.userId },
+        query(request).live === "true",
       );
       return reply.send(value);
     } catch (error) {

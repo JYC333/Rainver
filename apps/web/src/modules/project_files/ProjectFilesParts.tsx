@@ -74,7 +74,19 @@ export function FileTreeNode({
     setError(null)
     try {
       const result = await loadDirectory(node.path, offset)
-      setListing(previous => ({ ...result, children: offset ? [...(previous.children ?? []), ...(result.children ?? [])].filter((child, index, all) => all.findIndex(item => item.path === child.path) === index) : result.children }))
+      setListing(previous => {
+        if (!offset) return result
+        const children: FileNode[] = []
+        const seen = new Set<string>()
+        for (const page of [previous.children, result.children]) {
+          for (const child of page ?? []) {
+            if (seen.has(child.path)) continue
+            seen.add(child.path)
+            children.push(child)
+          }
+        }
+        return { ...result, children }
+      })
     } catch {
       setError('Could not load directory')
     } finally {

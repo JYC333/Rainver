@@ -1,6 +1,7 @@
+import { sessionEpoch } from '../../lib/sessionResidue'
 import {SourceDispatchNotice} from './SourceDispatchNotice'
 import {readingGoalPath} from './sourceGoalNavigation'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, BookOpen, Globe2, Pause, Play, Plus, RefreshCw, Rss, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -51,30 +52,45 @@ function ScopedSourceChannelDetail() {
   const { sourceId } = useParams<{ sourceId: string }>()
   const { activeSpaceId } = useSpace()
   const [channels, setChannels] = useState<SourceChannel[]>([])
-  const [busyMonitorId, setBusyMonitorId] = useState<string | null>(null)
+  const pendingMonitors = useRef(new Set<string>())
+  const [busyMonitors, setBusyMonitors] = useState<ReadonlySet<string>>(() => new Set())
   const [loading, setLoading] = useState(true)
   // Kept apart from "not found": a request that failed says nothing about
   // whether the source exists.
   const [loadError, setLoadError] = useState<string | null>(null)
   const { t } = useAppTranslation()
 
+  const mounted = useRef(false)
+  const loadVersion = useRef(0)
   const load = useCallback(async () => {
-    if (!sourceId) return
+    if (!mounted.current || !sourceId) return
+    const version = ++loadVersion.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === loadVersion.current && epoch === sessionEpoch()
     setLoading(true)
     setLoadError(null)
     try {
       const channelRows=await sourcesApi.channels()
+      if (!isCurrent()) return
       const direct = channelRows.filter(channel => channel.source_connection_id === sourceId)
       setChannels(direct)
     } catch (error) {
+      if (!isCurrent()) return
       if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) setChannels([])
       setLoadError(errMsg(error))
     } finally {
-      setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
   }, [sourceId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      loadVersion.current++
+    }
+  }, [load])
 
   const source = channels[0] ?? null
   const sourceStatus = useMemo(() => {
@@ -85,38 +101,42 @@ function ScopedSourceChannelDetail() {
     return 'mixed' as const
   }, [channels])
 
-  async function scan(monitor: SourceChannel) {
-    setBusyMonitorId(monitor.id)
+  async function updateMonitor(id: string, run: () => Promise<string | void>) {
+    if (pendingMonitors.current.has(id)) return
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch()
+    pendingMonitors.current.add(id)
+    setBusyMonitors(new Set(pendingMonitors.current))
     try {
-      const job = await sourcesApi.scanChannel(monitor.id)
-      const dispatch=await sourcesApi.runJob(job.id)
-      toast.success(t(dispatch.status==='pending'?'sources_ui.dispatch.queued':'sources_ui.dispatch.ended'))
+      const notice = await run()
+      if (!isCurrent()) return
+      if (notice) toast.success(notice)
       await load()
     } catch (error) {
+      if (!isCurrent()) return
       toast.error(errMsg(error))
       if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
         setChannels([])
         await load()
       }
     } finally {
-      setBusyMonitorId(null)
+      pendingMonitors.current.delete(id)
+      if (isCurrent()) setBusyMonitors(new Set(pendingMonitors.current))
     }
   }
 
-  async function toggle(monitor: SourceChannel) {
-    setBusyMonitorId(monitor.id)
-    try {
+  function scan(monitor: SourceChannel) {
+    return updateMonitor(monitor.id, async () => {
+      const job = await sourcesApi.scanChannel(monitor.id)
+      const dispatch = await sourcesApi.runJob(job.id)
+      return t(dispatch.status === 'pending' ? 'sources_ui.dispatch.queued' : 'sources_ui.dispatch.ended')
+    })
+  }
+
+  function toggle(monitor: SourceChannel) {
+    return updateMonitor(monitor.id, async () => {
       await sourcesApi.updateChannel(monitor.id, { status: monitor.status === 'active' ? 'paused' : 'active' })
-      await load()
-    } catch (error) {
-      toast.error(errMsg(error))
-      if (error instanceof ApiRequestError && [403, 404].includes(error.status)) {
-        setChannels([])
-        await load()
-      }
-    } finally {
-      setBusyMonitorId(null)
-    }
+    })
   }
 
   if (loadError && !source) {
@@ -174,7 +194,7 @@ function ScopedSourceChannelDetail() {
 
         <div className="space-y-3">
           {channels.map(monitor => {
-            const busy = busyMonitorId === monitor.id
+            const busy = busyMonitors.has(monitor.id)
             return (
               <div key={monitor.id} className="rounded-lg border bg-card p-4">
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">

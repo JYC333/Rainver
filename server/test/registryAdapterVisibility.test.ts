@@ -5,6 +5,7 @@ import { setDynamicRuntimeAdapterSpecs } from "../src/modules/runtimeAdapters/dy
 import { acpAgentRuntimeKey, acpAgentRuntimeAdapterSpec } from "../src/modules/acpAgents/service.js";
 import { getRuntimeAdapterSpec } from "../src/modules/runtimeAdapters/specs.js";
 import { acpRuntimeProbes, ownCopyCandidates } from "../src/modules/hosts/runtimeProbes.js";
+import { normalizeHostCapabilities } from "../src/modules/hosts/capabilities.js";
 import { MAX_REGISTRY_ID_LENGTH, parseEntry, setResolvedRegistryEntries } from "../src/modules/acpAgents/registry.js";
 import { buildUnboundRuntimeProfile } from "../src/modules/runs/remoteProviderBinding.js";
 import { RuntimeKeySchema } from "@rainver/protocol";
@@ -53,6 +54,15 @@ describe("a registry ACP agent is a runtime adapter everywhere", () => {
     expect(getRuntimeAdapterSpec(acpAgentRuntimeKey("cursor"))).toBeNull();
     setDynamicRuntimeAdapterSpecs([acpAgentRuntimeAdapterSpec(CURSOR)]);
     expect(getRuntimeAdapterSpec("acp_cursor")?.runtime_kind).toBe("local_cli");
+  });
+
+  it("offers a subscription quota refresh for a Cursor installation", () => {
+    const { installations } = normalizeHostCapabilities({
+      installations: { acp_cursor: [{ id: "managed:2026.11.22", version: "2026.11.22", logged_in: true }] },
+    });
+    expect(installations.acp_cursor).toEqual([
+      expect.objectContaining({ id: "managed:2026.11.22", reports_subscription_quota: true }),
+    ]);
   });
 
   it("is never looked up through the builtin table outside the spec module", () => {
@@ -158,9 +168,25 @@ describe("a registry ACP agent is a runtime adapter everywhere", () => {
       state: { env: { RAINVER_ANTIGRAVITY_STATE_DIR: ".gemini" }, home_subdir: ".gemini/antigravity-cli", credential_file: "antigravity-oauth-token" },
     });
 
-    // An agent nobody has described keeps failing closed rather than sharing one home across Agents.
-    expect(getRuntimeAdapterSpec("acp_cursor")?.credentials.state).toBeUndefined();
-    expect(() => buildUnboundRuntimeProfile("acp_cursor", scope)).toThrow(/state boundary/);
+    const cursorEnv = { CURSOR_CONFIG_DIR: ".cursor", CURSOR_DATA_DIR: ".cursor" };
+    const cursorLogin = {
+      home_subdir: ".config",
+      credential_file: "cursor/auth.json",
+      shared_credential_env: "XDG_CONFIG_HOME",
+    };
+    expect(buildUnboundRuntimeProfile("acp_cursor", scope)).toMatchObject({
+      profile_env: cursorEnv,
+      credential_source: "host_login",
+      login_link: cursorLogin,
+    });
+    expect(acpRuntimeProbes().find((probe) => probe.runtime_key === "acp_cursor")).toMatchObject({
+      login: null,
+      state: { env: cursorEnv, ...cursorLogin },
+    });
+
+    const unknown = { ...CURSOR, id: "unknown-agent" };
+    setDynamicRuntimeAdapterSpecs([acpAgentRuntimeAdapterSpec(unknown)]);
+    expect(() => buildUnboundRuntimeProfile(acpAgentRuntimeKey(unknown.id), scope)).toThrow(/state boundary/);
   });
 
   it("names every probe by runtime_key alone", () => {

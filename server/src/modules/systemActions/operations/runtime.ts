@@ -10,11 +10,13 @@ import {pluginProjectBindingRegistrations} from '../../plugins/projectBindingOpe
 import {captureFilingRegistration} from '../../captureFiling/operations.js';
 import {personalRetrievalRegistrations,egressNotificationRegistration} from '../../crossSpaceRetrieval/operations.js';
 import {learningRegistrations} from '../../learning/operations.js';
+import { calendarRegistrations } from "../../calendar/operations.js";
 import {focusAreaRegistrations} from '../../focusAreas/operations.js';
 import {graphViewStateRegistration} from '../../graph/operations.js';
 import {dailyReportRunRegistration} from '../../dailyReports/runOperation.js';
 import {captureRelocationRegistration} from '../../capture/relocationOperation.js';
 import {activitySummaryRegistration} from '../../activity/summaryOperation.js';
+import {documentUploadRegistration} from '../../artifacts/documentUpload.js';
 import {activityUploadRegistration} from '../../activity/uploadOperation.js';
 import {activityCreateRegistration} from '../../activity/createOperation.js';
 import {captureCreateRegistration} from '../../capture/createOperation.js';
@@ -93,6 +95,7 @@ import {projectAgentRegistrations} from '../../projects/projectAgentOperations.j
 import {experimentRegistrations} from '../../experiments/operations.js';
 import {researchWorkspaceRegistrations} from '../../projectResearch/workspaceOperations.js';
 import {knowledgeExtractionRegistration} from '../../knowledgePromotion/extractionOperation.js';
+import { developmentVerificationRegistrations } from "../../projectFolders/developmentVerification.js";
 import {workspaceOperationRegistrations} from "../../projectFolders/workspaceOperations.js";
 import {knowledgeReviewRegistrations} from '../../knowledgePromotion/reviewOperations.js';
 import {knowledgeObjectRegistrations} from '../../knowledge/knowledgeObjectOperations.js';
@@ -159,6 +162,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       egressNotificationRegistration(definitions),
       ...learningRegistrations(definitions),
       ...focusAreaRegistrations(definitions),
+      ...calendarRegistrations(definitions),
       graphViewStateRegistration(definitions),
       dailyReportRunRegistration(definitions),
       ...dailyCaptureSettingsRegistrations(definitions),
@@ -166,6 +170,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       activitySummaryRegistration(definitions),
       activityCreateRegistration(definitions),
       activityUploadRegistration(definitions),
+      documentUploadRegistration(config, definitions),
       captureCreateRegistration(definitions),
       ...activityStatusRegistrations(definitions),
       ...briefingHighlightRegistrations(definitions),
@@ -187,6 +192,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       proposalRejectionRegistration(config,definitions),
       proposalConsentRegistration(config,definitions),
       ...workspaceOperationRegistrations(definitions,config),
+      ...developmentVerificationRegistrations(definitions),
       collaborationParticipantsRegistration(definitions),
       collaborationReadRegistration(definitions),
       catalogRegistration(config,definitions),
@@ -211,7 +217,7 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       ...publicationRegistrations(definitions),
       ...automationConfigurationRegistrations(config,definitions),
       automationFireRegistration(config,definitions),
-      ...skillLocalRegistrations(definitions),
+      ...skillLocalRegistrations(definitions,config),
       ...authorizationRequestRegistrations(definitions,config),
       ...skillSourceRegistrations(definitions,config),
       ...evolutionOperationRegistrations(definitions),

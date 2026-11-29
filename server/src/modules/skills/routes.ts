@@ -1,9 +1,14 @@
+import { findSpec } from "../agentRoles/routes.js";
+import { assertLibraryPackageVisible, hiddenBuiltinKeys } from "./libraryAccess.js";
+import { getDbPool } from "../../db/pool.js";
+import { listSystemResourceOptions, listSystemResources } from "../dataPacks/library.js";
 import {registerSkillSourceResultRoute} from './sourceRequests.js';
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import * as protocol from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
+  HttpError,
   optionalString,
   parsePage,
   params,
@@ -23,6 +28,10 @@ function service(context: ModuleContext): SkillsService {
 }
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+  const db = () => {
+    if (!context.config.databaseUrl) throw new HttpError(503, "Resource library requires canonical storage");
+    return getDbPool(context.config.databaseUrl);
+  };
   registerSkillSourceResultRoute(app,context);
   registerOperationAdapters(app,context.config,[
     {method:'POST',url:'/api/v1/skill-sources/hosts/:hostId/scan',operation:'skill.source.scan',params:{hostId:'host_id'}},
@@ -32,6 +41,30 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     {method:'POST',url:'/api/v1/skill-packages/:skillPackageId/binding-proposal',operation:'skill.binding.propose',params:{skillPackageId:'skill_package_id'}},
     {method:'POST',url:'/api/v1/skill-packages/:skillPackageId/review-proposal',operation:'skill.review.propose',params:{skillPackageId:'skill_package_id'}},
   ]);
+  app.get("/api/v1/system-resources", async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    try {
+      if (!context.config.databaseUrl) return reply.code(503).send({ detail: "Resource library requires canonical storage" });
+      const view = query(request).view;
+      return reply.send(await listSystemResources(getDbPool(context.config.databaseUrl), context.config, identity, {
+        skillsOnly: view === "skills", omitContent: view === "choices",
+      }));
+    } catch (error) { return sendRouteError(reply, error); }
+  });
+  app.get("/api/v1/system-resources/options", async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    try {
+      const roleId = optionalString(query(request).role_id);
+      const client = db();
+      const role = roleId ? await findSpec(context.config, roleId, { db: client, ...identity }) : null;
+      if (roleId && (!role || role.pluginId || role.visibility === "system_internal" || role.status !== "published")) {
+        throw new HttpError(404, "Agent role not found");
+      }
+      return reply.send(await listSystemResourceOptions(client, identity.spaceId, role?.id ?? null));
+    } catch (error) { return sendRouteError(reply, error); }
+  });
   app.get("/api/v1/skills/available", async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
@@ -50,7 +83,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
-      const result = await service(context).listSkillLibraryIndex(identity);
+      const result = await service(context).listSkillLibraryIndex(identity, await hiddenBuiltinKeys(db(), context.config, identity));
       return reply.send(protocol.SkillLibraryIndexResponseSchema.parse(result));
     } catch (error) {
       return sendRouteError(reply, error);
@@ -61,6 +94,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
+      await assertLibraryPackageVisible(db(), context.config, identity, params(request).skillPackageId ?? "");
       const overlay = await service(context).getSkillLocalOverlay(
         identity,
         params(request).skillPackageId ?? "",
@@ -78,7 +112,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       const { limit, offset } = parsePage(query(request), 50);
-      return reply.send(await service(context).listSkillPackages(identity, { limit, offset }));
+      return reply.send(await repository(context).listSkillPackages(identity, {
+        limit, offset, hiddenBuiltinKeys: await hiddenBuiltinKeys(db(), context.config, identity),
+      }));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -88,6 +124,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
+      await assertLibraryPackageVisible(db(), context.config, identity, params(request).skillPackageId ?? "");
       const found = await service(context).getSkillPackage(
         identity,
         params(request).skillPackageId ?? "",
@@ -103,6 +140,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
+      await assertLibraryPackageVisible(db(), context.config, identity, params(request).skillPackageId ?? "");
       return reply.send(protocol.SkillPackageContentSchema.parse(await repository(context)
         .getSkillPackageContent(identity, params(request).skillPackageId ?? "")));
     } catch (error) { return sendRouteError(reply, error); }
@@ -112,6 +150,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
+      await assertLibraryPackageVisible(db(), context.config, identity, params(request).skillPackageId ?? "");
       const bindings = await repository(context).listSkillBindings(identity, params(request).skillPackageId ?? "");
       return reply.send(bindings.map(binding => protocol.SkillBindingSchema.parse(binding)));
     } catch (error) { return sendRouteError(reply, error); }

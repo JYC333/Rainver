@@ -5,7 +5,7 @@ import type { AgentRuntimeProfileOut, Task } from '../../../types/api'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn(), message: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', userId: 'user-1' }),
+  useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', userId: mocked.userId }),
 }))
 vi.mock('../../../core/spaceNav', () => ({
   useSpaceNavigate: () => mocked.navigate,
@@ -22,6 +22,7 @@ vi.mock('react-router-dom', async orig => ({
 
 const mocked = vi.hoisted(() => ({
   taskId: 'task-1',
+  userId: 'user-1',
   navigate: vi.fn(),
   delete: vi.fn(),
   get: vi.fn(),
@@ -84,6 +85,7 @@ function renderPage() {
 beforeEach(() => {
   vi.clearAllMocks()
   mocked.taskId = 'task-1'
+  mocked.userId = 'user-1'
   mocked.get.mockResolvedValue(TASK)
   mocked.runs.mockResolvedValue({ items: [] })
   mocked.artifacts.mockResolvedValue({ items: [] })
@@ -149,6 +151,23 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
     expect(screen.getByRole('button', { name: 'Create queued run' })).toBeEnabled()
   })
 
+  it.each(['navigation', 'account switch'])('does not report a late side-load error after %s', async (reason) => {
+    const { toast } = await import('sonner')
+    let rejectOlder!: (error: Error) => void
+    mocked.runs.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject }))
+    mocked.get.mockResolvedValueOnce(TASK)
+      .mockResolvedValueOnce({ ...TASK, id: 'task-2', title: 'Task two' })
+    mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
+    const page = renderPage()
+    if (reason === 'navigation') mocked.taskId = 'task-2'
+    else mocked.userId = 'user-2'
+    page.rerender(<MemoryRouter><TaskDetailPage /></MemoryRouter>)
+    await screen.findByText('Task two')
+    await act(async () => rejectOlder(new Error('old task read failed')))
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(screen.getByText('Task two')).toBeVisible()
+  })
+
   it('keeps the Task on screen when one of its side lists fails to load', async () => {
     mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
     mocked.runs.mockRejectedValue(new Error('runs unavailable'))
@@ -156,6 +175,7 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
 
     expect(await screen.findByText('Ship it')).toBeInTheDocument()
     expect(screen.queryByText('Task not found or not accessible')).not.toBeInTheDocument()
+    expect((await import('sonner')).toast.error).toHaveBeenCalledWith('runs unavailable')
   })
 
   it('asks the Work view to reload after a Run is queued from the page', async () => {

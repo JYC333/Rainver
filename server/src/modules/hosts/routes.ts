@@ -836,6 +836,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
                 exit_code: frame.exit_code,
                 timed_out: frame.timed_out,
                 error: frame.error,
+                startup_failure: frame.startup_failure,
+                ...(frame.eof_reaped ? { eof_reaped: true } : {}),
                 egress: frame.egress,
                 task_worktree: frame.task_worktree,
                 time_zone: frame.time_zone,
@@ -910,6 +912,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
                 // The workspace listing, when the request asked for one.
                 // Do not drop `entries`. The host is the only one that can see them.
                 ...(frame.entries ? { entries: frame.entries } : {}),
+                ...(frame.development_verification ? { development_verification: frame.development_verification } : {}),
               });
               return;
             }

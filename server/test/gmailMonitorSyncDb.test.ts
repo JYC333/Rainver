@@ -984,6 +984,25 @@ it("accepts only Google-signed pushes for this subscription and uses them as a w
   expect((await push(pushToken())).statusCode).toBe(404);
 });
 
+it("uses the due batch for mailboxes that still need a job", async () => {
+  const first = await connect();
+  await monitor(first);
+  as(peer);
+  const second = await connect("1002");
+  await monitor(second, {}, peer);
+  await db.pool.query(`DELETE FROM jobs WHERE job_type='gmail_mailbox_sync' AND payload_json->>'connection_id'=$1`, [second]);
+  await db.pool.query(
+    `UPDATE gmail_mailbox_sync_states SET next_poll_at=now()-interval '2 minutes'
+       + CASE WHEN gmail_connection_id=$1 THEN interval '1 minute' ELSE interval '0 seconds' END
+     WHERE gmail_connection_id IN ($1,$2)`, [second, first],
+  );
+
+  expect(await enqueueDueGmailMailboxSyncs(db.pool, 1)).toBe(1);
+  expect(await enqueueDueGmailMailboxSyncs(db.pool, 1)).toBe(0);
+  const jobs = await db.pool.query(`SELECT payload_json->>'connection_id' AS connection FROM jobs WHERE job_type='gmail_mailbox_sync'`);
+  expect(jobs.rows.map(row => row.connection).sort()).toEqual([first, second].sort());
+});
+
 it("checks a single history record larger than one sync in parts, persisting its progress and moving the cursor only once it is done", async () => {
   const connectionId = await connect();
   const monitorId = await monitor(connectionId);

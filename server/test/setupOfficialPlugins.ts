@@ -2,11 +2,13 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { getContainerRuntimeClient } from "testcontainers";
 import { Pool } from "pg";
 import { loadMigrations, migrate } from "../src/db/migrator.js";
 import type { SharedPostgresContext } from "./support/sharedPostgres.js";
+import { verificationPostgres } from "./support/verificationPostgres.js";
 
 interface GlobalSetupProject {
   provide(key: "sharedPostgres", value: SharedPostgresContext): void;
@@ -178,6 +180,29 @@ export default async function setup(project: GlobalSetupProject): Promise<() => 
   const migrationsDir = join(serverRoot, "migrations");
   const fingerprint = migrationsFingerprint(migrationsDir);
   const templateDatabase = `${TEMPLATE_PREFIX}${fingerprint}`;
+
+  const jobToken = process.env.RAINVER_TEST_POSTGRES_JOB_TOKEN;
+  if (jobToken !== undefined) {
+    if (!/^[0-9a-f]{32}$/.test(jobToken)) throw new Error("Invalid verification PostgreSQL identity");
+    const admin = new Pool({ connectionString: verificationPostgres.uri, max: 1, connectionTimeoutMillis: 2_000 });
+    try {
+      const { rows } = await admin.query<{ nonce: string | null; version: string; vector: boolean }>(
+        `SELECT current_setting('rainver.verification_nonce', true) AS nonce,
+           current_setting('server_version_num') AS version,
+           EXISTS(SELECT 1 FROM pg_available_extensions WHERE name='vector') AS vector`,
+      );
+      if (rows[0]?.nonce !== jobToken || !rows[0].vector || Math.floor(Number(rows[0].version) / 10000) !== 18) {
+        throw new Error("PostgreSQL is not the verification job's PG18/pgvector instance");
+      }
+      await ensureTemplateDatabase(admin, verificationPostgres.uri, templateDatabase, migrationsDir);
+      project.provide("sharedPostgres", { available: true, adminUri: verificationPostgres.uri, templateDatabase, runId });
+      await writeFile(verificationPostgres.marker, jobToken, { mode: 0o600 });
+    } finally {
+      await admin.end();
+    }
+    // The job owns the entire cluster. Stopping its container removes the template and every clone.
+    return async () => undefined;
+  }
 
   try {
     await getContainerRuntimeClient();

@@ -115,6 +115,27 @@ history. Pre-conversion backups retain the old identity and must be restored
 using the archived source release before conversion, not forced through a
 target release's restore identity checks.
 
+## Historical schema epochs
+
+The early releases had four explicitly authorized baseline replacements.
+The ACP runtime-authority baseline on 2026-09-21 followed the cutover in
+[ADR 0022](0022-acp-runtime-authority-and-schema-epoch.md#5-epoch-reset).
+The 2026-09-23 authentication baseline replaced provisional migrations
+with the completed Better Auth identity and registration model. The
+host-thread-tool-field epoch followed. The 2026-10-15 access, reading and
+execution integrity baseline folded the release's contract steps into
+the current Drizzle-generated schema.
+
+Each epoch generated the baseline from the schema against an empty chain.
+A database or backup from before the current epoch is incompatible and
+requires an explicitly authorized recreation. These completed decisions
+grant no permission to discard a running database. The baseline stays
+frozen, and later published migrations remain append-only. The migration
+runner checks their checksums and `baselineSchema.test.ts` pins the
+current baseline hash and chain shape. See
+[Server Migrations](../../server/migrations/README.md) and
+B59 in [Boundaries](../BOUNDARIES.md).
+
 ## One-time schema-only rebase of 0001
 
 After the first squash produced `0001_agent_workbench` as the exact composition

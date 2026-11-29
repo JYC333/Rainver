@@ -8,6 +8,34 @@
       "when": 1795530530249,
       "tag": "0000_phd_application_baseline",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795735338119,
+      "tag": "0001_opportunity_discovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795738957179,
+      "tag": "0002_outreach_preparation",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795807437767,
+      "tag": "0003_application_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795808880181,
+      "tag": "0004_application_history_privacy",
+      "breakpoints": true
     }
   ]
 }

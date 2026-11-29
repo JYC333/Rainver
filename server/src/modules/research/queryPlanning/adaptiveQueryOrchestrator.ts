@@ -240,11 +240,18 @@ export class AdaptiveQueryOrchestrator {
     // attempt when one was selected (the last attempt may be a later,
     // unverified step that failed its preview), otherwise the last attempt
     // that was actually observed, otherwise the last attempt at all.
-    const baseAttempt = (plan.selected_attempt_id
+    let baseAttempt = plan.selected_attempt_id
       ? plan.attempts.find((attempt) => attempt.id === plan.selected_attempt_id)
-      : undefined)
-      ?? [...plan.attempts].reverse().find((attempt) => attempt.observation !== null)
-      ?? plan.attempts[plan.attempts.length - 1];
+      : undefined;
+    if (!baseAttempt) {
+      for (let index = plan.attempts.length - 1; index >= 0; index--) {
+        const attempt = plan.attempts[index];
+        if (attempt.observation === null) continue;
+        baseAttempt = attempt;
+        break;
+      }
+      baseAttempt ??= plan.attempts[plan.attempts.length - 1];
+    }
     // The ladder takes new terms from the strategy's original intent; the
     // attempt query below is only where this round starts.
     let intent = strategy.semantic_intent;
@@ -465,8 +472,8 @@ function bestObservedAttempt(observed: ObservedAttempt[]): ObservedAttempt {
   // result can hit the same ceiling as a well-scoped one while only paying a
   // capped overload penalty — score and decision can disagree.
   const settled = observed.filter((item) => item.evaluation.decision !== "narrow" && item.evaluation.decision !== "broaden");
-  const pool = settled.length > 0 ? settled : observed;
-  return [...pool].sort((left, right) => right.evaluation.score - left.evaluation.score)[0]!;
+  const pool = settled.length > 0 ? settled : [...observed];
+  return pool.sort((left, right) => right.evaluation.score - left.evaluation.score)[0]!;
 }
 
 export function assertContextAssessmentPassed(assessment: Record<string, unknown>): void {

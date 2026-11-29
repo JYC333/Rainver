@@ -1,3 +1,4 @@
+import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
@@ -88,13 +89,14 @@ describe("runContractSnapshot", () => {
       const snapshot = createRunContractSnapshot({
         source: { kind: "task", id: "task-1" },
         max_cost: 10,
-        budget_precedence: 1,
+        budget_precedence: 1.5,
         budget_sources: [
-          { source: { kind: "workflow", id: "workflow-1" }, max_cost: 2, precedence: 2 },
-          { source: { kind: "automation", id: "automation-1" }, max_cost: 3, precedence: 2 },
+          { source: { kind: "workflow", id: "workflow-1" }, max_cost: 2, precedence: 1 },
+          { source: { kind: "automation", id: "automation-1" }, max_cost: 3, precedence: 1 },
         ],
       }, "2026-07-11T00:00:00.000Z");
 
+      expect(snapshot.budget_sources[0]?.precedence).toBe(1);
       expect(snapshot.max_cost).toBe(2);
       expect(snapshot.effective_budget.max_cost).toBe(2);
       expect(snapshot.budget_resolution.mode).toBe("explicit_precedence");
@@ -970,6 +972,20 @@ describe("what a sibling Agent is told this Run was asked", () => {
 describe("runRecoveryLoop", () => {
   afterEach(() => vi.useRealTimers());
 
+  it("skips a recovery pass that has not started when shutdown begins", async () => {
+    vi.useFakeTimers();
+    const recover = vi.fn().mockResolvedValue(undefined);
+    const reportStall = vi.fn();
+    const recovery = new RunRecoveryLoop(recover, 100, vi.fn(), { afterMs: 1_000, report: reportStall });
+    recovery.start();
+    await recovery.stop();
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(recover).not.toHaveBeenCalled();
+    expect(reportStall).not.toHaveBeenCalled();
+    expect(recovery.lastCompletedAt).toBeNull();
+  });
+
   it("keeps business lanes available while exactly one recovery pass is blocked", async () => {
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
@@ -1049,6 +1065,49 @@ describe("runRecoveryLoop", () => {
       expect.stringContaining("Task Run bad finalization deferred: row unreadable"),
       expect.stringContaining("Run bad recovery failed: row unreadable"),
     ]);
+  });
+
+  it("continues Run recovery beyond a full page of unreadable Runs and then wraps", async () => {
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+      id: `old-${index}`, space_id: "s", created_at: "2026-01-01T00:00:00Z",
+    }));
+    const later = { id: "later", space_id: "s", created_at: "2026-01-02T00:00:00Z" };
+    const list = () => vi.fn(async (_limit: number, after: unknown) => after ? [later] : firstPage);
+    using enqueue = vi.spyOn(PgJobQueueRepository.prototype, "ensureRunCancellationJob")
+      .mockRejectedValue(new Error("Job write unavailable"));
+    const cancellations = vi.fn(async (_limit: number, after: unknown) => after ? [later] : firstPage);
+    const orphaned = list();
+    const tasks = list();
+    const waiting = list();
+    const settlementPage = firstPage.slice(0, 50).map(row => ({ ...row, run_id: row.id }));
+    const settlements = vi.fn(async (_limit: number, after: unknown) =>
+      after ? [{ ...later, run_id: later.id }] : settlementPage);
+    const getRun = vi.fn(async (_space: string, id: string) => {
+      if (id !== later.id) throw new Error("row unreadable");
+      return null;
+    });
+    const runs = {
+      listOrphanedRunIds: orphaned, listTaskRunsAwaitingFinalization: tasks, getRun,
+      listCancellingAgentRuns: cancellations, recoverStaleRuns: async () => 0,
+      listTerminalChatRunsAwaitingCompletion: async () => [],
+      listWaitingRoomChatRunsAwaitingReply: waiting,
+      listUnsettledFinalizations: settlements,
+    } as unknown as PgRunRepository;
+    const recovery = new RunRecoveryService(loadConfig({ SERVER_DATABASE_URL: "postgresql://server@localhost:5432/rainver" }), runs, {
+      discussions: { recoverUnadvancedWaves: async () => {} },
+      experiments: { listRunsAwaitingFinalization: async () => [] },
+    });
+    await recovery.recover();
+    await recovery.recover();
+    expect(getRun.mock.calls.filter(([, id]) => id === later.id)).toHaveLength(4);
+    await recovery.recover();
+    const expected = [[100, null], [100, firstPage.at(-1)], [100, null]];
+    expect(cancellations.mock.calls).toEqual(expected);
+    expect(enqueue).toHaveBeenCalledWith("s", later.id);
+    expect(orphaned.mock.calls).toEqual(expected);
+    expect(tasks.mock.calls).toEqual(expected);
+    expect(waiting.mock.calls).toEqual(expected);
+    expect(settlements.mock.calls).toEqual([[50, null], [50, settlementPage.at(-1)], [50, null]]);
   });
 
   it("reports a stalled pass once and starts no second pass beside it", async () => {

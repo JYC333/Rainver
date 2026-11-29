@@ -219,7 +219,7 @@ describe("ACP registry agents", () => {
     await app.inject({ method: "POST", url: "/api/v1/hosts/register", payload: { pairing_code: deskCode, ...HELLO_INFO, platform: "linux", arch: "x64" } });
     await db.pool.query(
       `UPDATE hosts SET capabilities_json = $2::jsonb WHERE id = $1`,
-      [deskId, JSON.stringify({ installations: { acp_goose: [{ id: "managed:1.2.3", version: "1.2.3", logged_in: false }] } })],
+      [deskId, JSON.stringify({ installations: { acp_goose: [{ id: "managed:1.2.3", version: "1.2.3", logged_in: false }], acp_second_agent: { legacy: true } } })],
     );
     const obsoleteHostDefault = await app.inject({
       method: "POST",
@@ -230,7 +230,15 @@ describe("ACP registry agents", () => {
     const stillInstalled = await keyed(app, { method: "DELETE", url: "/api/v1/acp-agents/goose" });
     expect(refused(stillInstalled, 409)).toBe("operation_conflict");
     expect(stillInstalled.json().error).toMatchObject({ message: expect.stringMatching(/Desk/), metadata: { code: "acp_agent_installed" } });
-    expect((await app.inject({ method: "GET", url: "/api/v1/acp-agents" })).json().items[0].installed_on).toEqual([{ host_id: deskId, name: "Desk" }]);
+    const other = { ...GOOSE, id: "second-agent", name: "Second agent" };
+    __setAcpRegistryForTests([GOOSE, other]);
+    succeeded(await keyed(app, { method: "PUT", url: "/api/v1/acp-agents/second-agent" }, "enable-second-agent"), 201);
+    expect((await app.inject({ method: "GET", url: "/api/v1/acp-agents" })).json().items).toEqual([
+      expect.objectContaining({ id: "goose", installed_on: [{ host_id: deskId, name: "Desk" }] }),
+      expect.objectContaining({ id: "second-agent", installed_on: [] }),
+    ]);
+    expect(succeeded(await keyed(app, { method: "DELETE", url: "/api/v1/acp-agents/second-agent" }, "disable-second-agent")))
+      .toMatchObject({ registry_id: "second-agent", disabled: true });
     await db.pool.query(`UPDATE hosts SET capabilities_json = '{}'::jsonb WHERE id = $1`, [deskId]);
 
     const disabled = await keyed(app, { method: "DELETE", url: "/api/v1/acp-agents/goose" });

@@ -100,7 +100,6 @@ const txn = (book: string, date: string, postings: Array<[string, string | null]
 
 describe('Finance ledger package (Plan 7)', () => {
   it('replaces the legacy descriptor and routes with Space-level operations; reads touching private data are sensitive', async () => {
-    expect(getOfficialPlugin(pid)).toBeUndefined();
     expect(getOfficialPlugin(pid, config)).toMatchObject({operation_api: 1, scope: 'space', default_enabled: false});
     const classes = Object.fromEntries(plugin.operationManifest!.operations.map(o => [o.id.slice(`plugin.${pid}.`.length), `${o.data_class}/${o.side_effects}${o.actors ? '/person' : ''}`]));
     expect(classes).toMatchObject({

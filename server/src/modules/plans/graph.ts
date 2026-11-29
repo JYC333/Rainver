@@ -72,15 +72,16 @@ export async function materializePlanGraph(input: unknown): Promise<Materialized
     if (visiting.has(id)) throw new PlanGraphError("Plan graph contains a dependency cycle", "plan_cycle");
     visiting.add(id);
     const node = byId.get(id);
-    const depth = node && node.depends_on.length > 0
-      ? Math.max(...node.depends_on.map((dependency) => depthOf(dependency))) + 1
-      : 1;
+    let depth = 1;
+    if (node) {
+      for (const dependency of node.depends_on) depth = Math.max(depth, depthOf(dependency) + 1);
+    }
     visiting.delete(id);
     depthById.set(id, depth);
     return depth;
   };
-  for (const node of definition.nodes) depthOf(node.id);
-  const depth = Math.max(...depthById.values());
+  let depth = -Infinity;
+  for (const node of definition.nodes) depth = Math.max(depth, depthOf(node.id));
   if (depth > PLAN_GRAPH_LIMITS.maxDepth) {
     throw new PlanGraphError(`Plan depth exceeds ${PLAN_GRAPH_LIMITS.maxDepth}`, "plan_depth_exceeded");
   }
@@ -287,13 +288,10 @@ function numberFrom(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function sumFinite(values: Array<number | null>): number | null {
-  const finite = values.filter((value): value is number => value !== null);
-  return finite.length > 0 ? finite.reduce((sum, value) => sum + value, 0) : null;
-}
-
 function aggregatePlanCost(graph: MaterializedPlanGraph, inheritedSources: RunBudgetSource[]): number | null {
-  const localCosts = graph.nodes.map((node) => {
+  const globalSources = [...inheritedSources];
+  let localTotal: number | null = null;
+  for (const node of graph.nodes) {
     const localSources: RunBudgetSource[] = [];
     const directCost = numberFrom(node.contractJson.max_cost);
     if (directCost !== null) {
@@ -301,15 +299,12 @@ function aggregatePlanCost(graph: MaterializedPlanGraph, inheritedSources: RunBu
     }
     for (const source of budgetSourcesFromNode(node)) {
       if (source.source.kind === "task") localSources.push(source);
+      else globalSources.push(source);
     }
-    return resolveBudgetSources(localSources).effective.max_cost;
-  });
-  const globalSources = [
-    ...inheritedSources,
-    ...graph.nodes.flatMap(budgetSourcesFromNode).filter((source) => source.source.kind !== "task"),
-  ];
+    const localCost = resolveBudgetSources(localSources).effective.max_cost;
+    if (localCost !== null) localTotal = (localTotal ?? 0) + localCost;
+  }
   const globalCost = resolveBudgetSources(globalSources).effective.max_cost;
-  const localTotal = sumFinite(localCosts);
   if (localTotal === null) return globalCost;
   if (globalCost === null) return localTotal;
   return Math.max(localTotal, globalCost);

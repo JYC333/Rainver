@@ -27,11 +27,16 @@ quick capture, and account controls.
 Rail (from `navigation.tsx`): Home · Agent Work · Command Center · Inbox · Reading ·
 Source settings · Review · Knowledge · Shared · Tasks · Projects · Agents ·
 Evolution · Instance Settings (instance admin) · Space Settings (space
-admin) · Settings.
+admin) · Connectors · Settings. The desktop rail scrolls when its entries exceed
+the viewport height. Connectors is a person-scoped destination.
 
 The mobile tab bar is the short daily subset: Home · Agent Work · Projects · More. Command Center is also available in More. Static shell and
 navigation labels are translated through `apps/web/src/i18n/`; route IDs, Space
 scope, and permission gates remain language-independent.
+
+Calendar is available in the desktop rail and mobile More menu when the
+navigation Space is Personal or Household. It opens the active calendar
+within that Space. See [Calendar](calendar.md) for the views and access model.
 
 The Agents scene includes a distinct Skills link (`/skills`, “技能库” in
 Chinese). Both desktop sidebar and

@@ -6,7 +6,7 @@ drizzle-kit output directory: `NNNN_<name>.sql` files in order, plus `meta/`
 with the Drizzle journal and the snapshot each file was diffed from.
 
 **`0000_baseline.sql` is the 2026-10-15 access, reading and execution
-integrity schema epoch** ([ADR 0024](../../.agent/decisions/0024-access-reading-and-execution-integrity-schema-epoch.md)).
+integrity schema epoch** ([ADR 0025](../../.agent/decisions/0025-unpublished-migration-squash.md#historical-schema-epochs)).
 It is drizzle-kit output generated from `src/db/schema/` against an empty
 chain, so every object in it has a Drizzle definition `schema:check` can see.
 It carries no retired column or table, no backfill, no `NOT VALID` check and
@@ -94,6 +94,22 @@ that applied any former `0007`–`0012` must use explicit ADR 0025 conversion,
 not normal `up` against changed history. A database through published `0006`
 or a fresh database uses normal `up`. This source consolidation does not
 convert an instance database, restart services or deploy the application.
+
+## Dev suffix consolidation (2026-11-29)
+
+The eleven development migrations `0023`–`0033` are consolidated into
+`0023_project_notifications_and_connectors.sql`. The released SQL and snapshots
+through `0022` are unchanged. The merged SQL preserves the original statements,
+backfills, maintenance marker and inter-file `RESET search_path` boundaries.
+The former `0033` snapshot is linked to `0022`; new migrations append at `0024`.
+
+The managed source and target are archived under content identity
+`79c55915a5ce2fbaf27117d266ee24e3d71ef7d11a7bd8836b8870018673aea5`.
+Fresh databases and databases through `0022` use ordinary migration application,
+including the maintenance gate. Databases with any replaced migration need the
+explicit ADR 0025 offline history conversion with a verified backup. This source
+change applies no SQL to existing databases. It reuses the managed archive and
+exact SQL composition tools without a new dependency.
 
 ## Changing the schema
 

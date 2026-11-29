@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
 import type { InvocationDelivery, RunAdapterResultEnvelope, RuntimeSemanticEvent } from "@rainver/protocol";
 import { executeRemoteHostCliAdapter, RemoteWsCliCommandExecutor, skillWorkSurface } from "../src/modules/runs/remoteHostCliAdapter.js";
+import { AcpController } from "../src/modules/runs/cliConversationProtocol.js";
 import { invokeWithinTimeLimit } from "../src/modules/runs/runTimeLimit.js";
 import { stallTimeoutSeconds } from "../src/modules/runs/stallTimeout.js";
 import { loadConfig } from "../src/config.js";
@@ -102,6 +103,57 @@ afterEach(() => {
   __setProvidersDbPortForTests(null);
 });
 
+describe("Cursor ACP completion", () => {
+  it.each([
+    { terminal: true, reaped: true, error: null, returncode: 0 },
+    { terminal: true, reaped: false, error: null, returncode: 1 },
+    { terminal: true, reaped: true, error: "Output delivery failed", returncode: 1 },
+    { terminal: false, reaped: true, error: null, returncode: 1 },
+  ])("preserves the confirmed result after Host cleanup ($terminal, $reaped, $error)", async (testCase) => {
+    const registry = new HostConnectionRegistry();
+    const sink = new FakeSink();
+    registry.registerConnection("host-1", sink);
+    const controller = new AcpController({
+      runtime_key: "acp_cursor", prompts: ["Review the fixture"], cwd: "rainver:remote-workspace-cwd",
+    });
+    const execution = new RemoteWsCliCommandExecutor("host-1", "folder-1", registry, null, "own", "acp_cursor")
+      .runCommand({
+        command: ["agent", "acp"], cwd: null, timeout_seconds: 0, env: {}, run_id: "run-1", stdin: null,
+        stdio_controller: controller,
+      });
+    await vi.waitUntil(() => sink.sent.some((frame) => frame.type === "launch"));
+    const launchId = launchIdOf(sink);
+    registry.receiveLaunched("host-1", "run-1", launchId);
+    const receive = (message: Record<string, unknown>) => {
+      registry.receiveOutput("host-1", "run-1", `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`, launchId);
+    };
+    for (const [index, message] of [
+      { id: 1, result: { protocolVersion: 1 } },
+      { id: 2, result: { sessionId: "cursor-session" } },
+    ].entries()) {
+      await vi.waitUntil(() => sink.sent.filter((frame) => frame.type === "stdin").length > index);
+      receive(message);
+    }
+    await vi.waitUntil(() => sink.sent.filter((frame) => frame.type === "stdin").length === 3);
+    receive({ method: "session/update", params: {
+      sessionId: "cursor-session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Review complete" } },
+    } });
+    expect(sink.sent.some((frame) => frame.type === "stdin_close")).toBe(false);
+    if (testCase.terminal) {
+      receive({ id: 4, result: { stopReason: "end_turn" } });
+      await vi.waitUntil(() => sink.sent.at(-1)?.type === "stdin_close");
+      expect(sink.sent.at(-1)).toEqual({ type: "stdin_close", run_id: "run-1", launch_id: launchId });
+    }
+    registry.receiveComplete("host-1", "run-1", {
+      exit_code: 1, timed_out: false, error: testCase.error,
+      ...(testCase.reaped ? { eof_reaped: true } : {}),
+    }, launchId);
+    await expect(execution).resolves.toMatchObject({ returncode: testCase.returncode });
+    expect(controller.result().text).toBe("Review complete");
+  });
+});
+
 describe("selected Skill work-surface transport", () => {
   it("transports only accepted package bytes and works without a tool-grant surface", () => {
     const delivery = runtimeContextDelivery("Read selected Skill");
@@ -194,6 +246,29 @@ describe("executeRemoteHostCliAdapter", () => {
       runtime_target: { host_id: "host-1", runtime_key: "codex_cli", installation: "managed:2.5.0", backend_mode: "runtime_native" },
       runtime_failure: { category: "auth", phase: "prompt" },
     } });
+  });
+
+  it.each([
+    { startupFailure: "login_required", errorCode: "runtime_auth_required", category: "auth" },
+    { startupFailure: "login_refresh_unavailable", errorCode: "adapter_runtime_error", category: "transient" },
+  ] as const)("classifies the Host's Claude startup failure $startupFailure before opening ACP", async ({
+    startupFailure, errorCode, category,
+  }) => {
+    const registry = new HostConnectionRegistry();
+    const sink = new FakeSink();
+    registry.registerConnection("host-1", sink);
+    const result = executeRemoteHostCliAdapter({
+      run: run({ runtime_key: "claude_code" }), prompt: "continue", model: null, resume_session_id: null,
+    }, "host-1", "folder-1", { bindings: NO_PROVIDER_BINDINGS, connectionRegistry: registry });
+    await vi.waitUntil(() => sink.sent.some(frame => frame.type === "launch"));
+    registry.receiveComplete("host-1", "run-1", {
+      exit_code: 1, timed_out: false, error: null, startup_failure: startupFailure,
+    }, launchIdOf(sink));
+    await expect(result).resolves.toMatchObject({ success: false, error_code: errorCode, metadata_json: {
+      runtime_target: { host_id: "host-1", runtime_key: "claude_code", backend_mode: "runtime_native" },
+      runtime_failure: { category, phase: "authenticate" },
+    } });
+    expect(sink.sent.some(frame => frame.type === "stdin")).toBe(false);
   });
 
   it("rejects an unimplemented adapter (gemini_cli) before ever dispatching a frame, but still emits a terminal thread event", async () => {

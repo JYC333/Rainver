@@ -60,6 +60,11 @@ export const AGENT_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   const agentRepository = () => PgAgentRepository.fromConfig(context.config);
+  // The Agent detail page's reads. The generic read keeps managed Assistants
+  // out; their detail uses the Assistant's own read boundary instead of
+  // widening `getVisible`.
+  const detailVisibleAgent = (spaceId: string, userId: string, agentId: string) =>
+    agentRepository().getDetailVisible(spaceId, userId, agentId);
 
   app.get("/api/v1/agents/runs", async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
@@ -117,7 +122,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       const q = routeQuery(request);
       const page = parsePage(q);
       const agentId = params(request).agentId ?? "";
-      const visibleAgent = await agentRepository().getVisible(identity.spaceId, identity.userId, agentId);
+      const visibleAgent = await detailVisibleAgent(identity.spaceId, identity.userId, agentId);
       if (!visibleAgent) {
         return reply.code(404).send({ detail: "Agent not found" });
       }
@@ -147,7 +152,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       const q = routeQuery(request);
       const page = parsePage(q);
       const agentId = params(request).agentId ?? "";
-      const agent = await agentRepository().getVisible(identity.spaceId, identity.userId, agentId);
+      const agent = await detailVisibleAgent(identity.spaceId, identity.userId, agentId);
       if (!agent) return reply.code(404).send({ detail: "Agent not found" });
       const status = q.status === "all" ? null : q.status ?? "pending";
       const proposalRepository = new PgProposalRepository(dbPool(context.config));
@@ -268,10 +273,18 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;
     try {
-      const agent = await agentRepository().getVisible(identity.spaceId, identity.userId, params(request).agentId ?? "");
+      const repository = agentRepository();
+      const agentId = params(request).agentId ?? "";
+      const agent = await detailVisibleAgent(identity.spaceId, identity.userId, agentId);
       if (!agent) return reply.code(404).send({ detail: "Agent not found" });
-      // The same rule every Agent mutation enforces, so the page disables what would be refused.
-      return reply.send({ ...agent, can_manage: await canChangeAgent(dbPool(context.config), identity, agent.id) });
+      // The same rules the mutations enforce, so the page disables what would be refused:
+      // `can_manage` for definition/version/status writes, `can_configure_runtime`
+      // for Runtime Profile writes (an Assistant's configurer, not its readers).
+      const [canManage, canConfigureRuntime] = await Promise.all([
+        canChangeAgent(dbPool(context.config), identity, agent.id),
+        repository.canWriteRuntimeProfiles(identity.spaceId, identity.userId, agent.id, { allowDisabled: true }),
+      ]);
+      return reply.send({ ...agent, can_manage: canManage, can_configure_runtime: canConfigureRuntime });
     } catch (error) {
       return sendRouteError(reply, error);
     }

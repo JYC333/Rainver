@@ -138,6 +138,11 @@ Agent Job in the same Run transaction, including a resume of the same Attempt.
 The old Job may finish its own cleanup. Its failure, cancellation and recovery
 no longer change or retry the current Run dispatch.
 
+For an explicit cancellation, once the exact recorded Host launch confirms exit,
+the stop reconciliation Job can reclaim its backing execution Job after three
+missed worker heartbeats. It rechecks the Run, launch, Job and lock in one
+transaction. The reclaimed execution Job publishes the terminal state.
+
 Runtime-output delegation has one execution entry: terminal finalization
 replays the durable canonical output with a stable idempotency key before
 creating RunEvaluation/Supervisor evidence. Explicit finalization uses the same
@@ -1257,11 +1262,20 @@ Background execution uses a bounded job worker pool rather than awaiting one
 Run before claiming the next job. `JOBS_WORKER_CONCURRENCY` defaults to 8
 (range 1–64); each lane has a distinct queue owner identity. `RunRecoveryLoop`
 starts maintenance on its own timer and permits no overlapping passes.
+Cancellation intent, terminal Task, orphan, waiting Room reply and settlement recovery each advance a bounded
+cursor even when individual Runs fail. The sweep wraps at the end so both stalled and later Runs
+get another opportunity without restarting execution.
+A running Job starts its heartbeat before writing the start event, so a slow
+event write does not leave the lease idle. If renewal confirms ownership was
+lost before the handler starts, the worker skips dispatch.
+
 Recovery is never awaited or scheduled by a business lane. The
 Runs-owned recovery service restores missing cancellation jobs, reclaims stale
 preparation and replays finalization/settlement, isolating each step and Run;
-a pass running past ten minutes is logged, not abandoned. Shutdown wakes idle lanes and
-awaits active handlers and the recovery owner. This removes
+a pass running past ten minutes is logged, not abandoned. Shutdown wakes idle
+lanes and stops scheduling recovery before waiting for active handlers and any
+running recovery pass. A queued recovery pass is skipped if shutdown starts
+before it runs. This removes
 cross-session and cross-CLI queue serialization, while conversation dispatch
 locks, host capacity (`BUILTIN_HOST_MAX_CONCURRENT_RUNS`) and checkout write
 leases remain independent protections. A host waiting for capacity or a shared
@@ -1322,6 +1336,13 @@ identity in PostgreSQL. The next caller reuses a pending, claimed, or running
 Job under that identity.
 
 ### Generic Job cancellation (`job.cancel`)
+
+The Web Job Queue keeps the latest list response for the current filter and
+session. Polling waits for an outstanding list read before issuing another.
+Manual refresh can supersede a read that has not returned. Event results and
+errors are discarded after the row unmounts or the session changes.
+Switching account or Space remounts the list. A cancellation completed
+in the current session refreshes the filter currently shown.
 
 `POST /api/v1/jobs/:jobId/cancel` is the formal adapter of the core
 `job.cancel` command (explicit Idempotency-Key, one policy decision, receipt

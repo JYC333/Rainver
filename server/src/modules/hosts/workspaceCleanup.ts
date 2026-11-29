@@ -393,14 +393,21 @@ async function advanceWorkspaceCleanupAttempt(db:Queryable,workspaceId:string,ke
   });
   throw new JobDeferredError('workspace_cleanup_content_changed',w.owner_kind==='delegation'?1000:24*60*60_000);
  }
- // Expiry is a refusal, never completion evidence. Renew only the exact
- // still-current physical request; the fresh Job repeats all guards.
- if(!reply.ok&&reply.error==='workspace_cleanup_expired'&&next.release_epoch===undefined){
+ // A refused branch-tip comparison happened before physical cleanup. Only
+ // renew source requests that retain the branch; releases, discards and
+ // candidate cleanup require their own proof. The next Job inspects the tip.
+ const sourceTipMoved=reply.error==='workspace_generation_moved'&&next.retain_branch&&!discard
+  &&!r.kind&&!r.workspace.integration_id&&key===`source-g${r.workspace.generation}`;
+ if(!reply.ok&&(reply.error==='workspace_cleanup_expired'||sourceTipMoved)&&next.release_epoch===undefined){
   return withQueryableTransaction(db,async tx=>{
    const current=(await tx.query<ExecutionWorkspaceRow & {materialization_epoch:number;cleanup_json:Record<string,WorkspaceCleanupResource>}>('SELECT * FROM execution_workspaces WHERE id=$1 FOR UPDATE',[w.id])).rows[0];
    if(!current||current.cleanup_json[key]?.operation_id!==operationId)return {skipped:true};
-   if(current.generation!==r.workspace.generation||current.materialization_epoch!==(r.workspace.materialization_epoch??0)||!r.workspace.integration_id&&current.head_commit!==r.expected_commit){
-    await tx.query('UPDATE execution_workspaces SET cleanup_json=jsonb_set(cleanup_json,ARRAY[$2],$3::jsonb,true) WHERE id=$1',[w.id,key,JSON.stringify({...next,state:'blocked',attempts:r.attempts,error:'workspace_cleanup_expired_recheck_required',next_retry_at:null})]);
+   const slotMoved=sourceTipMoved&&(current.retention_json?.slot_use_id??null)!==(r.slot_use_id??null);
+   // A definitive tip refusal can renew even if a checkpoint already recorded
+   // the new head. It still cannot renew across a different slot or epoch.
+   const expiredSourceHeadMoved=!sourceTipMoved&&!r.workspace.integration_id&&current.head_commit!==r.expected_commit;
+   if(current.generation!==r.workspace.generation||current.materialization_epoch!==(r.workspace.materialization_epoch??0)||slotMoved||expiredSourceHeadMoved){
+    await tx.query('UPDATE execution_workspaces SET cleanup_json=jsonb_set(cleanup_json,ARRAY[$2],$3::jsonb,true) WHERE id=$1',[w.id,key,JSON.stringify({...next,state:'blocked',attempts:r.attempts,error:sourceTipMoved?'workspace_generation_moved':'workspace_cleanup_expired_recheck_required',next_retry_at:null})]);
     await refreshCleanupSummary(tx,w.id);return {blocked:true};
    }
    const renewed={...next,workspace:{...next.workspace,materialization_epoch:current.materialization_epoch},operation_id:randomUUID(),cleanup_sent:false,state:'pending' as const,attempts:r.attempts,error:null,next_retry_at:null};

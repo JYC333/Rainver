@@ -7,6 +7,7 @@ import { getDbPool } from "../../db/pool.js";
 import { assertProjectReadable } from "./access.js";
 import {
   projectAttentionRegistry,
+  type ProjectAttentionAudience,
   sortAttentionItems,
   type ProjectAttentionAdapter,
   type ProjectAttentionItem,
@@ -67,18 +68,18 @@ export function registerBuiltInAttentionAdapters(): void {
 }
 
 export class ProjectAttentionService {
-  constructor(private readonly db: Queryable) {}
+  constructor(private readonly db: Queryable, private readonly config?: ServerConfig) {}
 
   static fromConfig(config: ServerConfig): ProjectAttentionService {
     if (!config.databaseUrl) throw new HttpError(502, "SERVER_DATABASE_URL is required");
-    return new ProjectAttentionService(getDbPool(config.databaseUrl));
+    return new ProjectAttentionService(getDbPool(config.databaseUrl), config);
   }
 
-  async listAttentionItems(identity: SpaceUserIdentity, projectId: string): Promise<Record<string, unknown>[]> {
+  async listAttentionItems(identity: SpaceUserIdentity, projectId: string, audience: ProjectAttentionAudience = "personal"): Promise<Record<string, unknown>[]> {
     await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     const adapters = projectAttentionRegistry.list();
     const perAdapter = await Promise.all(
-      adapters.map((adapter) => adapter.listAttentionItems(this.db, identity, projectId)),
+      adapters.map((adapter) => adapter.listAttentionItems(this.db, identity, projectId, { audience, config: this.config })),
     );
     // Every item says why it needs a person (ADR 0017 §4). Checked here rather
     // than trusted from the type, because a plugin adapter is not compiled

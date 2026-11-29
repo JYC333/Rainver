@@ -608,7 +608,8 @@ export async function buildRemoteProviderBinding(input: {
     route: requirement.route,
     upstream_base_url: upstreamBaseUrl,
     model,
-    pinned_model: localDestination || pinnedApplicationModel || pinnedDigestModel ? model : null,
+    pinned_model: localDestination || pinnedApplicationModel || pinnedDigestModel
+      || recordValue(input.run.model_override_json).wechat_reply === true ? model : null,
     request_policy: input.modelChannel ? "model_only" : null,
     runtime_key: input.runtimeKey,
     session_id: input.run.session_id,

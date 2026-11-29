@@ -245,6 +245,14 @@ Operator restores an archived Folder: `PATCH /projects/{id}/folders/{folderId}` 
   `scheduler_task_failed` alert as a thrown error, and no further pass of that
   task starts until the outstanding one settles. The hung pass itself is not
   cancelled; the deadline reports, it does not abort.
+- Server shutdown runs cleanup once. A failed cleanup step is logged, remaining
+  steps still run, and the process exits with status 1. During startup, shutdown
+  closes any listeners that finish opening and prevents background services from starting.
+  Listener failures are logged even during shutdown. If a listener fails before shutdown
+  begins, it triggers the same cleanup and exits with status 1. Shutdown stops the ACP
+  adapter refresh timer before draining the worker.
+- A slow alert sink retains only the newest pending failure per scheduled task.
+  A successful pass or shutdown drops the pending failure.
 - Job and automation alerts are scoped to their owning space/user. Instance scheduler alerts
   fan out to an active owner/admin in every space, including shared/team-only instances. Alert persistence is best-effort and never masks the
   originating failure or changes retry/schedule semantics.

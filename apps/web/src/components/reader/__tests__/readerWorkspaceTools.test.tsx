@@ -184,10 +184,19 @@ describe('Reader tools', () => {
   })
 
   it('opens contents and inspector independently and remembers them for the next document', () => {
+    handle.headings.mockReturnValueOnce([
+      { level: 3, text: 'Introduction', pos: 10, blockIndex: 0 },
+      { level: 2, text: 'Methods', pos: 30, blockIndex: 2 },
+    ])
     const { unmount } = render(<Harness />)
     fireEvent.click(screen.getByRole('button', { name: 'Show contents' }))
     const outline = screen.getByRole('navigation', { name: 'Contents' })
-    fireEvent.click(within(outline).getByRole('button', { name: 'Methods' }))
+    const introduction = within(outline).getByRole('button', { name: 'Introduction' })
+    const methods = within(outline).getByRole('button', { name: 'Methods' })
+    expect(introduction).toHaveStyle({ paddingLeft: '1.25rem' })
+    expect(methods).toHaveStyle({ paddingLeft: '0.5rem' })
+    expect(outline.querySelector('[aria-current]')).toBeNull()
+    fireEvent.click(methods)
     expect(handle.scrollToPos).toHaveBeenCalledWith(30, expect.any(HTMLElement), true)
     expect(screen.queryByRole('complementary', { name: 'Reader inspector' })).not.toBeInTheDocument()
     fireEvent.keyDown(window, { key: ']' })

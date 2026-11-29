@@ -197,7 +197,7 @@ export const providersApi = {
 
   delete: async (id: string, key: string = crypto.randomUUID()): Promise<void> => { await operationAt('DELETE', `/providers/${encodeURIComponent(id)}`, undefined, key) },
 
-  models: (id: string) => get<ModelProviderModelsOut>(`/providers/${id}/models`),
+  models: (id: string, live = false) => get<ModelProviderModelsOut>(`/providers/${id}/models${live ? '?live=true' : ''}`),
 
   /** A connection test spends one small completion; it runs after commit and is never resubmitted. */
   test: (id: string, key?: string) => systemCommand<TestConnectionOut>('POST', `/providers/${encodeURIComponent(id)}/test`, {}, 'Connection test', key, 3 * 60 * 1000),

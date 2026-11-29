@@ -22,7 +22,6 @@ interface EffectiveState {
 }
 
 interface PluginDescriptor {
-  operation_api?:1
   id: string
   name: string
   description: string
@@ -76,18 +75,6 @@ function ScopedPluginsPage({ spaceId }: { spaceId: string }) {
     setActions(prev => ({ ...prev, [id]: state }))
 
   const notifyShell = announcePluginStateChanged
-
-  const handleInstall = async (pluginId: string) => {
-    setAction(pluginId, 'loading')
-    try {
-      await pluginsApi.install(pluginId, undefined, { spaceId })
-      setAction(pluginId, 'success')
-      load()
-      notifyShell()
-    } catch {
-      setAction(pluginId, 'error')
-    }
-  }
 
   const handleEnable = async (pluginId: string) => {
     setAction(pluginId, 'loading')
@@ -186,15 +173,9 @@ function ScopedPluginsPage({ spaceId }: { spaceId: string }) {
                 <Badge variant={effective.enabled ? 'success' : 'muted'}>
                   {effective.enabled ? t('management_ui.plugins.state_enabled') : effective.installed ? t('management_ui.plugins.installed') : t('management_ui.plugins.state_available')}
                 </Badge>
-                {!effective.installed ? descriptor.operation_api===1 ? (
+                {/* Official packages install only through the instance administrator's offline upgrade. */}
+                {!effective.installed ? (
                   <span className="text-sm text-muted-foreground">{t('plugin_ui.offline')}</span>
-                ) : (
-                  <Button size="sm" type="button"
-                    onClick={() => handleInstall(descriptor.id)}
-                    disabled={actions[descriptor.id] === 'loading'}
-                  >
-                    {actions[descriptor.id] === 'loading' ? t('management_ui.plugins.installing') : t('management_ui.plugins.install')}
-                  </Button>
                 ) : effective.enabled ? (
                   <Button size="sm" type="button" variant="outline"
                     onClick={() => handleDisable(descriptor.id)}

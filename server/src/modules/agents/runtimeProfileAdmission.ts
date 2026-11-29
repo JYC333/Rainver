@@ -1,7 +1,7 @@
 import { PgProjectAgentRepository } from "../projects/projectAgents.js";
 import { assertProjectWriter } from "../projects/access.js";
 import { randomUUID } from "node:crypto";
-import { AgentMutationError } from "./agentMutationError.js";
+import { AgentMutationError, basisChanged } from "./agentMutationError.js";
 import {
   RuntimeProfileConfigJsonSchema,
   RuntimeProfilePolicyJsonSchema,
@@ -237,6 +237,59 @@ export function hostRuntimeProfileName(input: HostRuntimeProfileTarget): string 
     : `Location ${input.workspaceLocationId?.slice(0, 8) ?? "unknown"}`;
   const descriptive = `${input.runtimeKey} · ${input.runtimeInstallation} · ${workspace}`;
   return `${descriptive.slice(0, 112)} · ${randomUUID().slice(0, 8)}`;
+}
+
+/** What a Profile write was chosen against; each given fact must still hold. */
+export interface RuntimeProfileWriteExpectation {
+  isDefault?: boolean;
+  backendMode?: AgentRuntimeBackendMode;
+  modelProviderId?: string | null;
+  /** The model the caller saw on the Profile (null: none set). */
+  modelName?: string | null;
+  /**
+   * The rest of what a whole-form edit submits, as the caller read it: a field
+   * changed elsewhere since that read is a 409, never silently put back.
+   */
+  name?: string;
+  runtimeKey?: string;
+  executionHostId?: string | null;
+  workspaceLocationId?: string | null;
+  workspaceMode?: "location" | "managed" | null;
+  runtimeInstallation?: string | null;
+  enabled?: boolean;
+}
+
+/**
+ * Refuse a write whose basis changed since the caller read it (409, so the
+ * page reloads and the person chooses again) instead of applying it to a
+ * Profile that is no longer the one they saw.
+ */
+export function assertRuntimeProfileExpectation(
+  existing: AgentRuntimeProfileRecord,
+  expected: RuntimeProfileWriteExpectation | undefined,
+): void {
+  if (!expected) return;
+  if (expected.isDefault !== undefined && existing.is_default !== expected.isDefault) {
+    throw basisChanged("This Profile is no longer the default; reload and choose again");
+  }
+  if (expected.backendMode !== undefined && existing.backend_mode !== expected.backendMode) {
+    throw basisChanged("This Profile's backend changed; reload and choose again");
+  }
+  if (expected.modelProviderId !== undefined && (existing.model_provider_id ?? null) !== expected.modelProviderId) {
+    throw basisChanged("This Profile is bound to a different Provider; reload and choose again");
+  }
+  if (expected.modelName !== undefined && (existing.model_name ?? null) !== expected.modelName) {
+    throw basisChanged("This Profile's model changed; reload and choose again");
+  }
+  const changed =
+    (expected.name !== undefined && existing.name !== expected.name) ||
+    (expected.runtimeKey !== undefined && existing.runtime_key !== expected.runtimeKey) ||
+    (expected.executionHostId !== undefined && (existing.execution_host_id ?? null) !== expected.executionHostId) ||
+    (expected.workspaceLocationId !== undefined && (existing.workspace_location_id ?? null) !== expected.workspaceLocationId) ||
+    (expected.workspaceMode !== undefined && (existing.workspace_mode ?? null) !== expected.workspaceMode) ||
+    (expected.runtimeInstallation !== undefined && (existing.runtime_installation ?? null) !== expected.runtimeInstallation) ||
+    (expected.enabled !== undefined && existing.enabled !== expected.enabled);
+  if (changed) throw basisChanged("This Profile changed elsewhere; reload and edit again");
 }
 
 export async function getRuntimeProfileRecord(

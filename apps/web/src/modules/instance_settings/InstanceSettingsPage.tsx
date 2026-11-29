@@ -5,6 +5,7 @@ import AcpRegistryPanel from './AcpRegistryPanel'
 import { SourceExecutionSettingsPanel } from './SourceExecutionSettingsPanel'
 import { SourceCatalogPanel } from './SourceCatalogPanel'
 import { OperationsSettingsPanel } from './OperationsSettingsPanel'
+import { VoiceTranscriptionSettings } from './VoiceTranscriptionSettings'
 import { UpdatePanel } from './UpdatePanel'
 import { UsersSecurityPanel } from './UsersSecurityPanel'
 
@@ -42,6 +43,7 @@ export default function InstanceSettingsPage() {
       ) : (
         <>
           <UpdatePanel />
+          <VoiceTranscriptionSettings key={currentUser?.id} />
           <OperationsSettingsPanel />
           <SourceCatalogPanel />
           <SourceExecutionSettingsPanel />

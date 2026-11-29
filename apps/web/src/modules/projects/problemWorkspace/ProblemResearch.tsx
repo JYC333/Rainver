@@ -43,10 +43,21 @@ export function ProblemResearch({ project, thread, kind, projection, editable, r
     const [counter, setCounter] = useState('');
     const [gaps, setGaps] = useState('');
     const [checkpoints, setCheckpoints] = useState<Record<string, Awaited<ReturnType<typeof projectResearchApi.checkpoints>>>>({});
-    async function load(after?: string) { try {
+    const operationsRead = useRef(0);
+    const pendingHead = useRef<number | null>(null);
+    const pendingPage = useRef<{ ticket: number; cursor: string } | null>(null);
+    async function load(after?: string) {
+      if (after && pendingHead.current !== null) return;
+      const ticket = after ? operationsRead.current : ++operationsRead.current;
+      if (!after) pendingHead.current = ticket;
+      if (after && pendingPage.current?.ticket === ticket && pendingPage.current.cursor === after) return;
+      const pageRead = after ? { ticket, cursor: after } : null;
+      if (pageRead) pendingPage.current = pageRead;
+      const isCurrent = () => mounted.current && ticket === operationsRead.current;
+      try {
         const p = await projectResearchApi.problemOperations(project, thread, after);
-        if (!mounted.current)
-            return;
+        if (!isCurrent()) return;
+        if (!after) pendingHead.current = null;
         setOperations(old => after ? [...old, ...p.items] : p.items);
         setCursor(p.next_cursor);
         const selectedOperation=p.items.find(o=>o.id===selectedRef.current);
@@ -55,24 +66,43 @@ export function ProblemResearch({ project, thread, kind, projection, editable, r
         const workflowIds = [...new Set(p.items.map(o => String(o.progress_json.workflow_id ?? '')).filter(Boolean))];
         for (const id of workflowIds) {
             const list = await projectResearchApi.checkpoints(project, id);
+            if (!isCurrent()) return;
             setCheckpoints(old => ({ ...old, [id]: list }));
         }
     }
     catch (e) {
-        setError(errMsg(e));
+        if (isCurrent()) setError(errMsg(e));
+    } finally {
+        if (pendingHead.current === ticket && !after) pendingHead.current = null;
+        if (pageRead && pendingPage.current === pageRead) pendingPage.current = null;
     } }
-    useEffect(() => { let live = true; setOperations([]); setResult(null); setCheckpoints({}); void projectResearchApi.problemOperations(project, thread).then(p => { if (live) {
+    useEffect(() => { let live = true; const ticket = ++operationsRead.current; pendingHead.current = ticket; setCursor(null); const isCurrent = () => live && ticket === operationsRead.current; setOperations([]); setResult(null); setCheckpoints({}); void projectResearchApi.problemOperations(project, thread).then(p => { if (isCurrent()) {
+        pendingHead.current = null;
         setOperations(p.items);
         setCursor(p.next_cursor);
         setError('');
         for (const id of new Set(p.items.map(o => String(o.progress_json.workflow_id ?? '')).filter(Boolean)))
-            void projectResearchApi.checkpoints(project, id).then(c => { if (live)
-                setCheckpoints(old => ({ ...old, [id]: c })); }).catch(e => { if (live)
+            void projectResearchApi.checkpoints(project, id).then(c => { if (isCurrent())
+                setCheckpoints(old => ({ ...old, [id]: c })); }).catch(e => { if (isCurrent())
                 setError(errMsg(e)); });
-    } }).catch(e => { if (live)
-        setError(errMsg(e)); }); return () => { live = false; }; }, [project, thread, projection.revision]);
-    useEffect(() => { if (!operations.some(o => ['active', 'waiting_review'].includes(o.status)))
-        return; const timer = setInterval(() => { void load(); }, 5000); return () => clearInterval(timer); }, [project, thread, operations.some(o => ['active', 'waiting_review'].includes(o.status))]);
+    } }).catch(e => { if (isCurrent()) {
+        pendingHead.current = null;
+        setError(errMsg(e)); } }); return () => { live = false; }; }, [project, thread, projection.revision]);
+    const hasActiveOperations = operations.some(operation => ['active', 'waiting_review'].includes(operation.status));
+    useEffect(() => {
+        if (!hasActiveOperations) return;
+        let pending = false;
+        const timer = setInterval(async () => {
+            if (pending) return;
+            pending = true;
+            try {
+                await load();
+            } finally {
+                pending = false;
+            }
+        }, 5000);
+        return () => clearInterval(timer);
+    }, [project, thread, hasActiveOperations]);
     async function action(key: string, fn: () => Promise<unknown>) { setBusy(key); try {
         await fn();
         await load();

@@ -1,6 +1,3 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { join } from "node:path";
-import { parse } from "yaml";
 import type { FastifyInstance } from "fastify";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
@@ -19,6 +16,8 @@ import { getDbPool } from "../../db/pool.js";
 import { operationPluginEnabled } from "../plugins/operationEnablement.js";
 import { isPluginProjectBound, projectBoundManifest } from "../plugins/projectBindings.js";
 import { canReadProject } from "../projects/access.js";
+import { pluginOfAgentRole } from "../plugins/agentRoleAdmission.js";
+import { listRoleDefinitions } from "./catalog.js";
 
 interface RoleSpec {
   id: string;
@@ -31,8 +30,7 @@ interface RoleSpec {
   version: Record<string, unknown>;
   /** The plugin that contributes this Role; null for a catalog Role. */
   pluginId: string | null;
-  /** A plugin Role's own system prompt; catalog Roles resolve theirs by asset key. */
-  systemPrompt: string | null;
+  systemPrompt: string;
 }
 
 /**
@@ -112,84 +110,45 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 }
 
 async function listSpecs(config: ServerConfig, viewer: RoleViewer): Promise<RoleSpec[]> {
-  const specs = [...await catalogSpecs(config.catalogRoot), ...await pluginSpecs(config, viewer)];
-  specs.sort((a, b) => a.name.localeCompare(b.name));
-  return specs;
-}
-
-/**
- * Roles official plugins contribute (`RainverPlugin.agentRoles`), for the
- * viewer's Project where each plugin is set up now (`RoleViewer`). An unbound
- * or disabled plugin's Role is neither listed nor instantiable there; Agents
- * already created from it are kept and managed from My Agents.
- */
-async function pluginSpecs(config: ServerConfig, viewer: RoleViewer): Promise<RoleSpec[]> {
-  const specs: RoleSpec[] = [];
+  const definitions = await listRoleDefinitions(config.catalogRoot);
   const projectId = viewer.projectId;
-  if (!projectId) return specs;
-  let readable: boolean | null = null;
-  for (const facts of operationPackages(config)) {
-    const roles = facts.agentRoles ?? [];
-    if (!roles.length) continue;
-    // An archived Project offers no assistant to create, as its write gate refuses one.
-    readable ??= await canReadProject(viewer.db, viewer.spaceId, projectId, viewer.userId)
-      && Boolean((await viewer.db.query("SELECT 1 FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL AND status='active'",
-        [projectId, viewer.spaceId])).rows.length);
-    if (!readable) return specs;
-    if (!await operationPluginEnabled(viewer.db, facts.id, viewer.spaceId, viewer.userId, config)) continue;
-    if (projectBoundManifest(config, facts.id)
-      && !await isPluginProjectBound(viewer.db, facts.id, viewer.spaceId, projectId, viewer.lockBinding)) continue;
-    for (const role of roles) {
-      const id = `${facts.id}.${role.key}`;
-      specs.push({
-        id, key: id, name: role.name, description: role.description,
-        category: role.category ?? null, visibility: "system_public", status: "published",
-        version: {
-          tool_policy: role.tool_policy ?? {}, memory_policy: role.memory_policy ?? {},
-          execution_constraints: role.execution_constraints ?? {},
-        },
-        pluginId: facts.id, systemPrompt: role.system_prompt,
-      });
-    }
-  }
-  return specs;
-}
-
-async function catalogSpecs(catalogRoot: string): Promise<RoleSpec[]> {
-  const root = join(catalogRoot, "agent_roles");
-  let entries;
-  try {
-    entries = await readdir(root, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  let readableProject: boolean | undefined;
+  const pluginAvailability = new Map<string, boolean>();
   const specs: RoleSpec[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const path = join(root, entry.name, "role.yaml");
-    try {
-      if (!(await stat(path)).isFile()) continue;
-      const parsed = parse(await readFile(path, "utf8")) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const doc = parsed as Record<string, unknown>;
-      const key = optionalString(doc.key) ?? entry.name;
-      specs.push({
-        id: key,
-        key,
-        name: optionalString(doc.name) ?? key,
-        description: optionalString(doc.description),
-        category: optionalString(doc.category),
-        visibility: optionalString(doc.visibility) ?? "system_public",
-        status: optionalString(doc.status) ?? "published",
-        version: doc,
-        pluginId: null,
-        systemPrompt: null,
-      });
-    } catch {
-      // Invalid catalog entries are skipped from the product role library.
+  for (const { doc, systemPrompt } of definitions) {
+    const key = String(doc.key);
+    const pluginId = pluginOfAgentRole(key);
+    if (pluginId) {
+      if (!projectId) continue;
+      readableProject ??= await canReadProject(viewer.db, viewer.spaceId, projectId, viewer.userId)
+        && Boolean((await viewer.db.query(
+          "SELECT 1 FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL AND status='active'",
+          [projectId, viewer.spaceId],
+        )).rows.length);
+      if (!readableProject) continue;
+      if (!pluginAvailability.has(pluginId)) {
+        const available = operationPackages(config).some((plugin) => plugin.id === pluginId)
+          && await operationPluginEnabled(viewer.db, pluginId, viewer.spaceId, viewer.userId, config)
+          && (!projectBoundManifest(config, pluginId)
+            || await isPluginProjectBound(viewer.db, pluginId, viewer.spaceId, projectId, viewer.lockBinding));
+        pluginAvailability.set(pluginId, available);
+      }
+      if (!pluginAvailability.get(pluginId)) continue;
     }
+    specs.push({
+      id: key,
+      key,
+      name: optionalString(doc.name) ?? key,
+      description: optionalString(doc.description),
+      category: optionalString(doc.category),
+      visibility: optionalString(doc.visibility) ?? "system_public",
+      status: optionalString(doc.status) ?? "published",
+      version: doc,
+      pluginId,
+      systemPrompt,
+    });
   }
-  return specs;
+  return specs.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export async function findSpec(config: ServerConfig, roleId: string, viewer: RoleViewer): Promise<RoleSpec | null> {
@@ -236,9 +195,7 @@ export function roleVersionToOut(role: RoleSpec): Record<string, unknown> & {
     id: versionId(role),
     role_id: role.id,
     version: optionalString(doc.version) ?? "v1",
-    // Role system prompts are managed by catalog/prompts and resolved by
-    // prompt asset key at create time. Do not expose the role.yaml
-    // copy as an editable default.
+    // Agent creation copies the definition on the server; client input is an override.
     system_prompt: null,
     context_policy_json: objectValue(doc.context_policy),
     memory_policy_json: objectValue(doc.memory_policy),
@@ -253,8 +210,9 @@ export function roleVersionToOut(role: RoleSpec): Record<string, unknown> & {
   };
 }
 
+/** `<key>:<version>`: an Agent's `source_role_version_id` names the Role release it copied. */
 function versionId(role: RoleSpec): string {
-  return `${role.key}:v1`;
+  return `${role.key}:${optionalString(role.version.version) ?? "v1"}`;
 }
 
 /** `?project_id=` names the Project a plugin's page asks from; nothing else offers plugin Roles. */

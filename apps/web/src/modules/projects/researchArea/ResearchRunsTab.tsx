@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Plus } from 'lucide-react'
 import { inquiryApi, projectResearchApi, projectsApi } from '../../../api/client'
@@ -11,6 +11,7 @@ import { ResearchOperationRow } from '../ResearchOperationRow'
 import { toast } from 'sonner'
 import { notifyReviewAttentionChanged } from '../../../core/reviewAttention'
 import { researchCheckpointOperationId, researchReviewToastId } from '../researchReviewAttention'
+import { registerInMemoryResidue, sessionEpoch } from '../../../lib/sessionResidue'
 import { ThreadOriginBar } from '../inquiryArea/ThreadOriginBar'
 
 /**
@@ -20,35 +21,90 @@ import { ThreadOriginBar } from '../inquiryArea/ThreadOriginBar'
  * These rows belong to Research. Do not put them on an Operations page beside
  * Automations, Runs, and alerts.
  */
-export default function ResearchRunsTab({ projectId }: { projectId: string }) {
+interface RunRecords {
+  operations: ProjectOperation[]
+  workflows: ProjectResearchWorkflow[]
+  checkpoints: ProjectResearchCheckpoint[]
+  threads: InquiryThread[]
+}
+
+type RunRead =
+  | { status: 'loading'; records?: RunRecords }
+  | { status: 'ready'; records: RunRecords }
+  | { status: 'error'; message: string; records?: RunRecords }
+
+export default function ResearchRunsTab({ projectId, revision = 0 }: { projectId: string; revision?: number }) {
+  return <ProjectResearchRuns key={projectId} projectId={projectId} revision={revision} />
+}
+
+function ProjectResearchRuns({ projectId, revision }: { projectId: string; revision: number }) {
   const [searchParams] = useSearchParams()
   const selectedOperationId = searchParams.get('open')
-  const [operations, setOperations] = useState<ProjectOperation[]>([])
-  const [researchWorkflows, setResearchWorkflows] = useState<ProjectResearchWorkflow[]>([])
-  const [researchCheckpoints, setResearchCheckpoints] = useState<ProjectResearchCheckpoint[]>([])
-  const [inquiryThreads, setInquiryThreads] = useState<InquiryThread[]>([])
+  const [read, setRead] = useState<RunRead>({ status: 'loading' })
   const [researchBusy, setResearchBusy] = useState<string | null>(null)
+  const generation = useRef(0)
 
   const load = useCallback(async () => {
-    const [nextOperations, nextWorkflows, nextThreads] = await Promise.all([
-      projectsApi.operations(projectId),
-      projectResearchApi.workflows(projectId).catch(() => [] as ProjectResearchWorkflow[]),
-      inquiryApi.listThreads(projectId).catch(() => [] as InquiryThread[]),
-    ])
-    setOperations(nextOperations)
-    setResearchWorkflows(nextWorkflows)
-    setInquiryThreads(nextThreads)
-    // Checkpoints are scoped per Workflow — one fetch per Workflow that has a
-    // research operation showing, not per Workflow that ever existed.
-    const relevantWorkflowIds = [...new Set(
-      nextOperations.filter(operation => operation.kind === 'research').map(operation => String(operation.progress_json.workflow_id ?? '')).filter(Boolean),
-    )]
-    const checkpointLists = await Promise.all(
-      relevantWorkflowIds.map(workflowId => projectResearchApi.checkpoints(projectId, workflowId).catch(() => [] as ProjectResearchCheckpoint[])),
-    )
-    setResearchCheckpoints(checkpointLists.flat())
+    const version = ++generation.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => version === generation.current && epoch === sessionEpoch()
+    setRead(previous => ({ status: 'loading', records: previous.records }))
+
+    const failures: string[] = []
+    async function readSupportingList<T>(request: Promise<T[]>): Promise<T[]> {
+      try {
+        return await request
+      } catch (error) {
+        const status = (error as { status?: number } | null)?.status
+        if (status === 401) throw error
+        if (status !== 403 && status !== 404) failures.push(errMsg(error))
+        return []
+      }
+    }
+
+    try {
+      const [operations, workflows, threads] = await Promise.all([
+        projectsApi.operations(projectId),
+        readSupportingList(projectResearchApi.workflows(projectId)),
+        readSupportingList(inquiryApi.listThreads(projectId)),
+      ])
+      if (!isCurrent()) return
+
+      // Fetch checkpoints only for Workflows represented by a visible Operation.
+      const workflowIds = [...new Set(
+        operations.filter(operation => operation.kind === 'research').map(operation => String(operation.progress_json.workflow_id ?? '')).filter(Boolean),
+      )]
+      const lists = await Promise.all(
+        workflowIds.map(workflowId => readSupportingList(projectResearchApi.checkpoints(projectId, workflowId))),
+      )
+      if (!isCurrent()) return
+
+      const records = { operations, workflows, threads, checkpoints: lists.flat() }
+      setRead(failures.length
+        ? { status: 'error', message: `Some research records could not be loaded. ${failures[0]}`, records }
+        : { status: 'ready', records })
+    } catch (error) {
+      if (!isCurrent()) return
+      const status = (error as { status?: number } | null)?.status
+      const accessDenied = status === 401 || status === 403 || status === 404
+      setRead(previous => ({
+        status: 'error',
+        message: errMsg(error),
+        records: accessDenied ? undefined : previous.records,
+      }))
+    }
   }, [projectId])
-  useEffect(() => { load().catch(error => toast.error(String(error))) }, [load])
+
+  useEffect(() => {
+    void load()
+    return () => { generation.current += 1 }
+  }, [load, revision])
+
+  useEffect(() => registerInMemoryResidue(() => {
+    generation.current += 1
+    setRead({ status: 'loading' })
+    setResearchBusy(null)
+  }), [])
 
   async function decideCheckpoint(checkpoint: ProjectResearchCheckpoint, decision: 'approved' | 'rejected') {
     setResearchBusy(`checkpoint-${checkpoint.id}`)
@@ -106,12 +162,16 @@ export default function ResearchRunsTab({ projectId }: { projectId: string }) {
     }
   }
 
+  const records = read.records
+  const { operations = [], workflows = [], threads = [], checkpoints = [] } = records ?? {}
   const researchOperations = operations.filter(operation => operation.kind === 'research'&&(!searchParams.get('workflow_id')||operation.progress_json.workflow_id===searchParams.get('workflow_id')||operation.progress_json.content_withheld===true))
-  const workflowById = new Map(researchWorkflows.map(workflow => [workflow.id, workflow]))
-  const threadById = new Map(inquiryThreads.map(thread => [thread.id, thread]))
+  const workflowById = new Map(workflows.map(workflow => [workflow.id, workflow]))
+  const threadById = new Map(threads.map(thread => [thread.id, thread]))
   const checkpointsByWorkflowId = new Map<string, ProjectResearchCheckpoint[]>()
-  for (const checkpoint of researchCheckpoints) {
-    checkpointsByWorkflowId.set(checkpoint.workflow_id, [...(checkpointsByWorkflowId.get(checkpoint.workflow_id) ?? []), checkpoint])
+  for (const checkpoint of checkpoints) {
+    const workflowCheckpoints = checkpointsByWorkflowId.get(checkpoint.workflow_id)
+    if (workflowCheckpoints) workflowCheckpoints.push(checkpoint)
+    else checkpointsByWorkflowId.set(checkpoint.workflow_id, [checkpoint])
   }
 
   return (
@@ -130,7 +190,14 @@ export default function ResearchRunsTab({ projectId }: { projectId: string }) {
             <Link to={`/projects/${projectId}/inquiry?section=research`}><Plus className="size-3.5" />New search</Link>
           </Button>
         </div>
-        {researchOperations.length === 0 && <p className="text-sm text-muted-foreground">No evidence searches yet.</p>}
+        {read.status === 'loading' && <p role="status" className="text-sm text-muted-foreground">Loading evidence searches…</p>}
+        {read.status === 'error' && (
+          <div className="space-y-2">
+            <p role="alert" className="text-sm text-destructive">{read.message}</p>
+            <Button size="sm" variant="outline" onClick={() => void load()}>Retry</Button>
+          </div>
+        )}
+        {read.status === 'ready' && researchOperations.length === 0 && <p className="text-sm text-muted-foreground">No evidence searches yet.</p>}
         {researchOperations.map(operation => {
           const workflowId = String(operation.progress_json.workflow_id ?? '')
           const workflow = workflowById.get(workflowId)

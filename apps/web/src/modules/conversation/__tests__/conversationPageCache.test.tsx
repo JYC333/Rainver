@@ -1,5 +1,6 @@
+import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiRequestError, roomsApi } from '../../../api/client'
@@ -12,7 +13,7 @@ import { deferred } from '../../agent_work/fixtures.test-support'
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', spaces: [{ id: 'space-a', name: 'A', role: 'member' }] }) }))
 vi.mock('../../../api/client', async original => ({
   ...await original<typeof import('../../../api/client')>(),
-  roomsApi: { messages: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null), discussions: vi.fn(async () => ({ items: [] })) },
+  roomsApi: { messages: vi.fn(), sendMessage: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null), discussions: vi.fn(async () => ({ items: [] })) },
   runsApi: { get: vi.fn(), turn: vi.fn() },
 }))
 
@@ -105,6 +106,31 @@ describe('conversation latest-page cache on the surface', () => {
     expect(probeCalls()).toEqual([['room-a', 'c1', { limit: 1, offset: 0 }, expect.objectContaining({ spaceId: 'space-a' })]])
     await act(async () => full.resolve(page('c1', [held, msg('c1', 'm2', 'Newer reply')])))
     expect(await screen.findByText('Newer reply')).toBeVisible()
+  })
+
+  it('does not let a pre-send cache probe replace an accepted message', async () => {
+    const api = serve()
+    const held = msg('cache-send', 'held', 'Previously cached message')
+    const writable = () => <MemoryRouter><ConversationSurface roomId="room-a" conversationId="cache-send" spaceId="space-a"
+      variant="panel" detail={{ ...detail, viewer_can_write: true }} /></MemoryRouter>
+    api.full('cache-send', Promise.resolve(page('cache-send', [held])))
+    const first = render(writable())
+    expect(await screen.findByText(held.content)).toBeVisible()
+    first.unmount()
+    const probe = deferred<Page>()
+    api.probe('cache-send', probe.promise)
+    vi.mocked(roomsApi.sendMessage).mockResolvedValueOnce({
+      message: msg('cache-send', 'sent', 'Accepted on revisit'), run_ids: [], task_group_ids: [],
+    } as never)
+    render(writable())
+    await waitFor(() => expect(probeCalls()).toHaveLength(1))
+    await userEvent.type(await screen.findByLabelText('Room message'), 'Accepted on revisit')
+    const send = screen.getByRole('button', { name: 'Send' })
+    await waitFor(() => expect(send).toBeEnabled())
+    fireEvent.click(send)
+    expect(await screen.findByText('Accepted on revisit')).toBeVisible()
+    await act(async () => probe.resolve(page('cache-send', [held])))
+    expect(screen.getByText('Accepted on revisit')).toBeVisible()
   })
 
   it('never shows the cached copy before the probe answers, or when the newest message changed', async () => {

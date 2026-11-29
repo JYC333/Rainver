@@ -99,8 +99,8 @@ export async function assertOperationGrant(db: Queryable, actor: OperationActor,
   if (!Array.isArray(grants) || !grants.some(g => g.action_id === operationId)) throw new OperationError('operation_not_granted',403);
 }
 
-/** Settings are a person's direct instruction, never inherited delegation authority. */
-export async function assertDirectSettingsActor(db: Queryable, actor: OperationActor): Promise<void> {
+/** Accept a person's direct instruction without inherited delegation authority. */
+export async function assertDirectInstructionActor(db: Queryable, actor: OperationActor): Promise<void> {
   if(actor.principal.kind==='user')return;
   if(actor.origin!=='manual'||actor.effective_origin!=='manual'||actor.continuation_hops!==0)throw hidden();
   const run=(await db.query<RunRecord>('SELECT * FROM runs WHERE space_id=$1 AND id=$2',[actor.space_id,actor.run_id])).rows[0];

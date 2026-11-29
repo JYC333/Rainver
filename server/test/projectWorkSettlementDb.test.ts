@@ -11,7 +11,7 @@ import { PgRunRepository } from "../src/modules/runs/repository.js";
 import type { RunRecord } from "../src/modules/runs/runRepositoryTypes.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { ensureDefaultRuntimeProfile, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
-import { waitForLockWaiter } from "./support/lockWait.js";
+import { waitForBlockedBy, waitForLockWaiter } from "./support/lockWait.js";
 
 /**
  * Real-Postgres coverage for Run settlement.
@@ -54,12 +54,12 @@ async function finalize(runId: string): Promise<void> {
   );
 }
 
-async function makeRun(runId: string, taskId: string, status: string, createdAt: string, role = "primary"): Promise<void> {
-  await db.pool!.query(
+async function makeRun(runId: string, taskId: string, status: string, createdAt: string, role = "primary", writer: Pick<typeof db.pool, "query"> = db.pool): Promise<void> {
+  await writer.query(
     `INSERT INTO runs (id, space_id, agent_id, agent_version_id, project_id, trust_mode, run_type, trigger_origin, status, mode, owner_user_id, created_at, updated_at, execution_kind, runtime_profile_id, runtime_profile_selection_source, runtime_key, runtime_profile_snapshot_json) VALUES ($1, $2, $3, $4, $5, 'sandboxed', 'agent', 'manual', $6, 'live', $7, $8, $8, 'agent', (SELECT p.id FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE), 'default', (SELECT p.runtime_key FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE), (SELECT jsonb_build_object('id', p.id, 'runtime_key', p.runtime_key, 'backend_mode', p.backend_mode, 'model_provider_id', p.model_provider_id, 'model_name', p.model_name, 'runtime_config_json', p.runtime_config_json, 'runtime_policy_json', p.runtime_policy_json) FROM agent_runtime_profiles p WHERE p.space_id = $2::varchar(36) AND p.agent_id = $3::varchar(36) AND p.is_default = TRUE))`,
     [runId, SPACE, AGENT, VERSION, PROJECT, status, USER, createdAt],
   );
-  await db.pool!.query(
+  await writer.query(
     `INSERT INTO task_runs (id, space_id, task_id, run_id, role, created_at)
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [randomUUID(), SPACE, taskId, runId, role, createdAt],
@@ -329,6 +329,113 @@ describe("run settlement", () => {
     expect(await eventKindCounts(task)).toEqual({});
   });
 
+  it("sees a newer Run admitted while settlement waits on the Task lock", async () => {
+    const task = randomUUID();
+    const finished = randomUUID();
+    await makeTask(task);
+    await makeRun(finished, task, "succeeded", "2026-08-27T00:00:00.000Z");
+    await evaluate(task, finished, "accept");
+    await finalize(finished);
+
+    const admission = await db.pool.connect();
+    try {
+      await admission.query("BEGIN");
+      await admission.query(`SELECT id FROM tasks WHERE id = $1 FOR UPDATE`, [task]);
+      await makeRun(randomUUID(), task, "queued", "2026-08-27T01:00:00.000Z", "primary", admission);
+
+      let settled = false;
+      const settling = settleTasksForRun(db.pool, SPACE, finished).finally(() => { settled = true; });
+      await waitForLockWaiter(db.pool, { settled: () => settled });
+      await admission.query("COMMIT");
+      await expect(settling).resolves.toEqual([]);
+    } finally {
+      await admission.query("ROLLBACK").catch(() => undefined);
+      admission.release();
+    }
+    expect(await taskRow(task)).toMatchObject({ status: "in_progress", completed_at: null });
+    expect(await eventKindCounts(task)).toEqual({});
+  });
+
+  it("waits on the Project before locking the Task and sees the admitted Run", async () => {
+    const task = randomUUID();
+    const finished = randomUUID();
+    await makeTask(task);
+    await makeRun(finished, task, "succeeded", "2026-08-27T00:00:00.000Z");
+    await evaluate(task, finished, "accept");
+    await finalize(finished);
+
+    const admission = await db.pool.connect();
+    let settling: ReturnType<typeof settleTasksForRun> | undefined;
+    try {
+      await admission.query("BEGIN");
+      await admission.query("SET LOCAL lock_timeout = '1s'");
+      const { rows: [backend] } = await admission.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      await admission.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [PROJECT]);
+      settling = settleTasksForRun(db.pool, SPACE, finished);
+      void settling.catch(() => undefined);
+      // Observe the wait before admission tries to lock the Task. On the
+      // reversed path this wait is at the event FK, with the Task already held.
+      await waitForBlockedBy(db.pool, backend!.pid);
+
+      const repository = new PgTaskRepository(db.pool);
+      const run = await repository.createTaskRun({ spaceId: SPACE, userId: USER }, task, { agent_id: AGENT }, admission);
+      expect(run).toMatchObject({ status: "queued" });
+      await admission.query("COMMIT");
+      await expect(settling).resolves.toEqual([]);
+    } finally {
+      await admission.query("ROLLBACK").catch(() => undefined);
+      admission.release();
+      await settling?.catch(() => undefined);
+    }
+    expect(await taskRow(task)).toMatchObject({ status: "in_progress", completed_at: null });
+    expect(await eventKindCounts(task)).not.toHaveProperty("task.run_settled");
+  });
+
+  it("retries settlement when the Task changes scope while waiting on its Project", async () => {
+    const task = randomUUID();
+    const run = randomUUID();
+    await makeTask(task);
+    await makeRun(run, task, "succeeded", "2026-08-27T00:00:00.000Z");
+    await evaluate(task, run, "accept");
+    await finalize(run);
+
+    const move = await db.pool.connect();
+    let settling: ReturnType<typeof settleTasksForRun> | undefined;
+    try {
+      await move.query("BEGIN");
+      const { rows: [backend] } = await move.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      await move.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE", [PROJECT]);
+      await move.query("UPDATE tasks SET project_id = NULL WHERE id = $1", [task]);
+      settling = settleTasksForRun(db.pool, SPACE, run);
+      void settling.catch(() => undefined);
+      await waitForBlockedBy(db.pool, backend!.pid);
+      await move.query("COMMIT");
+      await expect(settling).rejects.toMatchObject({ code: "40001" });
+    } finally {
+      await move.query("ROLLBACK").catch(() => undefined);
+      move.release();
+      await settling?.catch(() => undefined);
+    }
+    expect(await taskRow(task)).toMatchObject({ status: "in_progress" });
+    await expect(settleTasksForRun(db.pool, SPACE, run)).resolves.toEqual([task]);
+    expect(await taskRow(task)).toMatchObject({ status: "done" });
+    expect(await eventKindCounts(task)).toEqual({});
+  });
+
+  it("settles in-flight work after its Project is archived", async () => {
+    const task = randomUUID();
+    const run = randomUUID();
+    await makeTask(task);
+    await makeRun(run, task, "succeeded", "2026-08-27T00:00:00.000Z");
+    await evaluate(task, run, "accept");
+    await db.pool.query("UPDATE projects SET status = 'archived' WHERE id = $1", [PROJECT]);
+    await finalize(run);
+
+    await expect(settleTasksForRun(db.pool, SPACE, run)).resolves.toEqual([task]);
+    expect(await taskRow(task)).toMatchObject({ status: "done" });
+    expect(await eventKindCounts(task)).toEqual({ "task.run_settled": 1, "task.accepted": 1 });
+  });
+
   it("waits while a Run is still being recovered from a crash", async (ctx) => {
     if (!db.available) return ctx.skip();
     // `orphaned` is not a settled status: the Supervisor terminalises the
@@ -566,7 +673,7 @@ describe("run settlement", () => {
     // The retry's job is cancelled before dispatch, so only the recovery sweep
     // can finalize this attempt. Attempt one's evidence cannot satisfy it.
     await runs.markRunTerminal({ space_id: SPACE, run_id: run, status: "cancelled", completed_at: new Date().toISOString() });
-    expect(await runs.listTaskRunsAwaitingFinalization()).toEqual([{ id: run, space_id: SPACE }]);
+    expect(await runs.listTaskRunsAwaitingFinalization()).toEqual([expect.objectContaining({ id: run, space_id: SPACE })]);
 
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, SERVER_INTERNAL_TOKEN: "test" });
     await reconcileUnfinalizedTaskRuns(config, runs, undefined, {

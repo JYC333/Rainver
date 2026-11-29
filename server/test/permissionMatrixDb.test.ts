@@ -1,3 +1,4 @@
+import { effectiveRunTrigger } from "../src/modules/systemActions/effectiveRunTrigger.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { SystemActionId } from "@rainver/protocol";
@@ -334,8 +335,23 @@ describe("P03 authority matrix (real Postgres)", () => {
     const shared = await proposal("space_shared", OUTSIDER);
     const othersPrivate = await proposal("private", CREATOR);
     const executors = new Map<SystemActionId, SystemActionExecutor>();
-    const run = { id: runId, space_id: SPACE, session_id: sessionId, instructed_by_user_id: OUTSIDER } as unknown as RunRecord;
+    const run = { id: runId, space_id: SPACE, session_id: sessionId, instructed_by_user_id: OUTSIDER, trigger_origin: "manual" } as unknown as RunRecord;
     registerProposalDecisionExecutor(executors, config, run);
+    for (const origin of ["delegation", "continuation"] as const) {
+      const childId = randomUUID();
+      await seedRun(db.pool, { id: childId, space: SPACE, owner: OUTSIDER, agent: randomUUID(), version: randomUUID() });
+      const { rows } = await db.pool.query<RunRecord>(
+        `UPDATE runs SET trigger_origin=$2::varchar(32), session_id=$3, instructed_by_user_id=$4,
+            parent_run_id=CASE WHEN $2::varchar(32)='delegation' THEN $5::varchar(36) ELSE NULL END,
+            cause_run_id=CASE WHEN $2::varchar(32)='continuation' THEN $5::varchar(36) ELSE NULL END
+          WHERE id=$1 RETURNING *`, [childId, origin, sessionId, OUTSIDER, runId],
+      );
+      expect(await effectiveRunTrigger(db.pool, rows[0]!)).toMatchObject({ origin: "manual", rootRunId: runId });
+      const childExecutors = new Map<SystemActionId, SystemActionExecutor>();
+      registerProposalDecisionExecutor(childExecutors, config, rows[0]!);
+      await expect(childExecutors.get("proposal.decide")!({ proposal_id: shared, decision: "reject" }, {} as never))
+        .rejects.toMatchObject({ statusCode: 403 });
+    }
     const listed = await executors.get("proposal.list_pending" as SystemActionId)!({}, {} as never) as {
       modelResult: { proposals: Array<{ proposal_id: string }> };
     };

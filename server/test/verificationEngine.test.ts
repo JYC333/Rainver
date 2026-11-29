@@ -96,6 +96,42 @@ describe("verification engine", () => {
     expect(results[0]!.summary).toContain('requires both runtime key and installation');
   });
 
+  it.each([
+    {
+      commands: ["failed-first", "passed", "failed-second"],
+      status: "failed",
+      summary: "1/3 test checks passed. test command failed (exit 1). failed-first",
+    },
+    {
+      commands: ["failed-first", "error-first", "passed", "error-second"],
+      status: "error",
+      summary: "2/4 test checks could not run. test command could not be run on the execution host. error-first",
+    },
+  ])("summarizes mixed test checks as $status", async ({ commands, status, summary }) => {
+    const engine = new PgVerificationEngine(new VerificationDb(), undefined, {
+      async run({ command }) {
+        const check = command[1]!;
+        return {
+          returncode: check === "passed" ? 0 : 1,
+          stdout: "",
+          stderr: check,
+          timed_out: false,
+          ...(check.startsWith("error-") ? { failure_code: "sandbox_runner_unavailable" as const } : {}),
+        };
+      },
+    });
+    const results = await engine.verify({
+      run: run({ contract_snapshot_json: { acceptance_criteria_json: {
+        checks: commands.map((check) => ({ type: "test", command: ["pnpm", check] })),
+      } } }),
+      execution_target: { host_id: "host-1" },
+      base_commit_sha: null,
+      output_json: {},
+      materialization_items: [],
+    });
+    expect(results).toMatchObject([{ verifier_type: "test", status, summary }]);
+  });
+
   it("normalizes contract checks and required outputs into deterministic declarations", () => {
     const current = run({
       contract_snapshot_json: {

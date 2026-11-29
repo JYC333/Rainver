@@ -7,6 +7,7 @@ import { proposalReadSql } from "../access/contentAccessSql.js";
 import { OWNER_ONLY_PROPOSAL_TYPES } from "../ontology/entities.js";
 import type { RunRecord } from "../runs/repository.js";
 import type { SystemActionExecutor } from "../systemActions/gateway.js";
+import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
 import { PgProposalApplyService } from "./applyService.js";
 
 /**
@@ -19,9 +20,9 @@ import { PgProposalApplyService } from "./applyService.js";
  * proposal, recorded against the same person. Two things make it safe to
  * carry:
  *
- * - **Origin.** The policy rule refuses this action on any trigger origin but
- *   `manual`, so nothing an Agent does on its own initiative — a scheduled
- *   wake-up, a delegation — can reach it.
+ * - **Origin.** The policy checks the effective origin. The decision also
+ *   requires a manual Run in the person's own turn, including directly routed
+ *   Room recipients. Delegations and continuations cannot carry the decision.
  * - **Reach.** Only a proposal created by a Run of this same conversation can
  *   be decided from it. The person is looking at the thing they are deciding;
  *   a proposal from elsewhere is decided where it was made.
@@ -75,6 +76,11 @@ export function registerProposalDecisionExecutor(
     if (!userId) throw new HttpError(422, "This Run acts for nobody, so it cannot carry a decision");
     if (!run.session_id) throw new HttpError(422, "Only a conversation can decide its own proposals");
     const pool = getDbPool(config.databaseUrl!);
+
+    const trigger = run.trigger_origin === "manual" ? await effectiveRunTrigger(pool, run) : null;
+    if (trigger?.origin !== "manual" || trigger.continuationHops > 0) {
+      throw new HttpError(403, "A proposal decision must come from the person's own conversation turn");
+    }
 
     const origin = await pool.query<{ session_id: string | null; status: string; project_id: string | null; expired: boolean }>(
       `SELECT r.session_id, p.status, p.project_id,

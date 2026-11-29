@@ -167,8 +167,6 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     return () => { generation.current++ }
   }, [activeSpaceId, refreshKey])
   const busy = state.loading || pending.size > 0
-  const poolPending = (pool: SubscriptionQuotaPool) => keysOf(pool).some(key => pending.has(key))
-  const failureOf = (pool: SubscriptionQuotaPool) => keysOf(pool).map(key => failures[key]).find(Boolean)
   useEffect(() => { onBusyChange?.(busy) }, [busy, onBusyChange])
   useEffect(() => () => onBusyChange?.(false), [onBusyChange])
   const items = state.scope === activeSpaceId ? state.items : []
@@ -194,12 +192,21 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     {state.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t('subscription_usage.loading')}</p>}
     {!state.loading && !state.error && !items.length && <EmptyState title={t('subscription_usage.empty')} />}
     {target && !state.loading && items.length > 0 && !selected && <p role="status" className="text-sm text-muted-foreground">{t('subscription_usage.changed')}</p>}
-    <div className="grid gap-4 lg:grid-cols-2">{items.map(pool => <Card key={pool.id} id={`quota-${pool.id}`} className={selectedId === pool.id ? 'ring-2 ring-primary' : ''}>
+    <div className="grid gap-4 lg:grid-cols-2">{items.map(pool => {
+      let poolPending = false
+      let failure: string | undefined
+      for (const connection of pool.connections) {
+        const key = connectionKey(connection)
+        poolPending ||= pending.has(key)
+        failure ||= failures[key]
+        if (poolPending && failure) break
+      }
+      return <Card key={pool.id} id={`quota-${pool.id}`} className={selectedId === pool.id ? 'ring-2 ring-primary' : ''}>
       <div className="flex flex-wrap items-start justify-between gap-2"><CardTitle className="min-w-0 break-words text-sm normal-case tracking-normal [overflow-wrap:anywhere]">{pool.account_display ? [pool.account?.product === 'claude' ? 'Claude' : pool.account?.product === 'codex' ? 'Codex' : pool.account?.product === 'antigravity' ? 'Antigravity' : null, pool.account_display.email, pool.account_display.workspace_name].filter(Boolean).join(' · ') : pool.label}</CardTitle>
-        <Button size="sm" variant="outline" disabled={state.loading || poolPending(pool) || !refreshTarget(pool, true)} onClick={() => refresh(pool)}>
-          {poolPending(pool) ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}{t('subscription_usage.refresh')}
+        <Button size="sm" variant="outline" disabled={state.loading || poolPending || !refreshTarget(pool, true)} onClick={() => refresh(pool)}>
+          {poolPending ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}{t('subscription_usage.refresh')}
         </Button></div>
-      {failureOf(pool) && <p role="alert" className="mt-2 break-words text-xs text-destructive">{t('subscription_usage.refresh_failed', { error: failureOf(pool) })}{pool.windows.length ? ` ${t('subscription_usage.showing_previous')}` : ''}</p>}
+      {failure && <p role="alert" className="mt-2 break-words text-xs text-destructive">{t('subscription_usage.refresh_failed', { error: failure })}{pool.windows.length ? ` ${t('subscription_usage.showing_previous')}` : ''}</p>}
       {!pool.account && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.unidentified')}</p>}
       {pool.account?.identity_kind === 'email' && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.email_identity')}</p>}
       <div className="my-4 space-y-4">{pool.windows.length ? pool.windows.map(window => {
@@ -222,6 +229,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
           {connection.checked_at && <p className="text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(connection.checked_at) })}</p>}
         </li>)}</ul>
       </details>
-    </Card>)}</div>
+    </Card>
+    })}</div>
   </section>
 }

@@ -1,6 +1,8 @@
 import {
   JobHandlerRegistry,
   JobDeferredError,
+  JobRetryError,
+  JOB_HANDLER_HEARTBEAT_INTERVAL_MS,
   type JobEnvelopeForHandler,
 } from "./handlerRegistry.js";
 import type { JobQueuePort } from "./queuePort.js";
@@ -16,15 +18,13 @@ type JobProcessResult =
   | { status: "deferred"; job_id: string }
   | { status: "failed"; job_id: string; error: string };
 
-const HANDLER_HEARTBEAT_INTERVAL_MS = 30_000;
-
 export class JobWorker {
   constructor(
     private readonly queue: JobQueuePort,
     private readonly registry: JobHandlerRegistry,
     private readonly workerId: string,
     private readonly claimableJobTypes: readonly string[],
-    private readonly heartbeatIntervalMs: number = HANDLER_HEARTBEAT_INTERVAL_MS,
+    private readonly heartbeatIntervalMs: number = JOB_HANDLER_HEARTBEAT_INTERVAL_MS,
     private readonly alerts?: OperationalAlertPort | null,
   ) {}
 
@@ -56,18 +56,26 @@ export class JobWorker {
         });
         return { status: "failed", job_id: job.id, error: message };
       }
+      let ownershipLost = false;
+      heartbeatTimer = setInterval(() => {
+        void Promise.resolve()
+          .then(() => this.queue.touchHeartbeat(job.id, this.workerId))
+          .then((renewed) => { if (!renewed) ownershipLost = true; })
+          .catch(() => undefined);
+      }, this.heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
       await this.safeAppendEvent(job.id, "status_change", "Job started by server worker", {
         attempts: job.attempts,
         max_attempts: job.max_attempts,
         worker_id: this.workerId,
         job_type: job.job_type,
       });
-      heartbeatTimer = setInterval(() => {
-        void Promise.resolve(this.queue.touchHeartbeat(job.id, this.workerId)).catch(
-          () => undefined,
-        );
-      }, this.heartbeatIntervalMs);
-      heartbeatTimer.unref?.();
+
+      if (ownershipLost) {
+        const message = "Job execution skipped because ownership or status changed before dispatch";
+        await this.safeAppendEvent(job.id, "warning", message, { worker_id: this.workerId });
+        return { status: "failed", job_id: job.id, error: message };
+      }
 
       const result = await handler(envelope);
       const completed = await this.queue.completeJob(job.id, result ?? null, this.workerId)
@@ -107,7 +115,9 @@ export class JobWorker {
           return { status: "deferred", job_id: job.id };
         }
       }
-      const status = await this.queue.failJob(job.id, message, this.workerId);
+      const status = error instanceof JobRetryError
+        ? await this.queue.failJob(job.id, message, this.workerId, undefined, new Date(Date.now() + error.retryAfterMs))
+        : await this.queue.failJob(job.id, message, this.workerId);
       await this.safeAppendEvent(job.id, "error", `Job failed: ${message}`);
       if (status === "failed") await this.alertExhausted(job, message);
       return { status: "failed", job_id: job.id, error: message };

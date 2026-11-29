@@ -411,7 +411,10 @@ export class SourceBackfillExecutionService {
         AND EXISTS(SELECT 1 FROM source_backfill_segments s WHERE s.plan_id=$1 AND s.space_id=$2 AND (s.window_json->>'observation_job_id'=j.id OR s.extraction_job_id=j.id) AND s.status='succeeded')
         AND NOT EXISTS(SELECT 1 FROM source_backfill_segments s WHERE s.space_id=$2 AND (s.window_json->>'observation_job_id'=j.id OR s.extraction_job_id=j.id) AND s.status IN ('pending','running','failed'))`,[planId,spaceId]);
     if (deferredRetries.length > 0) {
-      const nextRetry = deferredRetries.map((retry) => retry.at).sort()[0]!;
+      const nextRetry = deferredRetries.reduce(
+        (earliest, retry) => retry.at < earliest ? retry.at : earliest,
+        deferredRetries[0]!.at,
+      );
       await this.db.query(
         `UPDATE source_backfill_plans
             SET status='paused', next_eligible_at=$3, error_json=$4::jsonb, updated_at=now()

@@ -565,7 +565,7 @@ describe("evolutionSelector", () => {
       const selector = new EvolutionSelector();
       const selected = selector.select({
         target: target({ target_type: "system", risk_level: "medium" }),
-        signals: [signal("runtime_failure")],
+        signals: [signal("runtime_failure"), { ...signal("runtime_failure"), id: "second-runtime-failure" }],
         strategies: [
           strategy("disabled", {
             status: "disabled",
@@ -581,10 +581,32 @@ describe("evolutionSelector", () => {
 
       expect(selected.selectedStrategy?.strategy_key).toBe("repair.runtime_failure");
       expect(selected.candidateStrategyIds).toEqual(["strategy-repair.runtime_failure"]);
+      expect(selected.inputSignalIds).toEqual(["signal-runtime_failure", "second-runtime-failure"]);
+      expect(selected.scoreTrace["strategy-repair.runtime_failure"]).toMatchObject({
+        matched_signal_types: ["runtime_failure"],
+        score: expect.closeTo(0.685),
+      });
       expect(selected.rejectedReasons).toContainEqual(expect.objectContaining({
         strategy_key: "disabled",
         reason: "strategy_disabled",
       }));
+    });
+
+    it("breaks score ties by confidence and then strategy key", () => {
+      const selected = new EvolutionSelector().select({
+        target: target({ target_type: "system" }),
+        signals: ["runtime_failure", "prompt_gap", "tool_gap", "policy_gap"].map(signal),
+        strategies: [
+          strategy("a-matching", { signals_match_json: ["runtime_failure"], confidence_score: 0 }),
+          strategy("z-confident", { confidence_score: 0.5625 }),
+          strategy("b-confident", { confidence_score: 0.5625 }),
+        ],
+      });
+
+      expect(selected.candidateStrategyIds).toEqual([
+        "strategy-b-confident", "strategy-z-confident", "strategy-a-matching",
+      ]);
+      expect(selected.scoreTrace["strategy-b-confident"]).toMatchObject({ confidence_score: 0.5625 });
     });
 
     it("blocks strategies above the target risk policy ceiling", () => {

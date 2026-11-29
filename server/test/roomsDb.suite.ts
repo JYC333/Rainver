@@ -1,3 +1,24 @@
+import { CrossSpaceRetrievalService, personalAggregatedRetrievalRegistry } from "../src/modules/crossSpaceRetrieval/service.js";
+import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
+import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
+import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
+import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
+import { sessionsModule } from "../src/modules/sessions/index.js";
+import { notificationsModule } from "../src/modules/notifications/index.js";
+import { registerAutomationsProjectIntegration } from "../src/modules/automations/projectIntegration.js";
+import { OperationalAlertService } from "../src/modules/notifications/operationalAlerts.js";
+import { ExecutionControlSnapshotRepository } from "../src/modules/policy/executionControlSnapshots.js";
+import { RuntimeContextPolicyRepository } from "../src/modules/policy/runtimeContextPolicyRepository.js";
+import { ProjectKernelService } from "../src/modules/projects/kernelService.js";
+import { WorkContextService } from "../src/modules/runtimeContext/workContextService.js";
+import { createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
+import { currentRuntimeContextInputRef } from "../src/modules/runs/orchestrationService.js";
+import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
+import { resolveRemoteRunBinding } from "../src/modules/runs/remoteProviderBinding.js";
+import { ILinkClient } from "../src/modules/notifications/ilink.js";
+import { WechatConnector } from "../src/modules/notifications/wechatConnector.js";
+import { WechatRoomBridge } from "../src/modules/notifications/wechatRoomBridge.js";
+import { WECHAT_LOOKUP_CONFIRMATION } from "../src/modules/notifications/wechatLookup.js";
 import { lockProjectAudienceForChange } from "../src/modules/projects/access.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
 import { waitForBlockedBy, waitForLockWaiter } from "./support/lockWait.js";
@@ -8,15 +29,18 @@ import {linkProposalOperation} from './support/linkedProposalOperation.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import { operationRuntime } from '../src/modules/systemActions/operations/runtime.js';
 import { sessionActor } from '../src/modules/systemActions/operations/actor.js';
+import { roomOperationRegistrations } from '../src/modules/rooms/operations.js';
+import * as liveInputDelivery from '../src/modules/runs/liveInputService.js';
 import { previewSkillFiles } from "../src/modules/skills/skillImporter.js";
 import { PgSkillsRepository, approveSkillImportInTransaction } from "../src/modules/skills/repository.js";
 import { applySkillPackageBinding } from "../src/modules/skills/skillBindings.js";
 import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.js";
-import { SkillPackageSchema, agentMentionRoute, normalizeMentionText, renderMentionTokens, type AgentMentionToken } from "@rainver/protocol";
+import { SYSTEM_ACTION_REGISTRY, SkillPackageSchema, agentMentionRoute, normalizeMentionText, renderMentionTokens, type AgentMentionToken } from "@rainver/protocol";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { PgConversationBackendRepository } from "../src/modules/sessions/conversationBackendRepository.js";
+import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,6 +50,7 @@ import { processRoomAgentWorkspaceRestore, ROOM_AGENT_WORKSPACE_RESTORE_JOB } fr
 import { AGENT_GROUP_RESUME_WAKE_JOB, registerAgentGroupResumeWakeHandler } from "../src/modules/agentGroups/resumeWakeJob.js";
 import { loadConfig } from "../src/config.js";
 import { RoomService } from "../src/modules/rooms/service.js";
+import { COMPLETED_TURN_NOT_RETRIED, ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED } from "../src/modules/runs/turnReadModel.js";
 import { PgFrontendSupportService } from "../src/modules/frontendSupport/service.js";
 import { registerProposalDecisionExecutor } from "../src/modules/proposals/proposalDecisionExecutor.js";
 import { registerProposalsProjectIntegration } from "../src/modules/proposals/projectIntegration.js";
@@ -37,7 +62,7 @@ import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.
 import { seedConversationMessages, seedRun } from "./support/domainSeeds.js";
 import { registerBuiltInAttentionAdapters } from "../src/modules/projects/attentionService.js";
 import { SpaceAssistantService } from "../src/modules/agents/spaceAssistantService.js";
-import { PgRunRepository, type RunRecord } from "../src/modules/runs/repository.js";
+import { PgRunRepository, RunCreateValidationError, type RunRecord } from "../src/modules/runs/repository.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { runAssignedTask } from "../src/modules/runs/runAssignedTask.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
@@ -107,14 +132,21 @@ import { normalizeUsageObservation } from "../src/modules/usage/normalizer.js";
 import type {TestPartition} from './support/testPartition.js';
 
 /** Parts of the split this suite's routed describes run in (see testPartition.ts). */
-export const ROOMSDB_ROUTES = {"conversation summary and restart from it":[0],"bounded discussions among a conversation's Agents":[1,2]} as const;
+export const ROOMSDB_ROUTES = {"WeChat Room bridge":[0],"conversation summary and restart from it":[0],"bounded discussions among a conversation's Agents":[1,2]} as const;
 
 /** Registered by the `roomsDb.N.test.ts` entry files, one part each (see support/testPartition.ts). */
 export function defineRoomsDbSuite(filename: string, {it,describe}: TestPartition): void {
 let service: RoomService | undefined;
 let groupService: AgentGroupRunService | undefined;
 let testRoot: string | undefined;
+let testCatalogRoot: string;
 const CATALOG_ROOT = resolve(process.cwd(), "..", "catalog");
+const ASSISTANT_ROLE_PATH = "agent_roles/personal_assistant/role.yaml";
+
+async function appendAssistantSeedRule(rule: string): Promise<void> {
+  const path = join(testCatalogRoot, ASSISTANT_ROLE_PATH);
+  await writeFile(path, `${(await readFile(path, "utf8")).trimEnd()}\n  ${rule}\n`);
+}
 
 
 
@@ -141,9 +173,12 @@ const db = useTestDatabase(filename, { max: 10 });
 beforeAll(async () => {
   if (!db.available) return;
   testRoot = await mkdtemp(join(tmpdir(), "rainver-room-db-"));
+  testCatalogRoot = join(testRoot, "catalog");
+  await cp(CATALOG_ROOT, testCatalogRoot, { recursive: true });
   service = new RoomService(loadConfig({
     SERVER_DATABASE_URL: db.connectionUri,
     RAINVER_HOME: testRoot,
+    SERVER_CATALOG_ROOT: testCatalogRoot,
   }), db.pool);
   groupService = new AgentGroupRunService(loadConfig({
     SERVER_DATABASE_URL: db.connectionUri,
@@ -163,6 +198,7 @@ beforeEach(async () => {
     ["workspace_locations", "spaces", "users", "hosts", "machines"],
     { cascade: true },
   );
+  await cp(join(CATALOG_ROOT, ASSISTANT_ROLE_PATH), join(testCatalogRoot, ASSISTANT_ROLE_PATH));
   await syncBuiltinPrompts(db.pool, CATALOG_ROOT);
   await db.pool.query(
     `INSERT INTO users (id, display_name, status, created_at, updated_at, email, registration_source)
@@ -322,7 +358,7 @@ beforeEach(async () => {
        '[]'::jsonb,
        '{}'::jsonb,
        'low',
-       'agent_role.personal_assistant.system',
+       'personal_assistant',
        $1
      )`,
     [now],
@@ -378,17 +414,17 @@ beforeEach(async () => {
   );
 });
 
-async function dispatchQueuedRoomRuns(runIds: readonly string[]): Promise<void> {
+async function dispatchQueuedRoomRuns(runIds: readonly string[], spaceId = "space-1"): Promise<void> {
   const repository = new PgRunRepository(db.pool!);
   const routing = new PgRouteDecisionRepository(db.pool!);
   for (const runId of runIds) {
-    const run = await repository.getAgentRun("space-1", runId);
+    const run = await repository.getAgentRun(spaceId, runId);
     if (!run) throw new Error(`Room Agent Run '${runId}' disappeared before dispatch`);
     if (run.status !== "queued") continue;
     await routing.routeRun(run);
     await repository.markRunRunning({
       run_id: runId,
-      space_id: "space-1",
+      space_id: spaceId,
       started_at: new Date().toISOString(),
     });
   }
@@ -436,6 +472,7 @@ async function seedConversation(
   execution: {
     hostId: string;
     primary: { kind: "managed" } | { kind: "location"; workspace_location_id: string };
+    runtime?: "opencode";
   } = { hostId: "host-1", primary: { kind: "managed" } },
 ) {
   const room = await new PgRoomRepository(db.pool!).getRoomById(scope.spaceId, roomId);
@@ -498,7 +535,7 @@ async function seedConversation(
       runtime: {
         agent_id: "agent-1",
         runtime_profile_id: "runtime-cli",
-        runtime_key: "claude_code",
+        runtime_key: execution.runtime ?? "claude_code",
         runtime_installation: "managed:1.0.0",
       },
     },
@@ -533,6 +570,1376 @@ async function seedChatCompletion(runId: string): Promise<void> {
     run_id: runId, space_id: "space-1", event_type: "chat_completed", status: "succeeded",
   });
 }
+
+describe("WeChat Room bridge", () => {
+  function inbound(id: number, text: string, extra = {}) {
+    return {
+      message_id: id, from_user_id: "bound-wechat", message_type: 1, message_state: 2,
+      context_token: `context-${id}`, item_list: [{ type: 1, text_item: { text } }], ...extra,
+    };
+  }
+
+  async function setupBridge(selectRoom = true) {
+    const owner = { spaceId: "space-1", userId: "user-1" };
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    await new RuntimeContextPolicyRepository(db.pool).write(owner, "space", owner.spaceId, {
+      base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "WeChat Room test policy",
+    });
+    const { room } = await service!.createRoom(owner, { project_id: "project-1", title: "WeChat Room" });
+    await db.pool.query("UPDATE agent_runtime_profiles SET runtime_key='opencode' WHERE id='runtime-cli'");
+    const modelOption = {
+      id: "model", name: "Model", description: null, category: "model", type: "select", current_value: "opencode/big-pickle",
+      options: ["opencode/big-pickle", "opencode/deepseek-v4-flash-free", "opencode/gpt-5.6-sol"]
+        .map(value => ({ value, name: value, description: null })),
+    };
+    await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json,
+      '{installations,opencode,0,options}', $1::jsonb) WHERE id='host-1'`,
+      [JSON.stringify({ config_options: [modelOption] })]);
+    const execution = { hostId: "host-1", primary: { kind: "managed" }, runtime: "opencode" } as const;
+    const first = await seedConversation(owner, room.id, "First conversation", execution);
+    const other = await seedConversation(owner, room.id, "Other conversation", execution);
+    await db.pool.query("UPDATE spaces SET member_copy_out_enabled=true WHERE id=$1", [owner.spaceId]);
+
+    let updates: unknown[] = [{ ...inbound(100, "Activation only"), message_id: undefined }];
+    let cursor = "activation-cursor";
+    let beforeUpdates: (() => Promise<void>) | undefined;
+    let account = 0;
+    let failNextSend = false;
+    let sendsUntilDisconnect: number | null = null;
+    const requests: string[] = [];
+    const sends: Array<{ token: string | null; msg: Record<string, unknown> }> = [];
+    const ilink = new ILinkClient(async (url, init) => {
+      const endpoint = new URL(String(url)).pathname;
+      if (endpoint.endsWith("/get_bot_qrcode")) {
+        return Response.json({ qrcode: "poll-secret", qrcode_img_content: "test" });
+      }
+      if (endpoint.endsWith("/get_qrcode_status")) {
+        return Response.json({ status: "confirmed", bot_token: `bot-${++account}`, ilink_user_id: "bound-wechat" });
+      }
+      if (endpoint.endsWith("/getupdates")) {
+        requests.push(JSON.parse(String(init?.body)).get_updates_buf);
+        const batch = { ret: 0, get_updates_buf: cursor, msgs: updates };
+        await beforeUpdates?.();
+        return Response.json(batch);
+      }
+      if (!endpoint.endsWith("/sendmessage")) throw new Error("Unexpected iLink endpoint");
+      sends.push({
+        token: new Headers(init?.headers).get("Authorization"),
+        msg: JSON.parse(String(init?.body)).msg,
+      });
+      if (sendsUntilDisconnect !== null && --sendsUntilDisconnect === 0) {
+        sendsUntilDisconnect = null;
+        throw new TypeError("connection lost after request");
+      }
+      if (failNextSend) {
+        failNextSend = false;
+        return Response.json({ errcode: 1 });
+      }
+      return Response.json({ ret: 0 });
+    });
+    const connector = new WechatConnector(db.pool, config, ilink);
+    const bridge = new WechatRoomBridge(db.pool, config, ilink);
+    async function bind() {
+      const qr = await connector.start(owner.userId);
+      await connector.poll(owner.userId, qr.id);
+      await bridge.receive(owner.userId);
+    }
+    async function setUpdates(nextCursor: string, messages: unknown[], before?: () => Promise<void>) {
+      cursor = nextCursor;
+      updates = messages;
+      beforeUpdates = before;
+    }
+    async function readQueue() {
+      return (await db.pool.query<{ content: string; session_id: string; status: string }>(
+        "SELECT content,session_id,status FROM room_queued_messages ORDER BY created_at,id",
+      )).rows;
+    }
+    async function prepareDelivery(runId: string) {
+      await dispatchQueuedRoomRuns([runId]);
+      const run = (await new PgRunRepository(db.pool).getRun(owner.spaceId, runId))!;
+      expect(run).toMatchObject({ visibility: "selected_users", instructed_by_user_id: owner.userId });
+      const snapshots = new ExecutionControlSnapshotRepository(db.pool);
+      const scope = await snapshots.resolveEffectiveBindingsForRun(run);
+      await new WorkContextService(db.pool).ensureForInvocation(owner, scope.workContextScopeId, {
+        agentId: run.agent_id!, runtimeProfileId: run.runtime_profile_id ?? null,
+      });
+      const bindings = await snapshots.resolveEffectiveBindingsForRun(run);
+      const policy = await new RuntimeContextPolicyRepository(db.pool).resolveForExecution({
+        ...owner, projectId: bindings.projectId, projectFolderId: bindings.projectFolderId, agentId: bindings.agentId,
+      });
+      const control = await snapshots.createForRun(run, policy, {}, bindings);
+      return createProductionRuntimeContextInvocationGateway(db.pool, config).prepareInvocation({
+        identity: owner, invocationId: run.id, executionControlSnapshotId: control.id,
+        runtimeKey: run.runtime_key!, providerId: run.model_provider_id, usageSourceId: `run:${run.id}:wechat-test`,
+        turn: {
+          work_context_scope_id: bindings.workContextScopeId,
+          expected_setup_version: Number(bindings.workContextSetupRef!.version),
+          current_message_ref: currentRuntimeContextInputRef(run),
+          one_off_refs: [], invocation_purpose: "agent_task",
+        },
+      });
+    }
+    async function completeRun(runId: string, text: string, status: "succeeded" | "degraded" = "succeeded") {
+      await dispatchQueuedRoomRuns([runId]);
+      if (!(await db.pool.query("SELECT 1 FROM invocation_deliveries WHERE invocation_id=$1", [runId])).rowCount) {
+        await prepareDelivery(runId);
+      }
+      await db.pool.query(
+        `UPDATE runs SET status=$3, output_json=$2::jsonb, ended_at=now(), updated_at=now() WHERE id=$1`,
+        [runId, JSON.stringify({ schema_version: "run_output.v1", status, summary: text, result: {}, output_manifest: [] }), status],
+      );
+      await releaseConversationTurn(runId);
+    }
+    async function finalizeReply(runId: string, ok = true) {
+      const runs = new PgRunRepository(db.pool);
+      await expect(finalizeChatTurn(config, runs, (await runs.getRun(owner.spaceId, runId))!, {
+        loadActionPreviews: async () => [],
+        continuity: { async finalizeChatTurn() { return {} as never; } },
+      })).resolves.toMatchObject({ ok });
+    }
+    async function finish(runId: string, text: string) {
+      await completeRun(runId, text);
+      await finalizeReply(runId);
+    }
+    async function runFor(sessionId: string, text: string) {
+      const result = await service!.listMessages(owner, room.id, sessionId, { limit: 50, offset: 0 });
+      const input = result.items.find(message => message.role === "user" && message.content === text);
+      const runIds = input?.metadata_json?.run_ids;
+      expect(runIds).toEqual([expect.any(String)]);
+      return (runIds as string[])[0]!;
+    }
+    const discussions = new RoomDiscussionService(config, db.pool);
+    await bind();
+    if (selectRoom) await db.pool.query(
+      "UPDATE personal_notification_connectors SET room_session_id=$2,room_route_revision=$2 WHERE user_id=$1",
+      [owner.userId, first.id],
+    );
+    return {
+      owner, room, first, other, bind, connector, bridge, ilink, setUpdates, sends, requests, readQueue, prepareDelivery, completeRun, finalizeReply, finish, runFor, discussions,
+      rejectNextSend() { failNextSend = true; },
+      disconnectOnSend(attempt: number) { sendsUntilDisconnect = attempt; },
+    };
+  }
+
+  async function seedWechatLookupHome(userId: string) {
+    const home = randomUUID();
+    await db.pool.query("INSERT INTO spaces (id,name,type,created_by_user_id,created_at,updated_at) VALUES ($1,'Personal','personal',$2,now(),now())", [home, userId]);
+    await db.pool.query("INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())",
+      [randomUUID(), home, userId]);
+    return home;
+  }
+
+  it("follows up on accepted project pushes without starting a personal run", async () => {
+    const f = await setupBridge(false);
+    await db.pool.query(`INSERT INTO project_notification_deliveries
+      (id,project_id,space_id,user_id,channel,event_key,connector_generation,status)
+      SELECT $1::varchar,s.project_id,c_space.id,c.user_id,'wechat','fixture:' || $1,c.generation,'accepted'
+      FROM personal_notification_connectors c
+      JOIN sessions s ON s.id=$2
+      JOIN spaces c_space ON c_space.id=s.space_id
+      WHERE c.user_id=$3 AND c.channel='wechat'`, [randomUUID(), f.first.id, f.owner.userId]);
+    await f.setUpdates("push-followup", [inbound(41, "具体内容是什么")]);
+    await f.bridge.receive(f.owner.userId);
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("这条通知暂时没有可在微信展示的摘要");
+    expect((await db.pool.query("SELECT inbound_text_ref,personal_run_id FROM wechat_room_inputs WHERE vendor_message_id='41'")).rows)
+      .toEqual([{ inbound_text_ref: null, personal_run_id: null }]);
+    await db.pool.query("UPDATE project_notification_deliveries SET connector_generation=$1 WHERE user_id=$2",
+      [randomUUID(), f.owner.userId]);
+    await f.setUpdates("older-binding", [inbound(42, "/notifications")]);
+    await f.bridge.receive(f.owner.userId);
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("没有找到当前微信绑定下可查看的项目通知");
+  });
+
+  it("handles personal WeChat commands without a model and keeps Room commands scoped", async () => {
+    const f = await setupBridge(false);
+    let nextId = 1000;
+    const send = async (text: string, beforeDelivery?: () => Promise<unknown>) => {
+      const id = nextId++;
+      await f.setUpdates(`command-${id}`, [inbound(id, text), inbound(id, text)]);
+      await f.bridge.receive(f.owner.userId);
+      await beforeDelivery?.();
+      await f.bridge.deliverPending();
+      const replies = f.sends.filter(send => send.msg.context_token === `context-${id}`);
+      expect(replies).toHaveLength(1);
+      return JSON.stringify(replies[0]!.msg);
+    };
+
+    const help = await send("/help");
+    for (const command of ["/help", "/where", "/home", "/spaces", "/projects", "/rooms", "/open", "/tasks", "/find", "/history"]) {
+      expect(help).toContain(command);
+    }
+    expect(await send("/where")).toContain("微信个人对话");
+    expect(await send("/find")).toContain("你想找什么资料");
+    expect(await send("/history")).toContain("Rainver");
+    await db.pool.query("UPDATE spaces SET name='Command Space',type='team' WHERE id=$1", [f.owner.spaceId]);
+    expect(await send("/spaces Command")).toMatch(/1\. Command Space/);
+    expect(await send("一")).toMatch(/1\. Command Space · Room Project/);
+    const selection = await send("１");
+    expect(selection).toContain("当前查看：Command Space · Room Project");
+    expect(selection).toContain("打开项目对话");
+    expect(await send("/where")).toContain("当前查看：Command Space · Room Project");
+    const overview = await send("现在进来项目了么？ 可以总结项目了么？");
+    expect(overview).toContain("任务进度：没有可查看的任务");
+    expect(overview).toContain("目标：");
+    expect(overview).toContain("最近完成：");
+    expect(overview).toContain("在 Rainver 查看项目：");
+    expect(await send("还有哪些任务没做完？")).toContain("没有可查看的未完成任务");
+    expect(await f.readQueue()).toEqual([]);
+    expect(await send("/projects")).toContain("Room Project");
+    expect(await send("/projects Command Space")).toContain("Room Project");
+    expect(await send("/tasks")).toContain("没有可查看的任务");
+    expect(await send("/tasks Room Projct")).toMatch(/1\. .*Room Project/);
+    expect(await send("1")).toContain("没有可查看的任务");
+    expect(await send("打开项目对话")).toMatch(/1\. /);
+    await db.pool.query(`UPDATE personal_notification_connectors SET room_choices=jsonb_set(room_choices,'{expiresAt}','1')
+      WHERE user_id=$1 AND channel='wechat'`, [f.owner.userId]);
+    expect(await send("1")).toContain("菜单尚未送达或已过期");
+    expect(await send("/where")).toContain("当前查看：Command Space · Room Project");
+    const exact = await send("/open First conversation");
+    expect(exact).toMatch(/1\. .*First conversation/);
+    expect(exact).not.toContain("已切换到");
+    expect(await send("1")).toContain("已切换到");
+    expect(await send("/home")).toContain("已返回微信个人对话");
+    expect(await send("/rooms")).toMatch(/1\. .*First conversation.*2\. .*Other conversation/);
+    expect(await send("/open Other conversaton")).toMatch(/1\. .*Other conversation/);
+    expect(await send("1")).toContain("已切换到 Command Space · Room Project · WeChat Room · Other conversation");
+    const roomHelp = await send("/help");
+    expect(roomHelp).toContain("/where");
+    expect(roomHelp).toContain("/home");
+    expect(roomHelp).not.toMatch(/\/(spaces|projects|rooms|open|tasks|find|history)\b/);
+    expect(await send("/where")).toContain("Other conversation");
+
+    const roomText = ["/spaces", "/projects Command Space", "/rooms", "/open First conversation", "/tasks Room Project",
+      "/find Quartz", "/history First conversation", "/unknown", " /help", "/where extra", "/home ", "  继续分析  "];
+    await f.setUpdates("commands-in-room", roomText.map(text => inbound(nextId++, text)));
+    await f.bridge.receive(f.owner.userId);
+    expect(await f.readQueue()).toEqual(roomText.map(content => ({ content, session_id: f.other.id, status: "queued" })));
+
+    await db.pool.query("UPDATE spaces SET member_copy_out_enabled=false WHERE id=$1", [f.owner.spaceId]);
+    expect(await send("/where")).toContain("Other conversation");
+    const revoked = await send("/where", () => db.pool.query(
+      "DELETE FROM room_user_members WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]));
+    expect(revoked).toContain("Rainver 查看");
+    expect(revoked).not.toMatch(/Command Space|Room Project|WeChat Room|Other conversation/);
+    expect(await send("/home")).toContain("已返回微信个人对话");
+    expect(await send("/where")).toContain("微信个人对话");
+    for (const command of ["/projects", "/open", "/tasks"]) {
+      expect(await send(`${command} ${"查".repeat(160)}`)).not.toContain("查询最多");
+      expect(await send(`${command} ${"查".repeat(161)}`)).toContain("查询最多 160 个字符，请缩短后重试。");
+    }
+    expect(await send("/spaces")).toContain("Command Space");
+    expect(await send("/projects")).toContain("Room Project");
+    expect(await send("/open First conversation")).not.toContain("First conversation");
+    expect(await f.readQueue()).toHaveLength(roomText.length);
+    expect((await db.pool.query("SELECT id FROM wechat_room_inputs WHERE personal_run_id IS NOT NULL OR inbound_text_ref IS NOT NULL")).rowCount).toBe(0);
+    expect((await db.pool.query("SELECT count(*)::int AS total FROM wechat_room_inputs WHERE vendor_message_id::int >= 1000")).rows)
+      .toEqual([{ total: nextId - 1000 }]);
+  });
+
+  it("queues Room text verbatim even when it resembles a personal lookup or disclosure response", async () => {
+    const f = await setupBridge();
+    const messages = [
+      "  请不要外发这份草稿  ",
+      "  link only  ",
+      "查找资料：QuartzNotebook，请不要外发",
+      WECHAT_LOOKUP_CONFIRMATION,
+      `  /find ${"查".repeat(161)}  `,
+      `/history ${"查".repeat(161)}`,
+    ];
+    await f.setUpdates("room-verbatim", [...messages.map((text, index) => inbound(61 + index, text)), inbound(61 + messages.length, "/home")]);
+    await f.bridge.receiveDue();
+    expect(await f.readQueue()).toEqual(messages.map(content => ({
+      content, session_id: f.first.id, status: "queued",
+    })));
+    expect((await db.pool.query("SELECT room_session_id FROM personal_notification_connectors")).rows)
+      .toEqual([{ room_session_id: null }]);
+  });
+
+  it("bounds personal WeChat lookup queries before retrieval or personal chat", async () => {
+    const f = await setupBridge(false);
+    await seedWechatLookupHome(f.owner.userId);
+    const query = "查".repeat(160);
+    const longQuery = query + "找";
+    const cases = [
+      { text: `  /find  ${query}  `, kind: "materials" },
+      { text: `/history ${query}`, kind: "history" },
+      { text: `查找资料：「${query}」`, kind: "materials" },
+      { text: `查看历史对话：「${query}」`, kind: "history" },
+      { text: `/find ${longQuery}` },
+      { text: `/history ${longQuery}` },
+      { text: `查找资料：「${longQuery}」` },
+      { text: `查看历史对话：「${longQuery}」` },
+    ];
+    const materials = vi.spyOn(CrossSpaceRetrievalService.prototype, "search");
+    const history = vi.spyOn(PgSessionRepository.prototype, "findOwnHistory");
+    try {
+      await f.setUpdates("query-boundaries", cases.map(({ text }, index) => inbound(70 + index, text)));
+      await f.bridge.receiveDue();
+      expect(materials.mock.calls.map(([input]) => input.query)).toEqual([query, query]);
+      expect(history.mock.calls.map(([, name]) => name)).toEqual([query, query]);
+      const rows = (await db.pool.query(`SELECT system_reply::jsonb AS system_reply,lookup_pointers,inbound_text_ref,personal_run_id,queued_message_id
+        FROM wechat_room_inputs ORDER BY vendor_message_id`)).rows;
+      expect(rows).toEqual(cases.map(({ kind }) => ({
+        system_reply: kind ? null : { text: "查询最多 160 个字符，请缩短后重试。" },
+        lookup_pointers: kind ? expect.objectContaining({ kind }) : null,
+        inbound_text_ref: null,
+        personal_run_id: null,
+        queued_message_id: null,
+      })));
+      // Delivery also exercises the lane that would start a pending personal chat turn.
+      for (const _ of cases) await f.bridge.deliverPending();
+      for (const [index, { kind }] of cases.entries()) {
+        if (kind) continue;
+        const reply = f.sends.find(({ msg }) => msg.context_token === `context-${70 + index}`);
+        expect(JSON.stringify(reply?.msg)).toContain("查询最多 160 个字符，请缩短后重试。");
+      }
+      expect(await f.readQueue()).toEqual([]);
+      expect((await db.pool.query("SELECT id FROM runs")).rowCount).toBe(0);
+    } finally {
+      materials.mockRestore();
+      history.mockRestore();
+    }
+  });
+
+  it("resolves private and cross-Space WeChat lookups through the owner-only browser entry", async () => {
+    const f = await setupBridge(false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    await seedSpaceMember(db.pool, { space: f.owner.spaceId, user: "wechat-other-user" });
+    const marker = "AuroraProtocol";
+    const projection = new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry);
+    for (const spaceId of [home, f.owner.spaceId]) {
+      const id = randomUUID();
+      await insertKnowledgeItem(db.pool, {
+        id, spaceId, title: marker, content: "CONFIDENTIAL LOOKUP BODY " + marker,
+        visibility: spaceId === home ? "private" : "space_shared", ownerUserId: f.owner.userId,
+      });
+      await projection.reindex(spaceId, "knowledge_item", id);
+    }
+    const summaryOnly = randomUUID();
+    const grant = randomUUID();
+    await insertKnowledgeItem(db.pool, {
+      id: summaryOnly, spaceId: f.owner.spaceId, title: marker, content: "UNRELEASED FULL TEXT",
+      visibility: "selected_users", ownerUserId: "wechat-other-user",
+    });
+    await db.pool.query("UPDATE space_objects SET summary='VISIBLE MATERIAL SUMMARY' WHERE id=$1", [summaryOnly]);
+    await db.pool.query(`INSERT INTO content_access_grants
+      (id,space_id,resource_type,resource_id,grantee_user_id,granted_by_user_id,access_level,created_at,updated_at)
+      VALUES($1,$2,'space_object',$3,$4,'wechat-other-user','summary',now(),now())`,
+    [grant, f.owner.spaceId, summaryOnly, f.owner.userId]);
+    await projection.reindex(f.owner.spaceId, "knowledge_item", summaryOnly);
+    await db.pool.query("UPDATE spaces SET member_copy_out_enabled=false WHERE id=$1", [f.owner.spaceId]);
+    const sessions = new PgSessionRepository(db.pool);
+    const own = await sessions.createSession(home, f.owner.userId, { title: "Launch review" });
+    await sessions.addMessage(home, f.owner.userId, own.id, { role: "user", content: "DIRECT HISTORY BODY" });
+    await sessions.createSession(home, f.owner.userId, { title: "Launch review hidden", metadata: { wechat_personal: true } });
+    await db.pool.query("UPDATE sessions SET title='Launch review Room' WHERE id=$1", [f.first.id]);
+    await seedConversationMessages(db.pool, {
+      space: f.owner.spaceId, session: f.first.id,
+      messages: [{ id: randomUUID(), role: "user", content: "ROOM HISTORY BODY", userId: f.owner.userId }],
+    });
+
+    await f.setUpdates("lookup", [inbound(21, "请帮我查找资料：AuroraProtocol"), inbound(22, "帮我查看历史对话「Launch review」")]);
+    await f.bridge.receiveDue();
+    const rows = (await db.pool.query(
+      "SELECT id,lookup_pointers,system_reply,inbound_text_ref,personal_run_id FROM wechat_room_inputs WHERE vendor_message_id IN ('21','22') ORDER BY vendor_message_id",
+    )).rows;
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ lookup_pointers: { kind: "materials", ids: [expect.any(String), expect.any(String), expect.any(String)] },
+      system_reply: null, inbound_text_ref: null, personal_run_id: null });
+    expect(rows[1]).toMatchObject({ lookup_pointers: { kind: "history", sessions: expect.arrayContaining([{ id: own.id, space_id: home, room_id: null }]) },
+      system_reply: null, inbound_text_ref: null, personal_run_id: null });
+    expect(rows[1].lookup_pointers.sessions).toHaveLength(2);
+
+    await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    await db.pool.query("UPDATE space_memberships SET status='active' WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+    const sent = JSON.stringify(f.sends);
+    expect(sent).toContain("wechatResult");
+    expect(sent).not.toMatch(/AuroraProtocol|Launch review|CONFIDENTIAL|HISTORY BODY|MATERIAL SUMMARY|UNRELEASED/);
+    expect((await db.pool.query("SELECT id FROM content_access_logs WHERE reason LIKE 'WeChat lookup%' OR reason='cross-space retrieval pointer resolution'")).rowCount).toBe(0);
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), [notificationsModule]);
+    const get = (index: number) => app.inject({ method: "GET", url: `/api/v1/me/connectors/wechat/results/${rows[index].id}` });
+    try {
+      __setAuthIdentityForTests({ spaceId: f.owner.spaceId, userId: "wechat-other-user" });
+      expect((await get(0)).statusCode).toBe(404);
+      __setAuthIdentityForTests(f.owner);
+      const material = await get(0);
+      expect(material.statusCode, material.body).toBe(200);
+      expect(material.headers["cache-control"]).toContain("no-store");
+      expect(material.json().items).toHaveLength(3);
+      expect(material.body).toContain("CONFIDENTIAL LOOKUP BODY");
+      expect(material.body).toContain("VISIBLE MATERIAL SUMMARY");
+      expect(material.body).not.toContain("UNRELEASED FULL TEXT");
+      await db.pool.query("UPDATE content_access_grants SET revoked_at=now() WHERE id=$1", [grant]);
+      expect((await get(0)).json().items).toHaveLength(2);
+      expect((await get(1)).body).toContain("DIRECT HISTORY BODY");
+      expect((await get(1)).body).toContain("ROOM HISTORY BODY");
+      await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+      expect((await get(0)).json().items).toHaveLength(1);
+      expect((await get(1)).body).not.toContain("ROOM HISTORY BODY");
+      await f.connector.disconnect(f.owner.userId);
+      expect((await get(0)).statusCode).toBe(404);
+      await f.bind();
+      expect((await get(1)).statusCode).toBe(404);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("sends a personal WeChat lookup preview, withholds a long body, and honors an explicit no-export request", async () => {
+    const f = await setupBridge(false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const projection = new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry);
+    const short = randomUUID();
+    const long = randomUUID();
+    const retained = randomUUID();
+    for (const [id, title, content] of [
+      [short, "QuartzNotebook", "Verified short results for quartz."],
+      [long, "BasaltNotebook", "LONG BASALT BODY ".repeat(200)],
+      [retained, "RetainedNotebook", "Source-derived text kept inside Rainver."],
+    ] as const) {
+      await insertKnowledgeItem(db.pool, { id, spaceId: home, title, content, visibility: "private", ownerUserId: f.owner.userId });
+      await projection.reindex(home, "knowledge_item", id);
+    }
+    await db.pool.query(`INSERT INTO provenance_links (id,space_id,target_type,target_id,source_type,source_id,created_at)
+      VALUES ($1,$2,'knowledge',$3,'knowledge',$4,now())`, [randomUUID(), home, retained, short]);
+    async function lookup(id: number, value: string) {
+      await f.setUpdates(`lookup-${id}`, [inbound(id, value)]);
+      await f.bridge.receiveDue();
+      await f.bridge.deliverPending();
+      return JSON.stringify(f.sends.find(send => send.msg.context_token === `context-${id}`)?.msg);
+    }
+    const allowed = await lookup(41, "/find QuartzNotebook");
+    expect(allowed).toContain("Verified short results for quartz.");
+    expect(allowed).toContain(`/spaces/${home}/knowledge/wiki/${short}`);
+    const linked = await lookup(42, "查找资料：BasaltNotebook");
+    expect(linked).toContain("wechatResult");
+    expect(linked).not.toMatch(/BasaltNotebook|LONG BASALT BODY/);
+    const prohibited = await lookup(43, "/find QuartzNotebook，请不要外发");
+    expect(prohibited).toContain("请在 Rainver 内查找和查看内容。");
+    expect(prohibited).not.toMatch(/QuartzNotebook|quartz|wechatResult/);
+    const missing = await lookup(44, "/history no such conversation");
+    expect(missing).toContain("wechatResult");
+    expect(missing).not.toContain("no such conversation");
+    const sourceDerived = await lookup(45, "find materials: RetainedNotebook");
+    expect(sourceDerived).toContain("wechatResult");
+    expect(sourceDerived).not.toMatch(/RetainedNotebook|Source-derived/);
+    expect((await db.pool.query("SELECT lookup_pointers->'ids' AS ids FROM wechat_room_inputs WHERE vendor_message_id='45'")).rows)
+      .toEqual([{ ids: [expect.any(String)] }]);
+    await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: false });
+    const disabled = await lookup(46, "find materials: QuartzNotebook");
+    expect(disabled).toContain("wechatResult");
+    expect(disabled).not.toMatch(/QuartzNotebook|quartz/);
+  });
+
+  it("discloses team WeChat lookup egress before release, audits the approved summary, and refuses stale authority", async () => {
+    const f = await setupBridge(false);
+    await seedWechatLookupHome(f.owner.userId);
+    const source = randomUUID();
+    const grant = randomUUID();
+    const otherUser = "lookup-material-owner";
+    await seedSpaceMember(db.pool, { space: f.owner.spaceId, user: otherUser });
+    await db.pool.query("UPDATE spaces SET type='team',egress_notifications_enabled=true WHERE id=$1", [f.owner.spaceId]);
+    await insertKnowledgeItem(db.pool, {
+      id: source, spaceId: f.owner.spaceId, title: "TeamQuartz", content: "EMBARGOED BODY",
+      visibility: "selected_users", ownerUserId: otherUser,
+    });
+    await db.pool.query("UPDATE space_objects SET summary='RELEASED SHORT SUMMARY' WHERE id=$1", [source]);
+    await db.pool.query(`INSERT INTO content_access_grants
+      (id,space_id,resource_type,resource_id,grantee_user_id,granted_by_user_id,access_level,created_at,updated_at)
+      VALUES($1,$2,'space_object',$3,$4,$5,'summary',now(),now())`,
+    [grant, f.owner.spaceId, source, f.owner.userId, otherUser]);
+    await new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry).reindex(f.owner.spaceId, "knowledge_item", source);
+    async function lookup(id: number, text = "/find TeamQuartz") {
+      await f.setUpdates(`lookup-${id}`, [inbound(id, text)]);
+      await f.bridge.receiveDue();
+      await f.bridge.deliverPending();
+      return JSON.stringify(f.sends.find(send => send.msg.context_token === `context-${id}`)?.msg);
+    }
+    await db.pool.query("UPDATE spaces SET member_copy_out_enabled=false WHERE id=$1", [f.owner.spaceId]);
+    const offer = await lookup(51);
+    expect(offer).toContain(WECHAT_LOOKUP_CONFIRMATION);
+    expect(offer).not.toMatch(/TeamQuartz|RELEASED|EMBARGOED/);
+    expect((await db.pool.query("SELECT id FROM content_access_logs")).rowCount).toBe(0);
+    expect((await db.pool.query("SELECT id FROM content_egress_records")).rowCount).toBe(0);
+    const approved = await lookup(52, WECHAT_LOOKUP_CONFIRMATION);
+    expect(approved).toContain("RELEASED SHORT SUMMARY");
+    expect(approved).toContain(`/knowledge/wiki/${source}`);
+    expect(approved).not.toContain("EMBARGOED BODY");
+    const records = (await db.pool.query(`SELECT e.source_pointers_json,i.vendor_message_id
+      FROM content_egress_records e JOIN wechat_room_inputs i ON i.id=e.target_wechat_receipt_id`)).rows;
+    expect(records).toEqual([{ source_pointers_json: [{ resource_type: "knowledge_item", id: source }], vendor_message_id: "52" }]);
+    expect((await db.pool.query("SELECT reason FROM content_access_logs WHERE resource_id=$1", [source])).rows)
+      .toEqual([{ reason: "WeChat lookup summary release" }]);
+    const notices = (await db.pool.query("SELECT pointer_metadata_json FROM space_member_notifications WHERE event_type='content_egress'")).rows;
+    expect(notices).toContainEqual({ pointer_metadata_json: expect.objectContaining({ source_pointers: records[0].source_pointers_json, destination: "wechat" }) });
+    expect(JSON.stringify(notices)).not.toMatch(/TeamQuartz|RELEASED|EMBARGOED/);
+    expect(await lookup(57)).toContain(WECHAT_LOOKUP_CONFIRMATION);
+    await db.pool.query("ALTER TABLE content_egress_records ADD CONSTRAINT reject_test_egress CHECK (false) NOT VALID");
+    try {
+      expect(await lookup(58, WECHAT_LOOKUP_CONFIRMATION)).toBeUndefined();
+      expect((await db.pool.query(`SELECT status,reply_context_ref FROM wechat_room_inputs
+        WHERE vendor_message_id='58'`)).rows).toEqual([{ status: "failed", reply_context_ref: null }]);
+      expect((await db.pool.query("SELECT reason FROM content_access_logs WHERE resource_id=$1", [source])).rows)
+        .toEqual([{ reason: "WeChat lookup summary release" }]);
+    } finally {
+      await db.pool.query("ALTER TABLE content_egress_records DROP CONSTRAINT reject_test_egress");
+    }
+    expect(await lookup(58, WECHAT_LOOKUP_CONFIRMATION)).toBeUndefined();
+
+    expect(await lookup(53)).toContain(WECHAT_LOOKUP_CONFIRMATION);
+    const originalSend = f.ilink.send.bind(f.ilink);
+    const revokeBeforePart = vi.spyOn(f.ilink, "send").mockImplementationOnce(async (...args) => {
+      await db.pool.query("UPDATE content_access_grants SET revoked_at=now() WHERE id=$1", [grant]);
+      return originalSend(...args);
+    });
+    try {
+      expect(await lookup(54, WECHAT_LOOKUP_CONFIRMATION)).toBeUndefined();
+    } finally {
+      revokeBeforePart.mockRestore();
+    }
+    expect((await db.pool.query("SELECT status FROM wechat_room_inputs WHERE vendor_message_id='54'")).rows).toEqual([{ status: "failed" }]);
+    expect((await db.pool.query("SELECT id FROM content_egress_records")).rowCount).toBe(1);
+    expect(await lookup(55)).toContain("wechatResult");
+    expect(await lookup(56, WECHAT_LOOKUP_CONFIRMATION)).toContain("确认已失效");
+  });
+
+  it("keeps the WeChat personal Session when switching between native CLI and provider-backed OpenCode", async () => {
+    const f = await setupBridge(false);
+    await db.pool.query(`INSERT INTO spaces (id,name,type,created_by_user_id,created_at,updated_at)
+      VALUES ('wechat-home-space','Personal','personal',$1,now(),now());
+      `.trim(), [f.owner.userId]);
+    await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at)
+      VALUES ('wechat-home-member','wechat-home-space',$1,'owner','active',now(),now())`, [f.owner.userId]);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [notificationsModule]);
+    __setAuthIdentityForTests(f.owner);
+    const url = "/api/v1/me/connectors/wechat/model";
+    try {
+      await f.connector.disconnect(f.owner.userId);
+      const disconnected = await app.inject({ method: "GET", url });
+      expect(disconnected.statusCode).toBe(200);
+      expect(disconnected.json()).toEqual({ selection: { mode: "automatic" }, options: [], availability: "not_connected", last_reply: null });
+      await f.bind();
+      expect((await app.inject({ method: "GET", url })).json()).toMatchObject({ options: [], availability: "uninitialized", last_reply: null });
+      expect((await db.pool.query("SELECT id FROM agents WHERE space_id='wechat-home-space'")).rows).toEqual([]);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+    await f.connector.disconnect(f.owner.userId);
+    await f.setUpdates("first-personal", [inbound(11, "  Hello in my private chat  ")]);
+    const qr = await f.connector.start(f.owner.userId);
+    await expect(f.connector.poll(f.owner.userId, qr.id)).resolves.toEqual({ status: "awaiting_message" });
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    const run = (await db.pool.query(`SELECT run.id,run.space_id,run.project_id,run.visibility,run.prompt,run.instruction,run.model_override_json,
+        session.room_id,session.metadata_json
+      FROM runs run JOIN sessions session ON session.id=run.session_id
+      WHERE run.space_id='wechat-home-space'`)).rows[0];
+    expect(run).toMatchObject({
+      project_id: null, room_id: null, visibility: "private", prompt: "  Hello in my private chat  ",
+      metadata_json: { wechat_personal: true },
+      model_override_json: {
+        wechat_personal_reply: true, acp_session_config: [{ value: "opencode/big-pickle" }],
+        wechat_model_alternatives: ["opencode/deepseek-v4-flash-free"],
+      },
+    });
+    expect(run.instruction).toContain("RAINVER_WECHAT_INTENT");
+    await f.bridge.receiveDue();
+    expect((await db.pool.query("SELECT personal_run_id FROM wechat_room_inputs WHERE vendor_message_id='11'")).rows)
+      .toEqual([{ personal_run_id: run.id }]);
+    const runs = new PgRunRepository(db.pool);
+    const queued = (await runs.getRun("wechat-home-space", run.id))!;
+    async function finishPersonal(runId: string, threadId: string, text: string, vendorSession: string) {
+      await dispatchQueuedRoomRuns([runId], "wechat-home-space");
+      await db.pool.query(
+        `UPDATE runs SET status='succeeded', output_json=$2::jsonb, ended_at=now() WHERE id=$1`,
+        [runId, JSON.stringify({ schema_version: "run_output.v1", status: "succeeded", summary: text, result: {}, output_manifest: [] })],
+      );
+      await settleThreadTurn(threadId, {
+        lastRunId: runId, vendorSessionId: vendorSession, sessionReset: false, landed: true,
+      });
+      await finalizeChatTurn(config, runs, (await runs.getRun("wechat-home-space", runId))!, {
+        loadActionPreviews: async () => [],
+        continuity: { async finalizeChatTurn() { return {} as never; } },
+      });
+    }
+    await finishPersonal(run.id, queued.host_task_thread_id!, "  Private reply  ", "personal-vendor-thread");
+    await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id='11'");
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("Private reply");
+    const settingsApp = buildModuleServer(config, [notificationsModule, sessionsModule]);
+    try {
+      __setAuthIdentityForTests({ ...f.owner, spaceId: "wechat-home-space" });
+      const sessions = new PgSessionRepository(db.pool);
+      const normal = await sessions.createSession("wechat-home-space", f.owner.userId, { title: "Regular chat" });
+      const list = await settingsApp.inject({ method: "GET", url: "/api/v1/sessions" });
+      expect(list.statusCode, list.body).toBe(200);
+      expect(list.json()).toMatchObject({ total: 1, items: [{ id: normal.id }] });
+      const hidden = await settingsApp.inject({ method: "GET", url: `/api/v1/sessions/${queued.session_id}` });
+      expect(hidden.statusCode, hidden.body).toBe(404);
+      const messages = await settingsApp.inject({ method: "GET", url: `/api/v1/sessions/${queued.session_id}/messages` });
+      expect(messages.statusCode, messages.body).toBe(404);
+      expect(await sessions.addMessage("wechat-home-space", f.owner.userId, queued.session_id!, {
+        role: "user", content: "Cannot send via regular chat",
+      })).toBeNull();
+      const attention = new AgentAttentionRepository(db.pool);
+      expect((await attention.facts(f.owner.userId)).runs.map(fact => fact.id)).not.toContain(run.id);
+      expect((await attention.facts(f.owner.userId, {
+        space_id: "wechat-home-space", identity: { kind: "session", source_id: queued.session_id! },
+      })).runs).toEqual([]);
+      const settings = await settingsApp.inject({ method: "GET", url });
+      expect(settings.statusCode, settings.body).toBe(200);
+      const profile = settings.json().options.find((option: { free_model_ids: string[] }) =>
+        option.free_model_ids.includes("opencode/big-pickle"));
+      expect(settings.json()).toMatchObject({ selection: { mode: "automatic" }, availability: "ready", last_reply: { model: null } });
+      await db.pool.query(`UPDATE runs SET model_override_json=model_override_json
+        || '{"wechat_reply_model_evidence":"opencode/observed"}'::jsonb WHERE id=$1`, [run.id]);
+      const withEvidence = await settingsApp.inject({ method: "GET", url });
+      expect(withEvidence.json().last_reply).toEqual({ model: "opencode/observed" });
+      const selection = { mode: "cli", runtime_profile_id: profile.id, model: "opencode/deepseek-v4-flash-free", fallback: true };
+      const save = await settingsApp.inject({ method: "PUT", url, payload: selection });
+      expect(save.statusCode, save.body).toBe(200);
+      expect(save.json().selection).toEqual(selection);
+      expect((await settingsApp.inject({ method: "GET", url: "/api/v1/me/connectors/wechat/room" })).statusCode).toBe(404);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await settingsApp.close();
+    }
+    await db.pool.query("UPDATE host_threads SET context_tokens=16908,context_window_tokens=200000 WHERE id=$1", [queued.host_task_thread_id]);
+    await f.setUpdates("second-personal", [inbound(12, "Follow-up in the same personal conversation")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    const next = (await db.pool.query<{ run: string }>(
+      "SELECT personal_run_id AS run FROM wechat_room_inputs WHERE vendor_message_id='12'",
+    )).rows[0]!;
+    expect(await runs.getRun("wechat-home-space", next.run)).toMatchObject({
+      session_id: queued.session_id, host_task_thread_id: queued.host_task_thread_id,
+      model_override_json: { host_thread: { runtime_session_id: null, fresh: true },
+        acp_session_config: [{ value: "opencode/deepseek-v4-flash-free" }], wechat_model_alternatives: ["opencode/big-pickle"] },
+    });
+    const longPersonal = "Same runtime reply ".repeat(500);
+    await finishPersonal(next.run, queued.host_task_thread_id!, longPersonal, "personal-vendor-thread-after-model-change");
+    await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id='12'");
+    await f.bridge.deliverPending();
+
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("wechatResult");
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).not.toContain("Same runtime reply");
+    const personalReceipt = (await db.pool.query("SELECT id FROM wechat_room_inputs WHERE vendor_message_id='12'")).rows[0].id;
+    const resultApp = buildModuleServer(config, [notificationsModule]);
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const result = await resultApp.inject({ method: "GET", url: `/api/v1/me/connectors/wechat/results/${personalReceipt}` });
+      expect(result.statusCode, result.body).toBe(200);
+      expect(result.json().items[0].text).toBe(longPersonal);
+      const shortReceipt = (await db.pool.query("SELECT id FROM wechat_room_inputs WHERE vendor_message_id='11'")).rows[0].id;
+      expect((await resultApp.inject({ method: "GET", url: `/api/v1/me/connectors/wechat/results/${shortReceipt}` })).statusCode).toBe(404);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await resultApp.close();
+    }
+
+    const remoteProfile = randomUUID();
+    const apiProvider = randomUUID();
+    const providerProfile = randomUUID();
+    await db.pool.query(`
+      INSERT INTO machines (id, owner_user_id, display_name, device_kind, created_at, updated_at)
+      VALUES ('wechat-machine', 'user-1', 'Paired laptop', 'desktop', now(), now());
+      INSERT INTO hosts (id, owner_user_id, machine_id, name, kind, environment_kind, status,
+         capabilities_json, last_heartbeat_at, created_at, updated_at)
+      VALUES ('wechat-laptop', 'user-1', 'wechat-machine', 'Paired laptop', 'remote', 'linux_native', 'online',
+       '{"installations":{"claude_code":[{"id":"own","version":"1.0.0","logged_in":true,"health_check_protocol":"acp",
+        "options":{"config_options":[{"id":"model","name":"Model","category":"model","type":"select","current_value":"opus",
+         "options":[{"value":"opus","name":"Opus"}]}]}}]}}'::jsonb, now(), now(), now());
+      INSERT INTO model_providers (id,space_id,owner_user_id,name,provider_type,default_model,enabled,
+         credential_id,capabilities_json,config_json,created_at,updated_at)
+      VALUES ('${apiProvider}','wechat-home-space','user-1','WeChat test API','openai','test-model',true,
+         'provider-credential-1','{}','{"openai_compatible_base_url":"https://api.example.invalid/v1"}',now(),now());
+      UPDATE hosts SET provider_proxy_base_url='http://proxy.example.invalid' WHERE id='host-1';
+      INSERT INTO model_provider_space_grants (id,provider_id,space_id,owner_user_id,granted_by_user_id,enabled,is_default,created_at,updated_at)
+      VALUES ('wechat-provider-grant','${apiProvider}','wechat-home-space','user-1','user-1',true,false,now(),now());
+      INSERT INTO agent_runtime_profiles (id,space_id,agent_id,name,runtime_key,backend_mode,workspace_mode,
+        execution_host_id,runtime_installation,model_provider_id,model_name,created_at,updated_at)
+      SELECT '${remoteProfile}',space_id,id,'Claude laptop','claude_code','runtime_native','managed',
+        'wechat-laptop','own',NULL,NULL,now(),now() FROM agents WHERE space_id='wechat-home-space'
+      UNION ALL
+      SELECT '${providerProfile}',space_id,id,'OpenCode API','opencode','model_provider','managed',
+        'host-1','managed:1.0.0','${apiProvider}','test-model',now(),now() FROM agents WHERE space_id='wechat-home-space'`);
+    const switches = [
+      { id: 13, selection: { mode: "cli", runtime_profile_id: remoteProfile, model: "opus", fallback: false },
+        host: "wechat-laptop", runtime: "claude_code", provider: null },
+      { id: 14, selection: { mode: "cli", runtime_profile_id: providerProfile, model: "test-model", fallback: false },
+        host: "host-1", runtime: "opencode", provider: apiProvider },
+      { id: 15, selection: { mode: "cli", runtime_profile_id: providerProfile, model: "test-model", fallback: true },
+        host: "host-1", runtime: "opencode", provider: null },
+    ];
+    let priorThread = queued.host_task_thread_id!;
+    let priorVendorSession = "personal-vendor-thread-after-model-change";
+    const switchApp = buildModuleServer(config, [notificationsModule]);
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const legacy = { mode: "api", provider_id: apiProvider, model: "test-model", fallback: false };
+      await db.pool.query("UPDATE personal_notification_connectors SET home_reply_model=$1 WHERE user_id=$2 AND channel='wechat'",
+        [JSON.stringify(legacy), f.owner.userId]);
+      const settings = await switchApp.inject({ method: "GET", url });
+      expect(settings.json().selection).toEqual(switches[1]!.selection);
+      expect(settings.json().options).toEqual(expect.arrayContaining([
+        expect.objectContaining({ mode: "cli", id: providerProfile, models: [{ id: "test-model", name: "test-model" }] }),
+      ]));
+      expect(settings.json().options).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: remoteProfile, free_model_ids: [] }),
+      ]));
+      expect((await switchApp.inject({ method: "PUT", url, payload: legacy })).statusCode).toBe(422);
+      for (const { id, selection, host, runtime, provider } of switches) {
+        const save = await switchApp.inject({ method: "PUT", url, payload: selection });
+        expect(save.statusCode, save.body).toBe(200);
+        if (id === 15) {
+          await db.pool.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1", [apiProvider]);
+          expect((await switchApp.inject({ method: "GET", url })).json().selection).toEqual(selection);
+        }
+        await f.setUpdates(`switch-${id}`, [inbound(id, `Personal turn ${id}`)]);
+        await f.bridge.receiveDue();
+        await f.bridge.deliverPending();
+        const dispatched = (await db.pool.query(`
+          SELECT run.id, run.session_id, run.host_task_thread_id, run.model_override_json,
+                 thread.execution_host_id, thread.runtime_key
+            FROM wechat_room_inputs receipt JOIN runs run ON run.id=receipt.personal_run_id
+            JOIN host_threads thread ON thread.id=run.host_task_thread_id WHERE receipt.vendor_message_id=$1`,
+          [String(id)],
+        )).rows[0];
+        expect(dispatched).toMatchObject({
+          session_id: queued.session_id, execution_host_id: host, runtime_key: runtime,
+          model_override_json: { host_thread: { runtime_session_id: null, fresh: true } },
+        });
+        expect(dispatched.host_task_thread_id).not.toBe(priorThread);
+        expect((await db.pool.query("SELECT status,vendor_session_id FROM host_threads WHERE id=$1", [priorThread])).rows)
+          .toEqual([{ status: "closed", vendor_session_id: priorVendorSession }]);
+        expect((await db.pool.query("SELECT execution_host_id FROM conversation_execution_contexts WHERE session_id=$1", [queued.session_id])).rows)
+          .toEqual([{ execution_host_id: host }]);
+        await dispatchQueuedRoomRuns([dispatched.id], "wechat-home-space");
+        expect(await resolveRemoteRunBinding(db.pool, dispatched))
+          .toEqual(provider ? { provider_id: provider, model: "test-model" } : null);
+        await finishPersonal(dispatched.id, dispatched.host_task_thread_id, `Reply ${id}`, `vendor-${id}`);
+        await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id=$1", [String(id)]);
+        await f.bridge.deliverPending();
+        expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain(`Reply ${id}`);
+        priorThread = dispatched.host_task_thread_id;
+        priorVendorSession = `vendor-${id}`;
+      }
+    } finally {
+      __setAuthIdentityForTests(null);
+      await switchApp.close();
+    }
+    const refuseRun = vi.spyOn(PgRunRepository.prototype, "createQueuedRun")
+      .mockRejectedValueOnce(new RunCreateValidationError("Internal test refusal", 409));
+    try {
+      await f.setUpdates("refused-personal-turn", [inbound(16, "Refused turn")]);
+      await f.bridge.receiveDue();
+      await f.bridge.deliverPending();
+    } finally {
+      refuseRun.mockRestore();
+    }
+    const refusal = JSON.stringify(f.sends.at(-1)?.msg);
+    expect(refusal).toContain("微信对话暂时无法回复");
+    expect(refusal).not.toContain("Internal test refusal");
+    expect((await db.pool.query(`SELECT status, personal_run_id, inbound_text_ref
+      FROM wechat_room_inputs WHERE vendor_message_id='16'`)).rows)
+      .toEqual([{ status: "accepted", personal_run_id: null, inbound_text_ref: null }]);
+
+    const modelTurns = [
+      { text: "我参与了哪些项目，能帮忙查查吗？", result: '{"kind":"projects"}', expected: "Room Project" },
+      { text: "给 Room Project 建个任务：清理草稿", result: '{"kind":"task_create","query":"Room Project"}', expected: "确认发送你的原文" },
+      { text: "新建任务列表的设计思路是什么", result: "先明确任务的状态和展示顺序。", expected: "明确任务的状态" },
+      { text: "进入下一步", result: "接下来可以验证设计。", expected: "接下来可以验证" },
+      { text: "  请不要外发这份草稿  ", result: "我会保留草稿。", expected: "我会保留草稿" },
+      { text: "  What does link only mean?  ", result: "It means sharing a URL.", expected: "sharing a URL" },
+      { text: "QuartzNotebook 那份资料帮我翻一下，link only", result: '{"kind":"materials","query":"QuartzNotebook"}', expected: "请在 Rainver 内查找和查看内容" },
+      { text: "Weekly review 那段旧聊天帮我翻一下，请不要外发", result: '{"kind":"history","query":"Weekly review"}', expected: "请在 Rainver 内查找和查看内容" },
+      { text: "Weekly review 那段旧聊天帮我翻一下", result: '{"kind":"history","query":"Weekly review"}', expected: "wechatResult" },
+      { text: "帮忙打开 Other conversation 吧", result: '{"kind":"switch","query":"Other conversation","target":"conversation"}', expected: "确认切换对话" },
+    ];
+    for (const [index, turn] of modelTurns.entries()) {
+      const id = 41 + index;
+      await f.setUpdates(`model-intent-${id}`, [inbound(id, turn.text)]);
+      await f.bridge.receiveDue();
+      await f.bridge.deliverPending();
+      const modelRun = (await db.pool.query(
+        `SELECT r.id,r.host_task_thread_id FROM wechat_room_inputs i JOIN runs r ON r.id=i.personal_run_id
+           WHERE i.vendor_message_id=$1`, [String(id)],
+      )).rows[0]!;
+      expect(modelRun).toBeDefined();
+      const output = turn.result.startsWith("{") ? `RAINVER_WECHAT_INTENT ${turn.result}` : turn.result;
+      await finishPersonal(modelRun.id, modelRun.host_task_thread_id, output, "vendor-15");
+      await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id=$1", [String(id)]);
+      await f.bridge.deliverPending();
+      await f.bridge.deliverPending();
+      const sent = JSON.stringify(f.sends.find(send => send.msg.context_token === `context-${id}`)?.msg);
+      expect(sent).toContain(turn.expected);
+      if (turn.expected.startsWith("请在 Rainver 内查找")) {
+        expect((await db.pool.query("SELECT lookup_pointers FROM wechat_room_inputs WHERE vendor_message_id=$1", [String(id)])).rows)
+          .toEqual([{ lookup_pointers: null }]);
+      }
+      expect(JSON.stringify(f.sends.at(-1)?.msg)).not.toContain("RAINVER_WECHAT_INTENT");
+    }
+
+    const history = (await db.pool.query("SELECT content FROM messages WHERE session_id=$1 ORDER BY created_at,id", [queued.session_id]))
+      .rows.map(message => message.content);
+    expect(history).toEqual(expect.arrayContaining(["  Hello in my private chat  ", "Personal turn 13", "Personal turn 14", "Personal turn 15", "Reply 15"]));
+    expect(history).toEqual(expect.arrayContaining(modelTurns.map(turn => turn.text)));
+    expect(history).not.toContain("Refused turn");
+    expect(await f.readQueue()).toEqual([]);
+  });
+
+  it("accepts the first text with no project and handles exact /home while the model is unavailable", async () => {
+    const f = await setupBridge(false);
+    await f.setUpdates("first", [inbound(1, "Hello from WeChat"), inbound(1, "duplicate")]);
+    await f.bridge.receiveDue();
+    expect(await f.readQueue()).toEqual([]);
+    expect((await db.pool.query("SELECT vendor_message_id FROM wechat_room_inputs")).rows).toEqual([
+      { vendor_message_id: "1" },
+    ]);
+    await f.bridge.deliverPending();
+    await f.setUpdates("navigate", [inbound(2, "list projects"), inbound(3, "switch to conversation")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toMatch(/1\. .*First conversation.*2\. .*Other conversation/);
+    await f.setUpdates("select", [inbound(6, "1")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    expect((await db.pool.query("SELECT room_session_id FROM personal_notification_connectors")).rows[0])
+      .toEqual({ room_session_id: f.first.id });
+    await f.setUpdates("home", [inbound(4, " /home"), inbound(5, "/home")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    expect(await f.readQueue()).toEqual([{ content: " /home", session_id: f.first.id, status: "queued" }]);
+    expect((await db.pool.query("SELECT room_session_id FROM personal_notification_connectors")).rows[0])
+      .toEqual({ room_session_id: null });
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("已返回微信个人对话");
+  });
+
+  it("answers natural personal queries, rechecks cross-Space progress, and never duplicates a receipt", async () => {
+    const f = await setupBridge(false);
+    await db.pool.query(`INSERT INTO spaces (id,name,type,created_by_user_id,member_copy_out_enabled,created_at,updated_at)
+        VALUES ('wechat-second-space','Second space','team','user-1',true,now(),now());
+      INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at)
+        VALUES ('wechat-second-member','wechat-second-space','user-1','owner','active',now(),now());
+      INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+        VALUES ('wechat-second-project','wechat-second-space','user-1','Other Project','active',now(),now());`);
+    const other = { spaceId: "wechat-second-space", userId: f.owner.userId };
+    await new PgTaskRepository(db.pool).createTask(other, {
+      title: "Private task text", project_id: "wechat-second-project", visibility: "space_shared",
+    });
+    const send = async (id: number, content: string, beforeDelivery?: () => Promise<unknown>) => {
+      await f.setUpdates(`natural-${id}`, [inbound(id, content), inbound(id, content)]);
+      await f.bridge.receiveDue();
+      await beforeDelivery?.();
+      await f.bridge.deliverPending();
+      return JSON.stringify(f.sends.at(-1)?.msg);
+    };
+    expect(await send(21, "我有什么项目？")).toMatch(/Other Project.*Room Project|Room Project.*Other Project/);
+    expect(await send(22, "我可以进入哪些对话？")).toMatch(/1\. .*First conversation.*2\. .*Other conversation/);
+    expect(await send(23, "Other Project 进度如何？")).toContain("收件箱 1");
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).not.toContain("Private task text");
+    const projectChoices = await send(27, "Project 的任务进度怎么样？");
+    const projectMenu = (JSON.parse(projectChoices) as { item_list: Array<{ text_item: { text: string } }> }).item_list[0]!.text_item.text;
+    expect(projectMenu).toMatch(/^\d+\. .*Room Project$/m);
+    const otherProjectChoice = projectMenu.match(/^(\d+)\. .*Other Project$/m)?.[1];
+    expect(otherProjectChoice).toBeDefined();
+    expect(await send(28, otherProjectChoice!)).toContain("Other Project：收件箱 1");
+    expect(await send(29, "Other Project 还有哪些任务没做完？")).toContain("Private task text");
+    expect(await send(30, "Other Project 进度如何？", () =>
+      new PgTaskRepository(db.pool).createTask(other, {
+        title: "New task", project_id: "wechat-second-project", visibility: "space_shared",
+      }))).toContain("收件箱 2");
+    const progress = await send(24, "Other Project 的任务进度怎么样？", () =>
+      db.pool.query("UPDATE spaces SET member_copy_out_enabled=false WHERE id='wechat-second-space'"));
+    expect(progress).toContain("Other Project：收件箱 2");
+    expect(await send(31, "我有哪些空间？")).toContain("Second space");
+    const scoped = await send(32, "Second space 空间里有哪些项目？");
+    expect(scoped).toContain("Other Project");
+    expect(scoped).not.toContain("Room Project");
+    const removed = await send(33, "列出空间", () => db.pool.query(
+      "DELETE FROM space_memberships WHERE id='wechat-second-member'",
+    ));
+    expect(removed).toContain("已变化");
+    expect(removed).not.toContain("Second space");
+    expect(await send(34, "Second space 空间里有哪些项目？")).toContain("没有找到可在微信查看的空间，请回 Rainver 查看");
+    expect(await send(25, "请在 Other Project 里创建一个任务：整理笔记")).toContain("没有找到目标项目中可用且已授权的对话");
+    expect((await db.pool.query("SELECT count(*)::int AS total FROM tasks")).rows[0]?.total).toBe(2);
+    expect(await send(26, "我想进入 Other conversation")).toContain("已切换到");
+    expect((await db.pool.query("SELECT room_session_id FROM personal_notification_connectors WHERE user_id=$1", [f.owner.userId])).rows[0])
+      .toEqual({ room_session_id: f.other.id });
+    expect((await db.pool.query("SELECT count(*)::int AS total FROM wechat_room_inputs")).rows[0]?.total).toBe(14);
+  });
+
+  it("forwards a confirmed personal task request once, atomically, without changing the route", async () => {
+    const f = await setupBridge(false);
+    const original = "  请在 Room Project 里创建一个任务：整理笔记\n保留这行原文。  ";
+    async function receive(id: number, text: string) {
+      await f.setUpdates(`task-forward-${id}`, [inbound(id, text), inbound(id, text)]);
+      await f.bridge.receive(f.owner.userId);
+    }
+    await receive(1, original);
+    const pending = (await db.pool.query("SELECT room_choices FROM personal_notification_connectors")).rows[0]!.room_choices;
+    expect(pending).toMatchObject({ expiresAt: null, task: { textRef: expect.any(String) } });
+    expect(JSON.stringify(pending)).not.toContain("整理笔记");
+    await receive(2, "1");
+    await f.bridge.deliverPending();
+    expect(await f.readQueue()).toEqual([]);
+
+    await receive(3, original);
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("确认发送你的原文");
+    await db.pool.query("UPDATE room_user_members SET status='removed' WHERE room_id=$1 AND user_id=$2", [f.room.id, f.owner.userId]);
+    await receive(4, "1");
+    expect(await f.readQueue()).toEqual([]);
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("已不可用");
+    await db.pool.query("UPDATE room_user_members SET status='active' WHERE room_id=$1 AND user_id=$2", [f.room.id, f.owner.userId]);
+
+    await receive(5, original);
+    await f.bridge.deliverPending();
+    await f.connector.disconnect(f.owner.userId);
+    await f.setUpdates("replacement-activation", [{ ...inbound(100, "Activation only"), message_id: undefined }]);
+    await f.bind();
+    await receive(6, "1");
+    await f.bridge.deliverPending();
+    expect(await f.readQueue()).toEqual([]);
+
+    await receive(10, original);
+    await f.bridge.deliverPending();
+    await db.pool.query(`UPDATE personal_notification_connectors
+      SET room_choices=jsonb_set(room_choices,'{expiresAt}','1'::jsonb)`);
+    await receive(11, "1");
+    await f.bridge.deliverPending();
+    expect(await f.readQueue()).toEqual([]);
+
+    await receive(7, original);
+    await f.bridge.deliverPending();
+    const rejectReleaseJob = vi.spyOn(PgJobQueueRepository.prototype, "enqueue").mockRejectedValueOnce(new Error("queue failure"));
+    try {
+      await expect(receive(8, "1")).rejects.toThrow("queue failure");
+      expect(await f.readQueue()).toEqual([]);
+      expect((await db.pool.query("SELECT id FROM wechat_room_inputs WHERE vendor_message_id='8'")).rowCount).toBe(0);
+    } finally {
+      rejectReleaseJob.mockRestore();
+    }
+    await receive(8, "1");
+    await receive(8, "1");
+    await receive(9, "1");
+    expect(await f.readQueue()).toEqual([{ content: original, session_id: f.first.id, status: "queued" }]);
+    expect((await db.pool.query("SELECT room_session_id,room_choices FROM personal_notification_connectors")).rows)
+      .toEqual([{ room_session_id: null, room_choices: null }]);
+    expect(await f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).toBe("released");
+    const roomRun = await f.runFor(f.first.id, original);
+    await f.finish(roomRun, "已收到，正在核对任务内容。");
+    await f.bridge.deliverPending();
+    expect(f.sends.filter(send => send.msg.context_token === "context-8").map(send => send.msg.item_list))
+      .toEqual([[{ type: 1, text_item: { text: expect.stringContaining("已收到，正在核对任务内容") } }]]);
+    expect((await db.pool.query("SELECT id FROM tasks")).rowCount).toBe(0);
+  });
+
+  it("forwards ordinary Room text verbatim and consumes offers on the next message", async () => {
+    const f = await setupBridge();
+    const ordinary = ["进入下一步", "切到方案B", "  switch to Python 3.12  ", "查找资料：这个项目的证据"];
+    await f.setUpdates("room-work", ordinary.map((value, index) => inbound(index + 1, value)));
+    await f.bridge.receiveDue();
+    await f.setUpdates("partial-target", [inbound(5, "open conversation Other")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("确认切换对话");
+    await f.setUpdates("ordinary-after-list", [inbound(6, "继续分析"), inbound(7, "1")]);
+    await f.bridge.receiveDue();
+    await db.pool.query("UPDATE personal_notification_connectors SET room_choices=$1::jsonb", [JSON.stringify([f.other.id])]);
+    await f.setUpdates("legacy-offer", [inbound(8, "1")]);
+    await f.bridge.receiveDue();
+    await f.setUpdates("unseen-offer", [inbound(9, "list conversations"), inbound(10, "1")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    expect(await f.readQueue()).toEqual([...ordinary, "继续分析", "1", "1", "1"].map(content =>
+      ({ content, session_id: f.first.id, status: "queued" })));
+    expect((await db.pool.query("SELECT room_session_id,room_choices FROM personal_notification_connectors")).rows)
+      .toEqual([{ room_session_id: f.first.id, room_choices: null }]);
+  });
+
+  it("atomically receives consecutive private texts and forwards only their own finalized Room replies", async () => {
+    const f = await setupBridge();
+    const batch = [
+      inbound(1, "First WeChat input"),
+      inbound(2, "Second WeChat input"),
+      inbound(3, "Group text", { group_id: "group" }),
+      inbound(4, "Another sender", { from_user_id: "stranger" }),
+      inbound(5, "Unfinished", { message_state: 1 }),
+      { ...inbound(100, "Activation only"), message_id: undefined },
+    ];
+    await f.setUpdates("new-cursor", batch);
+    // Fault after the first row has been enqueued. Queue, dedupe, context and cursor all roll back.
+    await db.pool.query(`CREATE FUNCTION fail_wechat_test_input() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.vendor_message_id='2' THEN RAISE EXCEPTION 'test receive failure'; END IF; RETURN NEW; END $$;
+      CREATE TRIGGER fail_wechat_test_input BEFORE INSERT ON wechat_room_inputs
+        FOR EACH ROW EXECUTE FUNCTION fail_wechat_test_input()`);
+    try {
+      await expect(f.bridge.receiveDue()).rejects.toThrow("WeChat receive failed");
+      expect(await f.readQueue()).toEqual([]);
+      expect((await db.pool.query("SELECT count(*)::int AS count FROM wechat_room_inputs WHERE status='pending'")).rows).toEqual([{ count: 0 }]);
+    } finally {
+      await db.pool.query("DROP TRIGGER fail_wechat_test_input ON wechat_room_inputs; DROP FUNCTION fail_wechat_test_input()");
+    }
+
+    let entered!: () => void;
+    let resume!: () => void;
+    const enteredPoll = new Promise<void>(resolve => { entered = resolve; });
+    const resumePoll = new Promise<void>(resolve => { resume = resolve; });
+    await f.setUpdates("new-cursor", batch, async () => { entered(); await resumePoll; });
+    const background = f.bridge.receiveDue();
+    try {
+      await enteredPoll;
+      await f.bridge.receive(f.owner.userId);
+      expect(f.requests).toEqual(["", "activation-cursor", "activation-cursor"]);
+    } finally {
+      resume();
+      await background;
+    }
+    await f.setUpdates("duplicate-cursor", batch);
+    await f.bridge.receiveDue();
+    expect(f.requests.at(-1)).toBe("new-cursor");
+    expect(await f.readQueue()).toEqual([
+      { content: "First WeChat input", session_id: f.first.id, status: "queued" },
+      { content: "Second WeChat input", session_id: f.first.id, status: "queued" },
+    ]);
+
+    const browserTurn = await service!.sendMessage(f.owner, f.room.id, f.other.id, { content: "Browser input" });
+    await f.finish(browserTurn.run_ids[0]!, "Never export this");
+    await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+    const firstRun = await f.runFor(f.first.id, "First WeChat input");
+    await f.finish(firstRun, "First saved answer");
+    const secondRun = await f.runFor(f.first.id, "Second WeChat input");
+    await f.finish(secondRun, "Second saved answer");
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+
+    const manager = (await new PgRunRepository(db.pool).getRun(f.owner.spaceId, firstRun))!.agent_name;
+    expect(f.sends.map(send => send.msg)).toEqual([
+      expect.objectContaining({ client_id: expect.stringContaining("rainver-activation-") }),
+      expect.objectContaining({ to_user_id: "bound-wechat", context_token: "context-1",
+        item_list: [{ type: 1, text_item: { text: `${manager} · First conversation\n\nFirst saved answer` } }] }),
+      expect.objectContaining({ to_user_id: "bound-wechat", context_token: "context-2",
+        item_list: [{ type: 1, text_item: { text: `${manager} · First conversation\n\nSecond saved answer` } }] }),
+    ]);
+    expect(f.sends.every(send => send.token === "Bearer bot-1")).toBe(true);
+
+    await seedWechatLookupHome(f.owner.userId);
+    await db.pool.query("UPDATE spaces SET type='team' WHERE id=$1", [f.owner.spaceId]);
+    await f.setUpdates("back-home", [inbound(11, "/home"), inbound(12, "/history First conversation")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain(WECHAT_LOOKUP_CONFIRMATION);
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).not.toContain("Second saved answer");
+    await f.setUpdates("confirm-history", [inbound(13, WECHAT_LOOKUP_CONFIRMATION)]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("Second saved answer");
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain(`?conversation=${f.first.id}`);
+
+    await db.pool.query("UPDATE runs SET context_taint_json=NULL WHERE id=$1", [secondRun]);
+    await f.setUpdates("unproven-history", [inbound(14, "read chat history: First conversation"), inbound(15, "read chat history: Other conversation")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    const unproven = JSON.stringify(f.sends.filter(send => ["context-14", "context-15"].includes(String(send.msg.context_token))));
+    expect(unproven.match(/wechatResult/g)).toHaveLength(2);
+    expect(unproven).not.toMatch(/Second saved answer|Never export this|First conversation|Other conversation/);
+  });
+
+  it.each(["succeeded", "degraded"] as const)("waits for delayed %s chat completion and forwards the later reply", async runStatus => {
+    const f = await setupBridge();
+    await f.setUpdates("two-inputs", [inbound(1, "Earlier input"), inbound(2, "Later input")]);
+    await f.bridge.receiveDue();
+    await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+    const earlierRun = await f.runFor(f.first.id, "Earlier input");
+    await f.completeRun(earlierRun, "Earlier answer", runStatus);
+    await db.pool.query("UPDATE runs SET ended_at=now()-interval '1 minute' WHERE id=$1", [earlierRun]);
+
+    await f.bridge.deliverPending();
+    expect(f.sends).toHaveLength(1);
+    expect((await db.pool.query(
+      "SELECT status,reply_context_ref FROM wechat_room_inputs WHERE vendor_message_id='1'",
+    )).rows).toEqual([{ status: "pending", reply_context_ref: expect.any(String) }]);
+
+    await f.finalizeReply(earlierRun);
+    expect((await db.pool.query(
+      "SELECT status FROM run_events WHERE run_id=$1 AND event_type='chat_completed'", [earlierRun],
+    )).rows).toEqual([{ status: "succeeded" }]);
+    await f.finish(await f.runFor(f.first.id, "Later input"), "Later answer");
+    await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id='1'");
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+
+    expect(f.sends.slice(1).map(send => send.msg)).toEqual([
+      expect.objectContaining({ context_token: "context-1",
+        item_list: [{ type: 1, text_item: { text: expect.stringMatching(/\n\nEarlier answer$/) } }] }),
+      expect.objectContaining({ context_token: "context-2",
+        item_list: [{ type: 1, text_item: { text: expect.stringMatching(/\n\nLater answer$/) } }] }),
+    ]);
+    expect((await db.pool.query(`SELECT vendor_message_id,status,reply_context_ref FROM wechat_room_inputs
+      WHERE vendor_message_id IN ('1','2') ORDER BY vendor_message_id`)).rows).toEqual([
+      { vendor_message_id: "1", status: "accepted", reply_context_ref: null },
+      { vendor_message_id: "2", status: "accepted", reply_context_ref: null },
+    ]);
+  });
+
+  for (const runStatus of ["failed", "cancelled", "orphaned", "waiting_for_review", "queued"] as const) {
+    it(`continues WeChat replies after an earlier ${runStatus} turn without chat completion`, async () => {
+      const f = await setupBridge();
+      await f.setUpdates("two-inputs", [inbound(1, "Earlier input"), inbound(2, "Later input")]);
+      await f.bridge.receiveDue();
+      let earlierRun: string | undefined;
+      if (runStatus === "queued") {
+        await f.bridge.deliverPending();
+        expect(f.sends).toHaveLength(1);
+        await db.pool.query(`UPDATE wechat_room_inputs SET created_at=now()-interval '16 minutes',next_check_at=now()
+          WHERE vendor_message_id='1'`);
+      } else {
+        await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+        earlierRun = await f.runFor(f.first.id, "Earlier input");
+        await dispatchQueuedRoomRuns([earlierRun]);
+        await db.pool.query("UPDATE runs SET status=$2, ended_at=now() WHERE id=$1", [earlierRun, runStatus]);
+        if (runStatus !== "waiting_for_review") await releaseConversationTurn(earlierRun);
+      }
+
+      await f.bridge.deliverPending();
+      const failed = runStatus === "failed" || runStatus === "cancelled" || runStatus === "orphaned";
+      if (runStatus === "queued") expect((await f.readQueue())[0]?.status).toBe("withdrawn");
+      if (earlierRun && runStatus === "waiting_for_review") {
+        expect((await db.pool.query("SELECT status FROM wechat_room_inputs WHERE vendor_message_id='1'")).rows)
+          .toEqual([{ status: "skipped" }]);
+        // The Room still owns its review gate. Finish the resumed turn so it
+        // can release the later input, and ensure the retired reply stays skipped.
+        await f.finish(earlierRun, "Review finished in the Room");
+      } else {
+        await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+      }
+      await f.finish(await f.runFor(f.first.id, "Later input"), "Later answer");
+      // Exercise the next delivery poll without waiting out a previous poll's backoff.
+      await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id='2' AND status='pending'");
+      await f.bridge.deliverPending();
+      expect(f.sends).toHaveLength(failed ? 3 : 2);
+      if (failed) expect(JSON.stringify(f.sends[1]!.msg)).toContain("微信对话暂时无法回复");
+      expect(f.sends.at(-1)?.msg.context_token).toBe("context-2");
+      expect((await db.pool.query(`SELECT vendor_message_id,status,reply_context_ref FROM wechat_room_inputs
+        WHERE vendor_message_id IN ('1','2') ORDER BY vendor_message_id`)).rows).toEqual([
+        { vendor_message_id: "1", status: failed ? "accepted" : "skipped", reply_context_ref: null },
+        { vendor_message_id: "2", status: "accepted", reply_context_ref: null },
+      ]);
+    });
+  }
+
+  it("links to a long Room reply saved in Rainver", async () => {
+    const f = await setupBridge();
+    const answer = "中文🙂".repeat(401);
+    await f.setUpdates("long-reply", [inbound(1, "Long reply")]);
+    await f.bridge.receiveDue();
+    await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+    await f.finish(await f.runFor(f.first.id, "Long reply"), answer);
+    await f.bridge.deliverPending();
+    const parts = f.sends.filter(send => send.msg.context_token === "context-1")
+      .map(send => (send.msg.item_list as Array<{ text_item: { text: string } }>)[0]!.text_item.text);
+    expect(parts).toHaveLength(1);
+    expect(parts[0]).toContain("请在 Rainver 查看完整回复。");
+    expect(parts[0]).toContain(`/spaces/${f.owner.spaceId}/rooms/${f.room.id}?conversation=${f.first.id}`);
+    expect(parts[0]).not.toContain("中文🙂");
+  });
+
+  it("does not replay a Room link after losing the send response", async () => {
+    const f = await setupBridge();
+    await f.setUpdates("partial-reply", [inbound(1, "Long answer")]);
+    await f.bridge.receiveDue();
+    await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+    await f.finish(await f.runFor(f.first.id, "Long answer"), "中文🙂".repeat(750));
+    f.disconnectOnSend(1);
+
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+
+    const parts = f.sends.filter(send => send.msg.context_token === "context-1");
+    expect(parts).toHaveLength(1);
+    expect((await db.pool.query(
+      "SELECT status,reply_context_ref FROM wechat_room_inputs WHERE vendor_message_id='1'",
+    )).rows).toEqual([{ status: "failed", reply_context_ref: null }]);
+  });
+
+  it("claims a bounded WeChat reply once and continues after iLink rejects it", async () => {
+    const f = await setupBridge();
+    await f.setUpdates("reply-inputs", [inbound(1, "Long answer input"), inbound(2, "Second input")]);
+    await f.bridge.receiveDue();
+    await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+    await f.finish(await f.runFor(f.first.id, "Long answer input"), "中文🙂".repeat(750));
+    await f.finish(await f.runFor(f.first.id, "Second input"), "Short answer");
+    await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id IN ('1','2') AND status='pending'");
+    f.rejectNextSend();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    expect(f.sends).toHaveLength(3);
+    const longText = (f.sends[1]!.msg.item_list as Array<{ text_item: { text: string } }>)[0]!.text_item.text;
+    expect(Buffer.byteLength(longText)).toBeLessThanOrEqual(2_000);
+    expect(longText).toContain("请在 Rainver 查看完整回复。");
+    expect(longText).not.toContain("�");
+    expect(f.sends[2]!.msg.context_token).toBe("context-2");
+    expect((await db.pool.query(`SELECT status,reply_context_ref FROM wechat_room_inputs
+      WHERE vendor_message_id IN ('1','2') ORDER BY vendor_message_id`)).rows).toEqual([
+      { status: "failed", reply_context_ref: null },
+      { status: "accepted", reply_context_ref: null },
+    ]);
+  });
+
+  it("forwards a named Project request verbatim only after confirmation", async () => {
+    const f = await setupBridge(false);
+    const original = "  交给项目Room Project：请整理本周讨论的结论。  ";
+    await f.setUpdates("project-request", [inbound(1, original)]);
+    await f.bridge.receive(f.owner.userId);
+    expect(await f.readQueue()).toEqual([]);
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("确认发送你的原文");
+
+    await f.setUpdates("project-confirmation", [inbound(2, "1"), inbound(2, "1")]);
+    await f.bridge.receive(f.owner.userId);
+    expect(await f.readQueue()).toEqual([{ content: original, session_id: f.first.id, status: "queued" }]);
+  });
+
+  it("drops a project message when access is lost during the poll", async () => {
+    const f = await setupBridge();
+    await f.setUpdates("revoked-in-flight", [inbound(1, "In-flight batch")], async () => {
+      await db.pool.query("DELETE FROM room_user_members WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+    });
+    await f.bridge.receiveDue();
+    expect(await f.readQueue()).toEqual([]);
+    expect((await db.pool.query("SELECT room_session_id FROM personal_notification_connectors")).rows[0])
+      .toEqual({ room_session_id: null });
+    await f.bridge.deliverPending();
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("该对话已无法在微信继续");
+  });
+
+  it("delivers a persisted Room baseline and withholds restricted or unproven taint", async () => {
+    const f = await setupBridge();
+    const kernel = new ProjectKernelService(db.pool);
+    const projectId = "project-1";
+    const goal = "Coordinate the release schedule";
+    async function publishBrief(sourceRefs: Record<string, unknown>[] = []) {
+      const draft = await kernel.createBriefVersion(f.owner, projectId, { goal, source_refs: sourceRefs });
+      await kernel.submitBriefForReview(f.owner, projectId, String(draft.id));
+      await kernel.publishBrief(f.owner, projectId, String(draft.id));
+    }
+    await publishBrief();
+    const cases = ["baseline", "mismatched_prompt", "plugin", "missing", "legacy", "malformed", "mismatched_brief", "restricted"] as const;
+    for (const [index, source] of cases.entries()) {
+      const conversation = source === "restricted" ? f.other : f.first;
+      if (source === "mismatched_brief") {
+        // This conversation's Setup still pins the previous published Brief.
+        await publishBrief();
+      }
+      if (source === "restricted") {
+        await publishBrief([{ type: "source_item", id: "restricted-reference" }]);
+        await db.pool.query("UPDATE personal_notification_connectors SET room_session_id=$1,room_route_revision=$1", [conversation.id]);
+      }
+      const text = `Input with ${source} provenance`;
+      await f.setUpdates(`cursor-${source}`, [inbound(index + 1, text)]);
+      await f.bridge.receiveDue();
+      await expect(f.discussions.releaseQueued(f.owner.spaceId, conversation.id)).resolves.toBe("released");
+      const runId = await f.runFor(conversation.id, text);
+      if (source === "mismatched_prompt") {
+        await db.pool.query("UPDATE runs SET prompt=prompt || E'\\nUnproven additional text' WHERE id=$1", [runId]);
+      }
+      const delivery = await f.prepareDelivery(runId);
+      if (source === "baseline") {
+        const deliveredText = delivery.message_blocks.map((block) => block.content).join("\n");
+        expect(deliveredText).toContain(goal);
+        expect(deliveredText).toContain("A formal Project goal/core problem is already defined");
+        expect(deliveredText).toContain("[Room execution rules]");
+        const agent = (await db.pool.query<{system_prompt: string}>(
+          `SELECT version.system_prompt FROM runs run
+           JOIN agents agent ON agent.id=run.agent_id AND agent.agent_kind='system_assistant'
+           JOIN agent_versions version ON version.id=run.agent_version_id WHERE run.id=$1`, [runId],
+        )).rows[0]!;
+        expect(agent.system_prompt.trim()).not.toBe("");
+        expect(deliveredText).toContain(agent.system_prompt.trim());
+      }
+      const proof = (await db.pool.query<{ baseline: boolean }>(
+        "SELECT (context_taint_json->>'room_reply_baseline_only')::boolean AS baseline FROM runs WHERE id=$1", [runId],
+      )).rows[0]?.baseline;
+      expect(proof).toBe(!["mismatched_prompt", "mismatched_brief", "restricted"].includes(source));
+      if (source === "restricted") {
+        expect(delivery.message_blocks.map((block) => block.content).join("\n")).toContain("restricted-reference");
+      }
+      await f.finish(runId, `Answer with ${source} provenance`);
+      if (source === "plugin") {
+        const taintInput = {
+          runId, spaceId: f.owner.spaceId, instructingUserId: f.owner.userId, runVisibility: "selected_users" as const,
+        };
+        await persistRunContextTaint(db.pool, {
+          ...taintInput, items: [], pluginReads: [{ plugin_id: "test-plugin", data_class: "personal" }],
+        });
+      } else if (source === "missing") {
+        await db.pool.query("UPDATE runs SET context_taint_json=NULL, has_context_taint=false WHERE id=$1", [runId]);
+      } else if (source === "legacy") {
+        await db.pool.query("UPDATE runs SET context_taint_json=context_taint_json - 'room_reply_baseline_only' WHERE id=$1", [runId]);
+      } else if (source === "malformed") {
+        await db.pool.query("UPDATE runs SET context_taint_json=context_taint_json - 'personal_memory_grant_ids' WHERE id=$1", [runId]);
+      }
+      if (source !== "missing") {
+        expect(await new PgRunRepository(db.pool).getRun(f.owner.spaceId, runId)).toMatchObject({ has_context_taint: true });
+      }
+      await f.bridge.deliverPending();
+    }
+    const replies = f.sends.slice(1).map(send =>
+      (send.msg.item_list as Array<{ text_item: { text: string } }>)[0]!.text_item.text);
+    expect(replies).toHaveLength(cases.length);
+    expect(replies[0]).toMatch(/ · First conversation\n\nAnswer with baseline provenance$/);
+    expect(replies.slice(1)).toEqual(cases.slice(1).map(() => "Rainver\n\n请在 Rainver 查看回复。"));
+    expect((await db.pool.query("SELECT status FROM wechat_room_inputs WHERE vendor_message_id IN ('1','2','3','4','5','6','7','8') ORDER BY vendor_message_id")).rows)
+      .toEqual(cases.map(() => ({ status: "accepted" })));
+  });
+
+  it("keeps late replies bound to their source and suppresses them after access or binding revocation", async () => {
+    const f = await setupBridge();
+    async function finishInput(id: number) {
+      const text = `WeChat input ${id}`;
+      await f.setUpdates(`cursor-${id}`, [inbound(id, text)]);
+      await f.bridge.receiveDue();
+      await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+      await f.finish(await f.runFor(f.first.id, text), `Answer ${id}`);
+    }
+    await finishInput(1);
+    await f.setUpdates("home", [inbound(10, "/home")]);
+    await f.bridge.receiveDue();
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+    expect(f.sends.some(send => send.msg.context_token === "context-1" && JSON.stringify(send.msg).includes("Answer 1"))).toBe(true);
+
+    await db.pool.query("UPDATE personal_notification_connectors SET room_session_id=$1,room_route_revision=$1", [f.first.id]);
+    await finishInput(2);
+    await db.pool.query("UPDATE spaces SET member_copy_out_enabled=false WHERE id=$1", [f.owner.spaceId]);
+    await f.bridge.deliverPending();
+    expect(f.sends.filter(send => send.msg.context_token === "context-2").map(send => JSON.stringify(send.msg)))
+      .toEqual([expect.stringContaining("Answer 2")]);
+
+    await finishInput(3);
+    await f.connector.disconnect(f.owner.userId);
+    await f.setUpdates("new-activation", [{ ...inbound(200, "Replacement activation"), message_id: undefined }]);
+    await f.bind();
+    await f.bridge.deliverPending();
+    expect(f.sends.some(send => send.msg.context_token === "context-3")).toBe(false);
+  });
+});
 
 function recordOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -1750,6 +3157,19 @@ describe("Room workflow (real Postgres)", () => {
       [randomUUID()],
     );
 
+    registerAutomationsProjectIntegration();
+    const alerts = new OperationalAlertService(db.pool);
+    const notices = [
+      {kind: "automation_fire_failed", title: "Shared automation failure", userId: null},
+      {kind: "gmail_monitor_matches", title: "Private Gmail matches", userId: owner.userId},
+      {kind: "phd_opportunity_update", title: "Private PhD opportunity update", userId: owner.userId},
+      {kind: "phd_application_reminder", title: "Private PhD application reminder", userId: owner.userId},
+    ] as const;
+    for (const notice of notices) {
+      await alerts.emit({...notice, projectId: "project-1", spaceId: owner.spaceId,
+        dedupeKey: randomUUID(), message: `${notice.title} details`});
+    }
+
     const sent = await service.sendMessage(owner, created.room.id, conversation.id, {
       content: "What should I do next?",
       backends: [{
@@ -1771,6 +3191,8 @@ describe("Room workflow (real Postgres)", () => {
     // Do not invent a per-Mode projection.
     expect(prompt).toContain("Items needing attention for internal reasoning:");
     expect(prompt).toContain("- Approve the screening batch");
+    expect(prompt).toContain("Shared automation failure details");
+    for (const notice of notices.slice(1)) expect(prompt).not.toContain(notice.title);
     expect(prompt).not.toContain("Possible next actions");
     expect(prompt).toContain("[Room execution rules]");
     expect(prompt).toContain("invoke inquiry.create_thread once for each");
@@ -2114,6 +3536,27 @@ describe("Room workflow (real Postgres)", () => {
     expect(run?.agent_id).toBe("agent-1");
     const messages = await new PgSessionRepository(db.pool).listRoomMessages(owner.spaceId, owner.userId, created.room.id, conversation.id, 50, 0);
     expect(messages?.find(message => message.role === "user")?.input_parts).toEqual([skill]);
+  });
+
+  it.for(["succeeded", "degraded"] as const)("never re-executes a %s Room Run, also when its reply could not be published", async (status, ctx) => {
+    if (!db.available || !service) return ctx.skip();
+    const owner = { spaceId: "space-1", userId: "user-1" };
+    const created = await service.createRoom(owner, { project_id: "project-1", title: `Completed ${status}` });
+    const conversation = await seedConversation(owner, created.room.id, "Completed turn");
+    const sent = await service.sendMessage(owner, created.room.id, conversation.id, {
+      content: "Carry this out once.", recipient_segments: [{ recipient_agent_ids: ["agent-1"], content: "Carry this out once." }],
+      backends: [{ agent_id: "agent-1", runtime_profile_id: "runtime-cli" }],
+    });
+    const runId = sent.run_ids[0]!;
+    await dispatchQueuedRoomRuns([runId]);
+    await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1", [runId, status]);
+    await db.pool.query("UPDATE host_threads SET dispatch_lock_id=NULL WHERE session_id=$1", [conversation.id]);
+    // The reply could not be published: the turn reads failed, but the Run already carried its instruction out.
+    await db.pool.query("INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,created_at) VALUES($1,'space-1',$2,1000,'chat_completed','failed',now())", [randomUUID(), runId]);
+    const before = (await db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM runs WHERE session_id=$1", [conversation.id])).rows[0]!.n;
+    await expect(service.retryMessage(owner, created.room.id, conversation.id, { run_id: runId }))
+      .rejects.toMatchObject({ statusCode: 409, message: COMPLETED_TURN_NOT_RETRIED });
+    expect((await db.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM runs WHERE session_id=$1", [conversation.id])).rows[0]!.n).toBe(before);
   });
 
   /** A retry re-runs the persisted message, and the retried Run hydrates that
@@ -3017,6 +4460,55 @@ describe("Room workflow (real Postgres)", () => {
       await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [child]);
       await expect(service.listMessages(owner, created.room.id, conversation.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [parent] });
+    });
+
+    it("sends an idle Room message without waiting for live-input audience locks", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Idle Room send");
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const runtime = await operationRuntime(config);
+      const holder = await db.pool.connect();
+      let sending: ReturnType<typeof runtime.execute> | undefined;
+      let settled = false;
+      try {
+        await holder.query("BEGIN");
+        await lockProjectAudienceForChange(holder, owner.spaceId, created.room.project_id);
+        const pid = (await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+        sending = runtime.execute("room.message.send", {
+          room_id: created.room.id, session_id: conversation.id, queue: true, live_target: "auto", content: "Send to the idle Room.",
+        }, sessionActor(owner), randomUUID(), randomUUID());
+        void sending.then(() => { settled = true; }, () => { settled = true; });
+        await waitForBlockedBy(db.pool, pid, { settled: () => settled });
+        expect(settled, "the ordinary send must commit before the Project audience lock is released").toBe(true);
+        const receipt = await sending;
+        expect(receipt.http_status, JSON.stringify(receipt.body)).toBe(201);
+        expect(receipt.body).toMatchObject({ data: { status: "sent", run_ids: [expect.any(String)] } });
+      } finally {
+        await holder.query("ROLLBACK").finally(() => holder.release());
+        await sending;
+      }
+    });
+
+    it("returns the committed Room send while the runtime is still accepting live input", async () => {
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+      const definitions = new Map(SYSTEM_ACTION_REGISTRY.map(definition => [definition.id, definition]));
+      const send = roomOperationRegistrations(definitions, config).find(item => item.definition.id === "room.message.send")!;
+      const actor = sessionActor({ spaceId: "space-1", userId: "user-1" });
+      const receipt = { status: "live_input", delivery_state: "pending", run_id: randomUUID(), binding_id: randomUUID(), message_id: randomUUID() };
+      let release!: () => void;
+      const sending = new Promise<"injected">(resolve => { release = () => resolve("injected"); });
+      const delivery = vi.spyOn(liveInputDelivery, "deliverRunLiveInput").mockReturnValue(sending);
+      let returned = false;
+      const notification = send.afterCommit!(receipt, actor).then(() => { returned = true; });
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(delivery).toHaveBeenCalledOnce();
+        expect(returned).toBe(true);
+      } finally {
+        release();
+        await notification;
+        delivery.mockRestore();
+      }
     });
 
     it("adds an ordinary send to the one active Run its route reaches, asks among several and otherwise sends as before", async (ctx) => {
@@ -4145,6 +5637,37 @@ describe("Room workflow (real Postgres)", () => {
       ]);
     });
 
+    it.for(["succeeded", "degraded"] as const)("never re-dispatches a multi-segment turn one recipient %s", async (status, ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist(`Mixed ${status}`);
+      const sent = await service.sendMessage(owner, created.room.id, conversation.id, {
+        content: "Two tasks.",
+        recipient_segments: [
+          { recipient_agent_ids: ["agent-1"], content: "Plan the release." },
+          { recipient_agent_ids: ["agent-2"], content: "Check the numbers." },
+        ],
+      });
+      expect(sent.run_ids).toHaveLength(2);
+      // The first recipient carried its instruction out; the second failed.
+      const [completedRunId, failedRunId] = sent.run_ids as [string, string];
+      await dispatchQueuedRoomRuns([completedRunId]);
+      await db.pool.query(`UPDATE runs SET status = $2, ended_at = now() WHERE id = $1`, [completedRunId, status]);
+      await db.pool.query(`UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1`, [failedRunId]);
+      await db.pool.query(
+        `UPDATE host_threads SET dispatch_lock_id = NULL, updated_at = now() WHERE space_id = 'space-1' AND session_id = $1`,
+        [conversation.id],
+      );
+      const count = async () => (await db.pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM runs WHERE session_id = $1`, [conversation.id])).rows[0]!.n;
+      const before = await count();
+
+      // The failed recipient's Retry would dispatch the whole turn again, the completed recipient included.
+      await expect(service.retryMessage(owner, created.room.id, conversation.id, { run_id: failedRunId }))
+        .rejects.toMatchObject({ statusCode: 409, message: ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED });
+      await expect(service.retryMessage(owner, created.room.id, conversation.id, { run_id: completedRunId }))
+        .rejects.toMatchObject({ statusCode: 409, message: COMPLETED_TURN_NOT_RETRIED });
+      expect(await count()).toBe(before);
+    });
+
     it("turns an Agent's @ into a bounded emergent discussion that the Manager closes", async (ctx) => {
       if (!db.available || !service) return ctx.skip();
       const { owner, created, conversation, manager } = await roomWithSpecialist("Emergent");
@@ -4937,7 +6460,7 @@ describe("Room workflow (real Postgres)", () => {
         parent_run_id: sent.run_ids[0]!, root_run_id: group.root_run_id!, requesting_agent_id: "agent-1",
         target_agent_id: target, manager_user_id: "user-1", instruction: "Review the next item." });
       const reminders = async () => (await db.pool.query(`SELECT role,metadata_json,content FROM messages WHERE session_id=$1
-        AND metadata_json->>'execution_event'='delegation_reminder' ORDER BY created_at,id`, [conversation.id])).rows;
+        AND metadata_json->>'execution_event'='delegation_reminder' ORDER BY path_depth,id`, [conversation.id])).rows;
       // Past the old hard limit (40) the person's temporary delegation continues,
       // with one reminder per threshold and no soft-budget notice.
       for (let i = 1; i <= hard + 11; i += 1) {
@@ -5063,6 +6586,14 @@ describe("Room workflow (real Postgres)", () => {
         current = { id: completed.task_group_ids[0]!, root_run_id: completed.run_ids[0]! };
         if (result === 0) await publishBudgetTurn(current.root_run_id);
       }
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const jobRegistry = new JobHandlerRegistry();
+      registerRoomDelegationCompletionRetryHandler(jobRegistry, config);
+      const completionWorker = new JobWorker(new PgJobQueueRepository(db.pool), jobRegistry, "budget-completion", [ROOM_DELEGATION_COMPLETION_RETRY_JOB]);
+      const completionGroup = async (delegationId: string) => (await db.pool.query<{ id: string; root_run_id: string }>(`SELECT g.id,g.root_run_id FROM agent_run_groups g
+        JOIN messages m ON m.id=g.trigger_message_id AND m.space_id=g.space_id
+        WHERE g.budget_json->>'container_group_id'=$1 AND m.metadata_json->>'continuation_event_kind'='agent_delegation_result'
+          AND m.metadata_json->>'continuation_event_key'=$2`, [containerId, delegationId])).rows[0];
       for (let delegation = 0; delegation < 19; delegation += 1) {
         const child = await groupService.spawnChildRun(owner, { workspace_access: "write" as const, space_id: "space-1", group_id: current.id,
           parent_run_id: current.root_run_id, root_run_id: current.root_run_id, requesting_agent_id: "agent-1",
@@ -5070,10 +6601,17 @@ describe("Room workflow (real Postgres)", () => {
         expect(child.child_run_id).toBeTruthy();
         await publishBudgetTurn(current.root_run_id);
         await publishBudgetTurn(child.child_run_id!, true);
-        current = (await db.pool.query<{ id: string; root_run_id: string }>(`SELECT g.id,g.root_run_id FROM agent_run_groups g
-          JOIN messages m ON m.id=g.trigger_message_id AND m.space_id=g.space_id
-          WHERE g.budget_json->>'container_group_id'=$1 AND m.metadata_json->>'continuation_event_kind'='agent_delegation_result'
-          ORDER BY g.created_at DESC LIMIT 1`, [containerId])).rows[0]!;
+        let next = await completionGroup(child.delegation.id);
+        if (!next) {
+          // A busy Room defers its completion instead of consuming budget.
+          const retry = await db.pool.query<{ id: string }>(`UPDATE jobs SET scheduled_at=now() WHERE job_type=$1
+            AND status='pending' AND payload_json->>'delegation_id'=$2 RETURNING id`, [ROOM_DELEGATION_COMPLETION_RETRY_JOB, child.delegation.id]);
+          expect(retry.rows).toHaveLength(1);
+          expect(await completionWorker.processOne()).toMatchObject({ status: "completed", job_id: retry.rows[0]!.id });
+          next = await completionGroup(child.delegation.id);
+        }
+        expect(next).toBeDefined();
+        current = next!;
       }
       const before = (await new PgAgentGroupRepository(db.pool).getGroup("space-1", containerId))!.budget_json!;
       expect(before).toMatchObject({ hard_max_fanout: 20, container_turns_used: 40 });
@@ -5225,7 +6763,7 @@ describe("Room workflow (real Postgres)", () => {
       expect((await spawn("agent-2")).child_run_id).toBeTruthy();
     });
 
-    it.for(["done", "cancelled"])("declares a fresh task collaboration on a completion after the prior Task is %s", async (status, ctx) => {
+    it.for(["done", "cancelled"])("keeps a late handoff quiet after its Task is %s and starts new work on the next person turn", async (status, ctx) => {
       if (!db.available || !service || !groupService) return ctx.skip();
       const { owner, created, conversation } = await roomWithSpecialist("Renew collaboration");
       const tasks = new PgTaskRepository(db.pool);
@@ -5242,23 +6780,25 @@ describe("Room workflow (real Postgres)", () => {
       await publishBudgetTurn(input.parent_run_id);
       await db.pool.query("UPDATE tasks SET status=$2 WHERE id=$1", [firstTask.id, status]);
       await publishBudgetTurn(child.child_run_id!, true);
-      const continuation = (await db.pool.query<{ id: string; root_run_id: string }>(`SELECT g.id,g.root_run_id FROM agent_run_groups g
+      const continuations = (await db.pool.query(`SELECT g.id FROM agent_run_groups g
         JOIN messages m ON m.space_id=g.space_id AND m.id=g.trigger_message_id
         WHERE g.session_id=$1 AND m.metadata_json->>'continuation_event_kind'='agent_delegation_result'
-        ORDER BY g.created_at DESC LIMIT 1`, [conversation.id])).rows[0]!;
-      expect(continuation).toBeDefined();
-      const renewed = await groupService.spawnChildRun(owner, { ...input, group_id: continuation.id,
-        parent_run_id: continuation.root_run_id, root_run_id: continuation.root_run_id,
+        `, [conversation.id])).rows;
+      expect(continuations).toEqual([]);
+      const next = await service.sendMessage(owner, created.room.id, conversation.id, { content: "Start and review the next task." });
+      const nextGroupId = next.task_group_ids[0]!;
+      const nextRunId = next.run_ids[0]!;
+      const renewed = await groupService.spawnChildRun(owner, { ...input, group_id: nextGroupId,
+        parent_run_id: nextRunId, root_run_id: nextRunId,
         budget_json: { collaboration: { ...bounds, task_id: nextTask.id } } });
       expect(renewed.child_run_id).toBeTruthy();
       const stored = (await new PgAgentGroupRepository(db.pool).getGroup("space-1", group.id))!.budget_json!;
-      expect(stored.collaboration).toMatchObject({ task_id: nextTask.id, delegations_offset: 1, reminder_notified_through: 0 });
-      expect(stored.collaboration).not.toHaveProperty("max_delegations");
-      expect(stored.collaboration_history).toEqual([expect.objectContaining({ task_id: firstTask.id })]);
-      // The completion turn reaches its one declared participant at most once at a time.
-      const denied = await groupService.spawnChildRun(owner, { ...input, group_id: continuation.id,
-        parent_run_id: continuation.root_run_id, root_run_id: continuation.root_run_id });
-      expect(denied).toMatchObject({ child_run_id: null, delegation: { status: "policy_denied" } });
+      expect(stored.collaboration).toMatchObject({ task_id: firstTask.id });
+      const fresh = (await new PgAgentGroupRepository(db.pool).getGroup("space-1", nextGroupId))!.budget_json!;
+      expect(fresh.collaboration).toMatchObject({ task_id: nextTask.id, delegations_offset: 0, reminder_notified_through: 0 });
+      expect(fresh.collaboration).not.toHaveProperty("max_delegations");
+      await expect(groupService.spawnChildRun(owner, { ...input, group_id: nextGroupId,
+        parent_run_id: nextRunId, root_run_id: nextRunId })).rejects.toMatchObject({ statusCode: 409 });
     });
 
     it("keeps a prior Task's late completion outside the renewed Task's turn count", async (ctx) => {
@@ -5545,6 +7085,39 @@ describe("Room workflow (real Postgres)", () => {
       expect(later).toMatchObject({ cause: { run_id: c.group.root_run_id, within_budget: true }, delegation_budget: { max_fanout: 2, container_group_id: c.group.id } });
     });
 
+    it.for(["done", "cancelled"])("keeps late delegation results in history without a Room report when the Task is %s", async (status, ctx) => {
+      if (!db.available || !service || !groupService || !testRoot) return ctx.skip();
+      const c = await reminderCollaboration("Late delegation");
+      const child = await c.declare();
+      expect(child.child_run_id).toBeTruthy();
+      await publishBudgetTurn(c.input.parent_run_id);
+      await db.pool.query("UPDATE tasks SET status=$2 WHERE id=$1", [c.task.id, status]);
+      await publishBudgetTurn(child.child_run_id!, true);
+
+      const reports = async () => (await db.pool.query(
+        `SELECT id FROM messages WHERE session_id=$1
+         AND metadata_json->>'continuation_event_kind'='agent_delegation_result'`, [c.conversation.id])).rows;
+      expect(await reports()).toHaveLength(0);
+      expect((await db.pool.query(
+        `SELECT status, result_summary FROM run_delegations WHERE id=$1`, [child.delegation.id])).rows)
+        .toEqual([{ status: "succeeded", result_summary: expect.stringContaining("Reviewed") }]);
+
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const jobRegistry = new JobHandlerRegistry();
+      registerRoomDelegationCompletionRetryHandler(jobRegistry, config);
+      await jobRegistry.dispatch({
+        job_id: "retry-late-delegation",
+        space_id: "space-1",
+        user_id: "user-1",
+        job_type: ROOM_DELEGATION_COMPLETION_RETRY_JOB,
+        attempts: 1,
+        max_attempts: 3,
+        worker_id: "test-worker",
+        payload: { delegation_id: child.delegation.id, child_run_id: child.child_run_id },
+      });
+      expect(await reports()).toHaveLength(0);
+    });
+
     it.for(["pause", "cancel", "task_closed", "revoked", "failures", "degraded", "invalid", "fanout"])("still stops or bounds a reminder collaboration on %s", async (mode, ctx) => {
       if (!db.available || !service || !groupService) return ctx.skip();
       const c = await reminderCollaboration(`Reminder ${mode}`);
@@ -5795,7 +7368,7 @@ describe("Room workflow (real Postgres)", () => {
       // stays a stop: the conversion stamps the container's creation time.
       await store({ ...base, max_delegations: 10 });
       const rootStatus = (await db.pool.query<{ status: string }>("SELECT status FROM runs WHERE id=$1", [c.group.root_run_id])).rows[0]!.status;
-      await db.pool.query("UPDATE runs SET status='cancelled',updated_at=now() WHERE id=$1", [c.group.root_run_id]);
+      await db.pool.query("UPDATE runs SET status='cancelled',updated_at=$2::timestamptz+interval '1 second' WHERE id=$1", [c.group.root_run_id, created]);
       await applyConversion();
       expect((await current()).collaboration).toMatchObject({ declared_at: created });
       expect((await c.read()).collaboration).toMatchObject({ active: false, stop_reason: "coordinator_cancelled" });
@@ -6971,6 +8544,39 @@ describe("Room workflow (real Postgres)", () => {
       expect(await hasRunJob(closing!.id)).toBe(false);
     });
 
+    it("stops the discussion after a terminal Cursor model quota refusal without reporting a reset", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Model quota exhausted");
+      const discussions = new RoomDiscussionService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), db.pool);
+      const opened = await discussions.open(owner, created.room.id, conversation.id, {
+        topic: "Who owns the migration?", participant_agent_ids: ["agent-2"], shape: "open",
+      });
+      const runId = opened.run_ids[0]!;
+      await dispatchQueuedRoomRuns([runId]);
+      const cursorThread = await db.pool.query(
+        `UPDATE host_threads SET runtime_key = 'acp_cursor'
+          WHERE id = (SELECT host_task_thread_id FROM runs WHERE id = $1)`, [runId],
+      );
+      expect(cursorThread.rowCount).toBe(1);
+      await db.pool.query("UPDATE runs SET runtime_key = 'acp_cursor' WHERE id = $1", [runId]);
+      await failTurn(runId, SUBSCRIPTION_QUOTA_EXHAUSTED, "Model quota exhausted");
+
+      await expect(discussionFor(conversation.id)).resolves.toMatchObject({
+        status: "cap_reached", stop_reason: "quota_exhausted",
+      });
+      const notices = await db.pool.query<{ notice: Record<string, unknown>; content: string }>(
+        `SELECT content, metadata_json->'discussion_notice' AS notice FROM messages
+          WHERE discussion_id = $1 AND metadata_json->'discussion_notice'->>'kind' = 'cap_reached'`,
+        [opened.discussion.id],
+      );
+      expect(notices.rows).toHaveLength(1);
+      expect(notices.rows[0]!.notice).toMatchObject({ reason: "quota_exhausted", resets_at: null });
+      expect(notices.rows[0]!.content).toContain("The subscription refused");
+      const [closing] = await queuedRunsFor(conversation.id, "agent-1");
+      expect(await hasRunJob(closing!.id)).toBe(true);
+      expect(await quotaMarker(closing!.id)).toBeNull();
+    });
+
     it("stops a discussion at the cap when the CLI refuses for an exhausted subscription", async (ctx) => {
       if (!db.available || !service) return ctx.skip();
       const { owner, created, conversation } = await roomWithSpecialist("Quota exhausted");
@@ -7430,6 +9036,7 @@ describe("Room workflow (real Postgres)", () => {
     // A Project Room declares the application package's tools too; it is not enabled here, so none is granted.
     const projectRoomAllowance = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
     expect(firstRun.rows[0]!.capabilities_json).toEqual(projectRoomAllowance);
+    expect(firstRun.rows[0]!.capabilities_json).not.toContain("project.reading.read_public");
     expect(firstRun.rows[0]!.permission_snapshot_json?.scenario_tool_allowance)
       .toEqual(projectRoomAllowance);
     expect(new Set(
@@ -8745,25 +10352,7 @@ describe("Room workflow (real Postgres)", () => {
     // Change the seed itself, then re-materialize: both instances follow it.
     // Asserting on the shipped prompt text instead would prove only that they
     // were created from the same thing, not that a change reaches them.
-    await db.pool.query(
-      `UPDATE evolvable_asset_versions
-          SET content_json = jsonb_set(
-                content_json, '{messages}',
-                (SELECT jsonb_agg(
-                          CASE WHEN message->>'role' = 'system'
-                            THEN jsonb_set(
-                                   message, '{content}',
-                                   to_jsonb((message->>'content') || E'\nAlso mention the weather.'))
-                            ELSE message END)
-                   FROM jsonb_array_elements(content_json->'messages') AS message))
-        WHERE id IN (
-          SELECT d.version_id
-            FROM prompt_deployment_refs d
-            JOIN evolvable_assets asset ON asset.id = d.asset_id
-           WHERE asset.asset_key = 'agent_role.personal_assistant.system'
-             AND d.status = 'active'
-        )`,
-    );
+    await appendAssistantSeedRule("Also mention the weather.");
     await speakInNewRoom(owner, "project-1", "First reseeded");
     await speakInNewRoom(owner, "project-2", "Second reseeded");
     expect(await promptOf(firstManager)).toContain("Also mention the weather.");
@@ -8893,7 +10482,7 @@ describe("Room workflow (real Postgres)", () => {
       );
       return row.rows[0]?.follows_seed_key ?? null;
     };
-    expect(await markOf()).toBe("agent_role.personal_assistant.system");
+    expect(await markOf()).toBe("personal_assistant");
 
     // Same content, no mark. It is provably untouched, so it is adopted
     // rather than treated as somebody's work and abandoned.
@@ -8903,7 +10492,7 @@ describe("Room workflow (real Postgres)", () => {
       [agentId],
     );
     await speakInNewRoom(owner, "project-3", "Adopt again");
-    expect(await markOf()).toBe("agent_role.personal_assistant.system");
+    expect(await markOf()).toBe("personal_assistant");
 
     // An unmarked version whose content differs cannot be told apart from a
     // person's edit, so it is left alone. The unmarked column is itself the
@@ -9543,26 +11132,12 @@ describe("Room workflow (real Postgres)", () => {
       return row.rows[0]?.system_prompt ?? "";
     };
     // The seed changes — a release ships new rules.
-    await db.pool.query(
-      `UPDATE evolvable_asset_versions
-          SET content_json = jsonb_set(
-                content_json, '{messages}',
-                (SELECT jsonb_agg(
-                          CASE WHEN message->>'role' = 'system'
-                            THEN jsonb_set(message, '{content}',
-                                   to_jsonb((message->>'content') || E'\nNew rule from a release.'))
-                            ELSE message END)
-                   FROM jsonb_array_elements(content_json->'messages') AS message))
-        WHERE id IN (
-          SELECT d.version_id FROM prompt_deployment_refs d
-            JOIN evolvable_assets asset ON asset.id = d.asset_id
-           WHERE asset.asset_key = 'agent_role.personal_assistant.system' AND d.status = 'active')`,
-    );
+    await appendAssistantSeedRule("New rule from a release.");
     expect(await promptOf()).not.toContain("New rule from a release.");
 
     const result = await SpaceAssistantService.reconcileSeedFollowersForAllSpaces(
       db.pool,
-      loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }),
+      loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot, SERVER_CATALOG_ROOT: testCatalogRoot }),
     );
     expect(result).toEqual({ reconciled: 1, skipped: 0 });
     expect(await promptOf()).toContain("New rule from a release.");

@@ -1,3 +1,4 @@
+import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { useConversationSettings } from '../conversation/useConversationSettings'
 import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
 import { ConversationScope, useConversationScope } from '../conversation/ConversationScope'
@@ -5,6 +6,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { ConversationLink as Link } from '../conversation/ConversationScope'
 import { agentsApi, hostsApi, runsApi, sessionsApi } from '../../api/client'
+import { isCommandOutcomeUnknown, isTurnStreamInterruption, readTurnReply, TurnReplyRefusedError } from '../../api/conversation'
 import type {
   AgentOut,
   ChatActionPreview,
@@ -31,9 +33,8 @@ import { Select } from '../../components/ui/select'
 import { ConfirmDialog } from '../../components/ui/dialog'
 import type { ConversationInputPart } from '@rainver/protocol'
 import { ConversationGitContext } from '../conversation/ConversationGitContext'
-import { clearConversationDraft, writeConversationDraft } from '../conversation/conversationDraft'
 import { withPastedText } from '../conversation/ConversationDraftEditor'
-import { useConversationDraft } from '../conversation/useConversationDraft'
+import { useConversationDraft, type VersionedConversationDraft } from '../conversation/useConversationDraft'
 import { ConversationRunControls } from '../conversation/ConversationRunControls'
 import {isWorkspaceIntegrationNotice} from '../conversation/WorkspaceIntegrationNotice'
 import {usePeriodicRefresh} from '../../hooks/usePeriodicRefresh'
@@ -53,6 +54,48 @@ const replaceText = (_current: string, text: string) => text
 
 const STREAM_PLACEHOLDER_PREFIX = 'stream:'
 const RETRY_STREAM_PLACEHOLDER_PREFIX = 'retry-stream:'
+const turnText = (turn: RunTurn | null) =>
+  turn?.parts.filter(part => part.type === 'text').map(part => part.text).join('') ?? ''
+
+/** Consecutive connections without news before a followed turn says so once. */
+const INTERRUPTION_NOTICE_AFTER = 3
+/**
+ * Different submissions whose outcome is unknown that one panel keeps a key
+ * for. At the limit a new submission is refused, not an old key dropped: a
+ * dropped key would let its submission run a second time when sent again.
+ */
+const MAX_UNCONFIRMED_SUBMISSIONS = 8
+
+/**
+ * Runs that may still be working when a conversation is opened: for each of
+ * the person's messages, its newest Run — its own, or its latest retry — when
+ * no reply names it. Newest message first.
+ *
+ * Every message is a candidate, not only the last. A retry of an earlier
+ * failed turn is recorded on that earlier message, and a turn held on quota
+ * hands the conversation back, so a later message can have its reply while an
+ * earlier one's Run is still going.
+ */
+function unrepliedRunIds(rows: readonly Message[]): string[] {
+  const replied = new Set(rows.flatMap(row => row.role === 'assistant' && row.run_id ? [row.run_id] : []))
+  return rows.flatMap(row => {
+    const runId = row.role === 'user' ? uniqueRunIds(row.run_id, row.metadata_json?.retry_run_ids).at(-1) : undefined
+    return runId && !replied.has(runId) ? [runId] : []
+  }).reverse()
+}
+
+/** Whether a followed turn holds the composer: a quota hold hands the conversation back. */
+const holdsWhile = (turn: RunTurn | null) => !(turn?.state === 'blocked' && turn.blocked_on === 'quota')
+
+/** A saved reply's cards and produced files, as the message shows them. */
+function replyExtras(reply: Message): Pick<ChatMessage, 'actionPreviews' | 'artifactRefs' | 'gmailResult'> {
+  return {
+    gmailResult: reply.metadata_json?.gmail_result === true,
+    actionPreviews: Array.isArray(reply.metadata_json?.action_previews) ? reply.metadata_json.action_previews as ChatActionPreview[] : undefined,
+    artifactRefs: Array.isArray(reply.metadata_json?.artifact_refs) ? reply.metadata_json.artifact_refs.filter((value): value is string => typeof value === 'string') : undefined,
+  }
+}
+
 const isStreamPlaceholderId = (id: string) => id.startsWith(STREAM_PLACEHOLDER_PREFIX) || id.startsWith(RETRY_STREAM_PLACEHOLDER_PREFIX)
 
 interface ChatMessage {
@@ -69,6 +112,22 @@ interface ChatMessage {
   inputParts?: ConversationInputPart[]
   gmailResult?: boolean
   systemMessage?:RoomMessage
+  /**
+   * The key of the submission this entry belongs to, while the server has not
+   * confirmed it. Sending the same submission again replaces these entries.
+   */
+  submission?: string
+}
+
+type ChatRequestBody = Parameters<typeof agentsApi.chat>[1]
+
+/** A first message sent without hearing back, as it was sent: sending it again reuses its key. */
+interface UnconfirmedRequest {
+  body: ChatRequestBody
+  text: string
+  parts: ConversationInputPart[]
+  paste: string
+  draft: VersionedConversationDraft<string>
 }
 
 interface BackendChoice {
@@ -124,6 +183,8 @@ function ChatPanelContent({
   const { userId } = useSpace()
   const { t } = useAppTranslation()
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  /** Read back on opening: Runs of person messages whose turn failed with no reply. */
+  const [unrepliedFailedRunIds, setUnrepliedFailedRunIds] = useState<ReadonlySet<string>>(() => new Set())
   const [sessionId, setSessionId] = useState<string | undefined>(initialSessionId ?? undefined)
   const draftDestination = `direct:${agent.id}:${projectId ?? ''}:${sessionId ?? 'new'}`
   const {
@@ -134,7 +195,7 @@ function ChatPanelContent({
     setValue: changeInput,
     setParts: changeInputParts,
     draftRef: draftInputRef,
-    readyRef: draftReadyRef,
+    beginSubmission,
   } = useConversationDraft({
     destination: draftDestination,
     initialValue: emptyText,
@@ -237,9 +298,7 @@ function ChatPanelContent({
           content: m.content,
           systemMessage:m.role==='system'?m as RoomMessage:undefined,
           inputParts: m.input_parts,
-          gmailResult: m.metadata_json?.gmail_result === true,
-          actionPreviews: Array.isArray(m.metadata_json?.action_previews) ? m.metadata_json.action_previews as ChatActionPreview[] : undefined,
-          artifactRefs: Array.isArray(m.metadata_json?.artifact_refs) ? m.metadata_json.artifact_refs.filter((value): value is string => typeof value === 'string') : undefined,
+          ...replyExtras(m),
           runId: m.run_id ?? undefined,
           runIds: uniqueRunIds(m.run_id, m.metadata_json?.retry_run_ids),
           // The turn behind a saved reply, so the fold survives a reload
@@ -266,9 +325,32 @@ function ChatPanelContent({
               .catch(() => null)
             : null,
         })))
+        // A person's message with no reply yet: its turn may still be running,
+        // and nothing else on this page would show it or its reply. What the
+        // server says about each candidate decides, read for the newest few:
+        // a failed turn wrote no reply and keeps its existing presentation,
+        // and anything else is followed. A read that only broke is followed
+        // too — the stream reads the turn again — while a refused one is not
+        // this viewer's to follow.
+        const candidates = (await Promise.all(unrepliedRunIds(rows).slice(0, HISTORY_TURN_READS).map(runId =>
+          runsApi.turn(runId, scope)
+            .then(turn => ({ runId, turn: turn as RunTurn | null }))
+            .catch(error => isTurnStreamInterruption(error) ? { runId, turn: null } : null),
+        ))).flatMap(target => target ? [target] : [])
+        const unsettled = candidates.filter(target => target.turn?.state !== 'failed')
         if (cancelled) return
         setSessionId(id)
         setMessages(history)
+        // A failed turn without a reply has nothing to show it but its Run's
+        // controls, which say why a completed Run is not retried.
+        setUnrepliedFailedRunIds(new Set(candidates.flatMap(target => target.turn?.state === 'failed' ? [target.runId] : [])))
+        // Oldest first, so their replies arrive in the order they were asked
+        // for. Each call takes the composer before it returns, so there is no
+        // render in between in which a second turn could be sent.
+        for (const target of unsettled.reverse()) {
+          void followRunRef.current(target.runId, id, target.turn)
+            .catch(error => { if (!scope.signal?.aborted) toast.error(errMsg(error)) })
+        }
       })
       .catch(e => {
         if (!cancelled) { toast.error(errMsg(e)); readErrorRef.current?.(e) }
@@ -281,19 +363,19 @@ function ChatPanelContent({
 
   const noticeSession=useRef(sessionId)
   noticeSession.current=sessionId
-  const refreshIntegrationNotices=useCallback(async()=>{
+  const refreshIntegrationNotices=useCallback(async(signal: AbortSignal)=>{
     const id=sessionId
     if(!id||scope.signal?.aborted)return
     try{
-      const rows=await sessionsApi.messages(id,scope)
-      if(scope.signal?.aborted||noticeSession.current!==id)return
+      const rows=await sessionsApi.messages(id,{...scope,signal:mergeAbortSignals(scope.signal,signal)})
+      if(signal.aborted||scope.signal?.aborted||noticeSession.current!==id)return
       const notices=rows.filter(row=>isWorkspaceIntegrationNotice(row as RoomMessage))
       setMessages(current=>{
         if(current.some(message=>message.id&&isStreamPlaceholderId(message.id)))return current
         const known=new Set(current.map(message=>message.id)),fresh=notices.filter(message=>!known.has(message.id))
         return fresh.length?[...current,...fresh.map(message=>({id:message.id,role:message.role,content:message.content,systemMessage:message as RoomMessage}))]:current
       })
-    }catch(error){if(!scope.signal?.aborted)readErrorRef.current?.(error)}
+    }catch(error){if(!signal.aborted&&!scope.signal?.aborted)readErrorRef.current?.(error)}
   },[sessionId,scope])
   // Reuse the common visible-surface reader; never replay sends or replace a
   // streaming reply with a persisted page just to receive background results.
@@ -318,12 +400,72 @@ function ChatPanelContent({
    * state update could have landed.
    */
   const inFlight = useRef(false)
-  const sendGeneration = useRef(0)
+  /**
+   * Every turn this panel is following — sent here, retried, or found running
+   * when the conversation was opened — and whether it holds the composer. A
+   * turn held on quota does not: the server gave the conversation back. The
+   * composer is held while any of them does, so one turn settling never
+   * releases a guard another still needs.
+   */
+  const turnHolds = useRef(new Map<string, boolean>())
+  const holdTurn = useCallback((token: string, holding: boolean | null) => {
+    if (holding === null) turnHolds.current.delete(token)
+    else turnHolds.current.set(token, holding)
+    const held = [...turnHolds.current.values()].some(Boolean)
+    inFlight.current = held
+    setSending(held)
+  }, [])
+  /** Runs being followed into a reply here, so one Run is never followed twice. */
+  const followedRuns = useRef(new Map<string, AbortSignal | undefined>())
+  /**
+   * The key of every send whose outcome this client did not learn — the
+   * request got no answer, or a 5xx — by request fingerprint. Sending the
+   * identical request again carries the same key, so the server replays its
+   * receipt rather than starting a second Run (or, for a first message, a
+   * second conversation). One entry per submission, so trying another draft
+   * in between keeps the first one's key. A key leaves when the server
+   * answers its submission: accepted, or refused.
+   *
+   * Scoped to this panel's lifetime, which `ChatPanel` keys by Space, Agent,
+   * destination and viewer; the fingerprint names the Space, Agent and
+   * conversation besides. Bounded by `MAX_UNCONFIRMED_SUBMISSIONS`.
+   *
+   * A first message (no conversation yet) is the exception to trying another
+   * draft in between: it may have created a conversation the panel has not
+   * heard of, and another draft accepted meanwhile would move the panel into
+   * its own conversation, where the first one's fingerprint — and so its key —
+   * no longer matches and it would run again. While a first message is
+   * unconfirmed, only that same request, with its key, is sent. It is kept as
+   * sent, so it can be sent again from the composer note without the person
+   * rebuilding it, and whatever they have edited in the composer since stays.
+   */
+  const unconfirmedSubmissions = useRef(new Map<string, { key: string; firstMessage: boolean; request?: UnconfirmedRequest }>())
+  const [firstMessageUnconfirmed, setFirstMessageUnconfirmed] = useState(false)
+  const syncUnconfirmed = useCallback(() => {
+    setFirstMessageUnconfirmed([...unconfirmedSubmissions.current.values()].some(entry => entry.firstMessage))
+  }, [])
+  /** The same for a retry, per failed Run. */
+  const retryKeys = useRef(new Map<string, string>())
+  const interrupted = useCallback((consecutive: number) => {
+    if (consecutive === INTERRUPTION_NOTICE_AFTER && !scope.signal?.aborted) toast.error(t('conversation_ui.surface.refresh_unavailable'))
+  }, [scope, t])
   // A turn waiting for its directory is still running, not waiting on a person.
+  // A turn's state is held on the reply, but its Run's controls sit under the
+  // person's message: they are matched by Run ID, so a completed Run whose reply
+  // was not delivered says why it is not retried.
+  const failedTurnRunIds = new Set([
+    ...unrepliedFailedRunIds,
+    ...messages.flatMap(message => {
+      // A failure with nothing streamed settles without a turn and is marked as an error.
+      const failed = message.role !== 'user' && (message.turn ? message.turn.state === 'failed' : message.error === true)
+      const runId = message.turn?.run_id ?? message.runId
+      return failed && runId ? [runId] : []
+    }),
+  ])
   const awaitingDecision = messages.some(message => message.turn?.state === 'blocked'
     && message.turn.blocked_on !== 'workspace' && message.turn.blocked_on !== 'quota')
 
-  const send = useCallback(async (text: string, parts: ConversationInputPart[] = inputParts, paste = '') => {
+  const send = useCallback(async (text: string, parts: ConversationInputPart[] = inputParts, paste = '', resend?: ChatRequestBody) => {
     const message = withPastedText(text, paste)
     // `inFlight` rather than `sending`: a blocked turn hands the composer back
     // so the person can go and approve something, but its request is still
@@ -335,50 +477,78 @@ function ChatPanelContent({
     // above the composer is driven by `awaitingDecision`. Guard on both: a
     // guard that only sees `inFlight` tells the person their message is held
     // and then sends it anyway.
-    if ((!message && parts.length === 0) || inFlight.current || savingSettings || awaitingDecision || loadingHistory || loadingBackends || !backend || selectedBackendOption?.usable === false) return
-    if (sessionId && !settingsDraft.beforeSend()) return
-    inFlight.current = true
-    const generation = ++sendGeneration.current
-    const submittedDraft = draftInputRef.current
+    if ((!message && parts.length === 0) || inFlight.current || savingSettings || awaitingDecision || loadingHistory) return
+    // An unconfirmed request sent again is sent as it was, whatever the composer holds now.
+    let body = resend
+    if (!body) {
+      if (loadingBackends || !backend || selectedBackendOption?.usable === false) return
+      if (sessionId && !settingsDraft.beforeSend()) return
+      body = {
+        message,
+        ...(parts.length > 0 ? { input_parts: parts } : {}),
+        session_id: sessionId,
+        ...(projectId ? { project_id: projectId } : {}),
+        backend: { runtime_profile_id: backend.runtime_profile_id },
+        ...(!sessionId && sessionConfig.length ? { session_config: sessionConfig } : {}),
+        ...(restoreWorkspace ? { restore_workspace: true } : {}),
+      }
+    }
+    const fingerprint = JSON.stringify([agent.space_id, agent.id, body])
+    const pending = unconfirmedSubmissions.current
+    const previous = pending.get(fingerprint)
+    const knownKey = previous?.key
+    if (!knownKey && [...pending.values()].some(entry => entry.firstMessage)) {
+      toast.error(t('conversation_ui.chat.first_send_unconfirmed'))
+      return
+    }
+    if (!knownKey && pending.size >= MAX_UNCONFIRMED_SUBMISSIONS) {
+      toast.error(t('conversation_ui.chat.unconfirmed_limit'))
+      return
+    }
+    const idempotencyKey = knownKey ?? crypto.randomUUID()
+    const submittedDraft = previous?.request?.draft ?? draftInputRef.current
+    // Held from before the request: a reply that never arrives leaves it in place.
+    pending.set(fingerprint, {
+      key: idempotencyKey,
+      firstMessage: !body.session_id,
+      ...(!body.session_id ? { request: { body, text, parts, paste, draft: submittedDraft } } : {}),
+    })
+    syncUnconfirmed()
+    /** The server answered this submission, so its key is spent. */
+    const answered = () => {
+      if (pending.get(fingerprint)?.key !== idempotencyKey) return
+      pending.delete(fingerprint)
+      syncUnconfirmed()
+    }
+    const hold = `send:${crypto.randomUUID()}`
+    holdTurn(hold, true)
     setHostError(null)
-    setMessages(m => [...m, { role: 'user', content: message, inputParts: parts }])
-    setSending(true)
+    // The same submission sent again replaces what its earlier attempt left.
+    setMessages(m => [...m.filter(item => item.submission !== idempotencyKey), { role: 'user', content: message, inputParts: parts, submission: idempotencyKey }])
     const streamingMessageId = `${STREAM_PLACEHOLDER_PREFIX}${crypto.randomUUID()}`
     let streamedContent = ''
     let acceptedSettings = false
+    let acceptedRunId: string | undefined
+    const submission = beginSubmission({
+      ...submittedDraft,
+      textVersion: submittedDraft.value === text ? submittedDraft.textVersion : -1,
+      pasteVersion: submittedDraft.pastedText === paste ? submittedDraft.pasteVersion : -1,
+    }, parts)
     try {
       const res = await agentsApi.chat(
         agent.id,
-        {
-          message,
-          ...(parts.length > 0 ? { input_parts: parts } : {}),
-          session_id: sessionId,
-          ...(projectId ? { project_id: projectId } : {}),
-          backend: { runtime_profile_id: backend.runtime_profile_id },
-          ...(!sessionId && sessionConfig.length ? { session_config: sessionConfig } : {}),
-          ...(restoreWorkspace ? { restore_workspace: true } : {}),
-        },
+        body,
         { ...scope,
           spaceId: agent.space_id,
+          idempotencyKey,
+          onInterrupted: interrupted,
           onAccepted: accepted => {
+            // The server recorded this submission: its key is spent.
+            acceptedRunId = accepted.run_id
+            answered()
+            submission.accept(`direct:${agent.id}:${projectId ?? ''}:${accepted.session_id}`)
             if (scope.signal?.aborted) return
-            // Acceptance consumes this submission, while the live response may
-            // outlast several edits to the next draft. Keep those edits and any
-            // attachments added since send, including uploads still in flight.
-            const currentDraft = draftInputRef.current
-            if (currentDraft.textVersion === submittedDraft.textVersion && submittedDraft.value === text) changeInput('')
-            if (currentDraft.pasteVersion === submittedDraft.pasteVersion && submittedDraft.pastedText === paste) setPastedText('')
-            changeInputParts(currentDraft.parts.filter(part => !parts.includes(part)))
-            const acceptedDestination = `direct:${agent.id}:${projectId ?? ''}:${accepted.session_id}`
-            draftReadyRef.current = acceptedDestination
-            if (draftDestination !== acceptedDestination) clearConversationDraft(draftDestination)
-            writeConversationDraft({
-              destination: acceptedDestination,
-              text: draftInputRef.current.value,
-              input_parts: draftInputRef.current.parts,
-              pasted_text: draftInputRef.current.pastedText,
-            })
-            if (!sessionId) { setSavedSessionConfig(sessionConfig); acceptedSettings = true }
+            if (!body.session_id) { setSavedSessionConfig(body.session_config ?? []); acceptedSettings = true }
             setSessionId(accepted.session_id)
             onSessionChange?.(accepted.session_id)
             setMessages(current => {
@@ -393,7 +563,7 @@ function ChatPanelContent({
                 ? current
                 : current.map((item, itemIndex) =>
                     itemIndex === index
-                      ? { ...item, runId: accepted.run_id, runIds: [accepted.run_id] }
+                      ? { ...item, runId: accepted.run_id, runIds: [accepted.run_id], submission: undefined }
                       : item)
             })
           },
@@ -401,12 +571,9 @@ function ChatPanelContent({
             if (scope.signal?.aborted) return
             // A quota hold releases the server conversation turn. Keep its
             // stream for eventual completion while allowing a new instruction.
-            // An older stream must never clear a newer send's guard or draft.
-            if (sendGeneration.current === generation) {
-              const waitingQuota = turn.state === 'blocked' && turn.blocked_on === 'quota'
-              inFlight.current = !waitingQuota
-              setSending(!waitingQuota)
-            }
+            // Each turn holds the composer for itself alone, so an older
+            // stream never clears a newer send's guard.
+            holdTurn(hold, holdsWhile(turn))
 
             // The turn itself goes into the message, so the bubble shows the
             // steps as they happen rather than a status line beside them.
@@ -426,18 +593,20 @@ function ChatPanelContent({
         },
       )
       if (scope.signal?.aborted) return
-      if (!sessionId && !acceptedSettings) setSavedSessionConfig(sessionConfig)
+      if (!body.session_id && !acceptedSettings) setSavedSessionConfig(body.session_config ?? [])
       setSessionId(res.session_id)
       setRestoreWorkspace(false)
       onSessionChange?.(res.session_id)
       if (res.ok) {
         setMessages(current => {
           const streamed = current.find(item => item.id === streamingMessageId)
+          // Done on the server with no saved reply found: what was streamed stays.
+          const reply = res.reply ?? streamedContent
           const completed: ChatMessage = {
             id: res.assistant_message?.id,
             role: 'assistant',
-            content: res.reply ?? '',
-            turn: settledTurn(streamed?.turn, 'done', res.reply ?? ''),
+            content: reply,
+            turn: settledTurn(streamed?.turn, 'done', reply),
             actionPreviews: res.action_previews,
             artifactRefs: res.assistant_message?.artifact_refs,
             gmailResult: res.assistant_message?.gmail_result,
@@ -471,6 +640,23 @@ function ChatPanelContent({
         })
       }
     } catch (e) {
+      if (scope.signal?.aborted) return
+      if (e instanceof TurnReplyRefusedError) {
+        // The turn finished on the server; only its saved reply was refused to
+        // this reader. It stays finished — shown as failed, the person would
+        // send it again and it would run twice — and the host is told the
+        // conversation can no longer be read.
+        toast.error(errMsg(e))
+        readErrorRef.current?.(e.refusal)
+        setMessages(current => current.map(item => item.id === streamingMessageId
+          ? { ...item, id: undefined, runId: e.runId, runIds: [e.runId], turn: settledTurn(item.turn, 'done', item.content) }
+          : item))
+        return
+      }
+      // Refused before anything was recorded: the next attempt is a new
+      // submission. Otherwise the outcome is unknown and the key is kept.
+      const unconfirmed = acceptedRunId === undefined && isCommandOutcomeUnknown(e)
+      if (!unconfirmed) answered()
       const errorStatus = hostErrorStatus(e)
       const rawNote = errMsg(e)
       const gitContextStale = rawNote.toLowerCase().includes('git branch or commit changed')
@@ -498,63 +684,139 @@ function ChatPanelContent({
             'failed',
             streamedContent ? `${streamedContent}\n\n${note}` : note,
           ),
+          ...(unconfirmed ? { submission: idempotencyKey } : {}),
         }
         return streamed
           ? current.map(item => item.id === streamingMessageId ? failed : item)
           : [...current, failed]
       })
     } finally {
-      if (sendGeneration.current === generation) {
-        inFlight.current = false
-        setSending(false)
-      }
+      submission.finish()
+      holdTurn(hold, null)
     }
-  }, [agent.id, agent.space_id, awaitingDecision, backend, changeInput, changeInputParts, setPastedText, draftDestination, inputParts, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings])
+  }, [agent.id, agent.space_id, awaitingDecision, backend, beginSubmission, holdTurn, inputParts, interrupted, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings, syncUnconfirmed, t])
+  /** Sends the unconfirmed first message again exactly as it was, under its key; the composer keeps its draft. */
+  const resendFirstMessage = useCallback(() => {
+    const request = [...unconfirmedSubmissions.current.values()].find(entry => entry.firstMessage)?.request
+    if (request) void send(request.text, request.parts, request.paste, request.body)
+  }, [send])
+
+  /**
+   * Follows a turn this panel did not send itself — a retry, or one still
+   * running when the conversation was opened — into a placeholder reply, and
+   * replaces it with the saved reply once the turn settles.
+   *
+   * It holds the composer exactly as `send` does, so a second turn cannot be
+   * started beside one that is still running, and it reconnects when the
+   * stream drops: the Run keeps going on the server either way. How the turn
+   * ended is the server's word alone. Reading the saved reply afterwards is a
+   * separate step, and a failure there never makes a finished turn failed.
+   */
+  const followRun = useCallback(async (runId: string, replySessionId: string, initial: RunTurn | null = null) => {
+    // One follow per Run in this request lifetime: an effect replayed in
+    // development, or a retry that names a Run already being followed, must
+    // not add a second placeholder and a second stream.
+    if (followedRuns.current.has(runId) && followedRuns.current.get(runId) === scope.signal) return
+    followedRuns.current.set(runId, scope.signal)
+    const hold = `follow:${runId}`
+    holdTurn(hold, holdsWhile(initial))
+    const streamingMessageId = `${RETRY_STREAM_PLACEHOLDER_PREFIX}${crypto.randomUUID()}`
+    let streamedTurn: RunTurn | null = initial
+    /** Settles the placeholder; its client-only id goes with it, however the turn ended. */
+    const settle = (entry: (message: ChatMessage) => ChatMessage | null) =>
+      setMessages(current => current.flatMap(message => {
+        if (message.id !== streamingMessageId) return [message]
+        const settled = entry({ ...message, id: undefined })
+        return settled ? [settled] : []
+      }))
+    setMessages(current => [...current, {
+      id: streamingMessageId,
+      role: 'assistant',
+      content: turnText(initial),
+      runId,
+      turn: initial,
+    }])
+    try {
+      const settled = await runsApi.followTurn(runId, { ...scope,
+        spaceId: agent.space_id,
+        onInterrupted: interrupted,
+        onTurn: turn => {
+          if (scope.signal?.aborted) return
+          streamedTurn = turn
+          holdTurn(hold, holdsWhile(turn))
+          setMessages(current => current.map(message => message.id === streamingMessageId
+            ? { ...message, content: turnText(turn), turn }
+            : message))
+        },
+      })
+      if (scope.signal?.aborted) return
+      const finalTurn = (streamedTurn ?? settled) as RunTurn | null
+      if (settled.state === 'failed') {
+        // A failed turn wrote no reply. Its steps stay, with what went wrong.
+        const failure = settled.parts.find(part => part.type === 'diagnostic' && part.level === 'error')
+        const note = failure?.type === 'diagnostic' ? failure.text : t('conversation_ui.chat.turn_failed')
+        settle(message => {
+          const content = message.content ? `${message.content}\n\n${note}` : note
+          return { ...message, content, error: true, turn: settledTurn(finalTurn, 'failed', content) }
+        })
+        return
+      }
+      const reply = await readTurnReply(() => sessionsApi.messages(replySessionId, scope), runId, scope.signal)
+      if (scope.signal?.aborted) return
+      settle(message => {
+        // Finished, with neither a saved reply nor anything streamed: there is nothing to show.
+        if (!reply && !message.content) return null
+        const content = reply?.content ?? message.content
+        return {
+          ...message,
+          id: reply?.id,
+          content,
+          turn: settledTurn(finalTurn, 'done', content),
+          ...(reply ? replyExtras(reply) : {}),
+        }
+      })
+    } catch (error) {
+      if (scope.signal?.aborted) return
+      if (error instanceof TurnReplyRefusedError) {
+        // Finished on the server; only the read of its reply was refused.
+        toast.error(errMsg(error))
+        readErrorRef.current?.(error.refusal)
+        settle(message => ({ ...message, turn: settledTurn(streamedTurn, 'done', message.content) }))
+        return
+      }
+      const note = errMsg(error)
+      settle(message => ({ ...message, content: message.content ? `${message.content}\n\n${note}` : note, error: true, turn: settledTurn(streamedTurn, 'failed', note) }))
+      throw error
+    } finally {
+      if (followedRuns.current.get(runId) === scope.signal) followedRuns.current.delete(runId)
+      holdTurn(hold, null)
+    }
+  }, [agent.space_id, holdTurn, interrupted, scope, t])
+  // Read by the history load, which must not run again when this changes.
+  const followRunRef = useRef(followRun)
+  followRunRef.current = followRun
 
   const retryRun = useCallback(async (runId: string) => {
-    const retried = await agentsApi.retryConversation(agent.id, runId, { ...scope, spaceId: agent.space_id })
+    // One key per failed Run until the server answers: a retry whose receipt
+    // was lost is replayed, never started a second time.
+    const idempotencyKey = retryKeys.current.get(runId) ?? crypto.randomUUID()
+    retryKeys.current.set(runId, idempotencyKey)
+    let retried: Awaited<ReturnType<typeof agentsApi.retryConversation>>
+    try {
+      retried = await agentsApi.retryConversation(agent.id, runId, { ...scope, spaceId: agent.space_id, idempotencyKey })
+    } catch (error) {
+      if (!isCommandOutcomeUnknown(error)) retryKeys.current.delete(runId)
+      throw error
+    }
+    retryKeys.current.delete(runId)
     if (scope.signal?.aborted) return
-    const streamingMessageId = `${RETRY_STREAM_PLACEHOLDER_PREFIX}${crypto.randomUUID()}`
-    let streamedTurn: RunTurn | null = null
     setSessionId(retried.session_id)
     onSessionChange?.(retried.session_id)
     setMessages(current => current.map(message => message.role === 'user' && message.runIds?.includes(runId)
       ? { ...message, runIds: uniqueRunIds(...(message.runIds ?? []), retried.run_id) }
       : message))
-    setMessages(current => [...current, {
-      id: streamingMessageId,
-      role: 'assistant',
-      content: '',
-      runId: retried.run_id,
-      turn: null,
-    }])
-    try {
-      await runsApi.streamTurn(retried.run_id, { ...scope,
-        spaceId: agent.space_id,
-        onTurn: turn => {
-            if (scope.signal?.aborted) return
-          streamedTurn = turn
-          const text = turn.parts.filter(part => part.type === 'text').map(part => part.text).join('')
-          setMessages(current => current.map(message => message.id === streamingMessageId
-            ? { ...message, content: text, turn }
-            : message))
-        },
-      })
-      const rows = await sessionsApi.messages(retried.session_id, scope)
-      const assistant = rows.find(message => message.role === 'assistant' && message.run_id === retried.run_id)
-      const finalTurn = streamedTurn as RunTurn | null
-      const finalText = assistant?.content ?? finalTurn?.parts.filter(part => part.type === 'text').map(part => part.text).join('') ?? ''
-      setMessages(current => current.map(message => message.id === streamingMessageId
-        ? { ...message, id: assistant?.id ?? streamingMessageId, content: finalText, turn: settledTurn(finalTurn, finalTurn?.state ?? 'done', finalText) }
-        : message))
-    } catch (error) {
-      const note = errMsg(error)
-      setMessages(current => current.map(message => message.id === streamingMessageId
-        ? { ...message, content: message.content ? `${message.content}\n\n${note}` : note, error: true, turn: settledTurn(streamedTurn, 'failed', note) }
-        : message))
-      throw error
-    }
-  }, [agent.id, agent.space_id, onSessionChange, scope])
+    await followRun(retried.run_id, retried.session_id)
+  }, [agent.id, agent.space_id, followRun, onSessionChange, scope])
 
   // Auto-send a draft carried from Home's assistant entry (the user already hit "Open").
   useEffect(() => {
@@ -694,11 +956,15 @@ function ChatPanelContent({
                 </div> : null}
               </>
             ),
+            // Only the newest Run of a message can be retried: an earlier one
+            // was already replaced by a retry, and running it again would
+            // repeat an instruction that has since been carried out.
             runControls: runIds.length > 0 ? runIds.map(runId => <ConversationRunControls
               key={runId}
               runId={runId}
               projectId={projectId}
-              onRetry={retryRun}
+              onRetry={runId === runIds.at(-1) ? retryRun : undefined}
+              turnFailed={runId === runIds.at(-1) && failedTurnRunIds.has(runId)}
             />) : undefined,
           }
         })}
@@ -709,6 +975,7 @@ function ChatPanelContent({
         pastedText={pastedText}
         onPastedTextChange={setPastedText}
         onSend={() => void send(input, inputParts, pastedText)}
+        onVoiceSend={text => void send(withPastedText(input, text), inputParts, pastedText)}
         runHref={entry => (entry.turn ? `/runs/${entry.turn.run_id}` : undefined)}
         placeholder={t('conversation_ui.chat.placeholder')}
         emptyTitle={t('conversation_ui.chat.empty_title')}
@@ -751,7 +1018,10 @@ function ChatPanelContent({
             disabled={(!sessionId && sending) || loadingBackends || hostBlocked || scope.actionRole === 'worker' || scope.actionRole === 'viewer'}
           />
         )}
-        composerNote={!sessionId ? t('conversation_ui.session_config.first_send') : awaitingDecision
+        composerNote={firstMessageUnconfirmed ? <span className="inline-flex flex-wrap items-center gap-2">
+          <span>{t('conversation_ui.chat.first_send_unconfirmed')}</span>
+          <Button type="button" size="sm" variant="outline" className="h-7" disabled={sending} onClick={resendFirstMessage}>{t('conversation_ui.chat.resend_first_message')}</Button>
+        </span> : !sessionId ? t('conversation_ui.session_config.first_send') : awaitingDecision
           ? t('conversation_ui.chat.awaiting_decision')
           : undefined}
         inputParts={inputParts}

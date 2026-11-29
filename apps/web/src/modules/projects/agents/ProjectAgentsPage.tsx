@@ -278,7 +278,7 @@ export default function ProjectAgentsPage() {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem onSelect={() => navigate(`/agents/${agent.agent_id}`)}><Settings2 className="size-4" />{t('collab_ui.agents.configure')}</DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => navigate(`/agents/${agent.agent_id}?tab=runs`)}><History className="size-4" />{t('collab_ui.agents.work_history')}</DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => navigate(`/runs?agent_id=${encodeURIComponent(agent.agent_id)}`)}><History className="size-4" />{t('collab_ui.agents.work_history')}</DropdownMenuItem>
                     {canWrite && (
                       <DropdownMenuItem onSelect={() => setRemoving(agent)}><UserMinus className="size-4" />{t('collab_ui.agents.remove')}</DropdownMenuItem>
                     )}

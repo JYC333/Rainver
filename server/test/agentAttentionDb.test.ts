@@ -121,6 +121,7 @@ describe('visibility, grouping and HTTP contracts',()=>{
     await db.pool.query(`INSERT INTO room_user_members(id,space_id,room_id,user_id,role,status,created_at,updated_at)
       VALUES($1,$2,$3,$4,'owner','active',now(),now())`,[randomUUID(),space,room,user]);
     const item=(await page()).items[0]!;expect(item.identity).toEqual({kind:'session',source_id:session});
+    expect(item.project_name).toBe('Research');
     await changeReadState(db.pool,user,{identity:item.identity,space_id:space,subject:item.read_states[0]!.subject,state_version:0,action:'unread'});
     await db.pool.query(`UPDATE room_user_members SET status='removed' WHERE room_id=$1`,[room]);
     expect((await page({scope:'all_visible'})).items).toHaveLength(0);
@@ -136,6 +137,7 @@ describe('visibility, grouping and HTTP contracts',()=>{
     await db.pool.query(`INSERT INTO task_runs(id,space_id,task_id,run_id,role,created_at)
       VALUES($1,$2,$3,$4,'review',now())`,[randomUUID(),space,task,id]);
     const item=(await page()).items[0]!;expect(item.identity).toEqual({kind:'task',source_id:task});
+    expect(item.project_name).toBe('Research');
     expect(item.group).toBe('needs_you');expect(item.runs[0]!.task_run_role).toBe('review');
     for(const read of item.read_states) await changeReadState(db.pool,user,{identity:item.identity,space_id:space,subject:read.subject,state_version:0,action:'read'});
     expect((await page()).items[0]!.group).toBe('needs_you');

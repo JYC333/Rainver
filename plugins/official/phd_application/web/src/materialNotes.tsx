@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ProjectNoteBrowser } from './projectNoteBrowser';
 import { blank, Field, k, Notice, touch, useOperations, type Ctx } from './viewKit';
 
 /**
@@ -30,6 +31,7 @@ export function MaterialNotes({ ctx, material, archived, onChanged }: { ctx: Ctx
   const { ui } = ctx, { Button, Input, Textarea, Select, Badge, t, formatDay, NoteLink } = ui;
   const { query, command, reason } = useOperations(ctx);
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState(''), [error, setError] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [noteId, setNoteId] = useState(''), [sourceId, setSourceId] = useState('');
   const [library, setLibrary] = useState<{ note_id: string; name: string }[]>([]), [libraryPick, setLibraryPick] = useState('');
   const [request, setRequest] = useState({ requirements: '', length: '', emphasis: '', include_linked: true });
@@ -98,6 +100,12 @@ export function MaterialNotes({ ctx, material, archived, onChanged }: { ctx: Ctx
         </div>
       </div> : <p className="text-sm text-muted-foreground">{t(k('no_note'))}</p>}
       {material.reviews.length > 0 && <p className="text-xs text-muted-foreground">{t(k('reviewed_versions'))}: {material.reviews.map(r => t(k('reviewed_version'), { version: r.note_version, date: formatDay(day(r.reviewed_at)) })).join(' · ')}</p>}
+      {!archived && ui.projectDocuments && <div className="space-y-2">
+        <Button className={touch} size="sm" variant="outline" aria-expanded={pickerOpen} disabled={busy} onClick={() => setPickerOpen(open => !open)}>{t(k('choose_or_create_note'))}</Button>
+        {pickerOpen && <ProjectNoteBrowser ctx={ctx} disabled={busy} onChoose={async id => {
+          if (await write('material.link_note', { material_id: material.id, note_id: id }, 'saved')) setPickerOpen(false);
+        }} />}
+      </div>}
       {!archived && <div className="grid gap-2 md:grid-cols-[1fr_auto] md:items-end">
         <Field label={note ? t(k('relink_note')) : t(k('link_note_id'))}><Input className={touch} value={noteId} onChange={e => setNoteId(e.target.value)} /></Field>
         <Button className={touch} size="sm" variant="outline" disabled={busy || !noteId.trim()} onClick={async () => { if (await write('material.link_note', { material_id: material.id, note_id: noteId.trim() }, 'saved')) setNoteId(''); }}>{t(k('link_note'))}</Button>

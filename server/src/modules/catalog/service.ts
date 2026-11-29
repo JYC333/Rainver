@@ -5,8 +5,8 @@
  * This is the raw catalog read surface: which definition files exist on disk
  * and their declared summary fields. The parser applies no business policy
  * beyond skipping missing directories. The Skill library does not read
- * this catalog. `/api/v1/agent-roles` reads `catalog/agent_roles`
- * on its own.
+ * this catalog. Product Role reads use the same bounded manifest reader
+ * and apply their own visibility and plugin checks.
  *
  * Read-only. A missing catalog directory is reported as
  * `catalog_available: false` with empty items, never an error — the control
@@ -74,7 +74,7 @@ export const CATALOG_MANIFEST_MAX_BYTES = 256 * 1024;
  * skipped. A missing `root` yields `available: false`; any other read error
  * is an error, not an absent catalog.
  */
-async function listManifestDirs(
+export async function listManifestDirs(
   root: string,
   manifestName: string,
 ): Promise<{ available: boolean; dirs: ManifestDir[] }> {
@@ -101,7 +101,7 @@ async function listManifestDirs(
   return { available: true, dirs };
 }
 
-async function parseManifest(manifestPath: string): Promise<Record<string, unknown> | null> {
+export async function parseManifest(manifestPath: string): Promise<Record<string, unknown> | null> {
   // The one read is bounded on the handle it opened, which follows no link
   // below the catalog entry's directory; type and size are checked there too.
   const file = await openFileBeneathRoot(dirname(manifestPath), [basename(manifestPath)]);

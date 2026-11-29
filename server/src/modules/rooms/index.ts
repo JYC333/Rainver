@@ -15,3 +15,10 @@ export const roomsModule: ServerModule = {
 
 export { PgRoomRepository } from "./repository.js";
 export { RoomService } from "./service.js";
+export {
+  enqueueExternalConversationText,
+  externalConversation,
+  listExternalConversations,
+  readExternalConversationReply,
+} from "./externalConversation.js";
+export { lockRoomConversationQueue, withdrawQueuedExternalInputs } from "./messageQueue.js";

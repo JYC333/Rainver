@@ -42,6 +42,9 @@ export function agentOut(row: WithAccessLevel<AgentRecord>): AgentOut {
       : null,
     runtime_key: runtimeKey,
     system_prompt: bodyWithheld(row.effective_access_level) ? null : row.system_prompt ?? null,
+    // Present only when the viewer's access hides the guide, so an empty guide
+    // and a withheld one stay distinguishable without changing full-access rows.
+    ...(bodyWithheld(row.effective_access_level) ? { system_prompt_withheld: true as const } : {}),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };

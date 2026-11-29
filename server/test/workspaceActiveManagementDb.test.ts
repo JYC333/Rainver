@@ -752,13 +752,13 @@ describe('Active management for Agents and people',()=>{
   if(!db.available)return ctx.skip();
   const {recoverUnlaunchedWorkspaceCheckpoint}=await import('../src/modules/projectFolders/workspaceUnlaunchedCheckpoint.js');
   const session=await newSession(),source='b'.repeat(40),saved=await savedBatch('a'.repeat(40),source,{session});
-  const pending=await conversationRun('cancelled',session),repository=new PgRunRepository(db.pool),nonce=randomUUID(),calls:string[]=[];
+  const pending=await conversationRun('cancelled',session),nonce=randomUUID(),calls:string[]=[];
   expect(pending.w.changeSetId).toBe(saved.change);
-  await db.pool.query("UPDATE runs SET status='queued' WHERE id=$1",[pending.run.id]);
-  await repository.markRunRunning({space_id:SPACE,run_id:pending.run.id,started_at:new Date().toISOString()});
-  await repository.bindAttemptLaunch({space_id:SPACE,run_id:pending.run.id,launch_id:nonce});
-  await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1",[pending.run.id,mode==='active'?'running':'cancelled']);
-  await db.pool.query("UPDATE run_attempts SET status=$2 WHERE run_id=$1",[pending.run.id,mode==='active'?'running':'cancelled']);
+  const status=mode==='active'?'running':'cancelled';
+  await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1",[pending.run.id,status]);
+  // A dispatched attempt has a nonce even though its workspace launch receipt was lost.
+  await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,launch_id,created_at,updated_at)
+    VALUES($1,$2,$3,1,$4,$5,now(),now())`,[randomUUID(),SPACE,pending.run.id,status,nonce]);
   if(mode==='sequence')await db.pool.query('UPDATE execution_workspace_runs SET launch_sequence=1 WHERE run_id=$1',[pending.run.id]);
   await db.pool.query(`UPDATE execution_workspace_runs SET checkpoint_recovery_json='{"state":"exhausted","error":"workspace_launch_identity_missing"}' WHERE run_id=$1`,[pending.run.id]);
   const hosts=new HostConnectionRegistry();

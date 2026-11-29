@@ -16,6 +16,8 @@ import {
 import { SETTINGS_KEYS } from "./keys.js";
 import { HttpError } from "../routeUtils/common.js";
 
+import { readVoiceTranscriptionSettings, updateVoiceTranscriptionSettings } from "./voiceTranscription.js";
+
 const INSTANCE_SCOPE_ID = "instance";
 
 export interface InstanceOperationsPolicy {
@@ -125,28 +127,37 @@ function descriptor(config: ServerConfig): ScopedSettingsDescriptor<InstanceOper
 
 export class InstanceOperationsSettingsService {
   private readonly store: ScopedSettingsStore;
+  private readonly db: Queryable;
 
   /** `db` binds the service to a caller's transaction (`system.instance_settings.update`). */
   constructor(private readonly config: ServerConfig, db?: Queryable) {
     if (!db && !config.databaseUrl) throw new Error("Instance operations settings require a database");
-    this.store = new ScopedSettingsStore(db ?? getDbPool(config.databaseUrl!));
+    this.db = db ?? getDbPool(config.databaseUrl!);
+    this.store = new ScopedSettingsStore(this.db);
   }
 
-  async get(): Promise<InstanceOperationsSettings> {
+  async get(adminUserId?: string): Promise<InstanceOperationsSettings> {
     const read = await this.store.get(descriptor(this.config), INSTANCE_SCOPE_ID);
     return {
       backup_service_enabled: this.config.backupEnabled,
       ...read.value,
+      voice_transcription: await readVoiceTranscriptionSettings(this.db, adminUserId),
       updated_at: read.row ? new Date(read.row.updated_at as string | Date).toISOString() : null,
     };
   }
 
   async update(userId: string, patch: InstanceOperationsSettingsUpdate): Promise<InstanceOperationsSettings> {
+    const { voice_transcription_enabled: enabled, voice_transcription_api_key: apiKey,
+      voice_transcription_cleanup_selection: cleanupSelection, voice_transcription_cleanup_enabled: cleanupEnabled, voice_transcription_provider: provider, voice_transcription_model: model, ...operatingPatch } = patch;
+    if (cleanupSelection !== undefined || cleanupEnabled !== undefined || enabled !== undefined || apiKey !== undefined || provider !== undefined || model !== undefined) {
+      await updateVoiceTranscriptionSettings(this.db, this.config, userId, { enabled, cleanupEnabled, cleanupSelection, apiKey, provider, model });
+      if (Object.keys(operatingPatch).length === 0) return this.get(userId);
+    }
     const definition = descriptor(this.config);
     const current = await this.store.get(definition, INSTANCE_SCOPE_ID);
     const merged: InstanceOperationsPolicy = {
       ...current.value,
-      ...patch,
+      ...operatingPatch,
     };
     const saved = await this.store.upsert(definition, INSTANCE_SCOPE_ID, {
       ...merged,
@@ -155,6 +166,7 @@ export class InstanceOperationsSettingsService {
     return {
       backup_service_enabled: this.config.backupEnabled,
       ...saved.value,
+      voice_transcription: await readVoiceTranscriptionSettings(this.db, userId),
       updated_at: new Date(saved.row!.updated_at as string | Date).toISOString(),
     };
   }

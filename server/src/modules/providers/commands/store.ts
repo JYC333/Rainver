@@ -146,6 +146,7 @@ function grantOut(row: {
 const TASK_REQUIRED_CAPABILITY: Record<string, (vendor: VendorDescriptor) => boolean> = {
   retrieval_embedding: (vendor) => vendor.supportsEmbedding,
   retrieval_rerank: (vendor) => vendor.supportsRerank,
+  voice_transcript_cleanup: (vendor) => vendor.supportsChat && !vendor.subscriptionOnly,
   retrieval_query_rewrite: (vendor) => vendor.supportsChat && !vendor.subscriptionOnly,
   retrieval_synthesis: (vendor) => vendor.supportsChat && !vendor.subscriptionOnly,
   prompt_revision: (vendor) => vendor.supportsChat && !vendor.subscriptionOnly,
@@ -163,7 +164,8 @@ function validateTaskProviderCompatibility(
   task: string,
   provider: ProviderRow,
 ): void {
-  if (providerSupportsTask(task, provider.provider_type)) return;
+  if (providerSupportsTask(task, provider.provider_type)
+    && (task !== "voice_transcript_cleanup" || configRecord(provider).credential_channel !== "managed_subscription_oauth")) return;
   throw new ProviderCommandValidationError(
     `Provider '${provider.id}' (${provider.provider_type}) is not compatible with task '${task}'`,
   );

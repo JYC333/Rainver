@@ -253,7 +253,7 @@ describe('Application tools in the Runs Rainver creates', () => {
     // The Project's Assistant manages its Rooms; a specialist is on the roster for a delegation.
     const manager = randomUUID(), specialist = randomUUID();
     await db.pool.query(`INSERT INTO agents (id,space_id,project_id,owner_user_id,name,status,agent_kind,current_version_id,visibility,created_at,updated_at) VALUES ($1,$2,$3,NULL,'Assistant','active','system_assistant',NULL,'space_shared',$4,$4)`, [manager, space, projectA, now]);
-    await db.pool.query(`INSERT INTO agent_versions (id,agent_id,space_id,version_label,system_prompt,context_policy_json,memory_policy_json,capabilities_json,tool_permissions_json,risk_level,follows_seed_key,created_at) VALUES ($1,$2,$3,'v1','Coordinate.','{}','{}','[]','{}','low','agent_role.personal_assistant.system',$4)`, [randomUUID(), manager, space, now]);
+    await db.pool.query(`INSERT INTO agent_versions (id,agent_id,space_id,version_label,system_prompt,context_policy_json,memory_policy_json,capabilities_json,tool_permissions_json,risk_level,follows_seed_key,created_at) VALUES ($1,$2,$3,'v1','Coordinate.','{}','{}','[]','{}','low','personal_assistant',$4)`, [randomUUID(), manager, space, now]);
     await db.pool.query(`UPDATE agents SET current_version_id=(SELECT id FROM agent_versions WHERE agent_id=$1) WHERE id=$1`, [manager]);
     await seedAgentWithVersion(db.pool, {agent: specialist, version: randomUUID(), space, owner, name: 'Specialist', seedDefaultRuntimeProfile: false, now});
     for (const [agent, name] of [[manager, 'Assistant'], [specialist, 'Specialist']]) {
@@ -279,6 +279,14 @@ describe('Application tools in the Runs Rainver creates', () => {
     // The person sends a message in the shared mainline Room.
     const sent = await new RoomService(config, db.pool).sendMessage(identity, room, conversation.id, {content: 'Track my ETH application.'});
     const roomRun = await started(sent.run_ids[0]!);
+    const direction = {scope_kind: 'exploratory', criteria: ['Funded systems PhDs in the UK']};
+    const draft = await call(roomRun, 'opportunity_schedule.draft', direction);
+    expect(draft.httpStatus, JSON.stringify(draft.body)).toBe(200);
+    const href = (draft.body as {data: {href: string}}).data.href;
+    const review = new URL(href, 'https://rainver.example');
+    expect(review.pathname).toBe(`/spaces/${space}/projects/${projectA}/plugins/phd_application/opportunities`);
+    expect(JSON.parse(review.searchParams.get('search_plan')!)).toEqual(direction);
+    expect((await db.pool.query("SELECT id FROM scheduler_tasks WHERE metadata_json->>'project_id'=$1", [projectA])).rows).toEqual([]);
     // Its delegation, as the manager's `agent.delegate` call reaches the group service.
     const group = (await new PgAgentGroupRepository(db.pool).getGroup(space, sent.task_group_ids[0]!))!;
     const spawned = await new AgentGroupRunService(config, db.pool).spawnChildRun(identity, {

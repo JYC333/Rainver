@@ -1,12 +1,13 @@
 import { StrictMode } from 'react'
 import ChatPanel from '../modules/agents/ChatPanel'
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest'
+import { toast } from 'sonner'
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom'
 
 // vi.mock factories are hoisted above the module body, so anything they reference
 // must be created via vi.hoisted (which runs first) to avoid a TDZ error.
-const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, runGetMock, proposalGetMock } = vi.hoisted(() => ({
+const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, followMock, runGetMock, proposalGetMock } = vi.hoisted(() => ({
   agent: {
     id: 'a1', space_id: 'personal-1', created_by_user_id: 'u1', name: 'Assistant',
     description: null, visibility: 'private', role_instruction: null, status: 'active',
@@ -19,15 +20,16 @@ const { agent, getMock, messagesMock, backendsMock, hostsMock, turnMock, runGetM
   backendsMock: vi.fn(),
   hostsMock: vi.fn(),
   turnMock: vi.fn(),
+  followMock: vi.fn(),
   runGetMock: vi.fn(),
   proposalGetMock: vi.fn(),
 }))
 
 vi.mock('../api/client', () => ({
-  agentsApi: { get: getMock, chat: vi.fn(), saveConversationSessionConfig: vi.fn(), conversationBackends: backendsMock, resetContext: vi.fn() },
+  agentsApi: { get: getMock, chat: vi.fn(), retryConversation: vi.fn(), saveConversationSessionConfig: vi.fn(), conversationBackends: backendsMock, resetContext: vi.fn() },
   sessionsApi: { messages: messagesMock },
   hostsApi: { list: hostsMock },
-  runsApi: { get: runGetMock, turn: turnMock },
+  runsApi: { get: runGetMock, turn: turnMock, followTurn: followMock },
   proposalsApi: { get: proposalGetMock },
   conversationInputApi: { uploadImage: vi.fn(), imageBlob: vi.fn(), deletePendingImage: vi.fn() },
   // The composer's knowledge-retrieval switch: off, as for a new conversation.
@@ -43,6 +45,7 @@ vi.mock('../contexts/SpaceContext', () => ({
 
 import AssistantChatPage from '../modules/agents/AssistantChatPage'
 import { agentsApi, conversationInputApi } from '../api/client'
+import { ApiRequestError } from '../api/transport'
 import { readConversationDraft, writeConversationDraft } from '../modules/conversation/conversationDraft'
 
 const routerFuture = { v7_relativeSplatPath: true, v7_startTransition: true } as const
@@ -95,6 +98,7 @@ describe('AssistantChatPage conversation backends', () => {
     messagesMock.mockReset()
     backendsMock.mockReset()
     vi.mocked(agentsApi.chat).mockReset()
+    vi.mocked(agentsApi.retryConversation).mockReset()
     getMock.mockResolvedValue(agent)
     messagesMock.mockResolvedValue([])
     backendsMock.mockResolvedValue({ options: [{
@@ -106,6 +110,7 @@ describe('AssistantChatPage conversation backends', () => {
     hostsMock.mockResolvedValue({ items: [] })
     turnMock.mockReset()
     turnMock.mockRejectedValue(new Error('no turn'))
+    followMock.mockReset()
     runGetMock.mockReset()
     runGetMock.mockRejectedValue(new Error('no run'))
     proposalGetMock.mockReset()
@@ -373,6 +378,59 @@ describe('AssistantChatPage conversation backends', () => {
     expect(screen.queryByText('Working…')).not.toBeInTheDocument()
   })
 
+  it('follows a turn still running when the conversation is reopened, then shows its saved reply', async () => {
+    // The person's message has a Run and no reply yet. Nothing else on the
+    // page would show that work or ever bring its reply in.
+    const userMessage = { id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }
+    messagesMock
+      .mockResolvedValueOnce([userMessage])
+      .mockResolvedValue([userMessage, {
+        id: 'm2', role: 'assistant', content: 'All done.', metadata_json: null, run_id: 'run-live',
+      }])
+    const working = {
+      schema_version: 'run_turn.v1', run_id: 'run-live', state: 'working',
+      source: 'run_events', blocked_on: null, cursor: 1, updated_at: null,
+      parts: [{ type: 'text', index: 0, text: 'Still going', streamed: true }],
+    }
+    turnMock.mockResolvedValue(working)
+    let finish!: () => void
+    followMock.mockImplementation((_runId: string, options: { onTurn: (turn: unknown) => void }) => {
+      options.onTurn(working)
+      return new Promise(resolve => { finish = () => resolve({ ...working, state: 'done' }) })
+    })
+
+    renderPage('/agents/a1/chat?session=session-live')
+
+    expect(await screen.findByText('Still going')).toBeInTheDocument()
+    expect(followMock).toHaveBeenCalledWith('run-live', expect.objectContaining({ spaceId: 'personal-1' }))
+    // The composer is held while that turn runs, as it is for one sent here.
+    const input = await screen.findByPlaceholderText(/ask your assistant/i)
+    fireEvent.change(input, { target: { value: 'another thing' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(agentsApi.chat).not.toHaveBeenCalled()
+
+    await act(async () => { finish() })
+    expect(await screen.findByText('All done.')).toBeInTheDocument()
+    expect(screen.queryByText('Still going')).not.toBeInTheDocument()
+  })
+
+  it('does not follow a reopened conversation whose last message already has its reply', async () => {
+    messagesMock.mockResolvedValue([
+      { id: 'm1', role: 'user', content: 'Hi.', metadata_json: null, run_id: 'run-done' },
+      { id: 'm2', role: 'assistant', content: 'Hello.', metadata_json: null, run_id: 'run-done' },
+    ])
+    turnMock.mockResolvedValue({
+      schema_version: 'run_turn.v1', run_id: 'run-done', state: 'done',
+      source: 'run_events', blocked_on: null, cursor: 0, updated_at: null, parts: [],
+    })
+
+    renderPage('/agents/a1/chat?session=session-done')
+
+    expect(await screen.findByText('Hello.')).toBeInTheDocument()
+    await enabledComposer()
+    expect(followMock).not.toHaveBeenCalled()
+  })
+
   it('reads turns for the tail of a long conversation, not for every reply', async () => {
     // One read per reply is one `loadRunTurn` per reply. A long conversation
     // would fan out uncapped on every reload.
@@ -392,6 +450,503 @@ describe('AssistantChatPage conversation backends', () => {
     // The tail is what gets read, not an arbitrary slice.
     expect(turnMock).toHaveBeenCalledWith('run-59', expect.any(Object))
     expect(turnMock).not.toHaveBeenCalledWith('run-0', expect.any(Object))
+  })
+
+  describe('recovering turns this panel did not watch end', () => {
+    const turnOf = (runId: string, state: string, text = '') => ({
+      schema_version: 'run_turn.v1', run_id: runId, state,
+      source: 'run_events', blocked_on: null, cursor: 1, updated_at: null,
+      parts: text ? [{ type: 'text', index: 0, text, streamed: true }] : [],
+    })
+    const failedRun = (id: string) => ({
+      id, space_id: 'personal-1', agent_id: 'a1', status: 'failed', owner_user_id: 'u1', instructed_by_user_id: 'u1',
+      session_id: 's1', parent_run_id: null, error_json: null, contract_snapshot_json: null, effective_access_level: 'full',
+    })
+    /** The follows opened in a request lifetime that is still live — a development replay cancels the first. */
+    const liveFollows = () => followMock.mock.calls.filter(call => !(call[1] as { signal?: AbortSignal }).signal?.aborted)
+    /** Ends the wait before the next read of a reply, as the browser coming back online does. */
+    const backOnline = () => act(async () => { window.dispatchEvent(new Event('online')) })
+
+    it('follows a retry of an earlier turn that was still running when the conversation is reopened', async () => {
+      // A failed, B was sent and answered, then A was retried. The retry is
+      // recorded on A, so looking only at the last message — B, answered —
+      // would leave it unwatched with the composer open beside it.
+      const rows = [
+        { id: 'a', role: 'user', content: 'First ask.', metadata_json: { retry_run_ids: ['run-a2'] }, run_id: 'run-a1' },
+        { id: 'b', role: 'user', content: 'Second ask.', metadata_json: null, run_id: 'run-b' },
+        { id: 'b-reply', role: 'assistant', content: 'Second answer.', metadata_json: null, run_id: 'run-b' },
+      ]
+      messagesMock.mockResolvedValueOnce(rows).mockResolvedValue([...rows, {
+        id: 'a-reply', role: 'assistant', content: 'First answer, at last.', run_id: 'run-a2',
+        metadata_json: { artifact_refs: ['artifact-1'] },
+      }])
+      turnMock.mockImplementation(async (runId: string) => turnOf(runId, runId === 'run-a2' ? 'working' : 'done', runId === 'run-a2' ? 'Retrying the first' : ''))
+      let finish!: () => void
+      followMock.mockImplementation((runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', 'Retrying the first'))
+        return new Promise(resolve => { finish = () => resolve(turnOf(runId, 'done')) })
+      })
+
+      renderPage('/agents/a1/chat?session=session-history')
+
+      expect(await screen.findByText('Retrying the first')).toBeInTheDocument()
+      expect(followMock).toHaveBeenCalledTimes(1)
+      expect(followMock).toHaveBeenCalledWith('run-a2', expect.any(Object))
+      // The Run the retry replaced is settled history: it is neither read nor followed.
+      expect(turnMock).not.toHaveBeenCalledWith('run-a1', expect.any(Object))
+      const input = await screen.findByPlaceholderText(/ask your assistant/i)
+      fireEvent.change(input, { target: { value: 'another thing' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(agentsApi.chat).not.toHaveBeenCalled()
+
+      await act(async () => { finish() })
+      expect(await screen.findByText('First answer, at last.')).toBeInTheDocument()
+      // The saved reply arrives whole, not only as text.
+      expect(await screen.findByRole('link', { name: /artifact/i })).toHaveAttribute('href', expect.stringContaining('/artifacts/artifact-1'))
+      await enabledComposer()
+    })
+
+    it('holds the composer until every turn found running has settled', async () => {
+      const rows = [
+        { id: 'a', role: 'user', content: 'Held on quota.', metadata_json: null, run_id: 'run-a' },
+        { id: 'b', role: 'user', content: 'Running.', metadata_json: null, run_id: 'run-b' },
+      ]
+      messagesMock.mockResolvedValueOnce(rows).mockResolvedValue([...rows,
+        { id: 'a-reply', role: 'assistant', content: 'A is done.', metadata_json: null, run_id: 'run-a' },
+        { id: 'b-reply', role: 'assistant', content: 'B is done.', metadata_json: null, run_id: 'run-b' },
+      ])
+      turnMock.mockImplementation(async (runId: string) => turnOf(runId, 'working', `${runId} working`))
+      const finish = new Map<string, () => void>()
+      followMock.mockImplementation((runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', `${runId} working`))
+        return new Promise(resolve => finish.set(runId, () => resolve(turnOf(runId, 'done'))))
+      })
+
+      renderPage('/agents/a1/chat?session=session-two')
+
+      expect(await screen.findByText('run-a working')).toBeInTheDocument()
+      expect(await screen.findByText('run-b working')).toBeInTheDocument()
+      expect(followMock.mock.calls.map(call => call[0])).toEqual(['run-a', 'run-b'])
+      const input = await screen.findByPlaceholderText(/ask your assistant/i)
+      const trySend = () => {
+        fireEvent.change(input, { target: { value: 'another thing' } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+      }
+
+      // One settling does not release what the other still holds.
+      await act(async () => { finish.get('run-b')!() })
+      expect(await screen.findByText('B is done.')).toBeInTheDocument()
+      trySend()
+      expect(agentsApi.chat).not.toHaveBeenCalled()
+
+      await act(async () => { finish.get('run-a')!() })
+      expect(await screen.findByText('A is done.')).toBeInTheDocument()
+      vi.mocked(agentsApi.chat).mockImplementation(() => new Promise(() => {}))
+      await waitFor(() => { trySend(); expect(agentsApi.chat).toHaveBeenCalledTimes(1) })
+    })
+
+    it('follows a reopened turn once when its effects are replayed', async () => {
+      const userMessage = { id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }
+      messagesMock.mockResolvedValue([userMessage])
+      turnMock.mockResolvedValue(turnOf('run-live', 'working', 'Still going'))
+      followMock.mockImplementation((runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', 'Still going'))
+        return new Promise(() => {})
+      })
+
+      render(
+        <StrictMode>
+          <MemoryRouter initialEntries={['/agents/a1/chat?session=session-strict']} future={routerFuture}>
+            <Routes><Route path="/agents/:agentId/chat" element={<AssistantChatPage />} /></Routes>
+          </MemoryRouter>
+        </StrictMode>,
+      )
+
+      await waitFor(() => expect(liveFollows()).toHaveLength(1))
+      // One placeholder, one stream.
+      expect(await screen.findAllByText('Still going')).toHaveLength(1)
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+      expect(liveFollows()).toHaveLength(1)
+      expect(screen.getAllByText('Still going')).toHaveLength(1)
+    })
+
+    it('keeps a finished turn finished while the read of its reply fails, and reads it again', async () => {
+      // The server settled the turn as done. A failed read of what it wrote
+      // is a failed read: shown as a failed turn, the person sends it again
+      // and it runs twice.
+      const userMessage = { id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }
+      messagesMock
+        .mockResolvedValueOnce([userMessage])
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockRejectedValueOnce(new ApiRequestError('Bad gateway', 502))
+        .mockResolvedValue([userMessage, { id: 'm2', role: 'assistant', content: 'All done.', metadata_json: null, run_id: 'run-live' }])
+      turnMock.mockResolvedValue(turnOf('run-live', 'working', 'Still going'))
+      let finish!: () => void
+      followMock.mockImplementation((runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', 'Still going'))
+        return new Promise(resolve => { finish = () => resolve(turnOf(runId, 'done')) })
+      })
+
+      renderPage('/agents/a1/chat?session=session-reply')
+      expect(await screen.findByText('Still going')).toBeInTheDocument()
+      await act(async () => { finish() })
+
+      // Both failed reads have happened; the turn is neither failed nor released.
+      await waitFor(() => expect(messagesMock).toHaveBeenCalledTimes(2))
+      await backOnline()
+      await waitFor(() => expect(messagesMock).toHaveBeenCalledTimes(3))
+      expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
+      expect(screen.getByText('Still going')).toBeInTheDocument()
+      const input = await screen.findByPlaceholderText(/ask your assistant/i)
+      fireEvent.change(input, { target: { value: 'again' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(agentsApi.chat).not.toHaveBeenCalled()
+
+      await backOnline()
+      expect(await screen.findByText('All done.')).toBeInTheDocument()
+      expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
+    })
+
+    it('does not show a finished turn as failed when its reply can no longer be read', async () => {
+      const userMessage = { id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-live' }
+      messagesMock
+        .mockResolvedValueOnce([userMessage])
+        .mockRejectedValue(new ApiRequestError('Session not found', 404))
+      turnMock.mockResolvedValue(turnOf('run-live', 'working', 'What was streamed'))
+      followMock.mockImplementation(async (runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', 'What was streamed'))
+        return turnOf(runId, 'done', 'What was streamed')
+      })
+
+      renderPage('/agents/a1/chat?session=session-refused')
+
+      await enabledComposer()
+      // Refused once, not read again; the streamed text stays as a finished turn.
+      expect(messagesMock).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('What was streamed')).toBeInTheDocument()
+      expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
+    })
+
+    it.each(['succeeded', 'degraded'] as const)('says, after a reload, why a %s Run whose reply was not delivered is not retried', async status => {
+      messagesMock.mockResolvedValue([
+        { id: 'm1', role: 'user', content: 'Do it once.', metadata_json: null, run_id: 'run-done' },
+      ])
+      // The Run carried its instruction out; publishing its reply failed, so its turn reads failed.
+      turnMock.mockImplementation(async (runId: string) => turnOf(runId, 'failed'))
+      runGetMock.mockImplementation(async (runId: string) => ({ ...failedRun(runId), status }))
+
+      renderPage('/agents/a1/chat?session=session-undelivered')
+
+      const controls = await screen.findByTestId('conversation-run-controls-run-done')
+      expect(await within(controls).findByText(/reply could not be delivered/i)).toBeVisible()
+      expect(within(controls).queryByRole('button', { name: /retry turn/i })).not.toBeInTheDocument()
+      expect(followMock).not.toHaveBeenCalled()
+    })
+
+    it('says so on the person\'s message when a completed Run\'s reply is not delivered live', async () => {
+      runGetMock.mockImplementation(async (runId: string) => ({ ...failedRun(runId), status: 'succeeded' }))
+      vi.mocked(agentsApi.chat).mockImplementationOnce(async (_agentId, _body, options) => {
+        options?.onAccepted?.({ ...acceptedDraftTurn, session_id: 'live-session', run_id: 'run-live-done' } as never)
+        return { ok: false, session_id: 'live-session', run_id: 'run-live-done', error: 'The reply could not be published', assistant_message: null, action_previews: [] } as never
+      })
+      renderPage()
+      const input = await enabledComposer()
+      fireEvent.change(input, { target: { value: 'Do it once.' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      const controls = await screen.findByTestId('conversation-run-controls-run-live-done')
+      expect(await within(controls).findByText(/reply could not be delivered/i)).toBeVisible()
+      expect(within(controls).queryByRole('button', { name: /retry turn/i })).not.toBeInTheDocument()
+    })
+
+    it('offers a retry only on the newest Run of a message', async () => {
+      // run-1 failed and was retried as run-2, which failed too. Retrying
+      // run-1 again would run an instruction its retry already replaced.
+      messagesMock.mockResolvedValue([
+        { id: 'm1', role: 'user', content: 'Try this.', metadata_json: { retry_run_ids: ['run-2'] }, run_id: 'run-1' },
+      ])
+      turnMock.mockImplementation(async (runId: string) => turnOf(runId, 'failed'))
+      runGetMock.mockImplementation(async (runId: string) => failedRun(runId))
+
+      renderPage('/agents/a1/chat?session=session-chain')
+
+      await waitFor(() => expect(runGetMock).toHaveBeenCalledWith('run-2', expect.any(Object)))
+      const retries = await screen.findAllByRole('button', { name: /retry turn/i })
+      expect(retries).toHaveLength(1)
+      expect(within(screen.getByTestId('conversation-run-controls-run-2')).getByRole('button', { name: /retry turn/i })).toBe(retries[0])
+      expect(followMock).not.toHaveBeenCalled()
+    })
+
+    it('sends a retry whose receipt was lost again under the same key', async () => {
+      messagesMock.mockResolvedValue([
+        { id: 'm1', role: 'user', content: 'Try this.', metadata_json: null, run_id: 'run-1' },
+      ])
+      turnMock.mockImplementation(async (runId: string) => turnOf(runId, 'failed'))
+      runGetMock.mockImplementation(async (runId: string) => failedRun(runId))
+      followMock.mockImplementation(() => new Promise(() => {}))
+      vi.mocked(agentsApi.retryConversation)
+        // The request reached the server or it did not: the client cannot tell.
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        // The server refused: nothing was recorded, and the refusal is kept against that key.
+        .mockRejectedValueOnce(new ApiRequestError('A turn is in progress', 409, 'operation_conflict'))
+        .mockResolvedValue({ schema_version: 'conversation_retry.v1', session_id: 'session-retry', run_id: 'run-2', run_ids: ['run-2'], retry_of_run_id: 'run-1', user_message_id: 'm1', status: 'queued', event_stream_url: '/api/v1/runs/run-2/turn/stream' } as never)
+
+      renderPage('/agents/a1/chat?session=session-retry')
+      const retry = await screen.findByRole('button', { name: /retry turn/i })
+      const keyOf = (call: number) => (vi.mocked(agentsApi.retryConversation).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+
+      fireEvent.click(retry)
+      await waitFor(() => expect(agentsApi.retryConversation).toHaveBeenCalledTimes(1))
+      await waitFor(() => expect(retry).not.toBeDisabled())
+      fireEvent.click(retry)
+      await waitFor(() => expect(agentsApi.retryConversation).toHaveBeenCalledTimes(2))
+      expect(keyOf(1)).toBe(keyOf(0))
+
+      // After a refusal the next attempt is a new command.
+      await waitFor(() => expect(retry).not.toBeDisabled())
+      fireEvent.click(retry)
+      await waitFor(() => expect(agentsApi.retryConversation).toHaveBeenCalledTimes(3))
+      expect(keyOf(2)).not.toBe(keyOf(1))
+      await waitFor(() => expect(followMock).toHaveBeenCalledWith('run-2', expect.any(Object)))
+      // The Run the retry replaced no longer offers one.
+      await waitFor(() => expect(within(screen.getByTestId('conversation-run-controls-run-1')).queryByRole('button', { name: /retry turn/i })).not.toBeInTheDocument())
+    })
+
+    it('sends a message whose receipt was lost again under the same key, as one message', async () => {
+      const keyOf = (call: number) => (vi.mocked(agentsApi.chat).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+      vi.mocked(agentsApi.chat)
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockImplementationOnce(async (_agentId, _body, options) => {
+          options?.onAccepted?.({ ...acceptedDraftTurn, session_id: 'lost-session', run_id: 'lost-run' } as never)
+          return { ok: true, session_id: 'lost-session', run_id: 'lost-run', reply: 'Answered once.', assistant_message: null, action_previews: [] } as never
+        })
+        .mockRejectedValueOnce(new ApiRequestError('A turn is in progress', 409, 'operation_conflict'))
+        .mockImplementation(() => new Promise(() => {}))
+
+      renderPage()
+      const input = await enabledComposer()
+      const submit = async (text: string, calls: number) => {
+        fireEvent.change(input, { target: { value: text } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+        await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(calls))
+      }
+
+      // The first message may or may not have reached the server. The draft is kept.
+      await submit('Only once, please', 1)
+      await screen.findByText('Could not complete')
+      await waitFor(() => expect(input).toHaveValue('Only once, please'))
+      // Sending it again replays that submission rather than adding a second
+      // Run — or, for a first message, a second conversation.
+      await submit('Only once, please', 2)
+      expect(keyOf(1)).toBe(keyOf(0))
+      expect(vi.mocked(agentsApi.chat).mock.calls[1]![1]).toEqual(vi.mocked(agentsApi.chat).mock.calls[0]![1])
+      expect(await screen.findByText('Answered once.')).toBeInTheDocument()
+      // What the unconfirmed attempt left is replaced, not repeated.
+      expect(screen.getAllByText('Only once, please')).toHaveLength(1)
+      expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
+
+      // A refused send recorded nothing: sending the same words again is a new command.
+      await submit('And another', 3)
+      await screen.findByText('Could not complete')
+      await submit('And another', 4)
+      expect(keyOf(3)).not.toBe(keyOf(2))
+      expect(keyOf(2)).not.toBe(keyOf(1))
+    })
+
+    it('keeps the key of each unconfirmed draft when another draft is tried in between', async () => {
+      const keyOf = (call: number) => (vi.mocked(agentsApi.chat).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+      const lost = () => new TypeError('Failed to fetch')
+      vi.mocked(agentsApi.chat)
+        .mockRejectedValueOnce(lost())                                                         // A: outcome unknown
+        .mockRejectedValueOnce(lost())                                                         // B: outcome unknown
+        .mockRejectedValueOnce(new ApiRequestError('A turn is in progress', 409, 'operation_conflict')) // C: refused
+        .mockRejectedValueOnce(lost())                                                         // A again: still unknown
+        .mockImplementation(() => new Promise(() => {}))                                       // B again
+      // In an existing conversation: a first message admits no other draft until it is confirmed (below).
+      renderPage('/agents/a1/chat?session=session-drafts')
+      const input = await enabledComposer()
+      const submit = async (text: string, calls: number) => {
+        await waitFor(() => expect(input).not.toBeDisabled())
+        fireEvent.change(input, { target: { value: text } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+        await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(calls))
+      }
+
+      await submit('Draft A', 1)
+      await submit('Draft B', 2)
+      await submit('Draft C', 3)
+      // A was possibly recorded before B and C were tried: sending A again replays A, it does not run A twice.
+      await submit('Draft A', 4)
+      expect(keyOf(3)).toBe(keyOf(0))
+      // And B, possibly recorded too, keeps its own key through all of that.
+      await submit('Draft B', 5)
+      expect(keyOf(4)).toBe(keyOf(1))
+      expect(new Set([keyOf(0), keyOf(1), keyOf(2)]).size).toBe(3)
+      // Each resend replaces what its earlier attempt left on screen.
+      // (The composer still holds B, whose resend has not been answered.)
+      const bubbles = (text: string) => screen.getAllByText(text, { ignore: 'textarea, script, style' })
+      expect(bubbles('Draft A')).toHaveLength(1)
+      expect(bubbles('Draft B')).toHaveLength(1)
+    })
+
+    it('recovers an unconfirmed first message only by sending it again, before any other draft', async () => {
+      // A first message whose receipt was lost may have started a conversation. Were another draft accepted
+      // meanwhile, the panel would move into that draft's conversation, where the first one no longer matches
+      // its key and would run a second time. So nothing else is sent until the first is confirmed.
+      const toastError = vi.spyOn(toast, 'error')
+      const keyOf = (call: number) => (vi.mocked(agentsApi.chat).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+      vi.mocked(agentsApi.chat)
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockImplementationOnce(async (_agentId, _body, options) => {
+          options?.onAccepted?.({ ...acceptedDraftTurn, session_id: 'first-session', run_id: 'first-run' } as never)
+          return { ok: true, session_id: 'first-session', run_id: 'first-run', reply: 'Answered A once.', assistant_message: null, action_previews: [] } as never
+        })
+        .mockImplementation(() => new Promise(() => {}))
+      renderPage()
+      const input = await enabledComposer()
+      const submit = async (text: string) => {
+        await waitFor(() => expect(input).not.toBeDisabled())
+        fireEvent.change(input, { target: { value: text } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+      }
+
+      await submit('First A')
+      await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(1))
+      // The page says what happened and the one way forward.
+      expect(await screen.findByText(/without us hearing back/i)).toBeInTheDocument()
+      toastError.mockClear()
+      await submit('Other B')
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.stringMatching(/without us hearing back/i)))
+      expect(agentsApi.chat).toHaveBeenCalledTimes(1)
+      expect(input).toHaveValue('Other B')
+
+      // The same request again, under its key: the server replays A rather than running it twice.
+      await submit('First A')
+      await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(2))
+      expect(keyOf(1)).toBe(keyOf(0))
+      expect(vi.mocked(agentsApi.chat).mock.calls[1]![1]).toEqual(vi.mocked(agentsApi.chat).mock.calls[0]![1])
+      expect(await screen.findByText('Answered A once.')).toBeInTheDocument()
+      await waitFor(() => expect(screen.queryByText(/without us hearing back/i)).not.toBeInTheDocument())
+
+      // Confirmed: B is now sent, into A's conversation, as a new submission.
+      await submit('Other B')
+      await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(3))
+      expect(vi.mocked(agentsApi.chat).mock.calls[2]![1]).toMatchObject({ message: 'Other B', session_id: 'first-session' })
+      expect(keyOf(2)).not.toBe(keyOf(0))
+      toastError.mockRestore()
+    })
+
+    it('refuses a new draft rather than forget an unconfirmed one once the panel holds its limit', async () => {
+      const toastError = vi.spyOn(toast, 'error')
+      const keyOf = (call: number) => (vi.mocked(agentsApi.chat).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+      vi.mocked(agentsApi.chat).mockRejectedValue(new TypeError('Failed to fetch'))
+      renderPage('/agents/a1/chat?session=session-drafts')
+      const input = await enabledComposer()
+      const submit = async (text: string) => {
+        await waitFor(() => expect(input).not.toBeDisabled())
+        fireEvent.change(input, { target: { value: text } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+      }
+      for (let index = 0; index < 8; index += 1) {
+        await submit(`Unconfirmed ${index}`)
+        await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(index + 1))
+      }
+
+      // A ninth different submission would need a ninth key: it is not sent, and the draft stays.
+      toastError.mockClear()
+      await submit('One more')
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(expect.stringMatching(/may not have arrived/i)))
+      expect(agentsApi.chat).toHaveBeenCalledTimes(8)
+      expect(input).toHaveValue('One more')
+      // None of the eight was forgotten: the oldest is still replayed under its key.
+      await submit('Unconfirmed 0')
+      await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(9))
+      expect(keyOf(8)).toBe(keyOf(0))
+      toastError.mockRestore()
+    })
+  })
+
+  describe('through the real turn stream', () => {
+    // `agentsApi.chat` and `runsApi.followTurn` are the API's own code here; only `fetch` is a double.
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+    const turnFrame = (runId: string, state: string, text: string) => ({
+      schema_version: 'run_turn.v1', run_id: runId, state, source: 'run_events', blocked_on: null, cursor: 1, updated_at: null,
+      parts: [{ type: 'text', index: 0, text }],
+    })
+    /** Sends its frames, then the connection breaks before the server's close arrives. */
+    const framesThenBreak = (frames: Array<{ event: string; data: unknown }>) => {
+      let sent = false
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (sent) { controller.error(new TypeError('network error')); return }
+          sent = true
+          controller.enqueue(new TextEncoder().encode(frames.map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`).join('')))
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    const reply = (runId: string, content: string) => ({
+      id: `${runId}-reply`, session_id: 'session-live', space_id: 'personal-1', user_id: 'u1', role: 'assistant',
+      content, metadata_json: null, parent_message_id: null, run_id: runId, created_at: '2026-11-26T10:00:00.000Z',
+    })
+    let streams = 0
+    const realFetch = globalThis.fetch
+
+    beforeEach(async () => {
+      streams = 0
+      const conversation = await import('../api/conversation')
+      vi.mocked(agentsApi.chat).mockImplementation((agentId, body, options) => conversation.postChatTurn(agentId, body, options))
+      followMock.mockImplementation((runId: string, options: Parameters<typeof conversation.followTurn>[1]) => conversation.followTurn(runId, options))
+    })
+    afterEach(() => { globalThis.fetch = realFetch })
+
+    /**
+     * A stream for each Run: the first connection delivers the settled state and then breaks; any
+     * further connection is refused, as for a reader who has since lost the Run. Before the fix, that
+     * refusal on the reconnect turned the finished turn into a failed one.
+     */
+    const stubStream = (runId: string, text: string, messages: () => Response) => {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/actions/agent.chat.send')) return json({ status: 'succeeded', data: { ...acceptedDraftTurn, space_id: 'personal-1', session_id: 'session-live', run_id: runId, event_stream_url: `/api/v1/runs/${runId}/turn/stream` } }, 202)
+        if (url.endsWith(`/runs/${runId}/turn/stream`)) {
+          streams += 1
+          return streams > 1
+            ? json({ error: { code: 'run_not_found', message: 'Run not found' } }, 404)
+            : framesThenBreak([
+              { event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: turnFrame(runId, 'working', text) } },
+              { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: runId, state: 'done', blocked_on: null } },
+            ])
+        }
+        if (url.endsWith('/sessions/session-live/messages')) return messages()
+        return json({ error: { code: 'not_found', message: 'Not found' } }, 404)
+      }) as typeof fetch
+    }
+
+    it('keeps a sent turn finished when its stream breaks after the settled frame', async () => {
+      stubStream('run-sent', 'Streamed answer', () => json([reply('run-sent', 'Saved answer.')]))
+      renderPage()
+      const input = await enabledComposer()
+      fireEvent.change(input, { target: { value: 'hello' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+
+      expect(await screen.findByText('Saved answer.')).toBeInTheDocument()
+      expect(streams).toBe(1)
+      expect(screen.queryByText(/could not complete/i)).not.toBeInTheDocument()
+      expect(screen.queryByText(/run not found/i)).not.toBeInTheDocument()
+    })
+
+    it('keeps a reopened turn finished when its stream breaks after the settled frame', async () => {
+      const userMessage = { id: 'm1', role: 'user', content: 'Do the long thing.', metadata_json: null, run_id: 'run-open' }
+      messagesMock.mockResolvedValueOnce([userMessage]).mockResolvedValue([userMessage, reply('run-open', 'Saved at last.')])
+      turnMock.mockResolvedValue(turnFrame('run-open', 'working', 'Still going'))
+      stubStream('run-open', 'Still going', () => json([]))
+      renderPage('/agents/a1/chat?session=session-live')
+
+      expect(await screen.findByText('Saved at last.')).toBeInTheDocument()
+      expect(streams).toBe(1)
+      expect(screen.queryByText(/could not complete/i)).not.toBeInTheDocument()
+      expect(screen.queryByText(/run not found/i)).not.toBeInTheDocument()
+    })
   })
 
   it('still shows Thinking after a reload of a conversation whose history has turns', async () => {
@@ -786,6 +1341,44 @@ describe('AssistantChatPage conversation backends', () => {
       text: 'next instruction', input_parts: [{ media_id: 'next.png' }],
     })
     expect(readConversationDraft('direct:a1::new')).toBeNull()
+  })
+
+  it('recovers an unconfirmed first message from its note after its attachment was removed, keeping the edited draft', async () => {
+    // Re-uploading a removed image makes a new reference, so the person could not rebuild the request by hand.
+    const keyOf = (call: number) => (vi.mocked(agentsApi.chat).mock.calls[call]![2] as { idempotencyKey: string }).idempotencyKey
+    vi.mocked(agentsApi.chat)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockImplementationOnce(async (_agentId, _body, options) => {
+        options?.onAccepted?.(acceptedDraftTurn)
+        return { ok: true, session_id: 'draft-session', run_id: 'draft-run', reply: 'Answered once.', assistant_message: null, action_previews: [] } as never
+      })
+    renderPage()
+    const input = await enabledComposer()
+    fireEvent.change(input, { target: { value: 'original task' } })
+    pasteDraftImage(input, 'submitted.png')
+    await screen.findByRole('button', { name: 'Remove submitted.png' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(1))
+    const recover = await screen.findByRole('button', { name: 'Send first message again' })
+
+    await waitFor(() => expect(input).not.toBeDisabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Remove submitted.png' }))
+    fireEvent.change(input, { target: { value: 'edited meanwhile' } })
+    fireEvent.change(input, { target: { value: 'original task' } })
+    pasteDraftImage(input, 'later.png')
+    await screen.findByRole('button', { name: 'Remove later.png' })
+
+    fireEvent.click(recover)
+    await waitFor(() => expect(agentsApi.chat).toHaveBeenCalledTimes(2))
+    expect(keyOf(1)).toBe(keyOf(0))
+    expect(vi.mocked(agentsApi.chat).mock.calls[1]![1]).toEqual(vi.mocked(agentsApi.chat).mock.calls[0]![1])
+    expect(vi.mocked(agentsApi.chat).mock.calls[1]![1]).toMatchObject({ message: 'original task', input_parts: [{ media_id: 'submitted.png' }] })
+    expect(await screen.findByText('Answered once.')).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Send first message again' })).not.toBeInTheDocument())
+    // The newer draft keeps even text edited back to the same value.
+    expect(input).toHaveValue('original task')
+    expect(screen.getByRole('button', { name: 'Remove later.png' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Remove submitted.png' })).not.toBeInTheDocument()
   })
 
   it('preserves edits made before acceptance when binding a new Session', async () => {

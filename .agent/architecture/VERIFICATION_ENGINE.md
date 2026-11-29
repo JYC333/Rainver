@@ -124,3 +124,33 @@ For a successful runtime:
 TaskEvaluation bridges carry the verification summary in their checklist and
 surface failed/incomplete results as known issues. Read-only routes are
 `GET /api/v1/runs/:runId/verification` and its plural alias.
+
+## Verification during development conversations
+
+`workspace.development_verification.request` queues a browser or PostgreSQL
+check before the Agent turn ends. Its job runs on the same paired Linux Host
+that owns the current Project conversation's root worktree. Only a directly
+instructed, write-capable Run for the Host owner can request it. The location
+must be enabled on the Host. The server rechecks Project access, grants,
+change-set ownership and the latest launch identity before dispatch and
+before releasing the result. The Host independently resolves the live
+launch's worktree and output path. A reserved job lane allows an Agent to
+poll even when the other lanes are all executing Runs.
+
+The Host sends a read-only copy of the current Git tree, including uncommitted
+work and excluding ignored new files and known credential paths, into a
+single-use container over stdin. The runner uses a prebuilt immutable image
+and disposable, bounded filesystems. It receives no Host directory, Docker
+socket, runtime credentials, or external network. Browser checks preview the
+built web app on internal loopback and capture desktop and mobile PNGs. A
+named local fixture can exercise authenticated routes with synthetic data.
+PostgreSQL checks use a real PG18/pgvector cluster with the regular migration
+and database-cloning fixture. See [Host setup](../modules/hosts.md#development-verification).
+
+The Agent polls `workspace.development_verification.get` in the same launch.
+The result distinguishes check failure, cancellation, and environment
+unavailability, with the source tree ID and bounded diagnostics. Approved
+PNG names resolve under the Run's `RAINVER_OUTPUT_DIR` during the turn and
+flow into the ordinary Run output upload when the turn completes. These jobs
+are on-demand evidence. Existing Task and merge completion rules still
+consume their declared verification results.

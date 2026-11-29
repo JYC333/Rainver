@@ -4,6 +4,9 @@ import {
   attentionGroup, createAgentWorkResolver, initiallyUnread, isMine, supersededAgentRuns, type WorkRunFacts,
 } from "../src/modules/agentAttention/semantics.js";
 
+import { projectWorks } from "../src/modules/agentAttention/readModel.js";
+import type { RunFact } from "../src/modules/agentAttention/repository.js";
+
 // Questions, retention, result revisions and the projected retry members are
 // protected on their real paths in agentAttentionDb/LineageDb/SnapshotDb tests.
 const run = (id: string, facts: Partial<WorkRunFacts> = {}): WorkRunFacts => ({ id, space_id: "space", execution_kind: "agent", ...facts });
@@ -109,4 +112,35 @@ describe("Retry supersession", () => {
     expect(superseded([retryRun("old"), retryRun("new", { retry_of_run_id: "old", space_id: "other" })])).toEqual([]);
     expect(superseded([retryRun("old"), retryRun("new", { retry_of_run_id: "old", session_id: "other" })])).toEqual([]);
   });
+});
+
+it("projects the latest activity and preserves reason order across member Runs", () => {
+  const run: RunFact = {
+    id: "run-b", space_id: "space", execution_kind: "agent", agent_id: "agent",
+    session_id: "session", session_title: "Session", session_readable: true,
+    automation_id: null, workflow_execution_id: null, autonomy_tick_id: null,
+    autonomy_candidate_id: null, contract_source: null, status: "waiting_for_review",
+    owner_user_id: "viewer", instructed_by_user_id: null, project_id: null,
+    room_id: null, group_title: null, access_level: "full",
+    created_at: "2026-11-28T09:00:00Z", started_at: null, ended_at: null,
+    attempt_id: null, result_at: null, retry_superseded: false, retry_of_run_id: null,
+    run_role: "execution", task_run_role: null, task_role: null, plan_id: null,
+    plan_node_id: null, authorization_request_id: null, authorization_pending: false,
+    supervisor_review: true, message_id: null, message_revision: null, message_at: null,
+    question_open: false, question_user_id: null, wait_quota: false, wait_turn: false,
+    wait_scope: null, dependency_run_ids: [], chat_completed: null, is_chat_turn: false,
+    pending_delegations: false, superseded_by_delegation_continuation: false,
+  };
+
+  const items = projectWorks({
+    userId: "viewer", baseline: "2026-11-28T00:00:00Z", tasks: [], reads: [], extras: [],
+    runs: [run, { ...run, id: "run-a", ended_at: "2026-11-28 12:00:00.123456+02" }],
+  });
+
+  expect(items).toHaveLength(1);
+  expect(items[0]?.last_activity_at).toBe("2026-11-28T10:00:00.123Z");
+  expect(items[0]?.reasons).toMatchObject([
+    { kind: "run_decision", run_id: "run-a" },
+    { kind: "run_decision", run_id: "run-b" },
+  ]);
 });

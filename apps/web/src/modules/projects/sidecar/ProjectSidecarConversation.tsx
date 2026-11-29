@@ -17,6 +17,8 @@ export interface ProjectSidecarConversationProps {
   projectId: string
   roomId: string
   sessionId: string
+  recipientAgentId?: string
+  onClearRecipient: () => void
   conversations: RoomConversationRecord[]
   executionReady: boolean
   executionSummary: ConversationExecutionSummary | null
@@ -29,6 +31,8 @@ export interface ProjectSidecarConversationProps {
   onReadyChange: (ready: boolean) => void
   onSummaryChange: (summary: ConversationExecutionSummary | null) => void
   onConversationUpdated: (conversation: RoomConversationRecord) => void
+  /** A read of the conversation failed; a refusal means it is no longer this viewer's to read. */
+  onReadError?: (error: unknown) => void
 }
 
 export default function ProjectSidecarConversation(props: ProjectSidecarConversationProps) {
@@ -42,6 +46,8 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
       // offered and the toolbar hides it.
       siblingConversations={props.conversations}
       roomId={props.roomId}
+      recipientAgentId={props.recipientAgentId}
+      onClearRecipient={props.onClearRecipient}
       conversationId={props.sessionId || null}
       executionReady={props.executionReady}
       participantAgentIds={executionSummary?.state === 'initialized'
@@ -56,6 +62,7 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
           roomId={props.roomId}
           sessionId={props.sessionId || null}
           preferredProjectFolderId={props.selectedFolderId}
+          preferredParticipantId={props.recipientAgentId}
           onConversationCreated={props.onConversationCreated}
           onNewConversation={props.onNewConversation}
           onReadyChange={props.onReadyChange}
@@ -65,6 +72,7 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
       variant="panel"
       focusRefs={props.focusRefs}
       onConversationUpdated={props.onConversationUpdated}
+      onReadError={props.onReadError}
       emptyHint="Ask the Agent about what you are looking at — it already knows which Task that is."
     />
   )

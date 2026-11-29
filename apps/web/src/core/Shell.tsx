@@ -231,11 +231,12 @@ function ShellContent() {
   const sceneCollapsed = scene ? (collapsedScenes[scene.id] ?? false) : false
   const showSidebar = Boolean(scene) && !sceneCollapsed
   const module = moduleForPath(logicalPath, effectiveModules)
-  const title = logicalPath === '/settings/security' ? t('settings.account_security') : scene
+  const title = logicalPath === '/settings/shortcuts' ? t('settings.shortcuts.title') : logicalPath === '/settings/security' ? t('settings.account_security') : scene
     ? t(`nav.${scene.id}`, { defaultValue: t(`modules.${scene.id}`, { defaultValue: scene.title }) })
     : isHome ? t('nav.home') : module ? t(`modules.${module.id}`, { defaultValue: module.label }) : 'rainver'
   const permissionSpaceId = activeSpaceId ?? preferredSpaceId
-  const permissionRole = spaces.find(s => s.id === permissionSpaceId)?.role
+  const navigationSpace = spaces.find(s => s.id === permissionSpaceId)
+  const permissionRole = navigationSpace?.role
   const canManageSpace = permissionRole === 'owner' || permissionRole === 'admin'
   const canManageInstance = Boolean(currentUser?.is_instance_admin)
 
@@ -263,6 +264,7 @@ function ShellContent() {
         expanded={railExpanded}
         onToggle={() => setRailExpanded(v => !v)}
         spaceId={preferredSpaceId}
+        navigationSpace={navigationSpace}
         canManageSpace={canManageSpace}
         canManageInstance={canManageInstance}
         pendingReviewCount={pendingReviewCount}
@@ -296,7 +298,7 @@ function ShellContent() {
           <Outlet />
         </main>
 
-        <div data-shell-chrome data-app-chrome className="contents"><MobileTabBar spaceId={preferredSpaceId} pendingReviewCount={pendingReviewCount} canManageSpace={canManageSpace} canManageInstance={canManageInstance} pluginModules={pluginNavItems} /></div>
+        <div data-shell-chrome data-app-chrome className="contents"><MobileTabBar spaceId={preferredSpaceId} navigationSpace={navigationSpace} pendingReviewCount={pendingReviewCount} canManageSpace={canManageSpace} canManageInstance={canManageInstance} pluginModules={pluginNavItems} /></div>
       </div>
 
       <div data-shell-chrome data-app-chrome className="contents"><FloatingQuickCapture /></div>

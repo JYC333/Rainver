@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { agentRolesApi, agentsApi, projectsApi, roomsApi } from '../../api/client'
 import { refusalCode, refusalMetadata } from '../../api/transport'
@@ -42,6 +42,16 @@ async function roleAgents(roleId: string): Promise<AgentOut[]> {
   }
 }
 
+/**
+ * The Role's Agents confirmed to be from its current release: read with the
+ * Role's current version. Anything else (an earlier release, or an Agent whose
+ * release was not read) is not current.
+ */
+function currentRelease(role: AgentRoleOut | null, agents: AgentOut[]): Set<string> {
+  const version = role?.current_version_id
+  return new Set(version ? agents.filter(agent => agent.source_role_version_id === version).map(agent => agent.id) : [])
+}
+
 /** The refusal's names for its member ids, in the server's order. */
 function sharedPeople(error: unknown, memberIds: string[]): string[] {
   const members = refusalMetadata(error)?.members
@@ -78,14 +88,14 @@ function sharedPeople(error: unknown, memberIds: string[]): string[] {
  * creates a Room, and there is no separate chat entry: the conversation is the
  * Room's.
  */
-export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: string; projectId: string; canWrite: boolean | undefined }) {
+export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut }: { pluginId: string; projectId: string; canWrite: boolean | undefined; searchShortcut?: { onSetup: () => void; revision: number; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean } }) {
   const { t } = useAppTranslation()
   const [role, setRole] = useState<AgentRoleOut | null>(null)
   const [rooms, setRooms] = useState<ProjectRoomSummary[]>([])
   const [fromRole, setFromRole] = useState<AgentOut[]>([])
   const [candidates, setCandidates] = useState<Candidates | null>(null)
   const [reload, setReload] = useState(0)
-  const [placed, setPlaced] = useState<{ roomId: string; agent: string } | null>(null)
+  const [placed, setPlaced] = useState<{ roomId: string; agent: string; agentId: string } | null>(null)
   // Whether this Project's Rooms have been checked for the assistant: until then nothing is shown,
   // so a Project already set up never flashes the setup form while its Rooms are read. A Room that
   // could not be read leaves it unknown (`failed`), never "not set up": that would offer a second one.
@@ -101,45 +111,84 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
   // The Agent "Create" already made: a retry after a failed add reuses it
   // rather than creating a second one, whatever the candidate list says.
   const created = useRef<{ id: string; name: string } | null>(null)
+  // Everything above belongs to one visit: one plugin in one Project while
+  // the card is mounted. On a switch it is dropped in the render that switches
+  // (before anything of the old scope is shown or sent): a pick, an open
+  // editor, a pending share or an Agent created for Project A is never offered,
+  // shown or added in Project B. Each visit is a new object, never a key that
+  // comes back: after A → B → A, or leaving the page, an answer to an earlier
+  // visit matches nothing, so it writes no state, sends nothing further and
+  // opens no Room.
+  const scopeKey = `${pluginId}:${projectId}`
+  const visit = useRef<object>({})
+  const [shownScope, setShownScope] = useState(scopeKey)
+  if (shownScope !== scopeKey) {
+    setShownScope(scopeKey)
+    visit.current = {}
+    created.current = null
+    setRole(null)
+    setRooms([])
+    setFromRole([])
+    setCandidates(null)
+    setPlaced(null)
+    setProbe('loading')
+    setRoomId('')
+    setPicked(null)
+    setEditing(false)
+    setBusy(false)
+    setSharePending(null)
+  }
+  // Leaving the page ends the visit too, in the commit that removes the card:
+  // a passive cleanup can run after an answer already resumed (a transition's
+  // commit defers it). StrictMode's replay ends only the replayed mount's visit;
+  // the check it repeats starts in the fresh one.
+  useLayoutEffect(() => () => { visit.current = {} }, [])
 
   const load = useCallback(async (prefer?: string) => {
     const run = ++generation.current
-    const live = () => run === generation.current
-    let own: AgentRoleOut | null
+    const own = visit.current
+    // A check of a plugin or Project no longer shown writes nothing, even before the next check starts.
+    const live = () => run === generation.current && visit.current === own
+    let role: AgentRoleOut | null
     try {
       // Asked with this Project: a plugin's Role exists only where it is bound and enabled.
       const roles = await agentRolesApi.list({ status: 'published', project_id: projectId })
-      own = roles.find(item => item.source_plugin_id === pluginId) ?? null
+      role = roles.find(item => item.source_plugin_id === pluginId) ?? null
     } catch {
       // Unknown, not "this plugin has no Role": offer a retry and keep the Role already shown.
       if (live()) setProbe('failed')
       return
     }
     if (!live()) return
-    setRole(own)
-    if (!own) return
+    setRole(role)
+    if (!role) { setPlaced(null); setProbe('ready'); return }
     try {
-      const [roomPage, fetched] = await Promise.all([projectsApi.rooms(projectId, { limit: 100 }), roleAgents(own.id)])
+      const [roomPage, fetched] = await Promise.all([projectsApi.rooms(projectId, { limit: 100 }), roleAgents(role.id)])
       if (!live()) return
-      const agents = fetched.filter(agent => agent.source_role_id === own.id && agent.status === 'active')
+      const agents = fetched.filter(agent => agent.source_role_id === role.id && agent.status === 'active')
       setRooms(roomPage.items)
       setFromRole(agents)
       // Keep the person's Room while it is still one of this Project's; otherwise offer the first.
       setRoomId(current => roomPage.items.some(item => item.room.id === current) ? current : roomPage.items[0]?.room.id || '')
       // Already set up: an Agent from this Role on one of the viewer's Rooms here,
-      // the Room it was just set up in first. With no such Agent there is nothing to look for.
+      // the Room it was just set up in first. One confirmed to be from the Role's
+      // current release wins over an earlier one, in the same Room (an upgrade adds
+      // the new Agent beside the old one, which the Room lists first) and across
+      // Rooms; an earlier one is shown only when no Room has a current one.
+      // With no such Agent there is nothing to look for.
       const ordered = agents.length
         ? [...roomPage.items].sort((a, b) => Number(b.room.id === prefer) - Number(a.room.id === prefer))
         : []
-      let found: { roomId: string; agent: string } | null = null
+      const isCurrent = (id: string) => currentRelease(role, agents).has(id)
+      const placement = (roomId: string, agentId: string) => ({ roomId, agent: agents.find(agent => agent.id === agentId)?.name ?? role.name, agentId })
+      let found: { roomId: string; agent: string; agentId: string } | null = null
       for (const item of ordered) {
         const detail = await roomsApi.get(item.room.id)
         if (!live()) return
-        const member = detail.agent_members.find(member => agents.some(agent => agent.id === member.agent_id))
-        if (member) {
-          found = { roomId: item.room.id, agent: agents.find(agent => agent.id === member.agent_id)?.name ?? own.name }
-          break
-        }
+        const members = detail.agent_members.filter(member => agents.some(agent => agent.id === member.agent_id))
+        const current = members.find(member => isCurrent(member.agent_id))
+        if (current) { found = placement(item.room.id, current.agent_id); break }
+        if (!found && members[0]) found = placement(item.room.id, members[0].agent_id)
       }
       setPlaced(found)
       setProbe('ready')
@@ -150,7 +199,8 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
 
   // A new Project or plugin is unknown until checked; a reload after setup keeps what is shown.
   const check = useCallback(() => { setProbe('loading'); void load() }, [load])
-  useEffect(() => { check() }, [check])
+  const shortcutRevision = searchShortcut?.revision
+  useEffect(() => { void load() }, [load, shortcutRevision])
 
   // Which of the Role's Agents the chosen Room would let this person add: the
   // Room's own candidate list for this Role, not a client-side guess at its rule.
@@ -168,15 +218,37 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
   const ready = candidates?.roomId === roomId && candidates.status === 'ready'
   const failed = candidates?.roomId === roomId && candidates.status === 'failed'
   const reusable = useMemo(() => (ready && candidates ? candidates.agents : []), [ready, candidates])
+  // An Agent keeps the Role release it copied (copy-on-create), so one created from
+  // an earlier release lacks what the current release adds (for example its system
+  // Skill and Data Pack). It stays reusable, but is named as such and never the
+  // default: reusing it by default would block adopting the current release here.
+  // Only an Agent read with the current release is current: a candidate the Role
+  // list did not show (its release unknown) is never the default either.
+  const current = useMemo(() => currentRelease(role, fromRole), [role, fromRole])
+  const earlier = useMemo(() => new Set(fromRole.filter(agent => !current.has(agent.id)).map(agent => agent.id)), [current, fromRole])
+  // A candidate the Role list did not show (added or shared since it was read): its release is unknown, and it says so.
+  const releaseLabel = (id: string) => current.has(id) ? 'plugin_ui.agent_setup.reuse'
+    : earlier.has(id) ? 'plugin_ui.agent_setup.reuse_earlier'
+    : 'plugin_ui.agent_setup.reuse_unknown'
   const agentChoice = !ready ? null
     : picked === CREATE || (picked && reusable.some(agent => agent.id === picked)) ? picked
-    : reusable[0]?.id ?? CREATE
+    : reusable.find(agent => current.has(agent.id))?.id ?? CREATE
 
   const roomName = useMemo(() => {
     const item = rooms.find(entry => entry.room.id === placed?.roomId)
     return item ? sidecarRoomName(item.room, null, t) : ''
   }, [rooms, placed, t])
 
+  if (searchShortcut) {
+    if (!canWrite || probe === 'loading' || (probe === 'ready' && !role) || (searchShortcut.hideWhenUnconfigured && (probe !== 'ready' || !placed))) return null
+    const openSearch = () => {
+      if (placed) openProjectChat({ projectId, roomId: placed.roomId, recipientAgentId: placed.agentId })
+      else searchShortcut.onSetup()
+    }
+    const label = probe === 'failed' ? 'plugin_ui.retry' : placed
+      ? searchShortcut.label : (searchShortcut.setupLabel ?? 'plugin_ui.agent_setup.set_up')
+    return <Button size="sm" className="max-md:min-h-[44px]" onClick={probe === 'failed' ? check : openSearch}>{t(label)}</Button>
+  }
   if (probe === 'loading') return null
   // The Role or the Rooms could not be read: whether it is set up is unknown, so neither the form nor nothing.
   if (probe === 'failed') {
@@ -191,7 +263,9 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
   }
   if (!role) return null
 
-  async function add(target: string, agentId: string, name: string, memberIds: string[] | null) {
+  // Every step below resumes only within the visit that started it (`own`):
+  // after each answer it checks before showing anything or sending the next write.
+  async function add(target: string, agentId: string, name: string, memberIds: string[] | null, own: object) {
     try {
       await roomsApi.addAgent(target, {
         agent_id: agentId,
@@ -201,56 +275,67 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
       })
     } catch (error) {
       if (refusalCode(error) !== SHARE_CONFIRMATION) throw error
+      // A refusal answered after a switch belongs to the Project it was asked for.
+      if (visit.current !== own) return
       const raw = refusalMetadata(error)?.member_ids
       const ids = Array.isArray(raw) ? raw.filter((id): id is string => typeof id === 'string') : []
       // A refusal of a confirmation already sent: the Room's people changed, even if their number did not.
       setSharePending({ agentId, name, roomId: target, memberIds: ids, names: sharedPeople(error, ids), changed: memberIds !== null })
       return
     }
-    await finish(target)
+    // Set up in the Project it was asked for; a card now showing another Project neither reloads nor opens it.
+    if (visit.current === own) await finish(target, own)
   }
 
   async function setUp() {
     if (!role || !roomId || !agentChoice) return
+    const own = visit.current
     setBusy(true)
     try {
       let agentId = agentChoice
       let name = reusable.find(item => item.id === agentChoice)?.name ?? role.name
       if (agentChoice === CREATE) {
-        if (!created.current) {
+        let made = created.current
+        if (!made) {
           const agent = await agentRolesApi.createAgent(role.id, { project_id: projectId })
-          created.current = { id: agent.id, name: agent.name ?? role.name }
+          made = { id: agent.id, name: agent.name ?? role.name }
+          // Kept for a retry only while this is still the Project it was made for.
+          if (visit.current !== own) return
+          created.current = made
         }
-        agentId = created.current.id
-        name = created.current.name
+        agentId = made.id
+        name = made.name
       }
-      await add(roomId, agentId, name, null)
+      await add(roomId, agentId, name, null, own)
     } catch (error) {
-      toast.error(`${t('plugin_ui.agent_setup.failed')}: ${errMsg(error)}`)
+      if (visit.current === own) toast.error(`${t('plugin_ui.agent_setup.failed')}: ${errMsg(error)}`)
     } finally {
-      setBusy(false)
+      if (visit.current === own) setBusy(false)
     }
   }
 
-  async function finish(target: string) {
+  async function finish(target: string, own: object) {
     created.current = null
     setEditing(false)
+    setPicked(null)
     await load(target)
-    openProjectChat({ projectId, roomId: target })
+    // Left (another Project or plugin, or another page) while it was read back: the old Room is not opened.
+    if (visit.current === own) openProjectChat({ projectId, roomId: target })
   }
 
   async function confirmShare() {
     const pending = sharePending
     setSharePending(null)
     if (!pending) return
+    const own = visit.current
     setBusy(true)
     try {
       // The server's list, unchanged; if the Room changed meanwhile it answers with the new one.
-      await add(pending.roomId, pending.agentId, pending.name, pending.memberIds)
+      await add(pending.roomId, pending.agentId, pending.name, pending.memberIds, own)
     } catch (error) {
-      toast.error(`${t('plugin_ui.agent_setup.failed')}: ${errMsg(error)}`)
+      if (visit.current === own) toast.error(`${t('plugin_ui.agent_setup.failed')}: ${errMsg(error)}`)
     } finally {
-      setBusy(false)
+      if (visit.current === own) setBusy(false)
     }
   }
 
@@ -276,7 +361,12 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
     return (
       <Card data-testid="plugin-agent-setup">
         <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3">
-          <p className="text-sm">{t('plugin_ui.agent_setup.done', { agent: placed.agent, room: roomName })}</p>
+          <div className="min-w-0 space-y-1">
+            <p className="text-sm">{t('plugin_ui.agent_setup.done', { agent: placed.agent, room: roomName })}</p>
+            {earlier.has(placed.agentId) && (
+              <p role="note" className="text-xs text-muted-foreground">{t(canWrite === false ? 'plugin_ui.agent_setup.earlier_release_read_only' : 'plugin_ui.agent_setup.earlier_release', { agent: placed.agent, role: role.name })}</p>
+            )}
+          </div>
           {canWrite !== false && <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>{t('plugin_ui.agent_setup.change')}</Button>}
         </CardContent>
       </Card>
@@ -312,7 +402,7 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite }: { pluginId: 
                   onChange={setPicked}
                   disabled={!ready}
                   options={ready ? [
-                    ...reusable.map(agent => ({ value: agent.id, label: t('plugin_ui.agent_setup.reuse', { name: agent.name }) })),
+                    ...reusable.map(agent => ({ value: agent.id, label: t(releaseLabel(agent.id), { name: agent.name }) })),
                     { value: CREATE, label: t('plugin_ui.agent_setup.create_new', { role: role.name }) },
                   ] : [{ value: '', label: t(failed ? 'plugin_ui.agent_setup.candidates_failed' : 'plugin_ui.agent_setup.candidates_loading') }]}
                 />

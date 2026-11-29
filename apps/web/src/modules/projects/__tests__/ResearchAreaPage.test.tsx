@@ -1,11 +1,13 @@
 import { type ReactNode } from 'react'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ResearchAreaPage from '../DeepResearchAreaPage'
 import i18n from '../../../i18n'
-import { projectResearchApi } from '../../../api/client'
+import { deferred } from './deferred.test-support'
+import { toast } from 'sonner'
+import { ApiRequestError, projectResearchApi, projectsApi } from '../../../api/client'
 import type { Project, ResearchReadingList, ResearchArea } from '../../../types/api'
 
 vi.mock('sonner', () => ({
@@ -84,7 +86,6 @@ describe('ResearchAreaPage', () => {
     vi.mocked(api.providersApi.usable).mockResolvedValue([{ id: 'provider-1', name: 'Provider', enabled: true }] as never)
     vi.mocked(api.providersApi.vendors).mockResolvedValue([])
     vi.mocked(api.notesApi.linkingTo).mockResolvedValue([])
-    // useProjectResearch loads the workbench's own state on this route.
     vi.mocked(projectResearchApi.workflows).mockResolvedValue([])
     vi.mocked(projectResearchApi.evidenceMatrix).mockResolvedValue([])
     vi.mocked(projectResearchApi.reports).mockResolvedValue([])
@@ -99,8 +100,8 @@ describe('ResearchAreaPage', () => {
 
   function renderPage(search = '?tab=reading') {
     render(
-      <MemoryRouter initialEntries={[`/projects/project-1/research${search}`]}>
-        <Routes><Route path="/projects/:projectId/research" element={<ResearchAreaPage />} /></Routes>
+      <MemoryRouter initialEntries={[`/projects/project-1/inquiry/records${search}`]}>
+        <Routes><Route path="/projects/:projectId/inquiry/records" element={<ResearchAreaPage />} /></Routes>
       </MemoryRouter>,
     )
   }
@@ -156,8 +157,48 @@ describe('ResearchAreaPage', () => {
     expect(within(done()).getByText('Check evidence')).toBeInTheDocument()
   })
 
+  it.each([
+    ['runs', projectsApi.operations, 'No evidence searches yet.'],
+    ['reading', projectResearchApi.readingList, 'Paper one'],
+    ['reports', projectResearchApi.reportPage, 'How?'],
+    ['checklist', projectResearchApi.area, 'Check evidence'],
+  ] as const)('refreshes the active %s tab', async (tab, read, content) => {
+    renderPage(`?tab=${tab}`)
+    await screen.findByText(content)
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await screen.findByText(content)
+    expect(read).toHaveBeenCalledTimes(2)
+    if (tab !== 'checklist') expect(projectResearchApi.area).not.toHaveBeenCalled()
+  })
+
+  it('ignores a report page that arrives after a refresh replaced the list', async () => {
+    const pending = deferred<Awaited<ReturnType<typeof projectResearchApi.reportPage>>>()
+    const report = area.reports[0]!
+    vi.mocked(projectResearchApi.reportPage)
+      .mockResolvedValueOnce({ items: [report], next_cursor: 'next' } as never)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({ items: [{ ...report, research_question: 'New reports' }], next_cursor: null } as never)
+    renderPage('?tab=reports')
+    fireEvent.click(await screen.findByRole('button', { name: 'More reports' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('New reports')).toBeVisible()
+    await act(async () => pending.resolve({
+      items: [{ ...report, id: 'stale-report', research_question: 'Old report page' }],
+      next_cursor: null,
+    } as never))
+    expect(screen.queryByText('Old report page')).not.toBeInTheDocument()
+  })
+
+  it('uses the same missing-area behavior on first load and refresh', async () => {
+    vi.mocked(projectResearchApi.area).mockRejectedValue(new ApiRequestError('Area missing', 404))
+    renderPage('?tab=checklist')
+    fireEvent.click(await screen.findByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(projectResearchApi.area).toHaveBeenCalledTimes(2))
+    expect(await screen.findByRole('tab', { name: 'Checklist' })).toBeVisible()
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
   it('does not disguise server failures as an uninitialized area', async () => {
-    const { ApiRequestError } = await import('../../../api/client')
     vi.mocked(projectResearchApi.area).mockRejectedValue(new ApiRequestError('service unavailable', 503))
     renderPage('?tab=checklist')
     expect(await screen.findByText('Research Area unavailable')).toBeInTheDocument()

@@ -21,31 +21,31 @@ export function selectSerendipity(
   if (limit < 1 || candidates.length === 0) return [];
   const adjacent = new Set(adjacentDomainKeys(shape.coveredDomains));
   const distant = new Set(distantDomainKeys(shape.coveredDomains));
+  const maxDepthCount = Math.max(0, ...Object.values(shape.depthCounts));
+  const maxGenreCount = Math.max(0, ...Object.values(shape.genreCounts));
   // With no coverage every domain is legitimately unknown. Treat the first as
   // the guaranteed distant slot and the remainder as exploration; pretending
   // adjacency exists would invent a relationship the cold profile does not know.
   const ranked = candidates
-    .map((candidate) => rank(candidate, shape, at))
+    .map((candidate) => rank(candidate, shape, at, maxDepthCount, maxGenreCount))
     .sort((left, right) => right.score - left.score
       || left.candidate.target_domain_key.localeCompare(right.candidate.target_domain_key)
       || left.candidate.source_item_id.localeCompare(right.candidate.source_item_id));
   const selected: SelectedSerendipity[] = [];
   const used = new Set<string>();
-  const distantPool = ranked.filter((item) => maturity === "cold" || distant.has(item.candidate.target_domain_key));
   // For an established reading shape the first slot is genuinely reserved:
   // adjacent material cannot silently occupy it when the standby pool lacks a
   // distant candidate. Cold readers have no meaningful adjacency yet.
-  const first = distantPool[0];
+  const first = ranked.find((item) => maturity === "cold" || distant.has(item.candidate.target_domain_key));
   if (first) {
     selected.push(withSlot(first, "serendipity:distant:1", "distant"));
     used.add(first.candidate.pool_id);
   }
   const remainingSlots = Math.max(0, limit - 1);
   for (let index = 0; index < remainingSlots; index += 1) {
-    const oppositionChoice = ranked.find((item) => !used.has(item.candidate.pool_id) && isOpposing(item.candidate, shape));
-    const adjacentChoice = ranked.find((item) => !used.has(item.candidate.pool_id) && adjacent.has(item.candidate.target_domain_key));
-    const fallback = ranked.find((item) => !used.has(item.candidate.pool_id));
-    const choice = oppositionChoice ?? adjacentChoice ?? fallback;
+    const oppositionChoice = ranked.find((item) => !used.has(item.candidate.pool_id) && item.components.stance_opposition === 1);
+    const adjacentChoice = oppositionChoice ? undefined : ranked.find((item) => !used.has(item.candidate.pool_id) && adjacent.has(item.candidate.target_domain_key));
+    const choice = oppositionChoice ?? adjacentChoice ?? ranked.find((item) => !used.has(item.candidate.pool_id));
     if (!choice) break;
     const kind = oppositionChoice ? "opposition" : adjacentChoice ? "adjacent" : "exploration";
     selected.push(withSlot(choice, `serendipity:${kind}:${index + 1}`, kind));
@@ -54,9 +54,9 @@ export function selectSerendipity(
   return selected;
 }
 
-function rank(candidate: StandbyCandidate, shape: ReadingShape, at: Date): SelectedSerendipity {
-  const depthInversion = inversionScore(candidate.depth, shape.depthCounts);
-  const genreInversion = inversionScore(candidate.genre, shape.genreCounts);
+function rank(candidate: StandbyCandidate, shape: ReadingShape, at: Date, maxDepthCount: number, maxGenreCount: number): SelectedSerendipity {
+  const depthInversion = inversionScore(candidate.depth, shape.depthCounts, maxDepthCount);
+  const genreInversion = inversionScore(candidate.genre, shape.genreCounts, maxGenreCount);
   const atMs = at.getTime();
   const rotation = candidate.last_surfaced_at ? Math.min(1, Math.max(0, (atMs - Date.parse(candidate.last_surfaced_at)) / (30 * 86_400_000))) : 1;
   const recencyAt = Date.parse(candidate.occurred_at ?? candidate.first_seen_at);
@@ -101,8 +101,7 @@ function isOpposing(candidate: StandbyCandidate, shape: ReadingShape): boolean {
     || (observed === "opposes" && candidate.stance_polarity === "supports");
 }
 
-function inversionScore(value: string, counts: Record<string, number>): number {
-  const max = Math.max(0, ...Object.values(counts));
+function inversionScore(value: string, counts: Record<string, number>, max: number): number {
   if (max === 0) return 1;
   return round(1 - (counts[value] ?? 0) / max);
 }

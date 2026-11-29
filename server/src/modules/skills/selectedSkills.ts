@@ -3,6 +3,7 @@ import { ConversationInputSkillPartSchema, type SkillPackageContent } from "@rai
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { lockSkillPackage, resolveSkillBindingsForScopes } from "./skillBindings.js";
 import { loadSkillPackageContent } from "./skillPackageContent.js";
+import { isRoleInternalSkillPackage } from "./builtinPackages.js";
 
 type SkillScope = { space_id: string; project_id: string | null; agent_id: string | null; user_id: string | null; session_id?: string | null };
 
@@ -68,6 +69,14 @@ export async function assertSelectedSkillsForRecipients(
   const verified = new Map<string, VerifiedSkillSelection>();
   if (!selected.length) return verified;
   if (!scope.user_id) throw new HttpError(422, "Selected Skills have no message author");
+  // A Role-internal Skill is its Role's, never an explicit selection (any
+  // release, bound or not); the binding resolver withholds it as well.
+  for (const id of new Set(selected.map(part => part.skill_package_id))) {
+    if (await isRoleInternalSkillPackage(db, scope.space_id, id)) {
+      const detail = "This Skill belongs to an Agent Role and cannot be selected";
+      throw new HttpError(422, detail, { detail, code: "role_internal_skill" });
+    }
+  }
   const recipients = agentIds.length ? [...new Set(agentIds)] : [null];
   const scopes = await conversationSkillScopes(db, scope, recipients);
   const bindings = await resolveSkillBindingsForScopes(db, scope.space_id, scope.user_id, scopes);

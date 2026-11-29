@@ -1,7 +1,8 @@
+import type { SpaceWithMembership } from '../types/api'
 import {
   Home, Inbox, CheckCircle, BookOpen, ListTodo, Bot, Folder, FolderKanban, Settings,
   GitBranch, Building2, ServerCog, Server,
-  Library, Rss, Share2,
+  Library, Rss, Share2, Plug, CalendarDays,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -40,6 +41,12 @@ export interface RailItem {
   requiresInstanceAdmin?: boolean
   /** Additional logical paths that should make this item active. */
   activePaths?: string[]
+  /** Apply the destination's access requirements to the selected Space. */
+  supportsSpace?: (space: SpaceWithMembership) => boolean
+}
+
+export function calendarSpaceAvailable(space: Pick<SpaceWithMembership, 'type' | 'role'>) {
+  return space.type === 'household' || (space.type === 'personal' && space.role === 'owner')
 }
 
 /** Major destinations. Home is always first and stable. */
@@ -50,6 +57,7 @@ export const RAIL_ITEMS: RailItem[] = [
   // (see AuthenticatedApp.tsx's `spaces/:spaceId` index redirect) — placed first among
   // the space-scoped rail items so it reads as the space's home surface.
   { id: 'command-center', label: 'Command Center', to: '/command-center', icon: Server, scope: 'space' },
+  { id: 'calendar', label: 'Calendar', to: '/calendar', icon: CalendarDays, scope: 'space', supportsSpace: calendarSpaceAvailable },
   { id: 'inbox',      label: 'Inbox',      to: '/activity',    icon: Inbox,       scope: 'space' },
   { id: 'library',    label: 'Reading',    to: '/library',     icon: Library,     scope: 'space' },
   { id: 'source',     label: 'Sources',    to: '/sources',      icon: Rss,         scope: 'space' },
@@ -63,8 +71,13 @@ export const RAIL_ITEMS: RailItem[] = [
   { id: 'evolution',  label: 'Evolution',  to: '/evolution',   icon: GitBranch,   scope: 'home' },
   { id: 'instance-settings', label: 'Instance Settings', to: '/instance-settings', icon: ServerCog, scope: 'home', footer: true, requiresInstanceAdmin: true },
   { id: 'space-settings', label: 'Space Settings', to: '/space-settings', icon: Building2, scope: 'space', footer: true, requiresSpaceAdmin: true, activePaths: ['/network-profiles', '/plugins', '/retrieval-settings', '/prompts'] },
+  { id: 'connectors', label: 'Connectors', to: '/connectors', icon: Plug, scope: 'home', footer: true },
   { id: 'settings',   label: 'Settings',   to: '/settings',    icon: Settings,    scope: 'home',  footer: true, activePaths: ['/providers', '/usage'] },
 ]
+
+export function railItemSupportsSpace(item: RailItem, space?: SpaceWithMembership) {
+  return !item.supportsSpace || (space !== undefined && item.supportsSpace(space))
+}
 
 /** Narrow-viewport primary destinations, followed by the More menu. */
 export const MOBILE_TAB_ITEMS = RAIL_ITEMS.filter(i => i.mobile)
@@ -172,7 +185,7 @@ export const SCENES: Scene[] = [
     id: 'agents',
     title: 'Agents',
     icon: Bot,
-    segments: ['my-agents', 'agents', 'sessions', 'runs', 'automations', 'skills', 'plans'],
+    segments: ['my-agents', 'agents', 'sessions', 'runs', 'automations', 'skills', 'data-packs', 'plans'],
     items: [
       { label: 'My agents',  to: '/my-agents' },
       { label: 'Chat history', to: '/sessions' },
@@ -181,6 +194,7 @@ export const SCENES: Scene[] = [
       { label: 'Plans',      to: '/plans' },
       { label: 'Automations', to: '/automations' },
       { label: 'Skills',     to: '/skills' },
+      { label: 'Data Packs', to: '/data-packs' },
     ],
   },
   {

@@ -2,7 +2,7 @@ import { AppVersionPanel } from './AppVersionPanel'
 import { PluginDataConsentPanel } from '../plugins/PluginDataConsentPanel'
 import { useState, useId } from 'react'
 import { useSpaceNavigate as useNavigate, SpaceLink as Link } from '../../core/spaceNav'
-import { Settings, Sun, Moon, Plus, KeyRound, BarChart3, Globe } from 'lucide-react'
+import { Settings, Sun, Moon, Keyboard, Plus, KeyRound, BarChart3, Globe } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAuth } from '../../contexts/AuthContext'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -87,6 +87,11 @@ export default function SettingsPage() {
         <CardTitle className="flex items-center gap-2"><KeyRound className="size-3.5" /> {t('settings.account_security')}</CardTitle>
         <p className="text-sm text-muted-foreground mb-3">{t('settings.account_security_description')}</p>
         <Button asChild variant="outline" size="sm"><Link to="/settings/security">{t('settings.open_security')}</Link></Button>
+      </Card>
+
+      <Card>
+        <CardTitle className="flex items-center gap-2"><Keyboard className="size-3.5" /> {t('settings.shortcuts.title')}</CardTitle>
+        <Button asChild variant="outline" size="sm"><Link to="/settings/shortcuts">{t('settings.shortcuts.open')}</Link></Button>
       </Card>
 
       {/* Model providers */}

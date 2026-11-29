@@ -131,6 +131,9 @@ export const SkillPackageSchema = z
     // the file inventory; the list read returns neither.
     source: SkillSourceSchema.optional(),
     package_files: z.array(SkillPackageFileSchema).optional(),
+    // Detail read only: a builtin Skill of an Agent Role, used by that Role's
+    // Agents automatically and never enabled for a scope or selected.
+    role_internal: z.boolean().optional(),
   })
   .passthrough();
 export type SkillPackage = z.infer<typeof SkillPackageSchema>;

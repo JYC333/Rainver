@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PersonalContextPanel } from '../PersonalContextPanel'
 import { personalMemoryGrantsApi } from '../../../api/client'
-import type { Run, SpaceWithMembership } from '../../../types/api'
+import type { PersonalMemoryGrantResponse, Run, SpaceWithMembership } from '../../../types/api'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../../api/client', () => ({
@@ -43,4 +43,52 @@ describe('PersonalContextPanel preview', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Allow personal context for this run' })).not.toBeInTheDocument())
     expect(personalMemoryGrantsApi.createPersonalMemoryGrant).not.toHaveBeenCalled()
   })
+})
+
+const latest: PersonalMemoryGrantResponse = {
+  id: 'grant-latest-first',
+  granting_user_id: 'user-1',
+  personal_space_id: 'personal-1',
+  target_space_id: 'team-1',
+  target_run_id: 'run-1',
+  target_agent_id: null,
+  grant_scope: 'run',
+  access_mode: 'summary_only',
+  status: 'active',
+  memory_filter_json: null,
+  read_expires_at: '2026-10-03T11:00:00.000Z',
+  revoked_at: null,
+  used_at: null,
+  created_at: '2026-10-03T10:00:00.000Z',
+  updated_at: '2026-10-03T10:00:00.000Z',
+}
+
+it('shows the first of the newest grants for the current Run', async () => {
+  vi.mocked(personalMemoryGrantsApi.listPersonalMemoryGrants).mockResolvedValue([
+    { ...latest, id: 'grant-older', created_at: '2026-10-03T09:00:00.000Z' },
+    latest,
+    { ...latest, id: 'grant-latest-second' },
+    { ...latest, id: 'grant-other-run', target_run_id: 'run-2', created_at: '2026-10-03T10:30:00.000Z' },
+  ])
+
+  render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
+
+  expect(await screen.findByText('grant-latest-first')).toBeInTheDocument()
+})
+
+it('hides the previous Run grant when loading the next Run fails', async () => {
+  vi.mocked(personalMemoryGrantsApi.listPersonalMemoryGrants)
+    .mockResolvedValueOnce([latest])
+    .mockRejectedValueOnce(new Error('Could not load grants'))
+  const { rerender } = render(
+    <PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />,
+  )
+  expect(await screen.findByText(latest.id)).toBeInTheDocument()
+
+  rerender(
+    <PersonalContextPanel run={{ ...run, id: 'run-2' }} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />,
+  )
+
+  expect(await screen.findByRole('button', { name: 'Preview personal context attachment' })).toBeInTheDocument()
+  expect(screen.queryByText(latest.id)).not.toBeInTheDocument()
 })

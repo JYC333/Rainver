@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ConversationInputPart } from '@rainver/protocol'
 import { ApiRequestError, conversationInputApi } from '../../api/client'
 import type { ConversationInputFileSource } from './ConversationInputComposer'
@@ -61,6 +61,14 @@ interface PendingRestore {
   partsVersion: number
 }
 
+// One tab can close and reopen a conversation while its command is settling.
+const pendingSubmissions = new Map<string, { epoch: number; done: Promise<void> }>()
+
+type DraftWrite = Parameters<typeof writeConversationDraft>[0]
+function draftContents(draft: DraftWrite): string {
+  return JSON.stringify([draft.destination, draft.text.trim(), draft.pasted_text ?? '', draft.input_parts, draft.route_choice ?? null])
+}
+
 /**
  * The composer draft both conversation surfaces share: versioned input state,
  * restoring a stored draft for the destination after its attachments are
@@ -75,6 +83,7 @@ interface PendingRestore {
  */
 export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
   const { destination } = options
+  const epoch = sessionEpoch()
   const scope = useConversationScope()
   const optionsRef = useRef(options)
   optionsRef.current = options
@@ -85,19 +94,43 @@ export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
   /** The destination whose stored draft has been restored; edits persist only once it matches. */
   const readyRef = useRef<string | null>(null)
   const pendingRef = useRef<PendingRestore | null>(null)
+  const mounted = useRef(false)
+  const lastSavedContents = useRef<string | null>(null)
+  const waitingToRestore = useRef<{ destination: string; baseline: VersionedConversationDraft<T> } | null>(null)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const [editorId] = useState(() => crypto.randomUUID())
+  const editId = useCallback((draft: VersionedConversationDraft<T>) =>
+    `${editorId}:${draft.textVersion}:${draft.partsVersion}:${draft.pasteVersion}`, [editorId])
 
-  const persist = useCallback(() => {
-    const current=optionsRef.current;const text=current.textOf(draftRef.current.value)
-    if(current.isTextPersistable?.(text)===false){clearConversationDraft(destination);return}
+  const saveDraft = useCallback((draft: DraftWrite, force = false) => {
+    const contents = draftContents(draft)
+    // Another mounted surface may have consumed this draft. Restoring it
+    // here is not an edit and must not write it back on debounce or unmount.
+    if (!force && contents === lastSavedContents.current) return
+    writeConversationDraft(draft)
+    lastSavedContents.current = contents
+  }, [])
+
+  const persist = useCallback((forSubmission = false) => {
+    if (sessionEpoch() !== epoch) return
+    const current = optionsRef.current
+    const text = current.textOf(draftRef.current.value)
+    if (current.isTextPersistable?.(text) === false) {
+      clearConversationDraft(destination)
+      return
+    }
     const draft = draftRef.current
     const pending = pendingRef.current?.destination === destination ? pendingRef.current : null
     if (pending && draft.textVersion === pending.textVersion && draft.partsVersion === pending.partsVersion && draft.pasteVersion === pending.pasteVersion) return
     const inputParts = pending && draft.partsVersion === pending.partsVersion ? pending.parts : draft.parts
     const unchangedText = pending && draft.textVersion === pending.textVersion
-    writeConversationDraft({ destination, text: unchangedText ? pending.text : text, input_parts: inputParts,
+    saveDraft({ destination, edit_id: editId(draft), text: unchangedText ? pending.text : text, input_parts: inputParts,
       pasted_text: pending && draft.pasteVersion === pending.pasteVersion ? pending.pastedText : draft.pastedText,
-      route_choice: (unchangedText ? pending.routeChoice : current.routeChoiceOf?.(draft.value)) ?? undefined })
-  },[destination])
+      route_choice: (unchangedText ? pending.routeChoice : current.routeChoiceOf?.(draft.value)) ?? undefined }, forSubmission)
+  }, [destination, editId, epoch, saveDraft])
 
   const setValue = useCallback((next: T) => {
     if(optionsRef.current.isTextPersistable?.(optionsRef.current.textOf(next))===false)clearConversationDraft(optionsRef.current.destination)
@@ -122,32 +155,43 @@ export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
       pendingRef.current = null
       return
     }
-    if (pendingRef.current?.destination !== destination) {
-      readyRef.current = null
-      const stored = readConversationDraft(destination)
-      if (stored&&optionsRef.current.isTextPersistable?.(stored.text)===false)clearConversationDraft(destination)
-      if (!stored||optionsRef.current.isTextPersistable?.(stored.text)===false) {
-        pendingRef.current = null
-        readyRef.current = destination
-        return
-      }
-      const current = draftRef.current
-      pendingRef.current = {
-        destination,
-        text: stored.text,
-        pastedText: stored.pasted_text ?? '',
-        pasteVersion: current.pasteVersion,
-        parts: stored.input_parts,
-        routeChoice: stored.route_choice ?? null,
-        textVersion: current.textVersion,
-        partsVersion: current.partsVersion,
-      }
-    }
-    const restore = pendingRef.current!
     let cancelled = false
-    void (async () => {
+    const restoreDraft = async () => {
+      // A previous editor may still be receiving the write receipt for this draft.
+      const baseline = draftRef.current
+      const submission = pendingSubmissions.get(destination)
+      if (submission?.epoch === sessionEpoch()) {
+        waitingToRestore.current = { destination, baseline }
+        await submission.done
+      }
+      if (cancelled || sessionEpoch() !== epoch) return
+      waitingToRestore.current = null
+      if (pendingRef.current?.destination !== destination) {
+        readyRef.current = null
+        const stored = readConversationDraft(destination)
+        lastSavedContents.current = draftContents(stored ?? { destination, text: '', input_parts: [] })
+        if (stored&&optionsRef.current.isTextPersistable?.(stored.text)===false)clearConversationDraft(destination)
+        if (!stored||optionsRef.current.isTextPersistable?.(stored.text)===false) {
+          pendingRef.current = null
+          readyRef.current = destination
+          if (draftRef.current !== baseline) persist()
+          return
+        }
+        const current = baseline
+        pendingRef.current = {
+          destination,
+          text: stored.text,
+          pastedText: stored.pasted_text ?? '',
+          pasteVersion: current.pasteVersion,
+          parts: stored.input_parts,
+          routeChoice: stored.route_choice ?? null,
+          textVersion: current.textVersion,
+          partsVersion: current.partsVersion,
+        }
+      }
+      const restore = pendingRef.current!
       const validated = await Promise.all(restore.parts.map(part => validateDraftPart(part, optionsRef.current, scope)))
-      if (cancelled || pendingRef.current !== restore) return
+      if (cancelled || sessionEpoch() !== epoch || pendingRef.current !== restore) return
       // Attachment validation can finish after the person starts composing.
       // Restore each untouched field without replacing edits made meanwhile.
       // Put back into the editor, not reset: a reset is the after-send clear,
@@ -165,9 +209,10 @@ export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
       pendingRef.current = null
       readyRef.current = destination
       persist()
-    })()
+    }
+    void restoreDraft()
     return () => { cancelled = true }
-  }, [destination, scope, setParts, setValue, setPastedText, persist])
+  }, [destination, epoch, scope, setParts, setValue, setPastedText, persist])
 
   const text = options.textOf(value)
   const routeChoice = options.routeChoiceOf?.(value) ?? null
@@ -180,13 +225,78 @@ export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
   useEffect(() => {
     const epoch = sessionEpoch()
     return () => {
+      const waiting = waitingToRestore.current
       if (optionsRef.current.flushOnUnmount && optionsRef.current.destination === destination
-        && (readyRef.current === destination || pendingRef.current?.destination === destination)
+        && (readyRef.current === destination || pendingRef.current?.destination === destination
+          || (waiting?.destination === destination && draftRef.current !== waiting.baseline))
         && epoch === sessionEpoch()) persist()
     }
   }, [destination, persist])
 
-  return { value, parts, pastedText, setPastedText, setValue, setParts, draftRef, readyRef }
+  const beginSubmission = useCallback((submitted: VersionedConversationDraft<T>, sentParts = submitted.parts) => {
+    const epoch = sessionEpoch()
+    const submittedEditId = editId(submitted)
+    // Give this attempt its own stored edit id, even when the submission
+    // reused text that was restored without rewriting storage.
+    if (readyRef.current === destination || pendingRef.current?.destination === destination) persist(true)
+    let release!: () => void
+    const pending = { epoch, done: new Promise<void>(resolve => { release = resolve }) }
+    pendingSubmissions.set(destination, pending)
+    const finish = () => {
+      if (pendingSubmissions.get(destination) === pending) pendingSubmissions.delete(destination)
+      release()
+    }
+    let accepted = false
+    const accept = (acceptedDestination = destination) => {
+      if (accepted || sessionEpoch() !== epoch) return false
+      accepted = true
+      const current = draftRef.current
+      const active = mounted.current && !scope.signal?.aborted && optionsRef.current.destination === destination
+      const consumeText = current.textVersion === submitted.textVersion
+      const consumePaste = current.pasteVersion === submitted.pasteVersion
+      const nextValue = consumeText ? optionsRef.current.initialValue() : current.value
+      const nextParts = current.parts.filter(part => !sentParts.includes(part))
+      const nextPaste = consumePaste ? '' : current.pastedText
+
+      const sameDestination = optionsRef.current.destination === destination
+      const stored = readConversationDraft(destination)
+      const ownsStored = stored?.edit_id === submittedEditId || stored?.edit_id === editId(current)
+      if (active) {
+        if (consumeText) setValue(nextValue)
+        if (consumePaste) setPastedText(nextPaste)
+        setParts(nextParts)
+        pendingRef.current = null
+        readyRef.current = acceptedDestination
+        if (acceptedDestination !== destination && ownsStored) clearConversationDraft(destination)
+      } else if (sameDestination) {
+        // A receipt can arrive between layout unmount and the passive draft flush.
+        readyRef.current = null
+        pendingRef.current = null
+        waitingToRestore.current = null
+      }
+
+      if (active || (sameDestination && ownsStored)) {
+        const nextDraft = {
+          destination: active ? acceptedDestination : destination,
+          edit_id: editId(draftRef.current),
+          text: optionsRef.current.textOf(nextValue), input_parts: nextParts, pasted_text: nextPaste,
+          route_choice: optionsRef.current.routeChoiceOf?.(nextValue) ?? undefined,
+        }
+        if (active && acceptedDestination === destination && stored && !ownsStored) {
+          // A different editor saved newer input during this send. Clear the
+          // submitted fields here without overwriting that persisted draft.
+          lastSavedContents.current = draftContents(nextDraft)
+        } else saveDraft(nextDraft, true)
+      } else if (stored?.edit_id === submittedEditId) {
+        clearConversationDraft(destination)
+      }
+      finish()
+      return active && consumeText
+    }
+    return { accept, finish }
+  }, [destination, editId, persist, saveDraft, scope.signal, setParts, setPastedText, setValue])
+
+  return { value, parts, pastedText, setPastedText, setValue, setParts, draftRef, beginSubmission }
 }
 
 async function validateDraftPart<T>(

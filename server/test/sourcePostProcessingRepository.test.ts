@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { retainReaderBody } from "./support/readingMaterial.js";
 import { resetTables } from "./support/resetTables.js";
 import {
   PgSourcePostProcessingRepository,
@@ -239,6 +240,107 @@ describe("source post-processing repository queue helpers", () => {
 });
 
 describe("source post-processing repository (real Postgres)", () => {
+  it("leaves an active Material extraction and its source item untouched", async () => {
+    if (!db.available) return;
+    const itemId = await seedItem("Material in progress", "2026-07-01T00:00:00.000Z");
+    const projectItemId = await seedItem("Project analysis in progress", "2026-07-01T00:00:00.000Z");
+    await db.pool.query("UPDATE source_items SET project_id = $2 WHERE id = $1", [projectItemId, PROJECT]);
+    const jobId = randomUUID();
+    const metadata = { material_processing: true, user_id: OWNER };
+    await db.pool.query(
+      `INSERT INTO extraction_jobs (id, space_id, connection_id, source_item_id, job_type, status, metadata_json, created_at)
+       VALUES ($1, $2, $3, $4, 'extract_text', 'running', $5, now()),
+              ($6, $2, $3, $7, 'extract_text', 'running', $5, now())`,
+      [jobId, SPACE, CONNECTION, itemId, metadata, randomUUID(), projectItemId],
+    );
+    expect(await repo().queueFullTextExtractionWithCoverage({
+      spaceId: SPACE, connection: sourceConnection(), itemIds: [itemId], metadata: { source: "source_post_processing" },
+    })).toEqual({ jobIds: [], unqueuedItemCount: 1 });
+    expect((await db.pool.query(
+      "SELECT id, metadata_json FROM extraction_jobs WHERE source_item_id = $1", [itemId],
+    )).rows).toEqual([{ id: jobId, metadata_json: metadata }]);
+    expect((await db.pool.query(
+      "SELECT content_state, retention_policy FROM source_items WHERE id = $1", [itemId],
+    )).rows).toEqual([{ content_state: "excerpt_saved", retention_policy: "summary_only" }]);
+    expect(await repo().queueFullTextExtractionForItems({
+      spaceId: SPACE, connection: sourceConnection(), itemIds: [projectItemId], metadata: { source: "source_post_processing" },
+    })).toEqual([]);
+    await expect(withQueryableTransaction(db.pool, (tx) =>
+      new PgSourcePostProcessingRepository(tx).queueFullTextExtractionForItems({
+        spaceId: SPACE, connection: sourceConnection(), itemIds: [itemId, projectItemId],
+        metadata: { source: "source_post_processing" }, requireAll: true,
+      }),
+    )).rejects.toMatchObject({
+      statusCode: 409,
+      message: `Deep analysis could not queue extracted text for source items: ${itemId}, ${projectItemId}.`,
+    });
+  });
+
+  it("counts distinct extraction candidates that could not be queued", async () => {
+    if (!db.available) return;
+    const createdAt = "2026-07-01T00:00:00.000Z";
+    const eligibleId = await seedItem("Eligible", createdAt);
+    const deletedId = await seedItem("Deleted", createdAt);
+    await db.pool.query("UPDATE source_items SET deleted_at = now() WHERE id = $1", [deletedId]);
+    const result = await repo().queueFullTextExtractionWithCoverage({
+      spaceId: SPACE,
+      connection: sourceConnection(),
+      itemIds: [eligibleId, deletedId, eligibleId, deletedId],
+      metadata: { source: "source_post_processing" },
+    });
+    expect(result.unqueuedItemCount).toBe(1);
+    expect(result.jobIds).toHaveLength(1);
+    expect((await db.pool.query(
+      "SELECT id, source_item_id FROM extraction_jobs WHERE source_item_id = ANY($1::varchar[])",
+      [[eligibleId, deletedId]],
+    )).rows).toEqual([{ id: result.jobIds[0], source_item_id: eligibleId }]);
+    const states = await db.pool.query(
+      "SELECT id, content_state, retention_policy FROM source_items WHERE id = ANY($1::varchar[])",
+      [[eligibleId, deletedId]],
+    );
+    expect(states.rows).toHaveLength(2);
+    expect(states.rows).toEqual(expect.arrayContaining([
+      { id: eligibleId, content_state: "content_queued", retention_policy: "full_text" },
+      { id: deletedId, content_state: "excerpt_saved", retention_policy: "summary_only" },
+    ]));
+  });
+
+  it("preserves Unicode when loading a bounded extracted-text snippet", async () => {
+    if (!db.available) return;
+    const itemId = await seedItem("Long document", "2026-07-01T00:00:00.000Z");
+    const prefix = "x".repeat(2397) + "\n" + "y";
+    await retainReaderBody(db.pool, {
+      space: SPACE, owner: OWNER, item: itemId, text: prefix + "😀",
+    });
+    const repo = new PgSourcePostProcessingRepository(db.pool);
+    expect(await repo.loadExtractedTextSnippets(SPACE, [itemId], 2400)).toEqual(new Map([[itemId, prefix]]));
+  });
+
+  it("loads legacy plain text and omits blank or malformed Reader documents", async () => {
+    if (!db.available) return;
+    const createdAt = "2026-07-01T00:00:00.000Z";
+    const legacyId = await seedItem("Legacy artifact", createdAt);
+    const blankId = await seedItem("Blank Reader document", createdAt);
+    const malformedId = await seedItem("Malformed Reader document", createdAt);
+    const legacyArtifactId = await retainReaderBody(db.pool, {
+      space: SPACE, owner: OWNER, item: legacyId, text: "Legacy fixture",
+    });
+    await retainReaderBody(db.pool, { space: SPACE, owner: OWNER, item: blankId, text: " \n " });
+    const malformedArtifactId = await retainReaderBody(db.pool, {
+      space: SPACE, owner: OWNER, item: malformedId, text: "Malformed fixture",
+    });
+    await db.pool.query(
+      "UPDATE artifacts SET canonical_format = 'text', mime_type = 'text/plain', content = $2 WHERE id = $1",
+      [legacyArtifactId, "  Legacy text  "],
+    );
+    await db.pool.query("UPDATE artifacts SET content = '{' WHERE id = $1", [malformedArtifactId]);
+    const repo = new PgSourcePostProcessingRepository(db.pool);
+    expect(await repo.loadExtractedTextSnippets(SPACE, [legacyId, blankId, malformedId], 2400))
+      .toEqual(new Map([[legacyId, "Legacy text"]]));
+    expect(await repo.loadExtractedTextSnippets(SPACE, [legacyId, blankId, malformedId], 1))
+      .toEqual(new Map([[legacyId, "L"]]));
+  });
+
   it("reuses a Thread-scoped Auto Research rule when a channel name has trailing whitespace", async () => {
     if (!db.available) return;
     const monitorName = `${"memory augmented research ".repeat(12).slice(0, 179)} `;
@@ -565,17 +667,20 @@ describe("source post-processing repository (real Postgres)", () => {
       cursorBefore: null,
       cursorAfter,
     });
+    await repo().appendRunOutputJobIds(SPACE, run.id, ["follow-up-1"]);
     const finished = await repo().markRunFinished({
       runId: run.id,
       spaceId: SPACE,
       status: "succeeded",
       outputArtifactIds: ["artifact-1"],
+      outputJobIds: ["extraction-1", "extraction-1"],
       summary: "Digest complete",
     });
     expect(finished).toMatchObject({
       status: "succeeded",
       input_item_ids: [itemId],
       output_artifact_ids: ["artifact-1"],
+      output_job_ids: ["extraction-1", "follow-up-1"],
       summary: "Digest complete",
     });
 
@@ -704,57 +809,67 @@ describe("source post-processing repository (real Postgres)", () => {
     expect(afterEmptyRun.rules.find((row) => row.rule_id === rule.id)?.pending_item_count).toBe(0);
   });
 
-  it("writes nothing from a run that fails part-way through its outputs", async () => {
-    if (!db.available) return;
-    const item = await seedItem("Relevant paper", "2026-07-01T00:00:00.000Z");
-    // Deep analysis needs extracted text, which this source's retention policy
-    // refuses, so queueing it fails after the digest has been written.
-    const rule = await repo().createRule({
-      spaceId: SPACE,
-      sourceChannelId: CONNECTION,
-      agentId: AGENT,
-      projectId: null,
-      name: "Digest with deep analysis",
-      triggerType: "manual",
-      triggerConfig: normalizeTriggerConfig(null, "manual"),
-      inputConfig: normalizeInputConfig({
-        deep_analysis: { enabled: true, content_source: "require_extracted_text", trigger_relevance: ["relevant"], min_confidence: 0 },
-      }),
-      actions: normalizeActions({ batch_digest: true }),
-      createdByUserId: OWNER,
-    });
-    const agentRunId = randomUUID();
-    await seedRun(db.pool, { id: agentRunId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
-    await db.pool.query(
-      `UPDATE runs SET status = 'succeeded', output_json = $2::jsonb WHERE id = $1`,
-      [agentRunId, JSON.stringify({
-        schema_version: "run_output.v1",
-        result: {
-          output_text: JSON.stringify({
-            schema: "source_post_processing.result.v1",
-            digest_markdown: "# Digest",
-            item_decisions: [{ source_item_id: item, relevance: "relevant", confidence: 0.9, reason: "Match.", matched_context_refs: [] }],
-          }),
-        },
-      })],
-    );
-    const agentRun = (await db.pool.query(`SELECT * FROM runs WHERE id = $1`, [agentRunId])).rows[0];
-    const execute = vi.spyOn(
-      SourcePostProcessingService.prototype as unknown as { createAndExecuteAgentRun: () => Promise<unknown> },
-      "createAndExecuteAgentRun",
-    ).mockImplementation(async () => agentRun);
-    try {
-      const service = new SourcePostProcessingService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
-      const run = await service.runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id);
-      expect(run.status).toBe("failed");
-    } finally {
-      execute.mockRestore();
-    }
+  it.each(["retention refuses extraction", "saved document has no usable text"] as const)(
+    "rolls back deep-analysis outputs when %s", async (reason) => {
+      if (!db.available) return;
+      const item = await seedItem("Relevant paper", "2026-07-01T00:00:00.000Z");
+      const rule = await repo().createRule({
+        spaceId: SPACE,
+        sourceChannelId: CONNECTION,
+        agentId: AGENT,
+        projectId: null,
+        name: "Digest with deep analysis",
+        triggerType: "manual",
+        triggerConfig: normalizeTriggerConfig(null, "manual"),
+        inputConfig: normalizeInputConfig({
+          deep_analysis: { enabled: true, content_source: "require_extracted_text", trigger_relevance: ["relevant"], min_confidence: 0 },
+        }),
+        actions: normalizeActions({ batch_digest: true }),
+        createdByUserId: OWNER,
+      });
+      const agentRunId = randomUUID();
+      await seedRun(db.pool, { id: agentRunId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
+      await db.pool.query(
+        `UPDATE runs SET status = 'succeeded', output_json = $2::jsonb WHERE id = $1`,
+        [agentRunId, JSON.stringify({
+          schema_version: "run_output.v1",
+          result: {
+            output_text: JSON.stringify({
+              schema: "source_post_processing.result.v1",
+              digest_markdown: "# Digest",
+              item_decisions: [{ source_item_id: item, relevance: "relevant", confidence: 0.9, reason: "Match.", matched_context_refs: [] }],
+            }),
+          },
+        })],
+      );
+      const agentRun = (await db.pool.query(`SELECT * FROM runs WHERE id = $1`, [agentRunId])).rows[0];
+      const execute = vi.spyOn(
+        SourcePostProcessingService.prototype as unknown as { createAndExecuteAgentRun: () => Promise<unknown> },
+        "createAndExecuteAgentRun",
+      ).mockImplementation(async () => {
+        if (reason === "saved document has no usable text") {
+          await retainReaderBody(db.pool, { space: SPACE, owner: OWNER, item, text: " " });
+          await db.pool.query("UPDATE source_items SET content_state = 'content_saved' WHERE id = $1", [item]);
+        }
+        return agentRun;
+      });
+      try {
+        const service = new SourcePostProcessingService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+        const run = await service.runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id);
+        expect(run.status).toBe("failed");
+        if (reason === "saved document has no usable text") {
+          expect(run.error_json).toMatchObject({
+            error_message: `Deep analysis requires extracted text, but saved documents have no usable text for source items: ${item}.`,
+          });
+        }
+      } finally {
+        execute.mockRestore();
+      }
 
-    const digests = await db.pool.query(`SELECT id FROM artifacts WHERE run_id = $1`, [agentRunId]);
-    expect(digests.rows).toEqual([]);
-    expect((await repo().getRule(SPACE, rule.id))?.cursor_json ?? null).toBeNull();
-  });
+      const digests = await db.pool.query(`SELECT id FROM artifacts WHERE run_id = $1`, [agentRunId]);
+      expect(digests.rows).toEqual([]);
+      expect((await repo().getRule(SPACE, rule.id))?.cursor_json ?? null).toBeNull();
+    });
 
   it("runs a time-window rule once per drain, since its batch does not move", async () => {
     if (!db.available) return;
@@ -1439,6 +1554,9 @@ describe("source post-processing repository (real Postgres)", () => {
 
     const due = await repo().listDueRules("2026-07-01T09:00:01.000Z", 10);
     expect(due.map((row) => row.id)).toEqual([rule.id]);
+    expect(await repo().listRules(SPACE, CONNECTION)).toContainEqual(
+      expect.objectContaining({ id: rule.id, next_run_at: "2026-07-01T09:00:00.000Z" }),
+    );
 
     await repo().updateRule(SPACE, rule.id, { status: "paused" });
     const pausedDue = await repo().listDueRules("2026-07-01T09:00:02.000Z", 10);

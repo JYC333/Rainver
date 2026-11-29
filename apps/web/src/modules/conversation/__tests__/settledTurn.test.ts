@@ -50,6 +50,17 @@ describe('settledTurn', () => {
     expect(settledTurn(streamed, 'done', 'Checking.Done.')!.parts).toEqual(hostTurn.parts)
   })
 
+  it('uses the saved reply when only the transient text matches it', () => {
+    const text = 'Only the saved reply.'
+    const streamed: RunTurn = { ...hostTurn, parts: [...hostTurn.parts,
+      { type: 'text', index: 3, text, streamed: true },
+    ] }
+    expect(settledTurn(streamed, 'done', text)!.parts).toEqual([
+      hostTurn.parts[1],
+      { type: 'text', index: 2, text },
+    ])
+  })
+
   it('gives the saved reply an index no kept step already uses', () => {
     const streamed = {
       run_id: 'run-1', state: 'working', blocked_on: null,

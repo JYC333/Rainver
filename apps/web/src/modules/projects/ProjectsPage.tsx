@@ -1,9 +1,13 @@
 import { useAppTranslation } from '../../i18n'
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSpaceNavigate as useNavigate } from '../../core/spaceNav'
 import { FolderKanban, Plus, Target } from 'lucide-react'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
+import { refusalCode } from '../../api/transport'
+import { sessionEpoch } from '../../lib/sessionResidue'
+import { useEffectivePlugins } from '../plugins/useEffectivePlugins'
+import { bundledPlugin } from '../plugins/manifestCatalog'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type { Project } from '../../types/api'
@@ -12,7 +16,7 @@ import { Button } from '../../components/ui/button'
 import { Badge, StatusBadge } from '../../components/ui/badge'
 import { Label } from '../../components/ui/label'
 import { Input } from '../../components/ui/input'
-import { Textarea } from '../../components/ui/textarea'
+import { formatDateTime } from '../../i18n/format'
 import { Select } from '../../components/ui/select'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
@@ -25,17 +29,7 @@ import {
   DialogFooter,
 } from '../../components/ui/dialog'
 
-function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
-}
-
-const FILTER_OPTIONS = [
-  { value: 'active', label: 'Active' },
-  { value: 'archived', label: 'Archived' },
-]
-
-/** How a Project advances — the one classification and preset the creator
- * picks. Sources and workflows are configured later in their owning Areas. */
+const PROJECT_TYPES = [{ id: 'phd', plugin: 'phd_application', label: 'plugin_phd_application.phd_project_type' }] as const
 
 export default function ProjectsPage() {
   const { t } = useAppTranslation()
@@ -44,10 +38,18 @@ export default function ProjectsPage() {
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
   const [statusFilter, setStatusFilter] = useState('active')
-  const [createOpen, setCreateOpen] = useState(false)
+  const [createMode, setCreateMode] = useState<'project' | 'phd' | null>(null)
+  const { isEnabled } = useEffectivePlugins(createMode !== null)
+  const availableTypes = PROJECT_TYPES.filter(type => activeSpaceId && bundledPlugin(type.plugin) && isEnabled(type.plugin))
+  const phdAvailable = availableTypes.some(type => type.id === 'phd')
+  const phd = createMode === 'phd'
+  const creationKey = useRef<{ scope: string; key: string } | null>(null)
+  const inFlight = useRef(false)
+  const scope = useRef(activeSpaceId)
+  scope.current = activeSpaceId
+  const [createError, setCreateError] = useState('')
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
-  const [newDescription, setNewDescription] = useState('')
 
   const loadProjects = useCallback(async () => {
     if (!activeSpaceId) {
@@ -71,38 +73,52 @@ export default function ProjectsPage() {
 
   async function createProject() {
     if (!newName.trim()) {
-      toast.error('Name is required')
+      toast.error(phd ? t('plugin_phd_application.name_required') : t('project_list.name_required'))
       return
     }
+    if (inFlight.current || !activeSpaceId || (createMode === 'phd' && !phdAvailable)) return
+    const epoch = sessionEpoch()
+    const spaceId = activeSpaceId
+    const stillHere = () => scope.current === spaceId && epoch === sessionEpoch()
+    const name = newName.trim()
+    const attemptScope = JSON.stringify([epoch, spaceId, createMode, name])
+    if (creationKey.current?.scope !== attemptScope) creationKey.current = { scope: attemptScope, key: crypto.randomUUID() }
+    const key = creationKey.current.key
+    inFlight.current = true
     setCreating(true)
+    setCreateError('')
     try {
-      // Name and a line about it. Goal, scope, what success means, and how the
-      // Project advances are decided once it exists, where the Brief, Pulse's
-      // goal prompt and the Assistant can help. Do not ask them here.
-      const project = await projectsApi.create({
-        name: newName.trim(),
-        description: newDescription.trim() || null,
-        current_focus: null,
-        settings_json: null,
-        goal: null,
-        scope_included: null,
-        success_definition: null,
-      })
-      toast.success('Project created')
-      setCreateOpen(false)
+      const project = phd
+        ? await projectsApi.create({ name, setup: 'phd_application' }, key, { spaceId })
+        : await projectsApi.create({
+          name,
+          description: null,
+          current_focus: null,
+          settings_json: null,
+          goal: null,
+          scope_included: null,
+          success_definition: null,
+        })
+      if (!stillHere()) return
+      creationKey.current = null
+      toast.success(phd ? t('plugin_phd_application.created') : t('project_list.created'))
+      setCreateMode(null)
       setNewName('')
-      setNewDescription('')
       navigate(`/projects/${project.id}`)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (stillHere()) {
+        if (['operation_conflict', 'operation_invalid_input'].includes(refusalCode(e) ?? '')) creationKey.current = null
+        setCreateError(errMsg(e))
+      }
     } finally {
+      inFlight.current = false
       setCreating(false)
     }
   }
 
   function resetForm() {
     setNewName('')
-    setNewDescription('')
+    setCreateError('')
   }
 
   return (
@@ -120,26 +136,29 @@ export default function ProjectsPage() {
             <FolderKanban className="size-5 text-accent-foreground" />
           </div>
           <div>
-            <h1 className="text-xl font-semibold tracking-tight">Projects</h1>
-            <p className="text-sm text-muted-foreground">Goal and knowledge context for long-lived objectives.</p>
+            <h1 className="text-xl font-semibold tracking-tight">{t('project_list.title')}</h1>
+            <p className="text-sm text-muted-foreground">{t('project_list.intro')}</p>
             <p className="text-xs text-muted-foreground">
-              Space: {activeSpaceName ?? activeSpaceId ?? 'No space selected'}
+              {activeSpaceId ? t('project_list.space', {space: activeSpaceName ?? activeSpaceId}) : t('project_list.no_space')}
             </p>
           </div>
         </div>
-        <Button onClick={() => setCreateOpen(true)} className="gap-1.5">
-          <Plus className="size-4" />
-          New project
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={() => setCreateMode('project')} className="max-md:min-h-[44px] gap-1.5">
+            <Plus className="size-4" />
+            {t('project_list.new_project')}
+          </Button>
+
+        </div>
       </div>
 
       {/* Status filter */}
       <div className="flex items-end gap-3">
         <div className="flex flex-col gap-1 min-w-[140px]">
-          <Label className="text-xs">Status</Label>
+          <Label className="text-xs">{t('project_list.status')}</Label>
           <Select
             value={statusFilter}
-            options={FILTER_OPTIONS}
+            options={['active', 'archived'].map(value => ({value, label: t('project_list.' + value)}))}
             onChange={setStatusFilter}
           />
         </div>
@@ -153,17 +172,17 @@ export default function ProjectsPage() {
         </Card>
       ) : !activeSpaceId ? (
         <EmptyState
-          title="No space selected."
-          description="Select an operational space to browse projects."
+          title={t('project_list.no_space')}
+          description={t('project_list.select_space')}
         />
       ) : projects.length === 0 ? (
         <EmptyState
-          title="No projects yet."
-          description="Projects organize long-lived goals, research, artifacts, proposals, and Project Folders. Create a project to group work around a goal."
+          title={t('project_list.empty')}
+          description={t('project_list.empty_hint')}
           action={
-            <Button onClick={() => setCreateOpen(true)} className="gap-1.5">
+            <Button onClick={() => setCreateMode('project')} className="gap-1.5">
               <Plus className="size-4" />
-              Create Project
+              {t('project_list.create')}
             </Button>
           }
         />
@@ -177,7 +196,7 @@ export default function ProjectsPage() {
             >
               <div className="flex items-start justify-between gap-2 mb-2">
                 <span className="font-medium text-sm leading-snug">{project.name}</span>
-                <StatusBadge status={project.status} />
+                <StatusBadge status={project.status} label={t('project_list.' + project.status, {defaultValue: project.status})} />
                 {project.current_user_can_read === false && <Badge variant="outline">{t('management_ui.project_members.limited')}</Badge>}
               </div>
               {project.description && (
@@ -190,8 +209,7 @@ export default function ProjectsPage() {
                 </div>
               )}
               <div className="flex items-center gap-2 mt-2 text-xs text-muted-foreground">
-                <Badge variant="outline">{project.status}</Badge>
-                <span>Updated {fmt(project.updated_at)}</span>
+                <span>{t('project_list.updated', {date: formatDateTime(project.updated_at)})}</span>
               </div>
             </Card>
           ))}
@@ -199,41 +217,48 @@ export default function ProjectsPage() {
       )}
 
       {/* Create dialog */}
-      <Dialog open={createOpen} onOpenChange={v => { setCreateOpen(v); if (!v) resetForm() }}>
+      <Dialog open={createMode !== null} onOpenChange={v => { if (!v && !creating) { setCreateMode(null); resetForm() } }}>
         <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>New project</DialogTitle>
+            <DialogTitle>{t('project_list.new_project')}</DialogTitle>
             <DialogDescription className="sr-only">
-              Create a project with a name and an optional description.
+              {phd ? t('plugin_phd_application.create_hint') : t('project_list.create_hint')}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-1.5">
-              <Label>Name <span className="text-destructive">*</span></Label>
+              <Label htmlFor="new-project-name">{phd ? t('plugin_phd_application.project_name') : t('project_list.name')} <span className="text-destructive">*</span></Label>
               <Input
+                id="new-project-name"
+                disabled={creating}
                 value={newName}
                 onChange={e => setNewName(e.target.value)}
-                placeholder="e.g. Research memory systems"
+                placeholder={t('project_list.name_placeholder')}
                 onKeyDown={e => e.key === 'Enter' && createProject()}
               />
             </div>
-            <div className="space-y-1.5">
-              <Label>Description</Label>
-              <Textarea
-                value={newDescription}
-                onChange={e => setNewDescription(e.target.value)}
-                placeholder="What is this project about?"
-                rows={2}
-              />
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Starts as a Research Project. Goal, scope and how it advances are set from inside the Project, once there is something to set them about.
-            </p>
+            {availableTypes.length > 0 && <fieldset className="space-y-2">
+              <legend className="text-sm font-medium">{t('project_list.project_type')}</legend>
+              <div className="flex flex-wrap gap-2">
+                {[{ id: 'project', label: 'project_list.standard_project' } as const, ...availableTypes].map(type => (
+                  <Button key={type.id} type="button"
+                    aria-pressed={createMode === type.id}
+                    variant={createMode === type.id ? 'default' : 'outline'}
+                    className="h-auto min-h-9 max-w-full whitespace-normal"
+                    disabled={creating}
+                    onClick={() => { setCreateMode(type.id); setCreateError('') }}>
+                    {t(type.label)}
+                  </Button>
+                ))}
+              </div>
+            </fieldset>}
+            {phd && !phdAvailable && <p role="alert" className="text-sm text-destructive">{t('plugin_phd_application.create_unavailable')}</p>}
+            {createError && <p role="alert" className="text-sm text-destructive">{createError}</p>}
           </div>
           <DialogFooter>
-            <Button variant="ghost" onClick={() => { setCreateOpen(false); resetForm() }}>Cancel</Button>
-            <Button onClick={createProject} disabled={creating || !newName.trim()}>
-              {creating ? 'Creating…' : 'Create project'}
+            <Button variant="ghost" disabled={creating} onClick={() => { setCreateMode(null); resetForm() }}>{phd ? t('plugin_phd_application.cancel') : t('project_list.cancel')}</Button>
+            <Button onClick={createProject} disabled={creating || !newName.trim() || (createMode === 'phd' && !phdAvailable)}>
+              {phd ? t(creating ? 'plugin_phd_application.creating' : 'plugin_phd_application.create_action') : creating ? t('project_list.creating') : t('project_list.create')}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -105,6 +105,22 @@ export async function collaborationTask(db: Queryable, container: Container, tas
   )).rows[0];
 }
 
+/** A terminal Task keeps the delegation result without starting a new Room turn. */
+export async function delegationTaskIsTerminal(
+  db: Queryable,
+  group: AgentRunGroupRecord,
+  delegation: Pick<Request, "budget_json">,
+): Promise<boolean> {
+  const container = await collaborationContainer(db, group, true);
+  if (!container) return false;
+  const stampedTaskId = delegation.budget_json?.collaboration_task_id;
+  const taskId = typeof stampedTaskId === "string" ? stampedTaskId
+    : container.collaboration?.delegations_offset === 0 ? container.collaboration.task_id : undefined;
+  if (!taskId) return false;
+  const task = await collaborationTask(db, container, taskId);
+  return task?.status === "done" || task?.status === "cancelled";
+}
+
 /** An open Task the manager can still read, in an active Project, its declaration not cancelled. */
 export async function taskOpen(db: Queryable, container: Container, taskId: string): Promise<boolean> {
   const task = await collaborationTask(db, container, taskId);

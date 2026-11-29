@@ -6,6 +6,14 @@ import { runtimeQuotaResetAt, validQuotaResetAt } from "./quotaReset.js";
 /** Safe, bounded failure evidence; never persist the vendor's raw error.data. */
 export type AcpRuntimeFailure = RuntimeFailureEvidence;
 
+export const RETAINED_MODEL_HANDOFF_REQUIRED = "runtime_model_handoff_required";
+export const RETAINED_MODEL_HANDOFF_MESSAGE = "Model not switched. This conversation needs a context handoff before changing models. The existing session is preserved.";
+
+/** Earlier Runs persisted this controller diagnostic under the generic exit code. */
+export function retainedModelHandoffRequired(code: unknown, message: unknown): boolean {
+  return code === RETAINED_MODEL_HANDOFF_REQUIRED || (code === "runtime_nonzero_exit" && message === RETAINED_MODEL_HANDOFF_MESSAGE);
+}
+
 const HUMAN_FIELDS = ["message", "details", "detail", "error", "additionalDetails", "additional_details"];
 const ANTIGRAVITY_QUOTA_REPLY = /^⚠\uFE0F? Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (\d{1,3})h([0-5]?\d)m([0-5]?\d)s\.$/u;
 const CODEX_CATEGORIES: Record<string, AcpRuntimeFailure["category"]> = {
@@ -93,12 +101,17 @@ export function normalizeAcpFailure(runtimeKey: string, value: unknown, now = ne
     : typed === "auth" || (!typed && auth) ? "auth"
     : statuses.includes(429) ? "rate_limit"
     : typed ?? (statuses.some(status => status >= 500 && status <= 599) ? "transient" : "unknown");
+  let resetsAt: string | null = null;
+  if (category === "quota") {
+    for (const value of resets) {
+      resetsAt = validQuotaResetAt(value, now);
+      if (resetsAt !== null) break;
+    }
+    resetsAt ??= runtimeQuotaResetAt(runtimeKey, message, now);
+  }
   return {
     rpc_code: rpcCode, vendor_code: redactEvidenceText(vendorCode), category, message, occurred_at: now.toISOString(),
-    resets_at: category === "quota"
-      ? resets.map(value => validQuotaResetAt(value, now)).find(value => value !== null)
-        ?? runtimeQuotaResetAt(runtimeKey, message, now)
-      : null,
+    resets_at: resetsAt,
   };
 }
 

@@ -2078,7 +2078,6 @@ without it (several legacy 403s).
 | `network_profile.create`, `.update`, `.delete` | Space owner/admin | transactional (credential-free proxy URLs only) |
 | `acp_agent.enable`, `acp_agent.disable` | instance admin | transactional; the registry is read before the transaction (adapter `prepare`), the process catalog republished after commit and by every process's 60 s refresh |
 | `official_plugin.enable`, `.disable`, `.settings.update` | descriptor scope (B53): Space owner/admin, or the user for a user plugin | transactional; nothing local is touched before a new outcome commits (adapter `around`). A disable marks the scope's durable holds `releasing` (a release round) and records a delayed `official_plugin_scope_cleanup` Job in its transaction; each owner process releases its own holds after commit outside every DB transaction, retrying boundedly before `needs_attention`; another process settles a hold only as `owner_gone` after its owner's lease is verifiably free; reenable is 409 while any hold is releasing; a newer generation is a new hold no old round touches. A repeated disable is the retry round; `GET /api/v1/plugins` shows `cleanup` to the plugin's administrators, separating retryable holds from `awaiting_restart` ones (kept by a live original-contract owner process; no retry releases them, they settle after that process restarts or exits) |
-| `official_plugin.install` | instance admin and plugin write scope | system command whose migrations and settlement are one worker transaction |
 | `system.instance_settings.update`, `source_catalog.provider.update`, `.connector.update`, `.mapping.update` | instance admin | transactional |
 | `system.backup.create` | instance admin, service enabled | system command (archive + prune after commit) |
 | `deployment.job.create`, `deployment.job.cancel` | instance admin | transactional job row; the deployer pulls it (B43, ADR 0017/0020) |
@@ -2285,6 +2284,17 @@ neither method is exempt. Replay reauthorizes visible subjects and never
 overwrites a later manual unread. These commands add no external IO or Job.
 Grant acquisition and derived egress retain their existing Source/consent and
 proposal gates; no Memory applier or linked approval mapping is added.
+
+### Calendar event creation
+
+The Calendar POST and the conversation Agent's `calendar.event.create`
+share one durable command and the CalendarService. The Agent needs a direct
+human conversation with current message authority and a live Run grant. Its
+confirmed calendar type must match the Run Space. Agent receipts are scoped to
+that Run. The locked session, Room, Agent, calendar authority and applicable
+Run context taint gate execution and replay. See the
+[Calendar module](../modules/calendar.md#agent-creation) for the Household
+audience and creator provenance.
 
 ### Personal cross-Space retrieval commands
 

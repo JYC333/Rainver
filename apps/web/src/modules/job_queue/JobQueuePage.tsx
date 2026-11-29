@@ -1,8 +1,9 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { ListChecks, RefreshCw, ChevronDown, ChevronRight, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { jobsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
@@ -49,18 +50,26 @@ function JobRow({
   const [expanded, setExpanded] = useState(false)
   const [events, setEvents]     = useState<JobEvent[] | null>(null)
   const [loadingEvts, setLoadingEvts] = useState(false)
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   async function toggleExpand() {
     if (expanded) { setExpanded(false); return }
     setExpanded(true)
-    if (events === null) {
+    if (events === null && !loadingEvts) {
+      const session = sessionEpoch()
+      const isCurrent = () => mounted.current && session === sessionEpoch()
       setLoadingEvts(true)
       try {
-        setEvents(await jobsApi.events(job.id))
+        const next = await jobsApi.events(job.id)
+        if (isCurrent()) setEvents(next)
       } catch (e) {
-        toast.error(errMsg(e))
+        if (isCurrent()) toast.error(errMsg(e))
       } finally {
-        setLoadingEvts(false)
+        if (isCurrent()) setLoadingEvts(false)
       }
     }
   }
@@ -161,6 +170,11 @@ function JobRow({
 // Page
 // ---------------------------------------------------------------------------
 export default function JobQueuePage() {
+  const { userId, activeSpaceId } = useSpace()
+  return <JobQueueContent key={JSON.stringify([userId, activeSpaceId])} />
+}
+
+function JobQueueContent() {
   const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName } = useSpace()
   const [jobs, setJobs]               = useState<Job[]>([])
@@ -168,10 +182,17 @@ export default function JobQueuePage() {
   const [loading, setLoading]         = useState(true)
   const [refreshing, setRefreshing]   = useState(false)
   const [statusFilter, setStatusFilter] = useState('')
+  const mounted = useRef(false)
+  const readSeq = useRef(0)
+  const readPending = useRef(false)
 
   const hasActive = jobs.some(j => ACTIVE.has(j.status))
 
   const load = useCallback(async (quiet = false) => {
+    if (!mounted.current) return
+    const seq = ++readSeq.current
+    const session = sessionEpoch()
+    const isCurrent = () => mounted.current && seq === readSeq.current && session === sessionEpoch()
     if (!activeSpaceId) {
       setJobs([])
       setTotal(0)
@@ -179,38 +200,58 @@ export default function JobQueuePage() {
       setRefreshing(false)
       return
     }
+    readPending.current = true
     if (!quiet) setLoading(true)
     else setRefreshing(true)
     try {
       const params: Record<string, string> = { limit: '100' }
       if (statusFilter) params.status = statusFilter
       const page = await jobsApi.list(params)
+      if (!isCurrent()) return
       setJobs(page.items)
       setTotal(page.total)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (isCurrent()) toast.error(errMsg(e))
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (seq === readSeq.current) readPending.current = false
+      if (isCurrent()) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [statusFilter, activeSpaceId])
 
-  useEffect(() => { load() }, [load])
+  const latestLoad = useRef(load)
+  useEffect(() => {
+    mounted.current = true
+    latestLoad.current = load
+    void load()
+    return () => {
+      mounted.current = false
+      readSeq.current += 1
+      readPending.current = false
+    }
+  }, [load])
 
   // Auto-refresh every 3 s while any job is active
   useEffect(() => {
     if (!hasActive) return
-    const id = setInterval(() => load(true), 3000)
+    const id = setInterval(() => {
+      if (!readPending.current) void load(true)
+    }, 3000)
     return () => clearInterval(id)
   }, [hasActive, load])
 
   async function cancel(jobId: string) {
+    const session = sessionEpoch()
+    const isCurrent = () => mounted.current && session === sessionEpoch()
     try {
       await jobsApi.cancel(jobId)
+      if (!isCurrent()) return
       toast.success(t('management_ui.job_queue.cancelled'))
-      load(true)
+      void latestLoad.current(true)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (isCurrent()) toast.error(errMsg(e))
     }
   }
 
@@ -245,7 +286,8 @@ export default function JobQueuePage() {
           variant="ghost"
           size="icon"
           onClick={() => load(true)}
-          disabled={refreshing || !activeSpaceId}
+          disabled={!activeSpaceId}
+          aria-busy={refreshing}
           title={t('management_ui.job_queue.refresh')}
         >
           <RefreshCw className={`size-4 ${refreshing ? 'animate-spin' : ''}`} />

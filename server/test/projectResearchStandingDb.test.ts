@@ -593,10 +593,16 @@ describe("project research standing comparison (real Postgres)", () => {
     if (!db.available) return;
     await seedBaseline();
     const sourceItemId = await seedSourceInCorpus();
+    const contradictingItemIds = [await seedSourceInCorpus(), await seedSourceInCorpus()];
     const detail = "Investigate whether the effect reverses in a new setting.";
     const runId = await seedRun({
       status: "succeeded",
-      output: { comparisons: [{ source_item_id: sourceItemId, stance: "new_direction", detail, affected_sections: ["questions"] }] },
+      output: { comparisons: [
+        { source_item_id: sourceItemId, stance: "new_direction", detail, affected_sections: ["questions"] },
+        ...contradictingItemIds.map(source_item_id => ({
+          source_item_id, stance: "contradicts", detail: "This finding contradicts the baseline.", affected_sections: [],
+        })),
+      ] },
     });
     const batchId = randomUUID();
     const now = new Date().toISOString();
@@ -604,11 +610,11 @@ describe("project research standing comparison (real Postgres)", () => {
       `INSERT INTO project_research_standing_batches (
          id,space_id,project_id,status,source_item_ids_json,window_started_at,ready_at,run_id,created_at,updated_at
        ) VALUES ($1,$2,$3,'running',$4::jsonb,$5,$5,$6,$5,$5)`,
-      [batchId, SPACE, PROJECT, JSON.stringify([sourceItemId]), now, runId],
+      [batchId, SPACE, PROJECT, JSON.stringify([sourceItemId, ...contradictingItemIds]), now, runId],
     );
 
     const result = await new ProjectResearchStandingComparisonService(db.pool).reconcileRun(SPACE, runId);
-    expect(result).toMatchObject({ status: "completed", comparison_count: 1 });
+    expect(result).toMatchObject({ status: "completed", comparison_count: 3 });
     expect((await db.pool.query(`SELECT stance,comparison_detail FROM research_evidence_cards WHERE source_item_id=$1`, [sourceItemId])).rows[0])
       .toEqual({ stance: "new_direction", comparison_detail: detail });
     const advice = (await db.pool.query<{ id: string; action_id: string; action_input_json: Record<string, unknown>; idempotency_key: string }>(
@@ -621,8 +627,8 @@ describe("project research standing comparison (real Postgres)", () => {
       statement: detail,
       producer_idempotency_key: advice.idempotency_key,
     });
-    expect((await db.pool.query(`SELECT workflow_id FROM research_scan_summaries WHERE scan_key=$1`, [`standing:${batchId}`])).rows[0])
-      .toEqual({ workflow_id: null });
+    expect((await db.pool.query(`SELECT workflow_id,supports_count,contradicts_count,new_direction_count FROM research_scan_summaries WHERE scan_key=$1`, [`standing:${batchId}`])).rows[0])
+      .toEqual({ workflow_id: null, supports_count: 0, contradicts_count: 2, new_direction_count: 1 });
     expect((await db.pool.query<{ count: number }>(`SELECT count(*)::int AS count FROM inquiry_threads WHERE project_id=$1`, [PROJECT])).rows[0]?.count).toBe(0);
 
     const standing = new ProjectResearchStandingComparisonService(db.pool);

@@ -9,6 +9,7 @@
 import { GMAIL_APPLICATION_FACT_ACTION, GMAIL_DIGEST_LIMITS, type GmailApplicationUpdateEffect, type GmailDigestRuntimeBinding } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
 import { modelFallbackOf, runModelFallback, type RuntimeModelFallback } from "../../runs/runtimeModelFallback.js";
+import { retainedModelHandoffRequired } from "../../runtimeAdapters/acpFailure.js";
 import { ensureGmailSyncState } from "./gmailMonitors.js";
 import { requestGmailMailboxSync } from "./gmailSyncRequests.js";
 
@@ -309,19 +310,15 @@ export async function applicationMailReleasedToRun(db: Queryable, input: {
 
 /**
  * Whether an automation Run was started under the rule and model choice now in force: the accepted card it carries
- * (`rule_version`) is the automation's, and the Run's contract names exactly that binding's chosen model. A Run of an
- * earlier card, or one started before Runs carried their version or their model (an upgrade), can read, record and
- * settle nothing; ending it counts no attempt on its mail (ADR 0034 §1, §7). A Run started while a ModelProvider
- * configuration was confirmed to launch isolated to its lease (`model_channel` in its contract, ADR 0036 §11) is of
- * such an earlier rule too, and so is every Run of an automation whose binding was confirmed before cards said it runs
- * as the conversation runs (no `conversation_launch`, whatever its backend, and whether or not its contract names a
- * channel): queued, running or settling, it never starts, reads, records or settles on the wider commitment (ADR 0037 §6).
+ * (`rule_version`) is the automation's, the Run's contract names the binding's exact model, and both prove the
+ * conversation launch mode. A Run that fails these checks cannot read, record or settle the mail, and ending its
+ * delivery counts no mail attempt (ADR 0034 §7, ADR 0037 §6).
  */
 export function applicationRunUnderCurrentRule(
-  context: { rule_version: string | null; pinned_model: string | null; legacy_model_channel?: boolean },
+  context: { rule_version: string | null; pinned_model: string | null; conversation_launch: boolean },
   digest: { proposal_id: string; runtime_binding: GmailDigestRuntimeBinding | null },
 ): boolean {
-  return context.rule_version !== null && context.rule_version === digest.proposal_id && context.legacy_model_channel !== true
+  return context.rule_version !== null && context.rule_version === digest.proposal_id && context.conversation_launch
     && digest.runtime_binding?.conversation_launch === true
     && context.pinned_model !== null && context.pinned_model === (digest.runtime_binding?.pinned_model ?? null);
 }
@@ -362,50 +359,21 @@ export async function reopenRetainedSessionForChoice(db: Queryable, input: {
   if (!locked || locked.dispatch_lock_id || (locked.host_owner_user_id && locked.host_owner_user_id !== input.ownerUserId)) return false;
   const thread = await threads.getById(locked.id);
   if (!thread?.vendor_session_id) return false;
-  const last = thread.last_run_id ? (await db.query<{ model_override_json: unknown }>(`SELECT model_override_json FROM runs WHERE id=$1 AND space_id=$2`,
-    [thread.last_run_id, input.spaceId])).rows[0]?.model_override_json : undefined;
-  const override = (last && typeof last === "object" && !Array.isArray(last) ? last : {}) as Record<string, unknown>;
-  const applied = Array.isArray(override.acp_session_config)
+  const last = thread.last_run_id ? (await db.query<{ model_override_json: Record<string, unknown> | null; error_code: string | null; error_message: string | null }>(
+    `SELECT model_override_json,error_json->>'error_code' AS error_code,error_message FROM runs WHERE id=$1 AND space_id=$2`,
+    [thread.last_run_id, input.spaceId])).rows[0] : undefined;
+  const override = last?.model_override_json ?? {};
+  const requested = Array.isArray(override.acp_session_config)
     ? (override.acp_session_config as { category?: unknown; value?: unknown }[]).find((option) => option?.category === "model")?.value ?? null : null;
   // No model option on either side is the same choice; one side without one is a change like any other (a Claude
   // launch still sends its conversation default, which a full session on another model would refuse every round).
-  if (modelFallbackOf(override) === null) {
-    if (applied === chosen) return false;
+  // The Run kept the requested option even when the runtime refused before
+  // receiving a prompt. In that case the retained session is still on its old model.
+  if (!retainedModelHandoffRequired(last?.error_code, last?.error_message) && modelFallbackOf(override) === null) {
+    if (requested === chosen) return false;
     if (await canSwitchRetainedSessionModel(db, thread.id, thread.vendor_session_id)) return false;
   }
   return (await threads.resetConversationAgent(thread.id, thread.vendor_session_id)) !== null;
-}
-
-/**
- * The settlement repair of the release before ADR 0037 (ADR 0036 §11), kept for the Runs that release started and this
- * one settles — its server stopped by an ordinary update with a round in flight, no maintenance drain required: review
- * flags of the delivery that an unisolated launch of a ModelProvider automation made go back to `pending`, so the
- * message is read again (the earlier release required an isolated launch for them). Only what is attributable, never
- * a guess, as that release judged it: a message of this delivery (its `last_delivery_id`) that is `review` now, released
- * to a launch of this Run, and every read log of this Run naming it is determinably an ordinary launch's — its nonce is
- * on an attempt of this Run whose own launch record states no model channel and no isolation to one. A log naming an
- * isolated launch, no launch, or a nonce no attempt carries now could be the flagging launch's: the flag stays. Facts,
- * `done` or `failed` mail, audits and read logs are not touched. Runtime-native automations are untouched.
- */
-export async function requeueLegacyUnisolatedReviewFlags(db: Queryable, run: { id: string; space_id: string; model_provider_id: string | null; contract_snapshot_json?: unknown },
-  digest: { id: string; runtime_binding: GmailDigestRuntimeBinding | null }, delivery: { id: string }, now: Date): Promise<void> {
-  const channel = (run.contract_snapshot_json as { workflow_input_json?: { gmail_digest?: { model_channel?: unknown } } } | null)?.workflow_input_json?.gmail_digest?.model_channel;
-  if (digest.runtime_binding?.backend_mode !== "model_provider" && channel !== "required" && run.model_provider_id === null) return;
-  // The earlier release's isolated launch record (`modelChannelIsolationSql` there): strict Host, no egress, the lease's channel only.
-  const isolated = `(a.launch_id IS NOT NULL AND a.launch_isolation_json->>'launch_id' = a.launch_id
-        AND a.launch_isolation_json->>'host_kind' = 'server' AND a.launch_isolation_json->>'egress_profile' = 'none'
-        AND a.launch_isolation_json->>'model_channel' = 'provider_lease')`;
-  // Every read log of this Run naming the message, each judged by itself (COALESCE: a missing record is unknown, never a null).
-  const ordinaryLaunch = `COALESCE(a.id IS NOT NULL AND a.launch_isolation_json->>'launch_id' = l.launch_id
-      AND a.launch_isolation_json->>'model_channel' IS NULL AND NOT COALESCE(${isolated}, false), false)`;
-  const logsOf = `FROM agent_data_read_logs l
-      LEFT JOIN run_attempts a ON a.space_id=l.space_id AND a.run_id=l.run_id AND a.launch_id=l.launch_id
-     WHERE l.space_id=$4 AND l.run_id=$3 AND l.resource_type='gmail_message' AND l.resource_ids_json ? i.google_message_id`;
-  await db.query(`UPDATE gmail_digest_mail_items i SET status='pending',reason=NULL,candidate_application_ids='[]'::jsonb,updated_at=$6
-      WHERE i.digest_id=$1 AND i.last_delivery_id=$2 AND i.status='review'
-        AND EXISTS (SELECT 1 ${logsOf} AND l.action_id=$5 AND ${ordinaryLaunch})
-        AND NOT EXISTS (SELECT 1 ${logsOf} AND NOT ${ordinaryLaunch})`,
-    [digest.id, delivery.id, run.id, run.space_id, DIGEST_READ_ACTION, now.toISOString()]);
 }
 
 /**
@@ -413,10 +381,10 @@ export async function requeueLegacyUnisolatedReviewFlags(db: Queryable, run: { i
  * With no other active monitor or automation on the connection, its cursor restarts from `baseline`
  * (the inbox's earlier mail is never new). Then one sync is requested.
  */
-export async function ensureApplicationUpdateSync(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; digestId: string; now: string }): Promise<void> {
+export async function ensureApplicationUpdateSync(db: Queryable, input: { connectionId: string; spaceId: string; ownerUserId: string; digestId: string; now: string; preserveCursor: boolean }): Promise<void> {
   const others = (await db.query(`SELECT 1 FROM gmail_monitor_rules WHERE gmail_connection_id=$1 AND status='active'
       UNION ALL SELECT 1 FROM gmail_digests WHERE gmail_connection_id=$1 AND kind='application' AND status='active' AND id<>$2 LIMIT 1`,
     [input.connectionId, input.digestId])).rows.length > 0;
-  await ensureGmailSyncState(db, { connectionId: input.connectionId, spaceId: input.spaceId, ownerUserId: input.ownerUserId, restart: !others, now: input.now });
+  await ensureGmailSyncState(db, { connectionId: input.connectionId, spaceId: input.spaceId, ownerUserId: input.ownerUserId, restart: !others && !input.preserveCursor, now: input.now });
   await requestGmailMailboxSync(db, input.connectionId, "monitor");
 }

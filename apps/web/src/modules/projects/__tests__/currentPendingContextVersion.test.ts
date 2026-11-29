@@ -27,4 +27,15 @@ describe('currentPendingContextVersion', () => {
       { version: 'v4', status: 'published' },
     ])).toBe(corrected)
   })
+  it('ignores malformed versions and keeps the first pending version on a tie', () => {
+    const first = { version: 'v7', status: 'draft' as const }
+    expect(currentPendingContextVersion([
+      { version: 'v07', status: 'published' },
+      { version: 'v08', status: 'draft' },
+      { version: 'v6', status: 'published' },
+      first,
+      { version: 'v7', status: 'in_review' },
+    ])).toBe(first)
+  })
+
 })

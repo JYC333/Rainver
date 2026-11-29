@@ -34,7 +34,7 @@ describe("ACP failure evidence", () => {
     const reset = Date.parse("2026-11-05T19:10:00Z") / 1000;
     const failure = normalizeAcpFailure("codex_cli", rpc({
       message: quotaMessage, codexErrorInfo: "usageLimitExceeded",
-      additionalDetails: JSON.stringify({ error: { code: "usage_limit_reached", resets_at: reset } }),
+      additionalDetails: JSON.stringify({ error: { code: "usage_limit_reached", resets_at: 1, reset_at: reset, resetsAt: reset + 3600 } }),
     }), now);
     expect(failure.resets_at).toBe("2026-11-05T19:10:00.000Z");
     expect(withAcpFailureTimezone("codex_cli", failure, "America/New_York").resets_at).toBe(failure.resets_at);

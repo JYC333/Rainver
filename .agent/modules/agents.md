@@ -70,11 +70,22 @@ Rules:
 - **Agent behavior always comes from** `Agent.current_version_id` →
   `AgentVersion`; runtime deployment is independently selected from the Agent's
   `AgentRuntimeProfile` rows.
-- Creating an Agent from a role **copies** the role's config into a
+- Every Role keeps its system prompt and policies in one
+  `catalog/agent_roles/<key>/role.yaml`. A key of the form `<plugin_id>.<role_key>`
+  scopes discovery and creation to active Projects where the plugin is available.
+  Role prompts have no active Prompt Registry assets.
+- Creating an Agent from a role **copies** the role's prompt and config into a
   new `AgentVersion` (copy-on-create). The `agents` table records role
   provenance columns; the role is never used to assemble runtime config.
 - **Role updates never mutate existing Agents.** Changing a catalog spec has no
   effect on already-created agents.
+- A Role's optional `version` (default `v1`) names its release: the role version
+  id is `<key>:<version>` and is stored on new Agents as `source_role_version_id`,
+  so provenance shows which release an Agent copied.
+- A Role may supply initial autonomous Skills and Data Packs in
+  `context_policy.system_resources`. AgentVersions retain stable resource
+  keys and ids. A new Run resolves the current eligible publication
+  ([runtime-context](runtime-context.md#role-system-skills-and-data-packs)).
 - **Version objects are immutable runtime snapshots.**
 - No role inheritance, no runtime merging, no dynamic parent-role lookup.
 - Allowed create-from-role overrides apply to the copied `AgentVersion` only:
@@ -322,8 +333,8 @@ context's initialization-time `git_*` snapshot and the Run-start
 turns and renders cancellation with retained partial output. Terminal
 Host-backed turns look up the exact `remote_diff` Artifact for that Run,
 including managed workspaces, and link back to Files & Code for the current
-Project view. Failed direct or Room turns expose an idempotent manual retry;
-the retry reuses the persisted user input and pinned execution context while
+Project view. Direct chat offers idempotent manual retry for failed execution.
+A Room retry requires failed execution by every current recipient. The retry reuses the persisted user input and pinned execution context while
 adding retry Run ids to the original message instead of inserting a duplicate
 user message. Composer drafts are destination-scoped sessionStorage records
 containing only text and server-issued logical input references, validated on
@@ -695,6 +706,58 @@ workspace. This choice pins that conversation without changing the Agent default
    `GET /agents/{id}/versions` + `/versions/{version_id}` (history + detail).
    These use the same Agent content ACL as `GET /agents/{id}` (404 on deny).
    A `summary` viewer keeps version metadata and loses `system_prompt`.
+   `GET /agents/{id}` (and the detail page's `/runs` and `/proposals` reads)
+   also opens a managed Assistant, which `getVisible` keeps excluding: the
+   same instance the system-assistant entry returns, to its Project's readers
+   (the Space-level instance to its configurer), via `getVisibleSystemAssistant`.
+   The read returns `can_manage` (`canChangeAgent`: definition, versions,
+   status) and `can_configure_runtime` (`canWriteRuntimeProfiles`, the
+   Assistant's configurer for its Profiles), and sets
+   `system_prompt_withheld: true` only when the viewer's access hides the guide.
+   The version reads (`/versions`, `/versions/{version_id}`, `/current-version`)
+   open a managed Assistant through that same `getVisibleSystemAssistant`
+   boundary and project `system_prompt` at the level that read computed, so a
+   viewer withheld the guide on the detail is withheld it in every version.
+   The work guide (`system_prompt` on the create, Role-create, config and
+   identity paths) is stored verbatim; only a whitespace-only value or `null`
+   clears it (a Role creation then uses the Role's own guide).
+   `agent.config.update` accepts an optional `expected_current_version_id`
+   (the version a whole-field edit such as Tools or Schedule was built on),
+   compared with `current_version_id` on the Agent row locked in the write
+   transaction; a mismatch is a 409 and appends nothing. Its receipt, and
+   `agent.version.restore`'s (whose `version_id` is the restored source),
+   carry `created_version_id`: the version that write's own transaction
+   appended and made current, which a later read may already have replaced.
+   Every new execution names it (the handler refuses a definition write that
+   left no current version); the receipt schema accepts it missing only so a
+   success stored before receipts named it still replays under its original
+   idempotency key (the client then confirms by the current version moving).
+   `agent.update` carries it only when its body changed the configuration.
+   `agent.runtime_profile.update` accepts an optional `expected`
+   (`is_default`, `backend_mode`, `model_provider_id`, `model_name`; null for
+   no model; and, for a whole-form edit, `name`, `runtime_key`,
+   `execution_host_id`, `workspace_location_id`, `workspace_mode`,
+   `runtime_installation`, `enabled`) checked on the row locked
+   in the write transaction; a mismatch is a 409 and writes nothing. The
+   Runtime environment form sends every field it submits with the value it read
+   as `expected` (`runtimeProfileBasis`), and omits `runtime_config_json` /
+   `runtime_policy_json` on an update (it does not edit them), so a value saved
+   elsewhere since that read is refused, never put back. A refused basis (here
+   and for `expected_current_version_id`) carries the stable code
+   `agent_write_basis_changed` (`AGENT_WRITE_BASIS_CHANGED`, in the operation
+   error's `metadata.code`); only that 409 makes the page reread, and it says
+   the values were reloaded only once the reread showed them. The refused
+   write keeps its lane closed while that reread is in flight, so no second
+   write goes out on the old basis. Otherwise (the
+   detail, version or Profile read failed) it says they could not be loaded,
+   and the same lock turns `stale` (never opening in between) behind a Retry
+   notice above both tabs. Only a read that starts after the refusal and shows
+   that lane reopens editing, on the new basis: for the definition, a version
+   list holding the current version that read confirmed (a stale lane names no
+   version of its own); for Profiles, a Profile list that read. Any other 409 — for example unsetting
+   or disabling the only default Profile — is a rule, shown with the server's own
+   message, with no reread and the edit kept. The detail page treats a missing
+   `can_configure_runtime` as no right (fail closed), not as `can_manage`.
    Also:
    `GET /agents/{id}/proposals?status=pending` (proposals linked to the agent — config updates
    plus run-emitted proposals), `GET /agents/{id}/runs` (run history),
@@ -818,8 +881,9 @@ by the Session; see [PROJECTS](../architecture/PROJECTS.md#project-agents)),
 never the Agent × person direct container that non-Project direct chats share.
 Agent creation from a Project's Agents page or a Room's members carries a
 validated `return_to` (`projects/agentCreationReturn.ts`) and comes back with
-the new Agent named for one explicit add; `/agents/:id?tab=runs` opens the
-Agent's Runs as its work history.
+the new Agent named for one explicit add; **Work history** opens the Space
+Runs page filtered by the Agent (`/runs?agent_id=`), and an old
+`/agents/:id?tab=runs` link redirects there.
 
 ## My Agents (cross-Space list)
 
@@ -832,6 +896,7 @@ browsed Space (`X-Rainver-Space-Id` or `?space_id=`) and the web call sends
 none, so a direct open, a refresh or a Space the person left never refuses it;
 a signed-in person with no active Space gets an empty page (`resolvePerson`),
 while a missing, invalid or expired session is still refused.
+An Agent name links to its detail page when the person can open that page.
 The page keeps the Agents scene navigation (desktop sidebar, mobile tabs); while
 no Space is known its in-Space entries and the Roles/New agent buttons are
 inert rather than links that land on Home. It refreshes quietly while visible:
@@ -851,7 +916,8 @@ access change between the reads also counts. Otherwise the refresh starts
 over, at most three times, then keeps the current answer
 (`myAgentsPaging.ts`). Every page still runs the live gates. Only the latest
 refresh writes: one is dropped if a newer refresh, a reload or "Show more"
-started or finished meanwhile for the current filters. Earlier filters’
+started or finished meanwhile for the current filters. Pending reads are
+discarded when the page unmounts or the session changes. Earlier filters’
 pending requests do not block or invalidate a refresh. "Show more" (`readMore`) reads the page at the
 server position after the last entry and appends it only when it carries the
 shown list's revision; otherwise the list moved since it was shown (an entry
@@ -895,7 +961,11 @@ refresh. It adds no authority:
 A manager stops an Agent from its detail page (`agent.update` with
 `status: "disabled"`, after a confirmation) and restores it the same way.
 Only the status changes: configuration, versions, Runtime Profiles, Project
-links, Room seats, grants and history stay. A stopped Agent accepts no new
+links, Room seats, grants and history stay. Its definition and existing Runtime
+Profiles stay editable (`agent.runtime_profile.update` admits a stopped
+Agent), but a new Profile is not: `agent.runtime_profile.create` and
+`ensure_host` refuse it, so the detail page offers no New profile and composes
+no first Profile for it, and says to restore it first. A stopped Agent accepts no new
 request from any entry: direct chat (`getAgentForChat`), Room dispatch and
 Run claim (`roomAgentUseSql`, `checkRunExecutionAuthorization`), Room
 candidates, delegation, and every new Run (`createQueuedRun` refuses a
@@ -936,11 +1006,168 @@ remains; every card is backed by an API call.
   editing control only when `can_manage`, otherwise read-only with who manages it
   (view controls such as Profile switching, raw JSON, version configs and catalog
   retry stay usable; a Space owner/admin is told Access remains theirs);
-  direct chat only for an active non-plugin Agent. Tabbed view: **Overview**
-  (identity/role edit, provenance, current version, last run, pending proposals), **Preferences**
-  (the managed Assistant only), **Inputs**, **Outputs**, **Schedule** (editable), **Runtime**
-  (runtime profiles), **Tools**, **Review & Safety**, **Versions**
-  (history + restore), **Runs** (real run history with useful empty state).
+  direct chat, and Reset context on the viewer's own online Host, only for an
+  active non-plugin Agent that is not a managed Assistant (an Assistant works
+  in its Rooms and has no content Access of its own, so none of these controls
+  is shown; a viewer who cannot configure its Runtime is told so). A Host the
+  viewer's Host list does not include is named generically in the header and
+  in Runtime environment's Host picker, never by id and never guessed offline
+  (the picker calls it "not in your available list" only after its target list
+  loaded, with or without a Project; in its first frame, while it loads or
+  after it failed it is just the saved Host);
+  a failed refresh of the viewer's Host list keeps the last one;
+  a Provider is named by `provider_name`; a Profile being composed, not yet
+  read back, not loaded or bound to no Host names no Host, and a Profile not
+  read back yet (or none confirmed) gets no composer. Tools and Schedule
+  drafts reseed only when the current version id (or the right to change it)
+  changes, never on a reread of the same immutable version. Each visit to a detail
+  is its own entry (A → B → A is three), and leaving the page for another
+  route (chat, Work history, My Agents) ends its entry too: only the latest
+  read of the current entry lands, a route change clears the previous Agent's
+  detail, runs, proposals, dialogs and pending states at once, and a slow
+  answer, save, toast, read back or lock of an earlier entry is dropped, even
+  for the same Agent. A change of user or Space opens a new detail, and a
+  session change invalidates in-flight callbacks. A failed first read shows that Agent's own error with
+  Retry (not found for 404) instead of the last page. A 403/404 from any read
+  of the page (detail, versions, Profiles, runs, proposals or Assistant
+  preferences, even beside a detail that still answered or failed) or from a
+  committed command's own read back is a withdrawal of access, acted on as
+  soon as it answers, without waiting for the page's other reads (the Host
+  list among them): the page drops everything read under it, open dialogs,
+  editor drafts and pending writes, ends the entry and says not found.
+  Refusals follow the visit, not the read generation: a refusal answering a
+  read of this visit that a newer read already replaced, or a preferences read
+  whose tab has since closed, withdraws access too; the read generation
+  decides only which successful answer is shown. A command whose receipt
+  arrives after its visit ended (the page left for another route) sends no
+  read back: each command API call asks the coordinator's `beforeRead` between
+  its receipt and its GET. Two main tabs; **Overview** is the
+  default for every Agent, the managed Assistant included
+  (`AgentOverviewPanel.tsx`): name and description (an identity edit sends only
+  those fields), a readable source (role by name, plugin, system or direct;
+  prompt-library source), the **default model** quick switch
+  (`AgentDefaultModelCard.tsx`), the complete **work guide** and recent
+  status (last run, pending proposals). The work guide is the current
+  version's `system_prompt`: one free text shown with its paragraphs and saved
+  whole, exactly as written (`agent.config.update` with only `system_prompt`).
+  There are no fixed sections, summary or second guide document. The managed Assistant's
+  identity and guide are marked system-managed and are not editable here. A viewer
+  whose access withholds the prompt (`system_prompt_withheld`) is told none is
+  shown; an empty guide is shown as empty. A blank or unchanged guide or identity
+  is not saved (each save appends a version). The quick switch reads
+  the Profile actually marked `is_default`, never a Profile previewed in Runtime
+  environment, and writes only `model_name` through `agent.runtime_profile.update`
+  with `expected` naming that it is still the default on the same backend,
+  Provider whose catalog listed the model and model it replaces; on a 409 it
+  reloads and asks to choose again. A model draft belongs to the Profile,
+  backend mode, Provider and model it was typed against and is discarded (not
+  merely hidden) when any of them changes, so it never returns after A → B → A.
+  Every write goes through one coordinator owned by the detail page
+  (`agentDetailWrites.ts`), with one lane per kind: definition (identity,
+  guide, Tools, Schedule, restore), Profile (quick switch, Save, New profile
+  and Profile switching), Assistant preferences, Stop/Restore and Reset
+  context. A lane closes synchronously before its command is sent and stays
+  closed, across tab switches (a remounted tab cannot send a second command
+  with a new idempotency key), while the command is in flight and, once it
+  committed, until a read that started after the commit shows its target: the
+  version list holding the version the command's receipt says its own
+  transaction created (`created_version_id`, never whatever a later read finds
+  current), else a current version other than the one it was built on (every
+  config write and restore appends one); the Profile list holding the receipt's Profile; a
+  preferences read; any detail read for Stop/Restore. A command that committed
+  (`commandSaved` on the API error when its own read back failed; a Profile
+  command also carries the receipt's `profile_id`, and Stop/Restore's read back
+  is wrapped the same way) is never reported as a failed write. When a newer
+  read replaces the one a save awaits, the save follows the newer read instead
+  of waiting, and a read superseded or for an ended entry never reports or
+  relocks. Otherwise it is reported once as saved but not read back, with one
+  notice and a read-only Retry above both tabs; the Retry reports failure only
+  for the part it was for (definition, Profiles, or Stop/Restore, which the
+  detail read alone confirms) or a lane still unread. A read-only Retry stays
+  disabled with a spinner until its read answers. An
+  open identity or guide editor stays open while its own write is in flight;
+  a committed Profile not read back keeps its place in the Profile picker, and
+  a quick switch keeps showing the model it wrote. Preferences show "saved but
+  not read back" (not "could not load") when a remounted panel still cannot
+  read them. The preferences shown are the detail's confirmed value, shared by
+  every tab; reads and a save's read back land in the order they started (a
+  read back starts when its receipt arrives), so a later-started read that
+  answers first is not overwritten. A panel remounted while a save was in
+  flight switches to what that save wrote when it answers, and its next save
+  starts from it; a remounted panel shows only what was confirmed after its
+  own read started, so a remount whose read fails says so rather than showing
+  the earlier value. A save whose own read back failed is confirmed (reported
+  saved, lane reopened) by a preferences read of the same entry that started
+  after its receipt arrived and already answered; a read started before the
+  receipt never confirms it. Rendered alone (outside the detail), the panel
+  clears what it shows on any refusal, a save's own read back included, and
+  offers only Retry, which reads under the new access (read-only if that is
+  what remains). A read that answered renders as loading until its values
+  are applied (before paint), never as a transient failure banner. A Runtime environment Host picker without the right to
+  change it shows the saved Profile's target from the same render (an unbound
+  Profile shows none), so no unsaved Host, folder or runtime choice stays on
+  screen; any other reseed of the Profile form (a new definition version or
+  reread Profile) remounts the picker too, so its unsaved Host does not
+  outlive the reseeded target. The Host draft is bound to a seed derived in
+  render (Profile, its `updated_at`, definition version, access), which is
+  also the picker's key: each reseed mounts it once (one target read), with
+  the reseeded target from its first render, and the draft is dropped, so a
+  seed that recurs (access lost, then regained) starts from the saved target.
+  Because a seed can recur, a picker's own requests are bound to its mount,
+  not to the seed: an Install (or directory registration) that answers after
+  that mount was replaced (Profile A → B, A → B → A, access lost and regained)
+  neither rereads targets nor emits a selection, so it cannot change the
+  current Host, runtime or provider binding. Within a live mount, every Host,
+  workspace mode, Location, runtime or installation choice starts a new
+  selection generation; an Install whose receipt or reread answers after one
+  (switching away and back to the original choice included) still rereads
+  targets but selects nothing, so it cannot overwrite the newer choice or
+  reset the provider binding. The copy that reread lists stays unselected:
+  the installation select shows a bound installation only, otherwise a
+  disabled "Choose an installation" entry, so Save is not offered a target
+  that only looks set; choosing the copy binds it. Without a newer choice the
+  live mount selects the installed copy as before. Tools and Schedule are edited only from the version whose id equals the
+  detail's `current_version_id` (a version list without it is treated as a
+  failed read) and send that id as `expected_current_version_id`; a 409 is
+  reported as changed elsewhere and rereads. Every version list, read or
+  cached, is projected at the guide access the same detail read computed. An
+  open identity or guide editor closes and drops its draft in the same render
+  in which editing stops being allowed (access narrowed, guide withheld, or a
+  committed change awaiting read back), and its Save rechecks that. A failed
+  version read is reported with Retry; it neither disables definition edits
+  (the Agent's `current_version_id` decides) nor hides Runtime environment,
+  whose Profiles do not depend on a version. A failed refresh keeps cached
+  versions only while they still contain the detail's current version, and
+  removes the guide from them as soon as the detail withholds it, so version
+  history never shows a guide the detail hides.
+  A failed Profile read is reported with Retry (the last confirmed Profile
+  stays shown), never as "no default Profile"; with no confirmed Profile,
+  Runtime environment does not compose a new default Profile until a read succeeds.
+  Losing the right to change a definition or Profile drops the Tools,
+  Schedule, Runtime Profile (the Host picker's own unsaved Host, folder and
+  runtime choice included) and quick-switch drafts, so they do not return
+  when that right does.
+  A viewer who cannot configure the Runtime gets no Provider catalog read there.
+  The server keeps every omitted Profile field, and conversation session settings
+  are untouched. It lists the bound ModelProvider's models, or takes a typed
+  name when the Provider lists none or the list fails to load. A runtime-native
+  default has no Profile-level model to switch. With no default Profile it
+  offers Runtime environment instead of guessing one, except for a stopped
+  Agent with no Profile at all: there it says to restore the Agent first, since
+  Runtime environment could not create one. Writes follow the Runtime
+  Profile permission (`can_configure_runtime`); a viewer who cannot write sees
+  the current model without a catalog read. Tools, Schedule and Version history
+  writes follow `can_manage`, so they stay disabled for the managed Assistant.
+  **Advanced settings** groups the existing panels by purpose, unchanged in
+  behaviour and permissions: **Runtime environment** (runtime profiles),
+  **Tools & permissions**, **Inputs & outputs**, **Review & safety**,
+  **Schedule** (editable), **Version history** (history + restore) and
+  **Assistant preferences** (the managed Assistant only, read and written on
+  that Assistant's own Project via `?project_id=`, or the Space's for the
+  Space's own; `can_configure` decides editing). **Work history**
+  opens the Space Runs page filtered by this Agent; when the active Agent list
+  omits it (stopped, past the first page, an Assistant) the filter names it
+  through the same `GET /agents/{id}` read, never a raw id.
 - **Policy → product mapping** (`policyMap.ts`, rendered by `ConfigCards.tsx`) is the single
   source of truth that translates `context_policy_json` → input cards (capture inbox / approved
   memory / previous reflection summaries / sessions / Project Folder), `output_policy_json` → output
@@ -950,7 +1177,7 @@ remains; every card is backed by an API call.
   Draft-friendly, read-only since the backend has no editable review_mode);
   `schedule_config_json` → manual/daily/interval/cron summary; runtime profiles → runtime/backend/
   Host/installation choices. Raw JSON appears only behind an explicit **Advanced** disclosure (Runtime
-  tab, Versions view).
+  environment, Version history).
 
 Not built on this surface: full scheduled reflection execution, marketplace /
 sharing / import / export, role inheritance, runtime use of roles,
@@ -962,6 +1189,51 @@ not author custom roles.
 ## Creating an Agent (one flow)
 
 Every user-initiated creation goes through `/agents/new` (`AgentFormPage`). It is reached from My Agents, a Project's Agents page and a Room's "Create a new Agent…" with `?project=&return_to=`. A **Start from** card offers **Blank** or an official catalog Role. A plugin's Role is a Project-specific assistant: it is offered and created only from that plugin's page in a Project where the plugin is bound and enabled, never from New Agent or the Role library, and the server refuses it without a Project, in an archived Project (which also lists no plugin Role), unbound, not enabled or without Project write. Creation takes bind's lock order (plugin scope shared, then the Project, then the binding row) and re-reads enablement and binding after those locks, so a concurrent disable or unbind either commits first and the Role is gone, or waits until the Agent exists ([OFFICIAL_OPTIONAL_MODULES](../architecture/OFFICIAL_OPTIONAL_MODULES.md), Agent Roles). Choosing a Role keeps the Project and the return path (`/agents/roles/:roleId/use`); Cancel, like Create, goes back to an accepted `return_to`. The Role form reads the Project list like the blank one (a Role page opened directly keeps its carried Project) and sends `project_id`; "start blank instead" returns to the same component with every Role-derived field and policy cleared. A Role that cannot be read here (removed, or a plugin's) shows that it is unavailable with a link to the blank form, never a form that would submit to it. An Agent created from a plugin's Role runs only where that plugin is set up ([OFFICIAL_OPTIONAL_MODULES](../architecture/OFFICIAL_OPTIONAL_MODULES.md), Companion Agent admission). A plugin's own setup (`PluginAgentSetup`) lists its Role with its Project (`?project_id=`) and uses the same `agent.role.instantiate` with that Project, reusing an authorized Agent and the ordinary Room add with its share confirmation; there is no separate form. There are no per-Project×Agent settings, sub-agents or custom Role publication. A Project preference an Agent learns is proposed as Project memory through the existing approval.
+
+## Editing autonomous resources
+
+Open an Agent's **Advanced → Tools → Autonomous resources** to change the
+Skill and Data Pack lists independently. New Agent forms start with the chosen
+Role's lists and load the choices admitted for that Role. Creation and context-policy edits validate the same resource types, applicability, and limits. The resource-only edit on `POST /api/v1/agents/:agentId/config`
+takes `system_resources` and `expected_current_version_id` and writes a new
+AgentVersion. Standard Agents follow their Agent owner; managed Assistants
+follow the same owner rule as Assistant preferences and Runtime Profiles.
+A managed Assistant keeps its seed lineage and carries its explicitly
+configured resource lists through later seed updates, including empty lists.
+Existing AgentVersions without declarations continue with empty lists.
+
+## Adopting a new Role release
+
+An existing Agent keeps the AgentVersion it copied. The PhD Application
+Assistant Role guides default opportunity batch saving, supervisor and lab research for
+a chosen application, and draft review through that application's materials. Dedicated Project creation adds the current Role as a replaceable
+mainline member alongside the managed Project Assistant. The discovery shortcut
+addresses the active Role member through the ordinary Room message routing. To adopt it in an existing Project, create the assistant from the dedicated
+Project Overview or, in an ordinary Project with the plugin bound, Applications (`PluginAgentSetup` → `agent.role.instantiate`), which copies the
+published Role and records its source version. That page compares
+each Agent's `source_role_version_id` with the Role's `current_version_id`.
+Only an Agent read with the current release counts as current: a Room
+candidate the Role's Agent list did not show is never the default either. A
+placed current-release Agent wins over an earlier one, within a Room (an
+upgrade adds the current Role beside the earlier Agent) and across the
+Project's Rooms; an earlier-release Agent is shown only when no Room has a
+current one, with a note to use Change (a read-only viewer is told a Project
+writer can set it up instead). An earlier-release candidate is labelled as such
+and is never the default pick (the default is a current-release Agent, else
+Create), so reuse cannot silently select an older release; a candidate the Role list did not
+show is labelled "release not confirmed". Each visit of the card (one plugin in
+one Project while it is mounted) is a new, never-reused token: switching to
+another Project or plugin drops its pick, open editor, pending share and an
+Agent created for the previous Project, and after A → B → A or leaving the page
+an answer for an earlier visit changes nothing, sends no further write, does
+not end the current setup's busy state and opens no Room (an add that
+succeeded but was left before its read back returned does not open the old
+Room). Add it to the Room
+through the ordinary Room add, and archive the old Agent from My Agents if it is
+no longer wanted. Owner identity and Room roster changes stay the owner's.
+There is no in-place "upgrade from Role" command. Agents already on v2 receive
+newer Data Pack content and newer releases of the same builtin Skill key
+automatically, because those resolve at run time by id and key.
 
 ## Built-in Roles (no built-in concrete agents)
 
@@ -986,7 +1258,7 @@ than a space-wide default:
   Context; `chat_message` + proposal-only task/idea/memory/knowledge. Not a reusable
   role. A Project's concrete Assistant is created transactionally when the first
   Conversation draft is opened in one of that Project's Rooms; a boot-time reconcile brings every
-  seed-following instance up to a changed seed afterwards.
+  seed-following instance up to a changed `personal_assistant/role.yaml` afterwards.
 - `activity_reflector` (`reflection`) — model-only; processes captures/activity into typed
   proposals + reflection summary; `classification_mode: model_selects`; proposal-only durables
 - `memory_reflector` (`memory`) — model-only; memory update/merge/delete proposals only (+ noop);
@@ -1076,7 +1348,7 @@ by routing and the Host daemon.
   `/versions/{id}/restore`, `/proposals`
 - `server/src/modules/agentRoles/routes.ts` — role HTTP API over `catalog/agent_roles/`
 - `apps/web/src/modules/agents/policyMap.ts` + `ConfigCards.tsx` — policy/config JSON → product cards
-- `apps/web/src/modules/agents/{RoleLibraryPage,RoleDetailPage,CreateFromRolePage,AgentDetailPage}.tsx`
+- `apps/web/src/modules/agents/{RoleLibraryPage,RoleDetailPage,CreateFromRolePage,AgentDetailPage,AgentOverviewPanel,AgentDefaultModelCard,RetryReadButton}.tsx`, `agentDetailWrites.ts`
 
 ## Related Decisions
 

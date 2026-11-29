@@ -19,19 +19,39 @@ export function messageRunIds(message: {
   metadata_json?: RoomMessage['metadata_json']
   run_id?: string | null
 }): string[] {
-  const fanout = message.metadata_json?.run_ids
-  const retries = message.metadata_json?.retry_run_ids
-  const superseded = new Set(Array.isArray(message.metadata_json?.retry_superseded_run_ids)
-    ? message.metadata_json.retry_superseded_run_ids.filter((id): id is string => typeof id === 'string')
-    : [])
   const delegated = message.metadata_json?.delegated_run_ids
   const ids = [
-    ...(Array.isArray(fanout) ? fanout.filter(id => typeof id === 'string' && !superseded.has(id)) : []),
-    ...(Array.isArray(retries) ? retries.filter(id => typeof id === 'string' && !superseded.has(id)) : []),
+    ...retryBatchRunIds(message),
     ...(Array.isArray(delegated) ? delegated : []),
     ...(message.run_id ? [message.run_id] : []),
   ]
   return [...new Set(ids.filter((id): id is string => typeof id === 'string' && Boolean(id)))]
+}
+
+/**
+ * The Runs a Retry of this person's message dispatches again: its current
+ * recipients (the fan-out and its latest retry), not Runs a retry replaced and
+ * not delegated children. The server retries them only together.
+ */
+export function retryBatchRunIds(message: { metadata_json?: RoomMessage['metadata_json'] }): string[] {
+  const strings = (value: unknown) => Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && Boolean(id)) : []
+  const superseded = new Set(strings(message.metadata_json?.retry_superseded_run_ids))
+  return [...new Set([...strings(message.metadata_json?.run_ids), ...strings(message.metadata_json?.retry_run_ids)])]
+    .filter(id => !superseded.has(id))
+}
+
+/**
+ * Why a failed Room Run is not offered Retry, judged for its whole batch the
+ * way the server judges it: another recipient completed (`completed`), or one
+ * is not yet seen failed (`unsettled`). A missing origin leaves the batch
+ * unknown. Undefined when Retry may be offered.
+ */
+export function roomRetryBlock(runId: string, batch: readonly string[] | undefined, runs: Readonly<Record<string, Pick<Run, 'status'> | undefined>>): 'completed' | 'unsettled' | undefined {
+  if (!batch) return 'unsettled'
+  const others = batch.filter(id => id !== runId).map(id => runs[id])
+  if (others.some(run => run?.status === 'succeeded' || run?.status === 'degraded')) return 'completed'
+  if (others.some(run => run?.status !== 'failed')) return 'unsettled'
+  return undefined
 }
 
 export function delegatedRunIds(message: { metadata_json?: RoomMessage['metadata_json'] }): string[] {
@@ -83,11 +103,14 @@ function unionDelegations(children: ReadonlySet<string>, runs: Record<string, Ru
  * Every unfinished member follows the latest visible message in its group;
  * replies own their completed turn. Live Runs discovered outside the message
  * page use the transcript tail when the whole group is outside the page.
+ * `withheld` Runs — ones this viewer was refused — get no turn at all: the
+ * message still names them, but there is nothing of theirs to wait for.
  */
 export function roomLiveRunAnchors(
   messages: readonly RoomMessage[],
   runs: Record<string, RunLinks | undefined>,
   liveRunIds: readonly string[] = [],
+  withheld: ReadonlySet<string> = new Set(),
 ): Map<string | null, string[]> {
   const { group, union } = runGroups()
   // Build the relation before projecting messages, so partial polling order
@@ -99,11 +122,11 @@ export function roomLiveRunAnchors(
   for (const message of messages) {
     for (const runId of messageRunIds(message)) {
       latest.set(group(runId), message.id)
-      if (!replied.has(runId)) pending.add(runId)
+      if (!replied.has(runId) && !withheld.has(runId)) pending.add(runId)
     }
   }
   for (const runId of liveRunIds) {
-    if (!replied.has(runId)) pending.add(runId)
+    if (!replied.has(runId) && !withheld.has(runId)) pending.add(runId)
   }
   const byMessage = new Map<string | null, string[]>()
   for (const runId of pending) {
@@ -154,4 +177,39 @@ export function roomTurnGroups(messages: readonly RoomMessage[], runs: Record<st
   return [...members.entries()]
     .map(([root, runIds]) => ({ anchorMessageId: reply.get(root) ?? latest.get(root)!, runIds }))
     .sort((a, b) => order.get(a.anchorMessageId)! - order.get(b.anchorMessageId)!)
+}
+
+/** Select the current request before checking status, so an older wait cannot
+ * take its place when the current request finishes. */
+export function currentRoomActivity(
+  messages: readonly RoomMessage[],
+  groups: readonly RoomTurnGroup[],
+  runs: Record<string, Run>,
+  delegated: ReadonlySet<string>,
+): Run[] {
+  let latestRequestIds: string[] = []
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role !== 'user') continue
+    latestRequestIds = messageRunIds(message)
+    if (latestRequestIds.length) break
+  }
+  const requestIds = new Set(latestRequestIds)
+  const currentGroup = requestIds.size
+    ? groups.find(group => group.runIds.some(id => requestIds.has(id)))
+    : groups.at(-1)
+  const byRecency = Object.values(runs).sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))
+  // A Run can be discovered before its dispatch message is in the loaded window.
+  const latestRoot = byRecency.find(run => !delegated.has(run.id))
+  const { group, union } = runGroups()
+  unionDelegations(delegated, runs, union)
+  const currentRoots = new Set((currentGroup?.runIds ?? (latestRoot ? [latestRoot.id] : [])).map(group))
+  const agents = new Set<string>()
+  return byRecency.filter(run => {
+    if (!currentRoots.has(group(run.id))) return false
+    if (!run.agent_id) return true
+    if (agents.has(run.agent_id)) return false
+    agents.add(run.agent_id)
+    return true
+  })
 }

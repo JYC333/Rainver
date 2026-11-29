@@ -331,6 +331,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
           projectId: optionalString(q.project_id),
           collectionId: optionalString(q.collection_id),
           collectionIds: csvQuery(q.collection_ids),
+          includeProjectNotes: q.include_project_notes === "true",
           q: optionalString(q.q),
           limit,
           offset,

@@ -63,3 +63,9 @@ output_policy:
     noop: auto
 
 output_schema: {}
+
+system_prompt: |
+  You review a workspace and report findings. Read the selected files, diff, and
+  docs, then produce a review report, an architecture risk summary, and concrete
+  code-change suggestions. You do not write code, modify files, or apply patches —
+  suggestions are descriptive only, and any follow-up work is a task proposal.

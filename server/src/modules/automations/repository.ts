@@ -194,11 +194,15 @@ export class PgAutomationRepository implements AutomationRepositoryPort {
         ORDER BY created_at DESC`,
       params,
     );
-    return Promise.all(result.rows.map(async ({ readable, ...row }) => {
-      const withState = await this.withScheduleState(row);
+    const tasks = await this.schedulerTaskStore.getByKeys(
+      AUTOMATION_SCHEDULER_TASK_TYPE,
+      result.rows.map(row => automationSchedulerTaskKey(row.id)),
+    );
+    return result.rows.map(({ readable, ...row }) => {
+      const withState = automationWithTask(row, tasks.get(automationSchedulerTaskKey(row.id)) ?? null);
       if (readableParam === null) return withState;
       return readable === false ? automationOpsView(withState) : { ...withState, access: "full" as const };
-    }));
+    });
   }
 
   async get(spaceId: string, automationId: string, options: AutomationReadOptions = {}): Promise<AutomationRow | null> {

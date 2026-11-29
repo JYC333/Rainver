@@ -339,7 +339,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await attention().listAttentionItems(identity, projectId));
+      return reply.send(await attention().listAttentionItems(identity, projectId, "personal"));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -350,7 +350,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await overview().getOverview(identity, projectId));
+      return reply.send(await overview().getOverview(identity, projectId, "personal"));
     } catch (error) {
       return sendRouteError(reply, error);
     }

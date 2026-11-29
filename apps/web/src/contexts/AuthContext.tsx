@@ -249,3 +249,8 @@ export function useAuth(): AuthContextValue {
   if (!ctx) throw new Error('useAuth must be used inside AuthProvider')
   return ctx
 }
+
+// Shared UI can use account-scoped browser preferences when mounted in the app.
+export function useCurrentUserId(): string | undefined {
+  return useContext(AuthContext)?.currentUser?.id
+}

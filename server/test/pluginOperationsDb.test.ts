@@ -23,7 +23,6 @@ import { __setAuthIdentityForTests } from '../src/modules/auth/identity.js';
 import { sessionActor } from '../src/modules/systemActions/operations/actor.js';
 import { pluginRepository } from '../src/modules/plugins/repository.js';
 import { pluginServiceFor } from '../src/modules/plugins/service.js';
-import { installOfficialPlugin } from '../src/modules/plugins/installer.js';
 import { buildRunToolGrants } from '../src/modules/systemActions/runToolGrants.js';
 import { CliAgentToolTransport } from '../src/modules/runs/cliToolTransport.js';
 import type { AgentRunRecord } from '../src/modules/runs/repository.js';
@@ -214,21 +213,6 @@ describe('manifest plugin through real P1 HTTP and Agent consumers', () => {
       expect(() => new PluginHost(variant === 'collision' ? [bad, {...plugin}] : [bad]).activate(target, cfg)).toThrow();
       await target.close();
     }
-  });
-  it('refuses the legacy installer for manifest packages before running their SQL', async () => {
-    const candidate = {
-      ...plugin,
-      migrations: [{
-        id: 'unsafe',
-        sql: 'DROP TABLE public.projects CASCADE'
-      }]
-    };
-    await expect(withTransaction(db.pool, tx => installOfficialPlugin(tx, pid, [candidate], {
-      actorUserId: owner
-    }))).rejects.toMatchObject({
-      statusCode: 409
-    });
-    expect((await db.pool.query('SELECT id FROM projects WHERE id=$1', [project])).rows).toHaveLength(1);
   });
   it('writes once, reads, replays and retains core audit/role after plugin execution', async () => {
     const key = randomUUID();

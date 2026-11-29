@@ -209,16 +209,15 @@ export class DeploymentService {
   }
 
   async getJobDetail(jobId: string): Promise<DeploymentJobDetail> {
-    const job = await this.repository.getJob(jobId);
-    if (!job) throw new DeploymentNotFoundError("Deployment job not found");
-    return { job, events: await this.repository.listEvents(jobId) };
+    const detail = await this.repository.getJobDetail(jobId);
+    if (!detail) throw new DeploymentNotFoundError("Deployment job not found");
+    return detail;
   }
 
   async status(): Promise<DeploymentStatus> {
-    const [observations, activeJob, lastJob] = await Promise.all([
+    const [observations, { activeJob, lastJob }] = await Promise.all([
       this.repository.getObservations(),
-      this.repository.activeJob(),
-      this.repository.lastTerminalJob(),
+      this.repository.statusJobs(),
     ]);
     const server = serverObservation(observations);
     const running = server?.digest ?? null;
@@ -275,38 +274,25 @@ export class DeploymentService {
   }
 
   async recordStageEvent(jobId: string, input: DeploymentStageEventRequest): Promise<DeploymentJobDetail> {
-    let recorded: Awaited<ReturnType<DeploymentRepository["appendEvent"]>>;
-    try {
-      recorded = await withDbTransaction(this.pool as Pool, async (client) => {
-        const repository = new DeploymentRepository(client);
-        return repository.appendEvent({
-          job_id: jobId,
-          event_id: input.event_id,
-          stage: input.stage,
-          status: input.status,
-          log_tail: boundLogTail(input.log_tail),
-          target_tag: input.target_tag ?? null,
-          result_json: input.result_json,
-          terminal: input.terminal,
-        });
+    const recorded = await withDbTransaction(this.pool as Pool, async (client) => {
+      const repository = new DeploymentRepository(client);
+      return repository.appendEvent({
+        job_id: jobId,
+        event_id: input.event_id,
+        stage: input.stage,
+        status: input.status,
+        log_tail: boundLogTail(input.log_tail),
+        target_tag: input.target_tag ?? null,
+        result_json: input.result_json,
+        terminal: input.terminal,
       });
-    } catch (error) {
-      // A retry that started before its own first attempt committed reads no
-      // event and then loses on the unique index. The event is recorded; say
-      // so rather than making the deployer retry a report it already made.
-      if (!isUniqueViolation(error)) throw error;
-      return this.getJobDetail(jobId);
-    }
+    });
+    const detail = await this.getJobDetail(jobId);
     if (!recorded) {
-      const existing = await this.getJobDetail(jobId);
-      // A retry of the terminal report whose first attempt committed between
-      // this attempt's event check and its update: the job is not running any
-      // more because of this very event, which is recorded.
-      if (existing.events.some((event) => event.event_id === input.event_id)) return existing;
       // Cancelled or swept while the stage ran: the job is not revived.
-      throw new DeploymentConflictError(`Deployment job is ${existing.job.status}, not running`);
+      throw new DeploymentConflictError(`Deployment job is ${detail.job.status}, not running`);
     }
-    return this.getJobDetail(jobId);
+    return detail;
   }
 
   async drain(): Promise<{ running_runs: number }> {

@@ -1,4 +1,4 @@
-import type { ProjectBoard, ProjectBoardCard, ProjectBoardColumn } from '../../../types/api'
+import type { ProjectBoard } from '../../../types/api'
 
 /**
  * Folds a freshly read Board into the one already drawn, keeping the object
@@ -15,63 +15,42 @@ import type { ProjectBoard, ProjectBoardCard, ProjectBoardColumn } from '../../.
  */
 export function mergeBoard(previous: ProjectBoard | null, next: ProjectBoard): ProjectBoard {
   if (!previous) return next
-  const cards = mergeById(previous.cards, next.cards)
-  const columns = mergeColumns(previous.columns, next.columns)
+  const cards = mergeByKey(previous.cards, next.cards, card => card.id)
+  const columns = mergeByKey(previous.columns, next.columns, column => column.key)
+  const project = same(previous.project, next.project) ? previous.project : next.project
+  const filters = same(previous.filters, next.filters) ? previous.filters : next.filters
   const rest =
-    same(previous.project, next.project) &&
-    same(previous.filters, next.filters) &&
+    project === previous.project &&
+    filters === previous.filters &&
     previous.viewer_user_id === next.viewer_user_id &&
     previous.viewer_can_write === next.viewer_can_write &&
     previous.columns_revision === next.columns_revision
   if (rest && cards === previous.cards && columns === previous.columns) return previous
   return {
     ...next,
-    project: same(previous.project, next.project) ? previous.project : next.project,
-    filters: same(previous.filters, next.filters) ? previous.filters : next.filters,
+    project,
+    filters,
     cards,
     columns,
   }
 }
 
-/**
- * The card list, with every unchanged card kept as the object already rendered.
- * Order comes from the read; only identity is borrowed.
- */
-function mergeById(previous: readonly ProjectBoardCard[], next: readonly ProjectBoardCard[]): ProjectBoardCard[] {
-  const byId = new Map(previous.map(card => [card.id, card]))
+/** Order comes from the read. Unchanged entries keep their rendered identity. */
+function mergeByKey<T>(previous: T[], next: T[], keyOf: (item: T) => string): T[] {
+  const byKey = new Map(previous.map(item => [keyOf(item), item]))
   let changed = previous.length !== next.length
-  const merged = next.map((card, index) => {
-    const before = byId.get(card.id)
-    if (before && same(before, card)) {
-      // Same card, and in the same place: nothing about this entry is new.
-      if (previous[index] !== before) changed = true
-      return before
-    }
-    changed = true
-    return card
+  const merged = next.map((item, index) => {
+    const before = byKey.get(keyOf(item))
+    const value = before !== undefined && same(before, item) ? before : item
+    if (previous[index] !== value) changed = true
+    return value
   })
-  return changed ? merged : (previous as ProjectBoardCard[])
-}
-
-function mergeColumns(previous: readonly ProjectBoardColumn[], next: readonly ProjectBoardColumn[]): ProjectBoardColumn[] {
-  const byKey = new Map(previous.map(column => [column.key, column]))
-  let changed = previous.length !== next.length
-  const merged = next.map((column, index) => {
-    const before = byKey.get(column.key)
-    if (before && same(before, column)) {
-      if (previous[index] !== before) changed = true
-      return before
-    }
-    changed = true
-    return column
-  })
-  return changed ? merged : (previous as ProjectBoardColumn[])
+  return changed ? merged : previous
 }
 
 /**
  * Value equality over the DTO. These are plain JSON the server built in a
- * stable key order, so a string compare is both correct and the cheapest
- * thing that is.
+ * stable key order. Comparing their serialized values covers nested fields.
  */
 function same(left: unknown, right: unknown): boolean {
   return left === right || JSON.stringify(left) === JSON.stringify(right)

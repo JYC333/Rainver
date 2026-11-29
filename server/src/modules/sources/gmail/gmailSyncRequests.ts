@@ -25,6 +25,15 @@ export function gmailSyncWantedSql(conn: string): string {
     OR EXISTS (SELECT 1 FROM gmail_digests d WHERE d.gmail_connection_id=${conn} AND d.kind='application' AND d.status='active'))`;
 }
 
+// The heartbeat uses this as a candidate filter; enqueue checks it again
+// under the cursor lock because a concurrent wake-up can queue the same mailbox.
+function activeSyncJobSql(space: string, connection: string, jobType: string): string {
+  return `SELECT 1 FROM jobs j
+    WHERE j.space_id=${space} AND j.job_type=${jobType}
+      AND j.payload_json->>'connection_id'=${connection}
+      AND j.status IN ('pending','claimed','running')`;
+}
+
 /** Error codes a reconnect makes stale: they described the connection's authority, not Google's load. */
 const AUTHORITY_ERROR_CODES = ["gmail_authority_revoked", "gmail_reauth_required", "gmail_connection_inactive", "gmail_connection_changed", "gmail_not_configured"];
 
@@ -44,7 +53,7 @@ export async function requestGmailMailboxSync(db: Queryable, connectionId: strin
   }
   // Backing off: the mark stays, the heartbeat queues the sync once the floor has passed.
   if (row.waiting) return false;
-  const queued = await db.query(`SELECT 1 FROM jobs WHERE space_id=$1 AND job_type=$2 AND payload_json->>'connection_id'=$3 AND status IN ('pending','claimed','running') LIMIT 1`,
+  const queued = await db.query(`${activeSyncJobSql("$1", "$3", "$2")} LIMIT 1`,
     [row.space_id, GMAIL_SYNC_JOB, connectionId]);
   if (queued.rows.length) return false;
   await new PgJobQueueRepository(db).enqueue({ job_type: GMAIL_SYNC_JOB, space_id: row.space_id, user_id: row.owner_user_id, payload: { connection_id: connectionId }, max_attempts: 1 });
@@ -60,7 +69,8 @@ export async function enqueueDueGmailMailboxSyncs(db: Queryable, limit = 50): Pr
         AND (s.retry_not_before IS NULL OR s.retry_not_before<=clock_timestamp())
         AND (s.lease_until IS NULL OR s.lease_until<clock_timestamp())
         AND ${gmailSyncWantedSql("s.gmail_connection_id")}
-      ORDER BY s.next_poll_at LIMIT $1`, [limit])).rows;
+        AND NOT EXISTS (${activeSyncJobSql("s.space_id", "s.gmail_connection_id", "$2")})
+      ORDER BY s.next_poll_at, s.gmail_connection_id LIMIT $1`, [limit, GMAIL_SYNC_JOB])).rows;
   let queued = 0;
   for (const row of due) {
     if (await withQueryableTransaction(db, (tx) => requestGmailMailboxSync(tx, row.gmail_connection_id, "schedule"))) queued += 1;

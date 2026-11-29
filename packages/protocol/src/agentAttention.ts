@@ -222,6 +222,7 @@ export const AgentWorkItemSchema = z.object({
   work_key: z.string().min(1).max(512),
   space_id: IdSchema,
   project_id: IdSchema.nullable(),
+  project_name: z.string().max(256).nullable().optional(),
   title: z.string().max(500),
   /** Provenance only; never merges Task execution into its originating conversation. */
   source_run_id: IdSchema.nullable(),

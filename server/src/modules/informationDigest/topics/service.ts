@@ -53,13 +53,23 @@ export async function settleThemeRound(db:Queryable,config:ServerConfig,id:strin
   if(round.targets_json.some(t=>!bindings.some(b=>b.id===t.binding_id&&b.revision===t.revision))){await tx.query("UPDATE project_reading_rounds SET status='superseded',error_code='theme_binding_changed' WHERE id=$1",[id]);return;}
   const terminal=new Set(['succeeded','insufficient','failed','cancelled','interrupted']);
   const audits=(await tx.query<{id:string;status:string;result_json:Record<string,unknown>}>('SELECT id,status,result_json FROM source_goal_runs WHERE space_id=$1 AND id=ANY($2::varchar[])',[round.space_id,round.targets_json.map(t=>t.audit_id)])).rows;
-  const pending=round.targets_json.filter(t=>!audits.some(a=>a.id===t.audit_id&&terminal.has(a.status))).length;
+  const completedIds=new Set<string>();
+  for(const audit of audits)if(terminal.has(audit.status))completedIds.add(audit.id);
+  let pending=0;
+  for(const target of round.targets_json)if(!completedIds.has(target.audit_id))pending++;
   if(pending&&Date.parse(String(round.deadline_at))>Date.now())return;
   const materialPending=(await tx.query<{n:number}>(`SELECT count(DISTINCT e.source_item_id)::integer AS n FROM extraction_jobs e JOIN source_goal_items gi ON gi.source_item_id=e.source_item_id AND gi.space_id=e.space_id WHERE gi.space_id=$1 AND gi.goal_id=$2 AND e.status IN ('pending','running') AND e.job_type IN ('extract_text','snapshot') AND NOT COALESCE(e.metadata_json ? 'deep_project',false)`,[round.space_id,round.goal_id])).rows[0]?.n??0;
   if(materialPending&&Date.parse(String(round.deadline_at))>Date.now())return;
-  const failed=audits.filter(a=>['failed','cancelled','interrupted'].includes(a.status)).length;
-  const failureReasons:Record<string,number>={};for(const a of audits.filter(a=>['failed','cancelled','interrupted'].includes(a.status))){const raw=a.result_json?.error;const code=typeof raw==='string'&&/^source_[a-z_]{1,56}$/.test(raw)?raw:'source_collection_failed';failureReasons[code]=(failureReasons[code]??0)+1;}
-  const coverage={failure_reasons:failureReasons,target_sources:round.targets_json.length,completed_sources:audits.filter(a=>terminal.has(a.status)).length,failed_sources:failed,pending_sources:pending,pending_originals:materialPending,complete:pending===0&&failed===0&&materialPending===0};
+  let failed=0;
+  const failureReasons:Record<string,number>={};
+  for(const audit of audits){
+   if(!['failed','cancelled','interrupted'].includes(audit.status))continue;
+   failed++;
+   const raw=audit.result_json?.error;
+   const code=typeof raw==='string'&&/^source_[a-z_]{1,56}$/.test(raw)?raw:'source_collection_failed';
+   failureReasons[code]=(failureReasons[code]??0)+1;
+  }
+  const coverage={failure_reasons:failureReasons,target_sources:round.targets_json.length,completed_sources:completedIds.size,failed_sources:failed,pending_sources:pending,pending_originals:materialPending,complete:pending===0&&failed===0&&materialPending===0};
   await tx.query('UPDATE project_reading_rounds SET coverage_json=$2,updated_at=now() WHERE id=$1',[id,coverage]);
   if(failed===round.targets_json.length&&failed>0){await tx.query("UPDATE project_reading_rounds SET status='blocked',error_code=$2 WHERE id=$1",[id,Object.keys(failureReasons).length===1?Object.keys(failureReasons)[0]:'theme_collection_failed']);return;}
   // The first material boundary is immutable even if admission later fails.

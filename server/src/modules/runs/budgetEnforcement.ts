@@ -1,5 +1,6 @@
 import {
   contractRecord,
+  highestPrecedenceBudgetSources,
   resolveBudgetSources,
   type RunBudgetSource,
   type RunContractSource,
@@ -177,10 +178,7 @@ function effectiveMaxRunsSources(sources: RunBudgetSource[]): RunBudgetSource[] 
   const resolved = resolveBudgetSources(sources);
   if (resolved.effective.max_runs === null) return [];
   const candidates = resolved.sources.filter((source) => source.max_runs !== null && source.max_runs !== undefined);
-  const explicit = candidates.filter((source) => source.precedence !== null && source.precedence !== undefined);
-  const eligible = explicit.length > 0
-    ? explicit.filter((source) => source.precedence === Math.max(...explicit.map((item) => item.precedence as number)))
-    : candidates;
+  const eligible = highestPrecedenceBudgetSources(candidates);
   const unique = new Map<string, RunBudgetSource>();
   for (const source of eligible) {
     if (source.max_runs !== resolved.effective.max_runs) continue;

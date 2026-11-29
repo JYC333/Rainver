@@ -1023,8 +1023,7 @@ async function applyClaimUpdateProposal(
   }
   if (status === "superseded") {
     const hasRelation = await hasActiveSupersedingClaimRelation(context.db, context.proposal.space_id, targetId);
-    const hasPointer = optionalString(nextMetadata.superseded_by_claim_id) !== null;
-    if (!hasRelation && !hasPointer) {
+    if (!hasRelation && !supersededByClaimId) {
       throw new KnowledgeApplyValidationError("superseded Claims require superseded_by_claim_id or an active supersedes relation");
     }
   }

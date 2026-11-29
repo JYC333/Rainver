@@ -1,5 +1,5 @@
 import {sql} from 'drizzle-orm';
-import {boolean, check, date, foreignKey, index, integer, pgSchema, primaryKey, text, timestamp, unique} from 'drizzle-orm/pg-core';
+import {boolean, check, date, foreignKey, index, integer, jsonb, pgSchema, primaryKey, text, timestamp, unique} from 'drizzle-orm/pg-core';
 
 /**
  * Plugin-owned tables of the PhD Application package (schema
@@ -41,9 +41,14 @@ export const applications = schema.table('applications', {
   notes: text('notes'),
   sourceLabel: text('source_label'),
   sourceUrl: text('source_url'),
+  opportunityId: text('opportunity_id'),
+  opportunitySnapshot: jsonb('opportunity_snapshot'),
+  outreachTaskId: text('outreach_task_id'),
   revision: integer('revision').notNull().default(1),
   archivedAt: timestamp('archived_at', {withTimezone: true}),
   projectShared: boolean('project_shared').notNull().default(false),
+  // Keep previous snapshot values out of later journal entries after a sensitive-source write.
+  historyPreviousValuesPrivate: boolean('history_previous_values_private').notNull().default(false),
   /**
    * When the current status became true: the person's change (now) or, for a Gmail application
    * update, the message's receipt time. An older message never changes a newer status (ADR 0034).
@@ -54,6 +59,14 @@ export const applications = schema.table('applications', {
 }, t => [
   primaryKey({columns: [t.spaceId, t.userId, t.projectId, t.id]}),
   unique('applications_project_id_key').on(t.spaceId, t.projectId, t.id),
+  unique('applications_opportunity_key').on(t.spaceId, t.projectId, t.opportunityId),
+  foreignKey({name: 'applications_opportunity_fk', columns: [t.spaceId, t.projectId, t.opportunityId], foreignColumns: [opportunities.spaceId, opportunities.projectId, opportunities.id]}),
+  check('applications_outreach_link', sql`(
+    ${t.opportunityId} IS NULL AND ${t.opportunitySnapshot} IS NULL AND ${t.outreachTaskId} IS NULL
+  ) OR (
+    ${t.opportunityId} IS NOT NULL AND ${t.opportunitySnapshot} IS NOT NULL AND ${t.outreachTaskId} IS NOT NULL
+    AND ${t.projectShared} AND ${t.track} = 'phd'
+  )`),
   check('applications_submitted_not_automatic', sql`${t.submissionRecordedAt} IS NULL OR ${t.submission} IS DISTINCT FROM 'automatic'`),
 ]);
 
@@ -266,4 +279,52 @@ export const mailFacts = schema.table('application_mail_facts', {
   index('application_mail_facts_recent_idx').on(t.spaceId, t.userId, t.projectId, t.createdAt),
   check('application_mail_facts_outcome', sql`${t.outcome} IN ('recorded', 'unchanged', 'conflict')`),
   check('application_mail_facts_message_id', sql`${t.sourceMessageId} ~ '^[0-9a-f]{1,64}$'`),
+]);
+
+/** Public-source evidence intentionally shared with the Project audience. */
+export const opportunities = schema.table('opportunities', {
+  ...owner,
+  id: text('id').notNull(),
+  identity: text('identity').notNull(),
+  projectShared: boolean('project_shared').notNull().default(true),
+  evidence: jsonb('evidence').notNull(),
+  ...stamps,
+}, t => [
+  primaryKey({columns: [t.spaceId, t.projectId, t.id]}),
+  unique('opportunities_round_key').on(t.spaceId, t.projectId, t.identity),
+  check('opportunities_shared', sql`${t.projectShared}`),
+]);
+
+/** A search keeps the evidence observed in that batch even after a later search. */
+export const opportunitySearches = schema.table('opportunity_searches', {
+  ...owner,
+  id: text('id').notNull(),
+  projectShared: boolean('project_shared').notNull().default(true),
+  evidence: jsonb('evidence').notNull(),
+  createdAt: timestamp('created_at', {withTimezone: true}).notNull().defaultNow(),
+}, t => [
+  primaryKey({columns: [t.spaceId, t.projectId, t.id]}),
+  index('opportunity_searches_recent').on(t.spaceId, t.projectId, t.createdAt),
+  check('opportunity_searches_shared', sql`${t.projectShared}`),
+]);
+
+export const applicationHistory = schema.table('application_history', {
+  ...owner,
+  id: text('id').notNull(),
+  applicationId: text('application_id').notNull(),
+  projectShared: boolean('project_shared').notNull(),
+  privateTo: text('private_to'),
+  actorKind: text('actor_kind').notNull(),
+  actorId: text('actor_id').notNull(),
+  source: text('source').notNull(),
+  operation: text('operation').notNull(),
+  changes: jsonb('changes').notNull(),
+  occurredAt: timestamp('occurred_at', {withTimezone: true}).notNull().default(sql`clock_timestamp()`),
+}, t => [
+  primaryKey({columns: [t.spaceId, t.projectId, t.id]}),
+  foreignKey({name: 'application_history_application_fk',
+    columns: [t.spaceId, t.userId, t.projectId, t.applicationId],
+    foreignColumns: [applications.spaceId, applications.userId, applications.projectId, applications.id]}).onDelete('cascade'),
+  index('application_history_recent_idx').on(t.spaceId, t.projectId, t.occurredAt.desc(), t.id.desc()),
+  index('application_history_record_idx').on(t.spaceId, t.projectId, t.applicationId, t.occurredAt.desc(), t.id.desc()),
 ]);

@@ -51,6 +51,18 @@ export function liveInputRecipient(input: LiveRouteInput, managerAgentId: string
   return agents.length === 1 ? agents[0]! : null;
 }
 
+/** Cheap negative check before taking the Project audience and Room locks for live input. */
+export async function hasPotentialRoomLiveInput(db: Queryable, spaceId: string, sessionId: string): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1 FROM runs
+      WHERE space_id = $1 AND session_id = $2 AND execution_kind = 'agent'
+        AND status IN ('running', 'waiting_for_dependency')
+      LIMIT 1`,
+    [spaceId, sessionId],
+  );
+  return Boolean(result.rows[0]);
+}
+
 /**
  * The Agent's active Runs in this conversation — its own turns and the ones
  * Rainver delegated to it — that this person may steer and that can take text:

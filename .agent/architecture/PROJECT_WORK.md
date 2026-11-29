@@ -42,6 +42,14 @@ table and imported stage rows. No old-model schema/event/display is registered
 in the application. Paged normal Task history retains canonical Run/reference
 content gates; normal reports, compensation and responsibility events remain.
 
+Run settlement discovers the linked Tasks' Projects, locks their rows in ID
+order with `FOR KEY SHARE` for the event foreign key, then locks the Task rows
+in ID order. This follows the Project-to-Task order used by Run admission and
+allows in-flight Runs to settle on archived Projects. If a Task changed Projects
+during discovery, finalization retries with the new scope. A separate statement
+reads the latest Run and its eligibility after the locks, so it sees Run links
+committed while settlement was waiting.
+
 ## 3. The event stream is the authority
 
 `project_work_events` is append-only and Project-scoped during normal operation.
@@ -309,11 +317,9 @@ Person-facing writes:
 
 - `POST /tasks` records `task.created`, in the same transaction as the insert.
 
-The Board and Pulse re-read on a five-second interval while visible and when
-the tab comes back (`hooks/usePeriodicRefresh.ts`, the cadence the Inquiry Area
-already used for a live Thread), quietly — no skeleton over what is drawn. A
-read cadence only;
-nothing is decided by it.
+Board and Pulse use Project change events and revalidate when the tab becomes
+visible. The Inquiry Area uses quiet periodic reads with a bounded wait before
+retrying a pending request. These reads keep the current view on screen.
 
 ### Updates
 
@@ -329,6 +335,11 @@ because deciding whether to put that back needs both sides in front of the
 person, not one side and a link — and the one whose undo is `restore_memory`
 rather than an archive. Task lifecycle kinds stay out — Board state is not a readable
 account and has its own surface.
+
+Replacing the first page invalidates pending history reads and their cursors.
+Only one history request runs at a time for the current feed.
+Reads and write feedback from a previous Project or session are discarded.
+The composer preserves edits made while posting. Undo runs one at a time.
 
 Each row names its `subject` (`task`, `inquiry_thread` or `memory_entry` —
 `project.reported`

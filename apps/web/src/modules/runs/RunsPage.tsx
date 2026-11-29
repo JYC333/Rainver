@@ -92,7 +92,7 @@ export default function RunsPage() {
   const [loading, setLoading] = useState(true)
   const [fStatus, setFStatus] = useState('')
   const [fMode, setFMode] = useState('')
-  const [fAgent, setFAgent] = useState('')
+  const fAgent = searchParams.get('agent_id') ?? ''
   const [fWs, setFWs] = useState('')
 
   // Filters change faster than the list answers; only the latest request's
@@ -132,8 +132,36 @@ export default function RunsPage() {
     agentsApi.list({ limit: '200', status: 'active' }).then(setAgents).catch(error => toast.error(errMsg(error)))
   }, [browsingSpaceId])
 
+  // A work-history link can select an Agent the active list omits (stopped,
+  // past the first page, or a Project's Assistant). Name it through the same
+  // single-Agent read its detail page uses, in this Space; nothing is shown
+  // that read would refuse.
+  const [selectedAgent, setSelectedAgent] = useState<{ spaceId: string; id: string; agent: AgentOut | null } | null>(null)
+  const listedSelected = fAgent ? agents.find(agent => agent.id === fAgent) ?? null : null
+  useEffect(() => {
+    if (!browsingSpaceId || !fAgent || listedSelected) return
+    if (selectedAgent?.spaceId === browsingSpaceId && selectedAgent.id === fAgent) return
+    let live = true
+    Promise.resolve()
+      .then(() => agentsApi.get(fAgent))
+      .then(agent => { if (live) setSelectedAgent({ spaceId: browsingSpaceId, id: fAgent, agent }) })
+      .catch(() => { if (live) setSelectedAgent({ spaceId: browsingSpaceId, id: fAgent, agent: null }) })
+    return () => { live = false }
+  }, [browsingSpaceId, fAgent, listedSelected, selectedAgent])
+  const resolvedSelected = selectedAgent?.spaceId === browsingSpaceId && selectedAgent.id === fAgent ? selectedAgent : null
+  const agentOptions = [{ value: '', label: 'Any Agent' }, ...agents.map(agent => ({ value: agent.id, label: agent.name }))]
+  if (fAgent && !listedSelected) {
+    agentOptions.push({
+      value: fAgent,
+      label: resolvedSelected?.agent?.name ?? (resolvedSelected ? 'Selected Agent (unavailable)' : 'Loading Agent…'),
+    })
+  }
+  const agentName = (agentId: string | null | undefined) =>
+    agents.find(agent => agent.id === agentId)?.name
+      ?? (agentId && agentId === resolvedSelected?.id ? resolvedSelected.agent?.name ?? null : null)
+
   return (
-    <div className="p-6 space-y-6">
+    <div className="p-4 md:p-6 space-y-6">
       <div className="flex items-center gap-4 pb-4 border-b border-border">
         <div
           className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
@@ -190,15 +218,21 @@ export default function RunsPage() {
             onChange={setFMode}
           />
         </div>
-        <div className="min-w-[140px]">
+        {/* A long selected Agent name truncates inside the viewport instead of widening the row. */}
+        <div className="min-w-[140px] max-w-full">
           <Label className="text-xs">Agent</Label>
           <Select
+            className="max-w-full"
             value={fAgent}
-            options={[{ value: '', label: 'Any Agent' }, ...agents.map(agent => ({ value: agent.id, label: agent.name }))]}
-            onChange={setFAgent}
+            options={agentOptions}
+            onChange={value => setSearchParams(params => {
+              if (value) params.set('agent_id', value)
+              else params.delete('agent_id')
+              return params
+            })}
           />
         </div>
-        <div className="grid min-w-[360px] grid-cols-2 gap-2">
+        <div className="grid w-full grid-cols-1 gap-2 sm:w-auto sm:min-w-[360px] sm:grid-cols-2">
           <ProjectFolderSelectors
             projectId={projectFilter}
             folderId={fWs}
@@ -226,7 +260,7 @@ export default function RunsPage() {
         </Card>
       ) : (
         <div className="space-y-3">
-          {runs.map(r => <RunRow key={r.id} r={r} agentName={agents.find(agent => agent.id === r.agent_id)?.name ?? null} onRefresh={load} />)}
+          {runs.map(r => <RunRow key={r.id} r={r} agentName={agentName(r.agent_id) ?? null} onRefresh={load} />)}
         </div>
       )}
     </div>

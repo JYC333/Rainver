@@ -140,6 +140,27 @@ describe("SourceBackfillExecutionService shared project budget (real Postgres)",
     )).rows).toEqual([{ observations: 1 }]);
   });
 
+  it("bounds normalized source summaries independently of evidence excerpts", async () => {
+    const artifactId = await retainReaderBody(db.pool, {
+      space: SPACE, owner: OWNER, item: randomUUID(), attach: false, text: "Normalization fixture",
+    });
+    const summary = "x".repeat(2047);
+    const content = summary + "😀" + "y".repeat(1000);
+    await db.pool.query("UPDATE artifacts SET content=$2 WHERE id=$1", [artifactId, content]);
+    const jobId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO extraction_jobs (id,space_id,source_object_type,source_object_id,job_type,status,created_at)
+       VALUES ($1,$2,'artifact',$3,'normalize_artifact','pending',now())`, [jobId, SPACE, artifactId],
+    );
+    const worker = new SourceExtractionWorker(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+    const result = await worker.runPendingJob(jobId, SPACE);
+    expect(result).toMatchObject({ status: "succeeded", source_item_id: expect.any(String) });
+    expect((await db.pool.query("SELECT excerpt FROM source_items WHERE id=$1", [result.source_item_id])).rows)
+      .toEqual([{ excerpt: summary }]);
+    expect((await db.pool.query("SELECT content_excerpt FROM extracted_evidence WHERE extraction_job_id=$1", [jobId])).rows)
+      .toEqual([{ content_excerpt: content }]);
+  });
+
   it("preserves a successor's extraction result when the old locking session disconnects", async () => {
     const artifactId = await retainReaderBody(db.pool, {
       space: SPACE, owner: OWNER, item: randomUUID(), attach: false, text: "Session recovery fixture",

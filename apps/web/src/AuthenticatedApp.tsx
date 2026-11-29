@@ -13,6 +13,7 @@ import './i18n/authenticated'
 // person, so the sign-in screen and the offline shell do not download or
 // precache the Shell, the module registry, plugin manifests or their strings.
 
+const KeyboardShortcutsPage = lazy(() => import('./modules/settings/KeyboardShortcutsPage'))
 const HomePage = lazy(() => import('./modules/home/HomePage'))
 
 /** A registered module rendered as a route element. */
@@ -43,6 +44,7 @@ export default function AuthenticatedApp() {
           <Route path="home" element={<SuspensePage><HomePage /></SuspensePage>} />
 
           {TOP_LEVEL_MODULES.map(moduleRoute)}
+          <Route path="settings/shortcuts" element={<SuspensePage><KeyboardShortcutsPage /></SuspensePage>} />
           <Route path="settings/security" element={<SecurityPage />} />
           {/* The Gmail OAuth callback's fixed landing; forwards to the Space's Access page. */}
           <Route path="sources" element={<GmailCallbackLanding />} />

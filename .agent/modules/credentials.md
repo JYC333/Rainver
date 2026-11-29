@@ -92,6 +92,13 @@ logged into is what it uses (B67 — a *backend* override still comes only from
 control-plane injection, and the daemon's `filterAmbientEnv` allowlist is what
 enforces it).
 
+For a network-enabled Claude subscription Run with a read-only login mount,
+the daemon checks the installation's expiry and lets the native CLI renew
+before launch if needed. Concurrent launches share preparation of that store.
+Only readiness crosses the Host boundary. A rejected login uses the existing
+interactive sign-in path, and an unavailable renewal uses the Run's retry
+guidance. See the [Host login lifecycle](hosts.md#login-state-one-per-host--installation).
+
 ## Subscription quota
 
 Two paths, for two kinds of credential:
@@ -175,3 +182,8 @@ email without merging connections. Host-owner/server-admin gates apply to the
 full email exactly as they do to quota. Older caches show the existing handle
 until their Host is updated and quota refreshed. OpenCode has no independent
 subscription quota/login-email probe; no email is inferred for it.
+
+Personal [WeChat notification bindings](notifications.md) are encrypted
+connector credentials. The notification worker spends them on iLink calls
+through the server, and Runs and CLI subprocesses have no credential channel
+for them.

@@ -17,7 +17,8 @@ import {
 import { digestPeriod, digestTimezone, isCompleteDigestDay, latestCompleteDigestDate } from "./digestPeriod.js";
 import { PgSerendipityRepository } from "./serendipityRepository.js";
 import { selectSerendipity } from "./serendipitySelection.js";
-import { canWriteProject } from "../projects/access.js";
+import { emitProjectNotification } from "../notifications/projectDelivery.js";
+import { canWriteProject, projectReaderIds } from "../projects/access.js";
 
 const DEFAULT_PROJECT_SLOTS = 8;
 
@@ -236,6 +237,22 @@ export class InformationDigestService {
         digest: (await repo.get(spaceId, existing.id, readerUserId))!,
         created: false
       };
+      const finish = async (digestId: string) => {
+        if (kind === "scheduled") {
+          const eventKey = `daily-digest:${digestId}`;
+          for (const userId of await projectReaderIds(tx, spaceId, projectId)) {
+            await emitProjectNotification(tx, { projectId, eventKey, alert: {
+              kind: "project_daily_digest", spaceId, userId,
+              title: "A Project daily summary is ready",
+              message: "Open Project Reading for the latest project information.",
+              dedupeKey: `daily-digest:${projectId}:${userId}`,
+              resurface: "changed",
+              payload: { pointer_type: "project_daily_digest", project_id: projectId, local_date: period.date },
+            } });
+          }
+        }
+        return { digest: (await repo.get(spaceId, digestId, readerUserId))!, created: true };
+      };
       const active = await tx.query<{
         config_json: unknown;
         id: string;
@@ -311,10 +328,7 @@ export class InformationDigestService {
             }
           }))
         });
-        return {
-          digest: (await repo.get(spaceId, digestId, readerUserId))!,
-          created: true
-        };
+        return finish(digestId);
       }
       const candidates = await repo.projectCandidates(spaceId, projectId, period);
       const selected = diversify(rankProject(candidates, period), DEFAULT_PROJECT_SLOTS);
@@ -345,10 +359,7 @@ export class InformationDigestService {
           rationale: "Selected from the day's Project Corpus using triage, confidence, recency, and source diversity."
         }))
       });
-      return {
-        digest: (await repo.get(spaceId, digestId, readerUserId))!,
-        created: true
-      };
+      return finish(digestId);
     });
   }
 }

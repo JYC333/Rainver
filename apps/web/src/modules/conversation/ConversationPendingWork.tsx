@@ -4,9 +4,10 @@ import type {WorkspaceChangeEntry} from '@rainver/protocol'
 import {agentWorkspacesApi,ApiRequestError} from '../../api/client'
 import {Badge} from '../../components/ui/badge'
 import {Button} from '../../components/ui/button'
+import {usePeriodicRefresh} from '../../hooks/usePeriodicRefresh'
 import {useAppTranslation} from '../../i18n'
 import {useConversationScope} from './ConversationScope'
-import {WorkspaceChangeList,workspaceRunActive} from '../runs/WorkspaceChangeList'
+import {WorkspaceChangeList,workspaceIntegrationProgressKey,workspaceRunActive} from '../runs/WorkspaceChangeList'
 
 /**
  * Unfinished workspace work of the whole conversation that no loaded turn
@@ -47,18 +48,26 @@ export function ConversationPendingWork({conversationId,presented,refreshToken,a
   catch(e){if(current!==generation.current)return;if(refused(e)){setItems([]);setCursor(null)}else setMoreError(true)}
   finally{if(current===generation.current){more.current=false;setLoadingMore(false)}}
  }
- const remaining=items.filter(item=>!presented.has(item.change.change_set_id))
+ const remaining=items.filter(item=>item.change.cleanup_only||!presented.has(item.change.change_set_id))
  // Later pages may still hold unfinished work even when all of this one is
  // already shown above: continue to it rather than reporting nothing.
  const exhausted=ready&&!remaining.length&&Boolean(cursor)&&!loadingMore&&!moreError&&!error
  useEffect(()=>{if(exhausted)void loadMore()},[exhausted,cursor])
+ const progress=shown.current?.conversationId===conversationId&&shown.current.scope===scope
+  ? remaining.flatMap(({change})=>{const key=!change.cleanup_only&&workspaceIntegrationProgressKey(change);return key?[key]:[]})
+  : []
+ usePeriodicRefresh(refresh,3000,progress.length>0&&(ready||error)&&!loadingMore)
  if(error)return <p role="status" className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">{t('agent_workspaces_ui.turn_summary.pending_read_failed')}<Button size="sm" variant="ghost" onClick={refresh}>{t('workspace_ui.execution.refresh')}</Button></p>
  if(!remaining.length&&!(cursor&&moreError))return null
- const attention=remaining.some(item=>item.change.state==='blocked'||item.change.cleanup_state==='blocked')
+ const pending=remaining.filter(item=>!item.change.cleanup_only)
+ const cleanup=remaining.some(item=>item.change.cleanup_only)
+ const attention=pending.some(item=>item.change.state==='blocked'||item.change.lifecycle?.phase==='blocked')
  return <details className="w-full min-w-0 rounded-md border border-border bg-muted/20 px-2.5 py-1.5 text-xs" data-testid="conversation-pending-work">
   <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-1.5 [&::-webkit-details-marker]:hidden">
    <GitBranch className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true"/>
-   <span className="font-medium">{t(cursor?'agent_workspaces_ui.turn_summary.pending_title_more':'agent_workspaces_ui.turn_summary.pending_title',{count:remaining.length})}</span>
+   <span className="font-medium">{cleanup&&!pending.length?t('agent_workspaces_ui.turn_summary.cleanup_attention'):t(cursor?'agent_workspaces_ui.turn_summary.pending_title_more':'agent_workspaces_ui.turn_summary.pending_title',{count:pending.length})}</span>
+   {cleanup&&pending.length>0&&<Badge variant="warning" role="status">{t('agent_workspaces_ui.turn_summary.cleanup_attention')}</Badge>}
+   {[...new Set(progress)].map(key=><Badge key={key} variant="muted" role="status">{t(key)}</Badge>)}
    {attention&&<Badge variant="warning" role="status">{t('agent_workspaces_ui.turn_summary.status.attention')}</Badge>}
   </summary>
   <div className="mt-2 border-t border-border pt-2">

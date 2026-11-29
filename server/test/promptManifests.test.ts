@@ -10,13 +10,6 @@ const REAL_CATALOG_ROOT = resolve(process.cwd(), "..", "catalog");
 
 const EXPECTED_ASSET_KEYS = [
   "agent.conversation_summary",
-  "agent.default_assistant.system",
-  "agent_role.coding_reviewer.system",
-  "agent_role.activity_reflector.system",
-  "agent_role.research_reader.system",
-  "agent_role.knowledge_curator.system",
-  "agent_role.personal_assistant.system",
-  "agent_role.memory_reflector.system",
   "inquiry.next_step_advice",
   "project_research.evidence_card",
   "project_research.monitor_compare",
@@ -32,6 +25,7 @@ const EXPECTED_ASSET_KEYS = [
   "retrieval.query_rewrite",
   "retrieval.rerank",
   "retrieval.synthesis",
+  "system.voice.transcript_cleanup",
 ];
 
 async function writeManifest(catalogRoot: string, fileName: string, yaml: string): Promise<void> {

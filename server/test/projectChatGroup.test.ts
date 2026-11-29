@@ -64,22 +64,38 @@ describe("projectChatActionPreviews", () => {
 
 describe("projectChatToolPermissions", () => {
   describe("Project Chat tool permissions",()=>{
-    // One allowance for every way a person talks to an Agent in a Project — a
-    // Room message, a delegation, a direct chat. Direct chat does not keep a
-    // shorter list.
-    it("gives a direct chat in a Project the same allowance a Room message gets",()=>{
+    // Project tools belong to the conversation's Project. Personal quotas
+    // belong to the private conversation's owner.
+    it("gives both Project chats the Project allowance and reserves quotas for a direct chat",()=>{
       const inProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
-      expect(conversationToolGrantInput({ project_id: "project-1" })).toEqual({
+      expect(conversationToolGrantInput({ room_id: "room-1", project_id: "project-1" })).toEqual({
         capabilities_json: inProject,
         scenario_tool_allowance: inProject,
       });
-      expect(conversationToolGrantInput({ room_id: "room-1", project_id: "project-1" })).toEqual(conversationToolGrantInput({ project_id: "project-1" }));
+      const inPrivateProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, "host.subscription_quota.read", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+      expect(conversationToolGrantInput({ project_id: "project-1" })).toEqual({
+        capabilities_json: inPrivateProject,
+        scenario_tool_allowance: inPrivateProject,
+      });
+      expect(conversationToolGrantInput({ project_id: "project-1", delegated: true }).scenario_tool_allowance).not.toContain("host.subscription_quota.read");
       expect(ROOM_CONVERSATION_TOOL_ALLOWANCE).toContain("project.source.propose_bind");
       expect(ROOM_CONVERSATION_TOOL_ALLOWANCE).toContain("source.backfill.propose_start");
     });
+    it("adds the public original reader only for the PhD companion directly addressed in a Project Room", () => {
+      const room = { room_id: "room-1", project_id: "project-1" };
+      const ordinary = conversationToolGrantInput(room);
+      const companion = conversationToolGrantInput({ ...room, phdCompanion: true });
+      expect(companion.capabilities_json).toEqual([...ordinary.capabilities_json, "project.reading.read_public"]);
+      expect(companion.scenario_tool_allowance).toEqual(companion.capabilities_json);
+      expect(conversationToolGrantInput({ ...room, phdCompanion: true, delegated: true }).capabilities_json).not.toContain("project.reading.read_public");
+      expect(conversationToolGrantInput({ project_id: "project-1", phdCompanion: true }).capabilities_json).not.toContain("project.reading.read_public");
+    });
     it("gives a chat outside any Project only what talking to someone allows",()=>{
-      expect(conversationToolGrantInput({ project_id: null }).scenario_tool_allowance).toBe(CONVERSATION_TOOL_ALLOWANCE);
-      expect(conversationToolGrantInput({ room_id: "room-1" }).scenario_tool_allowance).toBe(ROOM_CONVERSATION_TOOL_ALLOWANCE);
+      expect(conversationToolGrantInput({ project_id: null }).scenario_tool_allowance).toEqual([
+        ...CONVERSATION_TOOL_ALLOWANCE,
+        "host.subscription_quota.read",
+      ]);
+      expect(conversationToolGrantInput({ room_id: "room-1" }).scenario_tool_allowance).toEqual(ROOM_CONVERSATION_TOOL_ALLOWANCE);
     });
     it("adds lazy resource tools only when the triggering message owns resources",()=>{
       const clean = conversationToolGrantInput({ project_id: "project-1" });
@@ -87,6 +103,7 @@ describe("projectChatToolPermissions", () => {
       expect(clean.scenario_tool_allowance).not.toContain("input_resource.read");
       expect(withResource.scenario_tool_allowance).toEqual([
         ...ROOM_CONVERSATION_TOOL_ALLOWANCE,
+        "host.subscription_quota.read",
         ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE,
         "input_resource.read",
         "input_resource.search",

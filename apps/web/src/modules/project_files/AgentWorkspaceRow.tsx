@@ -26,8 +26,15 @@ export function groupDelegations(items:AgentWorkspaceItem[]){
   while(parent&&depth++<20){const p=byId.get(parent);if(!p)return null;if(!p.parent_workspace_id)return p.workspace_id;parent=p.parent_workspace_id}
   return null
  }
- for(const item of items){const root=item.parent_workspace_id?rootOf(item):null;if(root)children.set(root,[...(children.get(root)??[]),item])}
- const nested=new Set([...children.values()].flat().map(i=>i.workspace_id))
+ const nested=new Set<string>()
+ for(const item of items){
+  const root=item.parent_workspace_id?rootOf(item):null
+  if(!root)continue
+  const siblings=children.get(root)
+  if(siblings)siblings.push(item)
+  else children.set(root,[item])
+  nested.add(item.workspace_id)
+ }
  return items.filter(i=>!nested.has(i.workspace_id)).map(item=>({item,children:children.get(item.workspace_id)??[]}))
 }
 

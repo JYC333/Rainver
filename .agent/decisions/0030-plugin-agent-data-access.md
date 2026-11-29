@@ -14,15 +14,10 @@ official `applications` package uses `personal` Agent access (`permissions:
 {agent: true}`, a `personal` `contact` entity and personal `contact.*`
 queries/commands); like every operation-manifest plugin it is disabled until a
 person enables it. Diary uses `sensitive` Agent access under these rules.
-[ADR 0032](0032-gmail-on-demand-agent-read.md) applies this path to a core
-Sources tool (on-demand Gmail reads);
-[ADR 0033](0033-gmail-project-consent-and-private-delivery.md) gives core data
-tools one standing, non-expiring `project` consent instead of decision 3's
-per-Run consent, lets their Project-bound reads answer a shared audience inside
-the consent's Project instead of decision 4's owner-only audience, and runs
-Gmail's Project-bound tools on the conversation's own runtime instead of
-decision 4a's isolated launch (plugin consents, audiences and isolation
-unchanged).
+[ADR 0033](0033-gmail-project-consent-and-private-delivery.md) applies this path
+to Project-bound core Gmail tools. They use standing Project consent, may
+answer eligible audiences within the Project, and run on the conversation's
+own runtime.
 
 ## Scope
 
@@ -153,7 +148,11 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    their canonical Project destination. Working Note changes in the same Project
    use the same live Gmail consent and run provenance check. Linked creates remain subject to the
    outward gate. The same conversation retains verified Gmail Project and grant
-   provenance in later Runs. Each write rechecks that original grant.
+   provenance in later Runs. Applications writes may use the owner's current
+   on-demand consent for the same mailbox connection and Project after the
+   original grant is revoked and the owner confirms again. The write checks
+   the live conversation audience against the Project and preserves the
+   original grant and read audit. Each other write rechecks its original grant.
    A Project writer may explicitly ask their Agent to cancel a duplicate in a
    manual turn with this verified provenance, including a peer's read inherited
    in the same conversation. The core checks the same Project and original
@@ -205,6 +204,39 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
     consumer; operation descriptors declare `never`. Plugin data reaches an
     Agent by consented, audited pull only. A push port would need its own
     decision.
+
+## Vendor session isolation and reset fencing
+
+A sensitive plugin conversation that requires isolation uses its own Host
+thread, managed working directory, and CLI profile, selected at admission.
+It shares no writable vendor state with ordinary execution. Where isolation
+requires a conversation, admission without one refuses before launch.
+Project-bound Gmail reads use their conversation's existing runtime and
+the live release checks in [ADR 0033](0033-gmail-project-consent-and-private-delivery.md).
+
+ModelProvider profiles keep separate `.isolated` and `.network` CLI state.
+Earlier channel-less profiles are excluded from resume. A networked resume
+requires an open thread, an unretired session with no isolated lineage, and
+proof in the exact launch profile. The proof is the thread's current
+pointer or the Run's own parked copy of the launch record that reported the
+session. The parked copy survives relaunch of the attempt. Unbound
+`ambient` history is eligible only for native history with no provider or
+conflicting profile record. An isolated resume requires positive launch
+evidence for its own isolated profile.
+
+The resume decision uses one snapshot and is checked again under the thread
+lock when the launch is bound. No Host call runs under that lock. An
+unproven session refuses before the launch frame and retires only that
+session. A newer pointer survives. A closed thread admits no resume.
+
+An Agent's Host reset fences launch and park by Agent and Host. It retires
+affected pointers and pending sessions, including parked sessions on shared
+threads. Launch records carry the reset generation. Old records without one
+use the attempt's immutable creation time as conservative evidence. Parks
+serialize against the reset on the same advisory locks, and late results
+cannot revive pre-reset state. The reset leaves other Host and Agent
+sessions intact. See the [Hosts guide](../modules/hosts.md) for current
+admission, retirement, and lock ordering.
 
 ## Consequences
 

@@ -167,6 +167,17 @@ export class PgHostThreadRepository {
     return result.rows[0] ?? null;
   }
 
+  /** End a settled vendor thread while keeping its Runs and managed files in place. */
+  async closeForRuntimeReplacement(threadId: string): Promise<boolean> {
+    const result = await this.db.query(
+      `UPDATE host_threads SET status='closed', updated_at=now()
+       WHERE id=$1 AND container_kind='conversation' AND delegation_id IS NULL
+         AND status IN ('active','session_reset') AND dispatch_lock_id IS NULL`,
+      [threadId],
+    );
+    return Boolean(result.rowCount);
+  }
+
   /** A delegation never borrows the ordinary Conversation × Agent vendor session. */
   async getOrCreateForDelegation(input: {
     delegationId: string; executionHostId: string; workspaceLocationId: string;
@@ -943,9 +954,11 @@ export class PgHostThreadRepository {
     threadId: string,
     input: Parameters<PgHostThreadRepository["recordRunOutcome"]>[1],
   ): Promise<{ outcome_recorded: boolean; claim: "released" | "not_held" | "run_not_terminal" }> {
-    const run = await this.db.query<{ status: string; handoff_candidate: string | null; parked_session: string | null }>(
+    const run = await this.db.query<{ status: string; handoff_candidate: string | null; parked_session: string | null; wechat_reply: boolean }>(
       `SELECT status, model_override_json->'host_thread'->>'handoff_candidate' AS handoff_candidate,
-              model_override_json->'host_thread'->>'runtime_session_id' AS parked_session
+              model_override_json->'host_thread'->>'runtime_session_id' AS parked_session,
+              (model_override_json->'wechat_reply' = 'true'::jsonb
+                AND model_override_json->'wechat_personal_reply' IS DISTINCT FROM 'true'::jsonb) AS wechat_reply
          FROM runs WHERE id = $1 AND host_task_thread_id = $2 FOR SHARE`,
       [input.lastRunId, threadId],
     );
@@ -968,9 +981,10 @@ export class PgHostThreadRepository {
       && current.vendor_session_id !== null && current.handoff_artifact_id !== null;
     let outcomeRecorded = false;
     const candidate = run.rows[0].handoff_candidate;
-    if (!pendingHandoff && !candidate) {
+    const wechatReply = run.rows[0].wechat_reply === true;
+    if (!wechatReply && !pendingHandoff && !candidate) {
       outcomeRecorded = await this.recordRunOutcome(threadId, input);
-    } else if (pendingHandoff && current.handoff_artifact_id === candidate && current.dispatch_lock_id === input.lastRunId) {
+    } else if (!wechatReply && pendingHandoff && current.handoff_artifact_id === candidate && current.dispatch_lock_id === input.lastRunId) {
       if (input.landed && input.vendorSessionId && input.vendorSessionId !== current.vendor_session_id) {
         outcomeRecorded = await this.recordRunOutcome(threadId, input);
       } else {
@@ -985,7 +999,7 @@ export class PgHostThreadRepository {
       }
     }
     const discardedSession = input.vendorSessionId ?? run.rows[0].parked_session;
-    if (candidate && discardedSession && (!outcomeRecorded || !input.landed)) {
+    if (discardedSession && (wechatReply || (candidate && (!outcomeRecorded || !input.landed)))) {
       // Failed and superseded candidates still belong to Rainver. Exclude
       // their vendor history from ambient workspace imports.
       await this.db.query(

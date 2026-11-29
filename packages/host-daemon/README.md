@@ -171,6 +171,10 @@ login directory so native credential writes and refresh locks stay together.
 Legacy profile credential files are preserved but no longer synchronized back
 by modification time. This requires the updated control plane and Host daemon,
 and a Claude version supporting that selector (verified with 2.1.312).
+For a network-enabled Run that mounts this login read-only, the Host prepares
+it before launch. Near expiry the Host invokes Claude's native auth status
+command and verifies the saved token expiry. This renewal sends no model prompt.
+Run guidance differentiates a rejected login from a temporary renewal failure.
 The built-in Host keeps that directory read-only inside Runs; its vendor login
 and helpers renew credentials outside the Run namespace.
 Unsupported installation methods return an explanation rather than creating a

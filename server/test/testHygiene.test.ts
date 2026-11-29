@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
+import vitestConfig, { pureFiles } from "../vitest.config.js";
 
 /**
  * Patterns that scale with the size of the system and must not come back.
@@ -20,10 +21,34 @@ const files = readdirSync(testDir).filter((name) => (name.endsWith(".test.ts") |
 const source = new Map(files.map((name) => [name, readFileSync(join(testDir, name), "utf8")]));
 
 function offenders(matches: (name: string, text: string) => boolean, exempt: readonly string[] = []): string[] {
+  const stale = exempt.filter((name) => !source.has(name));
+  expect(stale, "Stale test hygiene exemptions").toEqual([]);
   return files.filter((name) => !exempt.includes(name) && matches(name, source.get(name)!)).sort();
 }
 
 describe("test hygiene", () => {
+  it("assigns every test file to exactly one project with matching mock isolation", () => {
+    const expected = readdirSync(testDir, { recursive: true, withFileTypes: true })
+      .filter((entry) => !entry.isDirectory() && entry.name.endsWith(".test.ts"))
+      .map((entry) => join("test", relative(testDir, join(entry.parentPath, entry.name))))
+      .sort();
+    const onDisk = new Set(expected);
+    expect(pureFiles.filter((file) => !onDisk.has(file))).toEqual([]);
+    const assigned: string[] = [];
+    for (const project of vitestConfig.test?.projects ?? []) {
+      if (typeof project !== "object" || !("test" in project) || !project.test?.include) {
+        throw new Error("Expected a Vitest project with an explicit test file list");
+      }
+      const { name, include, isolate } = project.test;
+      assigned.push(...include);
+      const mismatches = include.filter((file) =>
+        /vi\.mock\(/.test(readFileSync(join(testDir, "..", file), "utf8")) !== isolate
+      );
+      expect(mismatches, typeof name === "string" ? name : name?.label).toEqual([]);
+    }
+    expect(assigned.sort()).toEqual(expected);
+  });
+
   it("keeps vi.mock out of split suites, whose entry files vitest.config cannot see it in", () => {
     expect(offenders((name, text) => name.endsWith(".suite.ts") && text.includes("vi.mock("))).toEqual([]);
   });
@@ -72,10 +97,9 @@ describe("test hygiene", () => {
     // Queryable, and a file that does it cannot share a module graph with any
     // other. The list below is the existing debt; it must only shrink.
     expect(offenders((_, text) => /vi\.mock\("\.\.\/src\/db\/pool\.js"/.test(text), [
-      "agentsCrudRoutes.test.ts", "automationsProjectDb.test.ts", "claimReviewLoopRoutes.test.ts",
+      "agentsCrudRoutes.test.ts", "automationsProjectDb.test.ts",
       "claimSourcesSourcePolicy.test.ts", "contextOpsRoutes.test.ts",
-      "jobsSchedulers.test.ts", "knowledgeRetrievalEvalRoutes.test.ts",
-      "knowledgeRetrievalExplainRoutes.test.ts", "knowledgeRetrievalRoutes.test.ts",
+      "jobsSchedulers.test.ts",
       "objectProfileRegistry.test.ts", "publicationsRoutes.test.ts",
     ])).toEqual([]);
   });
@@ -105,7 +129,7 @@ describe("test hygiene", () => {
       return tests > 0 && tests < 3 && !/Group\.test\.ts$/.test(name) && groups.some((g) => g.startsWith(family(name)));
     }, [
       "claimSourcesSourcePolicy.test.ts", "contentAccessEquivalence.test.ts",
-      "knowledgeRetrievalExplainRoutes.test.ts", "projectBriefConversationProjection.test.ts", "projectCorpusGraph.test.ts",
+      "projectBriefConversationProjection.test.ts", "projectCorpusGraph.test.ts",
       "projectExecutionModeAdapters.test.ts", "projectResearchExecutionProfileDb.test.ts",
       "projectResearchInitialIntakeCoordinator.test.ts", "projectResearchQuestionRefineRoutesDb.test.ts", "projectResearchReconcileNudge.test.ts",
       "projectResearchRetryService.test.ts", "projectResearchUsageDb.test.ts", "retrievalDiagnosticsPacket.test.ts",
@@ -135,14 +159,10 @@ describe("test hygiene", () => {
     expect(offenders((_, text) => text.includes("vi.mock("), [
       "agentsCrudRoutes.test.ts",
       "automationsProjectDb.test.ts",
-      "claimReviewLoopRoutes.test.ts",
       "claimSourcesSourcePolicy.test.ts",
       "contextOpsReviewCycle.test.ts",
       "contextOpsRoutes.test.ts",
       "jobsSchedulers.test.ts",
-      "knowledgeRetrievalEvalRoutes.test.ts",
-      "knowledgeRetrievalExplainRoutes.test.ts",
-      "knowledgeRetrievalRoutes.test.ts",
       "objectProfileRegistry.test.ts",
       "publicationsRoutes.test.ts",
       "retrievalReranker.test.ts",

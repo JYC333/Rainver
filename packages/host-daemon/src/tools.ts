@@ -227,7 +227,9 @@ export function managedVersionsFor(runtimeKey: string): ToolManifest[] {
     .flatMap((directory) => {
       const manifest = readToolManifestSync(runtimeKey, managedInstallationId(directory));
       // Staged and backed-up trees are not installed copies. Unknown times sort last.
-      return manifest && manifest.version === directory ? [{ ...manifest, installed_at: manifest.installed_at ?? "" }] : [];
+      return manifest && manifest.version === directory
+        ? [{ ...manifest, installed_at: typeof manifest.installed_at === "string" ? manifest.installed_at : "" }]
+        : [];
     })
     .sort((a, b) => b.installed_at.localeCompare(a.installed_at));
 }

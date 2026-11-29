@@ -84,7 +84,7 @@ export function configPatch(
     patch.description = nullableBodyString(body, "description");
   }
   if (Object.hasOwn(body, "system_prompt")) {
-    patch.systemPrompt = nullableBodyString(body, "system_prompt");
+    patch.systemPrompt = verbatimBodyText(body, "system_prompt");
   }
   assignRecordPatch(patch, body, "context_policy_json", "contextPolicyJson");
   assignRecordPatch(patch, body, "memory_policy_json", "memoryPolicyJson");
@@ -181,6 +181,19 @@ export function nullableBodyString(body: Record<string, unknown>, key: string): 
   }
   const normalized = value.trim();
   return normalized ? normalized : null;
+}
+
+/**
+ * Free text kept exactly as written (leading indentation and trailing blank
+ * lines included); only an absent, null or whitespace-only value clears it.
+ */
+export function verbatimBodyText(body: Record<string, unknown>, key: string): string | null {
+  const value = body[key];
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") {
+    throw new AgentMutationError(422, `${key} must be a string or null`);
+  }
+  return value.trim() ? value : null;
 }
 
 export function optionalRecordBody(

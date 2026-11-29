@@ -59,15 +59,32 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
       ORDER BY host.id, usage.runtime_key, usage.installation`, [userId, instanceAdmin],
   );
   const pools = new Map<string, SubscriptionQuotaPool>();
+  const latestCheckedAtByPool = new Map<string, number>();
+  const windowIndexesByPool = new Map<string, Map<string, number>>();
   const hosts = new Map<string, SourceRow[]>();
-  for (const row of result.rows) hosts.set(row.host_id, [...(hosts.get(row.host_id) ?? []), row]);
+  for (const row of result.rows) {
+    const rows = hosts.get(row.host_id);
+    if (rows) rows.push(row);
+    else hosts.set(row.host_id, [row]);
+  }
   for (const rows of hosts.values()) {
     const host = rows[0]!;
+    const usageByRuntime = new Map<string, Map<string, SourceRow>>();
+    for (const row of rows) {
+      if (row.runtime_key === null || row.installation === null) continue;
+      let installations = usageByRuntime.get(row.runtime_key);
+      if (!installations) {
+        installations = new Map();
+        usageByRuntime.set(row.runtime_key, installations);
+      }
+      if (!installations.has(row.installation)) installations.set(row.installation, row);
+    }
     const capabilities = normalizeHostCapabilities(host.capabilities_json);
     for (const [runtimeKey, copies] of Object.entries(capabilities.installations)) {
       if (!hasSubscriptionQuota(runtimeKey)) continue;
+      const usageByInstallation = usageByRuntime.get(runtimeKey);
       for (const copy of copies) {
-        const row = rows.find(item => item.runtime_key === runtimeKey && item.installation === copy.id);
+        const row = usageByInstallation?.get(copy.id);
         const parsed = HostUsageQuotaSchema.safeParse(row?.quota_json);
         const quota = copy.logged_in === false ? null : parsed.success ? parsed.data : null;
         const account = quota?.account ?? null;
@@ -75,22 +92,37 @@ export async function readSubscriptionQuotaPools(db: Queryable, userId: string, 
         const runtimeName = getRuntimeAdapterSpec(runtimeKey)?.display_name ?? runtimeKey;
         const productName = account?.product === "claude" ? "Claude" : account?.product === "codex" ? "Codex" : account?.product === "antigravity" ? "Antigravity" : runtimeName;
         const pool: SubscriptionQuotaPool = pools.get(id) ?? { id, account, label: account ? `${productName} · ${account.account_id.slice(0, 8)}${account.organization_id ? ` / ${account.organization_id.slice(0, 6)}` : ''}` : `${runtimeName} · ${host.host_name} · ${copy.id}`, windows: [], connections: [] };
+        const measurement = row?.checked_at ? new Date(row.checked_at) : null;
+        const measuredAtMs = measurement?.getTime() ?? NaN;
+        const latestCheckedAt = latestCheckedAtByPool.get(id) ?? -Infinity;
         if (quota?.account_display && (!pool.account_display || !pool.connections.length ||
-          Date.parse(row?.checked_at ?? "") > Math.max(...pool.connections.map(c => Date.parse(c.checked_at ?? "") || 0)))) {
+          measuredAtMs > latestCheckedAt)) {
           pool.account_display = quota.account_display;
         }
-        const checkedAt = row?.checked_at ? new Date(row.checked_at).toISOString() : null;
+        const checkedAt = measurement?.toISOString() ?? null;
+        latestCheckedAtByPool.set(id, Math.max(latestCheckedAt, measuredAtMs || 0));
         pool.connections.push({ host_id: host.host_id, host_name: host.host_name, runtime_key: runtimeKey, runtime_name: runtimeName,
           installation: copy.id, online: host.status === "online" && !isStale(host.last_heartbeat_at), can_refresh: true,
           checked_at: checkedAt, error: copy.logged_in === false ? "not_logged_in" : quota?.error ?? null });
-        if (quota?.available && checkedAt) for (const window of quotaWindows(quota)) {
-          const resetsAt = window.resets ? Date.parse(window.resets.replace(/^Resets\s+/i, "")) : NaN;
-          if (Number.isFinite(resetsAt) && resetsAt <= now.getTime()) continue;
-          const measuredAt = quota.window_checked_at?.[window.id] ?? checkedAt;
-          const previous = pool.windows.findIndex(item => item.id === window.id);
-          const snapshot = { ...window, checked_at: measuredAt };
-          if (previous < 0) pool.windows.push(snapshot);
-          else if (Date.parse(measuredAt) > Date.parse(pool.windows[previous]!.checked_at)) pool.windows[previous] = snapshot;
+        if (quota?.available && checkedAt) {
+          let windowIndexes = windowIndexesByPool.get(id);
+          if (!windowIndexes) {
+            windowIndexes = new Map();
+            windowIndexesByPool.set(id, windowIndexes);
+          }
+          for (const window of quotaWindows(quota)) {
+            const resetsAt = window.resets ? Date.parse(window.resets.replace(/^Resets\s+/i, "")) : NaN;
+            if (Number.isFinite(resetsAt) && resetsAt <= now.getTime()) continue;
+            const measuredAt = quota.window_checked_at?.[window.id] ?? checkedAt;
+            const previous = windowIndexes.get(window.id);
+            const snapshot = { ...window, checked_at: measuredAt };
+            if (previous === undefined) {
+              windowIndexes.set(window.id, pool.windows.length);
+              pool.windows.push(snapshot);
+            } else if (Date.parse(measuredAt) > Date.parse(pool.windows[previous]!.checked_at)) {
+              pool.windows[previous] = snapshot;
+            }
+          }
         }
         pools.set(id, pool);
       }

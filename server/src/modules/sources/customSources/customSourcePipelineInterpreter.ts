@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -301,8 +302,8 @@ async function execFollowLink(
       continue;
     }
     const detailTitle = extractTagText(text, "title");
-    if (detailTitle) item.title = detailTitle.slice(0, 512);
-    const detailExcerpt = stripTags(bodyOnly(text)).slice(0, 4000);
+    if (detailTitle) item.title = excerptHead(detailTitle, 512);
+    const detailExcerpt = excerptHead(stripTags(bodyOnly(text)), 4000);
     if (detailExcerpt) item.excerpt = detailExcerpt;
     if (ctx.filesWritten < ctx.limits.max_files) {
       const filePath = await writeSnapshotText(ctx, text, "html");

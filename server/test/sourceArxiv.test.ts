@@ -189,13 +189,18 @@ describe("SourceExtractionWorker arXiv HTML-first extraction", () => {
     expect(savedDocument).toHaveBeenCalledWith(db,expect.objectContaining({document:expect.objectContaining({extraction_method:'structured_html_v1',plain_text:expect.stringContaining('Full paper text.')}),metadata:expect.objectContaining({content_source_format:'html',content_source_url:'https://arxiv.org/html/2402.08954',arxiv_id:'2402.08954'})}));
   });
 
-  it("falls back to the PDF rendition when the HTML rendition is unavailable", async () => {
+  const htmlFailure = "HTML fetch failed".padEnd(299, "x");
+  it.each([
+    { reason: "HTTP 404", error: null, expected: "Failed to fetch source URL (404)" },
+    { reason: "a fetch error at the Unicode boundary", error: new Error(htmlFailure + "😀"), expected: htmlFailure },
+  ])("falls back to the PDF rendition after $reason", async ({ error, expected }) => {
     const savedDocument = vi.spyOn(readerDocuments, "saveSourceReadingDocument").mockResolvedValue({artifactId:"00000000-0000-4000-8000-000000000001",snapshotId:"00000000-0000-4000-8000-000000000002",contentHash:"body-hash"});
     __setArxivThrottleForTests({ sleep: async () => {} });
     const db = new ExtractionDb("extract_text", "https://arxiv.org/abs/2402.08954");
-    const fetchMock = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response("Not found", { status: 404 }))
-      .mockResolvedValueOnce(new Response(simplePdfBytes("Agent Paper PDF"), {
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    if (error) fetchMock.mockRejectedValueOnce(error);
+    else fetchMock.mockResolvedValueOnce(new Response("Not found", { status: 404 }));
+    fetchMock.mockResolvedValueOnce(new Response(simplePdfBytes("Agent Paper PDF"), {
         status: 200,
         headers: { "content-type": "application/pdf" },
       }));
@@ -208,7 +213,7 @@ describe("SourceExtractionWorker arXiv HTML-first extraction", () => {
     const raw = db.calls.find(call=>call.sql.includes("INSERT INTO artifacts"));
     expect(raw?.sql).toContain("'source_raw_snapshot'");
     expect(raw?.params[4]).toBe('application/pdf');
-    expect(savedDocument).toHaveBeenCalledWith(db,expect.objectContaining({document:expect.objectContaining({extraction_method:'pdf_text_v1',plain_text:expect.stringContaining('Agent Paper PDF')}),metadata:expect.objectContaining({content_source_format:'pdf',content_source_url:'https://arxiv.org/pdf/2402.08954',fallback_from:'html',fallback_reason:expect.stringContaining('404'),arxiv_id:'2402.08954'})}));
+    expect(savedDocument).toHaveBeenCalledWith(db,expect.objectContaining({document:expect.objectContaining({extraction_method:'pdf_text_v1',plain_text:expect.stringContaining('Agent Paper PDF')}),metadata:expect.objectContaining({content_source_format:'pdf',content_source_url:'https://arxiv.org/pdf/2402.08954',fallback_from:'html',fallback_reason:expected,arxiv_id:'2402.08954'})}));
   });
 
   it("fails the job with the last meaningful error when every arXiv candidate fails", async () => {

@@ -220,6 +220,25 @@ describe("remote provider binding frame", () => {
     }
   });
 
+  it("pins the ordinary WeChat OpenCode lease to the selected provider model", async () => {
+    const leases = new ProviderProxyLeaseRegistry();
+    const binding = await bind({
+      runtimeKey: "opencode", model: "confirmed-model", leaseRegistry: leases,
+      run: { model_override_json: { wechat_reply: true } },
+      provider: { id: "prov-1", name: "Synthetic", provider_type: "openai",
+        openai_compatible_base_url: "https://api.example.invalid/v1", available_models: ["confirmed-model", "other-model"] },
+    });
+    try {
+      const config = binding.frame.files?.find(file => file.relative_path.endsWith("opencode.json"));
+      const options = JSON.parse(config!.contents).provider.rainver_provider.options;
+      const leaseId = new URL(options.baseURL).pathname.split("/")[2]!;
+      expect(leases.resolve(leaseId, options.apiKey)).toMatchObject({ model: "confirmed-model", pinned_model: "confirmed-model" });
+      expect(JSON.stringify(binding.frame)).not.toContain("api.example.invalid");
+    } finally {
+      binding.revoke();
+    }
+  });
+
   it("holds an automatic application-update Run's lease to its one confirmed model, and refuses any other or none before a lease", async () => {
     setProviderProxyBaseUrlForProcess("http://server:8021", null);
     const leases = new ProviderProxyLeaseRegistry();

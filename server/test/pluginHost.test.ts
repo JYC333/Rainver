@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PluginEffectScopes, PluginRegistrationClosed, inJobTransaction, type PluginEarlyAttempt } from '../src/modules/plugins/effectScopes.js';
 import type {
@@ -10,52 +10,39 @@ import { loadConfig } from "../src/config.js";
 import { PluginHost } from "../src/modules/plugins/host/index.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { ProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
+import { createLifecycleProbe, jobId, proposalType } from "./fixtures/pluginOperation/lifecycleRuntime.js";
 
 describe("PluginHost", () => {
-  it("activates built-in plugins synchronously and exposes contributions", async () => {
+  it("activates an operation package synchronously and exposes its lifecycle contributions", async () => {
     const app = Fastify({ logger: false });
-    const plugin: RainverPlugin = {
-      id: "test_plugin",
-      version: "0.1.0",
-      activate(ctx: PluginHostContext) {
-        const fastify = ctx.fastify as FastifyInstance;
-        fastify.get("/api/v1/test-plugin/ping", async () => ({ ok: true }));
-        ctx.jobs.register("test_plugin_job", async () => ({ handled: true }));
-        ctx.scheduler.register({
-          name: "test_plugin_tick",
-          intervalSeconds: 60,
-          run: async () => undefined,
-        });
-        ctx.proposals.register("test_plugin_proposal", async () => undefined);
-        return { activated: true };
-      },
-    };
-
-    const host = new PluginHost([plugin]);
+    const host = new PluginHost([createLifecycleProbe()]);
     host.activate(app, loadConfig({}));
     await app.ready();
 
-    const response = await app.inject({ method: "GET", url: "/api/v1/test-plugin/ping" });
-    expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ ok: true });
-
     const registry = new JobHandlerRegistry();
     host.applyJobHandlers(registry);
-    expect(registry.registeredJobTypes()).toContain("test_plugin_job");
-    expect(host.getSchedulerTasks().map((task) => task.name)).toContain("test_plugin_tick");
+    expect(registry.registeredJobTypes()).toContain(jobId);
 
     const proposals = new ProposalApplierRegistry();
     host.applyProposalAppliers(proposals);
-    expect(proposals.registeredTypes()).toContain("test_plugin_proposal");
+    expect(proposals.registeredTypes()).toContain(proposalType);
 
     await app.close();
+  });
+
+  it("refuses a package without an operation manifest before activating it: no raw route, DB or job port exists", () => {
+    const activate = vi.fn(() => ({ activated: true as const }));
+    const host = new PluginHost([{ id: "legacy_plugin", version: "0.1.0", activate }]);
+    expect(() => host.activate(Fastify({ logger: false }), loadConfig({}))).toThrow(
+      "plugin legacy_plugin is not an operation package",
+    );
+    expect(activate).not.toHaveBeenCalled();
   });
 
   it("rejects async activation because contributions would be registered too late", () => {
     const app = Fastify({ logger: false });
     const plugin: RainverPlugin = {
-      id: "async_plugin",
-      version: "0.1.0",
+      ...createLifecycleProbe(),
       activate: (() =>
         Promise.resolve({ activated: true })) as unknown as (
         ctx: PluginHostContext,
@@ -64,37 +51,8 @@ describe("PluginHost", () => {
 
     const host = new PluginHost([plugin]);
     expect(() => host.activate(app, loadConfig({}))).toThrow(
-      "plugin async_plugin activate() must register synchronously",
+      `plugin ${plugin.id} activate() must register synchronously`,
     );
-  });
-});
-
-describe("legacy plugin proposal subject", () => {
-  function context(config: ReturnType<typeof loadConfig>, type: string, owner: string, approver: string) {
-    return {
-      config, db: {} as never, userId: approver,
-      proposal: {
-        id: "proposal", space_id: "space", proposal_type: type, title: null, payload_json: {},
-        project_folder_id: null, visibility: "space", created_by_user_id: owner, owner_user_id: owner, project_id: null,
-      },
-    };
-  }
-
-  it("hands a space-scoped plugin the proposal's subject, not the approver", async () => {
-    const seen: Array<string | null> = [];
-    const config = loadConfig({}), registry = new ProposalApplierRegistry();
-    const host = new PluginHost([{
-      id: "finance_ledger", version: "0.1.0",
-      activate(ctx: PluginHostContext) {
-        ctx.proposals.register("finance_ledger_probe", async ({ proposal }) => { seen.push(proposal.user_id); });
-        return { activated: true };
-      },
-    }]);
-    host.activate(Fastify({ logger: false }), config);
-    host.applyProposalAppliers(registry);
-
-    await registry.get("finance_ledger_probe")!(context(config, "finance_ledger_probe", "requester", "admin"));
-    expect(seen).toEqual(["requester"]);
   });
 });
 

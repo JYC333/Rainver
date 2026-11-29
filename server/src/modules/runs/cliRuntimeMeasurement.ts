@@ -19,11 +19,11 @@ export interface CliRuntimeMeasurement {
 /** The wrappers' turn-scoped quota extension, already differenced by the wrapper.
  * Claude rows can include child models, so they need not sum to main-loop usage.
  */
-export function modelUsageFromAcpQuota(meta: unknown, runtimeKey: string): CanonicalModelUsage[] {
+export function modelUsageFromAcpQuota(meta: unknown, runtimeKey: string): Array<CanonicalModelUsage & { model: string }> {
   const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
   const rows = object(object(meta).quota).model_usage;
   if (!Array.isArray(rows) || rows.length > 64) return [];
-  const result: CanonicalModelUsage[] = [];
+  const result: Array<CanonicalModelUsage & { model: string }> = [];
   for (const row of rows) {
     const item = object(row), count = object(item.token_count);
     if (typeof item.model !== "string" || item.model === "default" || !/^[\w./:[\]-]{1,256}$/.test(item.model)) return [];

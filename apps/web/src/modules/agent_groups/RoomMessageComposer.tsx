@@ -4,7 +4,7 @@ import { useAppTranslation } from '../../i18n'
 import { fileReferenceBody } from '../conversation/fileReferenceBody'
 import type { ConversationInputSkillPart } from '@rainver/protocol'
 import { useConversationScope } from '../conversation/ConversationScope'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 import { Node, mergeAttributes, type JSONContent } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
@@ -258,6 +258,7 @@ export function RoomMessageComposer({
   restore,
   onSubmit,
   embedded = false,
+  appendVoiceText,
   projectId,
   projectFolderId,
   fileSources,
@@ -278,6 +279,7 @@ export function RoomMessageComposer({
   onSubmit: () => void
   /** The shared conversation frame owns the border and focus treatment. */
   embedded?: boolean
+  appendVoiceText?: Ref<(text: string) => void>
   projectId?: string | null
   projectFolderId?: string | null
   fileSources?: ConversationInputFileSource[]
@@ -477,6 +479,15 @@ export function RoomMessageComposer({
     },
   })
 
+  useImperativeHandle(appendVoiceText, () => text => {
+    if (!editor?.isEditable) return
+    const paragraphs = text.split(/\r?\n/).map(line => ({
+      type: 'paragraph',
+      content: line ? [{ type: 'text', text: line }] : [],
+    }))
+    editor.commands.insertContentAt(editor.isEmpty ? { from: 0, to: editor.state.doc.content.size } : editor.state.doc.content.size, paragraphs)
+  }, [editor])
+
   useEffect(() => {
     // Changing editability must not reconcile selections against a draft that
     // has not been restored into the editor yet.
@@ -489,7 +500,6 @@ export function RoomMessageComposer({
     setHasEditorContent(false)
     updateMentionRange(null)
     setActiveIndex(0)
-    onChange(emptyRoomMessageComposerValue())
     // resetToken intentionally drives clearing the editor after a successful send.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, resetToken])
@@ -703,7 +713,7 @@ export function RoomMessageComposer({
       updateMentionRange(null)
       return true
     }
-    if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.isComposing && event.keyCode !== 229) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
       event.preventDefault()
       if (canSend()) onSubmitRef.current()
       return true
@@ -715,7 +725,7 @@ export function RoomMessageComposer({
     <div className="space-y-2">
       <div ref={suggestionAnchor} className="relative">
         {!hasEditorContent && (
-          <div className="pointer-events-none absolute left-3 top-2 z-10 text-sm text-muted-foreground">
+          <div data-conversation-placeholder className="pointer-events-none absolute left-3 top-2 z-10 text-sm text-muted-foreground">
             Message...
           </div>
         )}

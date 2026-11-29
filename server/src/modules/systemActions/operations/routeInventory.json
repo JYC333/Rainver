@@ -391,6 +391,24 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/calendar/events",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for calendar.event.create"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/calendar/events/:eventId",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for calendar.event.delete"
+  },
+  {
+    "method": "PATCH",
+    "path": "/api/v1/calendar/events/:eventId",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for calendar.event.update"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/captures",
     "classification": "core_entry",
     "reason": "Migrated adapter for capture.create"
@@ -442,6 +460,12 @@
     "path": "/api/v1/conversation-inputs/media/:mediaId",
     "classification": "transport_exempt",
     "reason": "Owner-only disposal of pending, unclaimed binary upload staging; claimed message media cannot be deleted here"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/conversation-inputs/voice",
+    "classification": "transport_exempt",
+    "reason": "Authenticated multipart transcription with transient audio and response; no durable command result"
   },
   {
     "method": "POST",
@@ -1140,6 +1164,42 @@
     "reason": "Migrated adapter for attention.views.record"
   },
   {
+    "method": "DELETE",
+    "path": "/api/v1/me/connectors/wechat",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/wechat/binding",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/wechat/binding/cancel",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/wechat/binding/poll",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/wechat/context",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/connectors/wechat/model",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
     "method": "POST",
     "path": "/api/v1/me/filings",
     "classification": "core_entry",
@@ -1356,12 +1416,6 @@
     "reason": "Migrated adapter for official_plugin.enable"
   },
   {
-    "method": "POST",
-    "path": "/api/v1/plugins/:pluginId/install",
-    "classification": "core_entry",
-    "reason": "Migrated adapter for official_plugin.install"
-  },
-  {
     "method": "PATCH",
     "path": "/api/v1/plugins/:pluginId/settings",
     "classification": "core_entry",
@@ -1408,6 +1462,12 @@
     "path": "/api/v1/projects/:projectId/archive",
     "classification": "core_entry",
     "reason": "Migrated adapter for project.archive"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/projects/:projectId/artifacts/documents",
+    "classification": "core_entry",
+    "reason": "Migrated adapter for artifact.document.upload"
   },
   {
     "method": "PUT",
@@ -1924,6 +1984,12 @@
     "path": "/api/v1/projects/:projectId/notebook-chat",
     "classification": "core_entry",
     "reason": "Migrated adapter for project.notebook.chat"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/projects/:projectId/notification-preferences",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
   {
     "method": "POST",

@@ -56,11 +56,11 @@ export const WorkspaceChangeCompleteInputSchema = z.object({
 export const WorkspaceChangeGetInputSchema=z.object({change_set_id:IdSchema}).strict();
 export const WorkspaceNativeProgressSchema=z.object({
  request_id:IdSchema,action:z.enum(['prepare','checkpoint','publish','reconcile']),
- status:z.enum(['pending','prepared','conflict','checkpointed','merged','no_changes','target_moved','failed']),
+ status:z.enum(['pending','prepared','conflict','checkpointed','waiting_for_target','merged','no_changes','target_moved','failed']),
  commit:z.string().nullable(),onto_commit:z.string().nullable(),conflicted_files:z.array(z.string()),error:z.string().nullable(),
 }).strict();
 export const WorkspaceIntegrationRetryInputSchema = z.object({
-  integration_id: IdSchema, expected_revision: z.number().int().positive(),
+  integration_id: IdSchema, expected_revision: z.number().int().positive().describe('Use integration_revision from workspace.change.get or the Changes card.'),
   resolution: z.string().trim().min(1).max(4000).optional().describe('Content-resolution instruction supplied by the original requesting human through the conflict dialog. Agent callers must omit this field.'),
   reconcile_only:z.boolean().optional().describe('Only check whether the target already contains the frozen change and close it if proven; do not start a new repair or publication.'),
   repair_instruction: z.string().trim().min(1).max(4000).optional().describe('Agent guidance for resolving the saved conflict in the current native session and worktree. No additional Agent Run is created on native-integration Hosts. Explain the intended resolution from the user request; do not claim a human approval. Candidate verification and publication checks still apply. Omit resolution when using this field.'),
@@ -103,6 +103,7 @@ export const WorkspaceRecoveryDiagnosticSchema=z.object({
  guidance:z.string(),
 }).strict();
 export const WorkspaceChangeStatusSchema=WorkspaceChangeReceiptSchema.extend({
+ integration_revision:z.number().int().positive().nullable().optional(),
  diagnostics:z.array(WorkspaceRecoveryDiagnosticSchema).optional(),
  actions:z.array(WorkspaceActionApplicabilitySchema).optional(),
  can_retry:z.boolean(),integration_status:z.string().nullable(),conversation_id:IdSchema.nullable(),room_id:IdSchema.nullable(),agent_id:IdSchema.nullable(),folder_name:z.string(),source_commit:z.string().nullable(),
@@ -139,6 +140,7 @@ export const WorkspaceChangeViewSchema=z.object({
  state:z.enum(['open','ready','integrating','blocked','integrated','no_changes','abandoned']),summary:z.string().nullable(),
  base_commit:z.string().nullable(),source_commit:z.string().nullable(),workspace_state:z.string(),baseline_mode:z.string().nullable(),
  cleanup_state:z.enum(['pending','running','retry_wait','blocked','cleaned']),cleanup_errors:z.array(z.string()),cleanup_retryable:z.boolean().optional(),retention:WorkspaceRetentionSchema.optional(),native_integration:z.boolean().optional(),inventory:z.record(z.unknown()).optional(),can_manage:z.boolean(),
+ cleanup_only:z.boolean().optional(),
  integration_id:IdSchema.nullable(),integration_revision:z.number().int().positive().nullable(),integration_status:z.string().nullable(),attempt_id:IdSchema.nullable(),
  resolution_run_id:IdSchema.nullable().optional(),
  onto_commit:z.string().nullable(),candidate_commit:z.string().nullable(),merged_commit:z.string().nullable(),integration_detail:z.record(z.unknown()).nullable(),
@@ -294,7 +296,7 @@ export type WorkspaceVerificationView=z.infer<typeof WorkspaceVerificationViewSc
 export const WorkspaceChangeListInputSchema=z.object({
  scope:z.enum(['conversation','project']).default('conversation').describe('conversation: this conversation and its delegated workspaces; project: visible Project workspaces. A manually instructed conversation writer may inspect the same person\'s other conversations for reviewed cleanup through get and abandon; this grants no cross-conversation publication or retry.'),
  project_id:IdSchema.optional().describe('Required for a person; an Agent uses its Run Project.'),
- view:z.enum(['unfinished','all']).default('unfinished').describe('Use all when inspecting old retained or already published workspaces for reclamation; unfinished only lists currently unfinished work.'),
+ view:z.enum(['unfinished','all']).default('unfinished').describe('Use all when inspecting old retained or already published workspaces for reclamation. Unfinished includes active changes and at most one cleanup-only record per workspace.'),
  cursor:z.string().max(512).optional(),
  limit:z.number().int().min(1).max(50).default(20),
 }).strict();
@@ -304,6 +306,7 @@ export const WorkspaceChangeListItemSchema=z.object({
  conversation_id:IdSchema.nullable(),same_conversation:z.boolean(),run_id:IdSchema,run_status:z.string(),
  summary:z.string().nullable(),saved_difference:z.boolean(),integration_id:IdSchema.nullable(),integration_status:z.string().nullable(),
  retention_state:z.string().nullable(),retention_reason:z.string().nullable(),
+ cleanup_only:z.boolean().optional(),
  /** Whether this caller may close it now with workspace.change.abandon, and why not. */
  actions:z.array(WorkspaceActionApplicabilitySchema).optional(),
  closable:z.boolean(),close_blocker:z.string().nullable(),

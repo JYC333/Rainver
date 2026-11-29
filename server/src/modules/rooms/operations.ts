@@ -1,4 +1,4 @@
-import {assertDirectSettingsActor} from '../systemActions/operations/actor.js';
+import {assertDirectInstructionActor} from '../systemActions/operations/actor.js';
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import {ROOM_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition,type RoomLiveTarget} from '@rainver/protocol';
@@ -92,7 +92,7 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
   },
   normalizeInput(raw,scope){return id==='room.settings.read'?{...raw as object,room_id:(scope.targets as {room_id:string}).room_id}:raw;},
   async authorize(db,raw,a){const i=raw as Input;
-   if(id==='room.defaults.save')await assertDirectSettingsActor(db,a);
+   if(id==='room.defaults.save')await assertDirectInstructionActor(db,a);
    if(CONVERSATION_LIFECYCLE.has(id) && a.principal.kind!=='user')throw hidden();
    if(a.principal.kind==='agent'){
     const run=(await db.query<{room_id:string|null;session_id:string|null}>(`SELECT g.room_id,r.session_id FROM runs r JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id WHERE r.id=$1 AND r.space_id=$2`,[a.run_id,a.space_id])).rows[0];
@@ -191,11 +191,13 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
     case 'room.discussion.extend':await new RoomDiscussionService(config,db as never).extend(p,i.room_id!,i.session_id!,i.discussion_id!,Number((raw as {rounds:number}).rounds));return {...base,id:i.discussion_id!,session_id:i.session_id!,discussion_id:i.discussion_id!};
    }
   },
-  // Delivery into the live process is the recorded input's Job (first attempt here), never the send's transaction.
+  // The durable Job retries delivery. Start a fast attempt on the process that
+  // accepted the input, without holding the committed message receipt for ACP.
   ...(id==='room.message.send'?{async afterCommit(raw:unknown,a:OperationActor){
    const out=raw as {status:string;run_id?:string;binding_id?:string|null;message_id?:string;delivery_state?:string};
    if(out.status!=='live_input'||out.delivery_state!=='pending'||!out.binding_id)return;
-   await deliverRunLiveInput(getDbPool(config.databaseUrl!),config,person(a),out.run_id!,out.binding_id,out.message_id!);
+   void deliverRunLiveInput(getDbPool(config.databaseUrl!),config,person(a),out.run_id!,out.binding_id,out.message_id!)
+    .catch(() => { /* The recorded delivery Job retains the input for recovery. */ });
   }}:{}),
   ...(id==='room.agent.remove'?{async afterCommit(raw:unknown,a:OperationActor){
    // Host work is never this transaction's. The archive's durable `pending_archive_at`

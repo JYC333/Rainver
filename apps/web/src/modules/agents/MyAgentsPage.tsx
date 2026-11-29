@@ -15,6 +15,7 @@ import { Select } from '../../components/ui/select'
 import { bundledPlugin } from '../plugins/manifestCatalog'
 import { sidecarRoomName } from '../projects/sidecar/SidecarNavigator'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { readMore, readRange } from './myAgentsPaging'
 
 const PAGE = 50
@@ -86,7 +87,8 @@ function MyAgentsContent() {
 
   const load = useCallback(async (offset: number) => {
     const run = offset === 0 ? ++generation.current : generation.current
-    const stale = () => run !== generation.current
+    const session = sessionEpoch()
+    const stale = () => run !== generation.current || session !== sessionEpoch()
     const read = (limit: number, at: number) => agentsApi.listMine({ manage, source, limit, offset: at })
     epoch.current += 1
     setMoreFailed(false)
@@ -123,21 +125,25 @@ function MyAgentsContent() {
     }
   }, [manage, source, show])
 
-  useEffect(() => { void load(0) }, [load])
+  useEffect(() => {
+    void load(0)
+    return () => { generation.current += 1 }
+  }, [load])
 
   // Quiet refresh of what is already shown (same filters, the whole loaded range, expanded Rooms
   // kept), read in server-sized pages that start over if the list moved between them
   // (`readRange`), so the range is never cut short and repeats or skips nothing. Only the latest
   // refresh writes: it is dropped when a newer refresh, a reload or another page started or
   // finished meanwhile. A failure keeps the current answer and the next tick tries again.
-  const quietRefresh = useCallback(async () => {
+  const quietRefresh = useCallback(async (signal: AbortSignal) => {
     if (paging.current > 0) return
     const seq = ++refreshSeq.current
     const run = generation.current
     const at = epoch.current
-    const stale = () => seq !== refreshSeq.current || run !== generation.current || at !== epoch.current
+    const session = sessionEpoch()
+    const stale = () => signal.aborted || seq !== refreshSeq.current || run !== generation.current || at !== epoch.current || session !== sessionEpoch()
     try {
-      const read = await readRange((limit, offset) => agentsApi.listMine({ manage, source, limit, offset }),
+      const read = await readRange((limit, offset) => agentsApi.listMine({ manage, source, limit, offset }, { signal }),
         Math.max(PAGE, shown.current.cursor), stale)
       if (!read || stale() || paging.current > 0) return
       show(read)
@@ -241,6 +247,7 @@ function AgentCard({ agent, t }: { agent: MyAgent; t: T }) {
     ? (agent.home_project?.plugin_state === 'ready' ? agent.home_project.project_id : reachable[0]?.project_id ?? null)
     : null
   const pluginHref = pluginProject ? pluginPageHref(agent, pluginProject) : null
+  const agentHref = `/spaces/${encodeURIComponent(agent.space_id)}/agents/${encodeURIComponent(agent.agent_id)}`
   const managementNote = agent.management === 'manage' ? null : t(`my_agents_ui.manage_${agent.management}`)
 
   return (
@@ -248,7 +255,11 @@ function AgentCard({ agent, t }: { agent: MyAgent; t: T }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 space-y-1">
           <p className="flex flex-wrap items-center gap-2 font-medium">
-            <span className="min-w-0 break-words">{agent.name}</span>
+            <span className="min-w-0 break-words">
+              {agent.can_open_detail ? (
+                <Link className="underline-offset-4 hover:underline focus-visible:underline" to={agentHref}>{agent.name}</Link>
+              ) : agent.name}
+            </span>
             {stopped && <Badge variant="muted">{t('my_agents_ui.stopped')}</Badge>}
             {agent.access === 'shared' && <Badge variant="secondary">{t('my_agents_ui.access_shared')}</Badge>}
             {agent.access === 'room_only' && <Badge variant="outline">{t('my_agents_ui.access_room_only')}</Badge>}
@@ -259,12 +270,12 @@ function AgentCard({ agent, t }: { agent: MyAgent; t: T }) {
         <div className="flex flex-wrap gap-2">
           {agent.can_open_detail && (
             <Button asChild size="sm" variant="outline">
-              <Link to={`/spaces/${encodeURIComponent(agent.space_id)}/agents/${encodeURIComponent(agent.agent_id)}`}>{t('my_agents_ui.open_detail')}</Link>
+              <Link to={agentHref}>{t('my_agents_ui.open_detail')}</Link>
             </Button>
           )}
           {agent.can_direct_chat && (
             <Button asChild size="sm" variant="outline">
-              <Link to={`/spaces/${encodeURIComponent(agent.space_id)}/agents/${encodeURIComponent(agent.agent_id)}/chat`}>{t('my_agents_ui.direct_chat')}</Link>
+              <Link to={`${agentHref}/chat`}>{t('my_agents_ui.direct_chat')}</Link>
             </Button>
           )}
           {pluginHref && (

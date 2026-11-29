@@ -67,9 +67,9 @@ export const CanonicalUsageSchema = z.object({
 });
 export type CanonicalUsage = z.infer<typeof CanonicalUsageSchema>;
 
-/** Provider-reported usage for one concrete model within a generation. */
+/** Usage attributed to a model, or to an unknown model when only token totals were reported. */
 export const CanonicalModelUsageSchema = z.object({
-  model: z.string().min(1),
+  model: z.string().min(1).nullable(),
   usage: CanonicalUsageSchema,
 });
 export type CanonicalModelUsage = z.infer<typeof CanonicalModelUsageSchema>;

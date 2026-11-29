@@ -1,6 +1,6 @@
+import { emitProjectNotification, OperationalAlertService } from "../../notifications/index.js";
 import { goalOfKey } from "../topics/scope.js";
 import type { Queryable } from "../../routeUtils/common.js";
-import { OperationalAlertService } from "../../notifications/operationalAlerts.js";
 import { visibleResult } from "./authorization.js";
 import type { BriefingScopeAdapter } from "./contract.js";
 import type { BriefingRow } from "./repository.js";
@@ -39,7 +39,7 @@ export async function notifyMeaningfulChange(db: Queryable, adapter: BriefingSco
   const project = row.scope_type === "project";
   const alerts = new OperationalAlertService(db);
   for (const userId of recipients) {
-    await alerts.emit({
+    const alert = {
       kind: goalId ? "following_updates" : "briefing_changes",
       title: goalId ? "Your Following has new reading" : project ? "A Project briefing has new changes" : "Your briefing has new changes",
       message: "Open the briefing to see what changed.",
@@ -57,7 +57,14 @@ export async function notifyMeaningfulChange(db: Queryable, adapter: BriefingSco
         briefing_id: row.id,
         version: row.version,
       },
-    });
+    } as const;
+    if (project && row.project_id) {
+      await emitProjectNotification(db, {
+        projectId: row.project_id, eventKey: `briefing:${row.id}:${row.version}`, alert,
+      });
+    } else {
+      await alerts.emit(alert);
+    }
   }
   return recipients.length;
 }

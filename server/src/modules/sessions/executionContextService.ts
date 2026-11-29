@@ -81,7 +81,7 @@ export class ConversationExecutionContextService {
     request: ConversationExecutionPreflightRequest = { selection: null, runtime: null },
   ): Promise<ConversationExecutionPreflightResponse> {
     const repository = new PgConversationExecutionContextRepository(this.pool as never);
-    const session = await repository.getVisibleSession(identity, sessionId);
+    const session = await repository.getVisibleSession(identity, sessionId, { excludeWechatPersonal: true });
     if (!session) throw new ConversationExecutionContextError(404, "Conversation not found");
     const context = await repository.getContext(session.space_id, session.id) ?? draftContext(session);
     return this.buildPreflight(repository, identity, session, context, request);
@@ -93,7 +93,7 @@ export class ConversationExecutionContextService {
     request: ConversationExecutionInitializeRequest,
   ): Promise<ConversationExecutionSummary> {
     return withQueryableTransaction(this.pool, async (client) => {
-      const admission = await new PgConversationExecutionContextRepository(client).getVisibleSession(identity,sessionId);
+      const admission = await new PgConversationExecutionContextRepository(client).getVisibleSession(identity,sessionId,{excludeWechatPersonal:true});
       if (!admission) throw new ConversationExecutionContextError(404,"Conversation not found");
       if (admission.project_id) await lockProjectAudience(client,identity.spaceId,admission.project_id);
       if (admission.room_id && !await new PgRoomRepository(client).getVisibleRoom(identity.spaceId,identity.userId,admission.room_id,true)) throw new ConversationExecutionContextError(404,"Room not found");
@@ -102,7 +102,7 @@ export class ConversationExecutionContextService {
         sessionId,
       );
       const repository = new PgConversationExecutionContextRepository(client);
-      const session = await repository.getVisibleSession(identity, sessionId, { forUpdate: true });
+      const session = await repository.getVisibleSession(identity, sessionId, { forUpdate: true, excludeWechatPersonal: true });
       if (!session) throw new ConversationExecutionContextError(404, "Conversation not found");
       if (session.project_id) await assertProjectWriter(client, identity.spaceId, session.project_id, identity.userId);
       await new PgHostRepository(client).ensureServerHostId();
@@ -366,7 +366,7 @@ export class ConversationExecutionContextService {
         sessionId,
       );
       const repository = new PgConversationExecutionContextRepository(client);
-      const session = await repository.getVisibleSession(identity, sessionId, { forUpdate: true });
+      const session = await repository.getVisibleSession(identity, sessionId, { forUpdate: true, excludeWechatPersonal: true });
       if (!session) throw new ConversationExecutionContextError(404, "Conversation not found");
       if (session.project_id) await assertProjectWriter(client, identity.spaceId, session.project_id, identity.userId);
       const context = await repository.lockDraft(session);
@@ -534,6 +534,7 @@ export class ConversationExecutionContextService {
         agent_id: profile.agent_id,
         agent_name: profile.agent_name,
         runtime_profile_id: profile.id,
+        ...(profile.profile_name?.trim() ? { profile_name: profile.profile_name } : {}),
         runtime_key: profile.runtime_key,
         runtime_installation: profile.runtime_installation,
         execution_host_id: profile.execution_host_id,

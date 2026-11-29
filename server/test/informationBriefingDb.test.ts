@@ -197,13 +197,14 @@ describe("Project briefing (shared kernel, real PostgreSQL)", () => {
     if (!db.available) return ctx.skip();
     const shared = await material("Shared report");
     // A personal Following item the owner may read; the Project member may not see the owner's private topic.
-    const goal = randomUUID(), binding = randomUUID();
+    const goal = randomUUID(), binding = randomUUID(), goalItem = randomUUID();
+    const followingAt = new Date(Math.floor(Date.now() / 1000) * 1000 - 3_600_000 + 500).toISOString();
     await db.pool.query(`INSERT INTO source_goals (id,space_id,owner_user_id,project_id,agent_id,runtime_profile_id,intent_json,budget_json,status) VALUES ($1,$2,$3,NULL,$4,$5,'{"intent":"Personal robotics"}','{}','running')`, [goal, SPACE, OWNER, AGENT, PROFILE]);
     await db.pool.query(`INSERT INTO source_goal_bindings (id,space_id,goal_id,source_connection_id,spec_json) VALUES ($1,$2,$3,$4,'{}')`, [binding, SPACE, goal, CONNECTION]);
     await db.pool.query(
       `INSERT INTO source_goal_items (id,space_id,goal_id,source_item_id,source_connection_id,binding_id,version_id,first_goal_run_id,last_goal_run_id,selection_status,selection_reason,delivery_kind,associated_at,updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'v','r','r','important','Directly about grippers','new_publication',now() - interval '1 hour',now() - interval '1 hour')`,
-      [randomUUID(), SPACE, goal, shared, CONNECTION, binding],
+       VALUES ($1,$2,$3,$4,$5,$6,'v','r','r','important','Directly about grippers','new_publication',$7::timestamptz,$7::timestamptz)`,
+      [goalItem, SPACE, goal, shared, CONNECTION, binding, followingAt],
     );
     const options = { cutoff: new Date().toISOString(), previous: null, label: "scope", egressAllowed: async () => true };
     const personal = await buildManifest(db.pool, personalBriefingScope(SPACE, OWNER), options);
@@ -214,6 +215,9 @@ describe("Project briefing (shared kernel, real PostgreSQL)", () => {
       .toEqual([[shared, "baseline", ["following", "subscription"]]]);
     expect(project.inputs.map((input) => [input.lead!.source_item_id, input.delta_class, input.lenses.map((lens) => lens.kind)]))
       .toEqual([[shared, "baseline", ["corpus"]]]);
+    expect(personal.inputs[0]?.deps.signals).toContainEqual(
+      expect.objectContaining({ kind: "goal_item", id: goalItem, at: followingAt }),
+    );
     // A personal briefing's only context is the reader's own stated topics.
     expect(personal.context.map((entry) => [entry.kind, entry.label])).toEqual([["personal_focus", "Following"]]);
     expect(project.context.map((entry) => entry.kind)).toEqual(["project_goal", "project_constraints"]);
@@ -714,8 +718,14 @@ it('Project daily scheduling ignores retired AI opt-in and creates no content ve
  // A pre-existing legacy Run remains independently owned and readable.
  const legacy=await service().request(adapter(),OWNER,manual);const countBefore=await count('runs');
  const goal=randomUUID();await db.pool.query(`INSERT INTO source_goals(id,space_id,project_id,owner_user_id,intent_json,budget_json,status,compatibility_json) VALUES($1,$2,$3,$4,'{"intent":"Following"}','{}','running','{}')`,[goal,SPACE,PROJECT,OWNER]);
+ await db.pool.query(`INSERT INTO personal_notification_connectors (user_id,channel,generation,secret_ref,ready)
+   VALUES ($1,'wechat',$3,'test-binding',true),($2,'wechat',$4,'test-binding',true)`, [OWNER,MEMBER,randomUUID(),randomUUID()]);
+ await db.pool.query(`INSERT INTO project_notification_preferences (project_id,space_id,user_id,wechat_enabled)
+   VALUES ($1,$2,$3,true)`, [PROJECT,SPACE,OWNER]);
  registerInformationDigestAutomationTarget();const row=(await new PgAutomationRepository(db.pool).get(SPACE,automation.id))!;
  await automationTargetHandlerRegistry.get('information_digest')!.execute({config:config(),repo:new PgAutomationRepository(db.pool),host:{} as never,automation:{...row,next_run_at:new Date().toISOString()},fireInput:{spaceId:SPACE,automationId:automation.id,actorUserId:OWNER,triggerType:'schedule'},triggerType:'schedule',responsibility:{triggerOrigin:'automation',instructedByUserId:OWNER},preflightSnapshot:{},advanceSchedule:false} as never);
+ expect((await db.pool.query("SELECT user_id,event_key FROM project_notification_deliveries WHERE project_id=$1",[PROJECT])).rows)
+   .toEqual([{user_id:OWNER,event_key:expect.stringMatching(/^daily-digest:/)}]);
  expect(await count('runs')).toBe(countBefore);expect(await count('information_digests')).toBe(1);expect((await rowOf(legacy.briefing.id)).status).toBe('queued');
  expect((await db.pool.query('SELECT native_result_json FROM automation_runs WHERE automation_id=$1',[automation.id])).rows[0].native_result_json).not.toHaveProperty('briefing');
  expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='project_reading_compose' AND status='pending'")).rows).toEqual([]);

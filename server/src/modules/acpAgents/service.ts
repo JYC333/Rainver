@@ -108,14 +108,29 @@ export class AcpAgentService {
    */
   async installedOn(registryId: string): Promise<Array<{ host_id: string; name: string }>> {
     const runtimeKey = acpAgentRuntimeKey(registryId);
-    const result = await this.db.query<{ id: string; name: string }>(
-      `SELECT id, name FROM hosts
-        WHERE status <> 'revoked'
-          AND jsonb_array_length(COALESCE(capabilities_json -> 'installations' -> $1, '[]'::jsonb)) > 0
-        ORDER BY name`,
-      [runtimeKey],
+    return (await this.installationHosts([runtimeKey])).get(runtimeKey) ?? [];
+  }
+
+  async installationHosts(runtimeKeys: readonly string[]): Promise<Map<string, Array<{ host_id: string; name: string }>>> {
+    const hosts = new Map<string, Array<{ host_id: string; name: string }>>();
+    if (runtimeKeys.length === 0) return hosts;
+    const result = await this.db.query<{ runtime_key: string; id: string; name: string }>(
+      `SELECT requested.runtime_key, h.id, h.name
+         FROM hosts h
+         CROSS JOIN unnest($1::text[]) AS requested(runtime_key)
+         CROSS JOIN LATERAL (VALUES (h.capabilities_json -> 'installations' -> requested.runtime_key)) AS held(copies)
+        WHERE h.status <> 'revoked'
+          AND CASE WHEN jsonb_typeof(held.copies) = 'array' THEN jsonb_array_length(held.copies) > 0 ELSE false END
+        ORDER BY h.name`,
+      [[...new Set(runtimeKeys)]],
     );
-    return result.rows.map((row) => ({ host_id: row.id, name: row.name }));
+    for (const row of result.rows) {
+      const host = { host_id: row.id, name: row.name };
+      const installed = hosts.get(row.runtime_key);
+      if (installed) installed.push(host);
+      else hosts.set(row.runtime_key, [host]);
+    }
+    return hosts;
   }
 
   /** `acp_agent.disable`, in the caller's transaction; publishing is the caller's after commit. */

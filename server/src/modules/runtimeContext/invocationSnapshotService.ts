@@ -1,6 +1,8 @@
+import { roomReplyBriefProjection } from "../projects/briefConversationProjection.js";
 import { createHash, randomUUID } from "node:crypto";
 import * as protocol from "@rainver/protocol";
 import type {
+  ContextItem,
   DeliveryAcknowledgement,
   ExecutionControlSnapshot,
   InvocationDelivery,
@@ -144,17 +146,62 @@ export class InvocationSnapshotService {
          ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,'draft',$7,$7)`,
         [snapshotId, input.spaceId, input.invocationId, deliveryId, attempt, JSON.stringify(snapshot), now],
       );
-      const runAuthority = await db.query<{
+      const runAuthority = await db.query<RoomReplyAuthority & {
         instructed_by_user_id: string | null;
         visibility: ContentVisibility;
       }>(
-        `SELECT instructed_by_user_id,visibility FROM runs
-          WHERE id=$1 AND space_id=$2 FOR UPDATE`,
-        [input.invocationId, input.spaceId],
+        `SELECT r.instructed_by_user_id,r.visibility,m.id AS room_message_id,m.content AS room_message_content,
+                CASE WHEN m.id IS NOT NULL AND project.id IS NOT NULL
+                  AND r.model_override_json ? 'room_recipient_instruction_baseline_brief_id'
+                  AND r.model_override_json->>'room_recipient_instruction_baseline_brief_id'
+                      IS NOT DISTINCT FROM project.active_brief_version_id
+                  AND (project.active_brief_version_id IS NULL OR brief.id IS NOT NULL)
+                  THEN r.model_override_json->>'room_recipient_instruction_baseline_sha256' END AS prompt_hash,
+                g.goal AS group_goal, version.id AS agent_version_id, version.system_prompt,
+                brief.id AS brief_id, brief.version AS brief_version,
+                to_jsonb(brief) || jsonb_build_object(
+                  'confirmed_decisions', brief.confirmed_decisions_json, 'workspace_identity', brief.workspace_identity_json,
+                  'workspace_boundary', brief.workspace_boundary_json, 'source_refs', brief.source_refs_json
+                ) AS brief
+           FROM runs r
+           LEFT JOIN agent_run_groups g ON g.id=r.run_group_id AND g.space_id=r.space_id
+             AND g.session_id=r.session_id AND g.project_id=r.project_id AND g.root_run_id=r.id
+           LEFT JOIN rooms room ON room.id=g.room_id AND room.space_id=r.space_id AND room.project_id=$3
+           LEFT JOIN sessions session ON session.id=r.session_id AND session.space_id=r.space_id
+             AND session.room_id=room.id AND session.project_id=room.project_id
+           LEFT JOIN messages m ON m.id=g.trigger_message_id AND m.id=r.model_override_json#>>'{chat_turn,user_message_id}'
+             AND m.space_id=r.space_id AND m.session_id=session.id
+             AND m.role='user' AND m.user_id=r.instructed_by_user_id
+             AND r.visibility='selected_users' AND r.agent_id=$4
+             AND r.model_override_json->>'execution_mode'='room_conversation.v1'
+             AND (NOT r.model_override_json ? 'host_thread'
+               OR r.model_override_json#>'{host_thread,fresh}'='true'::jsonb)
+             AND r.model_override_json#>>'{host_thread,runtime_session_id}' IS NULL
+             AND r.model_override_json#>>'{host_thread,handoff_candidate}' IS NULL
+             AND r.model_override_json#>>'{host_thread,automatic_handoff}' IS NULL
+           LEFT JOIN agents agent ON agent.id=r.agent_id AND agent.space_id=r.space_id
+             AND agent.status='active' AND agent.access_level='full'
+             AND (agent.visibility='space_shared' OR agent.owner_user_id=r.instructed_by_user_id)
+             AND (agent.project_id IS NULL OR agent.project_id=room.project_id)
+             AND (agent.access_project_id IS NULL OR agent.access_project_id=room.project_id)
+           LEFT JOIN agent_versions version ON version.id=r.agent_version_id
+             AND version.space_id=agent.space_id AND version.agent_id=agent.id
+           LEFT JOIN projects project ON project.id=room.project_id AND project.space_id=r.space_id
+             AND project.deleted_at IS NULL
+           LEFT JOIN project_brief_versions brief ON brief.id=project.active_brief_version_id
+             AND brief.id=$5 AND brief.version=$6 AND brief.project_id=project.id AND brief.space_id=r.space_id
+             AND brief.status='published' AND brief.published_at IS NOT NULL
+          WHERE r.id=$1 AND r.space_id=$2 FOR UPDATE OF r`,
+        [input.invocationId, input.spaceId, control.project_id, control.agent_id,
+          control.project_brief_ref?.id ?? null, control.project_brief_ref?.version ?? null],
       );
       const run = runAuthority.rows[0];
       if (!run) throw new HttpError(404, "Invocation Run not found while persisting context taint");
       const deliveredItems = acceptedItems(input.envelope);
+      const hasRoomTurnProof = deliveredItems.some((item) => item.source_ref.type === "room_recipient_instruction"
+        && isRoomTurnBaselineItem(item, input.invocationId, run))
+        && deliveredItems.some((item) => item.source_ref.type === "message"
+          && isRoomTurnBaselineItem(item, input.invocationId, run));
       await persistRunContextTaint(db, {
         runId: input.invocationId,
         spaceId: input.spaceId,
@@ -163,6 +210,10 @@ export class InvocationSnapshotService {
         items: deliveredItems.map((item) => ({
           ownerUserId: item.owner_user_id,
           visibility: item.visibility,
+          roomTurnBaseline: input.requireLiveAuthorization === true
+            && item.owner_user_id === run.instructed_by_user_id
+            && hasRoomTurnProof
+            && isRoomTurnBaselineItem(item, input.invocationId, run),
         })),
         personalMemoryGrantIds: deliveredItems.flatMap((item) =>
           item.source_ref.type === "personal_memory_grant" ? [item.source_ref.id] : []),
@@ -431,6 +482,46 @@ function timestampIso(value: string | Date): string {
   const date = value instanceof Date ? value : new Date(value);
   if (!Number.isFinite(date.getTime())) throw new Error("Invalid Sealed Payload retention deadline");
   return date.toISOString();
+}
+
+interface RoomReplyAuthority {
+  room_message_id: string | null;
+  room_message_content: string | null;
+  prompt_hash: string | null;
+  group_goal: string | null;
+  agent_version_id: string | null;
+  system_prompt: string | null;
+  brief_id: string | null;
+  brief_version: string | null;
+  brief: Record<string, unknown> | null;
+}
+
+/** Additional proof for Room reply egress, after live runtime-delivery authorization. */
+function isRoomTurnBaselineItem(item: ContextItem, runId: string, room: RoomReplyAuthority): boolean {
+  if (!room.prompt_hash || !room.room_message_id || item.acquisition !== "direct") return false;
+  const { type, id, version } = item.source_ref;
+  const text = item.payload.text;
+  if (typeof text !== "string") return false;
+  switch (type) {
+    case "run_group_agent_identity":
+      return id === runId;
+    case "room_recipient_instruction":
+      return id === runId && room.prompt_hash === createHash("sha256").update(text).digest("hex");
+    case "message":
+      return id === room.room_message_id && text === room.room_message_content?.trim()
+        && Array.isArray(item.revalidation.input_resource_ids) && item.revalidation.input_resource_ids.length === 0;
+    case "run_instruction":
+      return id === runId && text === room.group_goal?.trim();
+    case "agent_version":
+      return id === room.agent_version_id && version == null && text === room.system_prompt?.trim();
+    case "project_brief_version": {
+      if (id !== room.brief_id || version !== room.brief_version || !room.brief) return false;
+      const projection = roomReplyBriefProjection(room.brief);
+      return projection !== null && text === JSON.stringify(projection);
+    }
+    default:
+      return false;
+  }
 }
 
 function acceptedItems(envelope: RuntimeContextEnvelope) {

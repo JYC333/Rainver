@@ -1,5 +1,11 @@
 # Module: Rooms
 
+The personal [WeChat connector](notifications.md#personal-and-project-conversations-over-wechat)
+can enqueue ordinary direct text for an existing initialized conversation under
+the bound person's identity. The Room queue rechecks standing when publishing.
+The bridge reads only the final completion attached to that released input's
+original Run and applies its separate reply-dispatch checks.
+
 ## Status
 **IMPLEMENTED** — schema, service, and API routes live in `server/src/modules/rooms/`.
 
@@ -365,7 +371,8 @@ seven days. Removal is limited to content the conversation owns:
   their topic;
 - the session row is deleted, with its execution binding rows by cascade, only
   when none of the kept tables references it. Otherwise it stays as a
-  tombstone: `purged_at` set, title cleared, still `deleted`.
+  tombstone: `purged_at` set, title cleared, still `deleted`. The selected
+  WeChat destination and its pending reply contexts are cleared in both cases.
   `server/test/roomConversationTrashDb.test.ts` fails when a new foreign key to
   `sessions` is not classified in `conversationTrash.ts`; an unclassified one
   that still blocks deletion keeps the tombstone rather than failing the pass.
@@ -426,9 +433,12 @@ every earlier Agent's uncommitted edits and the person's staged index is
 never touched ([hosts.md](hosts.md), diff capture). The same Artifact is how
 one Agent's change reaches another: as a `[Changes]` list and link, see
 serialized recipients below. Retry is manual and
-idempotent: it checks every failed/degraded recipient Run (`run_ids`; a
-delegated child in `delegated_run_ids` is not a recipient), revalidates the
-original image/file parts against current recipient capabilities, reuses the
+idempotent. It requires every current recipient Run to have status `failed`
+(`run_ids` and `retry_run_ids`, excluding superseded Runs and delegated
+children). A completed recipient (`succeeded` or `degraded`) blocks the
+entire retry even if its reply failed to publish. The server checks the batch
+under the Room lock and the UI uses the same execution-status rule. Retry
+revalidates the original image/file parts against current capabilities, reuses the
 original user Message, records new retry Run ids in that message, and marks the
 replaced recipient ids as `retry_superseded_run_ids`. Failed Agent replies for
 those Runs are retained in storage with `retry_superseded = true` for audit but
@@ -663,7 +673,7 @@ or inserts the claimant's Room membership without deleting history.
 ### Conversation audience
 
 A Room's audience can grow; an existing conversation's does not grow with it
-unless the invitation says so ([ADR 0038](../decisions/0038-conversation-audience-on-room-join.md)).
+unless the invitation says so ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md#6-conversation-history-on-room-join)).
 A Room is one person's or several people's by its human audience; how many
 Agents it holds is independent of that.
 
@@ -800,7 +810,10 @@ them.
 
 Candidates are that Agent's `running` or `waiting_for_dependency` Runs in this
 conversation (its own turns and Rainver-delegated child Runs, which share the
-parent's conversation). Each must pass `authorizeRunCommand(..., "steer")`
+parent's conversation). Automatic routing first checks whether the conversation
+contains any Run in those states. When there are none, the ordinary send uses
+its usual admission without waiting on the Project audience locks for live input.
+Each live candidate must pass `authorizeRunCommand(..., "steer")`
 (owner or instructing person), and each must be able to take text now. A
 running Run qualifies when its process-local live channel is available here. A
 parked Run qualifies only when it waits on `agent.wait_for_results`: not
@@ -814,6 +827,9 @@ conversation serialization, not an automatic handoff, not a handoff turn
   transaction before its resume can collect the message. Delivery and its
   `pending`/`injected`/`not_injected`/`unconfirmed` outcome are the existing
   run-live-input path. The receipt is `status: "live_input"`, `delivery_state: "pending"`.
+  The server returns that committed receipt independently of runtime delivery.
+  It starts an immediate delivery attempt on the accepting process and the
+  durable Job can recover it if that process stops.
 - **One candidate**, parked: `recordDeferredRunLiveInput` takes the Run's row
   lock, rechecks the wait, saves the message and appends a pending event with
   `mode: "with_results"` (`delivery_state: "deferred"`). No Job runs. The
@@ -1123,13 +1139,16 @@ Room, not because of how that Agent was configured:
 whenever the conversation has a `room_id` or a `project_id`, independent of whether the Run executes on
 the server Host or a remote trusted Host. Host kind changes how the same
 Run-scoped tool surface is delivered, not which Room-owned actions the Run may
-use. Conversations with neither receive `CONVERSATION_TOOL_ALLOWANCE`
+use. Conversations with neither use `CONVERSATION_TOOL_ALLOWANCE` as their base
 (`architecture/SYSTEM_ACTIONS.md`).
 
 The allowance is decided once, by `conversationToolGrantInput()`
 (`systemActions/scenarioToolAllowance.ts`), for every way a person or a Room
 talks to an Agent: a Room message, a delegation the Room's Agent makes
 (`createDelegatedChildRun` carries it), and a direct chat opened in a Project.
+A direct chat also declares `host.subscription_quota.read`. The executor
+checks the person's active private session before reading their account quota.
+Room turns and delegated Runs lack this allowance.
 The Room allowance carries both halves of delegation (`agent.delegate` and
 `agent.wait_for_results`), the Project write surface, `task.plan.propose`
 (proposal-gated), the two Source proposals and the Project monitoring
@@ -1281,9 +1300,10 @@ is waiting without anyone opening the Space-level Review page.
 A person can also decide in words. `proposal.decide` is a Room-allowed System
 Action the Assistant invokes when the user says to accept or reject a proposal
 this conversation produced. The Agent carries the decision and never authors
-it: the policy rule refuses the action on any trigger origin but the person's
-own turn (`unattended_project_write`), the executor refuses any proposal not
-created by a Run of this same conversation, and the decision is applied through
+it. The policy checks the effective origin (`unattended_project_write`). The
+executor requires a manual Run in the person's own turn, including recipients
+routed directly by the person, and refuses delegated or continued Runs and
+proposals from other conversations. The decision is applied through
 the same `PgProposalApplyService.accept/reject` as the button, recorded against
 the instructing person. B10 holds: every durable Agent write is still a
 proposal a person decided. The executor returns the gateway's
@@ -1453,7 +1473,11 @@ one admission projection (`paused`, `stopped`, `repeated_failures`,
 A completion turn (`collaborationContinuation`) is judged on the same facts as
 admission, the declaration's outcomes included: any stop gives
 `within_budget: false` and no fan-out (the completion still runs and reports,
-unattributed). The Task is visible to it only in the container's Project,
+unattributed). A delegation bound to a Task that is Done or Cancelled
+keeps its result in history, but neither its completion nor a queued
+notification retry starts a coordinator report. The Task recorded on the
+delegation takes precedence over any newer declaration in the same container.
+The Task is visible to it only in the container's Project,
 under `contentReadSql("task")` for the manager and while that Project is
 active, so a moved or no-longer-readable Task is `task_unavailable` and its
 title is not shown in the read view. Pausing the container also holds its
@@ -1479,32 +1503,14 @@ container in a Room conversation: handoff and turn counts, `next_reminder_at`,
 and the Task title/status only under the rules above) and
 `room.collaboration.update_participants` (command, policy
 `room.collaboration.manage`, fail-closed audit) are user-only. There is no
-mode switch or limit to remove. Above the conversation composer
-(`ConversationCollaborationLine`, Room page and Project chat sidecar) the
-collaboration is presented by phase. While it admits handoffs it is one small
-entry ("Task collaboration · running"); opening it in place (an inline
-disclosure, not a dialog) shows the Task title, handoff and turn counts, the
-next reminder ("no total limit") and the person's pause and stop (confirmed)
-controls through `agent_group.status.set`. A paused group, or an active one
-that admits no new handoff (a non-null `stop_reason`), shows its status and
-translated reason with the actions that still apply (resume or pause, and
-stop) without being opened. A succeeded, failed, cancelled or archived group
-folds back to the entry ("finished"/"stopped") with its details only on
-demand and no controls; opened details close whenever the conversation,
-Space, collaboration or phase changes and are not reopened on return.
+mode switch or limit to remove. Room and Project chat use messages for
+steering and the existing Run Stop control for cancellation. Task
+collaboration admission and accounting continue on the server.
 The newest loaded `collaboration_reminder` is shown above the composer,
 outside the scrolling transcript. Its original message is available in
 expandable details. Dismissal is local to the user, Space and conversation
 in the current tab session. A later reminder is shown when it arrives. The
-server keeps the existing notice record, threshold and admission rules. A
-read-only transcript omits the composer and its collaboration entry. A viewer
-without `can_manage` in the composer sees details without controls, and narrow/coarse layouts reuse `reading-touch` targets. Closing
-the details withdraws a stop confirmation opened from them. An open stop confirmation
-belongs to the exact conversation, Space, collaboration (group and Task), phase and
-management right it was opened on: any change discards it, it is rendered and
-submitted only while it still applies, and a response arriving after the
-viewer moved scope or unmounted neither reloads nor toasts. A failed group
-shows as stopped.
+server keeps the existing notice record, threshold and admission rules.
 
 Reuse / Dependency Check: this extends the existing group budget JSON,
 container counter, PostgreSQL row locks, spawn-policy audit, Room notice writer,
@@ -1975,8 +1981,10 @@ held turn deliberately does not keep the conversation's turn (below), so a
 person is never queued behind Agents waiting for a window. The Space
 policy `subscription_quota` (`warn_pct` 70, `reserve_pct` 100; a
 `ScopedSettingsStore` descriptor in `providers/subscriptionQuotaPolicy.ts`,
-edited on the Providers page) draws two lines. Every **Agent-triggered**
-admission — the first Run of a domain-event continuation (a discussion wave,
+edited on the Providers page) draws two lines. Claude Code, Codex CLI and
+Antigravity ACP are eligible for the gate. Cursor's billing-cycle meter is
+display-only and is excluded from admission probes, same-installation refusal
+holds and quota recovery. Every **Agent-triggered** admission — the first Run of a domain-event continuation (a discussion wave,
 its closing turn, a delegation result, a research result:
 `dispatchMessageInTransaction` with `agent_origin`), a delegated child
 (`queueDelegatedChildrenInTransaction`), and a serialized recipient inside a
@@ -2077,7 +2085,7 @@ choice; it never retries that refusal immediately. See
 for defaults, cancellation and recovery checks. Only the error the turn ended on (or, with none, the last lines of
 stderr) is matched, never a notice logged earlier in the Run. Recovery holds
 use per-Run controls rather than the conversation's reserve override. A later refusal
-on a login overrules an older reading (`refusedWindow` in
+on an admission-eligible login with account-wide refusal evidence overrules an older reading (`refusedWindow` in
 `rooms/subscriptionLogins.ts`): the gate reads that login's window as full
 until the reading's reset time, or, when no reading says when, one 5-hour
 window from the refusal — and not at all once a newer reading shows the window
@@ -2089,6 +2097,14 @@ Agents the wave's other replies addressed (so adding rounds sets them working
 again), and the cap notice carries that window's `resets_at`; the Manager's closing turn then passes the gate like any
 Agent-triggered turn, so it runs at once on another login and waits for the
 window (or "continue anyway") on the exhausted one.
+
+Explicit terminal model-capacity refusals from registered ACP runtimes can
+also stop a discussion when the Run has no admission-eligible subscription
+login. The discussion records `quota_exhausted` with an unknown reset and
+keeps the refused recipients for a later round. Cursor follows this rule.
+Its conversation quota row continues to show the cached billing-cycle
+measurement and its measurement time, while the Manager's closing turn
+follows its own login's gate.
 
 Residual: two Agents that keep politely addressing each other converge only at
 the round cap; there is no earlier detector (deferred register). Residual:
@@ -2117,7 +2133,9 @@ is slow to answer is decided on the cached reading.
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/restore-deleted` —
   restore from the recycle bin to the list it was deleted from, within 30 days
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/retry` — manually retry
-  a failed or degraded turn using its persisted user input and pinned context
+  the original message using its persisted input and pinned context when all
+  current recipient Runs failed. The request returns 409 if a recipient has
+  completed or the batch is otherwise ineligible.
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/references` — copy
   picked content into a thread that already exists
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/proposal-continuations`

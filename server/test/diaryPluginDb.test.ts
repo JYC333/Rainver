@@ -115,7 +115,6 @@ const consent = (runId: string, toolset: 'read' | 'write') => withTransaction(db
 
 describe('Diary package (Plan 7)', () => {
   it('replaces the legacy descriptor with a user-level package whose every operation is sensitive', async () => {
-    expect(getOfficialPlugin(pid)).toBeUndefined();
     expect(getOfficialPlugin(pid, config)).toMatchObject({operation_api: 1, scope: 'user', default_enabled: false, version: '1.0.0'});
     const ops = Object.fromEntries(plugin.operationManifest!.operations.map(o => [o.id.slice(`plugin.${pid}.`.length), `${o.data_class}/${o.side_effects}/${o.actors?.join() ?? 'any'}`]));
     expect(ops).toEqual({

@@ -1,3 +1,4 @@
+import { assertResumedResourcesAuthorized } from "./resumedResources.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { randomUUID } from "node:crypto";
 import { retryTaskInstruction } from "../runs/retryPolicy.js";
@@ -217,7 +218,7 @@ export class PgExecutionControlLoader implements ExecutionControlLoaderPort {
 }
 
 export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthorizer {
-  constructor(_config?: ServerConfig) {}
+  constructor(private readonly config?: ServerConfig) {}
 
   async authorize(db: Queryable, input: InvocationAttemptInput, control: ExecutionControlSnapshot): Promise<void> {
     await this.authorizeEnvelope(db, input, control, "delivery");
@@ -314,6 +315,12 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         await db.query(`SELECT id FROM project_folders WHERE space_id=$1 AND id=$2 FOR SHARE`, [input.spaceId, control.project_folder_id]);
       }
       const heldRoomIds = await this.lockEnvelopeRooms(db, input, roomIds);
+      // A plugin companion Agent's admission locks (plugin scope, Project
+      // binding) after its Project and Room and before the Run, the order Run
+      // claim takes them, when this envelope carries its Role resources.
+      if (items.some(isRoleSystemResourceItem)) {
+        await lockRoleSystemResourceAdmission(db, this.config, { spaceId: input.spaceId, runId: input.invocationId });
+      }
       const runResult = await db.query<{
         runtime_key: string | null;
         model_provider_id: string | null;
@@ -365,6 +372,11 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       await this.authorizeProject(db, input, control);
       const egress = await this.authorizeEgress(db, input, control, run);
       await this.authorizeAcceptedSources(db, input, control, spaceMember.rows[0].role, egress, revalidatedRun, mode);
+      if (isVendorCliAdapter(run.runtime_key)) {
+        await assertResumedResourcesAuthorized(db, input.spaceId, input.invocationId, items, {
+          viewerUserId: input.viewerUserId, projectId: control.project_id, agentId: control.agent_id, sessionId: run.session_id,
+        });
+      }
       return release ? await release.afterGate() : undefined as T;
     } finally {
       releaseHeld();
@@ -645,6 +657,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         throw new HttpError(409, "Legacy Runtime Skill plan must be rebuilt");
       } else if (item.acquisition === "direct" && item.source_ref.type === "skill_package_binding") {
         await this.authorizeRuntimeSkill(db, input, control, item);
+      } else if (isRoleSystemResourceItem(item)) {
+        await this.authorizeRoleSystemResource(db, input, control, item);
       } else if (item.acquisition === "continuity") {
         await this.authorizeContinuitySource(db, input, item, run, egress.destination);
       } else if (item.acquisition === "runtime_event") {
@@ -982,6 +996,56 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       // A stored plan comes back from jsonb with its keys reordered.
       || stableJson(JSON.parse(JSON.stringify(item.payload.skill_package ?? null))) !== stableJson(JSON.parse(JSON.stringify(skill.content)))) {
       throw new HttpError(409, "Skill package authorization changed after planning");
+    }
+  }
+
+  /**
+   * A Role system Skill or Data Pack, re-resolved through the same resolver as
+   * acquisition (`roleSystemResources.ts`) for this Run's Agent and
+   * AgentVersion: the Agent's Role must still be admitted by the package or
+   * pack, the AgentVersion must still declare it, and the delivered text,
+   * version and files must be exactly what the live catalog and the Space's
+   * reviewed package give now. A Data Pack reference is the full pack, its
+   * version reference for a session that already holds it, or the notice for
+   * a declared pack that is still unavailable. A plugin Role's Agent must
+   * still pass its companion admission (locked in `authorizeEnvelope`). Both
+   * the preview-release and Delivery gates lock the AgentVersion and the
+   * package as binding writers do. Withheld from isolated cross-Project use.
+   */
+  private async authorizeRoleSystemResource(
+    db: Queryable,
+    input: InvocationAttemptInput,
+    control: ExecutionControlSnapshot,
+    item: ContextItem,
+  ): Promise<void> {
+    if (await usesIsolatedAgentContext(db, input.spaceId, control.agent_id, control.project_id)) {
+      throw new HttpError(409, "Source Project Agent Role resources cannot enter an isolated execution");
+    }
+    const changed = () => new HttpError(409, "Role system resource changed after planning");
+    const resources = await loadRoleSystemResources(db, {
+      spaceId: input.spaceId, runId: input.invocationId, agentId: control.agent_id, config: this.config, lock: true,
+    });
+    if (resources.refused) throw new HttpError(409, "This assistant's plugin is no longer set up here, so its Role resources were not delivered");
+    if (item.source_ref.type === "system_data_pack") {
+      const delivery = (item.payload.data_pack as { delivery?: unknown } | undefined)?.delivery;
+      if (delivery === "unavailable") {
+        // Still declared and still not deliverable: a pack that came back is a change.
+        if (item.source_ref.version !== UNAVAILABLE_DATA_PACK_VERSION || !resources.unavailable_data_packs.includes(item.source_ref.id)
+          || contextItemText(item) !== renderUnavailableDataPack(item.source_ref.id)) throw changed();
+        return;
+      }
+      const pack = resources.data_packs.find(entry => entry.id === item.source_ref.id);
+      const text = delivery === "held" ? (pack ? renderHeldDataPack(pack) : null) : delivery === "full" ? (pack ? renderDataPack(pack) : null) : null;
+      if (!pack || item.source_ref.version !== dataPackDeliveryVersion(pack) || contextItemText(item) !== text) throw changed();
+      return;
+    }
+    const skill = resources.skills.find(entry => entry.content.skill_package_id === item.source_ref.id);
+    if (!skill || item.payload.builtin_key !== skill.key
+      || item.source_ref.version !== `${skill.content.package_hash}:${input.invocationId}`
+      || contextItemText(item) !== roleSystemSkillInstruction(skill.content)
+      // A stored plan comes back from jsonb with its keys reordered.
+      || stableJson(JSON.parse(JSON.stringify(item.payload.skill_package ?? null))) !== stableJson(JSON.parse(JSON.stringify(skill.content)))) {
+      throw changed();
     }
   }
 
@@ -1691,6 +1755,15 @@ export function createProductionRuntimeContextInvocationGateway(
 }
 
 import { selectedSkillInstruction } from "../skills/selectedSkills.js";
+import { loadRoleSystemResources, lockRoleSystemResourceAdmission, roleSystemSkillInstruction } from "./roleSystemResources.js";
+import {
+  UNAVAILABLE_DATA_PACK_VERSION, dataPackDeliveryVersion, renderDataPack, renderHeldDataPack, renderUnavailableDataPack,
+} from "../dataPacks/catalog.js";
+
+function isRoleSystemResourceItem(item: ContextItem): boolean {
+  return item.acquisition === "direct"
+    && (item.source_ref.type === "role_system_skill" || item.source_ref.type === "system_data_pack");
+}
 
 /** Caller must hold a transaction through the Source writer/Delivery commit. */
 export async function lockSourceConnectionAuthority(db:Queryable,spaceId:string,connectionId:string,viewerUserId:string){await new PgInvocationDeliveryAuthorizer().lockSourceConnectionAuthority(db,spaceId,connectionId,viewerUserId);}

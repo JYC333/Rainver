@@ -57,11 +57,14 @@ export function ConversationQuotaLine({
 
   // Each new reading is judged at its own time; a lapse in between re-renders on its own.
   useEffect(() => { setNow(Date.now()) }, [quota])
-  const lapses = [
-    nextDismissalChange(current.items, now),
-    ...(quota?.logins ?? []).map(login => login.checked_at ? Date.parse(login.checked_at) + QUOTA_READING_STALE_MS : NaN),
-  ].filter((at): at is number => at !== null && Number.isFinite(at) && at > now)
-  const nextChange = lapses.length ? Math.min(...lapses) : null
+  let nextChange = nextDismissalChange(current.items, now)
+  for (const login of quota?.logins ?? []) {
+    if (!login.checked_at) continue
+    const staleAt = Date.parse(login.checked_at) + QUOTA_READING_STALE_MS
+    if (Number.isFinite(staleAt) && staleAt > now && (nextChange === null || staleAt < nextChange)) {
+      nextChange = staleAt
+    }
+  }
   useEffect(() => {
     if (nextChange === null) return
     const timer = window.setTimeout(() => setNow(Date.now()), Math.max(0, nextChange - Date.now()) + 50)

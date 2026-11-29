@@ -73,11 +73,13 @@ export default function ReadingMethodWorkbench({ showBackLink = true }: { showBa
     const token = owner.current,
       epoch = sessionEpoch(),
       which = ++request.current;
+    const isCurrent = () => token && owner.current === token && current.current === scope && epoch === sessionEpoch() && which === request.current;
     let response: ReadingMethodContext;
     try {
       response = await readingMethodsApi.context(item, project, artifact,target);
     } catch (e) {
-      if (token && owner.current === token && current.current === scope && epoch === sessionEpoch() && which === request.current && [401, 403, 404].includes(Number((e as {
+      if (!isCurrent()) return false;
+      if ([401, 403, 404].includes(Number((e as {
         status?: number;
       }).status))) {
         setData(null);
@@ -91,7 +93,7 @@ export default function ReadingMethodWorkbench({ showBackLink = true }: { showBa
       }
       throw e;
     }
-    if (token && owner.current === token && current.current === scope && epoch === sessionEpoch() && which === request.current) {
+    if (isCurrent()) {
       if(requestedCandidate&&response.project_id!==project){setData(null);setError('reading_scope_changed');return false;}
       setData(response);
       if(requestedCandidate&&!response.versions.some(v=>v.id===requestedCandidate))setCandidate('');
@@ -247,13 +249,21 @@ export default function ReadingMethodWorkbench({ showBackLink = true }: { showBa
       if (owner.current === token) setProposal(r.proposal_id ?? r.id);
     });
   };
+  const pollingOwner = useRef<object | null>(null);
   useEffect(() => {
     if (!running) return;
+    const token = owner.current;
     let live = true;
-    const timer = window.setInterval(() => {
-      if (live) void reload().catch(e => {
-        if (live) setError(errMsg(e));
-      });
+    const timer = window.setInterval(async () => {
+      if (!live || !token || owner.current !== token || pollingOwner.current === token) return;
+      pollingOwner.current = token;
+      try {
+        await reload();
+      } catch (error) {
+        if (owner.current === token) setError(errMsg(error));
+      } finally {
+        if (pollingOwner.current === token) pollingOwner.current = null;
+      }
     }, 2500);
     return () => {
       live = false;

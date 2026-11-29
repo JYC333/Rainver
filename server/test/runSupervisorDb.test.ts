@@ -1252,15 +1252,46 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     // Make the durable backoff due without sleeping or changing the Run.
     await db.pool.query(`UPDATE run_finalizations SET settlement_json = settlement_json - 'next_attempt_at'
       WHERE run_id = $1`, [runId]);
-    expect(await repository.listUnsettledFinalizations()).toContainEqual({ run_id: runId, space_id: SPACE });
+    expect(await repository.listUnsettledFinalizations()).toContainEqual(expect.objectContaining({ run_id: runId, space_id: SPACE }));
+    const laterRun = await seedRun();
+    await db.pool.query("UPDATE runs SET status = 'failed' WHERE id = $1", [laterRun]);
+    await db.pool.query(
+      `INSERT INTO run_finalizations (id, space_id, run_id, attempt_number, status, finalized_at, created_at)
+       SELECT 'zzzz-settlement-next', space_id, $2, 1, 'completed', finalized_at, created_at
+         FROM run_finalizations WHERE run_id = $1`,
+      [runId, laterRun],
+    );
+    const [cursor] = await repository.listUnsettledFinalizations(1);
+    expect(cursor?.run_id).toBe(runId);
+    const next = await repository.listUnsettledFinalizations(1, cursor);
+    expect(next).toEqual([expect.objectContaining({ run_id: laterRun, created_at: cursor?.created_at })]);
+    expect(await repository.listUnsettledFinalizations(1, next[0])).toEqual([]);
+    await db.pool.query("DELETE FROM run_finalizations WHERE run_id = $1", [laterRun]);
     unavailable = false;
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
     await resumeUnsettledRuns(config, repository, undefined, new RunMaterializationService(config, db.pool, finalizer));
     expect((await repository.getLatestRunFinalization(SPACE, runId))?.settled_at).toBeTruthy();
-    expect(await repository.listUnsettledFinalizations()).not.toContainEqual({ run_id: runId, space_id: SPACE });
+    expect(await repository.listUnsettledFinalizations()).not.toContainEqual(expect.objectContaining({ run_id: runId, space_id: SPACE }));
     expect(await repository.listRunSupervisorDecisions(SPACE, runId)).toHaveLength(1);
     expect(await repository.listRunAttempts(SPACE, runId)).toHaveLength(1);
     expect((await repository.getRun(SPACE, runId))?.status).toBe("waiting_for_review");
+  });
+
+  it("pages cancellation intents with equal timestamps and skips Runs with an active cancellation Job", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const ids = (await Promise.all([seedRun(), seedRun(), seedRun()])).sort();
+    await db.pool.query(
+      "UPDATE runs SET status = 'cancelling', created_at = $2 WHERE id = ANY($1::varchar[])",
+      [ids, "2026-01-01T00:00:00Z"],
+    );
+    await new PgJobQueueRepository(db.pool).ensureRunCancellationJob(SPACE, ids[1]!);
+
+    const repository = new PgRunRepository(db.pool);
+    const [first] = await repository.listCancellingAgentRuns(1);
+    expect(first?.id).toBe(ids[0]);
+    const second = await repository.listCancellingAgentRuns(1, first);
+    expect(second.map(row => row.id)).toEqual([ids[2]]);
+    expect(await repository.listCancellingAgentRuns(1, second[0])).toEqual([]);
   });
 
   it("caps settlement backoff after many failed passes without overflowing", async (ctx) => {
@@ -1762,7 +1793,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     for (const [runId, age] of [[finalized, "2 hours"], [fresh, "1 minute"]] as const) {
       await db.pool.query(
         `UPDATE runs SET status = 'orphaned', error_json = '{"error_code":"orphaned"}'::jsonb,
-                updated_at = now() - $3::interval
+                created_at = now() - $3::interval, updated_at = now() - $3::interval
           WHERE space_id = $1 AND id = $2`,
         [SPACE, runId, age],
       );
@@ -1775,7 +1806,7 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
        VALUES ($1, $2, $3, 1, 'completed', now(), now())`,
       [randomUUID(), SPACE, finalized],
     );
-    expect(await repository.listOrphanedRunIds(1)).toEqual([{ id: fresh, space_id: SPACE }]);
+    expect(await repository.listOrphanedRunIds(1)).toEqual([expect.objectContaining({ id: fresh, space_id: SPACE })]);
 
     // A later attempt orphaned again has not been finalized.
     await db.pool.query(
@@ -1783,7 +1814,9 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
        VALUES ($1, $2, $3, 2, 'orphaned', now(), now())`,
       [randomUUID(), SPACE, finalized],
     );
-    expect(await repository.listOrphanedRunIds(1)).toEqual([{ id: finalized, space_id: SPACE }]);
+    const [first] = await repository.listOrphanedRunIds(1);
+    expect(first).toMatchObject({ id: finalized, space_id: SPACE });
+    expect(await repository.listOrphanedRunIds(1, first!)).toEqual([expect.objectContaining({ id: fresh, space_id: SPACE })]);
   });
 });
 

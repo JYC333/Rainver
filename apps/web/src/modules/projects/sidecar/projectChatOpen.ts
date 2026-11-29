@@ -11,6 +11,7 @@ export interface ProjectChatOpenDetail {
   projectId: string
   roomId: string
   conversationId?: string | null
+  recipientAgentId?: string
 }
 
 export function openProjectChat(detail: ProjectChatOpenDetail): void {

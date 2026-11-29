@@ -6,7 +6,7 @@ import {
   StartRunCommandSchema,
   AnyCommandSchema,
   CommandType,
-} from "../src/commands";
+} from "../src/index";
 
 const base = {
   command_id: "c1",

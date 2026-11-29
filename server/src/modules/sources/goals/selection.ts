@@ -1,4 +1,4 @@
-import {validBusinessTime,safeBusinessCursor} from './watermark.js';
+import {latestBusinessTime,safeBusinessCursor} from './watermark.js';
 import type {CustomSourceHandlerOutput} from '@rainver/protocol';
 import type {Pool} from '../../routeUtils/common.js';
 /** Existing personal saved links may acquire content once; a saved body is
@@ -6,6 +6,37 @@ import type {Pool} from '../../routeUtils/common.js';
 export function canEnrichGoalItem(existing:{content_state:string;excerpt:string|null}|undefined,item:CustomSourceHandlerOutput['items'][number]){
  return !!existing&&existing.content_state!=='content_saved'&&(!!item.reading_content||item.snapshots.length>0||!!item.excerpt&&!existing.excerpt);
 }
+export function indexGoalItemMatches<Row extends {source_external_id:string;source_uri:string}>(
+ items:readonly {external_id:string;source_uri:string}[],
+ storedRows:readonly Row[],
+):Map<number,Row[]> {
+ const matches = new Map<number, Row[]>();
+ if (storedRows.length) {
+  const byExternalId = new Map<string, number[]>();
+  const byUri = new Map<string, number[]>();
+  const addPosition = (lookup: Map<string, number[]>, key: string, index: number) => {
+   const positions = lookup.get(key);
+   if (positions) positions.push(index);
+   else lookup.set(key, [index]);
+  };
+  items.forEach((item, index) => {
+   addPosition(byExternalId, item.external_id, index);
+   addPosition(byUri, item.source_uri, index);
+  });
+  for (const row of storedRows) {
+   // Iterate stored rows in read order, adding a match by both keys only once.
+   const matchingPositions = new Set(byExternalId.get(row.source_external_id));
+   for (const index of byUri.get(row.source_uri) ?? []) matchingPositions.add(index);
+   for (const index of matchingPositions) {
+    const rows = matches.get(index);
+    if (rows) rows.push(row);
+    else matches.set(index, [row]);
+   }
+  }
+ }
+ return matches;
+}
+
 /** Server-owned selection: do not advance an upstream page past unprocessed rows.
  * Re-reading a bounded page and excluding successful IDs handles feeds without
  * pagination, either order, and equal timestamps without a timestamp-only cursor.
@@ -21,16 +52,16 @@ export async function selectGoalPage(db:Pool,spaceId:string,connectionId:string,
  const known=incremental?await db.query<{id:string;source_external_id:string;source_uri:string;deleted:boolean;content_state:string;excerpt:string|null}>(`SELECT id,source_external_id,source_uri,content_state,excerpt,deleted_at IS NOT NULL AS deleted FROM source_items WHERE space_id=$1 AND connection_id=$2 AND (source_external_id=ANY($3::varchar[]) OR source_uri=ANY($4::text[]))`,[spaceId,connectionId,items.map(i=>i.external_id),items.map(i=>i.source_uri)]):{rows:[]};
  const live=known.rows.filter(r=>!r.deleted);
  const members=goalId&&live.length?new Set((await db.query<{source_item_id:string}>(`SELECT source_item_id FROM source_goal_items WHERE goal_id=$1 AND space_id=$2 AND source_item_id=ANY($3::varchar[])`,[goalId,spaceId,live.map(r=>r.id)])).rows.map(r=>r.source_item_id)):new Set<string>();
- const matches=(i:CustomSourceHandlerOutput['items'][number])=>known.rows.filter(r=>r.source_external_id===i.external_id||r.source_uri===i.source_uri);
+ const matches = indexGoalItemMatches(items, known.rows);
  // A deleted (tombstone) row still suppresses re-materialization so it is never
  // resurrected, but it is not membership work: it takes no batch, keeps no page
  // pending and contributes no watermark. Only live stored rows can join a goal.
  const work:{item:CustomSourceHandlerOutput['items'][number];storedIds:string[];enrich?:boolean}[]=[];const refresh:string[]=[];
- for(const i of items){const rows=matches(i);if(!rows.length){work.push({item:i,storedIds:[]});continue;}if(!goalId)continue;const ids=rows.filter(r=>!r.deleted).map(r=>r.id);if(!ids.length)continue;const missing=ids.filter(id=>!members.has(id));const enrich=refreshContent&&rows.some(r=>!r.deleted&&canEnrichGoalItem(r,i));if(missing.length||enrich)work.push({item:i,storedIds:missing.length?missing:ids,enrich});else refresh.push(...ids);}
+ for(const [index,i] of items.entries()){const rows=matches.get(index);if(!rows){work.push({item:i,storedIds:[]});continue;}if(!goalId)continue;const ids=rows.filter(r=>!r.deleted).map(r=>r.id);if(!ids.length)continue;const missing=ids.filter(id=>!members.has(id));const enrich=refreshContent&&rows.some(r=>!r.deleted&&canEnrichGoalItem(r,i));if(missing.length||enrich)work.push({item:i,storedIds:missing.length?missing:ids,enrich});else refresh.push(...ids);}
  const batch=work.slice(0,limit),remaining=work.length-batch.length;
  const selected=batch.filter(w=>!w.storedIds.length||w.enrich).map(w=>w.item);
  const memberItemIds=[...new Set([...batch.flatMap(w=>w.storedIds),...refresh])];
- const accepted=[cursor.watermark,cursor.pending_watermark,...batch.map(w=>w.item.published_at)].filter((x):x is string=>validBusinessTime(x)).sort((a,b)=>Date.parse(a)-Date.parse(b)).at(-1)??null;
+ const accepted=latestBusinessTime([cursor.watermark,cursor.pending_watermark,...batch.map(w=>w.item.published_at)]);
  return {items:selected,memberItemIds,cursor:remaining?{...cursor,pending_watermark:accepted,remaining_count:remaining,coverage:'pending_page'}:{...next,watermark:accepted,remaining_count:0,coverage:next.unrecoverable_remainder===true?'recipe_truncated':'page_consumed'}};
 }
 

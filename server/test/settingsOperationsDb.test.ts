@@ -15,6 +15,7 @@ import { systemCommandsModule } from "../src/modules/systemCommands/index.js";
 import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
 import { __setNotificationWebhookTransportForTests } from "../src/modules/notifications/service.js";
 import { executeSystemCommand } from "../src/modules/systemCommands/worker.js";
+import { systemCommandHandler } from "../src/modules/systemCommands/handlers.js";
 import { __setManagedSubscriptionFetchForTests, __setManagedSubscriptionOAuthForTests, loginManagedSubscription } from "../src/modules/providers/subscriptionOAuth.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { resetTables } from "./support/resetTables.js";
@@ -293,16 +294,22 @@ describe("network profiles", () => {
 
 describe("plugin installation", () => {
   // Plan 7 moved the last legacy packages (Diary, Finance) to operation packages, which only the
-  // offline installer installs. The HTTP install command therefore admits no bundled package; its
-  // worker, authority holds and legacy installer remain without an in-repository subject.
-  it("admits no bundled package: every one installs offline, and nothing is written", async (ctx) => {
+  // offline installer installs; the online install command, its URL and installer were then removed.
+  it("has no online install: every package installs offline, and nothing is written", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
     as(OWNER);
     for (const id of ["finance_ledger", "diary", "phd_application"]) {
-      expect(refused(await keyed(app, { method: "POST", url: `/api/v1/plugins/${id}/install`, payload: {} }), 404)).toBe("operation_not_found");
+      expect((await keyed(app, { method: "POST", url: `/api/v1/plugins/${id}/install`, payload: {} })).statusCode).toBe(404);
+      expect((await keyed(app, { method: "POST", url: "/api/v1/actions/official_plugin.install", payload: { plugin_id: id } })).statusCode).toBe(404);
     }
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM system_command_intents WHERE kind='plugin_install'`)).rows[0].n).toBe(0);
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM plugin_installs`)).rows[0].n).toBe(0);
+  });
+
+  it("settles a plugin_install intent admitted before the removal as a definite refusal, installing nothing", async () => {
+    const handler = systemCommandHandler("plugin_install");
+    await expect(handler.atomic!(db.pool, config, { frozen_json: { plugin_id: "diary" } } as never))
+      .rejects.toMatchObject({ name: "SystemCommandRefusal", statusCode: 409, responseBody: { code: "plugin_install_refused" } });
   });
 });
 

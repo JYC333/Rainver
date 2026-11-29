@@ -1,3 +1,4 @@
+import { roomReplyBriefProjection } from "../projects/briefConversationProjection.js";
 import {publicRoom} from './repository.js';
 import { PgConversationExecutionContextRepository } from "../sessions/executionContextRepository.js";
 import { PgRoomRosterRepository } from "./rosterRepository.js";
@@ -10,6 +11,7 @@ import { HttpError, type Queryable, bestEffortStep, dateIso, withQueryableTransa
 import { PgSessionRepository } from "../sessions/repository.js";
 import { PgRunRepository } from "../runs/repository.js";
 import type { AgentRunRecord } from "../runs/repository.js";
+import { COMPLETED_TURN_NOT_RETRIED, ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED } from "../runs/turnReadModel.js";
 import { visibleRoomTranscriptSql } from "../sessions/messagePath.js";
 import {
   assertProjectWriter,
@@ -28,7 +30,7 @@ import { ProjectOverviewService } from "../projects/overviewService.js";
 import { SpaceAssistantService, type ManagedAssistantPreparation } from "../agents/spaceAssistantService.js";
 import type { UnattendedTurn } from "../agents/chatOperations.js";
 import type { ConversationInputPart, RoomAgentPresetRequest, RoomDetail, RoomLiveTarget, RuntimeSessionConfigSelection, ThreadReferencePick } from "@rainver/protocol";
-import { liveInputRecipient, liveTargetUnavailable, recordRoomLiveInput, roomLiveInputCandidates, type RoomLiveInputReceipt } from "./liveInputRouting.js";
+import { hasPotentialRoomLiveInput, liveInputRecipient, liveTargetUnavailable, recordRoomLiveInput, roomLiveInputCandidates, type RoomLiveInputReceipt } from "./liveInputRouting.js";
 import { LiveInputRefusal } from "../runs/liveInputService.js";
 import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { RoomRosterService, lockConversationAgentThread } from "./rosterService.js";
@@ -45,7 +47,7 @@ import {
   RoomMessageQueue,
 } from "./messageQueue.js";
 import { PLAIN_STATUS_RESPONSE_POLICY, ROOM_SETTINGS_POLICY } from "../systemActions/conversationPolicy.js";
-import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
+import { ConversationBackendError, PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
 import { ConversationInputError, ConversationInputService, type PreparedConversationInputPart } from "../sessions/conversationInputService.js";
 import { ConversationInputCapabilityError, assertConversationInputCapabilities, assertConversationInputResourceTools } from "../sessions/conversationInputCapabilities.js";
 import type { MessageOut } from "@rainver/protocol";
@@ -728,6 +730,9 @@ export class RoomService {
     const explicit = typeof target === "object";
     return withQueryableTransaction(this.pool, async (client) => {
       await lockRoomConversationQueue(client, identity.spaceId, sessionId);
+      // An idle conversation cannot deliver live input. Skip its wider
+      // authority locks and let ordinary turn admission check its own scope.
+      if (!explicit && !await hasPotentialRoomLiveInput(client, identity.spaceId, sessionId)) return null;
       const rooms = new PgRoomRepository(client);
       const visible = await requireRoom(rooms, identity, roomId);
       await lockProjectAudience(client, identity.spaceId, visible.project_id);
@@ -787,6 +792,9 @@ export class RoomService {
    */
   async sendMessageInTransaction(client: Queryable, identity: RoomIdentity, roomId: string, sessionId: string, input: {
     content: string;
+    preserve_content?: true;
+    wechat_reply?: true;
+    wechat_model_alternatives?: string[];
     discussion_id?: string | null;
     discussion_intent?: "join" | "separate";
     recipient_segments: AgentGroupMessageRecipientSegment[] | null;
@@ -799,7 +807,7 @@ export class RoomService {
     const room = await requireRoom(rooms, identity, roomId, true);
     const conversation = await requireConversation(rooms, identity, roomId, sessionId);
     const dispatched = await this.dispatchRoomMessage(client, rooms, room, identity, conversation.id, {
-      content: input.content.trim(),
+      content: input.preserve_content ? input.content : input.content.trim(),
       input_parts: [],
       focus_refs: input.focus_refs ?? null,
       routing_mode: input.routing_mode ?? "direct",
@@ -807,6 +815,8 @@ export class RoomService {
       coordination_target_agent_ids: input.coordination_target_agent_ids ?? null,
       backends: input.backends ?? [],
       kind: "user",
+      wechat_reply: input.wechat_reply,
+      wechat_model_alternatives: input.wechat_model_alternatives,
       discussion_intent: input.discussion_intent ?? (input.discussion_id ? "join" : "separate"),
     });
     if (!input.discussion_id) return dispatched;
@@ -833,7 +843,12 @@ export class RoomService {
       if (!original || original.session_id !== conversation.id || !original.run_group_id) {
         throw new HttpError(404, "The failed Run is not available in this Room conversation");
       }
-      if (original.status !== "failed" && original.status !== "degraded") {
+      // Only a Run whose execution failed runs again: a succeeded or degraded one carried its
+      // instruction out, also when its reply could not be published (the direct-chat rule too).
+      if (original.status === "succeeded" || original.status === "degraded") {
+        throw new RoomMutationError(409, COMPLETED_TURN_NOT_RETRIED);
+      }
+      if (original.status !== "failed") {
         throw new RoomMutationError(409, "Only a failed conversation turn can be retried");
       }
       const sessions = new PgSessionRepository(client);
@@ -862,7 +877,16 @@ export class RoomService {
       const completeRuns = originalRuns.filter(
         (run): run is AgentRunRecord => run?.execution_kind === "agent",
       );
-      if (completeRuns.length !== originalRunIds.length || completeRuns.some(run => run.session_id !== conversation.id || (run.status !== "failed" && run.status !== "degraded"))) {
+      // Retry dispatches the whole turn again, so it is decided for the whole
+      // turn under the Room lock: one recipient that carried its instruction
+      // out (succeeded or degraded) means none of them runs again.
+      if (completeRuns.length !== originalRunIds.length || completeRuns.some(run => run.session_id !== conversation.id)) {
+        throw new RoomMutationError(409, "Every recipient Run in this Room turn must be failed before retry");
+      }
+      if (completeRuns.some(run => run.status === "succeeded" || run.status === "degraded")) {
+        throw new RoomMutationError(409, ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED);
+      }
+      if (completeRuns.some(run => run.status !== "failed")) {
         throw new RoomMutationError(409, "Every recipient Run in this Room turn must be failed before retry");
       }
       const segments = new Map<number, AgentGroupMessageRecipientSegment>();
@@ -1260,6 +1284,8 @@ export class RoomService {
     sessionId: string,
     input: {
       content: string;
+      wechat_reply?: true;
+      wechat_model_alternatives?: string[];
       focus_refs?: Array<{ type: "task"; id: string }> | null;
       routing_mode: "direct" | "agent_coordination";
       recipient_segments: AgentGroupMessageRecipientSegment[] | null;
@@ -1325,6 +1351,9 @@ export class RoomService {
       const agentMembers = await rooms.listAgentMembers(identity.spaceId, roomId, identity.userId);
       const manager = agentMembers.find((member) => member.role === "manager");
       if (!manager) throw new RoomMutationError(409, "Room has no active manager agent");
+      if (input.wechat_reply && (input.backends.length !== 1 || input.backends[0]?.agent_id !== manager.agent_id)) {
+        throw new ConversationBackendError("The WeChat reply runtime no longer matches the Room manager", 409);
+      }
       const participantIds = new Set(await new PgConversationExecutionContextRepository(client).listConversationParticipantAgentIds({id:sessionId,space_id:identity.spaceId,room_id:roomId,project_id:room.project_id,project_folder_id:room.project_folder_id}));
       const participants = agentMembers.filter(member => participantIds.has(member.agent_id));
       const activeAgentIds = new Set(participants.map((member) => member.agent_id));
@@ -1597,7 +1626,10 @@ export class RoomService {
             : {}),
         },
         backends: clientBackends,
+        wechat_reply: input.wechat_reply,
+        wechat_model_alternatives: input.wechat_model_alternatives,
         project_state_context: projectStateContext,
+        project_state_context_baseline: projectState.baseline,
         summary_agent_id: input.kind === "agent_summary" ? input.summary_agent_id : null,
       });
       const metadata = record(dispatched.message.metadata_json);
@@ -1852,7 +1884,7 @@ async function buildRoomProjectStateContext(
   identity: RoomIdentity,
   projectId: string,
   focusRefs: Array<{ type: "task"; id: string }> | null = null,
-): Promise<{ text: string | null; focusTaskIds: string[]; failures: string[] }> {
+): Promise<{ text: string | null; focusTaskIds: string[]; failures: string[]; baseline: { briefId: string | null } | null }> {
   const failures: string[] = [];
   // Two independent reads, each failing on its own. Do not share one try.
   // One Area's adapter erroring would drop the focus sentence with it, so
@@ -1873,7 +1905,7 @@ async function buildRoomProjectStateContext(
     failures.push(`focus: ${error instanceof Error ? error.message : String(error)}`);
   });
   await bestEffortStep(client, "room_project_overview", async () => {
-    read.overview = await new ProjectOverviewService(client).getOverview(identity, projectId);
+    read.overview = await new ProjectOverviewService(client).getOverview(identity, projectId, "shared");
   }, (error) => {
     failures.push(`overview: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -1907,10 +1939,17 @@ async function buildRoomProjectStateContext(
       }
     }
     if (focus) lines.push(focus.sentence);
+    const brief = record(overview.brief);
+    const baseline = !failures.length && !focus && !attention.length
+      && (overview.brief === null || (
+        typeof brief.id === "string" && brief.project_id === projectId
+        && typeof brief.published_at === "string" && roomReplyBriefProjection(brief) !== null
+      ));
     return {
       text: lines.length > 1 ? lines.join("\n") : null,
       focusTaskIds: focus?.taskIds ?? [],
       failures,
+      baseline: baseline ? { briefId: typeof brief.id === "string" ? brief.id : null } : null,
     };
   }
   // The focus alone is still worth stating.
@@ -1921,6 +1960,7 @@ async function buildRoomProjectStateContext(
     text: lines.length > 1 ? lines.join("\n") : null,
     focusTaskIds: focus?.taskIds ?? [],
     failures,
+    baseline: null,
   };
 }
 

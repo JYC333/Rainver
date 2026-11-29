@@ -37,20 +37,22 @@ export const personalMemoryGrantsApi = {
 export const artifactsApi = {
   list: (params: {
     artifact_type?: string
+    documents_only?: boolean
     project_id?: string
     project_folder_id?: string
     run_id?: string
     limit?: number
     offset?: number
-  } = {}) => {
+  } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
+    if (params.documents_only) q.documents_only = 'true'
     if (params.artifact_type !== undefined) q.artifact_type = params.artifact_type
     if (params.project_id !== undefined) q.project_id = params.project_id
     if (params.project_folder_id !== undefined) q.project_folder_id = params.project_folder_id
     if (params.run_id !== undefined) q.run_id = params.run_id
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<Artifact>>('/artifacts?' + new URLSearchParams(q))
+    return get<Page<Artifact>>('/artifacts?' + new URLSearchParams(q), options)
   },
   get: (id: string, params: { project_folder_id?: string } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
@@ -58,12 +60,19 @@ export const artifactsApi = {
     const suffix = new URLSearchParams(q).toString()
     return get<Artifact>(`/artifacts/${id}${suffix ? `?${suffix}` : ''}`, options)
   },
-  export: (id: string, params: { project_folder_id?: string } = {}, options: RequestOptions = {}) => downloadArtifactExport(id, params, options),
+  uploadDocument: (projectId: string, file: File, key: string, options: RequestOptions) => {
+    const form = new FormData()
+    form.append('file', file)
+    return operationAt<OperationOutput<'artifact.document.upload'>>(
+      'POST', `/projects/${encodeURIComponent(projectId)}/artifacts/documents`, form, key, options,
+    )
+  },
+  export: (id: string, params: { project_folder_id?: string; project_id?: string } = {}, options: RequestOptions = {}) => downloadArtifactExport(id, params, options),
 }
 
 async function downloadArtifactExport(
   artifactId: string,
-  params: { project_folder_id?: string } = {},
+  params: { project_folder_id?: string; project_id?: string } = {},
   options: RequestOptions = {},
 ): Promise<void> {
   const authGeneration = sessionEpoch()
@@ -74,9 +83,10 @@ async function downloadArtifactExport(
   }
   const headers: Record<string, string> = { ...accountHeaders() }
   headers['X-Rainver-Space-Id'] = options.spaceId ?? _spaceId
-  const sep = '/artifacts/' + artifactId + '/export'
+  const sep = '/artifacts/' + encodeURIComponent(artifactId) + '/export'
   const query = new URLSearchParams()
   if (params.project_folder_id !== undefined) query.set('project_folder_id', params.project_folder_id)
+  if (params.project_id !== undefined) query.set('project_id', params.project_id)
   const artifactParams = query.toString()
   const url = BASE + sep + (artifactParams ? `?${artifactParams}` : '')
   const startedIn = sessionEpoch()
@@ -101,6 +111,10 @@ async function downloadArtifactExport(
   if (cd) {
     const m = /filename="([^"]+)"/.exec(cd) ?? /filename=([^;]+)/.exec(cd)
     if (m) filename = m[1].trim()
+    const original = /;\s*filename\*=UTF-8''([^;]+)/i.exec(cd)
+    if (original) {
+      try { filename = decodeURIComponent(original[1]) } catch { /* Keep the ASCII fallback. */ }
+    }
   }
   const blob = await r.blob()
   assertCurrent()

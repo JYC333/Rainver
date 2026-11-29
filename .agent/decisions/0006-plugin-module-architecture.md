@@ -143,8 +143,12 @@ Stage 1 is committed. Stage-2 offline migration/reconcile, dependency topology,
 scoped Jobs/schedules/disposal and namespaced canonical proposal contribution
 passed independent dual review and are committed in `a2e623f3`. They reuse existing host engines and transactions;
 core data uses fixed domain ports, never nested top-level operations or plugin
-SQL. Config-less registry reads are core-only. Legacy plugin contracts are
-preserved until explicitly migrated; no production role rollout, legacy eight
+SQL. Config-less registry reads are core-only. Legacy plugin contracts were
+preserved until explicitly migrated; after Plan 7 migrated the last packages,
+the legacy host ports (raw route, DB, Jobs, scheduler and proposal registration),
+the route guard `requireOfficialPluginEnabled()` and the online
+`official_plugin.install` command were removed and `PluginHost` activates only
+operation packages (current contract in the owner guide); no production role rollout, legacy eight
 writer migration, sensitive Agent access is implied. Stage-3 local manifest views/Project slots passed independent dual review;
 final whole-P2 read-only code review also passed both reviewers (no test rerun
 by reviewers is claimed); their current contract and cross-layer evidence are in the owner guide. Same-process role guards are not tenant RLS or a hostile sandbox.

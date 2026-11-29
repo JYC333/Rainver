@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import type { RetrievalObjectType } from "@rainver/protocol";
 import type { EvidenceRow, SourceItemRow, SourceConnectionRow } from "../sourceRepositoryRows.js";
 import {
@@ -180,11 +181,11 @@ export function renderInstruction(input: {
     }
     for (const ref of input.retrievalContext.pinned) {
       lines.push(`- ${ref.ref} [pinned] ${ref.title}`);
-      if (ref.snippet) lines.push(`  Snippet: ${ref.snippet.slice(0, 1200)}`);
+      if (ref.snippet) lines.push(`  Snippet: ${excerptHead(ref.snippet, 1200)}`);
     }
     for (const ref of input.retrievalContext.items) {
       lines.push(`- ${ref.ref} ${ref.title}`);
-      if (ref.snippet) lines.push(`  Snippet: ${ref.snippet.slice(0, 1200)}`);
+      if (ref.snippet) lines.push(`  Snippet: ${excerptHead(ref.snippet, 1200)}`);
     }
   }
   lines.push(
@@ -200,10 +201,10 @@ export function renderInstruction(input: {
     for (const metadataLine of itemMetadataLines(item, input.inputConfig.content_profile)) {
       lines.push(`  ${metadataLine}`);
     }
-    if (item.excerpt) lines.push(`  Excerpt: ${item.excerpt.slice(0, 1200)}`);
+    if (item.excerpt) lines.push(`  Excerpt: ${excerptHead(item.excerpt, 1200)}`);
     if (input.inputConfig.content_source !== "excerpt_only") {
       const snippet = input.extractedTextSnippets?.get(item.id);
-      lines.push(`  Extracted text: ${snippet ? snippet.slice(0, 2400) : "(not available)"}`);
+      lines.push(`  Extracted text: ${snippet ? excerptHead(snippet, 2400) : "(not available)"}`);
     }
   }
   if (input.evidence.length > 0) {
@@ -212,7 +213,7 @@ export function renderInstruction(input: {
       lines.push(`- id: ${row.id}`);
       if (row.source_item_id) lines.push(`  Source item id: ${row.source_item_id}`);
       lines.push(`  Title: ${row.title}`);
-      if (row.content_excerpt) lines.push(`  Excerpt: ${row.content_excerpt.slice(0, 1200)}`);
+      if (row.content_excerpt) lines.push(`  Excerpt: ${excerptHead(row.content_excerpt, 1200)}`);
     }
   }
   return lines.join("\n");
@@ -225,19 +226,19 @@ export function buildRetrievalContextQuery(
   pinned: SourcePostProcessingRetrievalContextRef[],
 ): string {
   const explicit = inputConfig.retrieval_context.query?.trim();
-  if (explicit) return explicit.slice(0, 1024);
+  if (explicit) return excerptHead(explicit, 1024);
   const relevanceProfile = inputConfig.relevance_profile;
   const objectiveText = relevanceProfile?.enabled
     ? joinText([relevanceProfile.objective, ...relevanceProfile.include_criteria])
     : null;
-  return joinText([
+  return excerptHead(joinText([
     objectiveText,
     summaryGoal,
     inputConfig.summary_goal,
     connection.name,
     ...stringList(connection.topic_hints_json),
     ...pinned.flatMap((ref) => [ref.title, ref.snippet]),
-  ]).slice(0, 1024);
+  ]), 1024);
 }
 
 const DEFAULT_DECISION_POLICY = {

@@ -73,7 +73,7 @@ import { proposalsApi } from './artifacts'
 import { contentRequest } from './jobReads'
 import { callOperation, commandReceipt, noteObjectCall, projectManagementCall, operationAt } from './operations'
 import { pollRead, READ_PENDING } from './pollRead'
-import { get } from './transport'
+import { get, type RequestOptions } from './transport'
 import type {
   ContentPublication,
   ContentPublicationList,
@@ -390,12 +390,12 @@ async function currentNote(receipt:{id:string;space_id:string}){return get<Note>
 async function currentCollection(receipt:{id:string;space_id:string}){const rows=await get<NoteCollection[]>('/notes/collections',{spaceId:receipt.space_id});const row=rows.find(r=>r.id===receipt.id);if(!row)throw new Error('Collection no longer available');return row;}
 
 export const notesCollectionsApi = {
-  list: () => get<NoteCollection[]>('/notes/collections'),
+  list: (options?: RequestOptions) => get<NoteCollection[]>('/notes/collections', options),
   /**
    * The Project's notes folder, created on first use. The Project notes surface
    * is hoisted to it, so it has to exist before the surface can show anything.
    */
-  ensureForProject: async (projectId:string,key:string=crypto.randomUUID()) => currentCollection(await noteObjectCall('knowledge.collection.ensure_project',{project_id:projectId},key)),
+  ensureForProject: async (projectId:string,key:string=crypto.randomUUID(),options?:RequestOptions) => currentCollection(await noteObjectCall('knowledge.collection.ensure_project',{project_id:projectId},key,options)),
   create: async (body:NoteCollectionCreateBody,key:string=crypto.randomUUID()) => currentCollection(await noteObjectCall('knowledge.collection.create',body,key)),
   update: async (id:string,body:NoteCollectionUpdateBody,key:string=crypto.randomUUID()) => currentCollection(await noteObjectCall('knowledge.collection.update',{collection_id:id,changes:body},key)),
   delete: async (id:string,key:string=crypto.randomUUID()) => {await noteObjectCall('knowledge.collection.delete',{collection_id:id},key)},
@@ -430,21 +430,23 @@ export const notesApi = {
   /**
    * `collection_id` selects one folder's contents in the user's manual order;
    * `collection_ids` restricts the result to a *set* of folders — the hoisted
-   * subtree a notes surface is focused on — ordered by recency.
+   * subtree a notes surface is focused on — ordered by recency. With
+   * include_project_notes, also include Notes owned by the supplied project_id.
    */
-  list: (params: { status?: string; project_id?: string; collection_id?: string; collection_ids?: string[]; q?: string; limit?: number; offset?: number } = {}) => {
+  list: (params: { status?: string; project_id?: string; collection_id?: string; collection_ids?: string[]; include_project_notes?: boolean; q?: string; limit?: number; offset?: number } = {}, options?: RequestOptions) => {
     const q: Record<string, string> = {}
     if (params.status !== undefined) q.status = params.status
     if (params.project_id !== undefined) q.project_id = params.project_id
     if (params.collection_id !== undefined) q.collection_id = params.collection_id
     if (params.collection_ids !== undefined) q.collection_ids = params.collection_ids.join(',')
+    if (params.include_project_notes) q.include_project_notes = 'true'
     if (params.q !== undefined) q.q = params.q
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
-    return get<Page<NoteSummary>>('/knowledge/notes?' + new URLSearchParams(q))
+    return get<Page<NoteSummary>>('/knowledge/notes?' + new URLSearchParams(q), options)
   },
   get: (id: string) => get<Note>(`/knowledge/notes/${id}`),
-  create: async (body:NoteCreateBody,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.create',body,key)),
+  create: async (body:NoteCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await noteObjectCall('knowledge.note.create',body,key,options)),
   update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.update',{note_id:id,changes:body},key)),
   delete: async (id:string,key:string=crypto.randomUUID()) => {
     const result=await callOperation('knowledge.note.delete',{note_id:id},key);

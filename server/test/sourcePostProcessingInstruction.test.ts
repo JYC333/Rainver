@@ -95,6 +95,16 @@ describe("buildRetrievalContextQuery priority", () => {
     expect(query).toBe("explicit query text");
   });
 
+  it("keeps explicit and composed retrieval queries well-formed at the limit", () => {
+    const prefix = "q".repeat(1023);
+    const query = prefix + "😀";
+    const connection = makeConnection({ name: query });
+    const explicitQuery = "q".repeat(1022) + "😀";
+    const explicit = normalizeInputConfig({ retrieval_context: { query: explicitQuery } });
+    expect(buildRetrievalContextQuery(connection, explicit, null, [])).toBe(explicitQuery);
+    expect(buildRetrievalContextQuery(connection, normalizeInputConfig({}), null, [])).toBe(prefix);
+  });
+
   it("falls back to relevance_profile objective and include_criteria when no explicit query", () => {
     const connection = makeConnection({ name: "Connection name" });
     const inputConfig = normalizeInputConfig({
@@ -145,15 +155,17 @@ describe("renderInstruction relevance screening section", () => {
         decision_policy: { relevant: "Custom relevant wording" },
       },
     });
+    const excerpt = "x".repeat(1199);
     const instruction = renderInstruction({
       connection: makeConnection(),
-      items: [makeItem()],
+      items: [makeItem({ excerpt: excerpt + "😀" })],
       evidence: [],
       actions,
       inputConfig,
       triggerConfig,
       retrievalContext: disabledRetrievalContext(),
     });
+    expect(instruction.split("\n")).toContain(`  Excerpt: ${excerpt}`);
     expect(instruction).toContain("Relevance screening:");
     expect(instruction).toContain("Find papers on retrieval-augmented agent memory.");
     expect(instruction).toContain("Include: agent memory");

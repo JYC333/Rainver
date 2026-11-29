@@ -3,6 +3,7 @@ export const skillPackagesEn = {
   skill_packages: {
     builtin_source: 'Built-in',
     builtin_description: 'Shipped with the server. No import or content review is needed. Enable it for a scope through a binding proposal; it is off by default.',
+    role_internal_description: 'Shipped with the server for an Agent Role. Assistants of that Role use it automatically when the work calls for it; it cannot be enabled for a scope or selected in a message.',
     status_imported: 'Awaiting review', status_reviewed: 'Reviewed', status_rejected: 'Rejected', status_archived: 'Archived', status_superseded: 'Superseded',
     risk_low: 'Low', risk_medium: 'Medium', risk_high: 'High', risk_critical: 'Critical',
     uploaded_package: 'Uploaded package', local_source: 'Local source', review_before_enable: 'This Skill is not reviewed yet, so it does not appear in the conversation @ and / menus. Choose a scope and select Review and enable; one approval makes it available.',

@@ -646,6 +646,13 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
  })
 }
 
+const unconfiguredNoticeDetails = {
+ schema_version:'workspace_integration_notice.v1',run_id:failed.id,integration_id:'notice-integration',
+ attempt_id:'notice-attempt',change_set_id:'change',target_ref:'refs/heads/dev',outcome:'verification_failed',
+ reason:'verification_unconfigured',repair_status:'not_needed',verification_status:'unconfigured',
+ checks_passed:0,checks_failed:0,candidate_ready:true,preserved:true,
+}
+
 for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const width of [390,1280]){
  test(`integration outcome in original conversation: ${locale}/${theme}/${width}`,async()=>{
   const context=await browser.newContext({viewport:{width,height:1000},serviceWorkers:'block'})
@@ -653,7 +660,7 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
   const page=await context.newPage(),counts={writes:0,logins:0,writePaths:[]},errors=[]
   page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(10000)
   const source={...failed,status:'succeeded',error_json:null,error_message:null,contract_snapshot_json:{execution_workspace_version:1},workspace_changes:[workspaceChange({integration_id:'notice-integration',attempt_id:'notice-attempt',state:'blocked',integration_status:'verification_failed',candidate_commit:'c'.repeat(40),integration_detail:{error:'verification_unconfigured'}})]}
-  const notice={id:'outcome-notice',session_id:session.id,space_id:space,role:'system',user_id:null,sender_agent_id:null,run_id:null,content:'The isolated change is preserved.',created_at:'2026-11-07T16:28:51Z',metadata_json:{room_display:'system_notice',execution_event:'workspace_integration',execution_event_key:'notice-integration:notice-attempt:verification_failed',execution_details:{run_id:failed.id,integration_id:'notice-integration',outcome:'verification_failed'}}}
+  const notice={id:'outcome-notice',session_id:session.id,space_id:space,role:'system',user_id:null,sender_agent_id:null,run_id:null,content:'The isolated change is preserved.',created_at:'2026-11-07T16:28:51Z',metadata_json:{room_display:'system_notice',execution_event:'workspace_integration',execution_event_key:'notice-integration:notice-attempt:verification_failed',execution_details:unconfiguredNoticeDetails}}
   try{
    await fixtures(page,counts,source)
    await page.route('**/api/v1/**',async route=>{
@@ -673,7 +680,7 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    const details=result.getByRole('link',{name:locale==='en'?'Run details':'运行详情',exact:true})
    assert.ok((await details.getAttribute('href')).includes(`/spaces/${space}/runs/${failed.id}`))
    await details.focus();await details.press('Enter');await page.waitForURL(`**/runs/${failed.id}`)
-   await page.goBack();await result.waitFor();await result.getByRole('button',{name:locale==='en'?'Refresh':'刷新',exact:true}).press('Enter')
+   await page.goBack();await result.waitFor()
    await page.goto(`${baseUrl}/spaces/${space}/agents/${agent.id}/chat?session=${session.id}`)
    if(theme==='light')await page.evaluate(()=>document.documentElement.classList.add('theme-light'))
    await result.getByText(locale==='en'?'Verification incomplete · not integrated into dev':'验证未完成 · 未合入 dev',{exact:true}).waitFor()
@@ -691,7 +698,7 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
   const page=await context.newPage(),counts={writes:0,logins:0,writePaths:[]},errors=[],commands=[]
   page.setDefaultTimeout(10000);page.on('pageerror',error=>errors.push(error.message))
   const source={...failed,status:'succeeded',error_json:null,error_message:null,contract_snapshot_json:{execution_workspace_version:1},workspace_changes:[workspaceChange({integration_id:'notice-integration',attempt_id:'notice-attempt',state:'blocked',integration_status:'verification_failed',candidate_commit:'c'.repeat(40),integration_detail:{error:'verification_unconfigured'}})]}
-  const notice={id:'configure-notice',session_id:session.id,space_id:space,role:'system',user_id:null,sender_agent_id:null,run_id:null,content:'The isolated change is preserved.',created_at:now,metadata_json:{room_display:'system_notice',execution_event:'workspace_integration',execution_event_key:'notice-integration:notice-attempt:verification_failed',execution_details:{run_id:failed.id,integration_id:'notice-integration',outcome:'verification_failed'}}}
+  const notice={id:'configure-notice',session_id:session.id,space_id:space,role:'system',user_id:null,sender_agent_id:null,run_id:null,content:'The isolated change is preserved.',created_at:now,metadata_json:{room_display:'system_notice',execution_event:'workspace_integration',execution_event_key:'notice-integration:notice-attempt:verification_failed',execution_details:unconfiguredNoticeDetails}}
   const config={integration_id:'notice-integration',change_set_id:'change',project_id:project.id,folder_id:'folder',folder_name:'Rainver Dev Folder',config_version:null,test_commands:[],build_commands:[],validation_recipe_id:null,integration_revision:9,can_retry:true,conversation_id:session.id,room_id:room.id,agent_id:agent.id,source_commit:'b'.repeat(40)}
   const title=locale==='en'?'Let Agent verify and integrate':'让 Agent 验证并合并'
   try{

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { roomLiveRunAnchors, roomTurnGroups } from '../roomTimeline'
-import type { RoomMessage } from '../../../types/api'
+import { currentRoomActivity, delegatedChildren, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from '../roomTimeline'
+import type { RoomMessage, Run } from '../../../types/api'
 const request = (id: string, roots: string[], children: string[] = []) => ({ id, role: 'user', metadata_json: { run_ids: roots, delegated_run_ids: children } }) as RoomMessage
 const reply = (id: string, run_id: string) => ({ id, role: 'assistant', run_id }) as RoomMessage
 const runs = { parent: { parent_run_id: null }, a: { parent_run_id: 'parent' }, b: { parent_run_id: 'parent' }, c: { parent_run_id: 'b' } }
@@ -98,5 +98,53 @@ describe('explicit delegation recorded by the server', () => {
       { anchorMessageId: 'first-reply', runIds: ['first'] },
       { anchorMessageId: 'second-reply', runIds: ['second'] },
     ])
+  })
+  it('gives no turn to a Run the viewer was refused, while the message that names it stays', () => {
+    const messages = [
+      { id: 'ask', session_id: 's', role: 'user', content: 'Do it', metadata_json: { run_ids: ['kept', 'withheld'] }, created_at: '2026-01-01T00:00:00Z' },
+    ] as never
+    expect([...roomLiveRunAnchors(messages, {}, ['withheld', 'live'], new Set(['withheld']))])
+      .toEqual([['ask', ['kept']], [null, ['live']]])
+  })
+})
+
+describe('current Room activity', () => {
+  it('keeps the latest request and its newest status per Agent even after an older reply arrives', () => {
+    const messages = [
+      request('first', ['old']),
+      request('second', ['current'], ['first-review', 'latest-review']),
+      reply('late-old-reply', 'old'),
+      request('not-dispatched', []),
+    ]
+    const run = (id: string, agent_id: string, minute: string, parent_run_id: string | null = null) =>
+      ({ id, agent_id, created_at: `2026-11-26T10:${minute}:00Z`, parent_run_id, delegation_id: parent_run_id && id }) as Run
+    const loaded = {
+      old: run('old', 'assistant', '00'),
+      current: run('current', 'assistant', '01'),
+      'first-review': run('first-review', 'reviewer', '02', 'current'),
+      'latest-review': run('latest-review', 'reviewer', '03', 'current'),
+      nested: run('nested', 'specialist', '04', 'latest-review'),
+    }
+    expect(currentRoomActivity(messages, roomTurnGroups(messages, loaded), loaded, delegatedChildren(messages, loaded)).map(run => run.id))
+      .toEqual(['nested', 'latest-review', 'current'])
+  })
+})
+
+describe('a Room retry is judged for the whole message', () => {
+  it('batches the current recipients, without replaced or delegated Runs', () => {
+    const message = { id: 'ask', role: 'user', metadata_json: {
+      run_ids: ['a1', 'b1'], retry_run_ids: ['a2', 'b2'], retry_superseded_run_ids: ['a1', 'b1'], delegated_run_ids: ['child'],
+    } } as RoomMessage
+    expect(retryBatchRunIds(message)).toEqual(['a2', 'b2'])
+  })
+
+  it('offers Retry only when every other recipient is seen failed', () => {
+    const batch = ['a', 'b']
+    expect(roomRetryBlock('a', batch, { a: { status: 'failed' }, b: { status: 'failed' } })).toBeUndefined()
+    expect(roomRetryBlock('a', batch, { a: { status: 'failed' }, b: { status: 'degraded' } })).toBe('completed')
+    expect(roomRetryBlock('a', batch, { a: { status: 'failed' }, b: { status: 'succeeded' } })).toBe('completed')
+    expect(roomRetryBlock('a', batch, { a: { status: 'failed' }, b: { status: 'running' } })).toBe('unsettled')
+    expect(roomRetryBlock('a', batch, { a: { status: 'failed' } })).toBe('unsettled')
+    expect(roomRetryBlock('a', undefined, { a: { status: 'failed' } })).toBe('unsettled')
   })
 })

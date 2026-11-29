@@ -229,6 +229,22 @@ describe('UsagePage', () => {
     setupMocks()
   })
 
+  it('scales each day against the largest daily token total and keeps a minimum bar width', async () => {
+    const point = timeseries.items[0]!
+    vi.mocked(usageApi.timeseries).mockResolvedValue({
+      ...timeseries,
+      items: [
+        { ...point, group_label: 'Large day', totals: { ...totals, total_tokens: 200 } },
+        { ...point, bucket_start: '2026-07-08T00:00:00.000Z', group_label: 'Half day', totals: { ...totals, total_tokens: 100 } },
+        { ...point, bucket_start: '2026-07-07T00:00:00.000Z', group_label: 'Small day', totals: { ...totals, total_tokens: 1 } },
+      ],
+    })
+    render(<UsagePage />)
+    expect((await screen.findByTitle(/^Large day:/)).parentElement).toHaveStyle({ width: '100%' })
+    expect(screen.getByTitle(/^Half day:/).parentElement).toHaveStyle({ width: '50%' })
+    expect(screen.getByTitle(/^Small day:/).parentElement).toHaveStyle({ width: '4%' })
+  })
+
   it.each(['run_attempt_aggregate', 'unrecognized_scope'])('distinguishes model calls, token scope %s, estimates and occupancy', async usageScope => {
     vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), totals: { ...totals, request_count: 0, unknown_request_count_events: 1 } })
     vi.mocked(usageApi.events).mockResolvedValue({ ...events, items: [{

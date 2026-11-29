@@ -57,6 +57,17 @@ export class PgSchedulerTaskStore {
     return result.rows[0] ? normalizeSchedulerTaskRow(result.rows[0]) : null;
   }
 
+  async getByKeys(taskType: string, taskKeys: readonly string[]): Promise<Map<string, SchedulerTaskRow>> {
+    if (taskKeys.length === 0) return new Map();
+    const result = await this.db.query<SchedulerTaskRow>(
+      `SELECT ${SCHEDULER_TASK_COLUMNS}
+         FROM scheduler_tasks
+        WHERE task_type = $1 AND task_key = ANY($2::varchar[])`,
+      [taskType, taskKeys],
+    );
+    return new Map(result.rows.map(row => [row.task_key, normalizeSchedulerTaskRow(row)]));
+  }
+
   async listDue(taskType: string, nowIso: string, limit?: number, options?: { respectRetryAfter: boolean }): Promise<SchedulerTaskRow[]> {
     const params: unknown[] = [taskType, nowIso];
     let limitClause = "";

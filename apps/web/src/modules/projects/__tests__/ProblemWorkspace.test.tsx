@@ -1,9 +1,10 @@
 import userEvent from '@testing-library/user-event';
 import i18n from '../../../i18n';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, it, expect, vi } from 'vitest';
 import type { ReactNode } from 'react';
+import { useProblem } from '../problemWorkspace/useProblem';
 import ProblemAreaPage from '../problemWorkspace/ProblemAreaPage';
 import ResearchAreaPage from '../ResearchAreaPage';
 import { inquiryApi, projectResearchApi } from '../../../api/client';
@@ -44,12 +45,22 @@ it('stage navigation is read-only; explicit work and skip use canonical versione
     await waitFor(() => expect(inquiryApi.recordProblemWork).toHaveBeenCalledWith('project', 'thread', expect.objectContaining({ method_version: 'problem_solving.v1', expected_revision: 2, stage: 'plan', reason: 'Compare approaches' })));
 });
 it('unchanged round uses closeout, while judgment changes use protected Iteration', async () => {
+    const first = { type: 'note', id: 'shared' };
+    const otherType = { type: 'artifact', id: 'shared' };
+    const notes = Array.from({ length: 19 }, (_, index) => ({ type: 'note', id: `note-${index}` }));
+    vi.mocked(inquiryApi.problem).mockResolvedValue({ ...projection, round_number: 2, steps: [
+        { round_number: 1, context_refs: [{ type: 'note', id: 'previous-round' }] },
+        { round_number: 2, context_refs: [first, otherType, { role: 'output', ref: first }, ...notes] },
+    ] } as never);
     page();
     await screen.findByText('CSV only');
     fireEvent.click(screen.getByRole('button', { name: 'Conclude' }));
     fireEvent.change(screen.getByLabelText('Summary and remaining gaps'), { target: { value: 'No new evidence' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Include displayed work references/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Close round' }));
-    await waitFor(() => expect(inquiryApi.closeProblemRound).toHaveBeenCalled());
+    await waitFor(() => expect(inquiryApi.closeProblemRound).toHaveBeenCalledWith('project', 'thread', expect.objectContaining({
+        input_refs: [first, otherType, ...notes.slice(0, 18)],
+    })));
     expect(inquiryApi.recordIteration).not.toHaveBeenCalled();
 });
 it('read-only problems retain content and task links without write controls', async () => {
@@ -67,6 +78,81 @@ it.each([['?research=new&thread=thread&keep=one', '/inquiry?thread=thread&keep=o
     await waitFor(() => expect(screen.getByLabelText('Location')).toHaveTextContent('/projects/project' + destination));
     expect(inquiryApi.createThread).not.toHaveBeenCalled();
     expect(projectResearchApi.startAcquisition).not.toHaveBeenCalled();
+});
+it('keeps a newer projection when an earlier quiet read finishes last', async () => {
+    const { result } = renderHook(() => useProblem('project', 'thread'));
+    await waitFor(() => expect(result.current.projection?.revision).toBe(2));
+    let finish!: (value: Awaited<ReturnType<typeof inquiryApi.problem>>) => void;
+    vi.mocked(inquiryApi.problem)
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce({ ...projection, revision: 3 } as never);
+    act(() => { void result.current.refresh(true); });
+    await act(async () => result.current.refresh());
+    expect(result.current.projection?.revision).toBe(3);
+    await act(async () => finish(projection as never));
+    expect(result.current.projection?.revision).toBe(3);
+});
+it('applies a slow quiet result while the next quiet read is still pending', async () => {
+    const { result } = renderHook(() => useProblem('project', 'thread'));
+    await waitFor(() => expect(result.current.projection?.revision).toBe(2));
+    type Projection = Awaited<ReturnType<typeof inquiryApi.problem>>;
+    let finishEarlier!: (value: Projection) => void;
+    let finishLater!: (value: Projection) => void;
+    vi.mocked(inquiryApi.problem)
+        .mockReturnValueOnce(new Promise(resolve => { finishEarlier = resolve; }))
+        .mockReturnValueOnce(new Promise(resolve => { finishLater = resolve; }));
+    act(() => {
+        void result.current.refresh(true);
+        void result.current.refresh(true);
+    });
+    await act(async () => finishEarlier({ ...projection, revision: 3 } as never));
+    expect(result.current.projection?.revision).toBe(3);
+    await act(async () => finishLater({ ...projection, revision: 4 } as never));
+    expect(result.current.projection?.revision).toBe(4);
+});
+it('keeps the projection on a quiet read failure and clears it on refusal', async () => {
+    const { result } = renderHook(() => useProblem('project', 'thread'));
+    await waitFor(() => expect(result.current.projection?.revision).toBe(2));
+    vi.mocked(inquiryApi.problem).mockRejectedValueOnce(new Error('network unavailable'));
+    await act(async () => result.current.refresh(true));
+    expect(result.current.projection?.revision).toBe(2);
+    expect(result.current.error).toBeNull();
+
+    let refuse!: (reason: Error) => void;
+    let finish!: (value: Awaited<ReturnType<typeof inquiryApi.problem>>) => void;
+    vi.mocked(inquiryApi.problem)
+        .mockReturnValueOnce(new Promise((_, reject) => { refuse = reject; }))
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    act(() => {
+        void result.current.refresh(true);
+        void result.current.refresh(true);
+    });
+    await act(async () => refuse(Object.assign(new Error('Forbidden'), { status: 403 })));
+    expect(result.current.detail).toBeNull();
+    expect(result.current.error).toBe('Forbidden');
+    await act(async () => finish(projection as never));
+    expect(result.current.projection).toBeNull();
+
+    await act(async () => result.current.refresh());
+    expect(result.current.projection?.revision).toBe(2);
+});
+it('clears the workspace as soon as one poll read is refused', async () => {
+    const { result } = renderHook(() => useProblem('project', 'thread'));
+    await waitFor(() => expect(result.current.projection?.revision).toBe(2));
+    const controller = new AbortController();
+    vi.mocked(inquiryApi.getThread).mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    vi.mocked(inquiryApi.problem).mockImplementationOnce((_project, _thread, _cursors, options) =>
+        new Promise((_, reject) => options?.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true })));
+    let pending!: Promise<void>;
+    await act(async () => { pending = result.current.refresh(true, controller.signal); });
+    expect(result.current.detail).toBeNull();
+    expect(result.current.projection).toBeNull();
+    expect(result.current.error).toBe('Forbidden');
+    await act(async () => {
+        controller.abort();
+        await pending;
+    });
+    expect(result.current.error).toBe('Forbidden');
 });
 it('a late response cannot replace another selected problem', async () => {
     let resolve!: (v: never) => void;

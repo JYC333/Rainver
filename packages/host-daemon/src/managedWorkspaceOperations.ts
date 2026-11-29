@@ -181,10 +181,13 @@ async function isDirectory(path: string): Promise<boolean> {
 
 async function newestArchive(base: string, id: string): Promise<string | null> {
   const entries = await readdir(base, { withFileTypes: true }).catch(() => []);
-  return entries
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith(`${id}${ARCHIVE_MARKER}`))
-    .map((entry) => entry.name)
-    .sort((a, b) => b.localeCompare(a))[0] ?? null;
+  const prefix = `${id}${ARCHIVE_MARKER}`;
+  let newest: string | null = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+    if (newest === null || entry.name.localeCompare(newest) > 0) newest = entry.name;
+  }
+  return newest;
 }
 
 function livePath(frame: ManagedWorkspaceOperationFrame, stage: StageName): string {

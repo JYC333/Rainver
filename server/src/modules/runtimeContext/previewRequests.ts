@@ -55,7 +55,7 @@ export function registerRuntimeContextPreviewJob(registry:JobHandlerRegistry,con
    await withQueryableTransaction(db,tx=>assertActiveWorkContextReadable(tx,identity,turn.data.work_context_scope_id));
    const envelope=RuntimeContextEnvelopeSchema.parse(await createProductionRuntimeContextPlanningService(db,config).preview({identity,turn:turn.data}));
    // Stored only if the reader's release gate would release it now.
-   if(!(await releaseRuntimeContextPreview(db,identity,envelope)).result)throw new Error('Runtime Context preview sources changed while it was planned');
+   if(!(await releaseRuntimeContextPreview(db,identity,envelope,config)).result)throw new Error('Runtime Context preview sources changed while it was planned');
    return {value:envelope};
   });
  });
@@ -71,9 +71,12 @@ export function registerRuntimeContextPreviewJob(registry:JobHandlerRegistry,con
  * AgentVersion, retrieval and its Source policy), plus the retrieval release
  * closure. Any item that is no longer current, or whose type no owner
  * re-checks, withholds the whole envelope — body, structure and provenance —
- * and a fresh preview may be requested.
+ * and a fresh preview may be requested. `config` is the running server's: a
+ * plugin companion Agent's admission (its Role resources) is decided against
+ * the plugin packages that config activated, so without it every such
+ * preview would be refused.
  */
-export async function releaseRuntimeContextPreview(db:Queryable,identity:SpaceUserIdentity,value:unknown):Promise<{result:RuntimeContextEnvelope|null;withheld:number}>{
+export async function releaseRuntimeContextPreview(db:Queryable,identity:SpaceUserIdentity,value:unknown,config:ServerConfig|undefined):Promise<{result:RuntimeContextEnvelope|null;withheld:number}>{
  const parsed=RuntimeContextEnvelopeSchema.safeParse(value);
  if(!parsed.success)return {result:null,withheld:1};
  const envelope=parsed.data;
@@ -86,7 +89,7 @@ export async function releaseRuntimeContextPreview(db:Queryable,identity:SpaceUs
    // Every Project these checks lock — the gate's, the Work Context's and the
    // retrieval release closure's — is taken before the Run; the Work Context
    // check and the release closure run after the gate under that held set.
-   return await new PgInvocationDeliveryAuthorizer().authorizePreviewRelease(tx,identity,envelope,{
+   return await new PgInvocationDeliveryAuthorizer(config).authorizePreviewRelease(tx,identity,envelope,{
     retrievalGroups:[{registry:runtimeContextRetrievalRegistry,refs}],
     workContextProject,
     afterGate:async()=>{
@@ -109,7 +112,7 @@ export function registerRuntimeContextPreviewRoutes(app:FastifyInstance,context:
   try{
    const db=dbPool(context.config),job=(await db.query<{id:string;status:string;result_json:{value?:unknown}|null}>('SELECT id,status,result_json FROM jobs WHERE id=$1 AND space_id=$2 AND user_id=$3 AND job_type=$4',[params(request).jobId,identity.spaceId,identity.userId,RUNTIME_CONTEXT_PREVIEW_JOB])).rows[0];
    if(!job)throw new HttpError(404,'Preview request not found');
-   const settled=job.status==='completed'&&job.result_json&&Object.hasOwn(job.result_json,'value')?await releaseRuntimeContextPreview(db,identity,job.result_json.value):{result:null,withheld:0};
+   const settled=job.status==='completed'&&job.result_json&&Object.hasOwn(job.result_json,'value')?await releaseRuntimeContextPreview(db,identity,job.result_json.value,context.config):{result:null,withheld:0};
    reply.header('cache-control','private, no-store');
    return reply.send({job_id:job.id,status:job.status==='claimed'?'running':job.status,...settled});
   }catch(error){return sendRouteError(reply,error);}

@@ -1122,7 +1122,9 @@ export class RetrievalSearchService {
     for (const item of items) {
       const resourceType = contentResourceTypeForRetrievalObject(item.object_type);
       if (!resourceType) continue;
-      grouped.set(resourceType, [...(grouped.get(resourceType) ?? []), item.object_id]);
+      const resourceIds = grouped.get(resourceType);
+      if (resourceIds) resourceIds.push(item.object_id);
+      else grouped.set(resourceType, [item.object_id]);
     }
     const audit = new ContentAccessAuditService(this.db);
     for (const [resourceType, resourceIds] of grouped) {

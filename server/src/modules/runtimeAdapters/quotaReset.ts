@@ -30,7 +30,7 @@ export function runtimeQuotaResetAt(runtimeKey: string | null, text: string | nu
       const today = local(now.getTime());
       const target = Date.UTC(Number(today.year), Number(today.month) - 1, Number(today.day),
         hour % 12 + (fields.period?.toLowerCase() === "pm" ? 12 : 0), minute);
-      const candidates: number[] = [];
+      let earliest = Infinity;
       // Intl owns zone/DST rules. Sample offsets on either side of the next local day,
       // then round-trip candidates so a nonexistent DST clock time is never invented.
       for (const days of [0, 1]) for (const offsetDay of [-1, 0, 1]) {
@@ -42,9 +42,9 @@ export function runtimeQuotaResetAt(runtimeKey: string | null, text: string | nu
         const check = local(candidate);
         if (candidate > now.getTime() && candidate - now.getTime() <= 25 * 3600_000
           && Number(check.hour) === hour % 12 + (fields.period?.toLowerCase() === "pm" ? 12 : 0)
-          && Number(check.minute) === minute) candidates.push(candidate);
+          && Number(check.minute) === minute) earliest = Math.min(earliest, candidate);
       }
-      if (candidates.length) return new Date(Math.min(...candidates)).toISOString();
+      if (earliest !== Infinity) return new Date(earliest).toISOString();
     } catch { /* An invalid vendor timezone is unknown, never the server's local zone. */ }
   }
   return null;

@@ -152,11 +152,15 @@ export default function HostsPanel() {
   // The 3s tick and a refresh after an action can overlap, and answers do not
   // arrive in order; only the latest request's list is kept.
   const hostsRequest = useRef(0)
+  const hostsReadPending = useRef(false)
   const load = useCallback(async (showLoading = false) => {
     if (showLoading) setLoading(true)
     const request = ++hostsRequest.current
+    hostsReadPending.current = true
     try {
-      const result = await hostsApi.list()
+      const result = await hostsApi.list().finally(() => {
+        if (request === hostsRequest.current) hostsReadPending.current = false
+      })
       if (request !== hostsRequest.current) return
       setHosts(result.items)
       await loadProvisioning(result.items.filter(host => host.kind === 'server'))
@@ -172,7 +176,9 @@ export default function HostsPanel() {
 
   useEffect(() => {
     void load(true)
-    const refreshTimer = window.setInterval(() => { void load() }, HOST_REFRESH_INTERVAL_MS)
+    const refreshTimer = window.setInterval(() => {
+      if (!hostsReadPending.current) void load()
+    }, HOST_REFRESH_INTERVAL_MS)
     return () => window.clearInterval(refreshTimer)
   }, [load])
 

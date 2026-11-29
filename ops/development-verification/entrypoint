@@ -1,0 +1,89 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+profile="${1:-}"
+shift
+case "$profile" in
+  browser)
+    filters=(--filter @rainver/web...)
+    [[ $# == 2 && "$1" == /* && "$1" != //* ]] || exit 2
+    [[ -z "$2" || "$2" =~ ^src/__tests__/[a-zA-Z0-9_-]+\.browser\.mjs$ ]] || exit 2
+    ;;
+  postgres)
+    filters=(--filter @rainver/server... --filter @rainver/web... --filter @rainver/agent-cli...)
+    [[ $# == 1 && "$1" =~ ^test/[a-zA-Z0-9_.-]+\.test\.ts$ ]] || exit 2
+    ;;
+  *) exit 2 ;;
+esac
+
+mkdir -p "$HOME" /work/repo
+cd /work/repo
+tar --extract --no-same-owner --no-same-permissions
+if ! cmp -s pnpm-lock.yaml /opt/rainver/pnpm-lock.yaml; then
+  echo "Verification image needs to be rebuilt for this lockfile" >&2
+  exit 78
+fi
+# pnpm's index is SQLite and opens for writing even in offline mode.
+# Keep content immutable and supply a writable per-job copy of the index.
+mkdir -p /work/store/v11
+cp /opt/rainver/store/v11/index.db /work/store/v11/index.db
+ln -s /opt/rainver/store/v11/files /work/store/v11/files
+pnpm "${filters[@]}" install --offline --frozen-lockfile --trust-lockfile --ignore-scripts --store-dir=/work/store --package-import-method=copy >&2
+workspace_build=(--filter @rainver/protocol --filter @rainver/reader-document)
+if [[ "$profile" == postgres ]]; then
+  workspace_build+=(--filter @rainver/outbound-guard --filter @rainver/folder-read --filter @rainver/agent-cli)
+fi
+pnpm "${workspace_build[@]}" run build >&2
+
+if [[ "$profile" == browser ]]; then
+  export RAINVER_VERIFICATION_OUTPUT_DIR=/out
+  export RAINVER_VERIFICATION_BROWSER=/usr/bin/chromium
+  export CHROMIUM_EXECUTABLE="$RAINVER_VERIFICATION_BROWSER"
+  export RAINVER_VERIFICATION_BROWSER_PATH="$1"
+  GOMAXPROCS=2 node /opt/rainver/browser.mjs build >&2
+  status=0
+  if [[ -n "$2" ]]; then
+    (cd apps/web && node --test "$2") >&2 || status=$?
+  else
+    node /opt/rainver/browser.mjs capture >&2 || status=$?
+  fi
+  node /opt/rainver/browser.mjs collect
+  exit "$status"
+fi
+
+export REQUIRE_TEST_POSTGRES=true CHROMIUM_EXECUTABLE=/usr/bin/chromium
+export RAINVER_TEST_POSTGRES_JOB_TOKEN
+RAINVER_TEST_POSTGRES_JOB_TOKEN="$(node -p "require('node:crypto').randomBytes(16).toString('hex')")"
+initdb -D /work/postgres --auth=trust --username=rainver_verification --no-instructions >&2
+cat >> /work/postgres/postgresql.conf <<EOF_PG
+listen_addresses = '127.0.0.1'
+port = 55432
+unix_socket_directories = '/tmp'
+rainver.verification_nonce = '$RAINVER_TEST_POSTGRES_JOB_TOKEN'
+fsync = off
+synchronous_commit = off
+full_page_writes = off
+max_connections = 40
+max_locks_per_transaction = 1024
+shared_buffers = '64MB'
+autovacuum = off
+jit = off
+wal_level = minimal
+max_wal_senders = 0
+EOF_PG
+pg_ctl -D /work/postgres -l /work/postgres.log -w start >&2
+trap 'pg_ctl -D /work/postgres -w stop >&2' EXIT
+(
+  cd server
+  node node_modules/vitest/vitest.mjs run --maxWorkers=1 --reporter=default --reporter=json --outputFile=/tmp/verification-vitest.json "$1"
+) >&2
+# An all-skipped test file must not appear as a successful database check.
+node -e '
+  const report = require("/tmp/verification-vitest.json");
+  const nonce = require("node:fs").readFileSync("/tmp/rainver-verification-postgres.ready", "utf8");
+  if (nonce !== process.env.RAINVER_TEST_POSTGRES_JOB_TOKEN ||
+      !report.success || !report.numPassedTests || report.testResults.length !== 1 ||
+      report.testResults[0].name !== process.cwd() + "/server/" + process.argv[1]) process.exit(1);
+  console.error(report.numPassedTests + " tests passed, " + report.numPendingTests + " skipped");
+' "$1" >&2

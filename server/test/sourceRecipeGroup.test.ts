@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { sourcePolicyEnvelope } from "./support/customSourceFixtures.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -72,10 +72,10 @@ describe("sourceRecipeCreateFlow", () => {
   </channel></rss>`;
   const HOURLY_SCHEDULE_RULE = { frequency: "hourly", minute: 0 };
 
-  async function startFixtureServer(body: string): Promise<string> {
+  async function startFixtureServer(body: string | (() => string)): Promise<string> {
     fixtureServer = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8" });
-      res.end(body);
+      res.end(typeof body === "function" ? body() : body);
     });
     await new Promise<void>((resolve) => fixtureServer!.listen(0, "127.0.0.1", resolve));
     const address = fixtureServer.address() as AddressInfo;
@@ -214,7 +214,9 @@ describe("sourceRecipeCreateFlow", () => {
 
     it("plans, creates, dry-runs, activates, and scans a recipe source into Source", async () => {
       if (!db.available) return;
-      const endpointUrl = await startFixtureServer(RSS_FIXTURE);
+      const longGuid = randomBytes(2048).toString("hex");
+      let feed = RSS_FIXTURE.replace("guid-2", longGuid);
+      const endpointUrl = await startFixtureServer(() => feed);
       const { created, dryRun, activation } = await createDryRunActivatedRecipeSource(endpointUrl);
 
       const connectionRow = await db.pool.query<{
@@ -255,7 +257,21 @@ describe("sourceRecipeCreateFlow", () => {
       );
       expect(items.rows).toMatchObject([
         { title: "One", source_external_id: "guid-1", content_state: "excerpt_saved", metadata_json: { capture_method: "source_recipe" } },
-        { title: "Two", source_external_id: "guid-2", content_state: "excerpt_saved", metadata_json: { capture_method: "source_recipe" } },
+        { title: "Two", source_external_id: longGuid, content_state: "excerpt_saved", metadata_json: { capture_method: "source_recipe" } },
+      ]);
+
+      feed = feed.replace("<link>/two</link>", "<link>/two-updated</link>");
+      const repeat = await repo.scanChannel(IDENTITY, created.connection.source_channel_id);
+      expect(await repo.runJob(IDENTITY, repeat.id)).toMatchObject({
+        status: "succeeded", items_created: 0, items_updated: 2,
+      });
+      const rescanned = await db.pool.query(
+        "SELECT source_external_id, source_uri FROM source_items WHERE connection_id = $1 ORDER BY title",
+        [created.connection.id],
+      );
+      expect(rescanned.rows).toEqual([
+        { source_external_id: "guid-1", source_uri: new URL("/one", endpointUrl).href },
+        { source_external_id: longGuid, source_uri: new URL("/two-updated", endpointUrl).href },
       ]);
 
       const sourceRuns = await listSourceRuns(db.pool, IDENTITY, created.connection.source_channel_id, { limit: 10, offset: 0 });
@@ -600,16 +616,22 @@ describe("sourceRecipeDryRun", () => {
         output: { items_var: "items" },
       });
 
+      const excerpt = RSS_FIXTURE.padEnd(16_383, "x");
       const result = await service.dryRunRecipeVersion(IDENTITY, connectionId, {
         recipe_version_id: version.id,
-        fixture_content: RSS_FIXTURE,
+        fixture_content: excerpt + "😀",
       });
       expect(result.dry_run.status).toBe("failed");
       expect(result.recipe_version.status).toBe("test_failed");
       const fixture = (result.dry_run as { failure_fixture?: { content_sha256: string; content_excerpt: string } })
         .failure_fixture;
       expect(fixture?.content_sha256).toHaveLength(64);
-      expect(fixture?.content_excerpt).toContain("<rss");
+      expect(fixture?.content_excerpt).toBe(excerpt);
+      const stored = await db.pool.query(
+        "SELECT test_result_json->'failure_fixture'->>'content_excerpt' AS excerpt FROM source_recipe_versions WHERE id=$1",
+        [version.id],
+      );
+      expect(stored.rows).toEqual([{ excerpt }]);
     });
 
     it("rejects a dry-run against a non-draft version and a non-recipe connection", async () => {

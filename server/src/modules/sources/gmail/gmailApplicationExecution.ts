@@ -491,6 +491,7 @@ async function cardSummaries(db: Queryable, card: Card, part: GmailDigestProposa
   const { applicationUpdatesCardSummary } = await import("./gmailApplicationUpdates.js");
   const partText = applicationUpdatesCardSummary({
     mailbox_email: part.mailbox_email, effects: part.effects ?? [], include_sent: part.include_sent, binding: part.runtime_binding ?? null, change: await changesExisting(db, part), audience: part.audience ?? null,
+    recover_failed_delivery: part.recover_failed_delivery,
   });
   if (card.kind === "digest") return { part: partText, card: partText };
   const { gmailSetupSummary } = await import("./gmailSetupProposal.js");

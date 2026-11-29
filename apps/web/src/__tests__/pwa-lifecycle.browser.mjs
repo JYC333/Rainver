@@ -42,6 +42,7 @@ function api(path, signedIn) {
 // build exactly as nginx.conf's try_files does.
 async function fixture(initialDir, signedIn = false, store = null) {
   let directory = initialDir
+  let apiOnline = true
   const start = dir => { if (store) execFileSync('sh', [retainScript], { env: { ...process.env, RAINVER_WEB_ROOT: dir, RAINVER_WEB_ASSET_STORE: store, RAINVER_WEB_PREVIOUS_LINK: `${store}.link/previous` }, stdio: 'ignore' }) }
   start(directory)
   const requests = []
@@ -58,6 +59,12 @@ async function fixture(initialDir, signedIn = false, store = null) {
       return
     }
     if (path.startsWith('/api/')) {
+      // Playwright's offline emulation also needs an unreachable upstream
+      // for any fetch the service worker makes from its own target.
+      if (!apiOnline) {
+        response.destroy()
+        return
+      }
       const data = api(path, signedIn)
       const status = data !== undefined ? 200 : path === '/api/v1/me' ? 401 : 404
       responses.push({ path, status })
@@ -90,6 +97,7 @@ async function fixture(initialDir, signedIn = false, store = null) {
   await new Promise((ready, reject) => server.listen(0, '127.0.0.1', ready).once('error', reject))
   return { url: `http://127.0.0.1:${server.address().port}`, requests, responses, activated,
     signIn() { signedIn = true },
+    setApiOnline(online) { apiOnline = online },
     update(newDir) { start(newDir); directory = newDir },
     async close() { await new Promise(ready => server.close(ready)) } }
 }
@@ -113,7 +121,7 @@ async function loadControlled(page, url) {
   assert.ok(await page.evaluate(() => Boolean(navigator.serviceWorker.controller)), `Expected service-worker control for ${page.url()}`)
 }
 
-async function cacheContents(page, nameIncludes) {
+async function cacheContents(page, nameIncludes = '') {
   return page.evaluate(async name => {
     const names = (await caches.keys()).filter(key => key.includes(name))
     const keys = await Promise.all(names.map(async key => (await caches.open(key)).keys()))
@@ -170,7 +178,49 @@ test('a clean install caches the offline shell and optional features warm on fir
       return (await Promise.all(paths.map(path => cached.match(path)))).every(Boolean)
     }, optional)
     for (const path of optional) assert.ok(app.requests.includes(path), `${path} never fetched from the active build`)
-    assert.deepEqual(await cacheContents(page, 'api-cache'), [])
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
+test('an offline PWA reopens a protected deep link and recovers it on reconnect', async () => {
+  const app = await fixture(current, true)
+  const context = await browser.newContext()
+  try {
+    const installer = await context.newPage()
+    const deepLink = `${app.url}/spaces/${space.id}/projects/${project.id}/files?folder=${folder.id}&path=${file.path}`
+    await loadControlled(installer, deepLink)
+    await installer.locator('.cm-content').getByText(file.content.trim()).waitFor()
+    // Exercise a warmed installation, including the exact URL that will fail
+    // offline. Checking one named cache would miss a worker using another name.
+    assert.ok(app.responses.some(({ path, status }) => path === '/api/v1/me' && status === 200))
+    assert.deepEqual((await cacheContents(installer)).filter(path => path.startsWith('/api/')), [])
+    await installer.close()
+
+    const successfulMeReads = () => app.responses.filter(({ path, status }) => path === '/api/v1/me' && status === 200).length
+    const beforeOffline = successfulMeReads()
+    app.setApiOnline(false)
+    await context.setOffline(true)
+    const page = await context.newPage()
+    page.setDefaultTimeout(10_000)
+    const navigation = await page.goto(deepLink)
+    assert.ok(navigation?.fromServiceWorker(), 'offline navigation used the installed worker')
+    await page.locator('input[type=password]').waitFor()
+    assert.equal(new URL(page.url()).pathname, '/login')
+    assert.equal(await page.evaluate(() => navigator.onLine), false)
+    assert.equal(successfulMeReads(), beforeOffline)
+
+    let documentLoads = 0
+    page.on('load', () => { documentLoads += 1 })
+    const meRecovered = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/v1/me' && response.status() === 200)
+    app.setApiOnline(true)
+    await Promise.all([context.setOffline(false), meRecovered])
+    await page.locator('.cm-content').getByText(file.content.trim()).waitFor()
+    assert.equal(page.url(), deepLink)
+    assert.ok(successfulMeReads() > beforeOffline, 'the recovered identity came from the API')
+    assert.equal(documentLoads, 0, 'reconnect recovered the current document')
   } finally {
     await context.close()
     await app.close()
@@ -265,21 +315,24 @@ async function openPreviousBuildEditorAfterSwitch(retained) {
     await page.evaluate(path => { history.pushState(null, '', path); dispatchEvent(new PopStateEvent('popstate')) },
       `/spaces/${space.id}/projects/${project.id}/files?folder=${folder.id}&path=${file.path}`)
     const editor = page.locator('.cm-content')
-    const opened = await editor.getByText(file.content.trim()).waitFor({ timeout: 5_000 }).then(() => true, () => false)
-    if (opened) {
+    if (retained) {
+      await editor.getByText(file.content.trim()).waitFor()
       await editor.click()
       await page.keyboard.press('End')
       await page.keyboard.type(' unsaved draft')
       assert.ok((await editor.textContent()).includes('unsaved draft'))
+    } else {
+      await page.getByRole('status').filter({ hasText: /Rainver was updated after this tab opened/ }).waitFor()
+      assert.equal(await editor.count(), 0)
     }
     // A failed feature download never reloads the tab by itself.
     await new Promise(resolve => setTimeout(resolve, 1_000))
     assert.equal(await page.evaluate(() => window.pwaDraftFixture), 'still editing')
-    assert.ok(app.requests.includes(oldEditor), 'the previous build asked the origin for its own editor chunk')
+    assert.ok(app.responses.some(({ path, status }) => path === oldEditor && status === (retained ? 200 : 404)),
+      'the origin served or refused the previous editor chunk according to asset retention')
     assert.ok(!app.requests.includes(newEditor), 'the open tab never mixed in the new build')
     assert.ok(!app.activated.has(current), 'the new worker still waits for the previous tab')
     assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state), 'installed')
-    return opened
   } finally {
     await context.close()
     await app.close()
@@ -288,11 +341,11 @@ async function openPreviousBuildEditorAfterSwitch(retained) {
 }
 
 test('a tab left on the previous build opens its uncached editor after the release switch', { skip: !previous }, async () => {
-  assert.equal(await openPreviousBuildEditorAfterSwitch(true), true)
+  await openPreviousBuildEditorAfterSwitch(true)
 })
 
 test('without the retained previous build that same editor cannot load', { skip: !previous }, async () => {
-  assert.equal(await openPreviousBuildEditorAfterSwitch(false), false)
+  await openPreviousBuildEditorAfterSwitch(false)
 })
 
 // The tab's own lazy route is gone (no retained build), the panel offers the

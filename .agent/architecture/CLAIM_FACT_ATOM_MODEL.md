@@ -301,9 +301,9 @@ Implemented claim status transitions:
   original archive decision for audit, retrieval history, and source-policy
   revalidation.
 
-`superseded` should include a replacement/superseding claim relation or
-the `claim_update.superseded_by_claim_id` packet field, which the applier
-persists into claim metadata. `disputed` requires
+A transition to `superseded` requires an active superseding claim relation or
+an explicit, validated `claim_update.superseded_by_claim_id` packet field,
+which the applier persists into claim metadata. `disputed` requires
 `resolution_state=contradicted` or `needs_source`; `active` cannot use
 `resolution_state=contradicted`. These lifecycle rules are enforced by both
 proposal creation and proposal apply. The database keeps enum/check

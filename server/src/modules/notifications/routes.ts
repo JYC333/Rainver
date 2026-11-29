@@ -1,5 +1,5 @@
 /**
- * Notification/webhook egress routes.
+ * Personal notification settings and webhook egress routes.
  *
  * - GET  /api/v1/server/notifications/webhooks/policy
  * - POST /api/v1/server/notifications/webhooks/dispatch — `notification.webhook.dispatch`
@@ -12,8 +12,10 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { resolveIdentity } from "../routeUtils/common.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import { notificationWebhookPolicy } from "./service.js";
+import { registerPersonalNotificationRoutes } from "./personalRoutes.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+  registerPersonalNotificationRoutes(app, context.config);
   app.get("/api/v1/server/notifications/webhooks/policy", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;

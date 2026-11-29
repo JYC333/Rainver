@@ -198,7 +198,9 @@ export ACCEPTANCE_VENDOR_CLI_RUN_ID='<queued run>'
 The script intentionally fails when credentials or prepared records are
 missing. It executes real external work, verifies canonical logical I/O,
 validation evidence, cancellation, retry/fallback evidence, and routing
-evidence, but it does not automatically delete audit data.
+evidence. The script leaves audit data in place. It polls the Run status
+endpoint through transient `orphaned` states so recovery can finish before
+the script evaluates the Run or times out.
 
 ## Information monitoring — real-use acceptance
 

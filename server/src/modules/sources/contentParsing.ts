@@ -1,3 +1,4 @@
+import { excerptHead } from "../../text.js";
 import { markdownToReaderDocument, normalizeReaderDocument } from "@rainver/reader-document";
 
 export interface ReaderPmMark {
@@ -71,7 +72,7 @@ function htmlTitle(input: string): string | null {
 export function excerpt(input: string, maxLength = 2048): string | null {
   const value = stripHtml(input).trim();
   if (!value) return null;
-  return value.slice(0, maxLength);
+  return excerptHead(value, maxLength);
 }
 
 export function extractStructuredReaderContent(
@@ -198,13 +199,19 @@ function pickReadableHtml(html: string): string {
   candidates.push(...matchingContentHintHtml(html).map((candidate) => ({ html: candidate, kind: "content-hint" as const })));
   candidates.push(...matchingElementHtml(html, "body").map((candidate) => ({ html: candidate, kind: "body" as const })));
   if (candidates.length === 0) candidates.push({ html, kind: "document" });
-  return candidates
-    .filter((candidate, index, all) => all.findIndex((other) => other.html === candidate.html) === index)
-    .map((candidate) => ({
-      html: candidate.html,
-      score: readableScore(candidate.html, candidate.kind),
-    }))
-    .sort((a, b) => b.score - a.score)[0]?.html ?? html;
+  const seen = new Set<string>();
+  let bestHtml = html;
+  let bestScore = -Infinity;
+  for (const candidate of candidates) {
+    if (seen.has(candidate.html)) continue;
+    seen.add(candidate.html);
+    const score = readableScore(candidate.html, candidate.kind);
+    if (score > bestScore) {
+      bestHtml = candidate.html;
+      bestScore = score;
+    }
+  }
+  return bestHtml;
 }
 
 function matchingElementHtml(html: string, tag: string): string[] {

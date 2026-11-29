@@ -244,6 +244,62 @@ read gate || true
         expect(completed,JSON.stringify(messages.filter(f=>'run_id' in f&&f.run_id===id))).toMatchObject({exit_code:0});
         expect(await readFile(join(loginHome,layout.sub,layout.file),'utf8')).toBe('synthetic-login');
       }
+      const adapterRoot = join(root, 'adapter');
+      const adapterDist = join(adapterRoot, 'node_modules/@agentclientprotocol/claude-agent-acp/dist');
+      const bin = join(root, 'bin');
+      await mkdir(adapterDist, { recursive: true });
+      await mkdir(bin);
+      await writeFile(join(adapterRoot, 'package.json'), '{}');
+      await writeFile(join(adapterDist, '../package.json'), '{"type":"module"}');
+      await writeFile(join(adapterDist, 'index.js'), `
+        import { readFileSync, appendFileSync } from "node:fs";
+        import { join } from "node:path";
+        const file = join(process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json");
+        if (JSON.parse(readFileSync(file)).claudeAiOauth.accessToken !== "updated") process.exit(10);
+        try { appendFileSync(file, "bad"); process.exit(11); }
+        catch (error) { if (error.code !== "EROFS") throw error; }
+        console.log("REFRESHED_LOGIN_BOUND_READ_ONLY");
+      `);
+      await writeFile(join(bin, 'claude'), `#!/bin/sh
+set -eu
+if [ "$1" = '--version' ]; then echo '2.1.332 (Claude Code)'; exit; fi
+test "$5 $6 $7" = 'auth status --json'
+test ! -e file
+login="$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json"
+printf '%s' '{"claudeAiOauth":{"accessToken":"updated","expiresAt":${Date.now() + 28_800_000}}}' > "$login.tmp"
+mv "$login.tmp" "$login"
+`, { mode: 0o700 });
+      const credential = join(loginHome, '.claude', '.credentials.json');
+      await writeFile(credential, '{"claudeAiOauth":{"accessToken":"expired","refreshToken":"fixture","expiresAt":1}}');
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+      vi.stubEnv('RAINVER_HOST_ADAPTER_ROOT', adapterRoot);
+      try {
+        const claudeLaunch = {
+          run_id: 'claude-renew-then-mount', launch_id: 'claude-renew-then-mount', workspace_location_id: 'primary',
+          runtime_key: 'claude_code', argv: ['claude-agent-acp'],
+          provider_binding: { ...binding, profile_key: profileKey.replace('codex_cli', 'claude_code'),
+            profile_env: { CLAUDE_CONFIG_DIR: '.claude' }, files: [],
+            login_link: { home_subdir: '.claude', credential_file: '.credentials.json',
+              shared_credential_env: 'CLAUDE_SECURESTORAGE_CONFIG_DIR' } },
+          isolation: { sandbox_mode: 'read_only', egress_profile: 'default' },
+        } satisfies Parameters<typeof handleLaunch>[0];
+        await handleLaunch({
+          ...claudeLaunch, run_id: 'claude-offline', launch_id: 'claude-offline',
+          isolation: { sandbox_mode: 'read_only', egress_profile: 'none' },
+        }, send, () => {});
+        const offline = await wait(f => f.type === 'complete' && f.run_id === 'claude-offline');
+        expect(offline).toMatchObject({ exit_code: 10 });
+        expect(JSON.parse(await readFile(credential, 'utf8')).claudeAiOauth.accessToken).toBe('expired');
+
+        await handleLaunch(claudeLaunch, send, () => {});
+        const done = await wait(f => f.type === 'complete' && f.run_id === 'claude-renew-then-mount');
+        expect(done, JSON.stringify(messages.filter(f => 'run_id' in f && f.run_id === 'claude-renew-then-mount'))).toMatchObject({ exit_code: 0 });
+        expect(messages.some(f => f.type === 'output' && f.run_id === 'claude-renew-then-mount'
+          && f.chunk.includes('REFRESHED_LOGIN_BOUND_READ_ONLY'))).toBe(true);
+        expect(JSON.parse(await readFile(credential, 'utf8')).claudeAiOauth.accessToken).toBe('updated');
+      } finally {
+        vi.unstubAllEnvs();
+      }
     } finally { if(previousHome===undefined)delete process.env.HOME;else process.env.HOME=previousHome; }
     await saveConfig({server_url:`http://127.0.0.1:${address.port}`,host_id:'synthetic',token:'synthetic',trust:'strict',workspaces:{plain:repo}});
   await handleLaunch({run_id:'strict-writer',launch_id:'strict-writer',workspace_location_id:'plain',argv:['/bin/sh','-c','echo strict > file; git -c user.name=Fixture -c user.email=fixture@example.invalid add file && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -m strict'],isolation:{sandbox_mode:'read_write',egress_profile:'default'}},send,()=>{});

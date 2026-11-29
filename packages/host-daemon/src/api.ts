@@ -1,3 +1,4 @@
+import { developmentVerificationConfig } from "./developmentVerification.js";
 import {randomUUID} from 'node:crypto';
 import {DAEMON_WORKSPACE_OPERATION_SCHEMAS,type OperationOutcome,type OperationOutput} from '@rainver/protocol';
 import {sourceExecutionOffer} from "./sourceCapability.js";
@@ -146,6 +147,7 @@ async function helloInfo(
   const environment_kind = currentPlatform === "win32"
     ? "windows_native"
     : currentPlatform === "darwin" ? "macos_native" : "linux_native";
+  const verification = developmentVerificationConfig();
   return {
     platform: currentPlatform,
     arch: arch(),
@@ -165,6 +167,7 @@ async function helloInfo(
       legacy_archive_drain: 1,
       // Journaled Host commands with durable receipts (hostCommandJournal.ts).
       host_command_receipts: 1,
+      ...(verification ? { development_verification: { version: 1 as const, workspace_location_ids: verification.locations } } : {}),
       // Egress-none strict Runs with a model-only channel (modelChannel.ts); needs the namespace.
       ...(currentPlatform === "linux" && existsSync(BWRAP_PATH) ? { model_channel: 1 as const } : {}) },
     workspace_reports: await collectWorkspaceStatus(workspaces),

@@ -84,6 +84,8 @@ Source state and rereads the currently authorized list. A successful read can
 restore a Source whose management permission alone was denied. A read denied
 with 401/403/404 also clears prior state; an ordinary refresh network failure
 keeps the last readable snapshot for retry.
+A Sources list refusal invalidates pending local action results. A late success
+in the same session requests fresh data under the current access rules.
 Source management pages reset for the current user and Space, and the detail
 page also resets for its Source, so earlier reads cannot repopulate a different
 scope.
@@ -587,6 +589,8 @@ the raw item.
 
 ### Project linking and source post-processing
 
+The post-processing rule list fetches scheduler state for its rules in one query.
+
 When a source item matches an active `project_source_bindings` row for a
 project, materialization writes an active `project_source_item_links` row. The
 Projects-owned `ProjectSourceRoutingService` then creates active
@@ -1041,6 +1045,11 @@ user-state merge and no shared triage or interest-profile learning. Reading
 candidates remains in the Project all-candidates destination and canonical Library Reader;
 the Sources management page does not become another Reader.
 
+Candidate pagination appends to the current list. A feedback or monitoring
+action invalidates pages already in flight before refreshing the first page.
+If a page fails, the visible candidates remain available and Retry uses the
+same offset.
+
 Monitoring quota refusals are a pause, not a permanent Source failure: the first
 HTTP attempt and its page/candidate reservation share one Project transaction;
 retries and redirect hops reserve only requests, immediately before each physical send through outbound-guard. Reconciliation retains the segment window/offset,
@@ -1070,8 +1079,10 @@ scheduler_tasks store (`project_information_monitoring`, key Project). The exist
 Sources monitoring SchedulerRegistry task calls `monitoring/heartbeat.ts`; no additional timer,
 queue, Channel frequency or foreign Automation is enabled. Without a confirmed
 schedule there is no acquisition task with active due work. Pause updates both
-Project admission and task eligibility in one transaction; resume retains its
-original due slot. The heartbeat locks Project before task, rechecks confirmation
+Project admission and task eligibility in one transaction. Project archive uses
+the same pause. Reactivation and Source binding resume leave monitoring paused
+until it is explicitly resumed. Explicit monitoring resume retains its original
+due slot. The heartbeat locks Project before task, rechecks confirmation
 and the schedule owner, and calls the same bounded operation service as manual
 work. A blocked due slot retains its identity and a content-free reason. Its separate retry_after eligibility backs off for one minute, including unexpected per-Project failures after rollback; eligibility compares timestamps and selection orders by the effective next attempt, so blocked tasks cannot monopolize the first 25 due rows even with a slow heartbeat. Explicit pause/resume clears that backoff. If blocking spans multiple daily slots, recovery attempts the oldest retained slot (partial if its dispatch window ended), then advances the schedule from the current time; it does not replay each missed day.
 
@@ -1740,7 +1751,7 @@ lifecycle, owner-private new-mail monitors (below, "New-mail monitors"),
 reading a legacy selected thread with a mandatory owner-read audit, and the
 owner's browser UI. The manual thread search and adding selections were
 retired in V2. An Agent reads mail only through the on-demand read below
-("On-demand Agent reads", ADR 0032/0033 §6) — in any ordinary conversation of
+("On-demand Agent reads", ADR 0033 §6) — in any ordinary conversation of
 a Project (the owner's private one, a Room or the mainline), in the owner's own
 turn, after their opt-in and their one standing consent for that Project and
 mailbox, on the conversation's own runtime — and through the scheduled digest
@@ -2181,7 +2192,9 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   then can neither settle nor write its failure code or retry floor back.
 - **Schedule and push.** The Sources heartbeat (`gmail_mailbox_sync_scheduler`)
   queues one Job per due cursor (`next_poll_at` passed or a request pending;
-  never a second while one is pending/running). Next check: 15 min, or 6 h
+  never a second while one is pending, claimed or running). Already queued
+  mailboxes do not consume the bounded sweep's candidate slots. Enqueue
+  rechecks under the cursor lock to coalesce concurrent wakes. Next check: 15 min, or 6 h
   (never past the watch's expiry) while a `users.watch` is current and its
   last renewal did not fail. With `GMAIL_PUBSUB_*` configured the sync renews
   `users.watch` (fixed POST through the outbound guard, topic only) when under
@@ -2233,13 +2246,12 @@ reconnect resume), `gmailSyncContract.ts` (sync allowlist),
   logged; Job results carry status, counts and fixed codes only
   (`server/test/gmailMonitorSyncDb.test.ts` scans the tables).
 
-### On-demand Agent reads (ADR 0032, ADR 0033 §6)
+### On-demand Agent reads
 
-Decision: [ADR 0032](../decisions/0032-gmail-on-demand-agent-read.md) as
-amended by [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md)
-(§1–4, §6), on [ADR 0030](../decisions/0030-plugin-agent-data-access.md)'s
-sensitive-data path with the Project-bound exceptions below. Private digests and
-owner-sent sharing are under "Private Gmail summaries".
+See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md)
+§1–4 and §6 for the Project-bound rules on the
+[ADR 0030 sensitive-data path](../decisions/0030-plugin-agent-data-access.md).
+Private digests and owner-sent sharing are under "Private Gmail summaries".
 
 - **Opt-in.** `source.gmail.connection.set_agent_read` (owner, `public_api`,
   person → mutex → connection `FOR UPDATE`) sets
@@ -2252,9 +2264,7 @@ owner-sent sharing are under "Private Gmail summaries".
   keeps the conversation's own selected runtime — CLI, Host (built-in or
   paired), native CLI login or ModelProvider, model — and is never selected
   for the model-only channel (`runPinsSensitivePluginTool`,
-  `runPinsCoreDataTool` and `pluginDataFacts` skip Project-bound pins) —
-  except the Run of a provider-bound application-update automation, which
-  launches on it and reads mail only from such a launch (ADR 0036 §9); and
+  `runPinsCoreDataTool` and `pluginDataFacts` skip Project-bound pins); and
   (2) admit a shared audience (`pluginDataEligibility`: the owner's own
   `manual` turn, or a digest's `scheduled` Run), but only while every reader
   of the Run reads the consent's Project (`audienceWithinProject`, at call
@@ -2364,7 +2374,12 @@ owner-sent sharing are under "Private Gmail summaries".
   are refused, nothing is materialized, and `memory.remember` /
   `memory.revise` refuse outright (`hasProjectBoundRead`; Memory is recalled
   in other Projects). Session reflection still creates no Memory proposal for
-  a conversation an Agent read mail in. Mail-derived content copied out of
+  a conversation an Agent read mail in. A manual PhD Application write may
+  resume in the same conversation after the mailbox owner confirms a new
+  on-demand consent for the same mailbox connection and Project. Every read
+  still names its original grant. The write locks and checks the current grant
+  and requires every reader of the Run to still read the Project.
+  Mail-derived content copied out of
   the conversation keeps the constraint: a Room reference from it is fenced as
   `external_untrusted` and carries `source_project_id` and `sensitive_reads`
   in its provenance, and the owner's shared excerpt (C) carries the same
@@ -2568,7 +2583,7 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
 - **Setting up in conversation.** `source.gmail.application_updates.propose` (conversation allowance)
   drafts the owner-only `gmail_digest_create` card (`kind: application`, `effects`, `runtime_binding`)
   in the mailbox owner's own `manual` turn of a conversation of the Project whose readers all read it —
-  their private conversation, or a Room or the mainline (ADR 0035 §1, below: the card then names its
+  their private conversation, or a Room or the mainline (ADR 0034 §2: the card then names its
   `audience` and the automation runs in the owner's private execution conversation) — when PhD Application is enabled for them, bound to the Project and they can edit it.
   Use this tool to update an existing automation for the same Project and mailbox on its
   existing connection. The owner confirms `contact` along with the allowed effects on the
@@ -2576,16 +2591,16 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   the matching application. `source.gmail.monitor.propose` drafts standalone keyword or
   label monitors. `source.gmail.setup.propose` can combine application updates with other
   Gmail options requested together.
-  What it runs on is chosen on the card in two levels (ADR 0036, below): it never refuses on the asking
+  What it runs on is chosen on the card in two levels (ADR 0034 §3): it never refuses on the asking
   conversation's binding. A binding names the model chosen (`pinned_model`: the ModelProvider's model as its lease resolves it, or the
   value of the conversation's model option — a full id, an alias or `default` — or `default` for the runtime's own
-  default without a picker; ADR 0037). No configuration is refused for what it cannot prove; a binding frozen before
+  default without a picker, ADR 0034 §3). No configuration is refused for what it cannot prove; a binding frozen before
   cards said it launches as the conversation does (no `conversation_launch`, whatever its backend: a ModelProvider then
   isolated to its lease, or a runtime-native one whose mail was released only on proof of the answering model) is
   refused at acceptance by the card's own check (`gmail_digest_execution_unavailable`), an automation frozen on one is
   paused (`gmail_digest_launch_reconfirm_required`) until a new card is accepted, and every Run of it — queued, running
   or settling, with or without `model_channel` in its contract — is of an earlier rule (`applicationRunUnderCurrentRule`,
-  `APPLICATION_RUN_CURRENT_SQL`): never claimed, read for, recorded from or settled (ADR 0037 §6). The card shows the mailbox, the facts it may
+  `APPLICATION_RUN_CURRENT_SQL`): never claimed, read for, recorded from or settled (ADR 0034 §3). The card shows the mailbox, the facts it may
   record and the Agent and model. Acceptance (owner deciding directly) writes or changes the one
   automation of that mailbox and Project with a `core:gmail_digest` consent of purpose
   `application_update` on the already opted-in connection, ensures the sync cursor (baseline when no
@@ -2608,6 +2623,18 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   and carries no sender, subject or message content.
   Sources → Access and Gmail keeps the mailbox connection, revocation and a
   compact link back to the Project's Applications board.
+- **Recovery.** After a pre-prompt model-switch refusal, the next scheduled
+  delivery reopens the owner's retained execution session on the same confirmed
+  configuration. The failed launch never consumes a mail attempt. If repeated
+  Run failures pause the rule, a replacement card can authorize a bounded scan
+  under the same live mailbox consent. The lower bound is the latest successful
+  delivery window or the live consent start, whichever is later. The worker
+  reuses the Gmail metadata scan of up to seven days and one page, records
+  missing messages once in the same ledger, and leaves other rules' history
+  cursor intact. Applications shows recovery in progress or a partial scan.
+  Manual pauses and replacement consents resume from acceptance. The recovery
+  marker and queued ids settle under the active rule version before a new
+  delivery can take them. An unmatched receipt stays in owner-only review.
 - **Recording new mail.** The sync claims active automations with an active consent beside the
   monitors (version = accepted card and `covered_until`), records new INBOX messages and, if the
   existing application card confirmed it, SENT messages from their recorded confirmation time.
@@ -2631,19 +2658,20 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   `next_run_at` (10 minutes after the previous delivery), refuses a conversation other than the owner's
   private one (`gmail_digest_audience_not_owner`), a changed binding or a model that no longer resolves to
   the confirmed `pinned_model`, or a binding frozen without one (`gmail_digest_runtime_changed`), pauses a
-  binding confirmed before cards said it launches as the conversation does (`gmail_digest_launch_reconfirm_required`, ADR 0037),
+  binding confirmed before cards said it launches as the conversation does (`gmail_digest_launch_reconfirm_required`, ADR 0034 §3),
   refuses a confirmed model the runtime no longer offers (`gmail_digest_model_unavailable`; Claude Code leaves a
   saved model missing from the Host's possibly stale cached picker to the strict live session, which fails
   the turn if it does not apply it) as a visible retry,
   freezes at most 20 pending ids oldest first and queues the owner's private turn in that conversation
   with the confirmed session options applied strictly (`UnattendedTurn.pinnedSessionConfig`; no fallback
   to the runtime's default), workflow input `gmail_digest.kind = application` and
-  `gmail_digest.rule_version` (the accepted card in force) and `gmail_digest.pinned_model`, and only the tools of
+  `gmail_digest.rule_version` (the accepted card in force), `gmail_digest.pinned_model` and
+  `gmail_digest.conversation_launch = true`, and only the tools of
   `APPLICATION_UPDATE_RUN_TOOLS` (also after a Work Context rebind, `gmailDigestRunTools`). The read
   pages through the frozen ids like a rule digest, and is released only to a Run on the frozen runtime,
   session options and provider with nothing dropped, and only while its runtime reported no fallback
   (`applicationUpdateRunState`: the frozen configuration as a daily digest checks it, `digestRunOnConfirmedRuntime`,
-  including the launch-bound provider model; no proof of which model answered is read or awaited, ADR 0037). All of it is judged for the launch the tool request came from
+  including the launch-bound provider model; no proof of which model answered is read or awaited, ADR 0034 §3). All of it is judged for the launch the tool request came from
   (`runs/runToolRequest.ts`: each launch generates its nonce first and issues its token with it, stored on
   the token's row in the same statement, `run_tool_identities.launch_id`; the Run tool route resolves a token
   only together with that launch, never the one the attempt names when the request arrives, and a row
@@ -2662,19 +2690,19 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   the Gmail read control pool, a cancel unanswered within 2 s discards the connection instead of pooling it,
   and it commits no taint, read log, audit row or read progress once either ended); the release gate and each fact recheck it exactly; a
   provider-bound Run's lease is built only for exactly the contract's `pinned_model` and pinned to it. Once the runtime explicitly reports a fallback
-  (`model_override_json.runtime_model_fallback`, ADR 0037) the read refuses with `gmail_digest_model_fallback` and every
+  (`model_override_json.runtime_model_fallback`, ADR 0034 §4) the read refuses with `gmail_digest_model_fallback` and every
   further send, release, fact and flag is refused; settlement then posts neither the reply nor the delivery's shared
   results, fails the delivery with that code (no attempt counted, no message `done`, the failure count pausing it after
   three) and delivers one notice into the private execution conversation saying what had been handed out and cannot be
   taken back (`settleFallback`); a retried settlement of that delivery (the finalizer's retry) returns the same notice,
   unique per Run and keyed on the delivery's own code (not on the report still being readable), and changes nothing else. The report stops the round from its receipt (`runtime-adapters.md`):
   a release, fact or flag holds the Run row from its check to its commit and is rolled back at its commit boundary when
-  this process received the report meanwhile (`stopAtCommitOnModelFallback`, ADR 0037 §11); one that committed first has
+  this process received the report meanwhile (`stopAtCommitOnModelFallback`, ADR 0034 §4); one that committed first has
   handed out its result, which stays and is counted in the notice. Before
   the round is queued, a retained vendor session of the execution conversation that its last turn left on another model
   (a change to or from a configuration without a picker included) is switched in place when the conversation's rule
   allows it (`canSwitchRetainedSessionModel`) and otherwise reopened; one whose last turn reported a fallback is reopened,
-  picker or not (ADR 0037 §12). Reopening is the owner's own context reset
+  picker or not (ADR 0034 §4). Reopening is the owner's own context reset
   (`reopenRetainedSessionForChoice`: the thread locked, never while a dispatch holds it or on another person's Host,
   `resetConversationAgent` of that session), so no round fails on a held model switch; a picker alias the session
   already resolved is resumed as it is by the launch, full or not. Every read, send, fact, flag and settlement
@@ -2694,18 +2722,13 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   releases and settles nothing and is retried, and daily and rule digests still fail their page on a 404. A
   failed one counts an attempt only on each pending item actually released to a launch of the Run and gives one up at three (`failed`, `read_failed`); a launch that never started,
   or failed before it read that message, counts no attempt on it, only the automation's failure count.  A delivery ended by its rule
-  (`gmail_digest_rule_changed`, `applicationRunUnderCurrentRule`: a new card, a Run whose contract carries
-  no or another version or not the binding's chosen model, as after an upgrade, or one started for an isolated
-  launch, `model_channel` in its contract, ADR 0037) counts no attempt and no failure, and this is judged before the consent,
+  (`gmail_digest_rule_changed`, `applicationRunUnderCurrentRule`: a mismatched card or model, or a Run or binding
+  without the confirmed conversation launch mode, ADR 0034 §3) counts no attempt and no failure, and this is judged before the consent,
   so a disconnect meanwhile does not turn it into a failure; such a Run is not claimed
   (`gmailDigestRunAdmits`), the next start ends such a delivery still running (`stopDigestDelivery` keeping
   only `APPLICATION_RUN_CURRENT_SQL`) and the scheduler does not wait for it (`startDueGmailDigests` judges a
-  running delivery by that same SQL, which also excludes a Run started for an isolated launch). A Run the previous
-  release started (no `conversation_launch` in its contract; an ordinary update stops that server mid-round, no
-  maintenance drain) is first settled with that release's repair, `requeueLegacyUnisolatedReviewFlags`: review flags an
-  unisolated ModelProvider launch made go back to `pending` (ADR 0036 §11, ADR 0037 §10). A path that ends such a Run's
-  delivery before it settles — a start, a new card, a pause, an end, all through `stopDigestDelivery` — applies the
-  repair in that same transaction, since the later settlement finds the delivery failed and settles nothing (ADR 0037 §14).
+  running delivery by that same SQL). Stopping or refusing a delivery on this basis leaves recorded mail review
+  flags, facts and audit records intact.
 - **Writes.** Only `plugin.phd_application.mail_fact.apply`, through `gmailApplicationFactAdmitted` in both
   the operation host's `authorize` and the egress check: the running delivery's Run, the targeted
   Project, live consent and owner-only audience, the pinned runtime and current rule version, a frozen
@@ -2743,12 +2766,9 @@ Decision: [ADR 0034](../decisions/0034-gmail-application-updates.md). Code:
   Recorded email events use the Applications contact history. Mail bodies and subjects stay out of
   that history and shared notices. Tests: `server/test/gmailApplicationUpdatesDb.test.ts`.
 
-### Agent and model chosen on the card (ADR 0036)
+### Agent and model chosen on the card
 
-Decision: [ADR 0036](../decisions/0036-gmail-application-execution-choice.md). Code:
-`sources/gmail/gmailApplicationExecution.ts`. It amends the drafting, acceptance and private-conversation rules
-in the two sections around this one; where they say the card freezes or refuses the asking conversation's binding,
-or that a private card runs in the conversation it was asked in, this section is current.
+See [ADR 0034](../decisions/0034-gmail-application-updates.md#3-owner-chosen-execution) and `sources/gmail/gmailApplicationExecution.ts`.
 
 - **Two levels** (`applicationExecutionConfigurations`): a *configuration* is an Agent with one runtime profile; its
   *models* follow. Agents: the Project's Assistant first (so always on the first page), then the Agents on the
@@ -2756,7 +2776,7 @@ or that a private card runs in the conversation it was asked in, this section is
   owner. A configuration that cannot run it at all carries its one reason and no models — judged once for it: first
   what holds for any model (for a ModelProvider configuration the checks below, `model_unresolved` among them), then the owner's own private conversation (`host_not_owner`,
   `host_offline`, `runtime_unavailable`); inactive Agent `agent_unavailable`, no profile `no_runtime` (a configuration
-  without a profile). An available configuration's models (ADR 0037): a ModelProvider configuration's lease model, or every value
+  without a profile). An available configuration's models (ADR 0034 §3): a ModelProvider configuration's lease model, or every value
   of the conversation's model picker in its order with the runtime's own name (a full id, an alias or `default`) plus a
   model saved for it in the asking conversation, or — without a picker — the runtime's own default (`default`, no model
   option); every listed model can be chosen. Models are listed 200 at a time:
@@ -2767,15 +2787,15 @@ or that a private card runs in the conversation it was asked in, this section is
   the first 200 (one more). When the model a cursor continued after is itself gone, no place is known to follow what
   was shown, so the answer lists that configuration's models from the first again (with the saved one) and says so
   (`models_restarted: true`); the card replaces that configuration's models instead of appending, so nothing is skipped
-  (ADR 0036 §10). Nothing is collected or called for this: the picker is the Host's existing runtime options.
-- **ModelProvider configurations (ADR 0036 §9)** are checked as production checks them (`providerConfiguration`):
+  (ADR 0034 §3). Nothing is collected or called for this: the picker is the Host's existing runtime options.
+- **ModelProvider configurations (ADR 0034 §3)** are checked as production checks them (`providerConfiguration`):
   Profile admission `assertBackendModeBinding` (`provider_unsupported` when the runtime's catalog does not allow
   `model_provider` — Claude Code, Codex CLI and Gemini CLI are `cli_profile` only, so today only OpenCode qualifies —
   `model_unresolved` without an explicit model); the Provider's eligibility for the owner as conversations and routing
   judge it (`isProviderEligibleForUser`: enabled, granted to the Space, not someone's subscription, a usable key;
   `provider_unavailable`); the lease's own target, read as the lease reads the Provider (`providerLeaseTarget` in
   `runs/remoteProviderBinding.ts`, shared with `buildRemoteProviderBinding`: `provider_protocol_unsupported`,
-  `provider_endpoint_missing` for a missing Claude-/OpenAI-compatible URL, the lease's resolved model). Since ADR 0037 it
+  `provider_endpoint_missing` for a missing Claude-/OpenAI-compatible URL, the lease's resolved model). It now
   launches as the conversation launches it (no model-only channel, any Host and workspace mode the conversation can
   use); the credential-spend policy decision, the lease's own model and the resumed vendor session remain launch-time
   gates.
@@ -2829,8 +2849,8 @@ or that a private card runs in the conversation it was asked in, this section is
   drafted before the freeze — is accepted only if no automation of the mailbox and Project was live when it was
   drafted or since, so of two first cards the second never starts the rule again after the first was accepted and
   ended, while a card drafted after the end does), `gmail_digest_execution_unselected` (nothing chosen) and
-  `gmail_digest_execution_unavailable` (`applicationExecutionCheck`, with its `reason`; also a card that froze a
-  ModelProvider configuration as isolated to its lease, ADR 0037), then binds the owner's private execution conversation to the choice for
+  `gmail_digest_execution_unavailable` (`applicationExecutionCheck`, with its `reason`; also applies to cards
+  that lack the approved conversation launch mode under ADR 0034 §3), then binds the owner's private execution conversation to the choice for
   every card (private, Room or mainline) and requires the exact frozen binding. The asking conversation's later
   settings never affect the automation; its own execution conversation's do (`gmail_digest_runtime_changed`).
 - **Running** (`queueUnattendedPrivateTurn` `projectAdmission: "project_now"`): the server-started turn of an
@@ -2844,15 +2864,15 @@ or that a private card runs in the conversation it was asked in, this section is
 - **Combined card**: each part keeps its line (`card_summary`); the application part's choice redraws the whole
   card (`gmailSetupSummary`). An automation is reused while its execution conversation still binds its confirmed
   configuration, wherever it was asked, and only when its binding carries `conversation_launch`: an earlier one
-  awaiting a new card is drafted again and changed in place (ADR 0037 §13).
-- **A non-Claude configuration** (ADR 0037): any configuration the owner's conversation can run is offered and runs —
+  awaiting a new card is drafted again and changed in place (ADR 0034 §3).
+- **A non-Claude configuration** (ADR 0034 §3): any configuration the owner's conversation can run is offered and runs —
   Codex CLI on its own login with its picker's models, or an OpenCode profile bound to a ModelProvider (admitted through
   the public Provider and Profile commands) with its lease model. Its Run is an ordinary unattended private turn of the
   execution conversation, launched as that conversation launches its turns: no model-only channel is selected for it
   (`selectModelChannelLaunch` serves only ADR 0030 §4a's sensitive plugin pins), and its mail is released to the
   current launch on the frozen configuration — for a ModelProvider binding, the launch whose lease bound exactly that
   model (`model_override_json` `source: runtime_profile`); a lease for another model is refused before it exists
-  (`gmail_application_model_required`). The ADR 0036 §11–§16 vendor-session safety stays for every conversation: a
+  (`gmail_application_model_required`). The vendor session rules in [ADR 0030](../decisions/0030-plugin-agent-data-access.md#vendor-session-isolation-and-reset-fencing) apply to every conversation: a
   vendor session an isolated launch held (`vendorSessionHeldIsolated`) is never resumed with network (admission retires
   it, `prepareHostConversationDispatch`; the launch refuses one admitted otherwise, `isolated_session_resume_refused`);
   a launch with network resumes only on the record, read in one statement (`networkedResumeVerdict`: an open thread's
@@ -2862,9 +2882,9 @@ or that a private card runs in the conversation it was asked in, this section is
   parks serialized under the reset's advisory lock; isolated and networked launches keep separate CLI directories
   (`<provider>.isolated`, `<provider>.network`). Codex CLI cannot be bound to a ModelProvider
   (refused by Profile admission; a row written around admission is listed `provider_unsupported`); its native login is
-  offered like any other. Before ADR 0037 a ModelProvider automation ran isolated to its lease on the built-in strict
-  Host only (ADR 0036 §9–§11); one confirmed then waits for a new card (`gmail_digest_launch_reconfirm_required`).
-- **Explicit fallback** (ADR 0037): the runtime's own fallback notice, as its adapter catalog declares it
+  offered like any other. A card that promised an isolated ModelProvider launch requires fresh confirmation
+  (`gmail_digest_launch_reconfirm_required`).
+- **Explicit fallback** ([ADR 0034](../decisions/0034-gmail-application-updates.md#4-model-refusal-and-fallback)): the runtime's own fallback notice, as its adapter catalog declares it
   (`model.model_fallback_notice`), recorded on the Run (`runtime_model_fallback`), stops the round: later reads
   (`gmail_digest_model_fallback`), sends, releases, facts and flags are refused, and settlement (`settleFallback`) posts
   neither the reply nor the delivery's shared results, counts no attempt on the mail and delivers one notice into the
@@ -2874,8 +2894,9 @@ or that a private card runs in the conversation it was asked in, this section is
   models`, `a non-Claude configuration admitted through the public paths` — now on the conversation's own launch — and the
   `ADR 0037` cases: the conversation's picker with aliases, `default` and no picker; Codex CLI on its own login end to
   end; a model switched on a new card; an explicit fallback after mail and a fact were handed out, rounds until the
-  pause; a legacy isolated ModelProvider automation paused and re-carded; `ADR 0037 §10`–`§12` and `§7 review` (commit
-  boundary, alias and picker-less reopen through the Host adapter, previous-release settlement, combined card); through the Host adapter `ADR 0036 §11`
+  pause; a legacy isolated ModelProvider automation paused and re-carded; `ADR 0037 §11`–`§12` and `§7 review` (commit
+  boundary, alias and picker-less reopen through the Host adapter, combined card); a missing launch proof leaves
+  review flags and facts intact at settlement or scheduler stop; through the Host adapter `ADR 0036 §11`
   (an ordinary launch never resumes an isolated session) and `§13`–`§15`), `sensitiveRuntimeProfileDb.test.ts`,
   `agentHostStateResetDb.test.ts`, `pluginDataAccessDb.test.ts`, `gmailMonitorSyncDb.test.ts`, `acpModelFallback.test.ts`
   (fallback notices only from the catalog, never inferred), `remoteHostCliAdapter.test.ts` (a notice frame recorded for
@@ -2890,10 +2911,9 @@ or that a private card runs in the conversation it was asked in, this section is
   `bindAttemptLaunch` writes it for the adapter), option echoes and fallback reports. Whether a live runtime's fallback
   notice keeps the declared title is unconfirmed.
 
-### Shared Project scope (ADR 0035)
+### Shared Project scope
 
-Decision: [ADR 0035](../decisions/0035-gmail-shared-project-scope.md). One authorization per Project that the
-team can use where it works, without re-asking for what is allowed.
+See [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md) (§8–9) and [ADR 0034](../decisions/0034-gmail-application-updates.md#2-private-execution-and-shared-results).
 
 - **Application updates from a Room or the mainline** (`gmailApplicationSharedConversation.ts`). Drafting in
   the owner's turn there freezes `payload.audience` (readers now, Room or mainline; the card says later

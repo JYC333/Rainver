@@ -2,7 +2,7 @@
 export { setSpaceContext, ApiRequestError, refusalCode, refusalMetadata } from './transport'
 export type { RequestOptions } from './transport'
 export { agentAttentionApi, homeApi, meApi, spaceEgressApi } from './attention'
-export { conversationInputApi, streamTurnParts, sessionsApi } from './conversation'
+export { conversationInputApi, followTurn, isTurnStreamInterruption, readTurnReply, streamTurnParts, sessionsApi, TurnReplyRefusedError } from './conversation'
 export {
   contentAccessApi,
   focusAreasApi,

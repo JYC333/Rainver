@@ -429,6 +429,37 @@ describe('exact receipt read-backs', () => {
     }
   })
 
+  it('delivers the Room write receipt after the panel closes without requesting a read-back', async () => {
+    const controller = new AbortController()
+    const onAccepted = vi.fn()
+    const receipt = { space_id: 'source-a', room_id: 'room', session_id: 'session', status: 'queued', queued_id: 'queued-id' }
+    vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {
+      expect(init?.signal).toBeUndefined()
+      controller.abort()
+      return reply({ status: 'succeeded', data: receipt })
+    })
+    await expect(roomsApi.sendMessage('room', 'session', { content: 'Reply', routing_mode: 'direct', backends: [] }, {
+      spaceId: 'source-a', signal: controller.signal, onAccepted,
+    })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
+  it('delivers the direct chat receipt after the panel closes without following the stream', async () => {
+    const controller = new AbortController()
+    const onAccepted = vi.fn()
+    vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {
+      expect(init?.signal).toBeUndefined()
+      controller.abort()
+      return reply({ status: 'succeeded', data: { space_id: 'source-a', session_id: 'session', run_id: 'run' } })
+    })
+    await expect(agentsApi.chat('agent', { message: 'Reply' }, {
+      spaceId: 'source-a', signal: controller.signal, onAccepted,
+    })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(onAccepted).toHaveBeenCalledWith({ session_id: 'session', run_id: 'run' })
+    expect(fetch).toHaveBeenCalledOnce()
+  })
+
   it('keeps a read-back refusal distinct from the accepted Room command', async () => {
     const receipt = { id: 'message', space_id: 'source-a', room_id: 'room', session_id: 'session', status: 'sent', message_id: 'message', run_ids: [], task_group_ids: [] }
     vi.mocked(fetch)

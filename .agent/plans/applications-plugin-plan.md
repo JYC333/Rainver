@@ -49,7 +49,7 @@ Remaining (each needs its own authorization):
   one else, oversight included, reads — see
   [Generated drafts](../architecture/OFFICIAL_OPTIONAL_MODULES.md#generated-drafts).
 - Deferred by direction: templates, PDF/Word export, any send or submit,
-  automatic opportunity intake from discovery.
+  automatic creation of application records from discovered opportunities.
 - Implemented 2026-11-21, privately saved and not deployed: automatic updates of
   existing applications from new Gmail mail
   ([ADR 0034](../decisions/0034-gmail-application-updates.md); external facts only, the

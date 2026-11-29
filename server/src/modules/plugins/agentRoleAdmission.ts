@@ -3,14 +3,14 @@ import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {projectReadAccessSql, roomConversationAudienceSql} from '../access/contentAccessSql.js';
 import {lockRoomExecutionAuthority, roomAgentUseSql, runExecutionPlacement} from '../rooms/agentUsageSql.js';
+import {managedExecutionPolicyFromContract} from '../policy/managedExecutionPolicy.js';
 import {OperationRefusal} from '../systemActions/operations/errors.js';
 import {lockOperationPluginScope, operationPluginEnabled} from './operationEnablement.js';
 import {isPluginProjectBound, projectBoundManifest} from './projectBindings.js';
 
 /**
  * Execution admission of a plugin's companion Agent: one created from an
- * Agent Role a plugin contributes (`RainverPlugin.agentRoles`, Role id
- * `<plugin id>.<role key>`; catalog Role keys carry no dot). Such an Agent
+ * catalog Agent Role named `<plugin id>.<role key>`. Such an Agent
  * exists for its plugin's work in a Project, so it runs only where that work
  * is set up now, whether or not this turn calls a plugin tool:
  *
@@ -52,12 +52,17 @@ export interface PluginAgentRefusal {error_code: string; error_message: string}
 const refusal = (error_code: string, error_message: string): PluginAgentRefusal => ({error_code, error_message});
 
 export async function pluginRoleAgentRefusal(db: Queryable, config: ServerConfig | undefined, run: {
-  space_id: string; agent_id?: string | null; instructed_by_user_id?: string | null; project_id?: string | null;
-  run_group_id?: string | null; session_id?: string | null;
+  id?: string | null; space_id: string; agent_id?: string | null; instructed_by_user_id?: string | null; project_id?: string | null;
+  run_group_id?: string | null; session_id?: string | null; contract_snapshot_json?: unknown;
 }, sourceRoleId?: string | null): Promise<PluginAgentRefusal | null> {
-  if (!run.agent_id) return null;
+  const scheduledSearch = managedExecutionPolicyFromContract(run.contract_snapshot_json)?.managed_execution === 'phd_search';
+  if (!run.agent_id) return scheduledSearch
+    ? refusal('phd_search_revoked', 'The recurring search changed, was paused, or lost access.') : null;
   const roleId = sourceRoleId !== undefined ? sourceRoleId
     : (await db.query<{source_role_id: string | null}>('SELECT source_role_id FROM agents WHERE id=$1 AND space_id=$2', [run.agent_id, run.space_id])).rows[0]?.source_role_id;
+  if (scheduledSearch && roleId !== 'phd_application.assistant') {
+    return refusal('phd_search_revoked', 'The recurring search changed, was paused, or lost access.');
+  }
   const pluginId = pluginOfAgentRole(roleId);
   if (!pluginId) return null;
   const person = run.instructed_by_user_id;
@@ -75,6 +80,11 @@ export async function pluginRoleAgentRefusal(db: Queryable, config: ServerConfig
   }
   if (projectBoundManifest(config, pluginId) && !await isPluginProjectBound(db, pluginId, run.space_id, run.project_id)) {
     return refusal('plugin_agent_project_unbound', 'This assistant\'s plugin is no longer set up in this Project, so it was not run.');
+  }
+  if (pluginId === 'phd_application') {
+    const {phdSearchRunAdmission} = await import('./phdSearchSchedule.js');
+    const scheduled = await phdSearchRunAdmission(db, run);
+    if (scheduledSearch || scheduled !== null) return scheduled ? null : refusal('phd_search_revoked', 'The recurring search changed, was paused, or lost access.');
   }
   const placement = await runExecutionPlacement(db, run.space_id, run);
   const room = placement.room_id ? await db.query(
@@ -98,22 +108,23 @@ export async function assertPluginRoleAgentAdmitted(db: Queryable, config: Serve
 }
 
 interface CompanionRun {
-  space_id: string; agent_id: string; plugin_id: string; source_role_id: string; instructed_by_user_id: string | null;
-  project_id: string | null; run_group_id: string | null; session_id: string | null;
+  id: string; space_id: string; agent_id: string; plugin_id: string; source_role_id: string | null; instructed_by_user_id: string | null;
+  project_id: string | null; run_group_id: string | null; session_id: string | null; contract_snapshot_json: unknown;
 }
 
 /** The acting Run of a plugin companion Agent, or null for a person, another Agent or no Run. */
 async function companionRun(db: Queryable, actor: OperationActor): Promise<CompanionRun | null> {
   if (actor.principal.kind !== 'agent' || !actor.run_id || !actor.agent_id) return null;
-  const row = (await db.query<{instructed_by_user_id: string | null; project_id: string | null; run_group_id: string | null; session_id: string | null; source_role_id: string | null}>(
-    `SELECT r.instructed_by_user_id, r.project_id, r.run_group_id, r.session_id, a.source_role_id
+  const row = (await db.query<{instructed_by_user_id: string | null; project_id: string | null; run_group_id: string | null; session_id: string | null; source_role_id: string | null; contract_snapshot_json: unknown}>(
+    `SELECT r.instructed_by_user_id, r.project_id, r.run_group_id, r.session_id, a.source_role_id, r.contract_snapshot_json
        FROM runs r JOIN agents a ON a.id = r.agent_id AND a.space_id = r.space_id
       WHERE r.id = $1 AND r.space_id = $2 AND r.agent_id = $3`,
     [actor.run_id, actor.space_id, actor.agent_id],
   )).rows[0];
-  const pluginId = pluginOfAgentRole(row?.source_role_id);
+  const scheduledSearch = managedExecutionPolicyFromContract(row?.contract_snapshot_json)?.managed_execution === 'phd_search';
+  const pluginId = scheduledSearch ? 'phd_application' : pluginOfAgentRole(row?.source_role_id);
   if (!row || !pluginId) return null;
-  return {...row, space_id: actor.space_id, agent_id: actor.agent_id, plugin_id: pluginId, source_role_id: row.source_role_id!,
+  return {...row, id: actor.run_id, space_id: actor.space_id, agent_id: actor.agent_id, plugin_id: pluginId, source_role_id: row.source_role_id,
     instructed_by_user_id: row.instructed_by_user_id ?? actor.on_behalf_of_user_id ?? null};
 }
 

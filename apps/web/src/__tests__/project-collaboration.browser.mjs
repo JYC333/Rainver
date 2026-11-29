@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { phdPluginId, phdFrontendEntries } from './phd-plugin-fixture.mjs'
 import { work as attentionWork, page as attentionPage } from '../modules/agent_work/fixtures.test-support.ts'
 
 // The built app's Project Agents and Rooms entries, with synthetic APIs only.
@@ -892,5 +893,305 @@ for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 1
         }
       }
     } finally { await page.close() }
+  })
+}
+
+for (const [locale, theme, width] of [['en', 'dark', 1280], ['zh-CN', 'light', 390], ['en', 'light', 1280], ['zh-CN', 'dark', 390]]) {
+  test(`PhD Project layout and assistant entry (${locale}, ${theme}, ${width})`, async () => {
+    const en = locale === 'en'
+    const mobile = width < 1024
+    const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: 'block', isMobile: mobile, hasTouch: mobile })
+    page.setDefaultTimeout(12000)
+    try {
+      await page.addInitScript(([nextLocale, nextTheme, projectId]) => {
+        localStorage.setItem('rainver:locale', nextLocale)
+        localStorage.setItem('rainver:theme', nextTheme)
+        localStorage.setItem(`project.sidecar.${projectId}.open`, 'false')
+      }, [locale, theme, project.id])
+      await mockApi(page)
+      let enabled = true
+      let bound = true
+      let catalogFails = true
+      const phd = { ...project, name: en ? 'Doctoral applications' : '博士申请项目', overview_template: phdPluginId, updated_at: now }
+      const folder = { id: 'fixture-folder', name: 'Application workspace', kind: 'directory', status: 'active', is_primary: true }
+      const application = {
+        id: 'history-application', track: 'phd', institution: 'Fixture University', program: 'Systems PhD',
+        department: null, intake: null, submission: null, status: 'interview', result_note: null, source: null,
+        archived: false, revision: 2, updated_at: now, next_deadline: null, deadlines: 0, materials: {done: 0, total: 0},
+        funding_ids: [], applies_to: [], owned_by_caller: true,
+      }
+      const applicationChange = {
+        id: 'history-status', application_id: application.id, track: application.track, institution: application.institution,
+        program: application.program, occurred_at: now, actor_kind: 'user', actor_id: 'fixture-writer', source: 'user',
+        operation: 'application.update_status', changes: [{area: 'application', field: 'status', before: 'ready', after: 'interview'}],
+      }
+      const draftId = 'fixture-draft'
+      const intentId = 'fixture-save'
+      let uploaded = false
+      const originalBytes = Buffer.from('%PDF-1.4\n%%EOF\n')
+      const existingOriginal = { id: 'original-docx', title: 'Existing reference.docx', exportable: true }
+      const newOriginal = { id: 'original-pdf', title: '申请简历.pdf', exportable: true }
+      let originalUploaded = false
+      const draftBody = 'Uploaded through Materials\n'
+      const fileBody = path => ({ path, content: path === 'uploaded.txt' ? draftBody : 'Existing application file\n', size: 29, line_count: 1, encoding: 'utf8', writable: true })
+      const revision = {
+        id: 'file-revision', path: 'uploaded.txt', project_folder_id: folder.id,
+        workspace_location_id: 'fixture-location', before_exists: false, after_exists: true,
+        status: 'available', created_at: now, expires_at: '2099-12-31T00:00:00Z',
+      }
+      const role = { id: 'phd-role', source_plugin_id: phdPluginId, name: 'PhD Assistant', current_version_id: 'role-version' }
+      const reviewer = { id: 'agent-reviewer', name: 'Critical Reviewer', status: 'active', source_role_id: role.id, source_role_version_id: role.current_version_id }
+      await page.route('**/api/v1/**', route => {
+        const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+        const ok = json => route.fulfill({ json })
+        const result = data => ok({ status: 'succeeded', data })
+        switch (path) {
+          case '/plugins/effective': return ok({ plugins: { [phdPluginId]: { enabled, visible: enabled } } })
+          case '/plugins': return catalogFails ? route.fulfill({ status: 503, json: {} }) : ok({ items: [{
+            descriptor: { id: phdPluginId, version: '1.0.0', frontend_entries: phdFrontendEntries },
+            effective: { enabled },
+          }] })
+          case '/queries/official_plugin.project_binding.list': return result({ project_id: phd.id, can_manage: true, items: [{
+            plugin_id: phdPluginId, status: bound ? 'bound' : 'unbound', effective: enabled && bound, plugin_enabled: enabled,
+          }] })
+          case `/projects/${phd.id}`: return ok(phd)
+          case `/projects/${phd.id}/board`: return ok({ cards: [{ id: 'phd-task', title: en ? 'Draft research statement' : '准备研究陈述', due_at: null, status: 'todo', responsible: { kind: 'user' } }] })
+          case `/projects/${phd.id}/folders`: return ok(pageOf([folder]))
+          case '/artifacts': {
+            const query = new URL(route.request().url()).searchParams
+            assert.equal(query.get('project_id'), phd.id)
+            assert.equal(query.get('documents_only'), 'true')
+            return ok(pageOf(originalUploaded ? [newOriginal, existingOriginal] : [existingOriginal]))
+          }
+          case `/projects/${phd.id}/artifacts/documents`:
+            assert.equal(route.request().method(), 'POST')
+            assert.ok(route.request().headers()['idempotency-key'])
+            assert.ok(route.request().postDataBuffer().includes(originalBytes))
+            originalUploaded = true
+            return result({ artifact_id: newOriginal.id })
+          case '/artifacts/original-pdf/export':
+            assert.equal(new URL(route.request().url()).searchParams.get('project_id'), phd.id)
+            return route.fulfill({ contentType: 'application/pdf', body: originalBytes, headers: {
+              'content-disposition': `attachment; filename="original.pdf"; filename*=UTF-8''${encodeURIComponent(newOriginal.title)}`,
+            } })
+          case '/artifacts/original-docx/export':
+            assert.equal(new URL(route.request().url()).searchParams.get('project_id'), phd.id)
+            return route.fulfill({ body: 'fixture-original', headers: { 'content-disposition': 'attachment; filename="Existing reference.docx"' } })
+          case '/notes/collections': return ok([])
+          case '/knowledge/notes': return ok(pageOf([{ id: 'existing-note', title: 'Unlinked note', version: 3 }]))
+          case `/projects/${phd.id}/folders/${folder.id}/tree`: return ok({
+            name: '.', path: '.', type: 'dir', children: [
+              { name: 'existing.txt', path: 'existing.txt', type: 'file' },
+              ...(uploaded ? [{ name: 'uploaded.txt', path: 'uploaded.txt', type: 'file' }] : []),
+            ],
+          })
+          case `/projects/${phd.id}/folders/${folder.id}/file`: return ok(fileBody(new URL(route.request().url()).searchParams.get('path')))
+          case `/projects/${phd.id}/folders/${folder.id}/file/revisions`: return ok(uploaded ? [revision] : [])
+          case `/projects/${phd.id}/folders/${folder.id}/file/revisions/${revision.id}/preview`: return ok({ revision, content: null })
+          case `/projects/${phd.id}/folders/${folder.id}/locations`: return ok([])
+          case `/projects/${phd.id}/folders/${folder.id}/git/status`: return ok({ files: [] })
+          case `/projects/${phd.id}/folders/${folder.id}/file/draft`: return ok(null)
+          case `/projects/${phd.id}/folders/${folder.id}/file/drafts/${draftId}`: return ok({ id: draftId, version: 1 })
+          case '/actions/project.folder.draft.upsert': {
+            const input = route.request().postDataJSON()
+            assert.equal(input.project_id, phd.id)
+            assert.equal(input.folder_id, folder.id)
+            assert.equal(input.target_kind, 'new')
+            assert.equal(input.relative_path, 'uploaded.txt')
+            assert.equal(input.base_exists, false)
+            assert.equal(input.expected_version, null)
+            assert.equal(input.content, draftBody)
+            return result({ id: draftId, version: 1, space_id: space.id, project_id: phd.id, folder_id: folder.id })
+          }
+          case '/actions/project.folder.draft.save': {
+            const input = route.request().postDataJSON()
+            assert.equal(input.draft_id, draftId)
+            assert.equal(input.draft_version, 1)
+            uploaded = true
+            return result({ id: intentId, space_id: space.id, project_id: phd.id, folder_id: folder.id })
+          }
+          case `/projects/${phd.id}/folder-io/${intentId}`: return ok({
+            status: 'succeeded',
+            result: { kind: 'save_draft', path: 'uploaded.txt', workspace_location_id: 'fixture-location', revision, draft_deleted: true },
+          })
+          case `/projects/${phd.id}/updates`: return ok(pageOf([]))
+          case `/projects/${phd.id}/updates/stream`: return route.fulfill({ contentType: 'text/event-stream', body: '' })
+          case `/projects/${phd.id}/public-summary/editor`: return ok({ project_id: phd.id, draft: null, published: null, can_publish: true })
+          case '/focus-areas': return ok([])
+          case '/sources/gmail/digests': return ok({ digests: [{
+            id: 'application-digest', kind: 'application', project_id: phd.id, project_name: phd.name,
+            status: 'active', covered_until: now, agent_id: reviewer.id, session_id: conversation.id,
+          }] })
+          case `/runtime-context/room-conversations/${conversation.id}/retrieval`: return ok({ enabled: false, preferred_domains: [] })
+          case '/agent-roles': return ok([role])
+          case '/agents': return ok([reviewer])
+          case '/queries/plugin.phd_application.application.summary': return result({
+            total: 0, open: 0, by_status: {}, materials: { done: 0, total: 0 }, funding: { total: 0, open: 0 }, upcoming: [], recent_changes: [applicationChange],
+          })
+          case '/queries/plugin.phd_application.application.get':
+            return result({application: {...application, notes: null, created_at: now}, deadlines: [], materials: [], funding: [], applies_to: [], history: [applicationChange]})
+          case '/queries/plugin.phd_application.contact.list': return result({items: []})
+          case '/queries/plugin.phd_application.application.list':
+          case '/queries/plugin.phd_application.opportunity.list':
+          case '/queries/plugin.phd_application.opportunity_search.list': return result({ items: [] })
+          default: return route.fallback()
+        }
+      })
+      await page.goto(baseUrl + base)
+      const navigation = page.locator('[data-project-navigation]')
+      const toggle = navigation.getByRole('button', { name: en ? /Project navigation/ : /项目导航/ })
+      const nav = navigation.locator('nav')
+      const content = page.locator('[data-project-area-content]')
+      const overview = en ? 'Overview' : '概览'
+      const applications = en ? 'Applications' : '申请'
+      const shortcut = content.getByRole('button', { name: en ? 'Find opportunities with the assistant' : '请助手查找机会' })
+      const pulse = content.getByRole('link', { name: 'All updates', exact: true })
+      await pulse.waitFor()
+      await page.screenshot({ path: `${shots}/phd-fallback-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      catalogFails = false
+      await content.getByRole('button', { name: en ? 'Retry' : '重试', exact: true }).click()
+      await shortcut.waitFor()
+      const setup = content.getByTestId('plugin-agent-setup')
+      await setup.waitFor()
+      const nextUp = content.getByRole('heading', { name: en ? 'Next up' : '接下来', exact: true })
+      const nextUpHandle = await nextUp.elementHandle()
+      assert.ok(await setup.evaluate((card, heading) => Boolean(heading && card.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING), nextUpHandle))
+      await pulse.waitFor({ state: 'detached' })
+      await content.getByRole('link', { name: en ? 'Draft research statement' : '准备研究陈述' }).waitFor()
+      await page.getByText('Unavailable in collaboration fixture', { exact: true }).waitFor({ state: 'hidden' })
+      await content.getByRole('heading', { name: en ? 'Recent application changes' : '最近申请变更' }).waitFor()
+      await page.screenshot({ path: `${shots}/phd-overview-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await content.getByRole('link', { name: 'Fixture University · Systems PhD' }).click()
+      const historySection = content.getByRole('region', {name: en ? 'Application history' : '申请历史'})
+      const selectedChange = historySection.locator('[aria-current="true"]')
+      await selectedChange.waitFor()
+      assert.equal(await selectedChange.getByText('fixture-writer').count(), 0)
+      assert.equal(new URL(page.url()).searchParams.get('history'), applicationChange.id)
+      await page.screenshot({ path: `${shots}/phd-history-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await page.goBack()
+      await shortcut.waitFor()
+      if (mobile) await toggle.click()
+      assert.deepEqual(await nav.getByRole('link').allTextContents(), en
+        ? [overview, 'Opportunities', applications, 'Supervisors', 'Materials', 'Tasks', 'Agents', 'Rooms', 'Updates']
+        : [overview, '机会', applications, '导师', '材料', '任务', 'Agent', 'Room', '动态'])
+      await page.screenshot({ path: `${shots}/phd-navigation-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await nav.getByRole('link', { name: en ? 'Updates' : '动态', exact: true }).click()
+      await content.getByRole('heading', { name: 'Updates', exact: true }).waitFor()
+      if (mobile) await toggle.click()
+      const applicationsLink = nav.getByRole('link', { name: applications, exact: true })
+      if (mobile) await applicationsLink.tap()
+      else await applicationsLink.press('Enter')
+      await content.getByText(en ? 'No applications yet.' : '还没有申请。', { exact: true }).waitFor()
+      await content.locator('#gmail-application-updates').waitFor()
+      assert.match(page.url(), /\/plugins\/phd_application\/board$/)
+      await page.screenshot({ path: `${shots}/phd-applications-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      if (mobile) await toggle.click()
+      const materialsLink = nav.getByRole('link', { name: en ? 'Materials' : '材料', exact: true })
+      if (mobile) await materialsLink.tap()
+      else await materialsLink.press('Enter')
+      await content.getByText('Unlinked note', { exact: false }).waitFor()
+      assert.equal(await content.locator('#gmail-application-updates').count(), 0)
+      await page.screenshot({ path: `${shots}/phd-material-notes-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      const filesTab = content.getByRole('tab', { name: en ? 'Files' : '文件', exact: true })
+      await filesTab.click()
+      await content.getByText('existing.txt', { exact: true }).waitFor()
+      const originalsTab = content.getByRole('tab', { name: en ? 'PDF & Word' : 'PDF 与 Word', exact: true })
+      await originalsTab.click()
+      const downloadLabel = title => en ? `Download original: ${title}` : `下载原件：${title}`
+      const existingDownload = content.getByRole('button', { name: downloadLabel(existingOriginal.title), exact: true })
+      const [docx] = await Promise.all([page.waitForEvent('download'), existingDownload.click()])
+      assert.equal(docx.suggestedFilename(), existingOriginal.title)
+      assert.equal(readFileSync(await docx.path(), 'utf8'), 'fixture-original')
+      const originalUpload = content.getByRole('button', { name: en ? 'Upload document' : '上传文档', exact: true })
+      await content.getByLabel(en ? 'Local file' : '本地文件', { exact: true })
+        .setInputFiles({ name: newOriginal.title, mimeType: 'application/pdf', buffer: originalBytes })
+      await originalUpload.click()
+      const newDownload = content.getByRole('button', { name: downloadLabel(newOriginal.title), exact: true })
+      const [pdf] = await Promise.all([page.waitForEvent('download'), newDownload.click()])
+      assert.equal(pdf.suggestedFilename(), newOriginal.title)
+      assert.deepEqual(readFileSync(await pdf.path()), originalBytes)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), 'no overflow in the original file list')
+      await page.screenshot({ path: `${shots}/phd-material-originals-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await filesTab.click()
+      await content.getByText('existing.txt', { exact: true }).waitFor()
+      const manage = content.getByRole('link', { name: en ? 'Manage workspace folders' : '管理工作区文件夹' })
+      assert.equal(await manage.getAttribute('href'), base + '/files')
+      const upload = content.getByRole('button', { name: en ? 'Upload file' : '上传文件', exact: true })
+      const input = content.getByLabel(en ? 'Local file' : '本地文件', { exact: true })
+      await input.setInputFiles({ name: 'unsupported.pdf', mimeType: 'application/pdf', buffer: Buffer.from([0, 255, 0]) })
+      await upload.click()
+      await content.getByRole('alert').filter({ hasText: en ? /UTF-8/ : /请选择/ }).waitFor()
+      assert.equal(uploaded, false)
+      await input.setInputFiles({ name: 'uploaded.txt', mimeType: 'text/plain', buffer: Buffer.from(draftBody) })
+      await upload.click()
+      const uploadedLink = content.getByRole('link', { name: 'uploaded.txt', exact: true })
+      await uploadedLink.waitFor()
+      assert.equal(uploaded, true)
+      await page.screenshot({ path: `${shots}/phd-material-files-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await uploadedLink.click()
+      await page.waitForURL(url => url.pathname === base + '/files' && url.searchParams.get('path') === 'uploaded.txt')
+      await content.getByText(draftBody.trim(), { exact: true }).first().waitFor()
+      await content.getByRole('button', { name: /^(History|历史|版本历史)$/ }).click()
+      const history = content.getByRole('dialog', { name: 'File history' })
+      await history.getByRole('button', { name: /file creation/ }).click()
+      await history.getByText('(file did not exist before this revision)', { exact: true }).waitFor()
+      await history.getByRole('button', { name: 'Close', exact: true }).click()
+
+      await page.screenshot({ path: `${shots}/phd-material-file-destination-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      phd.current_user_can_write = false
+      await page.goto(baseUrl + base + '/plugins/phd_application/materials?view=files')
+      await content.getByText('uploaded.txt', { exact: true }).waitFor()
+      assert.equal(await upload.count(), 0)
+      await originalsTab.click()
+      await newDownload.waitFor()
+      assert.equal(await originalUpload.count(), 0)
+      phd.current_user_can_write = true
+
+      if (mobile) await toggle.click()
+      await nav.getByRole('link', { name: overview, exact: true }).click()
+      await shortcut.click()
+      const sidecar = page.getByTestId('project-chat-sidecar')
+      await sidecar.getByText(en ? 'New messages go to Critical Reviewer' : '新消息将发给 Critical Reviewer', { exact: true }).waitFor()
+      await page.screenshot({ path: `${shots}/phd-chat-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+
+      // Vite gives the plugin's view its own chunk. Block the same URL in a fresh document.
+      const pluginChunk = await page.evaluate(() => performance.getEntriesByType('resource')
+        .find(resource => /\/assets\/operationViews-[^/]+\.js$/.test(resource.name))?.name)
+      assert.ok(pluginChunk, 'the PhD view loads from its own chunk')
+      const failChunk = route => route.abort('failed')
+      await page.route(pluginChunk, failChunk)
+      await page.evaluate(projectId => localStorage.setItem(`project.sidecar.${projectId}.open`, 'false'), phd.id)
+      await page.goto(baseUrl + base)
+      await pulse.waitFor()
+      const reload = content.getByRole('button', { name: en ? 'Reload this tab' : '重新加载此标签页' })
+      await reload.waitFor()
+      await page.screenshot({ path: `${shots}/phd-chunk-failure-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+      await page.unroute(pluginChunk, failChunk)
+      await reload.click()
+      await shortcut.waitFor()
+      await pulse.waitFor({ state: 'detached' })
+      if (mobile) await toggle.click()
+      for (const change of ['disable', 'unbind']) {
+        if (change === 'disable') enabled = false
+        else bound = false
+        await page.evaluate(([kind, projectId]) => window.dispatchEvent(kind === 'disable'
+          ? new CustomEvent('rainver:plugin-state-changed')
+          : new CustomEvent('rainver:project-plugin-bindings-changed', { detail: { projectId } })), [change, phd.id])
+        await nav.getByRole('link', { name: en ? 'Board' : '看板', exact: true }).waitFor()
+        await shortcut.waitFor({ state: 'detached' })
+        await pulse.waitFor()
+        await page.screenshot({ path: `${shots}/phd-${change}-${locale}-${theme}-${width}.png`, animations: 'disabled' })
+        if (change === 'disable') {
+          enabled = true
+          await page.evaluate(() => window.dispatchEvent(new CustomEvent('rainver:plugin-state-changed')))
+          await shortcut.waitFor()
+        }
+      }
+      // A saved link still mounts the existing route after the navigation changes.
+      await page.goto(`${baseUrl}${base}/plugins/${phdPluginId}/board`)
+      await content.getByRole('status').filter({ hasText: en ? /disabled/ : /停用|禁用|权限/ }).waitFor()
+    } finally {
+      await page.close()
+    }
   })
 }

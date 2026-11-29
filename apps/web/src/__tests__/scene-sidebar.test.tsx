@@ -7,6 +7,7 @@ import i18n from '../i18n'
 
 const agents = SCENES.find(s => s.id === 'agents') as RouteScene
 const inbox = SCENES.find(s => s.id === 'inbox') as FilterScene
+const library = SCENES.find(s => s.id === 'library') as RouteScene
 const routerFuture = { v7_relativeSplatPath: true, v7_startTransition: true } as const
 
 function NavigableAgents({ mobile }: { mobile: boolean }) {
@@ -20,6 +21,20 @@ function NavigableAgents({ mobile }: { mobile: boolean }) {
 }
 
 describe('SceneSidebar changes by scene', () => {
+  it.each([
+    ['/library/reading?view=read&extra=1', ['Read']],
+    ['/library/reading?view=all', ['All material']],
+    ['/library/items/pdfs', ['PDFs']],
+    ['/library/items/pdfs/example', ['PDFs']],
+    ['/library/readingX', []],
+  ] as const)('marks only the longest matching Library link for %s', (path, active) => {
+    render(<MemoryRouter initialEntries={[`/spaces/personal-1${path}`]} future={routerFuture}>
+      <SceneSidebar scene={library} onCollapse={() => {}} spaceId="personal-1" />
+    </MemoryRouter>)
+    expect(screen.getAllByRole('link').filter(link => link.getAttribute('aria-current') === 'page')
+      .map(link => link.textContent?.trim())).toEqual(active)
+  })
+
   it.each([false, true])('offers the Chinese Skill library link and keeps navigation after clicking (mobile=%s)', async mobile => {
     await i18n.changeLanguage('zh-CN')
     try {

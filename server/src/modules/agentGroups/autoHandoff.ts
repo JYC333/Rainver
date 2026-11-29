@@ -143,8 +143,15 @@ export async function enqueueDelegatedAutomaticHandoff(
   const host = objectValue(override.host_thread);
   const plan = objectValue(host.automatic_handoff);
   const backend = objectValue(override.conversation_backend);
-  const target = Array.isArray(override.acp_session_config)
-    ? override.acp_session_config.map(objectValue).find(option => option.category === "model")?.value : null;
+  let target: unknown;
+  if (Array.isArray(override.acp_session_config)) {
+    for (const entry of override.acp_session_config) {
+      const option = objectValue(entry);
+      if (option.category !== "model") continue;
+      target = option.value;
+      break;
+    }
+  }
   const actor = original.instructed_by_user_id ?? original.owner_user_id;
   if (!actor || typeof target !== "string" || typeof plan.source_run_id !== "string"
     || typeof backend.runtime_profile_id !== "string") return false;

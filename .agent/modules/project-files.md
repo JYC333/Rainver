@@ -34,6 +34,12 @@ filesystem directly.
   using the Folder override, the Space default, then 7 days or 20 entries.
 - Files & Code backend read APIs (tree, file content, git status, git diff)
 - Files & Code draft/save/revision APIs (the only human write path is Save to Folder)
+- The PhD Materials Files tab browses the same authorized trees and routes
+  selection to Files & Code. Its UTF-8 text upload stages a new-file draft and
+  calls Save to Folder with that draft's exact version. The neighbouring
+  PDF & Word tab stores and opens [Artifact originals](../architecture/ARTIFACTS.md#project-document-originals).
+  Folder and Agent
+  workspace management remain available in Files & Code.
 - File tabs with individual close controls, CodeMirror editor lifecycle, draft autosave controller, and contextual history/restore UI
 - Project Folder CRUD (create via managed dir / clone / connect existing, update, archive,
   unregister, scan)
@@ -327,6 +333,11 @@ GET/POST/PATCH /api/v1/projects/{projectId}/folders/{folderId}/execution-config
 - Secret-like diff values are redacted. Diffs touching secret-like paths are denied;
   a whole-Folder diff is denied when any file it shows would be refused by PathPolicy
   as a single-file read.
+- The file editor ignores late revision previews and errors after the user
+  closes History or switches files or Folders. Draft and revision state remain
+  with the displayed file if opening the next file fails.
+  For cached files, transient Host errors still allow the saved draft and
+  revision list to load.
 - A file revision preview returns the file's former body, so it is a `file` read of
   the Location the revision came from: `project_folder.read` policy and audit, and
   for a paired Host only that Host's owner.
@@ -545,7 +556,8 @@ a reported failure are facts the Agent already read, so its answer stands.
 - `publish` supplies `verification={commit,checks:[{command,summary}],note}`.
   These are Agent-reported checks, explicitly labeled `agent_attested.v1`.
   Empty checks require an honest note; no Folder command configuration is needed.
-- `workspace.change.get` returns current revision/progress. It and each visible
+- `workspace.change.get` returns current revision/progress and the separate
+  `integration_revision` for `workspace.integration.retry`. It and each visible
   `workspace.change.list` item also return per-action `actions` with availability,
   blocker, safe recovery guidance and input requirements for completion actions,
   retry and abandon. These are advisory server-admission checks, not grants or
@@ -557,9 +569,11 @@ a reported failure are facts the Agent already read, so its answer stands.
   Ungranted operations are omitted. `can_retry`/`closable` remain compatibility hints.
   Visible native-state refusals give a safe reason and a current-state read;
   hidden objects keep uniform 404 without revealing their existence. Only merged/no_changes
-  completes publication. A moving target returns to this same Agent. Publication
-  verifies tree equality, Git integrity, current authority and the short target
-  lease/CAS; it cannot silently include files changed after the checks.
+  completes publication. `waiting_for_target` means the checked publication was
+  queued to retry when the checkout is free after the Run succeeds. A moved
+  target during that wait blocks the publication and preserves the checked
+  source. Publication verifies tree equality, Git integrity, current authority
+  and the short target lease/CAS.
 
 Core admission persists intent and a Job in one transaction; its afterCommit
 hook only kicks that same recoverable work outside the transaction. Replay uses
@@ -697,11 +711,17 @@ The shared batch reader (`readVisibleWorkspaceChanges` in
 query and returns `{entries,next_cursor}` with a keyset cursor (limit 1–100), so
 hidden rows never use up a page. Conversation pending work
 (`GET /api/v1/sessions/:sessionId/workspace-changes?cursor&limit`), the
-workspace detail, the Project attention list and both integration- and
+workspace detail and both integration- and
 closure-recovery hints all read through it. Recovery hints put their candidate
 scope in that query and page through the visible rows until they have at most
 five (integration hints newest first), so hidden batches never use up the cap,
 and a Run's bound batches are read completely.
+Project attention, also read during Room sends, uses the same Host, Run-body and
+contributor predicates. It narrows to blocked batches and cleanup workspaces
+first, evaluates visibility once per candidate, and then selects each cleanup
+workspace's latest visible batch. Blocked integration and cleanup alerts that
+anchor to the same batch occupy one entry in the result. Alert summaries name
+the folder, device, source Conversation when titled, and workspace generation.
 Private worktrees are not registered as Project Folders or browsed here; a
 reclaimed workspace says its result is in the Project Folder. Denied, failed,
 empty and offline-Host states are shown distinctly.
@@ -1068,6 +1088,14 @@ it never submits another merge. Unfinished lists include incomplete landing
 lifecycles and an exact outstanding discard intent. Operation idempotency keys
 replay one admission; a different stale request must reread the revision.
 
+A generation-wide cleanup block anchors to one visible record before pagination.
+The conversation shows a cleanup-only alert without adding the historical record
+to its unfinished-change count. Per-batch integration and checkpoint failures
+remain visible under their own records.
+
+Reuse / Dependency Check: extend the existing visible change reader, workspace
+cleanup inventory, controlled integration retry and Host publication receipts.
+
 List/get and admission share a batched read-only discard assessment. It reports
 an already reclaimed generation, missing/moved source or generation, safety block,
 Host reclaim level below 5, unreplaceable cleanup and missing publication landing
@@ -1171,7 +1199,10 @@ is recorded. Unacknowledged absence, quarantine, incomplete cleanup, open child
 batches and live Runs continue to block. This never supplies adoption proof.
 
 
-Cleanup attention distinguishes preserved directories from failed cleanup Jobs.
+Cleanup attention distinguishes preserved directories from failed cleanup Jobs. A confirmed
+branch-tip mismatch on physical source cleanup renews the request only for the
+same materialization and slot use. The fresh Job inspects the branch again and
+retains it; existing discard and release proof gates still apply.
 Run/conversation projections expose `cleanup_retryable` from blocked resources or
 a retryable reconciliation error, not from the overall blocked label. A preserved
 whole directory with no failed Job has a path-free quarantine diagnostic and no

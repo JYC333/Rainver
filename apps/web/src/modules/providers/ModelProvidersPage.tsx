@@ -36,6 +36,7 @@ export default function ModelProvidersPage() {
   // Space owner to the read-only branch on a transient failure. The control
   // they own would disappear.
   const [spaceRolesUnknown, setSpaceRolesUnknown] = useState(false)
+  const [newProviderId, setNewProviderId] = useState<string | null>(null)
   const [addingMode, setAddingMode] = useState<AddProviderMode | null>(null)
   const loadRequestId = useRef(0)
   const headingId = useId()
@@ -53,6 +54,7 @@ export default function ModelProvidersPage() {
   async function loadAll(requestId: number) {
     setLoading(true)
     setConfigs([])
+    setNewProviderId(null)
     setSpaces([])
     setPresets([])
     setVendors([])
@@ -222,7 +224,7 @@ export default function ModelProvidersPage() {
       ) : (
         <div className="space-y-4">
           <AddProviderForm
-            onAdded={addProvider}
+            onAdded={provider => { setNewProviderId(provider.id); addProvider(provider) }}
             canCreate={Boolean(activeSpaceId && vendors.length)}
             mode={addingMode}
             setMode={setAddingMode}
@@ -327,6 +329,7 @@ export default function ModelProvidersPage() {
                     <ProviderCard
                       key={config.id}
                       config={config}
+                      initialEditing={config.id === newProviderId}
                       onDelete={deleteProvider}
                       onTest={id => providersApi.test(id)}
                       onPatched={patchProvider}

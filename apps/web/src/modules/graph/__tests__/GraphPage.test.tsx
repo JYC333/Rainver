@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GraphProjection } from '@rainver/protocol'
 import GraphPage from '../GraphPage'
 
@@ -213,6 +213,8 @@ describe('GraphPage', () => {
     expect(await screen.findByText('nodes:3')).toBeInTheDocument()
   })
 
+  afterEach(() => { vi.useRealTimers() })
+
   it('loads and persists graph view state by scope key', async () => {
     graphApiMock.getViewState.mockResolvedValueOnce({
       scope_key: 'core:graph',
@@ -222,16 +224,18 @@ describe('GraphPage', () => {
     renderGraph('/spaces/space-1/graph')
 
     await waitFor(() => expect(graphApiMock.getViewState).toHaveBeenCalledWith('core:graph'))
-    fireEvent.click(await screen.findByRole('button', { name: /change view state/i }))
-    await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 650)) })
+    const button = await screen.findByRole('button', { name: /change view state/i })
+    vi.useFakeTimers()
+    fireEvent.click(button)
+    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
 
-    await waitFor(() => expect(graphApiMock.saveViewState).toHaveBeenCalledWith(
+    expect(graphApiMock.saveViewState).toHaveBeenCalledWith(
       'core:graph',
       expect.objectContaining({
         currentLayout: 'radial',
         pinnedNodes: { n1: { x: 10, y: 20 } },
       }),
-    ))
+    )
   })
 
   it('does not persist defaults when saved view state cannot be loaded', async () => {
@@ -239,8 +243,9 @@ describe('GraphPage', () => {
     renderGraph('/spaces/space-1/graph')
 
     expect(await screen.findByText('nodes:2')).toBeInTheDocument()
+    vi.useFakeTimers()
     fireEvent.click(screen.getByRole('button', { name: /change view state/i }))
-    await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 650)) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
 
     expect(graphApiMock.saveViewState).not.toHaveBeenCalled()
   })
@@ -271,8 +276,9 @@ describe('GraphPage', () => {
     renderGraph('/spaces/space-1/graph')
 
     expect(await screen.findByText('layout:radial')).toBeInTheDocument()
-    fireEvent.click(await screen.findByRole('button', { name: /select node/i }))
-    await act(async () => { await new Promise(resolve => window.setTimeout(resolve, 650)) })
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: /select node/i }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
 
     expect(graphApiMock.saveViewState).not.toHaveBeenCalled()
   })

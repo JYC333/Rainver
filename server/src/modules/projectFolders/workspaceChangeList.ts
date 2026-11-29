@@ -15,7 +15,7 @@ import {authorizedWorkspaceChange} from './workspaceOperations.js';
 
 const ACTIVE_RUN="('queued','running','cancelling','waiting_for_review','waiting_for_dependency')";
 /** Unfinished: an open/owed batch, blocked cleanup, or a branch removed outside Rainver without proof. */
-const UNFINISHED=`(c.state IN ('open','ready','integrating','blocked') OR w.cleanup_state='blocked' OR EXISTS(SELECT 1 FROM task_merges m WHERE m.change_set_id=c.id AND m.status IN ('merged','no_changes') AND m.detail_json->'lifecycle'->>'phase' IN ('awaiting_release','cleanup','blocked')) OR (c.generation=w.generation AND c.source_commit=w.head_commit AND w.retention_json->'discard_intent'->>'change_set_id'=c.id AND COALESCE(w.retention_json->>'state','')<>'reclaimed') OR (COALESCE(w.retention_json->>'state','')='missing' AND COALESCE(w.retention_json->>'reason','')='branch_missing'))`;
+const UNFINISHED=`(c.state IN ('open','ready','integrating','blocked') OR (m.status IN ('merged','no_changes') AND m.detail_json->'lifecycle'->>'phase' IN ('awaiting_release','cleanup','blocked')) OR (c.generation=w.generation AND c.source_commit=w.head_commit AND w.retention_json->'discard_intent'->>'change_set_id'=c.id AND COALESCE(w.retention_json->>'state','')<>'reclaimed') OR (COALESCE(w.retention_json->>'state','')='missing' AND COALESCE(w.retention_json->>'reason','')='branch_missing'))`;
 /** A conversation's own generations and every delegated workspace forked below them, at any depth. */
 const CONVERSATION_TREE=`w.id IN (WITH RECURSIVE tree AS (SELECT t.id FROM execution_workspaces t WHERE t.space_id=$1 AND t.owner_kind='conversation' AND t.session_id=$3
   UNION SELECT e.id FROM execution_workspaces e JOIN tree ON e.parent_workspace_id=tree.id WHERE e.space_id=$1) SELECT id FROM tree)`;
@@ -55,8 +55,9 @@ export async function listWorkspaceChanges(db:Queryable,actor:OperationActor,raw
  const clauses=['w.project_id=$2'],params:unknown[]=[scope.projectId];
  if(input.scope==='conversation'){params.push(scope.sessionId);clauses.push(CONVERSATION_TREE);}
  else if(scope.agent){params.push(scope.userId);clauses.push(`origin.instructed_by_user_id=$${params.length+1}`);}
- if(input.view==='unfinished')clauses.push(UNFINISHED);
- const page=await readVisibleWorkspaceChanges(db,actor.space_id,scope.userId,{where:clauses.join(' AND '),params,limit:input.limit,cursor:input.cursor??null});
+ const page=await readVisibleWorkspaceChanges(db,actor.space_id,scope.userId,{where:clauses.join(' AND '),params,limit:input.limit,cursor:input.cursor??null,
+  unfinished:input.view==='unfinished'?UNFINISHED:undefined,
+  cleanupOriginWhere:scope.agent&&input.scope==='project'?`cleanup_origin.instructed_by_user_id=$${params.length+1}`:undefined});
  const ids=page.entries.map(e=>e.change.change_set_id);
  const facts=new Map((await db.query<{id:string;session_id:string|null;active_run:boolean;pending_checkpoint:boolean;exhausted:boolean}>(`SELECT c.id,
    CASE WHEN w.owner_kind='conversation' THEN w.session_id ELSE (WITH RECURSIVE up AS (SELECT p.id,p.parent_workspace_id,p.session_id,p.owner_kind FROM execution_workspaces p WHERE p.id=w.parent_workspace_id
@@ -87,7 +88,7 @@ export async function listWorkspaceChanges(db:Queryable,actor:OperationActor,raw
    owner_kind:change.parent_workspace_id?'delegation':'conversation',parent_workspace_id:change.parent_workspace_id,
    conversation_id:readable?f?.session_id??null:null,same_conversation:same,run_id:run.id,run_status:run.status,
    summary:readable?change.summary:null,saved_difference:saved,integration_id:change.integration_id,integration_status:change.integration_status,
-   retention_state:change.retention?.state??null,retention_reason:change.retention?.reason??null,closable:blocker===null&&change.can_manage,close_blocker:blocker??(change.can_manage?null:'project_write_required')};
+   retention_state:change.retention?.state??null,retention_reason:change.retention?.reason??null,...(change.cleanup_only?{cleanup_only:true}:{}),closable:blocker===null&&change.can_manage,close_blocker:blocker??(change.can_manage?null:'project_write_required')};
  }));
  return {items,next_cursor:page.next_cursor};
 }

@@ -88,6 +88,7 @@ export const agentWorkspacesUiEn = {
       pending_title_more_one: '{{count}}+ unfinished workspace change in this conversation',
       pending_title_more_other: '{{count}}+ unfinished workspace changes in this conversation',
       pending_read_failed: 'Could not check this conversation for unfinished workspace changes.',
+      cleanup_attention: 'Workspace cleanup needs attention',
       status: {
         attention: 'Needs your decision',
         integrating: 'Merging…',

@@ -340,7 +340,7 @@ describe("project.propose_definition Proposal (real Postgres)", () => {
       idempotencyKey: "definition-1",
     });
     expect(proposal).toMatchObject({ proposal_type: "project_brief_publish", status: "pending" });
-    await expect(new ProjectOverviewService(db.pool).getOverview(ownerIdentity(), PROJECT))
+    await expect(new ProjectOverviewService(db.pool).getOverview(ownerIdentity(), PROJECT, "personal"))
       .resolves.toMatchObject({ definition_status: { status: "needs_definition" } });
 
     const registry = new ProposalApplierRegistry();
@@ -353,7 +353,7 @@ describe("project.propose_definition Proposal (real Postgres)", () => {
     });
 
     expect(result.result_type).toBe("project_brief_version");
-    await expect(new ProjectOverviewService(db.pool).getOverview(ownerIdentity(), PROJECT))
+    await expect(new ProjectOverviewService(db.pool).getOverview(ownerIdentity(), PROJECT, "personal"))
       .resolves.toMatchObject({
         definition_status: {
           status: "initialized",

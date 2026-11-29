@@ -46,7 +46,7 @@ export async function admitSourceRequestGroups(pool: Pool | TransactionRunner, g
     const {rows:[clock]} = await db.query<{now_ms:string}>(`SELECT floor(extract(epoch FROM clock_timestamp())*1000)::text AS now_ms`);
     const now = Number(clock.now_ms);
     if (options.upstreamCooldownOnly) {
-      const blockedUntil = Math.max(...locked.map(row => row.cooldown));
+      const blockedUntil = locked.reduce((latest, row) => Math.max(latest, row.cooldown), -Infinity);
       signal?.throwIfAborted();
       return blockedUntil > now ? { allowed: false, retryAt: new Date(blockedUntil).toISOString() } : { allowed: true };
     }
@@ -60,7 +60,10 @@ export async function admitSourceRequestGroups(pool: Pool | TransactionRunner, g
       }
     }
     const active = locked.flatMap(row => Object.values(row.states)).filter((v): v is WindowState => !!v && v.reset > now);
-    const blockedUntil = Math.max(0, ...locked.map(row => row.cooldown), ...active.filter(v => v.used >= v.limit).map(v => v.reset));
+    let blockedUntil = locked.reduce((latest, row) => Math.max(latest, row.cooldown), 0);
+    for (const state of active) {
+      if (state.used >= state.limit) blockedUntil = Math.max(blockedUntil, state.reset);
+    }
     signal?.throwIfAborted();
     if (blockedUntil <= now) for (const state of active) state.used++;
     for (const row of locked) if (JSON.stringify(row.states) !== row.original) await db.query(`UPDATE source_request_quota_state SET windows_json=$2::jsonb WHERE group_key=$1`, [row.key, JSON.stringify(row.states)]);
@@ -92,6 +95,10 @@ export async function coolDownSourceRequests(pool: Pool | TransactionRunner, key
         GREATEST(clock.now + interval '1 second', LEAST(clock.now + interval '86400 seconds',
           COALESCE(clock.now + $2::double precision * interval '1 second', $3::timestamptz, clock.now + interval '60 seconds'))))
       FROM clock WHERE group_key=ANY($1::text[]) RETURNING cooldown_until`, [groups, delta, Number.isFinite(date) ? new Date(date).toISOString() : null]);
-    return new Date(Math.max(...result.rows.map(row=>new Date(row.cooldown_until).getTime()))).toISOString();
+    const latest = result.rows.reduce(
+      (latest, row) => Math.max(latest, new Date(row.cooldown_until).getTime()),
+      -Infinity,
+    );
+    return new Date(latest).toISOString();
   });
 }

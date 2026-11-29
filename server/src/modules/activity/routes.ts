@@ -20,7 +20,7 @@ import { PgActivityRepository } from "./repository.js";
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
-  const repository = () => new PgActivityRepository(dbPool(context.config));
+  const repository = () => new PgActivityRepository(dbPool(context.config), context.config);
 
   registerOperationAdapters(app,context.config,[{method:'POST',url:'/api/v1/activity',operation:'activity.create'}]);
 

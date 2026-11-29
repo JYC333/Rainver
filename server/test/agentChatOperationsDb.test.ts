@@ -12,6 +12,7 @@ import {agentsModule} from '../src/modules/agents/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {PgRouteDecisionRepository} from '../src/modules/routing/repository.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
+import {COMPLETED_TURN_NOT_RETRIED,loadRunTurn} from '../src/modules/runs/turnReadModel.js';
 
 /** Direct conversation turns through the core: one transaction for the session,
  * message, Run and Job; Host work is a frozen request the dispatch performs. */
@@ -96,6 +97,108 @@ describe('direct Agent turns (real PostgreSQL)',()=>{
   expect((await retry(key)).json()).toEqual(retried.json());
   expect((await db.pool.query("SELECT model_override_json->'chat_turn' AS turn FROM runs WHERE id=$1",[data.run_id])).rows[0].turn).toMatchObject({retry_of_run_id:first.run_id,restore_managed_workspace:{include_workspace:true}});
   expect(await count('runs')).toBe(2);
+ });
+
+ it('retries only the newest failure of a turn, and nothing once a retry of it succeeded',async()=>{
+  const first=(await send({message:'Draft'})).json().data as {session_id:string;run_id:string;user_message_id:string};
+  const retry=(runId:string,key:string=randomUUID())=>app.inject({method:'POST',url:`/api/v1/agents/${agent}/chat/retry`,payload:{run_id:runId},headers:{'idempotency-key':key}});
+  const settle=async(runId:string,status:'failed'|'succeeded')=>{
+   // A Run only succeeds on the runtime it was routed to.
+   if(status==='succeeded')await new PgRouteDecisionRepository(db.pool).routeRun((await new PgRunRepository(db.pool).getAgentRun(space,runId))!);
+   await db.pool.query('UPDATE runs SET status=$2 WHERE id=$1',[runId,status]);
+   // Its reply is published, which is what hands the conversation's turn back.
+   if(status==='succeeded')await db.pool.query("INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,created_at) VALUES($1,$2,$3,0,'chat_completed','succeeded',now())",[randomUUID(),space,runId]);
+   await db.pool.query('UPDATE host_threads SET dispatch_lock_id=NULL WHERE agent_id=$1',[agent]);
+  };
+  const replaced=(response:Awaited<ReturnType<typeof retry>>)=>{
+   expect(response.statusCode,response.body).toBe(409);
+   expect(response.json().error.message).toBe('This failed Run has already been replaced by a retry');
+  };
+  await settle(first.run_id,'failed');
+  const firstKey=randomUUID(),second=await retry(first.run_id,firstKey);
+  expect(second.statusCode,second.body).toBe(202);
+  const secondRun=second.json().data.run_id as string;
+  // The first retry failed in turn: the chain's newest failure is retried, never the Run it replaced.
+  await settle(secondRun,'failed');
+  replaced(await retry(first.run_id));
+  // A receipt that was lost is still replayed by its own key, without another Run.
+  expect((await retry(first.run_id,firstKey)).json()).toEqual(second.json());
+  const third=await retry(secondRun);
+  expect(third.statusCode,third.body).toBe(202);
+  const thirdRun=third.json().data.run_id as string;
+  expect(third.json().data).toMatchObject({retry_of_run_id:secondRun,user_message_id:first.user_message_id});
+  // The turn succeeded: no Run of the settled chain executes again, including while the conversation is idle.
+  await settle(thirdRun,'succeeded');
+  replaced(await retry(first.run_id));
+  replaced(await retry(secondRun));
+  expect((await retry(thirdRun)).statusCode).toBe(409);
+  expect(await count('runs')).toBe(3);
+  expect((await db.pool.query("SELECT run_id,metadata_json->'retry_run_ids' AS retries FROM messages WHERE id=$1",[first.user_message_id])).rows[0])
+   .toEqual({run_id:first.run_id,retries:[secondRun,thirdRun]});
+  // An unrelated later turn does not reopen the earlier chain either.
+  const later=await send({message:'Next',session_id:first.session_id});
+  expect(later.statusCode,later.body).toBe(202);
+  await settle(later.json().data.run_id,'succeeded');
+  replaced(await retry(first.run_id));
+  expect(await count('runs')).toBe(4);
+ });
+
+ it('never re-executes a Run that completed, whether its reply was delivered, undecided or failed to publish',async()=>{
+  const retry=(runId:string)=>app.inject({method:'POST',url:`/api/v1/agents/${agent}/chat/retry`,payload:{run_id:runId},headers:{'idempotency-key':randomUUID()}});
+  // The same projection the turn stream sends the person.
+  const turnOf=async(runId:string)=>(await loadRunTurn(db.pool,{spaceId:space,runId,viewerUserId:owner},()=>false))?.state;
+  const complete=(runId:string,status:'succeeded'|'failed',index:number)=>db.pool.query(
+   "INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,created_at) VALUES($1,$2,$3,$4,'chat_completed',$5,now())",[randomUUID(),space,runId,index,status]);
+  const finish=async(runId:string,status:'succeeded'|'degraded')=>{
+   await new PgRouteDecisionRepository(db.pool).routeRun((await new PgRunRepository(db.pool).getAgentRun(space,runId))!);
+   await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1",[runId,status]);
+   await db.pool.query('UPDATE host_threads SET dispatch_lock_id=NULL WHERE agent_id=$1',[agent]);
+  };
+  const refused=async(runId:string)=>{
+   const response=await retry(runId);
+   expect(response.statusCode,response.body).toBe(409);
+   expect(response.json().error.message).toBe(COMPLETED_TURN_NOT_RETRIED);
+  };
+  const delivered=(await send({message:'Delivered'})).json().data as {session_id:string;run_id:string};
+  await finish(delivered.run_id,'degraded');
+  // Its reply is published, which hands the conversation's turn back: the conversation is idle, and only the
+  // Run's own outcome stands between it and a second execution of its instruction.
+  await complete(delivered.run_id,'succeeded',0);
+  expect(await turnOf(delivered.run_id)).toBe('done');
+  await refused(delivered.run_id);
+  // Degraded before its reply was decided: the turn still reads as working, and it is not retried either.
+  const undecided=await send({message:'Undecided',session_id:delivered.session_id});
+  expect(undecided.statusCode,undecided.body).toBe(202);
+  const undecidedRun=undecided.json().data.run_id as string;
+  await finish(undecidedRun,'degraded');
+  expect(await turnOf(undecidedRun)).toBe('working');
+  await refused(undecidedRun);
+  // Its reply then failed to publish: the turn reads failed, but what the Run did stays done, so it never runs again.
+  await complete(undecidedRun,'failed',0);
+  expect(await turnOf(undecidedRun)).toBe('failed');
+  await refused(undecidedRun);
+  // The same for a succeeded Run whose finalization kept failing until it was completed as failed.
+  const unpublished=await send({message:'Unpublished',session_id:delivered.session_id});
+  expect(unpublished.statusCode,unpublished.body).toBe(202);
+  const unpublishedRun=unpublished.json().data.run_id as string;
+  await finish(unpublishedRun,'succeeded');
+  await complete(unpublishedRun,'failed',0);
+  expect(await turnOf(unpublishedRun)).toBe('failed');
+  await refused(unpublishedRun);
+  expect(await count('runs')).toBe(3);
+ });
+
+ it('starts one Run when the same failed turn is retried twice at once',async()=>{
+  // Two clicks, two tabs: different keys, so neither is a replay. The conversation lock serializes them,
+  // and the second finds the Run already replaced (or the conversation's turn taken) rather than starting again.
+  const first=(await send({message:'Draft'})).json().data as {session_id:string;run_id:string};
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[first.run_id]);
+  await db.pool.query('UPDATE host_threads SET dispatch_lock_id=NULL WHERE agent_id=$1',[agent]);
+  const retry=()=>app.inject({method:'POST',url:`/api/v1/agents/${agent}/chat/retry`,payload:{run_id:first.run_id},headers:{'idempotency-key':randomUUID()}});
+  const responses=await Promise.all([retry(),retry()]);
+  expect(responses.map(response=>response.statusCode).sort(),responses.map(response=>response.body).join('\n')).toEqual([202,409]);
+  expect(await count('runs')).toBe(2);
+  expect((await db.pool.query("SELECT count(*)::int AS n FROM runs WHERE model_override_json->'chat_turn'->>'retry_of_run_id'=$1",[first.run_id])).rows[0].n).toBe(1);
  });
 });
 

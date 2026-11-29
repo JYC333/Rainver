@@ -3,7 +3,7 @@ import { sessionEpoch } from '../../lib/sessionResidue'
 import { useConversationSettings } from './useConversationSettings'
 import type { ConversationExecutionPreflightProps } from './ConversationExecutionPreflight'
 import {ConversationUsage} from './ConversationUsage'
-import { messageRunIds, delegatedChildren, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups } from './roomTimeline'
+import { messageRunIds, currentRoomActivity, delegatedChildren, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from './roomTimeline'
 import { planTurnSummaries, usePresentedChanges } from './turnWorkspacePresentation'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
 import { ConversationPendingWork } from './ConversationPendingWork'
@@ -26,6 +26,7 @@ import { cloneElement, isValidElement, Fragment, useCallback, useEffect, useMemo
 import { Bot, Loader2, MessagesSquare, Quote, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, ApiRequestError, roomsApi, runsApi } from '../../api/client'
+import { isTurnStreamInterruption } from '../../api/conversation'
 import { useSpace } from '../../contexts/SpaceContext'
 import i18n, { useAppTranslation } from '../../i18n'
 import { formatConversationTimestamp, formatDateTime } from '../../i18n/format'
@@ -49,7 +50,7 @@ import { Button } from '../../components/ui/button'
 import { ReferenceMessage, messageReference } from '../agent_groups/conversation/ReferenceMessage'
 import { DisclosureDialog } from '../agent_groups/conversation/DisclosureDialog'
 import { PickToolbar } from '../agent_groups/conversation/PickToolbar'
-import { ActionPreviewCards, type ActionDecision } from './ActionPreviewCard'
+import { ActionPreviewCards, decidableByViewer, type ActionDecision } from './ActionPreviewCard'
 import { MessageResponse } from '../../components/ai-elements/message'
 import { AwaitingAnswerMarker, ConversationTurn } from './ConversationTurn'
 import { readBackTurnState, settledTurn } from './settledTurn'
@@ -69,7 +70,7 @@ import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, ty
 import { RoomLiveInputChoice, RoomLiveInputStatus, type RoomLiveDelivery } from './RoomLiveInputPanel'
 import { ConversationInputPartsView, type ConversationInputFileSource } from './ConversationInputComposer'
 import type { CurrentFileAttachment } from '../projects/ProjectFolderConversationContext'
-import { clearConversationDraft } from './conversationDraft'
+import { clearConversationDraft, readConversationDraft } from './conversationDraft'
 import { ConversationUserText, isLongPaste, withPastedText } from './ConversationDraftEditor'
 import { useConversationDraft } from './useConversationDraft'
 import { ConversationRunControls } from './ConversationRunControls'
@@ -86,7 +87,6 @@ import {
 import { OpenDiscussionDialog } from './OpenDiscussionDialog'
 import { ConversationQuotaLine } from './ConversationQuotaLine'
 import { ConversationCollaborationReminder, isCollaborationReminder } from './ConversationCollaborationReminder'
-import { ConversationCollaborationLine } from './ConversationCollaborationLine'
 import { useConversationQuota } from './useConversationQuota'
 import { KnowledgeRetrievalToggle } from './KnowledgeRetrievalToggle'
 import { useConversationScroll } from './mobile/useConversationScroll'
@@ -125,6 +125,25 @@ function isTransientNetworkFailure(error: unknown): boolean {
     && /^(?:FetchEvent\.respondWith received an error: )?(?:Load failed|Failed to fetch|NetworkError when attempting to fetch resource\.?)$/i.test(error.message)
 }
 
+/**
+ * The Run is not, or no longer, readable in full by this viewer: the session
+ * is gone, or the Run was removed, made private or summary-only. Unlike a
+ * network failure, reading it again changes nothing.
+ */
+function isRunReadRefusal(error: unknown): boolean {
+  return error instanceof ApiRequestError && (error.status === 401 || error.status === 403 || error.status === 404)
+}
+
+/**
+ * Polls that may read a succeeded Run's turn as still `working` — its reply
+ * not yet published — before the turn is settled as finished anyway. Covers
+ * the finalizer's window; a Run whose events were reaped never says more.
+ */
+const UNSETTLED_TURN_READS = 6
+
+/** Whether a turn may be read or streamed at all: its body is not withheld. */
+const turnReadable = (run: Run) => run.effective_access_level !== 'summary'
+
 const MESSAGE_PAGE_SIZE = 50
 
 type ComposerValue = ReturnType<typeof emptyRoomMessageComposerValue>
@@ -155,6 +174,8 @@ interface ConversationSurfaceProps {
   onReadError?: (error: unknown) => void
   spaceId?: string
   roomId: string
+  recipientAgentId?: string
+  onClearRecipient?: () => void
   /** Null while a new Conversation is still awaiting explicit execution setup. */
   conversationId: string | null
   /** The Room's roster, for mentions and labels. Fetched when not supplied. */
@@ -268,6 +289,8 @@ function ConversationSurfaceContent({
   inputFileSources,
   implicitInputResource = null,
   composerAttachments,
+  recipientAgentId,
+  onClearRecipient,
   participantAgentIds,
   executionReady = true,
   isOwner = false,
@@ -289,7 +312,7 @@ function ConversationSurfaceContent({
   // An ordinary send the server would add to one of several active Runs waits for the person's choice;
   // sends it added to a Run show that Run's delivery outcome (`modules/rooms.md`, "Ordinary send into an active turn").
   // `unavailable`: the Run the person chose can no longer take this draft; nothing was sent.
-  const [liveChoice, setLiveChoice] = useState<{ candidates: RoomLiveInputCandidate[]; unavailable: boolean } | null>(null)
+  const [liveChoice, setLiveChoice] = useState<{ candidates: RoomLiveInputCandidate[]; unavailable: boolean; transcript?: string } | null>(null)
   const [liveDeliveries, setLiveDeliveries] = useState<LiveDeliveryEntry[]>([])
   // The idempotency key of a send whose outcome this client did not learn (its result could not be read
   // back, or the connection failed): sending the identical request again replays it rather than adding it twice.
@@ -306,7 +329,10 @@ function ConversationSurfaceContent({
   }, [messagesReady, messages, onMessagesDisplayed])
   const readErrorRef = useRef(onReadError)
   readErrorRef.current = onReadError
-  const [hasOlderMessages, setHasOlderMessages] = useState(false)
+  const [olderPageAvailable, setOlderPageAvailable] = useState(false)
+  const [exhaustedBefore, setExhaustedBefore] = useState<string | null>(null)
+  const oldestMessageId = messages[0]?.id
+  const hasOlderMessages = olderPageAvailable && oldestMessageId !== exhaustedBefore
   const [runs, setRuns] = useState<Record<string, Run>>({})
   const runsRef = useRef<Record<string, Run>>({})
   // The turn each running Run is producing, so the Agent's work appears as
@@ -314,14 +340,44 @@ function ConversationSurfaceContent({
   const [liveTurns, setLiveTurns] = useState<Record<string, RunTurn>>({})
   /** Runs whose turn is in flight or already held, so a render does not re-ask. */
   const fetchedTurns = useRef(new Set<string>())
+  /**
+   * Held turns that are no longer current: their stream broke, or they were
+   * read back before the server had settled them. They stay on screen — what
+   * was already streamed is not taken away by a dropped connection — and are
+   * read or streamed again, which replaces them.
+   */
+  const staleTurns = useRef(new Set<string>())
+  const unsettledReads = useRef(new Map<string, number>())
+  const [, setTurnReadTick] = useState(0)
+  /**
+   * Runs this viewer was refused (401/403/404). One Run being withheld says
+   * nothing about the conversation: only that Run leaves the screen, and it
+   * is not asked for again in this lifetime.
+   */
+  const [refusedRuns, setRefusedRuns] = useState<ReadonlySet<string>>(() => new Set())
+  const refusedRunsRef = useRef<ReadonlySet<string>>(refusedRuns)
+  /**
+   * Settled Runs that can still be read while their turn was refused. The
+   * Run stays — it still says which Agent it was and what it was delegated
+   * from — but its turn is not asked for again, and says it is withheld.
+   */
+  const [withheldTurns, setWithheldTurns] = useState<ReadonlySet<string>>(() => new Set())
+  const withheldTurnsRef = useRef<ReadonlySet<string>>(withheldTurns)
+  /**
+   * The conversation itself was refused. Nothing of it is held, read, polled
+   * or streamed any more, and reads already in flight cannot bring it back.
+   */
+  const [conversationRefused, setConversationRefused] = useState(false)
+  const conversationRefusedRef = useRef(false)
   const streamControllers = useRef(new Map<string, AbortController>())
   const requestSequence = useRef(0)
   const refreshFailures = useRef(0)
   const lastRefreshStartedAt = useRef(-Infinity)
-  // Whether an authoritative latest page has landed in this lifetime, and
-  // whether what is on screen is still the unconfirmed cached copy.
-  const authoritativePageRef = useRef(false)
-  const cachedDisplayRef = useRef(false)
+  // A cached page or an accepted Retry requires a fresh transcript window.
+  // The refresh that wins the request race applies the replacement.
+  const cacheProbeSupersededRef = useRef(false)
+  const pageReplacementRef = useRef<{ pending: boolean; latestIds?: Set<string> }>({ pending: false })
+  const olderPageRef = useRef<{ replacement: { pending: boolean } } | null>(null)
   const cacheUserId = scope.actionUserId ?? userId
   const cacheScope = useMemo<ConversationPageScope | null>(() => (
     conversationId && cacheUserId && quotaSpaceId
@@ -331,8 +387,11 @@ function ConversationSurfaceContent({
   const scrolling = useConversationScroll(conversationId ? `${scope.spaceId}:${scope.actionUserId}:${scope.actionRole}:${roomId}:${conversationId}:${permissionEpoch}:${readOnly}` : null, messagesReady)
   const previousConversationId = useRef<string | null | undefined>(undefined)
   const [resetToken, setResetToken] = useState(0)
+  const [inputResetToken, setInputResetToken] = useState(0)
   const [restoredDraft, setRestoredDraft] = useState<{ token: number; text: string; routeChoice: ComposerValue['routeChoice'] } | null>(null)
-  const [sending, setSending] = useState(false)
+  const [sendPhase, setSendPhase] = useState<'idle' | 'posting' | 'reading'>('idle')
+  const sending = sendPhase !== 'idle'
+  const awaitingReceipt = sendPhase === 'posting'
   const [savingSettings, setSavingSettings] = useState(0)
   const [loadedBackendCatalogs, setLoadedBackendCatalogs] = useState<Record<string, ConversationBackendCatalog>>({})
   const settingsDraft = useConversationSettings(`${scope.spaceId}:${scope.actionUserId}:${roomId}:${conversationId}:${scope.actionRole}:${detail?.viewer_can_write}:${readOnly}`, previousConversationId.current === null && Boolean(conversationId))
@@ -352,7 +411,7 @@ function ConversationSurfaceContent({
   const detailVersions = useRef(new Map<string, string>())
   /** Set when a send was refused for crossing an audience boundary. */
   const [disclosure, setDisclosure] = useState<
-    { gainsAccessUserIds: string[]; detail: string; attachTo?: string } | null
+    { gainsAccessUserIds: string[]; detail: string; attachTo?: string; transcript?: string } | null
   >(null)
   /**
    * Messages picked to be copied elsewhere. Empty means not picking at all —
@@ -364,6 +423,7 @@ function ConversationSurfaceContent({
   const pickingRef = useRef(false)
   const referencesAttachedRef = useRef(false)
   const draftPromotedTo = useRef<string | null>(null)
+  const appendVoiceText = useRef<((text: string) => void) | null>(null)
   const draftDestination = `room:${roomId}:${conversationId ?? 'new'}`
   const {
     value: composer,
@@ -372,6 +432,8 @@ function ConversationSurfaceContent({
     parts: inputParts,
     setValue: setComposer,
     setParts: setInputParts,
+    draftRef,
+    beginSubmission,
   } = useConversationDraft({
     destination: draftDestination,
     flushOnUnmount: true,
@@ -393,6 +455,7 @@ function ConversationSurfaceContent({
       setComposer(emptyRoomMessageComposerValue())
       setInputParts([])
       setResetToken(value => value + 1)
+      setInputResetToken(value => value + 1)
     }
     if (previous !== conversationId && draftPromotedTo.current !== conversationId) draftPromotedTo.current = null
     previousConversationId.current = conversationId
@@ -420,48 +483,130 @@ function ConversationSurfaceContent({
     return () => { active = false }
   }, [roomId, suppliedDetail, scope])
 
+  /**
+   * Drops what is held of Runs this viewer may no longer read, and remembers
+   * them: the messages still name these Runs, so without that every poll
+   * would ask for them again and their turns would wait on screen for a
+   * status that is never coming.
+   */
+  const forgetRuns = useCallback((runIds: readonly string[]) => {
+    const forgotten = new Set(runIds)
+    const without = <T,>(current: Record<string, T>) => Object.keys(current).some(id => forgotten.has(id))
+      ? Object.fromEntries(Object.entries(current).filter(([id]) => !forgotten.has(id)))
+      : current
+    for (const id of forgotten) {
+      fetchedTurns.current.delete(id)
+      staleTurns.current.delete(id)
+      unsettledReads.current.delete(id)
+      streamControllers.current.get(id)?.abort()
+      streamControllers.current.delete(id)
+    }
+    refusedRunsRef.current = new Set([...refusedRunsRef.current, ...forgotten])
+    setRefusedRuns(refusedRunsRef.current)
+    runsRef.current = without(runsRef.current)
+    setRuns(without)
+    setLiveTurns(without)
+  }, [])
+
+  /**
+   * The conversation is confirmed unreadable for this viewer: a read of it
+   * was refused (401/403/404). Everything protected that was held leaves —
+   * messages, queued messages, Runs and their turns, discussions, the cached
+   * page — its streams end, reads in flight are disowned, the poll stops, and
+   * the host is told once so it can leave the conversation.
+   */
+  const refuseConversation = useCallback((error: unknown) => {
+    if (conversationRefusedRef.current || scope.signal?.aborted) return
+    conversationRefusedRef.current = true
+    requestSequence.current += 1
+    invalidateConversationPages(conversationId ? { roomId, conversationId } : { roomId })
+    for (const controller of streamControllers.current.values()) controller.abort()
+    streamControllers.current.clear()
+    fetchedTurns.current.clear()
+    staleTurns.current.clear()
+    unsettledReads.current.clear()
+    detailVersions.current.clear()
+    runsRef.current = {}
+    discussionsRef.current = {}
+    pageReplacementRef.current = { pending: false }
+    setConversationRefused(true)
+    setMessages([])
+    setMessagesOwner(null)
+    setOlderPageAvailable(false)
+    setExhaustedBefore(null)
+    setQueued([])
+    setRuns({})
+    setLiveTurns({})
+    setDiscussions({})
+    setDiscussionDetails({})
+    setLiveChoice(null)
+    setLiveDeliveries([])
+    setContinuation(null)
+    setPicked([])
+    setMessagesLoading(false)
+    readErrorRef.current?.(error)
+  }, [conversationId, roomId, scope])
+
   const refreshRuns = useCallback(async (
     runIds: readonly string[],
     isCurrent: () => boolean = () => true,
+    readScope = scope,
   ) => {
     const idsToRefresh = uniqueIds([...runIds]).filter(id => {
+      if (refusedRunsRef.current.has(id)) return false
       const held = runsRef.current[id]
       return !held || !isTerminalRunStatus(held.status) || held.status === 'waiting_for_review'
     })
-    if (idsToRefresh.length === 0) return
+    if (idsToRefresh.length === 0 || conversationRefusedRef.current) return
+    const refused: string[] = []
     const results = await Promise.all(idsToRefresh.map(async id => {
-      try { return await runsApi.get(id, scope) } catch { return null }
+      try { return await runsApi.get(id, readScope) } catch (error) {
+        if (isRunReadRefusal(error)) refused.push(id)
+        return null
+      }
     }))
-    if (!isCurrent()) return
+    if (readScope.signal?.aborted || !isCurrent() || conversationRefusedRef.current) return
+    // A Run this viewer can no longer read leaves the screen, its turn with
+    // it; a failed read for any other reason keeps what was already shown.
+    if (refused.length) forgetRuns(refused)
+    // Read against the refusals as they stand when the answer lands, not when
+    // it was asked: a stream refused while this read was out has forgotten its
+    // Run, and writing it back would bring a Run nothing reads again back to
+    // the screen for good.
     setRuns(current => ({
       ...current,
-      ...Object.fromEntries(results.filter((run): run is Run => Boolean(run)).map(run => [run.id, run])),
+      ...Object.fromEntries(results
+        .filter((run): run is Run => Boolean(run) && !refusedRunsRef.current.has(run!.id))
+        .map(run => [run.id, run])),
     }))
-  }, [scope])
+  }, [forgetRuns, scope])
 
-  const refreshDiscussionDetails = useCallback((items: readonly RoomDiscussion[]) => {
+  const refreshDiscussionDetails = useCallback(async (items: readonly RoomDiscussion[], readScope = scope) => {
     if (!conversationId) return
-    for (const item of items) {
-      if (detailVersions.current.get(item.id) === item.updated_at) continue
+    await Promise.all(items.map(async item => {
+      if (detailVersions.current.get(item.id) === item.updated_at) return
       const version = item.updated_at
       detailVersions.current.set(item.id, version)
       // Only the read for the latest version lands: an older one resolving
       // last would otherwise leave a hold that has already lifted on screen.
-      void roomsApi.discussion(roomId, conversationId, item.id, scope)
-        .then(next => {
-          if (detailVersions.current.get(item.id) !== version) return
+      await roomsApi.discussion(roomId, conversationId, item.id, readScope)
+        .then(async next => {
+          readScope.signal?.throwIfAborted()
+          if (detailVersions.current.get(item.id) !== version || conversationRefusedRef.current) return
           setDiscussionDetails(current => ({ ...current, [item.id]: next }))
           // Later discussion waves are dispatched by hidden internal messages,
           // so their Runs do not appear in the visible transcript until they
           // reply. The detail is the authoritative live wave index: load its
           // Runs now, and the normal Run effect opens their turn streams.
-          void refreshRuns(
+          await refreshRuns(
             next.waves.flatMap(wave => wave.run_ids),
             () => detailVersions.current.get(item.id) === version,
+            readScope,
           )
+          readScope.signal?.throwIfAborted()
         })
         .catch(() => { if (detailVersions.current.get(item.id) === version) detailVersions.current.delete(item.id) })
-    }
+    }))
   }, [conversationId, refreshRuns, roomId, scope])
 
   /**
@@ -469,7 +614,7 @@ function ConversationSurfaceContent({
    * only while one is unknown or not yet concluded, so a transcript whose
    * discussions are all closed costs nothing on each poll.
    */
-  const refreshDiscussions = useCallback((items: readonly RoomMessage[]) => {
+  const refreshDiscussions = useCallback(async (items: readonly RoomMessage[], readScope = scope) => {
     if (!conversationId) return
     const referenced = referencedDiscussionIds(items)
     // Re-read while one is unknown or running, and whenever a message of it
@@ -486,8 +631,9 @@ function ConversationSurfaceContent({
       return (newest.get(id) ?? '') <= held.updated_at
     }
     if (referenced.every(settled)) return
-    void roomsApi.discussions(roomId, conversationId, scope)
-      .then(list => {
+    await roomsApi.discussions(roomId, conversationId, readScope)
+      .then(async list => {
+        if (readScope.signal?.aborted || conversationRefusedRef.current) return
         setDiscussions(current => {
           const next = { ...current }
           // A read that left before a stop or extend landed must not undo it.
@@ -499,40 +645,42 @@ function ConversationSurfaceContent({
           return next
         })
         // Only the discussions this transcript shows get their cost lines read.
-        refreshDiscussionDetails(list.items.filter(item => item.session_id === conversationId && referenced.includes(item.id)))
+        await refreshDiscussionDetails(list.items.filter(item => item.session_id === conversationId && referenced.includes(item.id)), readScope)
       })
       .catch(() => { /* Messages remain visible even when discussion header facts cannot be read. */ })
   }, [conversationId, refreshDiscussionDetails, roomId, scope])
 
-  const loadMessages = useCallback(async (options: { replace?: boolean } = {}) => {
+  const loadMessages = useCallback(async (pollSignal?: AbortSignal) => {
     // Nothing has been said, so there is nothing to read. Returning rather
     // than guarding each caller keeps the polling and stream effects below
     // unaware that a conversation can be absent.
-    if (!conversationId) return
+    if (!conversationId || conversationRefusedRef.current) return
     const sequence = ++requestSequence.current
     const ticket = conversationPageTicket()
+    const signal = mergeAbortSignals(scope.signal, pollSignal)
+    const readScope = pollSignal ? { ...scope, signal } : scope
     let page: Awaited<ReturnType<typeof roomsApi.messages>>
     try {
-      page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: 0 }, scope)
+      page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: 0 }, readScope)
     } catch (error) {
-      if (isConversationAccessRefusal(error)) {
-        // Refused: no cached copy survives, and a page shown from it before
-        // any authoritative read is withdrawn rather than left on screen.
-        invalidateConversationPages({ roomId, conversationId })
-        if (cachedDisplayRef.current && !scope.signal?.aborted) {
-          cachedDisplayRef.current = false
-          setMessages([])
-          setHasOlderMessages(false)
-          setMessagesOwner(null)
-        }
-      }
+      // Refused: nothing held of the conversation survives — neither a cached
+      // copy nor a page already on screen, however it got there.
+      if (!signal?.aborted && isConversationAccessRefusal(error)) refuseConversation(error)
       throw error
     }
-    if (scope.signal?.aborted || ticket.epoch !== sessionEpoch() || sequence !== requestSequence.current) return
+    if (signal?.aborted || ticket.epoch !== sessionEpoch() || sequence !== requestSequence.current || conversationRefusedRef.current) return
     refreshFailures.current = 0
-    authoritativePageRef.current = true
-    const replaceCached = cachedDisplayRef.current
-    cachedDisplayRef.current = false
+    cacheProbeSupersededRef.current = true
+    const window = pageReplacementRef.current
+    const latestIds = new Set(page.items.map(message => message.id))
+    const replacePage = window.pending || page.items.length < MESSAGE_PAGE_SIZE
+      || (window.latestIds !== undefined && !page.items.some(message => window.latestIds?.has(message.id)))
+    if (replacePage) {
+      pageReplacementRef.current = { pending: false, latestIds }
+      setExhaustedBefore(null)
+    } else {
+      window.latestIds = latestIds
+    }
     if (cacheScope) storeConversationPage(cacheScope, { items: page.items, hasOlder: page.items.length === MESSAGE_PAGE_SIZE }, ticket)
     // Only the conversation this instance is reading. A poll issued before the
     // reader switched conversations lands after the switch — this component is
@@ -543,21 +691,28 @@ function ConversationSurfaceContent({
       conversationUpdatedRef.current?.(page.conversation)
     }
     setMessages(current =>
-      !options.replace && !replaceCached && current.length > 0 && current.every(message => message.session_id === conversationId)
+      !replacePage && page.items.length === MESSAGE_PAGE_SIZE && current.every(message => message.session_id === conversationId)
         ? mergeMessages(current, page.items)
         : page.items)
     setMessagesOwner(conversationId)
-    setHasOlderMessages(page.items.length === MESSAGE_PAGE_SIZE)
+    setOlderPageAvailable(page.items.length === MESSAGE_PAGE_SIZE)
     setQueued(page.queued ?? [])
     setMessagesLoading(false)
-    refreshDiscussions(page.items)
+    const discussionRead = refreshDiscussions(page.items, readScope)
     const runIds = uniqueIds([
       ...page.items.flatMap(message => messageRunIds(message)),
       ...(page.active_run_ids ?? []),
       ...Object.keys(runsRef.current),
     ])
-    await refreshRuns(runIds, () => sequence === requestSequence.current)
-    if (scope.signal?.aborted || sequence !== requestSequence.current) return
+    const runRead = refreshRuns(runIds, () => sequence === requestSequence.current, readScope)
+    if (pollSignal) await Promise.all([discussionRead, runRead])
+    else await runRead
+    if (signal?.aborted || sequence !== requestSequence.current) return
+    // Turns held from a broken stream or an unsettled read are read again now.
+    if (staleTurns.current.size) {
+      for (const id of staleTurns.current) fetchedTurns.current.delete(id)
+      setTurnReadTick(tick => tick + 1)
+    }
     // Whether a turn still belongs on screen is decided in one place, where
     // it is rendered: it stays until its reply is a message of its own.
     // Dropping it here on the Run's status instead would take it away at an
@@ -565,26 +720,49 @@ function ConversationSurfaceContent({
     // its turn would simply vanish along with the only account of what went
     // wrong, and a succeeded one would blink out until the next poll brought
     // the message back.
-  }, [cacheScope, conversationId, refreshDiscussions, refreshRuns, roomId, variant, scope])
+  }, [cacheScope, conversationId, refreshDiscussions, refreshRuns, refuseConversation, roomId, variant, scope])
 
   const loadOlderMessages = useCallback(async () => {
-    if (!hasOlderMessages || !conversationId) return
-    const page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: messages.length }, scope)
-    if (scope.signal?.aborted) return
-    setMessages(current => uniqueMessages([...page.items, ...current]))
-    setHasOlderMessages(page.items.length === MESSAGE_PAGE_SIZE)
-    refreshDiscussions(page.items)
-  }, [conversationId, hasOlderMessages, messages.length, refreshDiscussions, roomId, scope])
+    const replacement = pageReplacementRef.current
+    if (!hasOlderMessages || !conversationId || conversationRefusedRef.current || replacement.pending
+      || olderPageRef.current?.replacement === replacement) return
+    const request = { replacement }
+    olderPageRef.current = request
+    const epoch = sessionEpoch()
+    const canRead = () => !scope.signal?.aborted && epoch === sessionEpoch() && !conversationRefusedRef.current
+    const isCurrent = () => canRead() && replacement === pageReplacementRef.current
+    try {
+      const page = await roomsApi.messages(roomId, conversationId, { limit: MESSAGE_PAGE_SIZE, offset: messages.length }, scope)
+      if (!isCurrent()) return
+      setMessages(current => {
+        const heldIds = new Set(current.map(message => message.id))
+        return uniqueMessages([...page.items.filter(message => !heldIds.has(message.id)), ...current])
+      })
+      const fullPage = page.items.length === MESSAGE_PAGE_SIZE
+      setOlderPageAvailable(fullPage)
+      setExhaustedBefore(fullPage ? null : page.items[0]?.id ?? oldestMessageId ?? null)
+      void refreshDiscussions(page.items)
+    } catch (error) {
+      if (!canRead()) return
+      if (isConversationAccessRefusal(error)) refuseConversation(error)
+      else if (isCurrent()) toast.error(errMsg(error))
+    } finally {
+      if (olderPageRef.current === request) olderPageRef.current = null
+    }
+  }, [conversationId, hasOlderMessages, messages.length, oldestMessageId, refreshDiscussions, refuseConversation, roomId, scope])
 
   const watchRuns = useCallback((runIds: string[]) => {
+    if (conversationRefusedRef.current) return
     for (const runId of uniqueIds(runIds)) {
-      if (streamControllers.current.has(runId)) continue
+      if (streamControllers.current.has(runId) || refusedRunsRef.current.has(runId)) continue
       const controller = new AbortController()
       streamControllers.current.set(runId, controller)
       void runsApi.streamTurn(runId, { ...scope,
         signal: mergeAbortSignals(scope.signal, controller.signal),
         onTurn: turn => {
           if (scope.signal?.aborted || controller.signal.aborted) return
+          // A fresh snapshot: whatever was held from a broken stream is replaced.
+          staleTurns.current.delete(runId)
           setLiveTurns(current => ({ ...current, [runId]: turn }))
           // A blocked turn is still open — it resumes when somebody decides —
           // so the controller stays. Dropping it here would let the watch
@@ -598,37 +776,38 @@ function ConversationSurfaceContent({
         },
       }).catch(error => {
         if (controller.signal.aborted || scope.signal?.aborted) return
-        if (!isTransientNetworkFailure(error)) toast.error(errMsg(error))
+        // Refused: the turn is no longer this viewer's to read, including one
+        // blocked on a decision. Forgetting the Run also keeps the next poll
+        // from opening the same refused stream again, with a notice each time.
+        if (isRunReadRefusal(error)) {
+          forgetRuns([runId])
+          return
+        }
+        // A broken connection is reopened by the next poll; it is not news.
+        if (!isTurnStreamInterruption(error)) toast.error(errMsg(error))
         // A stream that dies before the turn settles must not leave a turn on
-        // screen saying the Agent is still working. Nothing else would ever
-        // correct it — the stream is gone, and the read-once effect skips any
-        // run a turn is already held for — so the hold is released and that
-        // effect reads the settled turn back once the Run is terminal.
-        setLiveTurns(current => {
-          const held = current[runId]
-          // Only a turn stranded mid-work — which includes one blocked on the
-          // workspace, a Run its host has not started yet. A turn blocked on
-          // a person is not stale: it is the only thing on screen carrying
-          // the link to go and decide, and nothing would read it back,
-          // because the read-once effect skips a paused Run by design.
-          if (held?.state !== 'working' && !(held?.state === 'blocked' && held.blocked_on === 'workspace')) return current
-          const { [runId]: _dropped, ...rest } = current
-          return rest
-        })
+        // screen saying the Agent is still working with nothing to correct
+        // it. What was streamed stays where it is — a dropped connection is
+        // no reason to take the work away — but it is marked stale: the next
+        // poll streams a live Run again, and a Run that has since settled is
+        // read back even though a turn is held for it. Either replaces it.
+        staleTurns.current.add(runId)
         fetchedTurns.current.delete(runId)
+        setTurnReadTick(tick => tick + 1)
       }).finally(() => {
         controller.abort()
         if (streamControllers.current.get(runId) === controller) streamControllers.current.delete(runId)
       })
     }
-  }, [loadMessages, scope])
+  }, [forgetRuns, loadMessages, scope])
 
   const retryRun = useCallback(async (runId: string) => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
     const retried = await roomsApi.retryMessage(roomId, conversationId, runId, scope)
-    if (scope.signal?.aborted) return
+    if (scope.signal?.aborted || conversationRefusedRef.current) return
+    pageReplacementRef.current = { pending: true }
     watchRuns(retried.run_ids)
-    await loadMessages({ replace: true })
+    await loadMessages()
   }, [conversationId, loadMessages, roomId, watchRuns, scope])
 
   // A new conversation starts from nothing and follows its tail.
@@ -638,7 +817,8 @@ function ConversationSurfaceContent({
     setMessagesLoading(true)
     setMessagesOwner(null)
     setMessages([])
-    setHasOlderMessages(false)
+    setOlderPageAvailable(false)
+    setExhaustedBefore(null)
     setRuns({})
     setLiveTurns({})
     setDiscussions({})
@@ -649,11 +829,19 @@ function ConversationSurfaceContent({
     setLiveChoice(null)
     setLiveDeliveries([])
     fetchedTurns.current.clear()
+    staleTurns.current.clear()
+    unsettledReads.current.clear()
+    refusedRunsRef.current = new Set()
+    setRefusedRuns(refusedRunsRef.current)
+    withheldTurnsRef.current = new Set()
+    setWithheldTurns(withheldTurnsRef.current)
+    conversationRefusedRef.current = false
+    setConversationRefused(false)
     referencesAttachedRef.current = false
     refreshFailures.current = 0
     lastRefreshStartedAt.current = -Infinity
-    authoritativePageRef.current = false
-    cachedDisplayRef.current = false
+    cacheProbeSupersededRef.current = false
+    pageReplacementRef.current = { pending: false }
     if (cacheScope && conversationId && readConversationPage(cacheScope)) {
       // A revisit paints the held latest page only once a fresh read through
       // the same Room/conversation gates has succeeded and still ends at the
@@ -662,48 +850,52 @@ function ConversationSurfaceContent({
       const ticket = conversationPageTicket()
       roomsApi.messages(roomId, conversationId, { limit: 1, offset: 0 }, scope)
         .then(probe => {
-          if (cancelled || scope.signal?.aborted || authoritativePageRef.current || !isCurrentConversationPageTicket(ticket)) return
+          if (cancelled || scope.signal?.aborted || cacheProbeSupersededRef.current || conversationRefusedRef.current || !isCurrentConversationPageTicket(ticket)) return
           const cached = readConversationPage(cacheScope)
           if (!cached) return
           if (probe.conversation?.id !== conversationId || messageFingerprint(probe.items.at(-1)) !== cached.newest) {
             invalidateConversationPages({ roomId, conversationId })
             return
           }
-          cachedDisplayRef.current = true
+          pageReplacementRef.current = { pending: true }
           setMessages(cached.items)
           setMessagesOwner(conversationId)
           setMessagesLoading(false)
         })
-        .catch(error => { if (isConversationAccessRefusal(error)) invalidateConversationPages({ roomId, conversationId }) })
+        .catch(error => { if (!cancelled && isConversationAccessRefusal(error)) refuseConversation(error) })
     }
     loadMessages()
       .catch(error => {
         if (!cancelled && !scope.signal?.aborted && !isTransientNetworkFailure(error)) {
           toast.error(errMsg(error))
-          readErrorRef.current?.(error)
+          // A refusal has already been reported, once, when it was confirmed.
+          if (!isConversationAccessRefusal(error)) readErrorRef.current?.(error)
         }
       })
       .finally(() => { if (!cancelled) setMessagesLoading(false) })
     return () => { cancelled = true }
-  }, [cacheScope, conversationId, loadMessages, roomId, scope])
+  }, [cacheScope, conversationId, loadMessages, refuseConversation, roomId, scope])
 
   // Poll faster while a Run is live; never while a send is in flight, or a
   // poll issued before the send can land after it and hide the message just
   // written.
   const hasRunningRuns = Object.values(runs).some(run => !isTerminalRunStatus(run.status))
   const refreshIntervalMs = hasRunningRuns ? 2500 : 5000
-  const refreshVisibleConversation = useCallback(async () => {
+  const refreshVisibleConversation = useCallback(async (signal: AbortSignal) => {
     const now = performance.now()
     if (sendingRef.current || now - lastRefreshStartedAt.current < refreshIntervalMs) return
     lastRefreshStartedAt.current = now
     try {
-      await loadMessages()
+      await loadMessages(signal)
     } catch (error) {
-      if (scope.signal?.aborted || document.visibilityState !== 'visible' || !isTransientNetworkFailure(error)) return
+      // A refusal ended this conversation's reads where it was confirmed. A
+      // connection that failed or a 5xx is retried quietly, then said once.
+      if (signal.aborted || scope.signal?.aborted || document.visibilityState !== 'visible' || !isTurnStreamInterruption(error)) return
       if (++refreshFailures.current === 3) toast.error(t('conversation_ui.surface.refresh_unavailable'))
     }
   }, [loadMessages, refreshIntervalMs, scope, t])
-  usePeriodicRefresh(refreshVisibleConversation, refreshIntervalMs, Boolean(conversationId))
+  // A refused conversation is not polled: asking again changes nothing.
+  usePeriodicRefresh(refreshVisibleConversation, refreshIntervalMs, Boolean(conversationId) && !conversationRefused)
 
   useEffect(() => {
     const controllers = streamControllers.current
@@ -716,14 +908,17 @@ function ConversationSurfaceContent({
   useEffect(() => {
     // A paused Run is watched too: it is waiting on a person, not finished,
     // and the stream carries the rest of the turn once they decide.
+    // A summary-only Run's turn is withheld; asking would only be refused.
     watchRuns(Object.values(runs)
-      .filter(run => !isTerminalRunStatus(run.status) || run.status === 'waiting_for_review')
+      .filter(run => turnReadable(run) && (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review'))
       .map(run => run.id))
   }, [runs, watchRuns])
 
   // Runs whose reply is already a message here. Their turn has been said.
   const repliedRunIds = new Set(messages.flatMap(message =>
     message.role === 'assistant' && message.run_id ? [message.run_id] : []))
+  const repliedRunIdsRef = useRef(repliedRunIds)
+  repliedRunIdsRef.current = repliedRunIds
   const allDelegatedRunIds = delegatedChildren(messages, runs)
 
   useEffect(() => {
@@ -734,8 +929,11 @@ function ConversationSurfaceContent({
     // and a Run that failed after writing its reply would lose both its steps
     // and the fact that it failed.
     for (const run of Object.values(runs)) {
-      if (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review') continue
-      if (liveTurns[run.id] || fetchedTurns.current.has(run.id)) continue
+      if (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review' || !turnReadable(run)) continue
+      // A held turn is current unless it was marked stale, which is the one
+      // case in which a Run a turn is held for is read again.
+      if ((liveTurns[run.id] && !staleTurns.current.has(run.id)) || fetchedTurns.current.has(run.id)) continue
+      if (withheldTurnsRef.current.has(run.id)) continue
       // Marked while the request is open, so a render mid-flight does not ask
       // again — and released if it fails, so the next poll can. Keeping the
       // mark on failure would turn one blip into permanent silence about a
@@ -746,14 +944,47 @@ function ConversationSurfaceContent({
         // history: the reply is written before `chat_completed`, so a turn
         // read back can still say `working` on finished work — and a read is
         // not a stream, so nothing here would ever correct it.
-        .then(turn => setLiveTurns(current => {
-          const state = readBackTurnState(turn.state, turn.blocked_on)
-          return {
-            ...current,
-            [run.id]: { ...turn, state, blocked_on: state === 'blocked' ? turn.blocked_on : null },
+        .then(turn => {
+          if (conversationRefusedRef.current || refusedRunsRef.current.has(run.id)) return
+          // Still `working` with no reply on the page: the Run succeeded but
+          // its reply is not published yet, and the finalizer can still fail
+          // it. Settling it as finished here would be the one answer nothing
+          // later corrects, so it stays working and is read again with the
+          // next few polls. The mark stays until then, so no render re-asks.
+          const reads = unsettledReads.current.get(run.id) ?? 0
+          if (turn.state === 'working' && !repliedRunIdsRef.current.has(run.id) && reads < UNSETTLED_TURN_READS) {
+            unsettledReads.current.set(run.id, reads + 1)
+            staleTurns.current.add(run.id)
+            setLiveTurns(current => ({ ...current, [run.id]: turn }))
+            return
           }
-        }))
-        .catch(() => { fetchedTurns.current.delete(run.id) })
+          staleTurns.current.delete(run.id)
+          unsettledReads.current.delete(run.id)
+          setLiveTurns(current => {
+            const state = readBackTurnState(turn.state, turn.blocked_on)
+            return {
+              ...current,
+              [run.id]: { ...turn, state, blocked_on: state === 'blocked' ? turn.blocked_on : null },
+            }
+          })
+        })
+        .catch(error => {
+          fetchedTurns.current.delete(run.id)
+          if (!isRunReadRefusal(error) || conversationRefusedRef.current) return
+          // Refused: this turn is not the viewer's to read, though the Run
+          // itself was. Asking again on every render changes nothing, so it
+          // is remembered as withheld and whatever was held of it goes. The
+          // Run stays, so its place in a delegation group does not move.
+          staleTurns.current.delete(run.id)
+          unsettledReads.current.delete(run.id)
+          withheldTurnsRef.current = new Set([...withheldTurnsRef.current, run.id])
+          setWithheldTurns(withheldTurnsRef.current)
+          setLiveTurns(current => {
+            if (!current[run.id]) return current
+            const { [run.id]: _withheld, ...rest } = current
+            return rest
+          })
+        })
     }
   }, [runs, repliedRunIds, liveTurns])
 
@@ -769,7 +1000,9 @@ function ConversationSurfaceContent({
   const roomAgents = detail?.agent_members.map(member => ({
     id: member.agent_id, name: member.agent_name, kind: member.agent_kind, status: member.status,
   })) ?? []
-  const participantAgents=roomAgents.filter(agent=>!participantAgentIds||participantAgentIds.includes(agent.id))
+  const participantIds = participantAgentIds && new Set(participantAgentIds)
+  const participantAgents=roomAgents.filter(agent=>!participantIds||participantIds.has(agent.id))
+  const preferredRecipient = participantAgents.find(agent => agent.id === recipientAgentId && agent.status === 'active')
   const labelAgents = [...roomAgents, ...agents.filter(agent => !roomAgents.some(item => item.id === agent.id))]
   // Read at send time only, for naming the Agent an addition went to.
   const labelAgentsRef = useRef(labelAgents)
@@ -789,7 +1022,7 @@ function ConversationSurfaceContent({
       ?? 'the Manager'
   }
   const configurableAgentKey = roomAgents
-    .filter(agent => agent.status === 'active' && (!participantAgentIds || participantAgentIds.includes(agent.id)))
+    .filter(agent => agent.status === 'active' && (!participantIds || participantIds.has(agent.id)))
     .map(agent => agent.id)
     .sort()
     .join(':')
@@ -818,9 +1051,16 @@ function ConversationSurfaceContent({
   // Who the next message reaches: the manager when it is handed to them to
   // arrange or names nobody, otherwise the Agents it addresses.
   const composerRoute = useMemo(() => roomMessageRoute(composer, managerAgentId), [composer, managerAgentId])
+  const activeDiscussion = Object.values(discussions).find(item =>
+    item.session_id === conversationId && item.status === 'active') ?? null
+  const usePreferredRecipient = composerRoute.routing_mode === 'direct' && !composerRoute.recipient_segments.length
+    && !(activeDiscussion && discussionSendMode === 'join')
+  const preferredRecipientUnavailable = usePreferredRecipient && !!recipientAgentId && !preferredRecipient
+
   const addressedAgentIds = useMemo(
-    () => roomMessageRecipientIds(composerRoute, managerAgentId),
-    [composerRoute, managerAgentId],
+    () => roomMessageRecipientIds(composerRoute,
+      usePreferredRecipient ? preferredRecipient?.id ?? managerAgentId : managerAgentId),
+    [composerRoute, managerAgentId, preferredRecipient?.id, usePreferredRecipient],
   )
   const inputCapabilityMessage = useMemo(() => {
     if (!inputParts.some(part => part.kind === 'image')) return null
@@ -889,34 +1129,40 @@ function ConversationSurfaceContent({
     })
   }, [backendCatalogs, sessionConfig])
 
-  const activeDiscussion = Object.values(discussions).find(item =>
-    item.session_id === conversationId && item.status === 'active') ?? null
-
-  const sendMessage = useCallback(async (confirmDisclosure?: string[], liveTarget: RoomLiveTarget | null = 'auto', chosen?: RoomLiveInputCandidate) => {
-    const text = withPastedText(composer.text, pastedText)
+  const sendMessage = useCallback(async (confirmDisclosure?: string[], liveTarget: RoomLiveTarget | null = 'auto', chosen?: RoomLiveInputCandidate, transcript = '') => {
+    const appendedText = withPastedText(transcript, pastedText)
+    const text = withPastedText(composer.text, appendedText)
     if (!conversationId || sendingRef.current || savingSettings > 0 || !executionReady) return
     // A Run the person chose is only ever the target of this exact text-only draft. If the draft now
     // carries what a running turn cannot take, the choice is refused, never turned into an ordinary send.
     const explicitTarget = typeof liveTarget === 'object' && liveTarget !== null
     if (explicitTarget && (inputParts.length > 0 || implicitInputResource || references?.length || focusRefs?.length
       || (activeDiscussion && discussionSendMode === 'join'))) {
-      setLiveChoice({ candidates: [], unavailable: true })
+      setLiveChoice({ candidates: [], unavailable: true, transcript })
       return
     }
     if (!settingsDraft.beforeSend()) return
-    const route = roomMessageRoute(composer, managerAgentId)
+    const route = composerRoute
     const routingMode = route.routing_mode
-    const segments = route.recipient_segments
+    if (preferredRecipientUnavailable) return
+    const rawSegments = usePreferredRecipient && preferredRecipient
+      ? [{ recipient_agent_ids: [preferredRecipient.id], content: composer.text }]
+      : route.recipient_segments
+    const segments = rawSegments
       .map((segment, index, all) => ({ recipient_agent_ids: uniqueIds(segment.recipient_agent_ids),
-        content: withPastedText(segment.content, index === all.length - 1 ? pastedText : '') }))
+        content: withPastedText(segment.content, index === all.length - 1 ? appendedText : '') }))
       .filter(segment => segment.recipient_agent_ids.length > 0 && (segment.content || inputParts.length > 0 || implicitInputResource))
     const recipientAgentIds = uniqueIds(
       routingMode === 'agent_coordination' || segments.length === 0
         ? managerAgentId ? [managerAgentId] : []
         : segments.flatMap(segment => segment.recipient_agent_ids),
     )
+    const submittedDraft = draftRef.current
+    const submissionEpoch = sessionEpoch()
+    let submission: ReturnType<typeof beginSubmission> | undefined
+    let accepted = false
     sendingRef.current = true
-    setSending(true)
+    setSendPhase('posting')
     void scrolling.scrollToBottom()
     try {
       let effectiveInputParts = inputParts.filter(part => !implicitInputResource || !sameCurrentFilePart(part, implicitInputResource))
@@ -969,10 +1215,34 @@ function ConversationSurfaceContent({
       const fingerprint = JSON.stringify([scope.spaceId, roomId, conversationId, body])
       const idempotencyKey = sendKeyRef.current?.fingerprint === fingerprint ? sendKeyRef.current.key : crypto.randomUUID()
       sendKeyRef.current = { fingerprint, key: idempotencyKey }
-      const dispatched = await roomsApi.sendMessage(roomId, conversationId, body, { ...scope, idempotencyKey })
-      sendKeyRef.current = null
+      const promotedDestination = `room:${roomId}:new`
+      const promotedDraft = draftPromotedTo.current === conversationId ? readConversationDraft(promotedDestination) : null
+      const pending = beginSubmission(submittedDraft, inputParts)
+      submission = pending
+      const onAccepted = () => {
+        if (accepted) return
+        accepted = true
+        if (!scope.signal?.aborted) setSendPhase('reading')
+        sendKeyRef.current = null
+        if (pending.accept()) {
+          setRestoredDraft(null)
+          setResetToken(value => value + 1)
+        }
+        if (promotedDraft && submissionEpoch === sessionEpoch()) {
+          const stored = readConversationDraft(promotedDestination)
+          if (stored?.edit_id === promotedDraft.edit_id && stored?.saved_at === promotedDraft.saved_at) {
+            clearConversationDraft(promotedDestination)
+          }
+        }
+        if (draftPromotedTo.current === conversationId) draftPromotedTo.current = null
+      }
+      const dispatched = await roomsApi.sendMessage(roomId, conversationId, body, { ...scope, idempotencyKey, onAccepted })
+      onAccepted()
       if (scope.signal?.aborted) return
       setLiveChoice(null)
+      // An in-flight read can still describe the list before this receipt.
+      requestSequence.current += 1
+      cacheProbeSupersededRef.current = true
       if ('live' in dispatched) {
         watchRuns([dispatched.live.run_id])
         setMessages(current => uniqueMessages([...current, dispatched.message]))
@@ -985,34 +1255,31 @@ function ConversationSurfaceContent({
           request: { ...request, input_parts: undefined }, recipient_agent_ids: recipientAgentIds,
         }])
       } else if ('queued' in dispatched) {
-        // A poll already in flight read the list before this message joined it.
-        requestSequence.current += 1
         const queued = dispatched.queued
         if (queued) setQueued(current => [...current.filter(item => item.id !== queued.id), queued])
         else void loadMessages().catch(() => undefined)
       } else {
         watchRuns(dispatched.run_ids)
         setMessages(current => uniqueMessages([...current, dispatched.message]))
-        if (dispatched.conversation?.id === conversationId) {
-          conversationUpdatedRef.current?.(dispatched.conversation)
-        }
+      }
+      if ('conversation' in dispatched && dispatched.conversation?.id === conversationId) {
+        conversationUpdatedRef.current?.(dispatched.conversation)
       }
       onSentRef.current?.()
-      clearConversationDraft(draftDestination)
-      if (draftPromotedTo.current === conversationId) {
-        clearConversationDraft(`room:${roomId}:new`)
-        draftPromotedTo.current = null
-      }
-      setPastedText('')
-      setResetToken(value => value + 1)
     } catch (error) {
+      if (scope.signal?.aborted) return
+      if (accepted) {
+        void loadMessages().catch(() => undefined)
+        onSentRef.current?.()
+        return
+      }
       // A refusal the server answered settles this attempt: nothing was recorded, so the next is new.
       if (roomSendWasRefused(error)) sendKeyRef.current = null
       // The one refusal the person can answer. Held rather than reported: the
       // dialog names who would gain access and re-sends with their ids, and
       // the composer keeps what was typed so nothing is lost either way.
       if (error instanceof ApiRequestError && error.code === 'reference_disclosure_confirmation_required') {
-        setDisclosure(disclosureRequestFrom(error))
+        setDisclosure({ ...disclosureRequestFrom(error), transcript })
         return
       }
       // Several active Runs could take it, or the chosen one no longer can, and nothing was recorded or
@@ -1020,7 +1287,7 @@ function ConversationSurfaceContent({
       if (error instanceof ApiRequestError && (error.code === ROOM_LIVE_INPUT_CHOICE_REQUIRED || error.code === ROOM_LIVE_INPUT_TARGET_UNAVAILABLE)) {
         const candidates = Array.isArray(error.payload?.candidates) ? error.payload.candidates as RoomLiveInputCandidate[] : []
         const unavailable = error.code === ROOM_LIVE_INPUT_TARGET_UNAVAILABLE
-        setLiveChoice(candidates.length > 0 || unavailable ? { candidates, unavailable } : null)
+        setLiveChoice(candidates.length > 0 || unavailable ? { candidates, unavailable, transcript } : null)
         if (candidates.length === 0 && !unavailable) toast.error(errMsg(error))
         return
       }
@@ -1040,10 +1307,11 @@ function ConversationSurfaceContent({
       }
       toast.error(errMsg(error))
     } finally {
+      submission?.finish()
       sendingRef.current = false
-      setSending(false)
+      setSendPhase('idle')
     }
-  }, [activeDiscussion, composer, configuredBackendsFor, conversationId, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, setPastedText, loadMessages, managerAgentId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings])
+  }, [activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, preferredRecipient, preferredRecipientUnavailable, usePreferredRecipient, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings])
 
   // A changed draft is a different send: a pending choice no longer applies to it. Everything that
   // decides whether and where the text could go counts — its words, route, attachments, references,
@@ -1068,7 +1336,7 @@ function ConversationSurfaceContent({
     if (!entry || entry.state !== 'not_injected' || !conversationId) return
     if (sendingRef.current || savingSettings > 0 || !executionReady || !settingsDraft.beforeSend()) return
     sendingRef.current = true
-    setSending(true)
+    setSendPhase('posting')
     const attempt = entry.resendAttempt ?? {
       key: crypto.randomUUID(),
       body: { ...entry.request, backends: configuredBackendsFor(entry.recipient_agent_ids) },
@@ -1077,8 +1345,11 @@ function ConversationSurfaceContent({
     try {
       const dispatched = await roomsApi.sendMessage(roomId, conversationId, attempt.body, { ...scope, idempotencyKey: attempt.key })
       if (scope.signal?.aborted) return
-      if ('queued' in dispatched) {
+      if (!('live' in dispatched)) {
         requestSequence.current += 1
+        cacheProbeSupersededRef.current = true
+      }
+      if ('queued' in dispatched) {
         const queued = dispatched.queued
         if (queued) setQueued(current => [...current.filter(item => item.id !== queued.id), queued])
         else void loadMessages().catch(() => undefined)
@@ -1097,7 +1368,7 @@ function ConversationSurfaceContent({
       toast.error(errMsg(error))
     } finally {
       sendingRef.current = false
-      setSending(false)
+      setSendPhase('idle')
     }
   }, [configuredBackendsFor, conversationId, dismissLiveDelivery, executionReady, liveDeliveries, loadMessages, roomId, savingSettings, scope, scrolling, settingsDraft, watchRuns])
 
@@ -1106,7 +1377,7 @@ function ConversationSurfaceContent({
     if (!preview.proposal_id) throw new Error(t('conversation_ui.surface.proposal_gone'))
     if (sendingRef.current) throw new Error(t('conversation_ui.surface.wait_reply'))
     sendingRef.current = true
-    setSending(true)
+    setSendPhase('posting')
     void scrolling.scrollToBottom()
     setContinuation({ proposalId: preview.proposal_id, action, phase: 'submitting', runIds: [] })
     try {
@@ -1129,7 +1400,7 @@ function ConversationSurfaceContent({
       throw error
     } finally {
       sendingRef.current = false
-      setSending(false)
+      setSendPhase('idle')
     }
   }, [configuredBackendsFor, conversationId, managerAgentId, onBeforeContinue, roomId, watchRuns, scope])
 
@@ -1148,9 +1419,10 @@ function ConversationSurfaceContent({
    * server, re-read as the transcript grows or a Run settles (a finished Run
    * folds its live reading into the cache), when a discussion's record
    * changes (a hold starting or lifting bumps it), and periodically while
-   * the page is visible.
+   * the page is visible. Not for a conversation refused to this viewer: its
+   * line goes with the rest of it, and nothing is read for it again.
    */
-  const { quota, adopt: adoptQuota, refresh: refreshQuota } = useConversationQuota(roomId, conversationId, scope, { userId, spaceId: quotaSpaceId }, [messages.length, discussionsVersion, settledRunCount])
+  const { quota, adopt: adoptQuota, refresh: refreshQuota } = useConversationQuota(roomId, conversationRefused ? null : conversationId, scope, { userId, spaceId: quotaSpaceId }, [messages.length, discussionsVersion, settledRunCount])
 
   // "Continue anyway": the held turns are admitted now; their Runs arrive on
   // the next read, and each discussion's header re-reads its hold.
@@ -1181,10 +1453,13 @@ function ConversationSurfaceContent({
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
     if (sendingRef.current) throw new Error(t('conversation_ui.surface.wait_send'))
     sendingRef.current = true
-    setSending(true)
+    setSendPhase('posting')
     void scrolling.scrollToBottom()
     try {
       const opened = await roomsApi.openDiscussion(roomId, conversationId, request, scope)
+      if (scope.signal?.aborted) return
+      requestSequence.current += 1
+      cacheProbeSupersededRef.current = true
       keepDiscussion(opened.discussion)
       setDiscussionSendMode('join')
       watchRuns(opened.run_ids)
@@ -1194,7 +1469,7 @@ function ConversationSurfaceContent({
       setDiscussionDialogOpen(false)
     } finally {
       sendingRef.current = false
-      setSending(false)
+      setSendPhase('idle')
     }
   }, [conversationId, keepDiscussion, roomId, watchRuns, scope])
 
@@ -1255,11 +1530,19 @@ function ConversationSurfaceContent({
   // One workspace summary per request group, under its main Agent's final
   // reply, once every Run in it has settled; each batch once (see
   // planTurnSummaries). Pending work leaves out only what a summary displays.
-  const summaryByAnchor = planTurnSummaries(roomTurnGroups(messages, runs), runs)
   const { presented: presentedChangeSetIds, report: reportPresented } = usePresentedChanges()
   const collaborationReminder = messagesReady ? messages.filter(isCollaborationReminder).pop() : undefined
   const reminderDismissalKey = `rainver:collaboration-reminder:${JSON.stringify([userId, quotaSpaceId, roomId, conversationId])}`
   const timelineMessages = messages.filter(message => !isCollaborationReminder(message))
+  const settledReplyRunIds = new Set(timelineMessages.flatMap(message =>
+    message.run_id && isSettledRoomReply(message) ? [message.run_id] : []))
+  const turnGroups = roomTurnGroups(messages, runs)
+  const summaryByAnchor = planTurnSummaries(turnGroups, runs)
+  const activityRuns = currentRoomActivity(
+    timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
+    turnGroups, runs, allDelegatedRunIds,
+  ).filter(run => (!isTerminalRunStatus(run.status) || run.status === 'waiting_for_review')
+    && !settledReplyRunIds.has(run.id) && liveTurns[run.id]?.state !== 'done' && liveTurns[run.id]?.state !== 'failed')
   const timelineItems = groupDiscussionMessages(timelineMessages, discussions)
   const lastSegment = new Map(timelineItems.flatMap(item =>
     item.kind === 'discussion' ? [[item.discussionId, item.segment] as const] : []))
@@ -1270,8 +1553,23 @@ function ConversationSurfaceContent({
     timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
     runs,
     [...pendingTurnIds].filter(runId => !discussionRunIds.has(runId)),
+    refusedRuns,
   )
   const placedRunIds = new Set([...liveRunAnchors.values()].flat())
+  // A late reply from an older request can land after the current request's
+  // anchor. Keep its persisted position and show current work after the history.
+  const currentRunIds = new Set(activityRuns.map(run => run.id))
+  const currentTail = [...placedRunIds].filter(id => currentRunIds.has(id) && !discussionRunIds.has(id))
+  const currentTailIds = new Set(currentTail)
+  const renderAnchoredRuns = (anchor: string | null) => liveRunAnchors.get(anchor)?.filter(id => !currentTailIds.has(id)).map(renderAgentTurn)
+
+  // Each recipient Run of a person's message, with every Run a retry of it dispatches again.
+  const retryBatches = new Map(timelineMessages.flatMap(message => {
+    if (message.role !== 'user') return []
+    const batch = retryBatchRunIds(message)
+    return batch.map(runId => [runId, batch] as const)
+  }))
+  const retryBlockFor = (runId: string) => roomRetryBlock(runId, retryBatches.get(runId), runs)
 
   const renderAgentTurn = (runId: string) => (
     <RoomAgentTurn
@@ -1281,13 +1579,28 @@ function ConversationSurfaceContent({
       agentName={agentNameForRun(runId)}
       delegatedBy={allDelegatedRunIds.has(runId) ? delegatorNameForRun(runId) : undefined}
       run={runs[runId]}
+      withheld={withheldTurns.has(runId)}
       projectId={detail?.room.project_id ?? null}
       onRetry={readOnly || allDelegatedRunIds.has(runId) ? undefined : retryRun}
+      retryBlocked={retryBlockFor(runId)}
     />
   )
 
+  const renderWorkspaceSummary = (message: RoomMessage) => {
+    const group = summaryByAnchor.get(message.id)
+    return group && (
+      <TurnWorkspaceSummary
+        runs={group.runs}
+        exclude={group.exclude}
+        onPresented={ids => reportPresented(message.id, ids)}
+        projectId={detail?.room.project_id ?? null}
+        agentName={run => agentNameForRun(run.id)}
+      />
+    )
+  }
+
   /** One message as the transcript shows it, inside a discussion or not. */
-  const renderMessage = (message: RoomMessage) => {
+  const renderMessage = (message: RoomMessage, includeAnchoredRuns = true, includeSummary = true) => {
     const notice = discussionNoticeOf(message)
     if (notice) return (
       <DiscussionNoticeCard
@@ -1311,16 +1624,9 @@ function ConversationSurfaceContent({
         projectId={detail?.room.project_id ?? null}
       />
     )
-    const group = summaryByAnchor.get(message.id)
-    const summary = group && (
-      <TurnWorkspaceSummary
-        runs={group.runs}
-        exclude={group.exclude}
-        onPresented={ids => reportPresented(message.id, ids)}
-        projectId={detail?.room.project_id ?? null}
-        agentName={run => agentNameForRun(run.id)}
-      />
-    )
+    const summary = includeSummary ? renderWorkspaceSummary(message) : undefined
+    const runIds = message.role === 'assistant' ? messageRunIds(message) : []
+    const liveRunId = runIds.find(id => liveTurns[id])
     return (
       <Fragment key={message.id}>
         <RoomMessageView
@@ -1334,14 +1640,13 @@ function ConversationSurfaceContent({
           viewerUserId={userId ?? null}
           agents={labelAgents}
           humans={humans}
-          turn={message.role === 'assistant'
-            ? messageRunIds(message).map(runId => liveTurns[runId]).find(Boolean)
-            : undefined}
-          runIds={message.role === 'assistant' ? messageRunIds(message) : []}
+          turn={liveRunId === undefined ? undefined : liveTurns[liveRunId]}
+          runIds={runIds}
           delegatedRunIds={[...allDelegatedRunIds]}
           runs={runs}
           projectId={detail?.room.project_id ?? null}
           onRetry={readOnly ? undefined : retryRun}
+          retryBlockFor={retryBlockFor}
           onActionDecision={readOnly ? undefined : continueAfterDecision}
           footer={message.role === 'assistant' && summary ? summary : undefined}
         />
@@ -1350,11 +1655,54 @@ function ConversationSurfaceContent({
           visible group message, independent of Agent role.
           A turn with its own reply is rendered through that message instead.
         */}
-        {liveRunAnchors.get(message.id)?.map(renderAgentTurn)}
+        {includeAnchoredRuns && renderAnchoredRuns(message.id)}
         {/* A turn that wrote no main reply (it failed) keeps its summary after its own turn. */}
         {summary && message.role !== 'assistant' && <div className="flex w-full justify-start pr-6">{summary}</div>}
       </Fragment>
     )
+  }
+
+  const renderWithDelegatedGroups = <Item,>(
+    items: readonly Item[],
+    messageOf: (item: Item) => RoomMessage | undefined,
+    render: (item: Item) => ReactNode,
+  ) => {
+    const rows: ReactNode[] = []
+    let batch: RoomMessage[] = []
+    const flush = () => {
+      if (batch.length === 1) rows.push(renderMessage(batch[0]!, false))
+      if (batch.length > 1) rows.push(
+        <details key={`delegated-results:${batch[0]!.id}`} className="min-w-0 rounded-lg border border-border bg-muted/30 px-3 py-2">
+          <summary className="cursor-pointer text-xs text-muted-foreground">
+            {t('conversation_ui.surface.delegated_results_group', { count: batch.length })}
+          </summary>
+          <div className="mt-2 flex min-w-0 flex-col gap-2">{batch.map(message => renderMessage(message, false, false))}</div>
+        </details>,
+        ...batch.filter(message => summaryByAnchor.has(message.id)).map(message =>
+          <Fragment key={`workspace-summary:${message.id}`}>{renderWorkspaceSummary(message)}</Fragment>),
+      )
+      batch = []
+    }
+    for (const item of items) {
+      const message = messageOf(item)
+      const ids = message ? messageRunIds(message) : []
+      const liveRunId = ids.find(id => liveTurns[id])
+      const turn = liveRunId === undefined ? undefined : liveTurns[liveRunId]
+      if (message && canFoldDelegatedReply(message, ids, runs, turn, ids.some(id => allDelegatedRunIds.has(id)))
+        && !isWorkspaceIntegrationNotice(message) && !discussionNoticeOf(message) && !messageReference(message.metadata_json)
+        && !decidableByViewer(metadataActionPreviews(message.metadata_json), userId).some(isInlineActionPreview)) {
+        batch.push(message)
+        if (liveRunAnchors.get(message.id)?.some(id => !currentTailIds.has(id))) {
+          flush()
+          rows.push(...(renderAnchoredRuns(message.id) ?? []))
+        }
+      } else {
+        flush()
+        rows.push(render(item))
+      }
+    }
+    flush()
+    return rows
   }
 
   const settingsLocked = scope.actionRole === 'worker' || scope.actionRole === 'viewer' || sending
@@ -1400,8 +1748,16 @@ function ConversationSurfaceContent({
     }
   }))
 
+  // Confirmed unreadable: nothing of the conversation is held any more, and
+  // there is no composer to send into it.
+  if (conversationRefused) return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="conversation-unavailable">
+      <p role="status" className="py-12 text-center text-sm text-muted-foreground">{t('conversation_ui.surface.unavailable')}</p>
+    </div>
+  )
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-conversation-shortcut-scope className="flex min-h-0 flex-1 flex-col">
       {picked.length > 0 && (
         <PickToolbar
           count={picked.length}
@@ -1439,7 +1795,7 @@ function ConversationSurfaceContent({
         {!messagesLoading && messages.length === 0 && !liveRunAnchors.has(null) && (
           <p className="py-12 text-center text-sm text-muted-foreground">{emptyHint ?? t('conversation_ui.surface.no_messages')}</p>
         )}
-        {timelineItems.map(item => item.kind === 'message'
+        {renderWithDelegatedGroups(timelineItems, item => item.kind === 'message' ? item.message : undefined, item => item.kind === 'message'
           ? renderMessage(item.message)
           : (
             <DiscussionGroup
@@ -1456,22 +1812,14 @@ function ConversationSurfaceContent({
               onExtend={!readOnly && detail?.viewer_can_write ? extendDiscussion : undefined}
               onContinueAnyway={!readOnly && detail?.viewer_can_write ? continuePastQuota : undefined}
             >
-              {item.messages.map(renderMessage)}
+              {renderWithDelegatedGroups(item.messages, message => message, renderMessage)}
               {lastSegment.get(item.discussionId) === item.segment && uniqueIds((discussionDetails[item.discussionId]?.waves ?? [])
                 .flatMap(wave => wave.run_ids))
-                .filter(runId => !repliedRunIds.has(runId) && !placedRunIds.has(runId))
+                .filter(runId => !repliedRunIds.has(runId) && !placedRunIds.has(runId) && !refusedRuns.has(runId))
                 .map(renderAgentTurn)}
             </DiscussionGroup>
           ))}
-        {liveRunAnchors.get(null)?.map(renderAgentTurn)}
-        {conversationId && detail?.room.project_id && !messagesLoading && (
-          <ConversationPendingWork
-            conversationId={conversationId}
-            presented={presentedChangeSetIds}
-            refreshToken={`${messages.length}:${settledRunCount}`}
-            agentName={agentId => labelAgents.find(agent => agent.id === agentId)?.name}
-          />
-        )}
+        {renderAnchoredRuns(null)}
         {queued.map(item => (
           <QueuedMessageCard
             key={item.id}
@@ -1496,15 +1844,24 @@ function ConversationSurfaceContent({
             const attachTo = disclosure?.attachTo
             setDisclosure(null)
             if (attachTo) void attachPickTo(attachTo, confirmUserIds)
-            else void sendMessage(confirmUserIds)
+            else void sendMessage(confirmUserIds, 'auto', undefined, disclosure?.transcript)
           }}
         />
           {pendingControls}
+          {currentTail.map(renderAgentTurn)}
+          {conversationId && detail?.room.project_id && !messagesLoading && (
+            <ConversationPendingWork
+              conversationId={conversationId}
+              presented={presentedChangeSetIds}
+              refreshToken={`${messages.length}:${settledRunCount}`}
+              agentName={agentId => labelAgents.find(agent => agent.id === agentId)?.name}
+            />
+          )}
         </ConversationContent>
         <ConversationScrollButton className="absolute bottom-3 left-1/2 -translate-x-1/2" />
       </Conversation>
       <ConversationActivity
-        runs={activeRuns.filter(run => liveTurns[run.id]?.state !== 'done' && liveTurns[run.id]?.state !== 'failed')}
+        runs={activityRuns}
         turns={liveTurns}
         agentName={agentNameForRun}
         allowCommands={!readOnly}
@@ -1538,34 +1895,46 @@ function ConversationSurfaceContent({
         )}
         {runSettings}
         {composerAttachments}
+        {recipientAgentId && (
+          <div className="flex flex-wrap items-center gap-2 px-2 text-xs">
+            <span role={preferredRecipient ? 'status' : 'alert'}>{preferredRecipient
+              ? t('conversation_ui.surface.addressed_agent', { name: preferredRecipient.name })
+              : t('conversation_ui.surface.addressed_agent_unavailable')}</span>
+            <Button type="button" size="sm" variant="ghost" className="max-md:min-h-[44px]" onClick={onClearRecipient}>
+              {t('conversation_ui.surface.clear_addressed_agent')}
+            </Button>
+          </div>
+        )}
         <ConversationQuotaLine
           quota={quota}
           onContinueAnyway={!readOnly && detail?.viewer_can_write ? continuePastQuota : undefined}
           dismissalScope={userId && quotaSpaceId ? { userId, spaceId: quotaSpaceId } : null}
         />
-        <ConversationCollaborationLine roomId={roomId} conversationId={conversationId} scope={scope}
-          changeSignals={[messages.length, settledRunCount]} readOnly={readOnly} />
         <RoomLiveInputStatus deliveries={liveDeliveries} scope={scope} onState={updateLiveDelivery}
           disabled={sending || savingSettings > 0 || !executionReady}
           onDismiss={dismissLiveDelivery} onResend={resendLiveDelivery} />
         {liveChoice && (
           <RoomLiveInputChoice candidates={liveChoice.candidates} unavailable={liveChoice.unavailable}
             disabled={sending || savingSettings > 0 || !executionReady}
-            onChoose={candidate => void sendMessage(undefined, { run_id: candidate.run_id }, candidate)}
-            onOrdinary={() => void sendMessage(undefined, null)}
+            onChoose={candidate => void sendMessage(undefined, { run_id: candidate.run_id }, candidate, liveChoice.transcript)}
+            onOrdinary={() => void sendMessage(undefined, null, undefined, liveChoice.transcript)}
             onDismiss={() => setLiveChoice(null)} />
         )}
         <ConversationComposer
           pastedText={pastedText} onPastedTextChange={setPastedText}
+          voiceDestination={draftDestination}
+          onTranscript={text => appendVoiceText.current?.(text)}
+          onVoiceSend={text => void sendMessage(undefined, 'auto', undefined, text)}
           renderInputReferences={false}
           editor={<RoomMessageComposer
             value={composer}
+            appendVoiceText={appendVoiceText}
             onChange={setComposer}
             agents={participantAgents}
             members={detail?.agent_members ?? []}
             // Setup gates sending, not drafting: a blocked/offline preflight
             // must still let the user write and retain the message.
-            disabled={sending}
+            disabled={awaitingReceipt}
             resetToken={resetToken}
             restore={restoredDraft}
             onSubmit={() => void sendMessage()}
@@ -1619,8 +1988,9 @@ function ConversationSurfaceContent({
             </>
           )}
           note={!executionReady ? t('conversation_ui.surface.configure_first') : undefined}
-          sending={sending}
-          sendDisabled={sending || savingSettings > 0 || !executionReady || (!composer.text.trim() && !pastedText.trim() && inputParts.length === 0 && !implicitInputResource)}
+          sending={awaitingReceipt}
+          voiceSendDisabled={sending || savingSettings > 0 || !executionReady || preferredRecipientUnavailable}
+          sendDisabled={sending || savingSettings > 0 || !executionReady || preferredRecipientUnavailable || (!composer.text.trim() && !pastedText.trim() && inputParts.length === 0 && !implicitInputResource)}
           onSend={() => void sendMessage()}
           inputParts={inputParts}
           onInputPartsChange={setInputParts}
@@ -1629,7 +1999,7 @@ function ConversationSurfaceContent({
           projectFolderId={detail?.room.project_folder_id}
           fileSources={inputFileSources}
           sessionId={conversationId}
-          inputResetToken={resetToken}
+          inputResetToken={inputResetToken}
         />
       </div>}
       {!readOnly && variant === 'full' && (
@@ -1644,9 +2014,15 @@ function ConversationSurfaceContent({
   )
 }
 
+function isSettledRoomReply(message: RoomMessage): boolean {
+  const status = message.metadata_json?.status
+  return message.role === 'assistant' && typeof status === 'string'
+    && status !== 'waiting_for_review' && isTerminalRunStatus(status)
+}
+
 function RoomMessageView({
   message, compact, picked, pickable, onPickedChange,
-  viewerUserId, agents, humans, turn, runIds, delegatedRunIds, runs, projectId, onRetry, onActionDecision, footer,
+  viewerUserId, agents, humans, turn, runIds, delegatedRunIds, runs, projectId, onRetry, retryBlockFor, onActionDecision, footer,
 }: {
   message: RoomMessage
   compact: boolean
@@ -1670,6 +2046,7 @@ function RoomMessageView({
   /** Child Runs an Agent delegated: shown live, never retried as a recipient. */
   delegatedRunIds: string[]
   onRetry?: (runId: string) => Promise<void>
+  retryBlockFor?: (runId: string) => 'completed' | 'unsettled' | undefined
   onActionDecision?: (preview: ChatActionPreview, action: ActionDecision) => Promise<void>
   /** The request group's workspace summary, in this reply's own column. */
   footer?: ReactNode
@@ -1685,12 +2062,8 @@ function RoomMessageView({
     : agents.find(agent => agent.id === message.sender_agent_id)?.name ?? t('conversation_ui.surface.agent')
   // Explicit delegation only: parent_run_id alone also marks serial queueing.
   const delegated = message.role === 'assistant' && runIds.some(id => delegatedRunIds.includes(id))
-  // Only a successful, settled specialist reply folds. Questions, failures,
-  // live progress and blocked turns stay visible, as do action cards below.
-  const unsuccessful = runIds.some(id => ['failed', 'cancelled', 'orphaned'].includes(runs[id]?.status))
-  const foldReply = delegated && !unsuccessful && !message.metadata_json?.awaiting_answer && (turn
-    ? turn.state === 'done'
-    : runIds.some(id => ['succeeded', 'degraded'].includes(runs[id]?.status)))
+  const foldReply = canFoldDelegatedReply(message, runIds, runs, turn, delegated)
+  const previews = metadataActionPreviews(message.metadata_json)
   const previewRunId = message.run_id ?? (runIds.length === 1 ? runIds[0] : null)
   const reply = <>
     <ConversationInputPartsView parts={message.input_parts} text={message.content} />
@@ -1745,11 +2118,14 @@ function RoomMessageView({
           */}
           {foldReply ? <details>
             <summary className="cursor-pointer text-xs text-muted-foreground">{t('conversation_ui.surface.delegated_result')}</summary>
-            <div className="mt-2">{reply}</div>
+            <div className="mt-2">
+              {reply}
+              <ActionPreviewCards previews={previews.filter(preview => !isInlineActionPreview(preview))} viewerUserId={viewerUserId} />
+            </div>
           </details> : reply}
           {message.metadata_json?.awaiting_answer && <AwaitingAnswerMarker />}
           <ActionPreviewCards
-            previews={metadataActionPreviews(message.metadata_json)}
+            previews={foldReply ? previews.filter(isInlineActionPreview) : previews}
             viewerUserId={viewerUserId}
             onDecision={onActionDecision}
             testId={`previews-${message.id}`}
@@ -1762,8 +2138,11 @@ function RoomMessageView({
             run={runs[runId]}
             projectId={projectId}
             onRetry={delegatedRunIds.includes(runId) ? undefined : onRetry}
+            retryBlocked={retryBlockFor?.(runId)}
             showStatus={false}
             workspaceSummary={false}
+            turnSettled={(message.run_id === runId && isSettledRoomReply(message))
+              || (turn?.run_id === runId && (turn.state === 'done' || turn.state === 'failed'))}
             // If a saved Agent reply ever names several Runs, keep each
             // reply-side control explicitly attributed to its Agent.
             agentLabel={runIds.length > 1 ? agents.find(agent => agent.id === runs[runId]?.agent_id)?.name ?? t('conversation_ui.surface.agent') : undefined}
@@ -1781,14 +2160,17 @@ function RoomMessageView({
  * streaming text under the person: while the Agent works there is then no
  * Agent-side bubble, and after it replies the status stays under the person.
  */
-function RoomAgentTurn({ runId, turn, agentName, delegatedBy, run, projectId, onRetry }: {
+function RoomAgentTurn({ runId, turn, agentName, delegatedBy, run, withheld = false, projectId, onRetry, retryBlocked }: {
   runId: string
+  /** The turn was refused to this viewer, so there is none to wait for. */
+  withheld?: boolean
   turn?: RunTurn
   agentName?: string
   delegatedBy?: string
   run?: Run
   projectId?: string | null
   onRetry?: (runId: string) => Promise<void>
+  retryBlocked?: 'completed' | 'unsettled'
 }) {
   const { t } = useAppTranslation()
   const waitingForAgents = run?.status === 'waiting_for_dependency'
@@ -1819,8 +2201,12 @@ function RoomAgentTurn({ runId, turn, agentName, delegatedBy, run, projectId, on
         )}
         {!waiting && (turn
           ? <ConversationTurn turn={turn} runHref={`/runs/${runId}`} className="max-w-none" />
-          : <p className="text-sm text-muted-foreground">{['failed', 'succeeded', 'degraded', 'cancelled', 'orphaned'].includes(run.status) ? t('conversation_ui.surface.loading_result') : t('conversation_ui.surface.starting')}</p>)}
-        {run && <ConversationRunControls runId={runId} run={run} projectId={projectId} onRetry={onRetry} showStatus={false} workspaceSummary={false} />}
+          // A summary-only Run's turn is never read, and a refused one is not
+          // read again, so nothing is loading: say that its work is withheld
+          // rather than wait for it forever.
+          : <p className="text-sm text-muted-foreground">{withheld || !turnReadable(run) ? t('conversation_ui.surface.details_withheld')
+            : ['failed', 'succeeded', 'degraded', 'cancelled', 'orphaned'].includes(run.status) ? t('conversation_ui.surface.loading_result') : t('conversation_ui.surface.starting')}</p>)}
+        {run && <ConversationRunControls runId={runId} run={run} projectId={projectId} onRetry={onRetry} retryBlocked={retryBlocked} turnFailed={turn?.state === 'failed'} turnSettled={turn?.state === 'done' || turn?.state === 'failed'} showStatus={false} workspaceSummary={false} />}
       </div>
     </div>
   )
@@ -1833,10 +2219,17 @@ function ProposalContinuationStatus({ continuation, turns }: {
   const { t } = useAppTranslation()
   // The newest step the follow-up turn has taken, which is the closest thing
   // to a status while it runs.
-  const activeLabel = continuation.runIds.reduce<string | null>((latest, runId) => {
-    const step = [...(turns[runId]?.parts ?? [])].reverse().find(part => part.type === 'tool_call')
-    return step?.type === 'tool_call' ? step.name : latest
-  }, null)
+  let activeLabel: string | null = null
+  findTool: for (let runIndex = continuation.runIds.length - 1; runIndex >= 0; runIndex--) {
+    const parts = turns[continuation.runIds[runIndex]]?.parts
+    if (!parts) continue
+    for (let partIndex = parts.length - 1; partIndex >= 0; partIndex--) {
+      const part = parts[partIndex]
+      if (part.type !== 'tool_call') continue
+      activeLabel = part.name
+      break findTool
+    }
+  }
   const statusText = continuation.phase === 'failed'
     ? t('mixed_surfaces.continuation.failed', { error: continuation.error || t('mixed_surfaces.continuation.unknown_error') })
     : continuation.phase === 'submitting'
@@ -1930,15 +2323,14 @@ function QueuedMessageCard({ message, author, canWithdraw, onWithdraw }: {
 }
 
 /**
- * A poll's page merged into what is held: a message already held takes the
- * page's copy in place, since the server revises messages after sending them
- * (a discussion stamp, a delegated child's Run id), and new ones follow.
+ * The full newest page is authoritative from its first overlap with the
+ * loaded transcript. Keep the older prefix and take the page in server order.
+ * A disjoint page starts a fresh window so paging cannot skip a gap.
  */
-export function mergeMessages(current: RoomMessage[], incoming: readonly RoomMessage[]): RoomMessage[] {
-  const fresh = new Map(incoming.map(message => [message.id, message]))
-  const merged = current.map(message => fresh.get(message.id) ?? message)
-  const held = new Set(current.map(message => message.id))
-  return uniqueMessages([...merged, ...incoming.filter(message => !held.has(message.id))])
+export function mergeMessages(current: readonly RoomMessage[], incoming: readonly RoomMessage[]): RoomMessage[] {
+  const freshIds = new Set(incoming.map(message => message.id))
+  const overlap = current.findIndex(message => freshIds.has(message.id))
+  return overlap > 0 ? [...current.slice(0, overlap), ...incoming] : [...incoming]
 }
 
 function uniqueMessages(messages: RoomMessage[]): RoomMessage[] {
@@ -1950,6 +2342,21 @@ function uniqueMessages(messages: RoomMessage[]): RoomMessage[] {
   })
 }
 
+
+/** Reuse the same settled-reply rule for both levels of disclosure. */
+function canFoldDelegatedReply(message: RoomMessage, runIds: string[], runs: Record<string, Run>, turn: RunTurn | undefined, delegated: boolean) {
+  return message.role === 'assistant' && delegated && !message.metadata_json?.awaiting_answer
+    && !runIds.some(id => {
+      const run = runs[id]
+      return run && (!isTerminalRunStatus(run.status) || ['failed', 'cancelled', 'orphaned', 'waiting_for_review'].includes(run.status))
+    })
+    && (turn ? turn.state === 'done' : runIds.some(id => ['succeeded', 'degraded'].includes(runs[id]?.status)))
+}
+
+/** A failed attempt without a proposal can live with the settled reply's execution details. */
+function isInlineActionPreview(preview: ChatActionPreview): boolean {
+  return preview.status !== 'failed' || Boolean(preview.proposal_id)
+}
 
 function metadataActionPreviews(metadata: Record<string, unknown> | null | undefined): ChatActionPreview[] {
   const value = metadata?.action_previews

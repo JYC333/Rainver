@@ -51,13 +51,13 @@ export async function delegatedWorkspaceSlot(tx:Queryable,run:RunRecord,parent:E
   // launch sequence history; the Host rematerializes exactly the new checkpoint.
   return (await tx.query<ExecutionWorkspaceRow>(`UPDATE execution_workspaces SET state='ready',base_commit=$2,head_commit=$2,retention_json=(retention_json-ARRAY['state','reason','reclaim_after','release_epoch','release_id','preserved_commit','recovery_ref','proof_refused_reason','proof_refused_tip','proof_refused_at','proof_probe_at','proof_observed_at','proof_observation','adoption_check','missing_acknowledged_at','reclaimed_at','reclaim_requested_at','discard_intent'])||jsonb_build_object('slot_use_id',$3::text,'content_changed_at',now()),materialization_epoch=materialization_epoch+1,revision=revision+1,updated_at=now() WHERE id=$1 RETURNING *`,[idle.id,checkpoint,randomUUID()])).rows[0]!;
  }
- if(slots.some(s=>s.slot_scope===scope.scope&&!s.live&&!s.reusable)){
+ const waiting=slots.filter(s=>s.slot_scope===scope.scope&&!s.live&&!s.reusable);
+ if(waiting.length){
   const safety=(await tx.query(`SELECT 1 FROM execution_workspaces w WHERE w.id=ANY($1::varchar[]) AND
-   (w.state='blocked' OR w.cleanup_state='blocked' OR EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=w.id AND c.state='blocked' AND NOT COALESCE(c.verification_json->>'slot_recovery'='true',false)) OR EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.workspace_id=w.id AND b.checkpoint_state='blocked')) LIMIT 1`,[slots.filter(s=>s.slot_scope===scope.scope&&!s.live&&!s.reusable).map(s=>s.id)])).rowCount;
+   (w.state='blocked' OR w.cleanup_state='blocked' OR EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.workspace_id=w.id AND c.state='blocked' AND NOT COALESCE(c.verification_json->>'slot_recovery'='true',false)) OR EXISTS(SELECT 1 FROM execution_workspace_runs b WHERE b.workspace_id=w.id AND b.checkpoint_state='blocked')) LIMIT 1`,[waiting.map(s=>s.id)])).rowCount;
   if(safety)throw new HttpError(409,'workspace_placement_blocked:child_release_blocked');
-  const waiting=slots.filter(s=>s.slot_scope===scope.scope&&!s.live&&!s.reusable);
   const identity=waiting.map(s=>`${s.id}:${s.retention_json?.slot_use_id??''}`).sort().join(',');
-  const hold=Math.max(0,...waiting.map(s=>Date.parse(String(s.retention_json?.hold_until??''))||0));
+  const hold=waiting.reduce((latest,s)=>Math.max(latest,Date.parse(String(s.retention_json?.hold_until??''))||0),0);
   const held=hold>Date.now();
   // This write commits with the admission locks before the Job is deferred.
   // Ordinary retries/status updates preserve since. Capacity time never enters

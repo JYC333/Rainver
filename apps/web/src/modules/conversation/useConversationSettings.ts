@@ -11,6 +11,25 @@ type Draft = {
   remainder?: SessionConfigSelection[]
 }
 
+function unsavedNonModelSelections(value: SessionConfigSelection[], baseline: SessionConfigSelection[]): SessionConfigSelection[] {
+  const savedById = new Map<string, SessionConfigSelection[]>()
+  for (const item of baseline) {
+    const group = savedById.get(item.id)
+    if (group) group.push(item)
+    else savedById.set(item.id, [item])
+  }
+  return value.filter(item => item.category !== 'model'
+    && sessionConfigKey([item]) !== sessionConfigKey(savedById.get(item.id) ?? []))
+}
+
+function restoreDraftSelections(confirmed: SessionConfigSelection[], remainder: SessionConfigSelection[] = []): SessionConfigSelection[] {
+  const byId = new Map<string, SessionConfigSelection>()
+  for (const item of remainder) {
+    if (!byId.has(item.id)) byId.set(item.id, item)
+  }
+  return confirmed.map(item => byId.get(item.id) ?? item)
+}
+
 /** In-memory drafts and synchronous write guards belong to one conversation lifetime. */
 export function useConversationSettings(identity: unknown, keepOpenOnIdentityChange = false) {
   const [state, setState] = useState<{ identity: unknown; drafts: Record<string, Draft> }>({ identity, drafts: {} })
@@ -34,8 +53,7 @@ export function useConversationSettings(identity: unknown, keepOpenOnIdentityCha
       const save = async (value: typeof agent.value, allow?: boolean, model?: SessionConfigSelection[]) => {
         if (currentLifetime.busy.has(agent.id)) return
         const modelSelection = model ?? draft?.model
-        const remainder = model ? agent.value.filter(item => item.category !== 'model'
-          && sessionConfigKey([item]) !== sessionConfigKey(baseline.filter(saved => saved.id === item.id))) : draft?.remainder
+        const remainder = model ? unsavedNonModelSelections(agent.value, baseline) : draft?.remainder
         const submitted = modelSelection ? [...baseline.filter(item => item.category !== 'model'), ...modelSelection] : value
         const operation = draft?.refreshRequired ? agent.onReload : agent.onSave
         if (!operation) return
@@ -50,7 +68,7 @@ export function useConversationSettings(identity: unknown, keepOpenOnIdentityCha
           // non-model choices; model autosave never authorizes those drafts.
           if (modelSelection && remainder) {
             const confirmed = mergeSessionConfig(agent.options, readback ?? submitted)
-            agent.onChange(confirmed.map(item => remainder.find(local => local.id === item.id) ?? item))
+            agent.onChange(restoreDraftSelections(confirmed, remainder))
           }
           update(agent.id, { ...(modelSelection ? {} : { allow: undefined }), progress: undefined, refreshRequired: false, model: undefined, remainder: undefined })
         } catch (error) {
@@ -78,7 +96,7 @@ export function useConversationSettings(identity: unknown, keepOpenOnIdentityCha
         onDiscard: () => {
           if (currentLifetime.busy.has(agent.id) || draft?.refreshRequired) return
           if (draft?.model) {
-            agent.onChange(baseline.map(item => draft.remainder?.find(local => local.id === item.id) ?? item))
+            agent.onChange(restoreDraftSelections(baseline, draft.remainder))
             update(agent.id, { progress: undefined, error: undefined, model: undefined, remainder: undefined })
           } else {
             update(agent.id, { allow: undefined, progress: undefined, error: undefined })

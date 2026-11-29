@@ -38,6 +38,7 @@ export function registerAgentRunHandler(
   if (!config.databaseUrl) return;
 
   const { repository, orchestration, materializer } = buildRunOrchestration(config);
+  const cancellationJobs = PgJobQueueRepository.fromConfig(config);
 
   registry.register("agent_run", async (job) =>
     handleAgentRun(job, orchestration, materializer, repository, config));
@@ -50,8 +51,10 @@ export function registerAgentRunHandler(
       const run = await repository.getRun(job.space_id, runId);
       if (run?.status !== "cancelling") return {run_id: runId, status: run?.status ?? "unknown"};
       const request = recordValue(run.error_json);
-      const result = await orchestration.cancelRun({run_id: runId, space_id: job.space_id,
-        requested_by_user_id: stringValue(request.requested_by_user_id), reason: stringValue(request.error_text)});
+      const result = await orchestration.cancelRun({
+        run_id: runId, space_id: job.space_id,
+        requested_by_user_id: stringValue(request.requested_by_user_id), reason: stringValue(request.error_text),
+      }, launchId => cancellationJobs.reclaimConfirmedStoppedAgentRun({ spaceId: job.space_id, runId, launchId }));
       if (result.status !== "cancelling") return result;
     } catch (error) {
       throw new JobDeferredError(`Run cancellation reconciliation failed: ${error instanceof Error ? error.message : String(error)}`, 30_000);

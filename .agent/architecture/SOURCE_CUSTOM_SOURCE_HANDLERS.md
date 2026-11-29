@@ -356,6 +356,10 @@ Implemented flow:
 The Source Recipe plan, create, dry-run, and activate flow is API-only; the
 web client declares these calls. No frontend page wires them.
 
+Feed GUIDs are stored whole in `source_items.source_external_id`. The column
+uses a PostgreSQL hash index for equality lookups, so longer IDs preserve
+the same matching and deduplication behavior as short IDs.
+
 ## Repair
 
 Status: implemented (`server/src/modules/sources/customSources/customSourceRepairService.ts`,

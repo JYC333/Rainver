@@ -28,7 +28,20 @@ export function ProblemCloseout({ project, detail, projection, editable, refresh
     const [next, setNext] = useState('');
     const [saving, setSaving] = useState(false);
     const [includeRefs, setIncludeRefs] = useState(false);
-    const refs = problemReferences(projection.steps.filter(s => s.round_number === projection.round_number).flatMap(s => Array.isArray(s.context_refs) ? s.context_refs : [])).filter((r, i, a) => a.findIndex(x => x.type === r.type && x.id === r.id) === i).slice(0, 20);
+    const candidates = problemReferences(projection.steps.filter(s => s.round_number === projection.round_number).flatMap(s => Array.isArray(s.context_refs) ? s.context_refs : []));
+    const refs: typeof candidates = [];
+    const seen = new Map<(typeof candidates)[number]['type'], Set<string>>();
+    for (const ref of candidates) {
+        let ids = seen.get(ref.type);
+        if (!ids) {
+            ids = new Set();
+            seen.set(ref.type, ids);
+        }
+        if (ids.has(ref.id)) continue;
+        ids.add(ref.id);
+        refs.push(ref);
+        if (refs.length === 20) break;
+    }
     async function close() { setSaving(true); try {
         const token = problemToken(projection);
         if (changed === 'unchanged')

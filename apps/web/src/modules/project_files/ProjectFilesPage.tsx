@@ -404,16 +404,15 @@ export default function ProjectFilesPage() {
     const cacheKey = fileCacheKey(folderId, path)
     const cachedFile = fileCache.current.get(cacheKey)
     setSelectedFilePath(path)
-    setHistoryOpen(false)
-    setRevisionPreview(null)
-    setFileRevisions([])
-    // The draft goes with the file it belongs to: cleared only when the next
-    // file is shown. Clearing it up front unbound the draft from the editor
-    // still showing the previous file, for good if the next read failed.
+    // Draft and revision state follow the displayed file, until the next
+    // file can actually be shown.
     const showFile = (data: FileContent) => {
       openFileTab(path, mode === 'pinned')
       setCenterView({ mode: 'file', data })
       setCenterLoading(false)
+      setHistoryOpen(false)
+      setRevisionPreview(null)
+      setFileRevisions([])
       setFileDraft(null)
       setDraftLoading(typeof projectFoldersApi.draft === 'function')
     }
@@ -434,15 +433,22 @@ export default function ProjectFilesPage() {
       && isCurrent(folderId, generation)
     )
     try {
-      const fc = await projectFoldersApi.file(projectId, folderId, path)
-      if (isCurrentSelection()) {
+      const fc = await projectFoldersApi.file(projectId, folderId, path).catch(error => {
+        const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined
+        if (!cachedFile || status === 401 || status === 403 || status === 404) throw error
+        if (isCurrentSelection()) toast.error(errMsg(error))
+        return null
+      })
+      if (!isCurrentSelection()) return
+      if (fc) {
         if (!cachedFile) {
           const ready = flushEditorBeforeNavigation('Save the current draft before switching files')
-          if (ready !== true && !await ready) {
+          const canSwitch = ready === true || await ready
+          if (!isCurrentSelection()) return
+          if (!canSwitch) {
             setSelectedFilePath(centerView.mode === 'file' ? centerView.data.path : null)
             return
           }
-          if (!isCurrentSelection()) return
         }
         fileCache.current.set(cacheKey, fc)
         if (!cachedFile) showFile(fc)
@@ -608,12 +614,14 @@ export default function ProjectFilesPage() {
     const generation = readGeneration.current
     const selection = fileSelectionGeneration.current
     const request = ++previewGeneration.current
+    const isCurrentPreview = () => request === previewGeneration.current
+      && selection === fileSelectionGeneration.current && isCurrent(folderId, generation)
     setRevisionPreview(null)
     try {
       const preview = await projectFoldersApi.previewRevision(projectId, folderId, revision.id)
-      if (request === previewGeneration.current && selection === fileSelectionGeneration.current && isCurrent(folderId, generation)) setRevisionPreview(preview)
+      if (isCurrentPreview()) setRevisionPreview(preview)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (isCurrentPreview()) toast.error(errMsg(error))
     }
   }
 
@@ -950,7 +958,7 @@ export default function ProjectFilesPage() {
 
         <div className="relative flex-1 min-w-0 flex flex-col min-h-0 bg-background">
           {openFiles.length > 0 && (
-            <div role="tablist" aria-label="Open files" className="note-tabs-strip flex shrink-0 items-end gap-0 overflow-x-auto bg-muted px-2 pt-2">
+            <div role="tablist" aria-label="Open files" className="flex shrink-0 items-end gap-0 overflow-x-auto bg-muted px-2 pt-2">
               {openFiles.map(path => (
                 <DocumentTab key={path} fitLabel label={path.split('/').pop() ?? path} title={path}
                   active={selectedFilePath === path && centerView.mode === 'file'} preview={previewFilePath === path}

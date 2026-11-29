@@ -226,9 +226,12 @@ async function loadRunEventRows(
  * Whether the turn's reply has been written, and whether it succeeded.
  *
  * `chat_completed` is appended after the assistant message, so its presence
- * is the one signal that a client may go and read that message.
+ * is the one signal that a client may go and read that message. Read with
+ * `turnState` by anything that decides on how a chat turn ended — the retry
+ * admission among them — so a decision never disagrees with what the turn
+ * stream told the person.
  */
-async function loadChatCompletion(
+export async function loadChatCompletion(
   db: Queryable,
   spaceId: string,
   runId: string,
@@ -261,6 +264,17 @@ async function loadReplyText(db: Queryable, spaceId: string, runId: string): Pro
   );
   return result.rows[0]?.content ?? null;
 }
+
+/**
+ * Why a conversation turn whose Run completed is not retried. A retry runs the
+ * instruction again, so only a Run whose execution `failed` is retried; a
+ * `succeeded` or `degraded` Run already carried it out, including one whose
+ * reply could not be published (its turn reads `failed`). Direct and Room
+ * retries refuse with this message, and the web offers Retry on the same rule.
+ */
+export const COMPLETED_TURN_NOT_RETRIED = "This Agent's Run completed, so it is not run again; send a new message to continue";
+/** A Room turn is dispatched again as a whole, so one recipient that completed keeps every recipient from running again. */
+export const ROOM_TURN_PARTLY_COMPLETED_NOT_RETRIED = "Another recipient of this Room turn completed its work, so the turn is not run again; send a new message to continue";
 
 /**
  * Whether the turn is over, and how it ended.

@@ -78,8 +78,8 @@ export const projectsApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<Project>>('/projects?' + new URLSearchParams(q), options)
   },
-  create: async (data: ProjectCreate,key:string=crypto.randomUUID()) => {
-    const receipt=await projectManagementCall('project.create',data,key);return get<Project>(`/projects/${encodeURIComponent(receipt.id)}`,{spaceId:receipt.space_id});
+  create: async (data: ProjectCreate & Pick<OperationInput<'project.create'>, 'setup'>,key:string=crypto.randomUUID(),options:RequestOptions={}) => {
+    const receipt=await projectManagementCall('project.create',data,key,options);return get<Project>(`/projects/${encodeURIComponent(receipt.id)}`,{spaceId:receipt.space_id});
   },
   get: (id: string, options?: RequestOptions) => get<Project>(`/projects/${id}`,options),
   update: async(id:string,data:ProjectUpdate,key:string=crypto.randomUUID()) => {const receipt=await projectManagementCall('project.update',{project_id:id,...data},key);return get<Project>(`/projects/${encodeURIComponent(receipt.id)}`,{spaceId:receipt.space_id});},
@@ -109,7 +109,7 @@ export const projectsApi = {
   getOverview: (id: string) => get<ProjectOverview>(`/projects/${id}/overview`),
   hostExecutionTargets: (id: string) =>
     get<HostExecutionTargetsResponse>(`/projects/${encodeURIComponent(id)}/host-execution-targets`),
-  getBoard: (id: string) => get<ProjectBoard>(`/projects/${id}/board`),
+  getBoard: (id: string, options: RequestOptions = {}) => get<ProjectBoard>(`/projects/${id}/board`, options),
   configureBoard: async (id: string, body: Omit<OperationInput<'board.configure'>,'project_id'>, key: string) => {
     const result=await callOperation('board.configure',{...body,project_id:id},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Board command did not complete');
@@ -154,7 +154,9 @@ export const projectsApi = {
   operations: async (id: string) => {
     const all:ProjectOperation[]=[];let after:string|undefined;
     for(;;){const page=await get<ProjectOperation[]>(`/projects/${id}/operations?limit=100${after?`&after_id=${encodeURIComponent(after)}`:''}`);all.push(...page);if(page.length<100)break;after=page[page.length-1]!.id;}
-    return all.sort((a,b)=>Date.parse(b.updated_at)-Date.parse(a.updated_at));
+    return all.map(operation => ({ operation, updatedAt: Date.parse(operation.updated_at) }))
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .map(({ operation }) => operation);
   },
   undoUpdate: (projectId:string,eventId:string,key:string=crypto.randomUUID()) => projectManagementCall('project.update.undo',{project_id:projectId,event_id:eventId},key),
   getOperation: (id: string, operationId: string) => get<ProjectOperation>(`/projects/${id}/operations/${operationId}`),

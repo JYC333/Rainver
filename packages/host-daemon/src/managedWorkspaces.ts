@@ -157,11 +157,14 @@ async function restoreDirectory(live: string, base: string, id: string): Promise
       throw new Error(`Already exists: ${live}`);
     }
     const entries = await readdir(base, { withFileTypes: true }).catch(() => []);
-    const newest = entries
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith(archivePrefix(id)))
-      .sort((a, b) => b.name.localeCompare(a.name))[0];
+    const prefix = archivePrefix(id);
+    let newest: string | undefined;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(prefix)) continue;
+      if (newest === undefined || entry.name.localeCompare(newest) > 0) newest = entry.name;
+    }
     if (!newest) return false;
-    await rename(join(base, newest.name), live);
+    await rename(join(base, newest), live);
     return true;
   });
 }

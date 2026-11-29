@@ -17,6 +17,7 @@ export const workspaceUiEn = {
 
       retained_pending_checkpoint: 'The unfinished checkpoint and any local files are retained. No publication or file cleanup was requested.',
       "reconcile": "Check whether already integrated",
+      integration_progress: { preparing: 'Preparing merge…', resolving: 'Resolving merge conflicts…', verifying: 'Verifying merge…', waiting_target: 'Waiting for the target checkout…', publishing: 'Publishing changes…', merging: 'Merging…' },
       "reconciling": "Checking target",
       "no_saved_difference": "No saved difference",
       "in_target": "Already in the target",
@@ -55,6 +56,7 @@ export const workspaceUiEn = {
         native_candidate_has_unresolved_changes: "Conflict markers or Git integrity issues remain. The Agent can continue fixing them.",
         native_preparation_preserves_local_files: "Incoming files overlap prepared local files. Those files were preserved for the Agent to handle.",
         native_integration_run_not_active: "The original execution has stopped; continue in the conversation to resume this work.",
+        location_busy: 'The target checkout is in use. The checked commit is saved. Retry integration when the checkout is free.',
         integration_not_finished_in_current_session: "The Agent ended before integration finished. Changes are preserved.",
         execution_host_native_integration_update_required: "Update and reconnect this execution Host to enable integration in the current Agent session.",
         execution_host_native_rebase_update_required: "Update and reconnect this execution Host to integrate by rebase.",
@@ -187,6 +189,11 @@ export const workspaceUiEn = {
 },
     providers: {
       card: {
+        model_default: 'Default',
+        models_loading: 'Loading model list…',
+        models_configured: 'Live model list unavailable. Showing saved options.',
+        models_save_connection: 'Save the connection changes, then reopen Edit to load its models.',
+        models_after_add: 'Add the provider to load its model choices.',
         base_url_required: 'Base URL is required',
         updated: 'Provider updated',
         granted: 'Provider granted',

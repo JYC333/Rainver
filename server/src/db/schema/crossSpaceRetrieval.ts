@@ -15,6 +15,7 @@ import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { artifacts } from "./artifacts.js";
 import { spaces } from "./spaces.js";
+import { wechatRoomInputs } from "./notifications.js";
 
 export const crossSpaceRetrievalSessions = pgTable("cross_space_retrieval_sessions", {
   id: varchar({ length: 36 }).primaryKey().notNull(),
@@ -65,8 +66,9 @@ export const contentEgressRecords = pgTable("content_egress_records", {
   sourceSpaceId: varchar("source_space_id", { length: 36 }).notNull(),
   actorUserId: varchar("actor_user_id", { length: 36 }).notNull(),
   targetPersonalSpaceId: varchar("target_personal_space_id", { length: 36 }).notNull(),
-  targetArtifactId: varchar("target_artifact_id", { length: 36 }).notNull(),
-  disclosureId: varchar("disclosure_id", { length: 36 }).notNull(),
+  targetArtifactId: varchar("target_artifact_id", { length: 36 }),
+  disclosureId: varchar("disclosure_id", { length: 36 }),
+  targetWechatReceiptId: varchar("target_wechat_receipt_id", { length: 36 }),
   sourcePointersJson: jsonb("source_pointers_json").notNull(),
   notificationEnabled: boolean("notification_enabled").notNull(),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
@@ -76,6 +78,12 @@ export const contentEgressRecords = pgTable("content_egress_records", {
   foreignKey({ columns: [table.targetPersonalSpaceId], foreignColumns: [spaces.id], name: "content_egress_records_target_personal_space_id_fkey" }).onDelete("cascade"),
   foreignKey({ columns: [table.targetArtifactId, table.targetPersonalSpaceId], foreignColumns: [artifacts.id, artifacts.spaceId], name: "content_egress_records_target_artifact_space_fkey" }).onDelete("restrict"),
   foreignKey({ columns: [table.disclosureId], foreignColumns: [crossSpaceEgressDisclosures.id], name: "content_egress_records_disclosure_id_fkey" }).onDelete("restrict"),
+  foreignKey({ columns: [table.targetWechatReceiptId], foreignColumns: [wechatRoomInputs.id], name: "content_egress_records_wechat_receipt_fkey" }).onDelete("cascade"),
+  check("ck_content_egress_records_target", sql`(
+    (${table.targetArtifactId} IS NOT NULL AND ${table.disclosureId} IS NOT NULL AND ${table.targetWechatReceiptId} IS NULL)
+    OR (${table.targetArtifactId} IS NULL AND ${table.disclosureId} IS NULL AND ${table.targetWechatReceiptId} IS NOT NULL)
+  )`),
+  unique("uq_content_egress_records_wechat_space").on(table.targetWechatReceiptId, table.sourceSpaceId),
   index("ix_content_egress_records_source_space").on(table.sourceSpaceId, table.createdAt),
 ]);
 

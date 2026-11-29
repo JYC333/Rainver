@@ -59,6 +59,9 @@ delivered. A
 `waiting_for_review`. The adapter completion path re-checks CLI Run state and
 does not overwrite that pause with a terminal result.
 
+`GET /api/v1/runs` batches remote Location lookups and loads each ModelProvider
+summary once per Space and provider in the list response.
+
 ## Trace Read Model
 
 `GET /api/v1/runs/{id}/trace` is the replay-oriented read model for failed and
@@ -682,6 +685,13 @@ cancellation, explicit deadlines and lost-worker recovery. An empty local
 process registry is not proof that a persisted Host launch exited. Persisted
 `cancelling` intent with no live job is re-enqueued through the canonical queue,
 so a request-process crash does not lose the stop obligation.
+When the cancellation Job gets confirmation from the recorded Host for the
+current launch, it can reclaim the exact backing `agent_run` Job after three
+missed 30-second worker heartbeats. The queue rechecks the nonce, current
+dispatch and matching lock under the Run and Job locks, then requeues the Job
+and releases the abandoned lock together. The resumed Job owns terminal
+publication and workspace settlement. A fresh heartbeat or missing Host
+confirmation leaves the existing ownership and recovery schedule in effect.
 No CLI process runs in the server. On worker
 startup, stale preparation without a recorded Host launch can be recovered
 directly. A dispatched attempt is recovered by its reclaimed `agent_run` job:

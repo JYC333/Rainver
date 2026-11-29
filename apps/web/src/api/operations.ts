@@ -53,15 +53,15 @@ export function callPluginOperation<T>(id:import('@rainver/protocol').PluginOper
  if(!key)throw new Error('An explicit idempotency key is required')
  return request('POST',`/actions/${encodeURIComponent(id)}`,input,{...options,idempotencyKey:key})
 }
-export async function projectManagementCall<Id extends keyof typeof import('@rainver/protocol').PROJECT_MANAGEMENT_SCHEMAS>(id:Id,input:OperationInput<Id>,key:string){
-  const result=await callOperation(id,input,key);
+export async function projectManagementCall<Id extends keyof typeof import('@rainver/protocol').PROJECT_MANAGEMENT_SCHEMAS>(id:Id,input:OperationInput<Id>,key:string,options:RequestOptions={}){
+  const result=await callOperation(id,input,key,options);
   if(!('status' in result)||result.status!=='succeeded')throw new Error('Project command did not complete');
   return result.data;
 }
 
 /** User mutation keys belong to the event; a caller can explicitly retry the same input/key.
  * No write retry is performed here. Receipts never cache Note content. */
-export async function noteObjectCall<Id extends import('@rainver/protocol').OperationId>(id:Id,input:import('@rainver/protocol').OperationInput<Id>,key:string){
- try{const result=await callOperation(id,input,key);if(!('status' in result)||result.status!=='succeeded')throw new Error('Note action did not complete');return result.data;}
+export async function noteObjectCall<Id extends import('@rainver/protocol').OperationId>(id:Id,input:import('@rainver/protocol').OperationInput<Id>,key:string,options:RequestOptions={}){
+ try{const result=await callOperation(id,input,key,options);if(!('status' in result)||result.status!=='succeeded')throw new Error('Note action did not complete');return result.data;}
  catch(e){if(e instanceof ApiRequestError){const metadata=(e.payload?.error as {metadata?:Record<string,unknown>}|undefined)?.metadata;if(metadata&&['note_owning_entry_required','note_cross_project_share_required'].includes(String(metadata.code)))throw new ApiRequestError(e.message,e.status,String(metadata.code),metadata);}throw e;}
 }

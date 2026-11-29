@@ -272,10 +272,33 @@ describe("Room conversation recycle bin", () => {
        VALUES ($1, $2, $3, 'project-trash', $4, 1, $5, $6, $7, 'agent-mail', $8, 'delivered', 'One offer found', now(), now())`,
       [check, space, owner.userId, randomUUID(), id, asked, randomUUID(), proposal],
     );
+    const generation = randomUUID();
+    const revision = randomUUID();
+    await db.pool.query(
+      `INSERT INTO personal_notification_connectors
+        (user_id,channel,generation,secret_ref,ready,room_session_id,room_route_revision,room_polled_at)
+        VALUES ($1,'wechat',$2,'sealed-binding',true,$3,$4,now())`, [owner.userId, generation, id, revision],
+    );
+    const queued = randomUUID();
+    await db.pool.query(
+      `INSERT INTO room_queued_messages (id,space_id,room_id,session_id,user_id,content,request_json,status,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,'WeChat input','{"external_input":true}','failed',now(),now())`,
+      [queued, space, roomId, id, owner.userId],
+    );
+    await db.pool.query(
+      `INSERT INTO wechat_room_inputs (id,user_id,generation,vendor_message_id,route_revision,reply_context_ref,queued_message_id)
+        VALUES ($1,$2,$3,'1',$4,'sealed-context',$5)`, [randomUUID(), owner.userId, generation, revision, queued],
+    );
     await service.deleteConversation(owner, roomId, id);
     await ageDeletion(id, 31);
 
     await expect(purgeExpiredRoomConversations(db.pool)).resolves.toMatchObject({ removed: 0, tombstoned: 1, failed: 0 });
+    expect((await db.pool.query(`SELECT ready,secret_ref,room_session_id,room_route_revision,room_polled_at
+      FROM personal_notification_connectors WHERE user_id=$1`, [owner.userId])).rows).toEqual([
+      { ready: true, secret_ref: "sealed-binding", room_session_id: id, room_route_revision: revision, room_polled_at: expect.any(Date) },
+    ]);
+    expect((await db.pool.query("SELECT status,reply_context_ref FROM wechat_room_inputs WHERE user_id=$1", [owner.userId])).rows)
+      .toEqual([{ status: "skipped", reply_context_ref: null }]);
     const remaining = await db.pool.query<{ id: string; content: string }>(
       "SELECT id, content FROM messages WHERE session_id = $1 ORDER BY path_depth", [id],
     );

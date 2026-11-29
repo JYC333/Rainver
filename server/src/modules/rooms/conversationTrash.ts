@@ -55,7 +55,8 @@ export const EXCLUSIVE_SESSION_CONTENT = [
 
 /**
  * Execution configuration of the conversation itself. Kept on a tombstone,
- * removed by cascade with the row when nothing protected remains.
+ * removed by cascade with the row when nothing protected remains. External
+ * routing bindings are cleared even when the conversation is tombstoned.
  */
 export const SESSION_BINDING_REFERENCES = [
   "session_conversation_backends",
@@ -64,6 +65,7 @@ export const SESSION_BINDING_REFERENCES = [
   "conversation_turn_idempotencies",
   // A tombstone keeps who could read it; nothing is readable once it is gone.
   "room_conversation_audiences",
+  "personal_notification_connectors",
 ] as const;
 
 /**
@@ -225,6 +227,12 @@ async function purgeConversation(
     `UPDATE sessions SET head_message_id = NULL, title = NULL, purged_at = now(), updated_at = now()
       WHERE space_id = $1 AND id = $2`,
     scope,
+  );
+  await db.query(
+    `UPDATE wechat_room_inputs input SET status='skipped',reply_context_ref=NULL
+       FROM room_queued_messages queued
+      WHERE input.queued_message_id=queued.id AND queued.space_id=$1 AND queued.session_id=$2
+        AND input.status='pending'`, scope,
   );
   await db.query("DELETE FROM room_queued_messages WHERE space_id = $1 AND session_id = $2", scope);
   await db.query("DELETE FROM conversation_folder_access_grants WHERE space_id = $1 AND session_id = $2", scope);

@@ -159,7 +159,14 @@ async function probeClaude(home: string, state: RuntimeStateBoundary | null, tim
     accessToken = typeof oauth?.accessToken === "string" ? oauth.accessToken.trim() : "";
     if (!accessToken) return failed("Log in to Claude Code on this host before reading usage.");
     const expiresAt = num(oauth?.expiresAt);
-    if (expiresAt === null || Date.now() >= expiresAt) return failed("This copy's Claude login has expired; log in again.");
+    if (expiresAt === null || Date.now() >= expiresAt) {
+      const refreshExpiresAt = num(oauth?.refreshTokenExpiresAt);
+      const renewable = typeof oauth?.refreshToken === "string" && oauth.refreshToken.length > 0
+        && (refreshExpiresAt === null || refreshExpiresAt > Date.now());
+      return failed(renewable
+        ? "Claude usage will be available after Claude Code renews this login on the host."
+        : "This copy's Claude login has expired; log in again.");
+    }
     const scopes = Array.isArray(oauth?.scopes) ? oauth.scopes.filter((item): item is string => typeof item === "string") : [];
     if (scopes.length > 0 && !scopes.includes("user:profile")) return failed("This copy's Claude login cannot read usage (missing user:profile scope).");
   } catch {
@@ -521,6 +528,83 @@ function probeCodex(home: string, manifest: ToolManifest | null, timeoutSeconds:
   });
 }
 
+// --- Cursor CLI ------------------------------------------------------------
+
+const CURSOR_USAGE_URL = "https://cursor.com/api/usage-summary";
+
+function cursorSession(value: unknown): { cookie: string; expires: number } | null {
+  const token = asRecord(value)?.accessToken;
+  if (typeof token !== "string" || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return null;
+  const payload = asRecord(JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8")));
+  const user = typeof payload?.sub === "string" ? payload.sub.split("|").at(-1) : null;
+  const expires = num(payload?.exp);
+  if (!user || !/^[A-Za-z0-9._-]{1,256}$/.test(user) || expires === null) return null;
+  return { cookie: `WorkosCursorSessionToken=${user}%3A%3A${token}`, expires };
+}
+
+function cursorPlanPercent(value: unknown): number | null {
+  const meter = asRecord(value);
+  const reported = num(meter?.totalPercentUsed);
+  if (reported !== null && reported >= 0) return reported;
+  const used = num(meter?.used);
+  const limit = num(meter?.limit);
+  if (used === null || used < 0 || limit === null || limit <= 0) return null;
+  return num(used / limit * 100);
+}
+
+async function probeCursor(home: string, state: RuntimeStateBoundary | null, timeoutSeconds: number): Promise<HostUsageQuota> {
+  if (process.platform !== "linux") return failed("Cursor subscription quota is only supported with a Linux CLI login.");
+  if (!state) return failed("Cursor credential location is unavailable for this installation.");
+  const path = join(home, state.home_subdir, state.credential_file);
+  let session: ReturnType<typeof cursorSession>;
+  let fingerprint: string;
+  try {
+    const login = await readFile(path, "utf8");
+    session = cursorSession(JSON.parse(login));
+    fingerprint = createHash("sha256").update(login).digest("hex");
+  } catch {
+    return failed("Cursor CLI login is missing or unreadable for this installation.");
+  }
+  if (!session) return failed("Cursor CLI login is invalid for this installation.");
+  if (session.expires <= Date.now() / 1000 + 60) {
+    return failed("Cursor quota is temporarily unavailable until the CLI refreshes its expiring or expired access token.");
+  }
+
+  const signal = AbortSignal.timeout(Math.max(1, timeoutSeconds) * 1000);
+  try {
+    const response = await fetch(CURSOR_USAGE_URL, {
+      redirect: "error",
+      signal,
+      headers: { Accept: "application/json", Cookie: session.cookie },
+    });
+    const summary = response.ok ? asRecord(await response.json()) : null;
+    if (fingerprint !== await loginFileFingerprint(path)) {
+      return { ...failed("The Cursor login changed during this check. Refresh usage again."), account: null };
+    }
+    if (!response.ok) return failed(`Cursor usage API returned HTTP ${response.status}.`);
+    const individual = asRecord(summary?.individualUsage);
+    const used = cursorPlanPercent(individual?.plan);
+    if (used === null) return failed("Cursor usage API did not report a measured individual plan quota.");
+    const reset = typeof summary?.billingCycleEnd === "string" ? Date.parse(summary.billingCycleEnd) : NaN;
+    if (Number.isFinite(reset) && reset <= Date.now()) return failed("Cursor usage API reported a billing cycle that has already ended.");
+    return {
+      ...emptyQuota(),
+      available: true,
+      windows: [{
+        id: "cursor_billing_cycle",
+        scope: "account",
+        label: "Billing cycle",
+        used_pct: pct(used),
+        resets: Number.isFinite(reset) ? `Resets ${new Date(reset).toISOString()}` : null,
+      }],
+    };
+  } catch {
+    return failed(signal.aborted
+      ? "Cursor usage API did not answer in time."
+      : "Cursor usage API was unreachable or returned an unreadable response.");
+  }
+}
+
 // --- Entry point -----------------------------------------------------------
 
 type UsageProbeFrame = {
@@ -534,6 +618,7 @@ type UsageProbeFrame = {
 export async function probeUsage(frame: UsageProbeFrame): Promise<HostUsageQuota> {
   const copy = copyHome(frame.runtime_key, frame.installation);
   if (!copy) return failed(`This host does not have ${frame.runtime_key} ${frame.installation} installed.`);
+  if (frame.runtime_key === "acp_cursor") return probeCursor(copy.home, frame.state ?? null, frame.timeout_seconds);
   if (frame.runtime_key === "acp_antigravity_acp") return probeAntigravity(copy.home, frame.state ?? null, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? []);
   if (frame.runtime_key === "claude_code") {
     const path = join(copy.home, frame.state?.home_subdir ?? ".claude", frame.state?.credential_file ?? ".credentials.json");

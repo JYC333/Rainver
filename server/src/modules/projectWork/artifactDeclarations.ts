@@ -202,7 +202,9 @@ async function reportMissingDeclarations(
   const byTask = new Map<string, string[]>();
   for (const declaration of declarations) {
     if (!missingSet.has(declaration.path)) continue;
-    byTask.set(declaration.task_id, [...(byTask.get(declaration.task_id) ?? []), declaration.path]);
+    const paths = byTask.get(declaration.task_id);
+    if (paths) paths.push(declaration.path);
+    else byTask.set(declaration.task_id, [declaration.path]);
   }
   const runRow = await db.query<{ agent_id: string | null }>(
     `SELECT agent_id FROM runs WHERE space_id = $1 AND id = $2`,

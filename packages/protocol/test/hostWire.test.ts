@@ -10,6 +10,23 @@ it("accepts completion from older Hosts and retains an executing Host's optional
   expect(HostDaemonFrameSchema.safeParse({ ...frame, time_zone: "x".repeat(129) }).success).toBe(false);
 });
 
+it("preserves the launch fence and Host cleanup marker for Cursor EOF", () => {
+  const close = { type: "stdin_close", run_id: "run-1", launch_id: "launch-1" };
+  expect(HostServerFrameSchema.parse(close)).toEqual(close);
+  const complete = { type: "complete", run_id: "run-1", launch_id: "launch-1",
+    exit_code: 1, timed_out: false, error: null, eof_reaped: true };
+  expect(HostDaemonFrameSchema.parse(complete)).toEqual(complete);
+});
+
+it("preserves the Host's bounded native login failure on completion", () => {
+  const complete = { type: "complete", run_id: "run-1", launch_id: "launch-1",
+    exit_code: 1, timed_out: false, error: null };
+  for (const startup_failure of ["login_required", "login_refresh_unavailable"]) {
+    expect(HostDaemonFrameSchema.parse({ ...complete, startup_failure })).toEqual({ ...complete, startup_failure });
+  }
+  expect(HostDaemonFrameSchema.safeParse({ ...complete, startup_failure: "vendor log" }).success).toBe(false);
+});
+
 it("discovers global Skills using opaque ids without accepting a caller filesystem path", () => {
   expect(HostServerFrameSchema.parse({ type: "skill_scan", request_id: "scan-1", path: "/private" })).toEqual({ type: "skill_scan", request_id: "scan-1" });
   expect(HostServerFrameSchema.safeParse({ type: "skill_read", request_id: "read-1", skill_id: "../secret" }).success).toBe(false);

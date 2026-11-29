@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import { HttpError } from "../../routeUtils/common.js";
 import { parseFeed } from "../feedParser.js";
 import {
@@ -239,7 +240,7 @@ class WebPageConnectorHandler implements SourceConnectorHandler {
       sourceExternalId: null,
       author: null,
       occurredAt: null,
-      excerpt: text.slice(0, 2048),
+      excerpt: excerptHead(text, 2048),
       metadata: { page_title: title, content_length: response.length },
     }];
   }

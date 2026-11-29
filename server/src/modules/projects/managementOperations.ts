@@ -16,7 +16,7 @@ import {PROJECT_MANAGEMENT_SCHEMAS,type OperationActor,type RegisteredSystemActi
 import type {Queryable} from '../routeUtils/common.js';
 import {optionalString} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
-import {OperationBusinessError,OperationError,hidden} from '../systemActions/operations/errors.js';
+import {OperationBusinessError,OperationError,hidden,markedRefusal} from '../systemActions/operations/errors.js';
 import {assertProjectReadableLocked,assertProjectReadable,assertProjectWriter,assertProjectWriterForMutation,assertProjectOwnerLevelForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError,lockProjectAudienceForChange} from './access.js';
 import {PgProjectRepository,projectArchiveRunRefs} from './repository.js';
 import {ProjectKernelService} from './kernelService.js';
@@ -24,6 +24,8 @@ import {ProjectAttentionService} from './attentionService.js';
 import {DecisionCaseService} from '../decisions/caseService.js';
 import {DecisionMutationError} from '../decisions/mutationError.js';
 import {ProjectManagementMutationError} from './managementErrors.js';
+import {AgentMutationError} from '../agents/agentMutationError.js';
+import {provisionPhdProject} from './phdProjectSetup.js';
 type Input={project_id:string;user_id?:string;role?:string;version_id?:string;source_type?:string;source_id?:string;case_id?:string;commitment_id?:string;source_thread_ids?:string[];focus_area_id?:string|null;event_id?:string;source_item_ids?:string[];session_id?:string|null;generated_by_run_id?:string|null};
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 const ownerCommands=new Set(['project.brief.publish','project.instruction.create','project.instruction.submit_review','project.instruction.publish']);
@@ -91,7 +93,10 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
      const review=await new ProjectReviewSessionService(db).open(p,i.project_id,Number(body.limit)),sections=review.sections as {inquiry:{packet:{id:string|null}};knowledge:{packet:{id:string}}};
      return {id:sections.knowledge.packet.id,space_id:p.spaceId,project_id:i.project_id,inquiry_packet_id:sections.inquiry.packet.id,knowledge_packet_id:sections.knowledge.packet.id,created_at:review.created_at};
     }
-    case 'project.create':row=await repo.create(p,body);break;
+    case 'project.create':
+      row=await repo.create(p,body,body.setup==='phd_application'?'phd_application':undefined);
+      if(body.setup==='phd_application')await provisionPhdProject(db,config,a,String(row.id));
+      break;
     case 'project.member.add':row=await repo.addMember(p,i.project_id,body);break;
     case 'project.member.remove':await repo.removeMember(p,i.project_id,i.user_id!);row={id:i.user_id};break;
     case 'project.brief.create':row=await kernel.createBriefVersion(p,i.project_id,body);break;
@@ -112,6 +117,6 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
    }
    return {id:row.id,space_id:p.spaceId,project_id:id==='project.create'?row.id:i.project_id};
   },
-  classifyError(e){if(e instanceof NotebookChatBudgetError)return new OperationError('operation_limit_exceeded',429,false,'projectResearch');if(e instanceof ProjectArchivedMutationError||e instanceof ProjectManagementMutationError||e instanceof DecisionMutationError||e instanceof FocusAreaArchivedError||e instanceof ProjectUpdateUndoError||e instanceof InquiryMutationError||e instanceof NotebookChatMutationError||e instanceof NotebookSessionProjectError)return new OperationBusinessError(e.statusCode===409?'operation_conflict':'operation_invalid_input',e.statusCode===409?409:422,'projects');return undefined;},
+  classifyError(e){if(id==='project.create'&&e instanceof AgentMutationError)return markedRefusal(e,'projects');if(e instanceof NotebookChatBudgetError)return new OperationError('operation_limit_exceeded',429,false,'projectResearch');if(e instanceof ProjectArchivedMutationError||e instanceof ProjectManagementMutationError||e instanceof DecisionMutationError||e instanceof FocusAreaArchivedError||e instanceof ProjectUpdateUndoError||e instanceof InquiryMutationError||e instanceof NotebookChatMutationError||e instanceof NotebookSessionProjectError)return new OperationBusinessError(e.statusCode===409?'operation_conflict':'operation_invalid_input',e.statusCode===409?409:422,'projects');return undefined;},
  }));
 }

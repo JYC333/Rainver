@@ -4,6 +4,13 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
+import { updateVoiceTranscriptionSettings } from "../src/modules/settings/voiceTranscription.js";
+import { polishVoiceTranscript } from "../src/modules/sessions/voiceCleanup.js";
+import { resolveProviderCommandStore } from "../src/modules/providers/commands/store.js";
+import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
+import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
+import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
+import { sessionsModule } from "../src/modules/sessions/index.js";
 import { systemModule } from "../src/modules/system/index.js";
 import {
   __setAuthIdentityForTests,
@@ -34,7 +41,7 @@ beforeAll(async () => {
     RAINVER_HOME: mkdtempSync(join(tmpdir(), "rainver-instance-settings-")),
     INSTANCE_ADMIN_EMAIL: "admin@example.test",
     BACKUP_ENABLED: "true",
-  }), [systemModule]);
+  }), [systemModule, sessionsModule]);
 });
 
 beforeEach(async () => {
@@ -72,6 +79,110 @@ afterAll(async () => {
 });
 
 describe("instance operations settings", () => {
+  it("keeps the shared voice key write-only and gates availability for ordinary members", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    const settingsUrl = "/api/v1/system/instance-settings";
+    const voiceUrl = "/api/v1/conversation-inputs/voice";
+    const put = (payload: Record<string, unknown>, key: string) =>
+      keyed(app!, { method: "PUT", url: settingsUrl, payload }, key);
+    const available = async () => (await app!.inject({ method: "GET", url: voiceUrl })).json();
+    const secret = "test-groq-api-key";
+    __setAuthIdentityForTests({ userId: MEMBER, spaceId: SPACE } as never);
+    expect(await available()).toEqual({ available: false });
+    expect(refused(await put({ voice_transcription_api_key: secret }, "voice-member"), 404)).toBe("operation_not_found");
+
+    __setAuthIdentityForTests({ userId: ADMIN, spaceId: SPACE } as never);
+    expect((await put({ voice_transcription_enabled: true }, "voice-no-key")).statusCode).toBe(422);
+    const payload = { voice_transcription_enabled: true, voice_transcription_api_key: secret };
+    const saved = await put(payload, "voice-enable");
+    expect(succeeded(saved)).toMatchObject({ voice_transcription: { enabled: true, has_api_key: true } });
+    expect(saved.body).not.toContain(secret);
+    expect((await put(payload, "voice-enable")).body).not.toContain(secret);
+    const { rows } = await db.pool.query("SELECT settings_json FROM settings WHERE settings_key = 'system.voice_transcription'");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].settings_json.secret_ref).toMatch(/^model_provider_api_key:v1:/);
+    expect(JSON.stringify(rows)).not.toContain(secret);
+
+    expect(succeeded(saved)).toMatchObject({
+      voice_transcription: { provider: "groq", model: "whisper-large-v3" },
+    });
+    await db.pool.query("UPDATE settings SET settings_json = settings_json - 'provider' - 'model' WHERE settings_key = 'system.voice_transcription'");
+    expect((await app.inject({ method: "GET", url: settingsUrl })).json()).toMatchObject({
+      voice_transcription: { enabled: true, provider: "groq", model: "whisper-large-v3", has_api_key: true },
+    });
+    expect((await put({ voice_transcription_provider: "unregistered" }, "voice-unknown-provider")).statusCode).toBe(422);
+    expect((await put({ voice_transcription_model: "not-supported" }, "voice-unknown-model")).statusCode).toBe(422);
+    expect(succeeded(await put({ voice_transcription_model: "whisper-large-v3-turbo" }, "voice-switch-model"))).toMatchObject({
+      voice_transcription: { enabled: true, provider: "groq", model: "whisper-large-v3-turbo", has_api_key: true },
+    });
+    expect((await put({ voice_transcription_cleanup_enabled: true }, "voice-cleanup-no-model")).statusCode).toBe(422);
+    const switched = await db.pool.query("SELECT settings_json FROM settings WHERE settings_key = 'system.voice_transcription'");
+    expect(switched.rows[0].settings_json.secret_ref).toBe(rows[0].settings_json.secret_ref);
+
+    __setAuthIdentityForTests({ userId: MEMBER, spaceId: SPACE } as never);
+    expect(await available()).toEqual({ available: true });
+    __setAuthIdentityForTests({ userId: ADMIN, spaceId: SPACE } as never);
+    expect(succeeded(await put({ voice_transcription_enabled: false }, "voice-disable"))).toMatchObject({
+      voice_transcription: { enabled: false, has_api_key: true },
+    });
+    __setAuthIdentityForTests({ userId: MEMBER, spaceId: SPACE } as never);
+    expect(await available()).toEqual({ available: false });
+  });
+
+  it("shares only JSON-delimited transcript data with an allowed text provider", async ctx => {
+    if (!db.available) return ctx.skip();
+    const config = loadConfig({
+      SERVER_DATABASE_URL: db.connectionUri,
+      INSTANCE_ADMIN_EMAIL: "admin@example.test",
+      RAINVER_HOME: mkdtempSync(join(tmpdir(), "rainver-voice-cleanup-")),
+    });
+    await syncBuiltinPrompts(db.pool, config.catalogRoot, ["system.voice.transcript_cleanup"]);
+    const home = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    await db.pool.query("INSERT INTO spaces (id, name, type, created_at, updated_at) VALUES ($1, 'Personal', 'personal', now(), now())", [home]);
+    await db.pool.query("INSERT INTO space_memberships (id, space_id, user_id, role, status, created_at, updated_at) VALUES (gen_random_uuid(), $1, $2, 'owner', 'active', now(), now())", [home, ADMIN]);
+    const store = resolveProviderCommandStore(config);
+    const provider = await store.createProvider(home, ADMIN, {
+      name: "Voice cleanup test", provider_type: "openai", base_url: "https://api.openai.com/v1",
+      default_model: "gpt-4o-mini", api_key: "test-key",
+    }) as { id: string };
+    const selection = { provider_id: provider.id, model: "gpt-4o-mini" };
+    const save = (userId: string, patch: Parameters<typeof updateVoiceTranscriptionSettings>[3]) =>
+      updateVoiceTranscriptionSettings(db.pool, config, userId, patch);
+    await expect(save(MEMBER, { cleanupSelection: selection })).rejects.toMatchObject({ statusCode: 422 });
+    await expect(save(ADMIN, { cleanupSelection: { ...selection, model: "unknown" } })).rejects.toMatchObject({ statusCode: 422 });
+    await save(ADMIN, { enabled: true, apiKey: "asr-key", cleanupEnabled: true, cleanupSelection: selection });
+    await expect(store.getInvocationTarget(SPACE, provider.id, MEMBER)).rejects.toThrow();
+
+    const sent: unknown[] = [];
+    __setProviderHttpClientForTests({ fetch: async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response("unavailable", { status: 503 });
+    } });
+    const raw = '我说的是运行时，不是 ACP。 "保留引号"';
+    const polish = (text: string) => polishVoiceTranscript(config, { spaceId: SPACE, userId: MEMBER }, text, new AbortController().signal);
+    try {
+      const long = raw.repeat(100);
+      expect(await polish(long)).toEqual({ text: long, outcome: "skipped" });
+      await updateSpaceRetrievalSettings(db.pool, SPACE, { external_egress_enabled: false });
+      expect(await polish(raw)).toEqual({ text: raw, outcome: "unavailable" });
+      expect(sent).toHaveLength(0);
+      await updateSpaceRetrievalSettings(db.pool, SPACE, { external_egress_enabled: true });
+      expect(await polish(raw)).toEqual({ text: raw, outcome: "failed" });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ messages: [
+        { role: "system", content: expect.stringContaining("Lightly edit the speech transcript") },
+        { role: "user", content: JSON.stringify({ transcript: raw }) },
+      ] });
+      const { messages } = sent[0] as { messages: Array<{ content: string }> };
+      expect(messages[0]?.content).not.toContain(raw);
+      await db.pool.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1", [provider.id]);
+      expect(await polish(raw)).toEqual({ text: raw, outcome: "unavailable" });
+      expect(sent).toHaveLength(1);
+    } finally {
+      __setProviderHttpClientForTests(null);
+    }
+  });
+
   it("allows only the instance admin to read and update persisted runtime policy", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
     __setAuthIdentityForTests({ userId: MEMBER, spaceId: SPACE } as never);

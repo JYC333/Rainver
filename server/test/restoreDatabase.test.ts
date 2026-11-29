@@ -1,27 +1,30 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import { expect, inject, it, type TestContext } from "vitest";
 import "./support/sharedPostgres.js";
+import { postgresFixtureCommand } from "./support/pgFixtureCommand.js";
 
 const library = resolve(import.meta.dirname, "../../ops/scripts/lib/restore-database.sh");
 
 function testFixture(context: TestContext) {
   const postgres = inject("sharedPostgres");
-  if (!postgres.available || !postgres.adminUri || !postgres.containerId) {
+  if (!postgres.available || !postgres.adminUri) {
     if (process.env.REQUIRE_TEST_POSTGRES === "true") throw new Error("Shared Postgres test container is unavailable");
     return context.skip();
   }
-  const container = postgres.containerId;
-  const user = new URL(postgres.adminUri).username;
+  const transport = postgresFixtureCommand(postgres.adminUri);
   const prefix = "rainver_restore_test_" + randomBytes(6).toString("hex");
   const active = prefix + "_active";
   const stage = prefix + "_stage";
   const previous = prefix + "_previous";
-  const psql = (database: string, sql: string) => execFileSync(
-    "docker", ["exec", "-i", container, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", user, "-d", database],
-    { encoding: "utf-8", input: sql },
-  ).trim();
+  const postgresIn = (database: string) => {
+    const uri = new URL(postgres.adminUri!);
+    uri.pathname = database;
+    return postgresFixtureCommand(uri.href);
+  };
+  const psql = (database: string, sql: string) =>
+    postgresIn(database).exec("psql", ["-XqAt", "-v", "ON_ERROR_STOP=1"], { input: sql }).toString().trim();
   const runRestoreShell = (command: string, ...args: string[]) => spawnSync(
     "bash", ["-ec", String.raw`source "$1"
     readonly PGUSER="$2" PGDB="$3" test_container="$4"
@@ -29,14 +32,14 @@ function testFixture(context: TestContext) {
     fixture_compose() {
       [[ "$1 $2 $3" == "exec -T postgres" ]] || return 1
       shift 3
-      docker exec -i "$test_container" "$@"
+      if [[ -n "$test_container" ]]; then docker exec -i "$test_container" "$@"; else "$@"; fi
     }
     COMPOSE=(fixture_compose)
-    ` + command, "_", library, user, active, container, ...args],
-    { encoding: "utf-8" },
+    ` + command, "_", library, transport.user, active, transport.container ?? "", ...args],
+    { encoding: "utf-8", env: transport.env },
   );
   return {
-    active, stage, previous, psql,
+    active, stage, previous, psql, postgresIn,
     promote: () => runRestoreShell('restore_database_promote "$1" "$2"', stage, previous),
     verifyRoles: (app: string, backup: string) => runRestoreShell(`
       readonly app="$2" backup="$3"
@@ -110,5 +113,25 @@ it("checks the activated application and backup access on the staged database", 
   } finally {
     fixture.clean();
     psql("postgres", `DROP ROLE IF EXISTS "${app}"; DROP ROLE IF EXISTS "${backup}";`);
+  }
+});
+
+it("round-trips data and pgvector through pg_dump and pg_restore before promotion", context => {
+  const fixture = testFixture(context);
+  if (!fixture) return;
+  const { active, stage, previous, psql, postgresIn } = fixture;
+  try {
+    psql("postgres", `CREATE DATABASE "${active}"; CREATE DATABASE "${stage}";`);
+    psql(active, "CREATE EXTENSION vector; CREATE TABLE item (embedding vector(3)); INSERT INTO item VALUES ('[1,2,3]');");
+    const dump = postgresIn(active).exec("pg_dump", ["-Fc", "--no-owner", "--no-acl"]);
+    psql(active, "UPDATE item SET embedding='[4,5,6]';");
+    postgresIn(stage).exec("pg_restore", ["--exit-on-error", "--no-owner", "--no-acl"], { input: dump });
+    const result = fixture.promote();
+    expect(result.status, result.stderr).toBe(0);
+    expect(psql(active, "SELECT embedding FROM item;")).toBe("[1,2,3]");
+    psql("postgres", `ALTER DATABASE "${previous}" ALLOW_CONNECTIONS true;`);
+    expect(psql(previous, "SELECT embedding FROM item;")).toBe("[4,5,6]");
+  } finally {
+    fixture.clean();
   }
 });

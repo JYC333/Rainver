@@ -486,11 +486,14 @@ export class PgOntologyRepository {
       arr.push(hint);
       hintsByKind.set(hint.object_profile_id, arr);
     }
-    const versions = rows.rows.map((row) => numberValue(row.version) ?? 0);
+    let latestVersion = -Infinity;
+    for (const row of rows.rows) {
+      latestVersion = Math.max(latestVersion, numberValue(row.version) ?? 0);
+    }
     return {
       format: "rainver.object_schema.v1",
       exported_at: new Date().toISOString(),
-      object_schema_version: versions.length > 0 ? Math.max(...versions) : 0,
+      object_schema_version: rows.rows.length > 0 ? latestVersion : 0,
       object_profiles: rows.rows.map((row) => objectProfileManifestOut(row, hintsByKind.get(row.id) ?? [])),
       metadata: {
         object_profile_count: rows.rows.length,

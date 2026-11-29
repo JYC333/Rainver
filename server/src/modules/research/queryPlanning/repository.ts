@@ -146,6 +146,10 @@ interface AttemptRow {
   completed_at: string | null;
 }
 
+const STRATEGY_COLUMNS = `id,project_id,research_context_version_id,question_snapshot,status,policy_version,
+              policy_json,execution_budget_json,version,parent_strategy_id,adaptation_direction,semantic_intent_json,
+              created_at,selected_at,materialized_at`;
+
 const ATTEMPT_COLUMNS = `id,provider_plan_id,round,sequence,direction,semantic_query_json,compiled_query_json,
                 provider_hit_count,accessible_hit_count,sample_summary_json,relevance_metrics_json,
                 score,decision,decision_reason,error_class,created_at,completed_at`;
@@ -481,24 +485,25 @@ export class ResearchQueryRepository {
 
   async getStrategy(spaceId: string, projectId: string, strategyId: string): Promise<StoredResearchQueryStrategy | null> {
     const strategyResult = await this.db.query<StrategyRow>(
-      `SELECT id,project_id,research_context_version_id,question_snapshot,status,policy_version,
-              policy_json,execution_budget_json,version,parent_strategy_id,adaptation_direction,semantic_intent_json,
-              created_at,selected_at,materialized_at
+      `SELECT ${STRATEGY_COLUMNS}
          FROM research_query_strategies
         WHERE id=$1 AND space_id=$2 AND project_id=$3
         LIMIT 1`,
       [strategyId, spaceId, projectId],
     );
     const strategy = strategyResult.rows[0];
-    if (!strategy) return null;
+    return strategy ? (await this.hydrateStrategies(spaceId, [strategy]))[0] ?? null : null;
+  }
 
+  private async hydrateStrategies(spaceId: string, strategies: StrategyRow[]): Promise<StoredResearchQueryStrategy[]> {
+    if (!strategies.length) return [];
     const planResult = await this.db.query<PlanRow>(
       `SELECT p.id,p.strategy_id,p.provider_key,p.status,p.terminal_decision,p.decision_reason,p.coverage_warning,s.attempt_id AS selected_attempt_id
          FROM research_query_provider_plans p
          LEFT JOIN research_query_provider_selections s ON s.provider_plan_id=p.id
-        WHERE p.strategy_id=$1 AND p.space_id=$2
+        WHERE p.strategy_id=ANY($1::text[]) AND p.space_id=$2
         ORDER BY p.created_at,p.provider_key`,
-      [strategyId, spaceId],
+      [strategies.map(strategy => strategy.id), spaceId],
     );
     const planIds = planResult.rows.map((row) => row.id);
     // Bounded per plan: the most recent attempts, plus the selected one and
@@ -527,7 +532,9 @@ export class ResearchQueryRepository {
       )
       : { rows: [] as Array<AttemptRow & { plan_attempt_count: number }> };
 
-    return {
+    const plansByStrategy = groupRows(planResult.rows, plan => plan.strategy_id);
+    const attemptsByPlan = groupRows(attempts.rows, attempt => attempt.provider_plan_id);
+    return strategies.map(strategy => ({
       id: strategy.id,
       project_id: strategy.project_id,
       research_context_version_id: strategy.research_context_version_id,
@@ -547,7 +554,7 @@ export class ResearchQueryRepository {
       created_at: dateIso(strategy.created_at) ?? new Date(0).toISOString(),
       selected_at: dateIso(strategy.selected_at),
       materialized_at: dateIso(strategy.materialized_at),
-      provider_plans: planResult.rows.map((plan) => ({
+      provider_plans: (plansByStrategy.get(strategy.id) ?? []).map((plan) => ({
         id: plan.id,
         provider_key: protocol.ResearchProviderKeySchema.parse(plan.provider_key),
         status: plan.status,
@@ -555,16 +562,16 @@ export class ResearchQueryRepository {
         terminal_decision: plan.terminal_decision ? protocol.ResearchQueryDecisionSchema.parse(plan.terminal_decision) : null,
         decision_reason: plan.decision_reason,
         coverage_warning: plan.coverage_warning,
-        attempts: attempts.rows.filter((attempt) => attempt.provider_plan_id === plan.id).map((attempt) => mapAttempt(attempt, protocol)),
-        attempt_count: Number(attempts.rows.find((attempt) => attempt.provider_plan_id === plan.id)?.plan_attempt_count ?? 0),
+        attempts: (attemptsByPlan.get(plan.id) ?? []).map((attempt) => mapAttempt(attempt, protocol)),
+        attempt_count: Number(attemptsByPlan.get(plan.id)?.[0]?.plan_attempt_count ?? 0),
       })),
-    };
+    }));
   }
 
   async listStrategies(spaceId: string, projectId: string): Promise<{ activeStrategyIds: string[]; strategies: StoredResearchQueryStrategy[] }> {
-    const [ids, active] = await Promise.all([
-      this.db.query<{ id: string }>(
-        `SELECT id FROM research_query_strategies
+    const [rows, active] = await Promise.all([
+      this.db.query<StrategyRow>(
+        `SELECT ${STRATEGY_COLUMNS} FROM research_query_strategies
           WHERE space_id=$1 AND project_id=$2
           ORDER BY research_context_version_id,version DESC`,
         [spaceId, projectId],
@@ -576,12 +583,23 @@ export class ResearchQueryRepository {
         [spaceId, projectId],
       ),
     ]);
-    const strategies = await Promise.all(ids.rows.map((row) => this.getStrategy(spaceId, projectId, row.id)));
+    const strategies = await this.hydrateStrategies(spaceId, rows.rows);
     return {
       activeStrategyIds: active.rows.map((row) => row.strategy_id),
-      strategies: strategies.filter((strategy): strategy is StoredResearchQueryStrategy => strategy !== null),
+      strategies,
     };
   }
+}
+
+function groupRows<Row>(rows: readonly Row[], keyOf: (row: Row) => string): Map<string, Row[]> {
+  const grouped = new Map<string, Row[]>();
+  for (const row of rows) {
+    const key = keyOf(row);
+    const group = grouped.get(key);
+    if (group) group.push(row);
+    else grouped.set(key, [row]);
+  }
+  return grouped;
 }
 
 function mapAttempt(row: AttemptRow, protocol: typeof import("@rainver/protocol")): StoredResearchQueryAttempt {

@@ -1,3 +1,4 @@
+import { excerptHead } from "../../../text.js";
 import {SourceDispatchBusyError} from '../sourceDispatchExecution.js';
 import {SourceProcessingInputError} from './commandErrors.js';
 /** A frozen one-off post-processing request (see admitOneOff). */
@@ -562,25 +563,30 @@ export class SourcePostProcessingService {
       };
     }
     if (action === "queue_content") {
-      const jobIds = await repo.queueFullTextExtractionForItems({
-        spaceId: identity.spaceId,
-        connection,
-        itemIds: [decision.source_item_id],
-        metadata: {
-          source: "source_post_processing_decision_review",
-          source_post_processing_decision_id: decision.id,
-        },
-      });
-      return {
-        decision: await repo.updateDecisionReview({
+      return withQueryableTransaction(this.db, async (db) => {
+        const txRepo = new PgSourcePostProcessingRepository(db);
+        await txRepo.lockBatchContentStates(identity.spaceId, [decision.source_item_id]);
+        const jobIds = await txRepo.queueFullTextExtractionForItems({
           spaceId: identity.spaceId,
-          userId: identity.userId,
-          decisionId,
-          reviewStatus: "queued",
-          action: { queue_content: { at: new Date().toISOString(), by_user_id: identity.userId, job_ids: jobIds } },
-        }),
-        job_ids: jobIds,
-      };
+          connection,
+          itemIds: [decision.source_item_id],
+          metadata: {
+            source: "source_post_processing_decision_review",
+            source_post_processing_decision_id: decision.id,
+          },
+        });
+        if (!jobIds.length) return { decision, job_ids: jobIds };
+        return {
+          decision: await txRepo.updateDecisionReview({
+            spaceId: identity.spaceId,
+            userId: identity.userId,
+            decisionId,
+            reviewStatus: "queued",
+            action: { queue_content: { at: new Date().toISOString(), by_user_id: identity.userId, job_ids: jobIds } },
+          }),
+          job_ids: jobIds,
+        };
+      });
     }
     if (action === "extract_evidence") {
       const item = await this.loadDecisionItem(identity, decision.source_item_id);
@@ -846,7 +852,7 @@ export class SourcePostProcessingService {
       ...run,
       artifact_id: run.output_artifact_ids[0] ?? null,
       proposal_ids: run.output_proposal_ids,
-      summary_preview: (run.summary ?? "").slice(0, 500),
+      summary_preview: excerptHead(run.summary ?? "", 500),
     };
   }
 
@@ -1229,7 +1235,7 @@ export class SourcePostProcessingService {
         });
       }
       const output = structuredOutput(agentRun, input.inputConfig.structured_output_schema_id ?? null);
-      agentOutputPreview = output.slice(0, 1200);
+      agentOutputPreview = excerptHead(output, 1200);
       if (!output.trim()) {
         return repo.markRunFinished({
           runId: postRun.id,
@@ -1292,12 +1298,13 @@ export class SourcePostProcessingService {
         outputJobIds: materialized.jobIds,
         retrievalContext: retrievalContext as unknown as Record<string, unknown>,
         itemDecisions: result.item_decisions as unknown as Record<string, unknown>[],
-        summary: [
+        summary: excerptHead([
+          materialized.unqueuedItemCount ? `Could not queue deep analysis for ${materialized.unqueuedItemCount} item(s).` : null,
           resultSummary(result),
           trimmedItemCount > 0
             ? `${trimmedItemCount} item(s) did not fit this run's prompt budget and were left for a follow-up batch.`
             : null,
-        ].filter(Boolean).join("\n").slice(0, 1000),
+        ].filter(Boolean).join("\n"), 1000),
       });
     } catch (error) {
       const failed = await repo.markRunFinished({
@@ -1730,13 +1737,13 @@ export class SourcePostProcessingService {
     );
     const row = result.rows[0];
     if (!row) return null;
-    const snippet = joinText([
+    const snippet = excerptHead(joinText([
       row.description,
       row.current_focus,
       row.summary_text,
       stringList(row.topics_json).join(", "),
       stringList(row.highlights_json).join("\n"),
-    ]).slice(0, 2000);
+    ]), 2000);
     return {
       ref: contextRefKey("project", "project_public_summary", row.id),
       domain: "project",
@@ -1764,12 +1771,17 @@ export class SourcePostProcessingService {
     retrievalContext: SourcePostProcessingRetrievalContextSnapshot;
     result: ParsedPostProcessingResult;
     evidenceCardPromptHash: string | null;
-  }): Promise<{ artifactIds: string[]; proposalIds: string[]; jobIds: string[] }> {
+  }): Promise<{ artifactIds: string[]; proposalIds: string[]; jobIds: string[]; unqueuedItemCount: number }> {
     const repo = new PgSourcePostProcessingRepository(this.db);
     const artifactIds: string[] = [];
     const proposalIds: string[] = [];
     const jobIds: string[] = [];
+    let unqueuedItemCount = 0;
     const itemById = new Map(input.items.map((item) => [item.id, item]));
+    // Acquire overlapping batch locks in the same order before any item writes.
+    const contentStates = input.actions.per_item_summary || (input.rule && input.inputConfig.deep_analysis.enabled)
+      ? await repo.lockBatchContentStates(input.connection.space_id, [...itemById.keys()])
+      : null;
     const projectId = input.rule?.project_id ?? input.agentRun.project_id ?? null;
     const metadata = {
       generated_by: "source_post_processing",
@@ -1884,6 +1896,12 @@ export class SourcePostProcessingService {
       await bestEffortStep(this.db, "source_deep_analysis_followup", async () => {
         const alreadyExtracted = await repo.loadExtractedTextSnippets(input.connection.space_id, uniqueCandidateItemIds, 1);
         const readyItemIds = uniqueCandidateItemIds.filter((id) => alreadyExtracted.has(id));
+        const missingTextIds = uniqueCandidateItemIds.filter((id) => !alreadyExtracted.has(id));
+        const savedWithoutText = missingTextIds.filter((id) => contentStates?.get(id) === "content_saved");
+        if (deepConfig.content_source === "require_extracted_text" && savedWithoutText.length > 0) {
+          throw new HttpError(409, `Deep analysis requires extracted text, but saved documents have no usable text for source items: ${savedWithoutText.join(", ")}.`);
+        }
+        let followUpJobId: string | undefined;
         if (readyItemIds.length > 0) {
           const followUp = await this.enqueueDeepAnalysisFollowUp({
             spaceId: input.connection.space_id,
@@ -1894,12 +1912,13 @@ export class SourcePostProcessingService {
             userId: input.actorUserId,
             triggerType: input.triggerType,
           });
-          jobIds.push(followUp.id);
+          followUpJobId = followUp.id;
         }
-        jobIds.push(...await repo.queueFullTextExtractionForItems({
+        const queued = await repo.queueFullTextExtractionWithCoverage({
           spaceId: input.connection.space_id,
           connection: input.connection,
-          itemIds: uniqueCandidateItemIds.filter((id) => !alreadyExtracted.has(id)),
+          itemIds: missingTextIds,
+          requireAll: deepConfig.content_source === "require_extracted_text",
           metadata: {
             source: "source_post_processing",
             source_post_processing_followups: [{
@@ -1911,9 +1930,13 @@ export class SourcePostProcessingService {
               content_source: deepConfig.content_source,
             }],
           },
-        }));
+        });
+        if (followUpJobId) jobIds.push(followUpJobId);
+        jobIds.push(...queued.jobIds);
+        unqueuedItemCount = queued.unqueuedItemCount;
       }, (error) => {
-        if (input.inputConfig.deep_analysis.content_source === "require_extracted_text") throw error;
+        if (deepConfig.content_source === "require_extracted_text") throw error;
+        unqueuedItemCount = uniqueCandidateItemIds.length;
       });
     }
     if (input.actions.create_proposals) {
@@ -1945,7 +1968,7 @@ export class SourcePostProcessingService {
       projectId,
       decisions: input.result.item_decisions,
     });
-    return { artifactIds, proposalIds, jobIds };
+    return { artifactIds, proposalIds, jobIds, unqueuedItemCount };
   }
 
   private async resolveAgentId(identity: SpaceUserIdentity, requestedAgentId: string | null): Promise<string> {
@@ -2276,6 +2299,7 @@ function rankCurrentBatchCandidates(
     current.push(joinText([row.title, row.content_excerpt, boundedJsonChars(row.metadata_json, 600)]));
     evidenceByItem.set(row.source_item_id, current);
   }
+  let maxScore = 0;
   const rawScores = batch.items.map((item, index) => {
     const metadata = boundedJsonChars(item.metadata_json, 1_200);
     const score =
@@ -2283,9 +2307,9 @@ function rankCurrentBatchCandidates(
       scoreText(item.excerpt, terms) * 3 +
       scoreText(joinText([item.author, item.source_domain, item.source_uri, metadata]), terms) +
       scoreText((evidenceByItem.get(item.id) ?? []).join("\n"), terms) * 2;
+    maxScore = Math.max(maxScore, score);
     return { object_id: item.id, rawScore: score, index };
   });
-  const maxScore = Math.max(0, ...rawScores.map((item) => item.rawScore));
   if (maxScore <= 0) return rawScores.map((item) => ({ object_id: item.object_id, score: 0 }));
   return rawScores
     .map((item) => ({ object_id: item.object_id, score: item.rawScore / maxScore, index: item.index }))
@@ -2495,7 +2519,7 @@ function textChars(...values: Array<string | null | undefined>): number {
 function boundedJsonChars(value: unknown, maxChars: number): string {
   if (value === null || value === undefined) return "";
   try {
-    return JSON.stringify(value).slice(0, maxChars);
+    return excerptHead(JSON.stringify(value), maxChars);
   } catch {
     return "";
   }

@@ -1,9 +1,41 @@
 import { SUBSCRIPTION_QUOTA_POLICY_DEFAULTS } from "@rainver/protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { classifyRuntimeFailure, isRetryableRunErrorCode, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
 import { quotaVerdict } from "../src/modules/rooms/quotaGate.js";
-import { fullerWindow, refusedWindow, resetsAtOf } from "../src/modules/rooms/subscriptionLogins.js";
+import { fullerWindow, liveQuotaSource, refusedWindow, resetsAtOf } from "../src/modules/rooms/subscriptionLogins.js";
 import { runtimeQuotaResetAt } from "../src/modules/runtimeAdapters/quotaReset.js";
+
+import { hasSubscriptionQuota, hasSubscriptionQuotaAdmission } from "../src/modules/hosts/capabilities.js";
+import { usageFailureEndsReading } from "../src/modules/hosts/usageService.js";
+
+describe("subscription quota capabilities", () => {
+  it.each(["claude_code", "codex_cli", "acp_antigravity_acp"])("keeps %s eligible for display and admission", runtime => {
+    expect(hasSubscriptionQuota(runtime)).toBe(true);
+    expect(hasSubscriptionQuotaAdmission(runtime)).toBe(true);
+  });
+
+  it("keeps Cursor's meter for display only", () => {
+    expect(hasSubscriptionQuota("acp_cursor")).toBe(true);
+    expect(hasSubscriptionQuotaAdmission("acp_cursor")).toBe(false);
+  });
+
+  it("does not consult refusal history for a display-only Cursor reading", async () => {
+    const query = vi.fn().mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const reading = await liveQuotaSource(null).read({ query }, {
+      host_id: "host", host_name: "Host", runtime_key: "acp_cursor", installation: "own",
+    });
+    expect(reading).toEqual({ window: null, checked_at: null });
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith(expect.stringContaining("FROM host_runtime_usage"), ["host", "acp_cursor", "own"]);
+  });
+
+  it("preserves the prior reading while Cursor refreshes its access token", () => {
+    expect(usageFailureEndsReading({
+      error: "Cursor quota is temporarily unavailable until the CLI refreshes its expiring or expired access token.",
+    })).toBe(false);
+    expect(usageFailureEndsReading({ error: "Cursor CLI login is missing or unreadable for this installation." })).toBe(true);
+  });
+});
 
 describe("subscription quota exhaustion is a runtime refusal, not a retryable failure", () => {
   it("classifies each runtime's own refusal text", () => {
@@ -54,6 +86,11 @@ describe("runtime-reported quota reset times", () => {
     expect(runtimeQuotaResetAt("claude_code", "resets 13pm (Europe/London)", new Date())).toBeNull();
     expect(runtimeQuotaResetAt("claude_code", "resets 11pm", new Date())).toBeNull();
     expect(runtimeQuotaResetAt("opencode", "resets 11pm (Europe/London)", new Date())).toBeNull();
+  });
+  it("skips a London reset clock that falls in the spring DST gap", () => {
+    const now = new Date("2026-03-29T00:10:00Z");
+    expect(runtimeQuotaResetAt("claude_code", "resets 1:30am (Europe/London)", now))
+      .toBe("2026-03-30T00:30:00.000Z");
   });
   it("reads Codex clocks only with a vendor or execution timezone, and accepts explicit relative delays", () => {
     const now = new Date("2026-11-05T18:53:32Z");

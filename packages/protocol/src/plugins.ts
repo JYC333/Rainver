@@ -69,7 +69,7 @@ export interface OfficialPluginFrontendEntry {
 
 /**
  * Serializable descriptor for an official optional module bundled with the
- * codebase. No functions. Registered in the static OfficialPluginRegistry.
+ * codebase. The server derives it from the operation manifest.
  *
  * This is NOT a ServerModule. ServerModule is the internal code registration
  * unit. OfficialPluginDescriptor is the product-level control-plane object.
@@ -208,23 +208,14 @@ export interface OfficialPluginEffectiveResponse {
 
 // ── Request types ─────────────────────────────────────────────────────────────
 
-// ── Plugin guard error ────────────────────────────────────────────────────────
-
-/** Error shape returned by the plugin guard when a plugin is not enabled. */
-export interface PluginDisabledError {
-  detail: string;
-  error_code: "plugin_disabled" | "plugin_not_found" | "plugin_not_installed";
-  plugin_id: string;
-}
-
 // ── Plugin Host API ───────────────────────────────────────────────────────────
 //
 // These types define the contract between the plugin host and plugin code.
-// Official plugins use these interfaces
-// to contribute routes, jobs, scheduler tasks, proposal appliers, and context
-// providers to the running server. Activation is deliberately synchronous:
-// plugin routes and contribution registrations must complete before the host
-// installs the API catch-all and starts background workers.
+// Official operation packages use them to register their declared operations
+// and lifecycle contributions (Jobs, schedules, proposal executors) with the
+// running server. Activation is deliberately synchronous: every registration
+// completes before the host installs the API catch-all and starts background
+// workers.
 //
 // Plugins must not import server internals directly. All access goes through
 // PluginHostContext.
@@ -240,157 +231,18 @@ export interface Queryable {
   ): Promise<{ rows: Row[]; rowCount: number | null }>;
 }
 
-/** Resolved caller identity from an HTTP request. */
-export interface ResolvedIdentity {
-  spaceId: string;
-  userId: string;
-}
-
 /**
- * HTTP utilities provided by the host. Lets plugins handle auth and body
- * parsing without importing server internals.
- */
-export interface PluginHttpPort {
-  /**
-   * Resolve the caller's identity from a Fastify request.
-   * Sends 401/502 to reply and returns null on auth failure.
-   */
-  resolveIdentity(request: unknown, reply: unknown): Promise<ResolvedIdentity | null>;
-
-  /**
-   * resolveIdentity + check this plugin is enabled for the resolved user/space.
-   * Sends 401/403/404 to reply and returns null if either check fails.
-   */
-  pluginGuard(request: unknown, reply: unknown): Promise<ResolvedIdentity | null>;
-
-  /**
-   * Send a standard error response. Re-throws unexpected errors so Fastify's
-   * error handler can send a 500.
-   */
-  sendError(reply: unknown, err: unknown): void;
-
-  /**
-   * Parse a JSON object body from the request buffer.
-   * Throws 422 if the body is not a valid JSON object.
-   */
-  parseJsonBody(request: unknown): Record<string, unknown>;
-}
-
-/** Envelope wrapping a job when it reaches a plugin job handler. */
-export interface PluginJobEnvelope {
-  job_id: string;
-  job_type: string;
-  payload: Record<string, unknown>;
-  attempt_number: number;
-}
-
-export type PluginJobResult = Record<string, unknown> | null | undefined;
-export type PluginJobHandler = (job: PluginJobEnvelope) => Promise<PluginJobResult>;
-
-/** Registered by plugins via ctx.jobs.register(). */
-export interface PluginJobPort {
-  /**
-   * Register a job handler. The host wraps it with enablement gating: if the
-   * plugin is disabled for the job's target user/space at dispatch time, the
-   * job is skipped and returns { skipped: true, reason: 'plugin_disabled' }.
-   */
-  register(jobType: string, handler: PluginJobHandler): void;
-
-  /**
-   * Enqueue a background job. The host uses the server's job queue under the hood.
-   * Fails if no database is configured.
-   */
-  enqueue(
-    jobType: string,
-    payload: Record<string, unknown>,
-    opts?: { spaceId?: string; userId?: string },
-  ): Promise<{ jobId: string }>;
-}
-
-/** Scheduled task contributed by a plugin. */
-export interface PluginScheduledTask {
-  /** Stable task name (unique within the server). Plugin id should be a prefix. */
-  name: string;
-  /** How often the task runs. */
-  intervalSeconds: number;
-  /** Whether to run once immediately on server start. */
-  runOnStart?: boolean;
-  /**
-   * The task run function. For user-scoped plugins, the task is responsible
-   * for querying all enabled users and performing work per-user. The host
-   * does NOT gate a scheduled task wholesale (unlike job handlers, which
-   * are per-identity), because tasks typically fan out across all enabled users.
-   */
-  run(): Promise<void>;
-}
-
-export interface PluginSchedulerPort {
-  /** Register a recurring task. All tasks are registered before the scheduler starts. */
-  register(task: PluginScheduledTask): void;
-}
-
-/** Context for a proposal applier contributed by a plugin. */
-export interface PluginProposalContext {
-  proposal: {
-    id: string;
-    proposal_type: string;
-    space_id: string | null;
-    user_id: string | null;
-    payload: Record<string, unknown>;
-  };
-  db: Queryable;
-  config: unknown;
-}
-
-export type PluginProposalApplier = (ctx: PluginProposalContext) => Promise<void>;
-
-export interface PluginProposalPort {
-  /**
-   * Register a proposal applier. The host wraps it with enablement gating:
-   * if the plugin is disabled for the proposal's space/user, the applier is
-   * skipped with an error.
-   */
-  register(proposalType: string, applier: PluginProposalApplier): void;
-}
-
-/**
- * Full context passed to RainverPlugin.activate().
- *
- * Official plugins (trusted, same-process) receive the raw Fastify instance
- * and a Queryable DB wrapper. Third-party plugins are not loaded. Do not
- * hand them this context. Plugins MUST NOT import server internals (server/src/**)
- * directly — use this context instead.
+ * Context passed to RainverPlugin.activate(). Only manifest-based operation
+ * packages are activated: they register their declared operations through
+ * `actions` and their Jobs, schedules and proposal executors through
+ * `lifecycle`. There is no raw route, database or job-queue port. Plugins MUST
+ * NOT import server internals (server/src/**) directly.
  */
 export interface PluginHostContext {
-  /** Present only for manifest-based operation plugins. */
   readonly lifecycle?:import("./pluginOperations.js").PluginLifecyclePort;
   readonly actions?: import("./pluginOperations.js").PluginActionPort;
   /** Stable plugin id matching OfficialPluginDescriptor.id. */
   readonly pluginId: string;
-
-  /**
-   * Raw Fastify app for route registration. Use in activate() only.
-   * Official plugins may register routes under their own path prefix.
-   * Cast to FastifyInstance from the fastify package (peer dep).
-   */
-  readonly fastify: unknown;  // FastifyInstance at the implementation layer
-
-  /**
-   * Database queryable. Satisfies pg.Pool without the plugin importing pg.
-   * Null-like (no-op) when no database is configured.
-   */
-  readonly db: Queryable;
-
-  /** Check if this plugin is enabled for a given scope at runtime. */
-  isEnabled(spaceId: string | null, userId: string | null): Promise<boolean>;
-
-  /** HTTP utilities: auth, body parsing, error responses. */
-  readonly http: PluginHttpPort;
-
-  /** Contribution registries — plugin registers into these during activate(). */
-  readonly jobs: PluginJobPort;
-  readonly scheduler: PluginSchedulerPort;
-  readonly proposals: PluginProposalPort;
 }
 
 /** Returned by a plugin after it has synchronously registered all contributions. */
@@ -411,30 +263,8 @@ export interface PluginMigration {
  * server/dist/official-plugins before the server loads them at startup.
  * Remote package download is not implemented.
  */
-/**
- * A stable official Agent Role a plugin contributes. The core loads it into the
- * Agent Role library beside the catalog's Roles while the plugin is enabled for
- * the viewer; an Agent created from it is an ordinary Agent with that source
- * Role. Kept off the operation manifest so it never changes the admitted
- * operation contract.
- */
-export interface PluginAgentRole {
-  /** Stable within the plugin; the Role id is `<pluginId>.<key>`. */
-  readonly key: string;
-  readonly name: string;
-  readonly description: string;
-  readonly category?: string;
-  /** The Role's system prompt, owned by the plugin release. */
-  readonly system_prompt: string;
-  readonly tool_policy?: Record<string, unknown>;
-  readonly memory_policy?: Record<string, unknown>;
-  readonly execution_constraints?: { risk_level?: string; max_run_time_seconds?: number };
-}
-
 export interface RainverPlugin {
   readonly operationManifest?: import("./pluginOperations.js").PluginOperationManifest;
-  /** Official Agent Roles this plugin contributes (`PluginAgentRole`). */
-  readonly agentRoles?: readonly PluginAgentRole[];
   /** Must match OfficialPluginDescriptor.id. */
   readonly id: string;
   /** Must match OfficialPluginDescriptor.version for built-in official plugins. */
@@ -447,8 +277,8 @@ export interface RainverPlugin {
 
   /**
    * Called once at server startup (after SERVER_MODULES are registered).
-   * The plugin registers its routes, job handlers, scheduler tasks, and
-   * proposal appliers into ctx. Must be idempotent and must not be async.
+   * The plugin registers its operations and lifecycle contributions into ctx.
+   * Must be idempotent and must not be async.
    */
   activate(ctx: PluginHostContext): PluginActivationResult;
 

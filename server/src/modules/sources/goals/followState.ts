@@ -30,7 +30,7 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
  const bindings=(await db.query<BindingRow>(`SELECT b.id,b.source_connection_id,b.spec_json,b.status,b.failures,b.retry_at,b.last_success_at,b.fixture_json FROM source_goal_bindings b WHERE b.goal_id=$1 AND b.space_id=$2 AND ($3::varchar IS NULL OR EXISTS(SELECT 1 FROM source_goal_versions v CROSS JOIN LATERAL jsonb_array_elements(v.plan_json->'sources') s WHERE v.id=$3 AND s->>'source_connection_id'=b.source_connection_id)) ORDER BY b.id`,[g.id,g.space_id,g.active_version_id])).rows;
  // Each source's latest finished collection under the active version is its
  // "last check"; memberships it created first are its new items.
- const latest=new Map((await db.query<{binding_id:string;status:string;ended_at:string|null;error:string|null;created:number;changed:number}>(`SELECT DISTINCT ON (s.binding_id) s.binding_id,s.status,COALESCE(s.ended_at,s.started_at) AS ended_at,s.result_json->>'error' AS error,(SELECT count(*)::int FROM source_goal_items gi JOIN source_items item ON item.id=gi.source_item_id AND item.space_id=gi.space_id WHERE gi.goal_id=s.goal_id AND gi.first_goal_run_id=s.id AND ${goalItemReadableSql('item','$4')} AND NOT(gi.source_connection_id=ANY($5::varchar[]))) AS created,(SELECT count(*)::int FROM source_goal_item_changes c JOIN source_items item ON item.id=c.source_item_id AND item.space_id=c.space_id WHERE c.goal_id=s.goal_id AND c.goal_run_id=s.id AND c.delivered_at IS NOT NULL AND ${goalItemReadableSql('item','$4',true)} AND ${goalCollectionReadableSql('c','$4')} AND NOT(c.binding_id IN (SELECT id FROM source_goal_bindings WHERE source_connection_id=ANY($5::varchar[])))) AS changed FROM source_goal_runs s WHERE s.goal_id=$1 AND s.space_id=$2 AND s.binding_id IS NOT NULL AND s.version_id IS NOT DISTINCT FROM $3 AND s.status IN ('succeeded','insufficient','failed','interrupted') ORDER BY s.binding_id,COALESCE(s.ended_at,s.started_at) DESC`,[g.id,g.space_id,g.active_version_id,viewerId,[...unavailable]])).rows.map(r=>[r.binding_id,r] as const));
+ const latest=new Map((await db.query<{binding_id:string;status:string;ended_at:Date|string|null;error:string|null;created:number;changed:number}>(`SELECT DISTINCT ON (s.binding_id) s.binding_id,s.status,COALESCE(s.ended_at,s.started_at) AS ended_at,s.result_json->>'error' AS error,(SELECT count(*)::int FROM source_goal_items gi JOIN source_items item ON item.id=gi.source_item_id AND item.space_id=gi.space_id WHERE gi.goal_id=s.goal_id AND gi.first_goal_run_id=s.id AND ${goalItemReadableSql('item','$4')} AND NOT(gi.source_connection_id=ANY($5::varchar[]))) AS created,(SELECT count(*)::int FROM source_goal_item_changes c JOIN source_items item ON item.id=c.source_item_id AND item.space_id=c.space_id WHERE c.goal_id=s.goal_id AND c.goal_run_id=s.id AND c.delivered_at IS NOT NULL AND ${goalItemReadableSql('item','$4',true)} AND ${goalCollectionReadableSql('c','$4')} AND NOT(c.binding_id IN (SELECT id FROM source_goal_bindings WHERE source_connection_id=ANY($5::varchar[])))) AS changed FROM source_goal_runs s WHERE s.goal_id=$1 AND s.space_id=$2 AND s.binding_id IS NOT NULL AND s.version_id IS NOT DISTINCT FROM $3 AND s.status IN ('succeeded','insufficient','failed','interrupted') ORDER BY s.binding_id,COALESCE(s.ended_at,s.started_at) DESC`,[g.id,g.space_id,g.active_version_id,viewerId,[...unavailable]])).rows.map(r=>[r.binding_id,r] as const));
   const owner=viewerId===g.owner_user_id?'you' as const:'topic_owner' as const;
  /** What a stopped source waits for and who can resolve it; same projection for the list and the detail. */
  const attentionOf=async(b:BindingRow,error:string|null):Promise<{attention:Attention|null;resolvable_by:'you'|'topic_owner'|'source_owner'|null}>=>{
@@ -64,7 +64,8 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
   return {retryable:mayRetry&&!attention&&!!current&&b.fixture_json?.authority_sha256===goalSourceFingerprint(current)&&retryableNativeCollection(b),binding_id:b.id,source_connection_id:b.source_connection_id,status:b.status,health,error,failures:b.failures,last_success_at:b.last_success_at?new Date(b.last_success_at).toISOString():null,retry_at:b.retry_at?new Date(b.retry_at).toISOString():null,attention,resolvable_by} as SourceGoalFollowState['sources'][number];}));
  const health:SourceGoalFollowState['health']=!sources.length?'unknown':sources.some(s=>s.health==='needs_permission')?'needs_permission':sources.every(s=>['ok','collecting'].includes(s.health))?'ok':sources.some(s=>['ok','collecting'].includes(s.health))?'partial':'failing';
  const counts=(await db.query<{total:number;important:number;unjudged:number;not_selected:number;judgment_failed:number;baseline:number;new_publication:number;evidenced_change:number;unknown_freshness:number;changes:number}>(`SELECT count(*)::int total,count(*) FILTER(WHERE selection_status='important')::int important,count(*) FILTER(WHERE selection_status='unjudged')::int unjudged,count(*) FILTER(WHERE selection_status='not_selected')::int not_selected,count(*) FILTER(WHERE selection_status='judgment_failed')::int judgment_failed,count(*) FILTER(WHERE delivery_kind='baseline')::int baseline,count(*) FILTER(WHERE delivery_kind='new_publication')::int new_publication,count(*) FILTER(WHERE delivery_kind='evidenced_change')::int evidenced_change,count(*) FILTER(WHERE delivery_kind='unknown_freshness')::int unknown_freshness ,(SELECT count(*)::int FROM source_goal_item_changes c JOIN source_items changed_item ON changed_item.id=c.source_item_id AND changed_item.space_id=c.space_id WHERE c.goal_id=$1 AND c.space_id=$2 AND c.delivery_kind='evidenced_change' AND ${goalItemReadableSql('changed_item','$3',true)} AND ${goalCollectionReadableSql('c','$3')} AND NOT(c.binding_id IN (SELECT id FROM source_goal_bindings WHERE source_connection_id=ANY($4::varchar[])))) changes FROM source_goal_items gi JOIN source_items item ON item.id=gi.source_item_id AND item.space_id=gi.space_id WHERE gi.goal_id=$1 AND gi.space_id=$2 AND ${goalItemReadableSql('item','$3')} AND NOT(gi.source_connection_id=ANY($4::varchar[]))`,[g.id,g.space_id,viewerId,[...unavailable]])).rows[0];
- const checks=[...latest.values()].filter(r=>bindings.some(b=>b.id===r.binding_id));
+ const bindingIds = new Set(bindings.map(binding => binding.id));
+ const checks = [...latest.values()].filter(check => bindingIds.has(check.binding_id));
  // Actual collection audits: queued waits for a worker or Agent slot (not
  // counted as execution time); running is executing or materializing.
  // A native audit stays 'queued' while its Agent Run executes, so the linked
@@ -76,13 +77,24 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
   flight.queued=pending.queued;flight.running=pending.running;
  }
  const inFlight=flight.queued+flight.running;
- const created=checks.reduce((n,r)=>n+r.created,0);
- const changed=checks.reduce((n,r)=>n+(r.changed??0),0);
- const failed=checks.filter(r=>r.status==='failed'||r.status==='interrupted').length;
+ let created = 0;
+ let changed = 0;
+ let failed = 0;
+ let latestAt: number | null = null;
+ for (const check of checks) {
+  created += check.created;
+  changed += check.changed ?? 0;
+  if (check.status === 'failed' || check.status === 'interrupted') failed += 1;
+  const checkedAt = check.ended_at ? new Date(check.ended_at).getTime() : 0;
+  if (latestAt === null || checkedAt > latestAt) latestAt = checkedAt;
+ }
  const last_outcome:SourceGoalFollowState['results']['last_outcome']=!checks.length?'never':created+changed>0?(failed?'partial':'new_items'):failed===checks.length?'failed':failed?'partial':'no_new';
- const latestAt=checks.map(r=>r.ended_at?Date.parse(String(r.ended_at)):0).sort((x,y)=>y-x)[0]??null;
  const schedule=(await db.query<{next_run_at:string|null;status:string}>(`SELECT next_run_at,status FROM scheduler_tasks WHERE task_type='source_goal_tick' AND task_key=$1`,[g.id])).rows[0];
- const everSucceeded=sources.some(s=>s.last_success_at);
+ let lastSuccess: string | null = null;
+ for (const {last_success_at: succeededAt} of sources) {
+  if (succeededAt && (lastSuccess === null || succeededAt > lastSuccess)) lastSuccess = succeededAt;
+ }
+ const everSucceeded = lastSuccess !== null;
  const preparing=intent==='following'&&!g.active_version_id;
  // A usage limit or incomplete setup that no healthy source offsets blocks the topic, before or after its first check.
  const decisionBlocked=sources.some(s=>s.attention==='budget'||s.attention==='setup')&&!sources.some(s=>['ok','collecting'].includes(s.health));
@@ -90,7 +102,6 @@ export async function goalFollowState(db:Queryable,g:GoalWithFollow,explore:Sour
  const phase:SourceGoalFollowState['phase']=intent==='deleted'||intent==='paused'?'stopped':intent==='unconfirmed'?'none'
   :preparing?(explore?.phase==='waiting_for_approval'?'waiting_for_permission':blocked_reason?'blocked':'preparing')
   :health==='needs_permission'?'waiting_for_permission':decisionBlocked?'blocked':inFlight>0?(everSucceeded?'checking':'first_collection'):!everSucceeded&&schedule?.status==='active'?'first_collection':health==='failing'?'blocked':'scheduled';
- const lastSuccess=sources.map(s=>s.last_success_at).filter((s):s is string=>!!s).sort().at(-1)??null;
  return {intent,collections:{queued:flight.queued,running:flight.running},pending_adjustment:!!g.active_version_id&&!!g.current_version_id&&g.current_version_id!==g.active_version_id,phase,blocked_reason,health,sources,
   results:{items_total:counts.total,important_total:counts.important,unjudged_total:counts.unjudged,not_selected_total:counts.not_selected,judgment_failed_total:counts.judgment_failed,baseline_total:counts.baseline,new_publication_total:counts.new_publication,evidenced_change_total:counts.evidenced_change,unknown_freshness_total:counts.unknown_freshness,changes_total:counts.changes,last_outcome,last_new_items:checks.length?created:null,last_new_changes:checks.length?changed:null,last_checked_at:latestAt===null?null:new Date(latestAt).toISOString(),last_success_at:lastSuccess,next_check_at:schedule?.status==='active'&&schedule.next_run_at?new Date(schedule.next_run_at).toISOString():null}};
 }

@@ -375,7 +375,6 @@ were deliberately left, each with the reason it is safe to leave.
 ## Gmail — real-environment acceptance and limits
 
 Current behaviour is in [Sources → Personal Gmail connections](../modules/sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections),
-[ADR 0032](../decisions/0032-gmail-on-demand-agent-read.md) and
 [ADR 0033](../decisions/0033-gmail-project-consent-and-private-delivery.md).
 
 | Item | Trigger | Owner |

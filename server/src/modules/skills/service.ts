@@ -49,16 +49,12 @@ export class SkillsService {
     });
   }
 
-  listSkillPackages(identity: SpaceUserIdentity, filters: { limit: number; offset: number }) {
-    return this.repository.listSkillPackages(identity, filters);
-  }
-
   getSkillPackage(identity: SpaceUserIdentity, skillPackageId: string) {
     return this.repository.getSkillPackage(identity, skillPackageId);
   }
 
-  listSkillLibraryIndex(identity: SpaceUserIdentity) {
-    return this.repository.listSkillLibraryIndex(identity);
+  listSkillLibraryIndex(identity: SpaceUserIdentity, hiddenBuiltinKeys: string[]) {
+    return this.repository.listSkillLibraryIndex(identity, hiddenBuiltinKeys);
   }
 
   getSkillLocalOverlay(

@@ -922,7 +922,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
           </div>
 
           {openIds.length > 0 && (
-            <div role="tablist" aria-label="Open notes" className="note-tabs-strip flex items-end gap-0 overflow-x-auto bg-muted px-2 pt-2 shrink-0">
+            <div role="tablist" aria-label="Open notes" className="flex items-end gap-0 overflow-x-auto bg-muted px-2 pt-2 shrink-0">
               {openIds.map(id => (
                 <DocumentTab key={id} label={titleFor(id)} active={id === noteId}
                   onSelect={() => openNote(id)} onClose={() => closeTab(id)} />

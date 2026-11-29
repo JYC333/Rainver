@@ -1,3 +1,5 @@
+import { DEVELOPMENT_VERIFICATION_JOB } from "@rainver/protocol";
+import { registerProjectNotificationDelivery } from "../notifications/projectDelivery.js";
 import {registerResearchEvaluationJob} from '../research/evaluationJob.js';
 import {registerActivityUploadJob} from '../activity/uploadOperation.js';
 import {registerActivitySummaryJob} from '../activity/summaryOperation.js';
@@ -7,6 +9,7 @@ import {registerSkillSourceJob} from '../skills/sourceRequests.js';
 import {registerRuntimeContextPreviewJob} from '../runtimeContext/previewRequests.js';
 import {registerContentRetrievalJob} from '../retrieval/contentRequests.js';
 import {registerReaderWriteJob} from '../reader/writeJob.js';
+import { registerDevelopmentVerificationJob } from "../projectFolders/developmentVerification.js";
 import {registerExecutionWorkspaceJobs} from "../hosts/executionWorkspaceJobs.js";
 
 import {registerCodePatchDecisionHandler,recoverCodePatchDecisions} from '../projectFolders/codePatchDecision.js';
@@ -27,10 +30,9 @@ import type { ServerConfig } from "../../config.js";
 import { JobDeferredError, JobHandlerRegistry } from "./handlerRegistry.js";
 import { PgJobQueueRepository } from "./repository.js";
 import { JobWorker } from "./worker.js";
-import { runJobWorkerPool } from "./workerPool.js";
+import { runJobWorkerPool, startJobWorkerLoops } from "./workerPool.js";
 import { RunRecoveryLoop } from "./runRecoveryLoop.js";
 import { RunRecoveryService } from "../runs/recovery.js";
-import { wakeJobWorkers } from "./wakeSignal.js";
 import { registerAgentRunHandler } from "../runs/agentRunHandler.js";
 import { registerProviderTaskRunHandler } from "../runs/providerTaskRunHandler.js";
 import { settleAbandonedQuestionRefineTurns } from "../projectResearch/questionRefineService.js";
@@ -128,6 +130,7 @@ export function buildJobHandlerRegistry(
   pluginHost?: PluginHost,
 ): JobHandlerRegistry {
   const registry = new JobHandlerRegistry();
+  registerProjectNotificationDelivery(registry, config);
   registerSourceGoalJob(registry,config);
   registerGmailMailboxSyncJob(registry,config);
   registerProjectReadingJobs(registry,config);
@@ -164,6 +167,7 @@ export function buildJobHandlerRegistry(
   registerKnowledgeExtractionHandler(registry, config);
   registerExperimentReconcileHandler(registry, config);
   registerExecutionWorkspaceJobs(registry,config);
+  registerDevelopmentVerificationJob(registry, config);
   registerTaskBranchJobHandlers(registry, config);
   registerTaskMergeHandler(registry, config, { resolver: new TaskMergeResolutionDispatcher(config) });
   registerRoomConversationTitleHandler(registry, config);
@@ -202,12 +206,15 @@ export function startJobsWorker(
   }
 
   const workerId = `ts-job-worker:${randomUUID()}`;
+  const alerts = OperationalAlertService.fromConfig(config);
+  const ordinaryTypes = claimableJobTypes.filter(type => type !== DEVELOPMENT_VERIFICATION_JOB);
   const workers = Array.from({ length: config.jobsWorkerConcurrency }, (_, index) => new JobWorker(
-    queue, registry, `${workerId}:${index}`, claimableJobTypes, undefined,
-    OperationalAlertService.fromConfig(config),
+    queue, registry, `${workerId}:${index}`, ordinaryTypes, undefined, alerts,
   ));
+  // An active Agent Run occupies an ordinary lane while it polls its check.
+  // Give verification one lane even when every ordinary lane is occupied.
+  workers.push(new JobWorker(queue, registry, `${workerId}:verification`, [DEVELOPMENT_VERIFICATION_JOB], undefined, alerts));
 
-  let stopped = false;
   const lifecycle = new RunRecoveryService(config);
   const recovery = new RunRecoveryLoop(async () => {
     // Reclaim and lifecycle replay are independent: a reclaim error still lets the replay run.
@@ -228,28 +235,21 @@ export function startJobsWorker(
     report: elapsedMs => log?.error(`[jobs-worker] recovery pass still running after ${Math.round(elapsedMs / 1000)}s; next pass waits for it (last completed ${recovery.lastCompletedAt?.toISOString() ?? "never"})`),
   });
 
-  const loop = (async () => {
-    log?.info(`[jobs-worker] started (${workerId}) lanes=${workers.length} types=${claimableJobTypes.join(",")}`);
-    recovery.start();
+  log?.info(`[jobs-worker] started (${workerId}) lanes=${workers.length} types=${claimableJobTypes.join(",")}`);
+  const stop = startJobWorkerLoops(async stopped => {
     await runJobWorkerPool(workers, {
-      stopped: () => stopped,
+      stopped,
       pollIntervalMs: POLL_INTERVAL_MS,
       postWakeRecheckMs: POST_WAKE_RECHECK_MS,
       log,
     });
     log?.info(`[jobs-worker] stopped (${workerId})`);
-  })();
+  }, recovery);
 
   return {
     worker_id: workerId,
     registry,
     queue,
-    stop: async () => {
-      stopped = true;
-      // Break an idle wait instead of letting shutdown sit out its remainder.
-      wakeJobWorkers();
-      await loop;
-      await recovery.stop();
-    },
+    stop,
   };
 }

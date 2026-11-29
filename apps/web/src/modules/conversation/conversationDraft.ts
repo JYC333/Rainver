@@ -14,6 +14,7 @@ interface ConversationDraft {
   pasted_text?: string
   input_parts: ConversationInputPart[]
   route_choice?: ConversationDraftRouteChoice
+  edit_id?: string
   saved_at: string
 }
 
@@ -55,6 +56,7 @@ export function readConversationDraft(destination: string, storage: Storage | nu
       ...(pastedText ? { pasted_text: pastedText } : {}),
       input_parts: input.data.input_parts,
       ...(routeChoiceOf(record.route_choice) ? { route_choice: routeChoiceOf(record.route_choice) } : {}),
+      ...(typeof record.edit_id === 'string' ? { edit_id: record.edit_id } : {}),
       saved_at: record.saved_at,
     }
   } catch {
@@ -84,6 +86,7 @@ export function writeConversationDraft(
       ...(draft.pasted_text ? { pasted_text: draft.pasted_text } : {}),
       input_parts: input.data.input_parts,
       ...(routeChoiceOf(draft.route_choice) ? { route_choice: draft.route_choice } : {}),
+      ...(draft.edit_id ? { edit_id: draft.edit_id } : {}),
       saved_at: new Date().toISOString(),
     } satisfies ConversationDraft))
   } catch {

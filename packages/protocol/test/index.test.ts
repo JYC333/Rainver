@@ -7,7 +7,6 @@ import {
   AnyEventSchema,
   CommandType,
   EventType,
-  ModelProviderDTOSchema,
   isCredentialChannel,
   type ActivityDTO,
   type ModelProviderDTO,
@@ -30,14 +29,6 @@ describe("index smoke import", () => {
     expect(protocol.AgentRefSchema).toBeDefined();
     expect(protocol.ProjectFolderRefSchema).toBeDefined();
     expect(protocol.ProjectRefSchema).toBeDefined();
-
-    // Command + event contracts
-    expect(protocol.CommandEnvelopeSchema).toBeDefined();
-    expect(protocol.CreateCaptureCommandSchema).toBeDefined();
-    expect(protocol.StartRunCommandSchema).toBeDefined();
-    expect(protocol.AnyCommandSchema).toBeDefined();
-    expect(protocol.EventEnvelopeSchema).toBeDefined();
-    expect(protocol.AnyEventSchema).toBeDefined();
 
     // Provider + credential-channel contracts
     expect(protocol.ModelProviderDTOSchema).toBeDefined();
@@ -87,6 +78,5 @@ describe("type-level contracts (typecheck test)", () => {
     expectTypeOf<ModelProviderDTO["has_api_key"]>().toEqualTypeOf<boolean>();
     expectTypeOf<StartRunCommand["type"]>().toEqualTypeOf<"run.start">();
     expectTypeOf<RunStatusChangedEvent["type"]>().toEqualTypeOf<"run.status_changed">();
-    expect(ModelProviderDTOSchema).toBeDefined();
   });
 });

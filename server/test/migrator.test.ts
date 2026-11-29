@@ -1,6 +1,6 @@
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { migrate, status, loadMigrations } from "../src/db/migrator.js";
@@ -65,6 +65,37 @@ describe("server migration runner", () => {
         await db.pool.query(`DROP OWNED BY ${role}`); await db.pool.query(`DROP ROLE ${role}`);
       }
     }
+  });
+
+  it("preserves a WeChat binding and retires old Room routing and pending replies on upgrade", async () => {
+    if (!db.available) return;
+    const real = join(import.meta.dirname, "..", "migrations");
+    for (const migration of loadMigrations(real).filter(item => item.version < "0029")) {
+      writeFileSync(join(dir, basename(migration.path)), migration.sql, "utf8");
+    }
+    await migrate(db.pool, dir);
+    await db.pool.query(`INSERT INTO users (id,email,display_name,registration_source,status,created_at,updated_at)
+      VALUES ('wechat-user','wechat@example.test','WeChat','system','active',now(),now());
+      INSERT INTO personal_notification_connectors (user_id,channel,generation,secret_ref,ready,room_route_revision,room_reply_model)
+        VALUES ('wechat-user','wechat','fixture-generation','fixture-secret-ref',true,'old-revision',
+          '{"mode":"cli","runtime_profile_id":"old-profile","model":"old-model","fallback":true}');
+      INSERT INTO wechat_room_inputs (id,user_id,generation,vendor_message_id,route_revision,status,reply_context_ref)
+        VALUES ('old-reply','wechat-user','fixture-generation','42','old-revision','pending','old-context'),
+               ('settled-reply','wechat-user','fixture-generation','43','old-revision','accepted',NULL)`);
+    const cutover = loadMigrations(real).find(item => item.version === "0029")!;
+    writeFileSync(join(dir, basename(cutover.path)), cutover.sql, "utf8");
+    expect((await migrate(db.pool, dir)).applied).toEqual(["0029"]);
+    expect((await db.pool.query(`SELECT generation,secret_ref,ready,room_session_id,room_route_revision,home_reply_model
+      FROM personal_notification_connectors WHERE user_id='wechat-user'`)).rows).toEqual([{
+      generation: "fixture-generation", secret_ref: "fixture-secret-ref", ready: true,
+      room_session_id: null, room_route_revision: null, home_reply_model: { mode: "automatic" },
+    }]);
+    expect((await db.pool.query("SELECT vendor_message_id,status,reply_context_ref FROM wechat_room_inputs ORDER BY vendor_message_id")).rows)
+      .toEqual([
+        { vendor_message_id: "42", status: "skipped", reply_context_ref: null },
+        { vendor_message_id: "43", status: "accepted", reply_context_ref: null },
+      ]);
+    expect((await migrate(db.pool, dir)).applied).toEqual([]);
   });
 
   it("applies pending migrations, records versions, and is idempotent", async () => {

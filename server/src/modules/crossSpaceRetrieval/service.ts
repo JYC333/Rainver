@@ -397,29 +397,14 @@ export class CrossSpaceRetrievalService {
 
       const egressRecordIds: string[] = [];
       for (const source of bySpace) {
-        const egressId = randomUUID();
-        egressRecordIds.push(egressId);
         const sourcePointers = resolved
           .filter((item) => item.pointer.space_id === source.space_id)
           .map((item) => item.pointer);
-        await client.query(
-          `INSERT INTO content_egress_records
-             (id, source_space_id, actor_user_id, target_personal_space_id,
-              target_artifact_id, disclosure_id, source_pointers_json,
-              notification_enabled, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, now())`,
-          [egressId, source.space_id, input.userId, row.personal_space_id,
-            artifactId, input.disclosureId, JSON.stringify(sourcePointers),
-            source.egress_notifications_enabled],
-        );
-        if (source.egress_notifications_enabled) {
-          await broadcast(client, source.space_id, "content_egress", {
-            actor_user_id: input.userId,
-            egress_record_id: egressId,
-            source_pointers: sourcePointers,
-            created_at: new Date().toISOString(),
-          });
-        }
+        egressRecordIds.push(await recordContentEgress(client, {
+          sourceSpaceId: source.space_id, actorUserId: input.userId, personalSpaceId: row.personal_space_id,
+          target: { artifactId, disclosureId: input.disclosureId }, sourcePointers,
+          notify: source.egress_notifications_enabled,
+        }));
       }
       await client.query(
         `UPDATE cross_space_egress_disclosures SET consumed_at = now() WHERE id = $1`,
@@ -681,6 +666,36 @@ function normalizeResourcePointers(value: unknown): Array<{
   }
   return [...keyed.values()].sort((a, b) =>
     a.resource_type.localeCompare(b.resource_type) || a.id.localeCompare(b.id));
+}
+
+export async function recordContentEgress(db: Queryable, input: {
+  sourceSpaceId: string;
+  actorUserId: string;
+  personalSpaceId: string;
+  target: { artifactId: string; disclosureId: string } | { wechatReceiptId: string };
+  sourcePointers: readonly { resource_type: string; id: string }[];
+  notify: boolean;
+}): Promise<string> {
+  const id = randomUUID();
+  const target = input.target;
+  const wechatReceiptId = "wechatReceiptId" in target ? target.wechatReceiptId : null;
+  await db.query(
+    `INSERT INTO content_egress_records
+       (id,source_space_id,actor_user_id,target_personal_space_id,target_artifact_id,
+        disclosure_id,target_wechat_receipt_id,source_pointers_json,notification_enabled,created_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,now())`,
+    [id, input.sourceSpaceId, input.actorUserId, input.personalSpaceId,
+      "artifactId" in target ? target.artifactId : null, "disclosureId" in target ? target.disclosureId : null,
+      wechatReceiptId, JSON.stringify(input.sourcePointers), input.notify],
+  );
+  if (input.notify) await broadcast(db, input.sourceSpaceId, "content_egress", {
+    actor_user_id: input.actorUserId,
+    egress_record_id: id,
+    ...(wechatReceiptId ? { destination: "wechat" } : {}),
+    source_pointers: input.sourcePointers,
+    created_at: new Date().toISOString(),
+  });
+  return id;
 }
 
 async function broadcast(

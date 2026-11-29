@@ -38,7 +38,9 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
       AND COALESCE((resource.value->>'blocked_host_level')::int,0)<GREATEST($4,COALESCE((h.capabilities_json->'execution_workspaces'->>'reclaim')::int,0))
       AND COALESCE((h.capabilities_json->'execution_workspaces'->>'reclaim')::int,0)>=$4))) ORDER BY w.id LIMIT 50`,[options.hostId??null,options.after??null,WORKSPACE_TEMPORARY_HOST_ERRORS,RECLAIM_PROTOCOL])).rows;
  let recovered=0;
- await probeWorkspaceProofs(db,hosts,workspaceRoot,options.hostId);
+ let proofProbeError:Error|null=null;
+ try{await probeWorkspaceProofs(db,hosts,workspaceRoot,options.hostId);}
+ catch(error){proofProbeError=error instanceof Error?error:new Error(String(error));}
  const failures:Array<{workspace_id:string;error:string}>=[];
  for(const w of rows){
   try{
@@ -181,7 +183,7 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
    }
   }
  }
- return {recovered,next:rows.length===50?rows.at(-1)!.id:undefined,failures};
+ return {recovered,next:rows.length===50?rows.at(-1)!.id:undefined,failures,proofProbeError};
 }
 
 const REFS_SCAN_INTERVAL="interval '6 hours'";

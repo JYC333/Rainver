@@ -89,7 +89,7 @@ export default function ProjectAgentChatPage() {
               <Link to={`/agents/${agent.id}`}><Settings2 className="size-3.5" />{t('collab_ui.agents.configure')}</Link>
             </Button>
             <Button asChild size="sm" variant="ghost">
-              <Link to={`/agents/${agent.id}?tab=runs`}><History className="size-3.5" />{t('collab_ui.agents.work_history')}</Link>
+              <Link to={`/runs?agent_id=${encodeURIComponent(agent.id)}`}><History className="size-3.5" />{t('collab_ui.agents.work_history')}</Link>
             </Button>
           </div>
         </div>

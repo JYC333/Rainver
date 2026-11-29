@@ -67,6 +67,21 @@ describe("validateCustomSourceHandlerOutput", () => {
     expect(result.ok).toBe(false);
   });
 
+  it("matches full long IDs while bounding duplicate diagnostics", async () => {
+    const raw = validOutput();
+    const prefix = "x".repeat(127);
+    const externalId = prefix + "😀" + "y".repeat(512);
+    const first = { ...raw.items[0]!, external_id: externalId };
+    const result = await validateCustomSourceHandlerOutput({
+      ...baseOpts(),
+      raw: { ...raw, items: [first, { ...first, external_id: externalId + "z" }, first] },
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      errors: [`items[2]: duplicate external_id "${prefix}"`],
+    });
+  });
+
   it("rejects a source_uri outside the approved network origins", async () => {
     const raw = validOutput();
     (raw.items[0] as { source_uri: string }).source_uri = "https://evil.example.net/x";
@@ -89,6 +104,17 @@ describe("validateCustomSourceHandlerOutput", () => {
       "../outside.html";
     const result = await validateCustomSourceHandlerOutput({ raw, ...baseOpts() });
     expect(result.ok).toBe(false);
+  });
+
+  it("checks the full snapshot path while bounding its diagnostic", async () => {
+    const raw = validOutput();
+    const prefix = "x".repeat(127);
+    raw.items[0]!.snapshots[0]!.file_path = prefix + "😀" + "y".repeat(512) + "/../outside.html";
+    const result = await validateCustomSourceHandlerOutput({ raw, ...baseOpts() });
+    expect(result).toMatchObject({
+      ok: false,
+      errors: [`items[0].snapshots[0]: file_path must be a safe relative path, got "${prefix}"`],
+    });
   });
 
   it("rejects a snapshot file_path that does not exist in the sandbox", async () => {

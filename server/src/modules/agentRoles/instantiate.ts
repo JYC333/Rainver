@@ -1,9 +1,7 @@
 import type {ServerConfig} from '../../config.js';
 import {HttpError,optionalObject,optionalString,type Queryable} from '../routeUtils/common.js';
 import {PgAgentRepository} from '../agents/repository.js';
-import {agentRoleSystemPromptKey,resolveAgentSystemPrompt} from '../agents/promptRegistry.js';
-import {promptProvenanceOf} from '../prompts/provenance.js';
-import {parseExecutionConstraints,rejectRetiredAgentDeploymentFields} from '../agents/agentRouteInputs.js';
+import {parseExecutionConstraints,rejectRetiredAgentDeploymentFields,verbatimBodyText} from '../agents/agentRouteInputs.js';
 import {findSpec,roleVersionToOut} from './routes.js';
 import {AgentMutationError} from '../agents/agentMutationError.js';
 import {pluginOfAgentRole} from '../plugins/agentRoleAdmission.js';
@@ -28,18 +26,11 @@ export async function instantiateAgentRole(db:Queryable,config:ServerConfig,plac
   if(requestedVersion&&requestedVersion!==version.id&&requestedVersion!==version.version)throw new HttpError(404,'Agent role version not found');
   rejectRetiredAgentDeploymentFields(body);
   const executionConstraints=parseExecutionConstraints(body.execution_constraints??version.execution_constraints);
-  const requestSystemPrompt=optionalString(body.system_prompt);
-  // A plugin Role carries its own prompt; a catalog Role resolves its asset.
-  const resolvedSystemPrompt=requestSystemPrompt||role.systemPrompt?null:await resolveAgentSystemPrompt(db,{spaceId:placement.spaceId,userId:placement.userId,assetKey:agentRoleSystemPromptKey(role.key)});
-  if(!requestSystemPrompt&&!role.systemPrompt&&!resolvedSystemPrompt)throw new HttpError(500,'Agent role system prompt is not resolvable');
-  const systemPrompt=requestSystemPrompt??role.systemPrompt??resolvedSystemPrompt?.system??null;
-  if(!systemPrompt)throw new HttpError(500,'Agent role system prompt is not resolvable');
   return new PgAgentRepository(db).create({
     spaceId:placement.spaceId,projectId:placement.projectId,userId:placement.userId,
     name:optionalString(body.name)??role.name,
     description:body.description===undefined?role.description:optionalString(body.description),
-    visibility:placement.visibility,systemPrompt,
-    promptProvenanceJson:resolvedSystemPrompt?promptProvenanceOf(resolvedSystemPrompt.resolveResult):null,
+    visibility:placement.visibility,systemPrompt:verbatimBodyText(body,'system_prompt')??role.systemPrompt,
     contextPolicyJson:optionalObject(body.context_policy_json)??version.context_policy_json,
     memoryPolicyJson:optionalObject(body.memory_policy_json)??version.memory_policy_json,
     riskLevel:executionConstraints.risk_level,maxRunTimeSeconds:executionConstraints.max_run_time_seconds,

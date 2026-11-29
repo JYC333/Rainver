@@ -33,7 +33,8 @@ const messages = [
   { id: 'child-reply', session_id: session.id, space_id: space, role: 'assistant', user_id: null, sender_agent_id: helper.id, run_id: child.id, content: 'Tests for expired sessions are in place.', metadata_json: {}, created_at: '2026-11-09T09:05:00Z' },
   { id: 'final', session_id: session.id, space_id: space, role: 'assistant', user_id: null, sender_agent_id: manager.id, run_id: parent.id, content: 'The login flow is refactored, the new tests pass, and the change is merged into dev.', metadata_json: {}, created_at: '2026-11-09T09:10:00Z' },
 ]
-const laterChange = { ...retainedChange, change_set_id: 'change-later', workspace_id: 'ws-later', integration_id: 'merge-later', summary: 'Retained password reset work.' }
+const laterChange = { ...retainedChange, change_set_id: 'change-later', workspace_id: 'ws-later', integration_id: 'merge-later', integration_status: 'failed', candidate_commit: 'd'.repeat(40), integration_detail: { error: 'location_busy' }, summary: 'Retained password reset work.' }
+const cleanupAlert = { ...base, change_set_id: 'cleanup-anchor', workspace_id: 'ws-cache', parent_workspace_id: null, target_ref: 'refs/heads/dev', state: 'no_changes', cleanup_state: 'blocked', cleanup_only: true, cleanup_retryable: false, inventory: { quarantined_whole: 1 } }
 const listItem = (o) => ({ generation: 1, owner_kind: 'conversation', parent_workspace_id: null, folder: { id: folder.id, name: folder.name }, host: { name: 'Desk workstation', online: true }, conversation: { id: session.id, title: session.title, room_id: room.id }, task: null, agent: { id: manager.id, name: manager.name }, batch_count: 1, retention: null, created_at: now, activity_at: now, ...o })
 const current = [
   listItem({ workspace_id: 'ws-old', work_state: 'attention', run: { id: 'run-old', status: 'failed' }, conversation: { id: session.id, title: 'Cookie migration', room_id: room.id }, batch_count: 2 }),
@@ -129,6 +130,7 @@ async function fixtures(page, seen) {
       : { items: [
         { change: parentChange, run: { id: parent.id, status: 'succeeded', agent_id: manager.id } },
         { change: retainedChange, run: { id: 'run-old', status: 'failed', agent_id: manager.id } },
+        { change: cleanupAlert, run: { id: 'run-cache', status: 'succeeded', agent_id: manager.id } },
       ], next_cursor: 'p2' }
     else if (path === `/sessions/${session.id}/execution-context`) data = { summary: { session_id: session.id, state: 'initialized', host: null, runtime: null, runtimes: [], primary: null, attachments: [], dispatch_locked: false, queue_paused_at: null, can_send: true, blocked_reason: null }, available_hosts: [], available_runtime_profiles: [], available_primary_locations: [] }
     else if (path === `/runtime-context/room-conversations/${session.id}/retrieval`) data = { work_context_scope_id: null, enabled: false, preferred_domains: [], setup_version: null }
@@ -203,6 +205,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.match(line, L(locale, /Merged into dev[\s\S]*Adopted by parent/, /已合入 dev[\s\S]*已被父级采用/))
       const pending = page.getByTestId('conversation-pending-work')
       assert.match(await pending.locator('summary').first().innerText(), L(locale, /1\+ unfinished workspace change/, /1\+ 项未完成/))
+      await pending.locator('summary').getByText(L(locale, 'Workspace cleanup needs attention', '工作区清理需要处理'), { exact: true }).waitFor()
       await page.getByText(messages[1].content).first().evaluate(e => e.scrollIntoView({ block: 'center' }))
       await capture(page, `group-entry-${tag}`, false)
       await summary.locator('summary').first().click()
@@ -215,7 +218,8 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       await pending.locator('summary').first().click()
       await pending.getByRole('button', { name: L(locale, 'Check whether already integrated', '核对是否已合入'), exact: true }).first().waitFor()
       await pending.getByRole('button', { name: L(locale, 'Load more', '加载更多'), exact: true }).click()
-      await pending.getByTestId('workspace-change-change-later').waitFor()
+      await pending.getByTestId('workspace-change-change-later').getByRole('button', { name: L(locale, 'Retry integration', '重试整合'), exact: true }).waitFor()
+      assert.equal(await pending.getByTestId('workspace-change-cleanup-anchor').count(), 1)
       assert.match(await pending.locator('summary').first().innerText(), L(locale, /2 unfinished workspace changes/, /2 项未完成/))
       await pending.evaluate(e => e.scrollIntoView({ block: 'center' }))
       await capture(page, `pending-expanded-${tag}`, false)

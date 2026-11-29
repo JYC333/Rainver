@@ -227,6 +227,10 @@ exhaustive pagination.
 
 ## Problem workspace and page routing (P5)
 
+Browser Research setup drafts and selected Workflow IDs use user-scoped keys.
+The setup draft is also scoped by Project and the Workflow being edited.
+The shared browser session residue policy clears both values on sign-out.
+
 Research execution is embedded in the selected problem, not another five-stage
 workbench. `POST /projects/:projectId/research/acquisitions` is the authenticated
 human core command `research.acquisition.start`: manual origin comes from the
@@ -244,6 +248,17 @@ metadata whitelist only on classified content dependency loss. No new metadata
 exception is introduced. Withheld calls can still be stopped by an authorized
 writer; result and egress remain fully gated. A running list polls reads every
 five seconds; checkpoints are matched to their actual Operation.
+
+On the Project Research records page, Refresh reads the selected tab. Runs
+shows loading and read errors separately from an empty result, and commits
+Operations, Workflows, Threads and Checkpoints from the same read. Same-project
+refreshes and action readbacks keep existing rows mounted. A temporary Operations
+read failure keeps the last batch visible with Retry. A failed supporting read
+uses only the records available from the new batch. An Operations access refusal
+clears the list, and changing Project or clearing the session discards the old
+batch.
+For the checklist, a missing Area is handled the same way on first load and
+refresh.
 
 Old page links preserve query context before navigation is reduced:
 
@@ -486,6 +501,10 @@ snapshots whose originating Workflow is hidden, preventing copied private
 questions from escaping through unbound Operation progress. The browser reads
 the exact queued Operation in the receipt Space after one keyed submission.
 This closes 16/32 baseline Research writes; other entries remain pending.
+
+Strategy lists fetch provider plans and attempt summaries in batches. Each plan
+retains its recent attempts, the selected attempt, the latest observed attempt,
+and the full attempt count.
 
 ### Query strategy human commands
 

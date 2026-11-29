@@ -1,10 +1,15 @@
+import { createVoiceAdmission } from "./voiceAdmission.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { PgSessionRepository } from "./repository.js";
-import { resolveIdentity as resolveRouteIdentity, dbPool, sendRouteError } from "../routeUtils/common.js";
+import { resolveIdentity as resolveRouteIdentity, dbPool, HttpError, sendRouteError } from "../routeUtils/common.js";
 import { ConversationExecutionContextService } from "./executionContextService.js";
 import { ConversationInputError, ConversationInputService } from "./conversationInputService.js";
+
+import { transcribeVoice, voiceInputExtensions, VOICE_INPUT_MAX_BYTES } from "./voiceInput.js";
+
+import { readVoiceTranscriptionSettings } from "../settings/voiceTranscription.js";
 
 interface SessionServices {
   repository: Pick<
@@ -70,6 +75,61 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     // A read-only query kept at its historical POST URL; it changes nothing.
     { method: "POST", url: "/api/v1/sessions/:sessionId/execution-context/preflight", operation: "conversation.execution.preflight", params: session },
   ]);
+  const admitVoice = createVoiceAdmission();
+  const voicePath = "/api/v1/conversation-inputs/voice";
+  app.get(voicePath, async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    reply.header("cache-control", "private, no-store");
+    return { available: (await readVoiceTranscriptionSettings(dbPool(context.config))).enabled };
+  });
+
+  app.post(voicePath, async (request, reply) => {
+    const identity = await resolveIdentity(context, request, reply);
+    if (!identity) return reply;
+    reply.header("cache-control", "private, no-store");
+    const controller = new AbortController();
+    const disconnect = () => { if (!reply.raw.writableFinished) controller.abort(); };
+    let release: (() => void) | null = null;
+    reply.raw.once("close", disconnect);
+    try {
+      if (!request.isMultipart()) return reply.code(415).send({ code: "voice_invalid" });
+      const file = await request.file({ limits: { fileSize: VOICE_INPUT_MAX_BYTES } });
+      if (!file) return reply.code(422).send({ code: "voice_invalid" });
+      const mime = file.mimetype.split(";")[0]!.toLowerCase();
+      const extension = voiceInputExtensions.get(mime);
+      if (!extension || file.fieldname !== "file") {
+        file.file.resume();
+        return reply.code(415).send({ code: "voice_invalid" });
+      }
+      release = admitVoice(identity.userId);
+      if (!release) {
+        file.file.resume();
+        return reply.code(429).send({ code: "voice_rate_limit" });
+      }
+      if (!(await readVoiceTranscriptionSettings(dbPool(context.config))).enabled) {
+        file.file.resume();
+        return reply.code(409).send({ code: "voice_unconfigured" });
+      }
+      const buffer = await file.toBuffer();
+      if (file.file.truncated) return reply.code(413).send({ code: "voice_too_large" });
+      if (!buffer.length) return reply.code(422).send({ code: "voice_invalid" });
+      const audio = new Blob([new Uint8Array(buffer)], { type: mime });
+      const result = await transcribeVoice(context.config, identity, audio, extension, controller.signal);
+      request.log.info({ recognition_ms: result.recognitionMs, cleanup_ms: result.cleanupMs, cleanup_outcome: result.outcome, transcript_chars: result.transcriptLength }, "voice transcription complete");
+      return { text: result.text };
+    } catch (error) {
+      if (error instanceof HttpError) return reply.code(error.statusCode).send({ code: error.message });
+      if (error instanceof app.multipartErrors.RequestFileTooLargeError) {
+        return reply.code(413).send({ code: "voice_too_large" });
+      }
+      return sendRouteError(reply, error);
+    } finally {
+      release?.();
+      reply.raw.off("close", disconnect);
+    }
+  });
+
   app.post("/api/v1/conversation-inputs/media", async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
     if (!identity) return reply;

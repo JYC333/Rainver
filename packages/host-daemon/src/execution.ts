@@ -37,6 +37,7 @@ import { probeVersion } from "./capabilities.js";
 import { egressProxyEnv, proxyBypassHosts, type EgressProfile, type EgressProxyHandle } from "./egressProxy.js";
 import { startModelChannel, type ModelChannelHandle } from "./modelChannel.js";
 import { ensureCodexStrictSandboxConfig } from "./codexStrictSandbox.js";
+import { prepareClaudeLogin } from "./claudeLogin.js";
 import { startLocalToolBridge, type LocalToolBridge } from "@rainver/agent-cli/local-bridge";
 import type { RunToolChannel } from "./runToolChannel.js";
 
@@ -171,7 +172,7 @@ export type LaunchFrame = Omit<HostLaunchFrame, "type" | "workspace"> & { worksp
 export type WorkSurfaceFrame = HostLaunchWorkSurface;
 export type ProviderBindingFrame = HostLaunchProviderBinding;
 type StdinFrame = Pick<HostServerFrameOf<"stdin">, "run_id" | "value">;
-type StdinCloseFrame = Pick<HostServerFrameOf<"stdin_close">, "run_id">;
+type StdinCloseFrame = Pick<HostServerFrameOf<"stdin_close">, "run_id" | "launch_id">;
 type TerminateFrame = Pick<HostServerFrameOf<"terminate">, "run_id"> & Partial<Pick<HostServerFrameOf<"terminate">, "launch_id">> & { force?: boolean };
 
 interface ActiveRun {
@@ -189,6 +190,8 @@ interface ActiveRun {
   timedOut: boolean;
   /** Whether something asked this run to stop, as opposed to it stopping on its own. */
   terminationRequested: boolean;
+  cursorEof?: { timer: ReturnType<typeof setTimeout>; signalled: boolean };
+  verificationWorkspace?: { locationId: string; workspaceId: string };
 }
 
 /**
@@ -435,6 +438,14 @@ export function managedToolTreeForLaunch(runtimeKey: string | undefined, install
  * instance for the daemon process's lifetime.
  */
 const activeRuns = new Map<string, ActiveRun>();
+
+/** Work and output paths are recovered from the live launch, never the tool's arguments. */
+export function activeDevelopmentWorkspace(runId: string, launchId: string) {
+  const run = activeRuns.get(runId);
+  if (!run?.verificationWorkspace || run.launchId !== launchId || run.terminationRequested || run.timedOut
+    || run.child.exitCode !== null || run.child.signalCode !== null) return null;
+  return { cwd: run.cwd, ...run.verificationWorkspace, outputs: runOutputsDir(runId) };
+}
 /**
  * Every running attempt, by launch id → run id and attempt: `activeRuns`
  * holds only a run's newest, and an earlier attempt that takes no lease (a
@@ -1658,6 +1669,37 @@ async function launchRun(
     return;
   }
 
+  const strict = config.trust === "strict" || personalNamespace;
+  const claudeExecutable = launch.env.CLAUDE_CODE_EXECUTABLE;
+  const login = frame.provider_binding?.login_link;
+  // Every isolated Claude login mount is read-only, even for a writable
+  // workspace on the built-in Host. Prepare the canonical native store before
+  // constructing that mount. Helper inputs come from the installed copy.
+  if (strict && (frame.isolation ?? DEFAULT_STRICT_ISOLATION).egress_profile !== "none"
+    && frame.runtime_key === "claude_code" && frame.provider_binding?.credential_source === "host_login"
+    && claudeExecutable && loginHome && login?.home_subdir === ".claude"
+    && login.credential_file === ".credentials.json" && login.shared_credential_env === "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+    if (stoppedLaunches.has(frame.launch_id)) {
+      sendStoppedBeforeStart(frame, send);
+      return;
+    }
+    const readiness = await prepareClaudeLogin(join(loginHome, ".claude"), claudeExecutable);
+    if (stoppedLaunches.has(frame.launch_id)) {
+      sendStoppedBeforeStart(frame, send);
+      return;
+    }
+    if (readiness !== "ready") {
+      send({
+        type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
+        startup_failure: readiness,
+        error: readiness === "login_required"
+          ? "Sign in to this Claude Code installation on its Execution Host, then retry."
+          : "The Execution Host could not renew this Claude Code login. Retry in a moment.",
+      });
+      return;
+    }
+  }
+
   // Never inherit another Run's tool channel from the daemon's shell/profile.
   for (const environment of [baseEnv, bindingEnv, acpAdapterEnv]) {
     for (const name of ["RAINVER_TOOL_TOKEN", "RAINVER_TOOL_BRIDGE", "RAINVER_CLI", "RAINVER_SKILL_PATH", "RAINVER_SKILL_ROOT"]) {
@@ -1697,7 +1739,6 @@ async function launchRun(
   let spawnCommand = command;
   let spawnCommandArgs = spawnArgs;
   let spawnEnv: Record<string, string> = { ...baseEnv, ...derivedEnv };
-  const strict = config.trust === "strict"||personalNamespace;
   if (frame.model_channel) {
     // Served only where it is the Run's sole network: a strict namespace with
     // egress `none`, for a Run whose model backend is the control plane's
@@ -1888,6 +1929,10 @@ async function launchRun(
     runtimeKey: frame.runtime_key ?? null,
     timedOut: false,
     terminationRequested: false,
+    ...(config.trust === "trusted" && !personalNamespace && frame.isolation?.sandbox_mode === "read_write"
+      && frame.workspace?.kind === "location" && frame.workspace.workspace_location_id && frame.workspace.execution_workspace
+      && !frame.workspace.execution_workspace.review_commit && !frame.workspace.execution_workspace.cwd_subpath && !frame.workspace.workspace_relative_path
+      ? { verificationWorkspace: { locationId: frame.workspace.workspace_location_id, workspaceId: frame.workspace.execution_workspace.id } } : {}),
   };
   // A retry of the same run id may arrive while the previous attempt's child
   // is still being torn down; the newest dispatch owns the id from here.
@@ -1926,7 +1971,11 @@ async function launchRun(
     send({ type: "stderr", run_id: frame.run_id, launch_id: frame.launch_id, chunk: text });
   });
 
-  child.on("close", (code) => {
+  child.on("close", (code, signal) => {
+    if (active.cursorEof) clearTimeout(active.cursorEof.timer);
+    // A namespace wrapper can report a signal as an exit status.
+    const reapedAfterEof = active.cursorEof?.signalled && !active.terminationRequested && !active.timedOut
+      && (signal === "SIGTERM" || signal === "SIGKILL" || code === 143 || code === 137);
     // A Run given ordinary tools may have left a background command with
     // redirected stdio running after its runtime exited. Nothing below — the
     // diff, handing the Location to the next writer, the uploads, removing the
@@ -2082,27 +2131,28 @@ async function launchRun(
       // still gives up its entries, or the retry would report them again.
       if (superseded) egressProxy?.clearLog(frame.run_id);
       else revokeRunEgress(frame.run_id);
+      const exitCode = code ?? 1;
+      const launchError = reviewRef && !namespaceReady && !active.timedOut && !active.terminationRequested
+        ? "execution_workspace_review_namespace_unavailable"
+        : launchFailureMessage({ namespaceReady, timedOut: active.timedOut,
+          terminationRequested: active.terminationRequested, exitCode, stderrTail });
       // A Task worktree stays: verification runs in it next, and
       // `task_run_settle` commits and removes it.
       send({
         type: "complete",
         run_id: frame.run_id,
         launch_id: frame.launch_id,
-        exit_code: deliveryFailed ? 1 : (code ?? 1),
+        exit_code: deliveryFailed ? 1 : exitCode,
         timed_out: active.timedOut,
+        ...(reapedAfterEof && !deliveryFailed ? { eof_reaped: true } : {}),
         ...(executionTimeZone.length <= 128 ? { time_zone: executionTimeZone } : {}),
         ...(nativeRuntimeVersion ? { native_runtime_version: nativeRuntimeVersion } : {}),
         ...(egress.length > 0 ? { egress } : {}),
         ...(taskWorktree && !executionRef ? { task_worktree: { branch: taskWorktree.branch, start_commit: taskWorktree.startCommit } } : {}),
         ...((hold.attachedWorktrees?.length??0)>0?{execution_workspace_reports:attachmentReports(hold.attachedWorktrees!)}:{}),
         ...(taskWorktree && executionRef ? {execution_workspace:{id:executionRef.id,generation:executionRef.generation,branch:taskWorktree.branch,start_commit:taskWorktree.startCommit,target_ref:taskWorktree.targetRef??executionRef.target_ref??null,baseline_kind:taskWorktree.baselineKind as "committed"|"snapshot"|undefined,snapshot_head:taskWorktree.snapshotHead??null,baseline_tree:taskWorktree.baselineTree??null,launch_sequence:taskWorktree.launchSequence}}:{}),
-        error: deliveryFailed ? "Run output or diff delivery failed; check the Host recovery log." : reviewRef && !namespaceReady && !active.timedOut && !active.terminationRequested ? "execution_workspace_review_namespace_unavailable" : launchFailureMessage({
-          namespaceReady,
-          timedOut: active.timedOut,
-          terminationRequested: active.terminationRequested,
-          exitCode: code ?? 1,
-          stderrTail,
-        }),
+        error: deliveryFailed ? "Run output or diff delivery failed; check the Host recovery log."
+          : reapedAfterEof ? null : launchError,
       });
     })().catch(error=>{
       log(`Run exit bookkeeping failed: ${String(error)}`);
@@ -2165,11 +2215,27 @@ export function handleStdin(frame: StdinFrame): void {
 }
 
 /** Ends the run's child process stdin, mirroring the default (non-`keep_stdin_open`) behavior in `handleLaunch`. */
-export function handleStdinClose(frame: StdinCloseFrame): void {
+export function handleStdinClose(frame: StdinCloseFrame, log: (line: string) => void = () => {}): void {
   const active = activeRuns.get(frame.run_id);
-  active?.child.stdin?.end();
+  if (!active || (frame.launch_id && frame.launch_id !== active.launchId)) return;
+  active.child.stdin?.end();
+  // The new controller gives the nonce when it closes a Cursor ACP turn.
+  // Older EOF frames still close the pipe, and an active prompt has no timer.
+  if (!frame.launch_id || active.runtimeKey !== "acp_cursor" || active.cursorEof || active.terminationRequested) return;
+  const eof = {
+    signalled: false,
+    timer: setTimeout(() => {
+      if (activeRuns.get(frame.run_id) !== active || active.terminationRequested || active.timedOut
+        || active.child.exitCode !== null || active.child.signalCode !== null) return;
+      log(`run ${frame.run_id}: Cursor ACP did not exit after stdin closed; stopping its process group`);
+      terminateWithEscalation(active.child, false, log, () => { eof.signalled = true; });
+    }, CURSOR_EOF_GRACE_MS),
+  };
+  eof.timer.unref?.();
+  active.cursorEof = eof;
 }
 
+const CURSOR_EOF_GRACE_MS = 5_000;
 const KILL_ESCALATION_GRACE_MS = 5000;
 
 /**
@@ -2180,14 +2246,16 @@ const KILL_ESCALATION_GRACE_MS = 5000;
  * Force-terminate skips straight to SIGKILL; a graceful one escalates only
  * if the process is still alive after the grace window.
  */
-function terminateWithEscalation(child: ChildProcess, force: boolean, log: (line: string) => void): void {
+function terminateWithEscalation(child: ChildProcess, force: boolean, log: (line: string) => void, onSignal?: () => void): void {
   const sent = killProcessGroup(child, force ? "SIGKILL" : "SIGTERM");
-  if (!sent) log(`could not signal process group for pid ${child.pid ?? "unknown"}`);
+  if (sent) onSignal?.();
+  else log(`could not signal process group for pid ${child.pid ?? "unknown"}`);
   if (force) return;
   const timer = setTimeout(() => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     log(`process for pid ${child.pid ?? "unknown"} ignored SIGTERM after ${KILL_ESCALATION_GRACE_MS}ms — escalating to SIGKILL`);
-    if (!killProcessGroup(child, "SIGKILL")) log(`could not deliver escalated SIGKILL for pid ${child.pid ?? "unknown"}`);
+    if (killProcessGroup(child, "SIGKILL")) onSignal?.();
+    else log(`could not deliver escalated SIGKILL for pid ${child.pid ?? "unknown"}`);
   }, KILL_ESCALATION_GRACE_MS);
   timer.unref?.();
 }

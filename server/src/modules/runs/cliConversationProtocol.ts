@@ -22,7 +22,7 @@ import {
   type AskedUser,
 } from "./vendorQuestion.js";
 import { getRuntimeAdapterSpec, isAcpRuntimeAdapter } from "../runtimeAdapters/specs.js";
-import { normalizeAcpFailure, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
+import { normalizeAcpFailure, RETAINED_MODEL_HANDOFF_MESSAGE, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 import { acpModelChoiceNamesAlias } from "./runModelSelection.js";
 
 // Registry adapters have dynamic keys; admission is checked against the catalog.
@@ -97,6 +97,7 @@ export function createCliConversationController(input: {
   /** Ask a capable runtime to admit its Host-local tool directory, resolved by the Host. */
   local_tool_directory?: boolean;
   session_config?: AcpSessionConfigSelection[];
+  wechat_model_alternatives?: readonly string[];
   runtime_session_id?: string | null;
   allow_resumed_model_change?: boolean;
   on_text_delta?: (delta: string) => void;
@@ -154,12 +155,15 @@ const SESSION_PRESERVING_FAILURES = new Set(["auth", "quota", "rate_limit", "tra
  * use this lifecycle. Claude uses its ACP adapter.
  */
 export class AcpController implements CliStdioController {
+  private alternativeIndex = 0;
+  private prePromptActivity = false;
   private phase: "initialize" | "session_new" | "authenticate" | "set_config" | "prompt" | "terminal" = "initialize";
   private completed = false;
   private error: string | null = null;
   private failure: AcpRuntimeFailure | undefined;
   private phaseStartedAt = Date.now();
   private resumeHandshakeFailed = false;
+  private retainedModelHandoffRequired = false;
   /**
    * Whether a `session/prompt` was ever sent. The runtime writes the session's
    * transcript when it answers one. A session that dies before that — on a
@@ -197,6 +201,8 @@ export class AcpController implements CliStdioController {
   private modelUsage: CanonicalModelUsage[] = [];
   private selectedModel: string | null;
   private reportedUsageModel: string | null = null;
+  private replyModels = new Set<string>();
+  private reportedFallback = false;
   private acp: import("@rainver/protocol").AcpRuntimeInfo | null = null;
   private sendLive: Send | null = null;
   private steerId = -1;
@@ -235,6 +241,7 @@ export class AcpController implements CliStdioController {
     cwd: string;
     local_tool_directory?: boolean;
     session_config?: AcpSessionConfigSelection[];
+    wechat_model_alternatives?: readonly string[];
     runtime_session_id?: string | null;
     allow_resumed_model_change?: boolean;
       on_text_delta?: (delta: string) => void;
@@ -314,6 +321,11 @@ export class AcpController implements CliStdioController {
       this.captureClaudeResult(record(message.params));
       return;
     }
+    const updateType = record(record(message.params).update).sessionUpdate;
+    if (isServerRequest(message) || (message.method === "session/update"
+      && updateType !== "config_option_update" && updateType !== "available_commands_update")) {
+      this.prePromptActivity = true;
+    }
     if (message.error) {
       if (this.completed) return;
       if ((this.askedUser || this.yieldRequested) && this.phase === "prompt" && message.id === 4 + this.promptIndex) {
@@ -349,6 +361,14 @@ export class AcpController implements CliStdioController {
       }
       this.failure = { ...normalizeAcpFailure(this.input.runtime_key, message.error), phase: this.phase === "terminal" ? "prompt" : this.phase,
         phase_elapsed_ms: Math.max(0, Date.now() - this.phaseStartedAt) };
+      if (this.phase === "set_config" && message.id === this.activeConfigRequestId
+        && (this.failure.category === "rate_limit" || this.failure.category === "quota"
+          || this.failure.rpc_code === -32602 || this.failure.vendor_code === "model_not_found")
+        && this.advanceWeChatModel(this.orderedConfig()[this.configIndex])) {
+        this.failure = undefined;
+        this.sendNextConfigOrPrompt(send, closeStdin);
+        return;
+      }
       // An account refusal says nothing about whether the stored session exists.
       if (this.phase === "session_new" && message.id === 2 && this.input.runtime_session_id
         && !SESSION_PRESERVING_FAILURES.has(this.failure.category)) {
@@ -483,6 +503,12 @@ export class AcpController implements CliStdioController {
           }
           return;
         }
+        if (appliedOption?.type === "select" && appliedOption.category === "model"
+          && !configChoiceValues(appliedOption).includes(String(selection.value))
+          && this.advanceWeChatModel(selection)) {
+          this.sendNextConfigOrPrompt(send, closeStdin);
+          return;
+        }
         this.fail(
           `${this.label()} ACP did not apply session option '${selection.id}' `
             + `(asked for '${String(selection.value)}', runtime is on `
@@ -515,6 +541,9 @@ export class AcpController implements CliStdioController {
       this.claudePromptUsage = null;
       this.usage = addUsage(this.usage, usage);
       const reportedModels = this.input.attributed_model ? [] : modelUsageFromAcpQuota(result._meta, this.input.runtime_key);
+      for (const row of reportedModels) {
+        if ((row.usage.output_tokens ?? 0) > 0) this.replyModels.add(row.model);
+      }
       if (reportedModels.length > 0) {
         const cacheWriters = reportedModels.filter(({ usage }) => (usage.cache_creation_input_tokens ?? 0) > 0);
         for (const row of reportedModels) {
@@ -528,7 +557,7 @@ export class AcpController implements CliStdioController {
         if (reportedModels.length === 1) this.input.on_model_selected?.(reportedModels[0]!.model);
       } else {
         const model = this.input.attributed_model ?? this.reportedUsageModel ?? this.selectedModel;
-        if (model && model !== "default" && usage) this.modelUsage = addModelUsage(this.modelUsage, model, usage);
+        if (usage) this.modelUsage = addModelUsage(this.modelUsage, model && model !== "default" ? model : null, usage);
       }
       if (stopReason !== "end_turn" && !this.askedUser && !this.yieldRequested) {
         this.fail(`${this.label()} ACP turn ended with stop reason '${stopReason ?? "unknown"}'`, closeStdin);
@@ -593,6 +622,9 @@ export class AcpController implements CliStdioController {
       this.captureSubscriptionQuota(params, update);
       const actualModel = stringField(record(update._meta), "_claude/model");
       if (actualModel && /^[\w./:[\]-]{1,256}$/.test(actualModel) && actualModel !== "default") {
+        if (this.phase === "prompt" && update.sessionUpdate === "agent_message_chunk") {
+          this.replyModels.add(actualModel);
+        }
         this.reportedUsageModel = actualModel;
         if (!this.input.attributed_model) this.input.on_model_selected?.(actualModel);
       }
@@ -600,7 +632,10 @@ export class AcpController implements CliStdioController {
       // notice its adapter catalog entry declares — never a restored session's metadata (ADR 0037).
       if ((this.phase === "prompt" || this.phase === "terminal") && this.prompted) {
         const fallback = runtimeModelFallbackNotice(this.input.runtime_key, update);
-        if (fallback) this.input.on_model_fallback?.(fallback);
+        if (fallback) {
+          this.reportedFallback = true;
+          this.input.on_model_fallback?.(fallback);
+        }
       }
       this.captureContextWindow(update);
       if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
@@ -686,24 +721,30 @@ export class AcpController implements CliStdioController {
 
   result() {
     const fallbackModel = this.reportedUsageModel ?? this.selectedModel;
+    const modelUsage = this.claudePromptUsage
+      ? addModelUsage(this.modelUsage, fallbackModel && fallbackModel !== "default" ? fallbackModel : null, this.claudePromptUsage)
+      : this.modelUsage;
     return {
       completed: this.completed,
       acp: this.acp,
       error: this.error,
       ...(this.failure ? { failure: this.failure } : {}),
       ...(this.resumeHandshakeFailed ? { resume_handshake_failed: true } : {}),
+      ...(this.retainedModelHandoffRequired ? { retained_model_handoff_required: true as const } : {}),
       // A `session/resume` sent and never answered: when the Run is stopped
       // for silence or its budget here, the stored session is what hung.
       ...(this.input.runtime_session_id && this.phase === "session_new" && !this.error ? { resume_unanswered: true } : {}),
       text: this.text,
+      reply_model: this.sentPromptCount === 1 && !this.askedUser && !this.yieldRequested && !this.reportedFallback
+        && this.replyModels.size === 1 ? [...this.replyModels][0] : undefined,
       single_text_reply: this.singleTextReply && this.sentPromptCount === 1 && !this.askedUser && !this.yieldRequested,
       // A prompted session is durable. An account failure cannot disprove
       // the durability of an existing session, even before initialize replies.
       external_session_id: this.prompted ? this.sessionId : this.input.runtime_session_id && this.failure
         && SESSION_PRESERVING_FAILURES.has(this.failure.category) ? this.input.runtime_session_id : null,
       usage: addUsage(this.usage, this.claudePromptUsage),
-      model_usage: this.claudePromptUsage && fallbackModel && fallbackModel !== "default"
-        ? addModelUsage(this.modelUsage, fallbackModel, this.claudePromptUsage) : this.modelUsage,
+      // A wholly unattributed run can still use the aggregate-only contract.
+      model_usage: modelUsage.some(row => row.model !== null) ? modelUsage : [],
       subscription_quota: this.subscriptionQuota,
       context_window: this.contextWindow,
       usage_updates: { count: this.usageUpdates, used_total: this.usageUpdatesUsedTotal },
@@ -779,8 +820,35 @@ export class AcpController implements CliStdioController {
       ["thought_level", 2],
       ["model_config", 3],
     ]);
+    const alternative = this.input.wechat_model_alternatives?.[this.alternativeIndex - 1];
     return [...(this.input.session_config ?? [])].sort((left, right) =>
-      (priority.get(left.category ?? "") ?? 4) - (priority.get(right.category ?? "") ?? 4));
+      (priority.get(left.category ?? "") ?? 4) - (priority.get(right.category ?? "") ?? 4))
+      .map(selection => selection.category === "model" && alternative ? { ...selection, value: alternative } : selection);
+  }
+
+  private advanceWeChatModel(selection: AcpSessionConfigSelection | undefined): boolean {
+    // ACP has no acknowledgement that proves a rejected prompt did not
+    // execute. Only change configuration before input or execution activity.
+    if (this.prompted || this.prePromptActivity || selection?.category !== "model") return false;
+    const alternatives = this.input.wechat_model_alternatives ?? [];
+    if (this.input.runtime_session_id && this.input.allow_resumed_model_change === false) {
+      // Reuse an approved free model already active on the retained session.
+      // This requires no configuration change.
+      const current = this.advertisedConfigOptions.find(option => option.id === selection.id)?.currentValue;
+      const index = alternatives.findIndex((value, index) => index >= this.alternativeIndex && value === current);
+      if (index < 0) return false;
+      this.alternativeIndex = index + 1;
+      return true;
+    }
+    if (this.alternativeIndex >= alternatives.length) return false;
+    this.alternativeIndex += 1;
+    return true;
+  }
+
+  private sendNextConfigOrPrompt(send: Send, closeStdin: () => void): void {
+    if (this.sendNextConfig(send, closeStdin)) return;
+    this.enterPhase("prompt");
+    this.prompt(send);
   }
 
   private sendNextConfig(send: Send, closeStdin: () => void): boolean {
@@ -819,6 +887,12 @@ export class AcpController implements CliStdioController {
         `${this.label()} ACP advertised session option '${selection.id}' with a different shape`,
         closeStdin,
       );
+      return true;
+    }
+    if (this.input.wechat_model_alternatives && selection.category === "model"
+      && !configChoiceValues(option).includes(String(selection.value))) {
+      if (this.advanceWeChatModel(selection)) return this.sendNextConfig(send, closeStdin);
+      this.fail(`${this.label()} ACP did not advertise the selected WeChat reply model`, closeStdin);
       return true;
     }
     if (option.currentValue === selection.value) {
@@ -864,11 +938,13 @@ export class AcpController implements CliStdioController {
     }
     if (selection.category === "model" && this.input.runtime_session_id
       && this.input.allow_resumed_model_change === false) {
-      this.fail("Model not switched. This conversation needs a context handoff before changing models. The existing session is preserved.", closeStdin);
+      if (this.advanceWeChatModel(selection)) return this.sendNextConfig(send, closeStdin);
+      this.retainedModelHandoffRequired = true;
+      this.fail(RETAINED_MODEL_HANDOFF_MESSAGE, closeStdin);
       return true;
     }
     this.enterPhase("set_config");
-    this.activeConfigRequestId = 3 + this.configIndex / 100;
+    this.activeConfigRequestId = 3 + this.configIndex / 100 + this.alternativeIndex / 10_000;
     send({
       jsonrpc: "2.0",
       id: this.activeConfigRequestId,
@@ -1216,7 +1292,7 @@ function withClaudeCacheTtl(reported: CanonicalUsage | null, receipt: CanonicalU
 
 function addModelUsage(
   current: CanonicalModelUsage[],
-  model: string,
+  model: string | null,
   usage: CanonicalUsage,
 ): CanonicalModelUsage[] {
   const existing = current.find((item) => item.model === model);

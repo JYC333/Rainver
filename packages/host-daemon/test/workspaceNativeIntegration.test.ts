@@ -9,6 +9,7 @@ import {prepareExecutionWorkspace,executionWorkspacePath,executeWorkspaceCommand
 import {executeWorkspaceIntegration} from '../src/workspaceIntegration.js';
 import {checkLocationRepository,taskLeaseKey,deleteTaskBranch} from '../src/taskWorktree.js';
 import {workspaceWorktreeKey} from '../src/worktreeIdentity.js';
+import {localPublicationJournalPath,reconcileLocalChanges} from '../src/localChangeReconciliation.js';
 import {acquireLocationLeases,releaseLocationLeases} from '../src/locationLease.js';
 import type {HostServerFrameOf} from '@rainver/protocol';
 let sandbox:string,root:string,config:string,cwd:string,base:string,lease:string;
@@ -16,9 +17,9 @@ let ref:{id:string;generation:number},runId:string,mergeId:string;
 const author={name:'Agent',email:'agent@example.test'},location='folder-native',launch='native-test-launch';
 const git=(...args:string[])=>execFileSync('git',args,{cwd:root,encoding:'utf8'}).trim();
 const workGit=(...args:string[])=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim();
-async function init(snapshot=false){
+async function init(snapshot=false,initialFile='base\n'){
  git('init','-q','-b','dev');git('config','user.name','Person');git('config','user.email','person@example.test');
- await writeFile(join(root,'file.txt'),'base\n');await writeFile(join(root,'.gitignore'),'node_modules/\n');git('add','.');git('commit','-qm','initial');
+ await writeFile(join(root,'file.txt'),initialFile);await writeFile(join(root,'.gitignore'),'node_modules/\n');git('add','.');git('commit','-qm','initial');
  if(snapshot)await writeFile(join(root,'file.txt'),'user uncommitted\n');
  const repo=await checkLocationRepository(root);if(repo.kind!=='repository')throw new Error('fixture repo');
  base=(await prepareExecutionWorkspace(repo.repo,location,{...ref,baseline_mode:snapshot?'snapshot':'committed'},runId)).startCommit;
@@ -96,6 +97,38 @@ it('retries a persisted busy publication with the same identity after the target
  });
  expect(git('rev-parse','dev')).toBe(published.candidate_commit);
 });
+it.for(['squash','rebase'] as const)('publishes the checked %s tree through the controlled path after the native lease ends',async strategy=>{
+ await init();
+ await writeFile(join(cwd,'feature.txt'),'checked feature\n');
+ workGit('add','.');workGit('commit','-qm','Agent feature');
+ const prepared=await call('native_prepare',{publication_strategy:strategy});
+ expect(prepared).toMatchObject({ok:true,outcome:'rebased'});
+ if(strategy==='squash')await writeFile(join(cwd,'repair.txt'),'fixed after preparation\n');
+ const checked=await checkpoint(),holder='target-reader';
+ const chain=strategy==='rebase'?{publication_strategy:strategy,publication_chain_tip:prepared.publication!.chain_tip!,publication_chain_length:prepared.publication!.chain_length}:{};
+ await acquireLocationLeases([location],{runId:holder,launchId:holder},()=>{throw new Error('unexpected queue');});
+ try{
+  const busy=await call('native_publish',{...chain,verified_commit:checked});
+  expect(busy).toMatchObject({ok:false,error:'location_busy',candidate_commit:expect.any(String),onto_commit:base});
+  releaseLocationLeases([lease],launch);
+  const attempt={...frame('native_prepare'),workspace:{kind:'location' as const,workspace_location_id:location,execution_workspace:{...ref,integration_id:randomUUID()}},
+   source_commit:busy.candidate_commit!,base_commit:busy.onto_commit!};
+  const controlled=(action:'prepare'|'seal'|'finish',extra:Partial<HostServerFrameOf<'workspace_integration'>>={})=>executeWorkspaceIntegration(root,{...attempt,request_id:randomUUID(),action,...extra});
+  const candidate=await controlled('prepare');
+  expect(candidate).toMatchObject({ok:true,outcome:'rebased',onto_commit:base});
+  expect(git('rev-parse',`${candidate.candidate_commit}^{tree}`)).toBe(git('rev-parse',`${checked}^{tree}`));
+  const input={onto_commit:base,candidate_commit:candidate.candidate_commit!,...chain};
+  expect(await controlled('seal',input)).toMatchObject({ok:true});
+  expect(await controlled('finish',input)).toMatchObject({ok:false,error:'location_busy'});
+  expect(git('rev-parse','dev')).toBe(base);
+  releaseLocationLeases([location],holder);
+  expect(await controlled('seal',input)).toMatchObject({ok:true});
+  expect(await controlled('finish',input)).toMatchObject({ok:true,outcome:'merged'});
+  expect(git('rev-parse','dev^{tree}')).toBe(git('rev-parse',`${checked}^{tree}`));
+  if(strategy==='rebase')expect(git('rev-parse','dev')).toBe(checked);
+  else expect(git('show','dev:repair.txt')).toBe('fixed after preparation');
+ }finally{releaseLocationLeases([location],holder);}
+});
 it('revalidates checked content when retrying a busy publication instead of publishing later edits',async()=>{
  await init();await writeFile(join(cwd,'feature.txt'),'checked feature\n');await call('native_prepare');
  const request=frame('native_publish',{verified_commit:await checkpoint()}),target=git('rev-parse','dev'),holder='target-writer';
@@ -169,10 +202,37 @@ it('publishes intentional Markdown hard breaks',async()=>{
  expect(git('show','dev:notes.md')).toBe('first line  \nsecond line');
 });
 
-it('proves publication after a lost final receipt even when the original Agent has exited',async()=>{
- await init();await writeFile(join(cwd,'feature.txt'),'feature\n');await call('native_prepare');const request=frame('native_publish',{verified_commit:await checkpoint()}),published=await executeWorkspaceIntegration(root,request);expect(published.outcome).toBe('merged');
- const directory=join(config,'workspace-native',location,workspaceWorktreeKey(ref)),file=join(directory,`${mergeId}.json`),journal=JSON.parse(await readFile(file,'utf8'));delete journal.merged;await writeFile(file,JSON.stringify(journal));await rm(join(directory,`request-${request.operation_id}.json`));releaseLocationLeases([lease],launch);
- expect(await call('native_publish',{action:'native_inspect'})).toMatchObject({ok:true,outcome:'merged',candidate_commit:published.candidate_commit});
+it('recovers the checkout after the target ref moved, even after the original Agent exited',async()=>{
+ await init(false,'one\ntwo\nthree\n');
+ await writeFile(join(cwd,'file.txt'),'one\ntwo\nTHREE\n');
+ await call('native_prepare');
+ const request=frame('native_publish',{verified_commit:await checkpoint()});
+ const published=await executeWorkspaceIntegration(root,request);
+ expect(published).toMatchObject({ok:true,outcome:'merged'});
+
+ // Recreate the durable state between moving the ref and restoring local edits.
+ git('reset','--hard',base);
+ const path=join(root,'file.txt'),localJournal=localPublicationJournalPath(join(root,'.git'),'refs/heads/dev');
+ await writeFile(path,'ONE\ntwo\nthree\n');
+ git('add','file.txt');
+ await writeFile(path,'ONE!\ntwo\nthree\n');
+ const local=await reconcileLocalChanges(root,base,published.candidate_commit!,['file.txt'],localJournal);
+ expect(local.blocked).toEqual([]);
+ await local.stage();
+ git('merge','--ff-only',published.candidate_commit!);
+ expect(await readFile(localJournal,'utf8')).toBeTruthy();
+ const directory=join(config,'workspace-native',location,workspaceWorktreeKey(ref));
+ const file=join(directory,`${mergeId}.json`),journal=JSON.parse(await readFile(file,'utf8'));
+ delete journal.merged;
+ await writeFile(file,JSON.stringify(journal));
+ await rm(join(directory,`request-${request.operation_id}.json`));
+ releaseLocationLeases([lease],launch);
+
+ expect(await executeWorkspaceIntegration(root,{...request,request_id:randomUUID(),action:'native_inspect'})).toMatchObject({ok:true,outcome:'merged',candidate_commit:published.candidate_commit});
+ expect(git('rev-parse','dev')).toBe(published.candidate_commit);
+ expect(git('show',':file.txt')).toBe('ONE\ntwo\nTHREE');
+ expect(await readFile(path,'utf8')).toBe('ONE!\ntwo\nTHREE\n');
+ await expect(readFile(localJournal,'utf8')).rejects.toMatchObject({code:'ENOENT'});
 });
 it('integrates a delegated result into the yielded parent worktree without publishing it to dev',async()=>{
  await init();const parent={id:randomUUID(),generation:1},parentRun=randomUUID(),repo=await checkLocationRepository(root);if(repo.kind!=='repository')throw new Error('repo');

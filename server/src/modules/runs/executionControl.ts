@@ -10,6 +10,7 @@ interface ExecutionControlRepository {
 
 export interface ExecutionStopResult extends RuntimeStopOutcome {
   attempt_number: number | null;
+  confirmed_host_launch_id: string | null;
 }
 
 /** A parked/resumed Run still names its previous physical launch. Confirm that
@@ -58,6 +59,7 @@ export class RunExecutionControl {
   async stop(run: RunRecord, force = false): Promise<ExecutionStopResult> {
     const result: ExecutionStopResult = {
       attempt_number: null,
+      confirmed_host_launch_id: null,
       process_terminated: false,
       confirmed_exit: false,
       force_kill_escalated: force,
@@ -74,10 +76,11 @@ export class RunExecutionControl {
       if (attempt?.launch_id) {
         // Controller unwind (including disconnect) is not physical exit.
         // A persisted dispatch always requires the Host's exact nonce ack.
-        const hostId = await this.resolveHostId(run);
+        const hostId = attempt.launch_host_id ?? await this.resolveHostId(run);
         if (!hostId) return result;
         result.process_terminated = this.hosts.isOnline(hostId);
         Object.assign(result, await stopHostAttempt(this.hosts, hostId, run.id, attempt.launch_id, force));
+        if (result.confirmed_exit && attempt.launch_host_id) result.confirmed_host_launch_id = attempt.launch_id;
         return result;
       }
       if (registered) {

@@ -1,8 +1,8 @@
-import {applicationContactWrites} from './dataAccess.js';
+import {applicationContactWrites, audienceWithinProject, runScenario} from './dataAccess.js';
 import {GMAIL_APPLICATION_FACT_ACTION, isProjectNoteAgentAction} from '@rainver/protocol';
 import type {OperationActor, RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
-import {gmailAgentReadConsentLive, GMAIL_CONSENT_ID} from '../sources/gmail/gmailAgentReadGrants.js';
+import {gmailAgentReadConsentLive, gmailApplicationWriteConsents, GMAIL_CONSENT_ID} from '../sources/gmail/gmailAgentReadGrants.js';
 import {hasSensitivePluginRead, readRunContextTaint} from '../runs/contextTaint.js';
 
 /**
@@ -22,7 +22,17 @@ const TAINTED_RUN_WRITES = new Set(['authorization.request', 'memory.remember', 
   'source.gmail.setup.propose', 'source.gmail.delegation.end']);
 
 export function isOutwardAfterSensitiveRead(definition: Pick<RegisteredSystemActionDefinition, 'id' | 'side_effects'>): boolean {
-  return definition.side_effects !== 'none' && !TAINTED_RUN_WRITES.has(definition.id);
+  return definition.id === 'project.reading.read_public'
+    || (definition.side_effects !== 'none' && !TAINTED_RUN_WRITES.has(definition.id));
+}
+
+/** An Applications write may be allowed to publish current facts without publishing their history. */
+export async function suppressApplicationHistory(
+  db: Queryable, pluginId: string, actor: Pick<OperationActor, 'space_id' | 'run_id' | 'principal'>,
+): Promise<true | undefined> {
+  if (pluginId !== 'phd_application' || actor.principal.kind !== 'agent' || !actor.run_id) return;
+  const taint = await readRunContextTaint(db, actor.space_id, actor.run_id);
+  return hasSensitivePluginRead(taint) ? true : undefined;
 }
 
 /** Policy-context facts for an Agent action; read from the Run's merge-only taint, never from the call. */
@@ -86,6 +96,16 @@ export async function canWriteGmailDerivedProjectContent(
   const permittedOwners = cancellation ? new Set(grants.values()) : new Set<string>();
   if (taint?.non_instructing_owner_user_ids.some(owner => !permittedOwners.has(owner)) ||
     (cancellation && reads.length !== taint?.plugin_reads?.length)) return false;
+  if (application) {
+    const consents = await gmailApplicationWriteConsents(db, {
+      spaceId: actor.space_id, ownerUserId: actor.on_behalf_of_user_id, projectId, grantIds: [...grants.keys()],
+    });
+    if (consents.length !== grants.size) return false;
+    if (!consents.some(consent => consent.renewed)) return true;
+    const scenario = await runScenario(db, actor);
+    return scenario?.origin === 'manual' && scenario.audience.includes(actor.on_behalf_of_user_id)
+      && await audienceWithinProject(db, actor.space_id, projectId, scenario.audience);
+  }
   for (const [grantId, ownerUserId] of [...grants].sort(([a], [b]) => a.localeCompare(b))) {
     if (!await gmailAgentReadConsentLive(db, { spaceId: actor.space_id, ownerUserId, grantId, projectId })) return false;
   }

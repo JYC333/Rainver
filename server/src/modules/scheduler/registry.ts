@@ -100,6 +100,8 @@ interface TaskLiveness {
   lastErrorReference: string | null;
   consecutiveFailures: number;
   timeouts: number;
+  alertInFlight: boolean;
+  pendingAlert: ScheduledTaskFailure | null;
   /** Set while a pass is outstanding, including a pass that already timed out. */
   inFlight: Promise<void> | null;
 }
@@ -153,6 +155,8 @@ export class SchedulerRegistry implements SchedulerHandle {
       lastErrorReference: null,
       consecutiveFailures: 0,
       timeouts: 0,
+      alertInFlight: false,
+      pendingAlert: null,
       inFlight: null,
     });
   }
@@ -188,26 +192,30 @@ export class SchedulerRegistry implements SchedulerHandle {
     this.running = true;
     this.stopping = false;
     this.stopPromise = null;
-    this.startPromise = this.startInternal();
+    const startup = deferredCompletion();
+    this.startPromise = startup.promise;
+    void this.startInternal().then(startup.resolve, startup.reject);
     return this.startPromise;
   }
 
   async stop(): Promise<void> {
-    if (!this.running && this.stopPromise) return this.stopPromise;
+    if (this.stopPromise) return this.stopPromise;
     if (!this.running) return;
     this.stopping = true;
+    for (const state of this.liveness.values()) state.pendingAlert = null;
     // Release both waits a loop can be sitting in: the interval sleep and an
     // outstanding pass. Shutdown must not block for a task's full deadline.
     for (const wake of Array.from(this.passStopWakers)) wake();
     for (const wake of Array.from(this.sleepers.values())) wake();
-    this.stopPromise = Promise.allSettled([
-      this.startPromise,
-      ...this.loops.values(),
-    ]).then(() => {
-      this.loops.clear();
-      this.running = false;
-      this.stopping = false;
-    });
+    // A startup task can request shutdown before its loop is registered.
+    // Take the loop snapshot after startup finishes registering it.
+    this.stopPromise = Promise.allSettled([this.startPromise])
+      .then(() => Promise.allSettled(this.loops.values()))
+      .then(() => {
+        this.loops.clear();
+        this.running = false;
+        this.stopping = false;
+      });
     return this.stopPromise;
   }
 
@@ -240,15 +248,11 @@ export class SchedulerRegistry implements SchedulerHandle {
     const timeoutSeconds = taskTimeoutSeconds(task);
     state.lastStartedAt = Date.now();
 
-    let settled = false;
-    const pass = (async () => {
-      try {
-        await task.run();
-      } finally {
-        settled = true;
-        state.inFlight = null;
-      }
-    })();
+    // Register the pass and its stop signal before calling task code.
+    const execution = deferredCompletion();
+    const pass = execution.promise.finally(() => {
+      state.inFlight = null;
+    });
     // The pass is tracked even after a timeout; failures are reported below and
     // must not surface as an unhandled rejection from this detached handle.
     pass.catch(() => {});
@@ -265,6 +269,9 @@ export class SchedulerRegistry implements SchedulerHandle {
       this.passStopWakers.add(wakeOnStop);
     });
 
+    const invoke = async () => task.run();
+    void invoke().then(execution.resolve, execution.reject);
+
     try {
       const outcome = await Promise.race([
         pass.then(() => "done" as const, (error: unknown) => ({ error })),
@@ -277,12 +284,12 @@ export class SchedulerRegistry implements SchedulerHandle {
       if (outcome === "timeout") {
         state.timeouts += 1;
         const timeout = new ScheduledTaskTimeoutError(task.name, timeoutSeconds);
-        await this.reportFailure(this.recordFailure(state, task.name, timeout), timeout);
+        void this.reportFailure(state, this.recordFailure(state, task.name, timeout), timeout);
         return;
       }
 
       if (typeof outcome === "object") {
-        await this.reportFailure(this.recordFailure(state, task.name, outcome.error), outcome.error);
+        void this.reportFailure(state, this.recordFailure(state, task.name, outcome.error), outcome.error);
         return;
       }
 
@@ -292,10 +299,10 @@ export class SchedulerRegistry implements SchedulerHandle {
       state.lastErrorKind = null;
       state.lastErrorReference = null;
       state.consecutiveFailures = 0;
+      state.pendingAlert = null;
     } finally {
       if (timer) clearTimeout(timer);
       if (wakeOnStop) this.passStopWakers.delete(wakeOnStop);
-      if (settled) state.inFlight = null;
     }
   }
 
@@ -310,18 +317,31 @@ export class SchedulerRegistry implements SchedulerHandle {
   }
 
   /** The log line is the operator channel: it alone carries the exception text, under the reference. */
-  private async reportFailure(failure: ScheduledTaskFailure, error: unknown): Promise<void> {
+  private async reportFailure(state: TaskLiveness, failure: ScheduledTaskFailure, error: unknown): Promise<void> {
     this.log?.error(
       `[scheduler:${failure.task_name}] ref=${failure.reference} kind=${failure.kind} ${error instanceof Error ? error.message : String(error)}`,
     );
+    // Alert delivery must not hold the loop or accumulate behind a stuck sink.
+    if (!this.onTaskError || !this.running || this.stopping) return;
+    state.pendingAlert = failure;
+    if (state.alertInFlight) return;
+    state.alertInFlight = true;
     try {
-      await this.onTaskError?.(failure);
-    } catch (alertError) {
-      this.log?.error(
-        `[scheduler:${failure.task_name}] alert failed: ${
-          alertError instanceof Error ? alertError.message : String(alertError)
-        }`,
-      );
+      while (this.running && !this.stopping && state.pendingAlert) {
+        const next = state.pendingAlert;
+        state.pendingAlert = null;
+        try {
+          await this.onTaskError(next);
+        } catch (alertError) {
+          this.log?.error(
+            `[scheduler:${next.task_name}] alert failed: ${
+              alertError instanceof Error ? alertError.message : String(alertError)
+            }`,
+          );
+        }
+      }
+    } finally {
+      state.alertInFlight = false;
     }
   }
 
@@ -363,6 +383,16 @@ export function startSchedulerRegistry(
   }
   void registry.start();
   return registry;
+}
+
+function deferredCompletion() {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
 }
 
 function taskTimeoutSeconds(task: ScheduledTask): number {

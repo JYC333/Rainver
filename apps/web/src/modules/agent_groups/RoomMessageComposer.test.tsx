@@ -246,30 +246,18 @@ describe('RoomMessageComposer keyboard behavior', () => {
     const editor = await getEditor()
 
     fireEvent.keyDown(editor, { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true })
-    await new Promise(resolve => setTimeout(resolve, 50))
     expect(screen.getByTestId('submit-calls').textContent).toBe('0')
     expect(editor.querySelectorAll('br').length).toBeGreaterThan(0)
   })
 
-  it('does not send while IME composition is in progress (isComposing or keyCode 229)', async () => {
+  it('ignores both IME Enter signals and sends on the next normal Enter', async () => {
     render(<Harness />, { wrapper: MemoryRouter })
     const editor = await getEditor()
 
     fireEvent.keyDown(editor, { key: 'Enter', shiftKey: false, isComposing: true, bubbles: true, cancelable: true })
-    await new Promise(resolve => setTimeout(resolve, 50))
     expect(screen.getByTestId('submit-calls').textContent).toBe('0')
 
     fireEvent.keyDown(editor, { key: 'Enter', shiftKey: false, keyCode: 229, bubbles: true, cancelable: true })
-    await new Promise(resolve => setTimeout(resolve, 50))
-    expect(screen.getByTestId('submit-calls').textContent).toBe('0')
-  })
-
-  it('still sends on a normal Enter after a composition ends', async () => {
-    render(<Harness />, { wrapper: MemoryRouter })
-    const editor = await getEditor()
-
-    fireEvent.keyDown(editor, { key: 'Enter', shiftKey: false, isComposing: true, bubbles: true, cancelable: true })
-    await new Promise(resolve => setTimeout(resolve, 50))
     expect(screen.getByTestId('submit-calls').textContent).toBe('0')
 
     fireEvent.keyDown(editor, { key: 'Enter', shiftKey: false, bubbles: true, cancelable: true })

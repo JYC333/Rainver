@@ -42,6 +42,7 @@ export interface ConversationExecutionPreflightProps {
   roomId: string
   sessionId: string | null
   /** Current Files & Code selection used only as the draft's initial Primary. */
+  preferredParticipantId?: string
   preferredProjectFolderId?: string | null
   detail?: RoomDetail | null
   onConversationCreated?: (conversation: RoomConversationRecord) => void
@@ -69,6 +70,7 @@ export function ConversationExecutionPreflightContent({
   roomId,
   sessionId,
   preferredProjectFolderId = null,
+  preferredParticipantId,
   detail: suppliedDetail,
   onConversationCreated,
   onNewConversation,
@@ -211,19 +213,20 @@ export function ConversationExecutionPreflightContent({
   const candidateProfilesByAgent = useMemo(() => {
     const candidates = new Map<string, ConversationExecutionRuntimeProfile[]>()
     for (const member of participantMembers) {
-      candidates.set(member.agent_id, profiles.filter(profile => (
+      const matching = profiles.filter(profile => (
         profile.agent_id === member.agent_id
         && profile.runtime_profile_id !== null
         && profile.usable
         && Boolean(profile.execution_host_id)
         && Boolean(profile.runtime_installation)
         && profile.execution_host_id === hostId
-      )))
+      ))
+      candidates.set(member.agent_id, [...new Map(matching.map(profile => [profile.runtime_profile_id, profile])).values()])
     }
     return candidates
   }, [hostId, participantMembers, profiles])
   const candidateProfiles = manager ? candidateProfilesByAgent.get(manager.agent_id) ?? [] : []
-  const participantChoices = participantMembers.filter(member=>member.role==='manager'||(draftParticipants[member.agent_id]??((detail??suppliedDetail)?.room.conversation_defaults_json?.find(item=>item.agent_id===member.agent_id)?.participating!==false))).map(member => {
+  const participantChoices = participantMembers.filter(member=>member.role==='manager'||(draftParticipants[member.agent_id]??(member.agent_id === preferredParticipantId || ((detail??suppliedDetail)?.room.conversation_defaults_json?.find(item=>item.agent_id===member.agent_id)?.participating!==false)))).map(member => {
     const options = candidateProfilesByAgent.get(member.agent_id) ?? []
     const selected = options.find(profile => profile.runtime_profile_id === draftRuntimeIds[member.agent_id])
       ?? configuredRuntime(options)
@@ -499,27 +502,33 @@ export function ConversationExecutionPreflightContent({
               <Link to={`/projects/${projectId}/files?setup=folder`} className="underline">{t('conversation_ui.preflight.connect_folder')}</Link>
             </div>
           )}
-          {participantChoices.map(({ member, options, selected }) => (
-            <div key={member.agent_id} className="flex flex-wrap items-center gap-2 text-xs">
-              <span>{member.agent_name}</span>
-              {options.length > 1 ? (
-                <SelectionField label={t('conversation_ui.preflight.cli_installation_for', { agent: member.agent_name })}
-                  value={selected?.runtime_profile_id ?? ''}
-                  onChange={value => setDraftRuntimeIds(previous => ({ ...previous, [member.agent_id]: value }))}
-                  options={options.map(profile => ({ value: profile.runtime_profile_id!, label: `${profile.runtime_key} · ${profile.runtime_installation}` }))}
-                  placeholder={t('conversation_ui.preflight.choose_cli')} />
-              ) : (
-                <span className="text-muted-foreground">
-                  {selected ? `${selected.runtime_key} · ${selected.runtime_installation}` : t('conversation_ui.preflight.runtime_unavailable')}
-                </span>
-              )}
-              <Link to={member.role === 'manager'
-                ? `/projects/${projectId}?settings=runtime`
-                : `/agents/${member.agent_id}`} className="underline">
-                {t('conversation_ui.preflight.runtime_settings')}
-              </Link>
+          {participantChoices.length > 0 && (
+            <div className="mt-3 divide-y divide-border rounded-md border border-border">
+              {participantChoices.map(({ member, options, selected }) => (
+                <div key={member.agent_id} className="grid min-w-0 gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)_auto] sm:items-center">
+                  <span className="min-w-0 break-words text-sm font-medium">{member.agent_name}</span>
+                  {options.length > 1 ? (
+                    <Select wrapLabels dropUp ariaLabel={t('conversation_ui.preflight.cli_installation_for', { agent: member.agent_name })}
+                      value={selected?.runtime_profile_id ?? ''}
+                      onChange={value => setDraftRuntimeIds(previous => ({ ...previous, [member.agent_id]: value }))}
+                      options={[
+                        ...(!selected ? [{ value: '', label: t('conversation_ui.preflight.choose_cli'), disabled: true }] : []),
+                        ...runtimeProfileOptions(options),
+                      ]} />
+                  ) : (
+                    <span className="min-w-0 break-words text-xs text-muted-foreground">
+                      {selected ? runtimeProfileLabel(selected) : t('conversation_ui.preflight.runtime_unavailable')}
+                    </span>
+                  )}
+                  <Link to={member.agent_kind === 'system_assistant'
+                    ? `/projects/${projectId}?settings=runtime`
+                    : `/agents/${member.agent_id}`} className="justify-self-start text-xs text-muted-foreground underline">
+                    {t('conversation_ui.preflight.runtime_settings')}
+                  </Link>
+                </div>
+              ))}
             </div>
-          ))}
+          )}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {selectedHost && <Badge variant={selectedHost.online ? 'success' : 'destructive'}>{selectedHost.online ? t('conversation_ui.preflight.daemon_online') : t('conversation_ui.preflight.daemon_offline')}</Badge>}
             {selectedHost && !selectedHost.online && <span className="text-muted-foreground">{t('conversation_ui.preflight.browser_note')}</span>}
@@ -617,6 +626,31 @@ function AttachmentControls({ summary, locations, selectedLocationId, onLocation
 
 function hostLabel(host: ConversationExecutionHostSummary): string {
   return `${host.host_name} · ${host.online ? i18n.t('conversation_ui.preflight.host_online') : i18n.t('conversation_ui.preflight.host_offline')}${host.host_kind === 'server' ? i18n.t('conversation_ui.preflight.host_server_suffix') : ''}`
+}
+
+function runtimeProfileLabel(profile: ConversationExecutionRuntimeProfile) {
+  return `${profile.runtime_key} · ${profile.runtime_installation}`
+}
+
+function runtimeProfileOptions(profiles: ConversationExecutionRuntimeProfile[]) {
+  const labels = profiles.map(profile => {
+    const label = runtimeProfileLabel(profile)
+    if (profiles.filter(other => runtimeProfileLabel(other) === label).length === 1) return label
+    const details = [profile.profile_name, label].filter(Boolean).join(' · ')
+    return profile.preferred ? `${details} · ${i18n.t('conversation_ui.preflight.profile_default')}` : details
+  })
+  const seen = new Map<string, number>()
+  return profiles.map((profile, index) => {
+    const label = labels[index]!
+    const number = (seen.get(label) ?? 0) + 1
+    seen.set(label, number)
+    return {
+      value: profile.runtime_profile_id!,
+      label: labels.filter(other => other === label).length > 1
+        ? `${i18n.t('conversation_ui.preflight.profile_number', { number })} · ${label}`
+        : label,
+    }
+  })
 }
 
 function configuredRuntime(profiles: ConversationExecutionRuntimeProfile[]): ConversationExecutionRuntimeProfile | null {

@@ -523,7 +523,7 @@ describe('Knowledge routing', () => {
       renderAt('/spaces/personal-1/knowledge/notes/note-beta')
 
       const tablist = await screen.findByRole('tablist', { name: 'Open notes' })
-      expect(tablist).toHaveClass('note-tabs-strip')
+      expect(tablist).toHaveClass('overflow-x-auto')
       const alphaTab = within(tablist).getByRole('tab', { name: 'Untitled note' })
       const betaTab = await within(tablist).findByRole('tab', { name: 'Beta note' })
       const alphaShell = alphaTab.closest('.note-tab')

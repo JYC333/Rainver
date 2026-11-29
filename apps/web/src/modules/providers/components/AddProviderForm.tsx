@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { providersApi, type ModelProviderOut, type ProviderDeployment, type ProviderPresetOut, type ProviderType, type ProviderVendorOut } from '../../../api/client'
 import { Button } from '../../../components/ui/button'
 import { Input } from '../../../components/ui/input'
+import { useAppTranslation } from '../../../i18n'
 import { errMsg } from '../../../lib/utils'
 import NetworkProfileSelector from '../../network_profiles/NetworkProfileSelector'
 import {
@@ -12,7 +13,6 @@ import {
   defaultBaseUrl,
   defaultEmbeddingDimensions,
   embeddingDimensionOptions,
-  modelFieldCopy,
 } from '../providerMetadata'
 import type { AddProviderMode } from '../types'
 import { ProviderCapabilityNotice } from './ProviderCapability'
@@ -35,12 +35,11 @@ export default function AddProviderForm({
   presets: ProviderPresetOut[]
   vendors: readonly ProviderVendorOut[]
 }) {
+  const { t } = useAppTranslation()
   const [presetId, setPresetId] = useState(CUSTOM_PRESET_ID)
   const [name, setName] = useState('')
   const [providerType, setProviderType] = useState<ProviderType>('openai')
   const [apiKey, setApiKey] = useState('')
-  const [defaultModel, setDefaultModel] = useState('')
-  const [availableModels, setAvailableModels] = useState('')
   const [baseUrl, setBaseUrl] = useState('')
   const [claudeCompatibleBaseUrl, setClaudeCompatibleBaseUrl] = useState('')
   const [openAiCompatibleBaseUrl, setOpenAiCompatibleBaseUrl] = useState('')
@@ -55,8 +54,6 @@ export default function AddProviderForm({
     setName('')
     setProviderType('openai')
     setApiKey('')
-    setDefaultModel('')
-    setAvailableModels('')
     setBaseUrl('')
     setClaudeCompatibleBaseUrl('')
     setOpenAiCompatibleBaseUrl('')
@@ -99,8 +96,6 @@ export default function AddProviderForm({
     setBaseUrl(preset.base_url)
     setClaudeCompatibleBaseUrl(preset.claude_compatible_base_url ?? '')
     setOpenAiCompatibleBaseUrl(preset.openai_compatible_base_url ?? '')
-    setDefaultModel(preset.default_model ?? '')
-    setAvailableModels((preset.available_models ?? []).join(', '))
     if (preset.mode === 'embedding') {
       setEmbeddingDimensions(String(preset.embedding_dimensions ?? defaultEmbeddingDimensions(preset.provider_type)))
     }
@@ -143,17 +138,12 @@ export default function AddProviderForm({
 
     setSaving(true)
     try {
-      const models = availableModels
-        ? availableModels.split(',').map(model => model.trim()).filter(Boolean)
-        : defaultModel ? [defaultModel.trim()] : []
       let provider: ModelProviderOut
       if (selectedPreset) {
         const response = await providersApi.createFromPreset({
           preset_id: selectedPreset.id,
           api_key: apiKey.trim() || undefined,
           name: name.trim() || undefined,
-          default_model: defaultModel.trim() || undefined,
-          available_models: models,
           embedding_dimensions: mode === 'embedding' ? parsedDimensions : undefined,
           network_profile_id: networkProfileId,
           is_default: isDefault,
@@ -164,8 +154,6 @@ export default function AddProviderForm({
           name: name.trim() || providerType,
           provider_type: providerType,
           api_key: apiKey.trim() || undefined,
-          default_model: defaultModel.trim() || undefined,
-          available_models: models,
           base_url: baseUrl.trim(),
           deployment,
           network_profile_id: networkProfileId,
@@ -185,7 +173,6 @@ export default function AddProviderForm({
   }
 
   const selectedPreset = presetId === CUSTOM_PRESET_ID ? null : presetById(presetId)
-  const modelCopy = modelFieldCopy(providerType, mode ?? undefined)
   const keyRequired = selectedPreset?.api_key_required ?? apiKeyRequiredForVendor(providerType, vendors)
 
   if (!mode) {
@@ -305,15 +292,7 @@ export default function AddProviderForm({
         </label>
         <Input type="password" value={apiKey} onChange={event => setApiKey(event.target.value)} placeholder="sk-..." className="font-mono text-sm" />
       </div>
-      <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{modelCopy.defaultLabel}</label>
-        <Input value={defaultModel} onChange={event => setDefaultModel(event.target.value)} placeholder={modelCopy.defaultPlaceholder} className="font-mono text-sm" />
-      </div>
-      <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{modelCopy.availableLabel}</label>
-        <Input value={availableModels} onChange={event => setAvailableModels(event.target.value)} placeholder={modelCopy.availablePlaceholder} className="font-mono text-sm" />
-        <p className="text-xs text-muted-foreground">{modelCopy.help}</p>
-      </div>
+      <p className="text-xs text-muted-foreground">{t('workspace_ui.providers.card.models_after_add')}</p>
       {mode === 'embedding' && (
         <div className="space-y-1.5">
           <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Embedding dimensions</label>

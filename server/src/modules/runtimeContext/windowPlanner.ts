@@ -144,15 +144,20 @@ function resolveTypedConflicts(items: ContextItem[]): { items: ContextItem[]; su
   const suppressed = new Set<string>();
   const groups = new Map<string, ContextItem[]>();
   for (const item of items) {
-    if (!item.conflict_key) result.push(item);
-    else groups.set(item.conflict_key, [...(groups.get(item.conflict_key) ?? []), item]);
+    if (!item.conflict_key) {
+      result.push(item);
+      continue;
+    }
+    const group = groups.get(item.conflict_key);
+    if (group) group.push(item);
+    else groups.set(item.conflict_key, [item]);
   }
   for (const group of groups.values()) {
     if (group.length === 1) {
       result.push(group[0]!);
       continue;
     }
-    const ordered = [...group].sort(compareAuthority);
+    const ordered = group.sort(compareAuthority);
     const mandatory = ordered.filter((item) => item.selection !== "ranked");
     if (mandatory.length > 1) {
       throw new RuntimeContextPlanningError(

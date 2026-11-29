@@ -5,6 +5,7 @@ import { fetchGuarded, type OutboundGuard } from "./outboundUrlSafety.js";
 
 export interface SourceFetchResult {
   status: number;
+  finalUrl?: string;
   ok: boolean;
   notModified: boolean;
   headers: Headers;
@@ -32,7 +33,7 @@ export interface SourceFetchOptions {
    * guard; a test supplies one pinned at its own fixture server.
    */
   guard?: OutboundGuard;
-  beforeSend?: () => Promise<void>;
+  beforeSend?: (url: URL, signal: AbortSignal) => Promise<void>;
 }
 
 export async function fetchSource(url: string, options: SourceFetchOptions): Promise<SourceFetchResult> {
@@ -55,6 +56,7 @@ export async function fetchSource(url: string, options: SourceFetchOptions): Pro
   if (result.status === 304 || !result.ok) {
     return {
       status: result.status,
+      finalUrl: result.url,
       ok: result.ok,
       notModified: result.status === 304,
       headers: result.headers,
@@ -72,6 +74,7 @@ export async function fetchSource(url: string, options: SourceFetchOptions): Pro
   const isText = !isPdf && isTextContent(contentType, result.url);
   return {
     status: result.status,
+    finalUrl: result.url,
     ok: result.ok,
     notModified: false,
     headers: result.headers,

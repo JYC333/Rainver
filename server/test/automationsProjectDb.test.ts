@@ -686,6 +686,21 @@ describeWithPostgres("Automation × Project binding (real Postgres)", () => {
       [created.id],
     )).rows[0]!;
     expect(await task()).toEqual({ next_run_at: new Date(written), last_run_at: null });
+    const manual = await createAutomation({
+      spaceId: SPACE,
+      ownerUserId: OWNER,
+      body: {
+        name: "Manual check",
+        agent_id: AGENT,
+        project_id: PROJECT,
+        trigger_type: "manual",
+        config_json: { target_type: "agent_run", prompt: "Check" },
+      },
+    });
+    expect(await repo.list(SPACE, { projectId: PROJECT })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: created.id, next_run_at: written, last_fired_at: null }),
+      expect.objectContaining({ id: manual.id, next_run_at: null, last_fired_at: null }),
+    ]));
 
     // The current slot still advances normally.
     await repo.advanceSchedule((await repo.get(SPACE, created.id))!);

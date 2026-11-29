@@ -65,7 +65,7 @@ export function pluginCorePorts(db: PluginDb, config: ServerConfig, manifest: Pl
       if (invocation.kind !== 'command' || actor.principal.kind === 'agent' && dataClass !== 'non_sensitive' || outsideBinding(input.project_id)) return Promise.reject(hidden());
       return pluginHostWrite(db, host => createPluginArtifact(host, config, manifest, actor, input));
     }}} : {}),
-    ...(declared.has('references.resolve') ? {references: {resolve: (ref: PluginReference) => {
+    ...(declared.has('references.resolve') ? {references: {resolve: (ref: PluginReference & {includeTaskStatus?: boolean}) => {
       // Query-only: the release gate rechecks and audits every resolved reference before the
       // result leaves, for fresh reads; commands have no such recheck on replay and get none.
       if (invocation.kind !== 'query') return Promise.reject(hidden());
@@ -78,10 +78,11 @@ export function pluginCorePorts(db: PluginDb, config: ServerConfig, manifest: Pl
         const {readers, run} = await actorReaders(host, actor);
         if (!await referenceReadable(host, actor, ref, readers, run, invocation.projectId)) return null;
         const definition = {task: 'tasks', artifact: 'artifacts', space_object: 'space_objects'}[ref.type];
-        const row = (await host.query<{title: string | null}>(`SELECT title FROM ${definition} WHERE id=$1 AND space_id=$2`, [ref.id, actor.space_id])).rows[0];
+        const withStatus = ref.type === 'task' && ref.includeTaskStatus === true;
+        const row = (await host.query<{title: string | null; status?: string}>(`SELECT title${withStatus ? ',status' : ''} FROM ${definition} WHERE id=$1 AND space_id=$2`, [ref.id, actor.space_id])).rows[0];
         if (!row) return null;
         invocation.references.push({type: ref.type, id: ref.id});
-        return {type: ref.type, id: ref.id, title: row.title ?? null};
+        return {type: ref.type, id: ref.id, title: row.title ?? null, ...(withStatus ? {status: row.status} : {})};
       });
     }, verify: (ref: PluginReference) => pluginHostWrite(db, async host => {
       // Save-time check for a stored reference: a boolean only, so a command output carries no content.

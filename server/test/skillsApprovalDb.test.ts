@@ -23,7 +23,7 @@ import { insertProposalRow } from "../src/modules/proposals/reviewPackets.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { loadSystemActionRegistry } from "../src/modules/systemActions/registry.js";
 import { SystemActionGateway } from "../src/modules/systemActions/gateway.js";
-import { seedBuiltinSkillPackages, syncBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
+import { BUILTIN_SKILL_PACKAGES, seedBuiltinSkillPackages, syncBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
 import * as builtinPackages from "../src/modules/skills/builtinPackages.js";
 import { runBuiltInSeeds } from "../src/db/seeds.js";
 import { builtinSkillFixture } from "./support/builtinSkillFixture.js";
@@ -265,10 +265,14 @@ describe("builtin Skill packages (real Postgres)", () => {
     expect((await db.pool.query("SELECT id FROM proposals")).rows).toEqual([]);
   });
 
-  it("ships no product content and creates no implicit bindings or reviews", async () => {
+  it("seeds the shipped Role system Skill as reviewed Built-in content with no implicit bindings or reviews", async () => {
     if (!db.available) return;
     await syncBuiltinSkillPackages(db.pool);
-    expect((await db.pool.query("SELECT id FROM skill_packages")).rows).toEqual([]);
+    const spaces = (await db.pool.query("SELECT count(*)::int AS n FROM spaces")).rows[0]!.n;
+    const seeded = (await db.pool.query(`SELECT sp.status, sp.version, ss.source_type FROM skill_packages sp
+      JOIN skill_sources ss ON ss.id=sp.source_id ORDER BY sp.space_id`)).rows;
+    expect(seeded).toHaveLength(spaces * BUILTIN_SKILL_PACKAGES.length);
+    expect(seeded.every(row => row.status === "reviewed" && row.source_type === "builtin")).toBe(true);
     expect((await db.pool.query("SELECT id FROM skill_bindings")).rows).toEqual([]);
     expect((await db.pool.query("SELECT id FROM proposals")).rows).toEqual([]);
   });
@@ -321,6 +325,64 @@ describe("builtin Skill packages (real Postgres)", () => {
     expect((await repo.listSkillPackages(identity, { limit: 20, offset: 0 })).items).toHaveLength(1);
     expect(await repo.getSkillPackage(identity, before[0]!.id)).toMatchObject({ source: { source_type: "builtin" }, pending_proposal: null });
     expect((await db.pool.query("SELECT id FROM proposals")).rows).toEqual([]);
+  });
+
+  it("keeps every retained release of a Role-internal Skill out of binding, selection and selected delivery; ordinary builtin and user Skills stay selectable", async () => {
+    if (!db.available) return;
+    const roleSkill = BUILTIN_SKILL_PACKAGES.find(pkg => pkg.agent_roles?.length)!;
+    // An earlier release of the same Role key that a later release kept in place.
+    const retained = { ...builtinSkillFixture("0.9.0"), key: roleSkill.key };
+    const ordinary = builtinSkillFixture();
+    await syncBuiltinSkillPackages(db.pool, [roleSkill, retained, ordinary]);
+    const id = (pkg: typeof ordinary) => builtinPackages.builtinSkillPackageId(SPACE, pkg);
+    const { pkg: user, reference: userReference } = await reviewedSkill();
+    const identity = { spaceId: SPACE, userId: USER };
+    const repo = new PgSkillsRepository(db.pool);
+    const reference = async (pkg: typeof ordinary) => ({ kind: "skill" as const, skill_package_id: id(pkg),
+      package_hash: (await loadSkillPackageContent(db.pool, SPACE, id(pkg))).package_hash, display_name: pkg.key });
+
+    // Binding approval: refused to file, and refused at apply for a proposal filed beforehand.
+    for (const pkg of [roleSkill, retained]) {
+      await expect(repo.createSkillBindingProposal(identity, id(pkg), { scope_type: "space", enabled: true }))
+        .rejects.toMatchObject({ statusCode: 422, responseBody: { code: "role_internal_skill" } });
+    }
+    await expect(repo.createSkillBindingProposal(identity, id(roleSkill), { scope_type: "space", enabled: false })).resolves.toBeTruthy();
+    const early = await insertProposalRow(db.pool, { spaceId: SPACE, proposalType: "runtime_skill_binding_update", title: "Early", rationale: "filed earlier",
+      createdByUserId: USER, visibility: "space_shared", payload: { operation: "skill_package_binding_update", skill_package_id: id(retained),
+        package_hash: (await reference(retained)).package_hash, scope_type: "space", scope_id: null, enabled: true } });
+    await expect(applyBindingProposal(early.id)).rejects.toMatchObject({ statusCode: 422 });
+    await applyBindingProposal((await repo.createSkillBindingProposal(identity, id(ordinary), { scope_type: "space", enabled: true })).id);
+
+    // Bindings that already exist (made before the package became Role-internal) are never effective.
+    await insertBinding(id(roleSkill), { user_id: USER });
+    await insertBinding(id(retained), { user_id: USER });
+    await insertBinding(user.id, { user_id: USER });
+    const scope = { space_id: SPACE, project_id: null, agent_id: null, user_id: USER };
+    expect((await resolveSkillBindings(db.pool, scope)).map(binding => binding.skill_package_id).sort()).toEqual([id(ordinary), user.id].sort());
+    expect((await repo.listAvailableSkills(identity, {})).map(item => item.skill_package_id).sort()).toEqual([id(ordinary), user.id].sort());
+
+    // An explicit message selection is refused at admission and when a stored one is read for delivery.
+    for (const pkg of [roleSkill, retained]) {
+      await expect(assertSelectedSkillBindings(db.pool, scope, [await reference(pkg)]))
+        .rejects.toMatchObject({ statusCode: 422, responseBody: { code: "role_internal_skill" } });
+    }
+    await expect(assertSelectedSkillBindings(db.pool, scope, [await reference(ordinary), userReference])).resolves.toBeUndefined();
+    const sessionId = randomUUID(), messageId = randomUUID();
+    await db.pool.query("INSERT INTO sessions (id,space_id,user_id,status,created_at,updated_at) VALUES ($1,$2,$3,'active',now(),now())", [sessionId, SPACE, USER]);
+    await db.pool.query("INSERT INTO messages (id,space_id,session_id,user_id,role,content,path_depth,branch_path,created_at) VALUES ($1,$2,$3,$4,'user','',0,'/',now())", [messageId, SPACE, sessionId, USER]);
+    const part = async (position: number, pkg: { skill_package_id: string; package_hash: string }) => db.pool.query(`INSERT INTO message_input_parts
+      (id,space_id,session_id,message_id,position,kind,skill_package_id,display_name,media_type,byte_size,sha256)
+      VALUES ($1,$2,$3,$4,$5,'skill',$6,'stored','application/vnd.rainver.skill',0,$7)`, [randomUUID(), SPACE, sessionId, messageId, position, pkg.skill_package_id, pkg.package_hash]);
+    const load = () => loadSelectedSkills(db.pool, { space_id: SPACE, project_id: null, agent_id: null, user_id: USER, session_id: sessionId, message_id: messageId });
+    await part(0, await reference(ordinary));
+    expect((await load()).map(skill => skill.content.skill_package_id)).toEqual([id(ordinary)]);
+    await part(1, await reference(retained));
+    await expect(load()).rejects.toMatchObject({ statusCode: 422 });
+
+    // The library marks it, so no enable control is offered.
+    for (const pkg of [roleSkill, retained]) expect(await repo.getSkillPackage(identity, id(pkg))).toMatchObject({ role_internal: true });
+    expect(await repo.getSkillPackage(identity, id(ordinary))).toMatchObject({ role_internal: false });
+    expect(await repo.getSkillPackage(identity, user.id)).toMatchObject({ role_internal: false });
   });
 });
 

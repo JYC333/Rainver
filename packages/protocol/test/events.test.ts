@@ -6,7 +6,7 @@ import {
   RunEventAppendedEventSchema,
   AnyEventSchema,
   EventType,
-} from "../src/events";
+} from "../src/index";
 
 const base = {
   event_id: "e1",

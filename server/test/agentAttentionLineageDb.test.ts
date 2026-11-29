@@ -4,10 +4,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { AgentAttentionQuerySchema, AgentAttentionPageSchema } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
-import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
+import { seedMainlineRoomsForAllProjects, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
+import { readAttentionSnapshot } from "../src/modules/agentAttention/snapshot.js";
 import { boundWork } from "../src/modules/agentAttention/readModel.js";
 import { changeReadState, findWork, loadWorks, recordViews } from "../src/modules/agentAttention/readStateService.js";
 const db = useTestDatabase(import.meta.url);
@@ -52,7 +53,8 @@ async function delegation(parent: string, child: string) {
     groupId = await group(parent);
   await db.pool.query(`INSERT INTO run_delegations(id,space_id,group_id,parent_run_id,child_run_id,
     requesting_agent_id,target_agent_id,status,instruction,created_at,updated_at)
-    SELECT $1,$2,$3,p.id,c.id,p.agent_id,c.agent_id,'running','Work',now(),now()
+    SELECT $1,$2,$3,p.id,c.id,p.agent_id,c.agent_id,
+      CASE WHEN c.status IN ('succeeded','failed','cancelled') THEN c.status ELSE 'running' END,'Work',now(),now()
     FROM runs p,runs c WHERE p.id=$4 AND c.id=$5`, [id, space, groupId, parent, child]);
   await db.pool.query(`UPDATE runs SET parent_run_id=$2,delegation_id=$3 WHERE id=$1`, [child, parent, id]);
   return groupId;
@@ -291,12 +293,14 @@ describe("persisted work mapping and source deduplication", () => {
 describe("delegated children in their parent's conversation", () => {
   async function reply(id: string, sessionId: string, metadata = "{}") {
     const message = randomUUID();
-    await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,sender_agent_id,content,metadata_json,run_id,path_depth,branch_path,created_at)
-      SELECT $1,$2,$3,'assistant',agent_id,'Reply',$5::jsonb,id,1,'/',now() FROM runs WHERE id=$4`, [message, space, sessionId, id, metadata]);
+    await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,sender_agent_id,content,metadata_json,run_id,parent_message_id,path_depth,branch_path,created_at)
+      SELECT $1,$2,$3,'assistant',r.agent_id,'Reply',$5::jsonb,r.id,head.id,COALESCE(head.path_depth,0)+1,COALESCE(head.branch_path,'/'),now()
+      FROM runs r JOIN sessions s ON s.id=$3 AND s.space_id=r.space_id
+      LEFT JOIN messages head ON head.id=s.head_message_id WHERE r.id=$4`, [message, space, sessionId, id, metadata]);
     await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`, [sessionId, message]);
     return message;
   }
-  it("reading or answering the parent's reply leaves a delegated child's own earlier result unread", async () => {
+  it("counts only the parent's reply as unread and leaves delegated execution history visible", async () => {
     const parent = await run(),
       child = await run();
     await delegation(parent, child);
@@ -305,12 +309,118 @@ describe("delegated children in their parent's conversation", () => {
     const message = await reply(parent, sessionId);
     const unread = async () => (await page()).items[0]!.read_states.filter(state => state.unread).map(state => state.subject.kind);
     expect((await page()).items[0]!.identity).toEqual({ kind: "session", source_id: sessionId });
-    expect((await unread()).sort()).toEqual(["message", "run_result"]);
+    expect(await unread()).toEqual(["message"]);
+    expect((await page()).items[0]!.runs.some(run => run.run_id === child)).toBe(true);
     await recordViews(db.pool, user, { space_id: space, session_id: sessionId, message_ids: [message] });
-    expect(await unread()).toEqual(["run_result"]);
+    expect(await unread()).toEqual([]);
     await db.pool.query(`INSERT INTO messages(id,space_id,session_id,user_id,role,content,metadata_json,path_depth,branch_path,created_at)
       VALUES($1,$2,$3,$4,'user','Thanks','{}',2,'/',now()+interval '1 minute')`, [randomUUID(), space, sessionId, user]);
-    expect(await unread()).toEqual(["run_result"]);
+    expect(await unread()).toEqual([]);
+  });
+  it.each([false, true])("keeps an intermediate completion quiet (Task=%s)", async taskOwned => {
+    const parent = await run(taskOwned ? "succeeded" : "waiting_for_dependency");
+    const child = await run();
+    await delegation(parent, child);
+    const sessionId = await session([parent, child]);
+    await reply(child, sessionId);
+    if (taskOwned) {
+      const task = randomUUID();
+      await db.pool.query(`INSERT INTO tasks(id,space_id,project_id,title,status,created_by_user_id,owner_user_id,created_at,updated_at)
+        VALUES($1,$2,$3,'Review work','in_progress',$4,$4,now(),now())`, [task, space, project, user]);
+      await db.pool.query(`INSERT INTO task_runs(id,space_id,task_id,run_id,role,created_at)
+        VALUES($1,$2,$3,$4,'primary',now())`, [randomUUID(), space, task, child]);
+    }
+    const item = (await page()).items.find(item => item.runs.some(run => run.run_id === child))!;
+    if (!taskOwned) expect(item.unread).toBe(false);
+    expect(item.read_states.some(state => state.subject.kind === 'message')).toBe(false);
+    if (!taskOwned) {
+      const snapshot = await readAttentionSnapshot(db.pool, user);
+      expect(snapshot.unread_count).toBe(0);
+      expect(snapshot.signals.size).toBe(0);
+    }
+  });
+  it.each([false, true])("announces only the parent completion (child reply=%s)", async childReply => {
+    const parent = await run("waiting_for_dependency");
+    const child = await run("failed");
+    await delegation(parent, child);
+    const sessionId = await session([parent, child]);
+    await db.pool.query("UPDATE run_attempts SET ended_at=now() WHERE run_id=$1", [child]);
+    if (childReply) await reply(child, sessionId);
+
+    const pending = await readAttentionSnapshot(db.pool, user);
+    expect([...pending.signals.values()].map(value => value.notice.kind)).toEqual([]);
+
+    await db.pool.query("UPDATE runs SET status='succeeded', ended_at=now() WHERE id=$1", [parent]);
+    await reply(parent, sessionId);
+    const finished = await readAttentionSnapshot(db.pool, user);
+    expect([...finished.signals.values()].map(value => value.notice.kind)).toEqual(["finished"]);
+  });
+  it("waits for both the owning turn and the durable delegation result before announcing completion", async () => {
+    const parent = await run();
+    const child = await run();
+    const groupId = await delegation(parent, child);
+    const sessionId = await session([parent, child]);
+    await db.pool.query(`UPDATE run_delegations SET status='running' WHERE group_id=$1`, [groupId]);
+    await db.pool.query(`UPDATE runs SET model_override_json='{"chat_turn":{"schema_version":"chat_turn.v1"}}' WHERE id=$1`, [parent]);
+    const parentReply = await reply(parent, sessionId);
+
+    const assertQuiet = async () => {
+      const snapshot = await readAttentionSnapshot(db.pool, user);
+      expect(snapshot.unread_count).toBe(0);
+      expect(snapshot.signals.size).toBe(0);
+    };
+    await assertQuiet();
+    await db.pool.query(`UPDATE run_delegations SET status='succeeded', completed_at=now() WHERE group_id=$1`, [groupId]);
+    await assertQuiet();
+    await db.pool.query(`INSERT INTO run_events (id,space_id,run_id,event_index,event_type,status,created_at)
+      VALUES($1,$2,$3,1,'chat_completed','succeeded',now())`, [randomUUID(), space, parent]);
+    const finished = await readAttentionSnapshot(db.pool, user);
+    expect(finished.unread_count).toBe(1);
+    expect([...finished.signals.values()].map(value => value.notice.kind)).toEqual(["finished"]);
+    expect((await page()).items[0]!.read_states.map(state => state.subject)).toEqual([
+      expect.objectContaining({ kind: "message", message_id: parentReply }),
+    ]);
+  });
+  it("announces the final Room continuation instead of the owner's interim reply", async () => {
+    await seedMainlineRoomsForAllProjects(db.pool);
+    const room = (await db.pool.query<{ id: string }>(`SELECT id FROM rooms WHERE space_id=$1 AND project_id=$2`, [space, project])).rows[0]!.id;
+    const parent = await run();
+    const child = await run();
+    const parentGroup = await delegation(parent, child);
+    const continuation = await run("queued");
+    const continuationGroup = await group(continuation);
+    const sessionId = await session([parent, child, continuation]);
+    await db.pool.query(`UPDATE sessions SET user_id=NULL,project_id=$2,room_id=$3 WHERE id=$1`, [sessionId, project, room]);
+    await db.pool.query(`UPDATE runs SET run_group_id=CASE WHEN id=$1 THEN $2 ELSE $3 END WHERE id=ANY($4::varchar[])`,
+      [continuation, continuationGroup, parentGroup, [parent, child, continuation]]);
+    const humanMessage = randomUUID();
+    await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,user_id,content,path_depth,branch_path,created_at)
+      VALUES($1,$2,$3,'user',$4,'Review the change',1,'/',now())`, [humanMessage, space, sessionId, user]);
+    await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`, [sessionId, humanMessage]);
+    const interim = await reply(parent, sessionId);
+    const trigger = randomUUID();
+    await db.pool.query(`INSERT INTO messages(id,space_id,session_id,role,user_id,content,metadata_json,parent_message_id,path_depth,branch_path,created_at)
+      VALUES($1,$2,$3,'user',$4,'Internal handoff','{"room_display":"internal","continuation_event_kind":"agent_delegation_result"}',$5,3,'/',now())`,
+      [trigger, space, sessionId, user, interim]);
+    await db.pool.query(`UPDATE sessions SET head_message_id=$2 WHERE id=$1`, [sessionId, trigger]);
+    await db.pool.query(`UPDATE agent_run_groups SET room_id=$2,session_id=$3,project_id=$4,
+      trigger_message_id=CASE WHEN id=$5 THEN $6 ELSE $7 END WHERE id=ANY($1::varchar[])`,
+      [[parentGroup, continuationGroup], room, sessionId, project, parentGroup, humanMessage, trigger]);
+    await db.pool.query(`UPDATE agent_run_groups SET budget_json=jsonb_build_object('container_group_id',$2::text),
+      created_at=(SELECT created_at+interval '1 second' FROM agent_run_groups WHERE id=$2) WHERE id=$1`,
+      [continuationGroup, parentGroup]);
+
+    const pending = await readAttentionSnapshot(db.pool, user);
+    expect(pending.unread_count).toBe(0);
+    expect(pending.signals.size).toBe(0);
+    await db.pool.query(`UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1`, [continuation]);
+    const finalReply = await reply(continuation, sessionId);
+    const finished = await readAttentionSnapshot(db.pool, user);
+    expect(finished.unread_count).toBe(1);
+    expect([...finished.signals.values()].map(value => value.notice.kind)).toEqual(["finished"]);
+    expect((await page()).items[0]!.read_states.map(state => state.subject)).toEqual([
+      expect.objectContaining({ kind: "message", message_id: finalReply }),
+    ]);
   });
   it("a delegated child's own question creates no personal reason", async () => {
     const parent = await run("running"),
@@ -319,7 +429,7 @@ describe("delegated children in their parent's conversation", () => {
     const sessionId = await session([parent, child]);
     await reply(child, sessionId, '{"awaiting_answer":true}');
     const item = (await page()).items[0]!;
-    expect(item.read_states.map(state => state.subject.kind)).toContain("message");
+    expect(item.read_states.map(state => state.subject.kind)).not.toContain("message");
     expect(item.reasons.some(reason => reason.kind === "awaiting_answer")).toBe(false);
     expect(item.group).not.toBe("needs_you");
   });

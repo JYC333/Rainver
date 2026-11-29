@@ -72,14 +72,17 @@ async function frozenIntegration(strategy:'fast_forward'|'merge',targetMoves:'cl
  return {base,chain,tip,mergeId,changeSetId:w.changeSetId,plan};
 }
 
-/** A Host whose integration answers come from the daemon's own code over the temporary repository. */
+/** A Host whose integration and cleanup run the daemon's code over the temporary repository. */
 async function realHost(){
  const {HostConnectionRegistry}=await import('../src/modules/hosts/connectionRegistry.js');
  // Not a literal: the daemon's sources type-check in their own package, outside the server's rootDir.
  const daemonIntegration=fileURLToPath(new URL('../../packages/host-daemon/src/workspaceIntegration.ts',import.meta.url));
+ const daemonWorkspace=fileURLToPath(new URL('../../packages/host-daemon/src/executionWorkspace.ts',import.meta.url));
  const {executeWorkspaceIntegration}=await import(daemonIntegration) as {executeWorkspaceIntegration:(repo:string,frame:unknown)=>Promise<unknown>};
+ const {executeWorkspaceCommand}=await import(daemonWorkspace) as {executeWorkspaceCommand:(repo:string,frame:unknown)=>Promise<unknown>};
  const hosts=new HostConnectionRegistry(),actions:string[]=[];
  hosts.requestTaskBranch=(async(_host:string,type:string,frame:any)=>{
+  if(type==='execution_workspace_command')return executeWorkspaceCommand(repo,{...frame,type,request_id:randomUUID()});
   if(type!=='workspace_integration')throw new Error(`unexpected Host request ${type}`);
   actions.push(frame.action);
   return executeWorkspaceIntegration(repo,frame);
@@ -100,7 +103,7 @@ async function advance(mergeId:string,hosts:unknown){
 const row=async(id:string)=>(await db.pool.query('SELECT * FROM task_merges WHERE id=$1',[id])).rows[0];
 
 describe('a person retries a frozen chain integration without an Agent',()=>{
- it('publishes a merge plan as an ordinary merge commit of the recorded chain, not a squash',async ctx=>{
+ it('publishes the recorded chain as a merge and cleans its distinct verified candidate',async ctx=>{
   if(!db.available)ctx.skip();
   const {chain,tip,mergeId,changeSetId,plan}=await frozenIntegration('merge','clean');
   const movedTarget=git('rev-parse','master');
@@ -118,8 +121,23 @@ describe('a person retries a frozen chain integration without an Agent',()=>{
   // Every chain commit is target history, with its own identity.
   for(const c of chain)expect(execFileSync('git',['merge-base','--is-ancestor',c,'master'],{cwd:repo}).length).toBe(0);
   expect(git('show','master:a.txt')).toBe('a chain');expect(git('show','master:m.txt')).toBe('m');
-  expect(await row(mergeId)).toMatchObject({status:'merged',merged_commit:published});
+  const merged=await row(mergeId);
+  expect(merged).toMatchObject({status:'merged',merged_commit:published});
   expect((await db.pool.query('SELECT state FROM workspace_change_sets WHERE id=$1',[changeSetId])).rows[0].state).toBe('integrated');
+
+  const candidateRef=`refs/heads/rainver/workspace-${merged.workspace_id}-g${merged.generation}-integration-${merged.attempt_id}`;
+  expect(merged.task_commit).not.toBe(published);
+  expect(git('rev-parse',candidateRef)).toBe(merged.task_commit);
+  expect(git('rev-parse',`${candidateRef}^{tree}`)).toBe(git('rev-parse',`${published}^{tree}`));
+  expect(git('worktree','list','--porcelain')).toContain(`branch ${candidateRef}`);
+  const {payload_json:payload,user_id:user}=(await db.pool.query<{payload_json:{operation_id:string};user_id:string}>(`
+   SELECT payload_json,user_id FROM jobs WHERE job_type='execution_workspace_cleanup'
+   AND payload_json->>'workspace_id'=$1 AND payload_json->>'resource_key'=$2`,[merged.workspace_id,merged.attempt_id])).rows[0]!;
+  const {advanceWorkspaceCleanup}=await import('../src/modules/hosts/workspaceCleanup.js');
+  expect(await advanceWorkspaceCleanup(db.pool,merged.workspace_id,merged.attempt_id,payload.operation_id,user,hosts)).toMatchObject({cleanup_state:'cleaned'});
+  expect(git('for-each-ref','--format=%(refname)',candidateRef)).toBe('');
+  expect(git('worktree','list','--porcelain')).not.toContain(`branch ${candidateRef}`);
+  expect(git('rev-parse','master')).toBe(published);
  });
 
  it('squashes a refused chain into its target only when explicitly asked; a recorded chain stays a chain',async ctx=>{

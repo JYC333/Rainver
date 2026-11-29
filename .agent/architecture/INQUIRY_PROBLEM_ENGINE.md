@@ -6,6 +6,14 @@ workspace are implemented; [upgrade/recovery](PROBLEM_ENGINE_UPGRADE.md) has an
 isolated real-PG procedure. [Cross-domain acceptance](PROBLEM_ENGINE_ACCEPTANCE.md)
 records evidence and limits separately. The P1 contract is a design archive.
 
+
+The Inquiry workspace refreshes its active projection quietly. A pending poll
+can be retried after three intervals and is canceled after six intervals or
+when polling stops. An earlier result cannot replace an already displayed
+newer result. Explicit refreshes invalidate earlier reads, and switching
+workspace or session invalidates in-flight results. A failed quiet read leaves the current projection in place;
+a refused read clears it as soon as either request returns the refusal.
+
 ## Authority and storage
 
 Inquiry Thread remains the root; no new problem aggregate, scheduler or Round

@@ -9,6 +9,22 @@ import { runCustomSourcePipeline } from "../src/modules/sources/customSources/cu
 import type { SourceExecutionSettings } from "../src/modules/sources/sourceExecutionPolicy.js";
 import { publicAddressGuard } from "./support/outboundGuard.js";
 
+import { buildSinglePageItem } from "../src/modules/sources/customSources/customSourceHtmlExtract.js";
+
+it("keeps HTML title and excerpt fields well-formed at their length limits", () => {
+  const title = "t".repeat(511);
+  const evidence = "e".repeat(999);
+  const body = evidence + "😀" + "x".repeat(2998);
+  const item = buildSinglePageItem({
+    html: `<title>${title}😀</title><body>${body}😀</body>`,
+    endpointUrl: "https://sources.example",
+    fallbackTitle: "Fallback",
+  });
+  expect(item.title).toBe(title);
+  expect(item.excerpt).toBe(body);
+  expect(item.evidence[0]?.content_excerpt).toBe(evidence);
+});
+
 const ORIGIN = "https://sources.example";
 
 const policyEnvelope = (overrides: Parameters<typeof customSourcePolicyEnvelope>[0] = {}) =>

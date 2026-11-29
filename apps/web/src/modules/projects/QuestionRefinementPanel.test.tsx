@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { QuestionRefinementPanel } from './QuestionRefinementPanel'
 import { inquiryApi, projectResearchApi } from '../../api/client'
@@ -119,14 +119,16 @@ describe('QuestionRefinementPanel', () => {
     expect(projectResearchApi.saveInitialIntakeDraft).not.toHaveBeenCalled()
   })
 
+  afterEach(() => { vi.useRealTimers() })
+
   it('shows durable repair progress while the assessment request is still running', async () => {
-    const user = userEvent.setup({ delay: null })
+    vi.useFakeTimers()
     let finishRefinement!: (value: ProjectResearchQuestionRefinementResponse) => void
     vi.spyOn(projectResearchApi, 'refineQuestion').mockImplementation(() => new Promise(resolve => {
       finishRefinement = resolve
     }))
     const pending = result().assessment_session
-    vi.mocked(projectResearchApi.questionAssessment).mockResolvedValue({
+    const progress = {
       ...pending,
       messages: [{
         id: 'pending-user',
@@ -143,7 +145,11 @@ describe('QuestionRefinementPanel', () => {
         created_by_user_id: 'user-1',
         created_at: '2026-08-01T12:00:00.000Z',
       }],
-    })
+    } satisfies typeof pending
+    let finishPoll!: (value: typeof progress) => void
+    vi.mocked(projectResearchApi.questionAssessment)
+      .mockImplementationOnce(() => new Promise(resolve => { finishPoll = resolve }))
+      .mockResolvedValue(progress)
     render(
       <QuestionRefinementPanel
         projectId="project-1"
@@ -166,17 +172,26 @@ describe('QuestionRefinementPanel', () => {
       scrollTo: { configurable: true, value: scrollTo },
     })
 
-    await user.click(screen.getByRole('button', { name: 'Start assessment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start assessment' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(projectResearchApi.questionAssessment).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      finishPoll({ ...progress, messages: [...progress.messages, {
+        ...progress.messages[0], id: 'newer-user', turn_index: 2,
+        content: 'A different assessment request.', processing_events: [],
+      }] })
+    })
+    expect(screen.queryByText('Sending a separate structured request to split the long items.')).not.toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
 
-    expect(await screen.findByText('Sending a separate structured request to split the long items.', {}, { timeout: 2_000 })).toBeInTheDocument()
+    expect(screen.getByText('Sending a separate structured request to split the long items.')).toBeInTheDocument()
     expect(screen.getByText('System process · running')).toBeInTheDocument()
 
     scrollTo.mockClear()
     conversation.scrollTop = 100
     fireEvent.scroll(conversation)
-    await act(async () => {
-      await new Promise(resolve => window.setTimeout(resolve, 650))
-    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(projectResearchApi.questionAssessment).toHaveBeenCalledTimes(3)
     expect(scrollTo).not.toHaveBeenCalled()
 
     const completed = result({ reply: 'I split the overlong item into 2 concise sub-questions.' })
@@ -220,8 +235,14 @@ describe('QuestionRefinementPanel', () => {
         created_at: '2026-08-01T12:00:03.000Z',
       },
     ]
+    vi.mocked(projectResearchApi.questionAssessment).mockImplementationOnce(() => new Promise(() => {}))
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(projectResearchApi.questionAssessment).toHaveBeenCalledTimes(4)
+    const signal = vi.mocked(projectResearchApi.questionAssessment).mock.lastCall?.[2]
+    expect(signal?.aborted).toBe(false)
     await act(async () => finishRefinement(completed))
-    await waitFor(() => expect(screen.queryByText('Updating the assessment…')).not.toBeInTheDocument())
+    expect(signal?.aborted).toBe(true)
+    expect(screen.queryByText('Updating the assessment…')).not.toBeInTheDocument()
     expect(screen.queryByText('System process · running')).not.toBeInTheDocument()
     expect(screen.getByText('System process · completed')).toBeInTheDocument()
     expect(screen.getByText('I split the overlong item into 2 concise sub-questions.')).toBeInTheDocument()

@@ -91,6 +91,7 @@ const BASELINE_TRANSPORT_EXEMPTIONS: ReadonlyArray<{ method: string; path: strin
   { method: "POST", path: "/api/v1/auth/sessions/:sessionId/revoke", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/sessions/revoke-others", reason: "Existing authentication/session protocol owned by auth" },
   { method: "POST", path: "/api/v1/auth/sign-in/email", reason: "Existing authentication/session protocol owned by auth" },
+  { method: "POST", path: "/api/v1/conversation-inputs/voice", reason: "Authenticated multipart transcription with transient audio and response; no durable command result" },
   { method: "POST", path: "/api/v1/conversation-inputs/media", reason: "Existing binary/multipart transport; owning authorization remains required" },
   { method: "DELETE", path: "/api/v1/conversation-inputs/media/:mediaId", reason: "Owner-only disposal of pending, unclaimed binary upload staging; claimed message media cannot be deleted here" },
   { method: "POST", path: "/internal/deployment/heartbeat", reason: "Existing authenticated internal service transport; exact path only" },

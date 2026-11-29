@@ -227,3 +227,40 @@ describe("one Room Run across every read entry (real Postgres)", () => {
     }
   });
 });
+
+it("projects shared provider summaries per Run and respects Space grant changes", async () => {
+  const provider = randomUUID();
+  const grant = randomUUID();
+  const otherRun = randomUUID();
+  await db.pool.query(
+    `INSERT INTO model_providers (id, space_id, owner_user_id, name, provider_type, default_model,
+       enabled, capabilities_json, config_json, created_at, updated_at)
+     VALUES ($1,$2,$3,'List fixture','openai','fixture-model',true,'{}','{}',now(),now())`,
+    [provider, SPACE, OWNER],
+  );
+  try {
+    await db.pool.query(
+      `INSERT INTO model_provider_space_grants
+         (id, provider_id, space_id, owner_user_id, granted_by_user_id, enabled, is_default, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$4,true,false,now(),now())`,
+      [grant, provider, SPACE, OWNER],
+    );
+    await seedRun(db.pool, { id: otherRun, space: SPACE, owner: OWNER, agent: AGENT, version: VERSION, existingAgent: true });
+    await db.pool.query("UPDATE runs SET model_provider_id = $1 WHERE id = ANY($2::varchar[])", [provider, [RUN, otherRun]]);
+
+    const summaries = async () => {
+      const response = await read("/api/v1/runs?limit=200", SPACE, OWNER);
+      expect(response.statusCode).toBe(200);
+      return response.json().filter((run: { id: string }) => run.id === RUN || run.id === otherRun)
+        .map((run: { resolved_model: { provider_name: string | null } }) => run.resolved_model.provider_name);
+    };
+    expect(await summaries()).toEqual(["List fixture", "List fixture"]);
+    await db.pool.query("UPDATE model_provider_space_grants SET enabled = false WHERE id = $1", [grant]);
+    expect(await summaries()).toEqual([null, null]);
+  } finally {
+    await db.pool.query("UPDATE runs SET model_provider_id = NULL WHERE id = $1", [RUN]);
+    await db.pool.query("DELETE FROM runs WHERE id = $1", [otherRun]);
+    await db.pool.query("DELETE FROM model_provider_space_grants WHERE id = $1", [grant]);
+    await db.pool.query("DELETE FROM model_providers WHERE id = $1", [provider]);
+  }
+});

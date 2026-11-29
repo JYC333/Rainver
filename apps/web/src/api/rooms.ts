@@ -1,3 +1,4 @@
+import { sessionEpoch } from '../lib/sessionResidue'
 import { invalidateConversationPages } from '../lib/conversationPageCache'
 import type {
   ContinueRoomAfterProposalRequest,
@@ -73,15 +74,6 @@ export interface RoomLiveInputSent {
 }
 
 export const roomsApi = {
-  /** The viewer's own task collaboration in one conversation (`modules/rooms.md`). */
-  collaboration: async (roomId: string, sessionId: string, options: RequestOptions = {}): Promise<OperationOutput<'room.collaboration.get'>> => {
-    const result = await queryOperation('room.collaboration.get', { room_id: roomId, session_id: sessionId }, options)
-    if (!('status' in result) || result.status !== 'succeeded') throw new Error('Query did not complete')
-    return result.data
-  },
-  /** Pause, resume or stop the collaboration's task group through the existing group status command. */
-  setCollaborationStatus: (groupId: string, status: 'active' | 'paused' | 'cancelled', key: string = crypto.randomUUID(), options: RequestOptions = {}) =>
-    commandReceipt('agent_group.status.set', { group_id: groupId, status }, key, options),
   list: (params: { project_id?: string; limit?: number; offset?: number } = {}, options: RequestOptions = {}) => {
     const q: Record<string, string> = {}
     if (params.project_id) q.project_id = params.project_id
@@ -207,9 +199,12 @@ export const roomsApi = {
   sendMessage: async (
     roomId: string,
     sessionId: string,
-    body: Omit<SendRoomMessageRequest, 'input_parts' | 'queue'> & { input_parts?: ConversationInputPart[]; queue?: boolean }, options: RequestOptions = {},
+    body: Omit<SendRoomMessageRequest, 'input_parts' | 'queue'> & { input_parts?: ConversationInputPart[]; queue?: boolean }, options: RequestOptions & { onAccepted?: () => void } = {},
   ): Promise<{ message: RoomMessage; conversation: RoomConversation; task_group_ids: string[]; run_ids: string[] } | QueuedRoomMessageResponse | { queued: null } | RoomLiveInputSent> => {
-    const receipt = await commandReceipt('room.message.send', { ...body, room_id: roomId, session_id: sessionId }, options.idempotencyKey ?? crypto.randomUUID(), options)
+    if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+    const epoch = sessionEpoch()
+    const { signal, onAccepted, ...commandOptions } = options
+    const receipt = await commandReceipt('room.message.send', { ...body, room_id: roomId, session_id: sessionId }, options.idempotencyKey ?? crypto.randomUUID(), onAccepted ? commandOptions : options)
       .catch(error => {
         // Several active Runs could take it, or the Run the person chose no longer can: nothing was
         // recorded or sent, and the person chooses (`modules/rooms.md`).
@@ -219,6 +214,9 @@ export const roomsApi = {
         }
         throw error
       })
+    if (sessionEpoch() !== epoch) throw new DOMException('Account changed', 'AbortError')
+    onAccepted?.()
+    if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
     try {
       if (receipt.status === 'live_input') {
         // Added to an active Run; the message is canonical in the conversation, its outcome is the Run's to report.

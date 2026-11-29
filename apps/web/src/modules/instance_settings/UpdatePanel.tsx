@@ -7,6 +7,7 @@ import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
 import { errMsg } from '../../lib/utils'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import type {
   DeploymentJob,
   HostRuntimeChange,
@@ -31,10 +32,10 @@ const ACTIVE_POLL_MS = 3000
 
 /**
  * How many more reads to take after a job ends. What the instance is running
- * is only rewritten by the deployer's next heartbeat, so stopping the moment a
- * job goes terminal would leave the panel showing the build it just replaced.
+ * is rewritten by the deployer's heartbeat. Allow for the regular 30-second
+ * retry interval if the immediate post-job heartbeat fails.
  */
-const SETTLE_READS = 6
+const SETTLE_READS = 15
 
 function shortSha(value: string | null | undefined): string | null {
   if (!value) return null
@@ -58,9 +59,10 @@ const TERMINAL = ['succeeded', 'failed', 'cancelled']
 function stageStates(job: DeploymentJob, events: DeploymentJobEvent[]): { stage: DeploymentStage; state: string }[] {
   const stages = job.job_type === 'check_update' ? (['remote_check'] as DeploymentStage[]) : UPDATE_STAGES
   const ended = TERMINAL.includes(job.status)
+  const latestStatus = new Map<DeploymentStage, DeploymentJobEvent['status']>()
+  for (const event of events) latestStatus.set(event.stage, event.status)
   return stages.map(stage => {
-    const last = [...events].reverse().find(event => event.stage === stage)
-    const state = last ? last.status : 'pending'
+    const state = latestStatus.get(stage) ?? 'pending'
     // A stage that only ever reported its start, on a job that has ended, did
     // not keep running: the deployer stopped reporting inside it.
     if (state === 'started' && ended) return { stage, state: stage === job.failure_stage ? 'failed' : 'interrupted' }
@@ -116,18 +118,24 @@ export function UpdatePanel() {
   // The reads race each other: a manual Refresh, the interval, and the read
   // after a button. Only the newest one may write.
   const readSeq = useRef(0)
+  const mounted = useRef(false)
   const wasActive = useRef(false)
   const [settle, setSettle] = useState(0)
 
-  const load = useCallback(async (options: { quiet?: boolean } = {}) => {
+  const load = useCallback(async (options: { quiet?: boolean; signal?: AbortSignal } = {}) => {
+    if (!mounted.current) return
     const seq = ++readSeq.current
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch() && seq === readSeq.current
     // A manual read says so; a poll must not put a spinner over what is drawn.
     if (!options.quiet) setLoading(true)
     try {
-      const next = await deploymentApi.status()
+      const request = options.signal ? { signal: options.signal } : undefined
+      const next = await deploymentApi.status(request)
+      if (options.signal?.aborted || !isCurrent()) return
       const shown = next.active_job ?? next.last_job
-      const nextDetail = shown ? await deploymentApi.job(shown.id) : null
-      if (seq !== readSeq.current) return
+      const nextDetail = shown ? await deploymentApi.job(shown.id, request) : null
+      if (options.signal?.aborted || !isCurrent()) return
       setStatus(next)
       setDetail(nextDetail)
       const nowActive = isActive(next.active_job)
@@ -138,30 +146,40 @@ export function UpdatePanel() {
     } catch (error) {
       // A read failure must not stop the loop: the recreate stage restarts the
       // very server this reads from, so failing reads are expected mid-update.
-      if (!options.quiet) toast.error(errMsg(error))
+      if (isCurrent() && !options.quiet) toast.error(errMsg(error))
     } finally {
-      if (seq === readSeq.current) setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => {
+      mounted.current = false
+      readSeq.current += 1
+    }
+  }, [load])
 
   const active = status?.active_job ?? null
-  const quietRefresh = useCallback(() => load({ quiet: true }), [load])
+  const quietRefresh = useCallback((signal: AbortSignal) => load({ quiet: true, signal }), [load])
   usePeriodicRefresh(quietRefresh, ACTIVE_POLL_MS, isActive(active) || settle > 0)
 
   async function act(run: () => Promise<unknown>, message: string) {
+    const epoch = sessionEpoch()
+    const isCurrent = () => mounted.current && epoch === sessionEpoch()
     setBusy(true)
     try {
       await run()
-      toast.success(message)
+      if (isCurrent()) toast.success(message)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (isCurrent()) toast.error(errMsg(error))
     } finally {
-      setBusy(false)
-      // Refresh either way: a 409 means the panel's idea of the instance is
-      // already out of date.
-      await load({ quiet: true })
+      if (isCurrent()) {
+        setBusy(false)
+        // A 409 means the panel's idea of the instance is already out of date.
+        await load({ quiet: true })
+      }
     }
   }
 

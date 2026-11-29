@@ -7,6 +7,18 @@ import { proposalToOut, type ProposalRow } from "../proposals/repository.js";
 import { HttpError, objectValue, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { canChangeAgent, canConfigureAssistant } from "../agents/agentAccess.js";
 import { loadSkillPackageContent } from "./skillPackageContent.js";
+import { isRoleInternalSkillPackage, roleInternalSkillKeys, roleInternalSkillPackageSql } from "./builtinPackages.js";
+
+/**
+ * A Role-internal Skill (`roleInternalSkillKeys`) is never enabled for a
+ * scope: its Role's Agents receive it as a Role system Skill, and a binding
+ * would make it explicitly selectable. Disabling stays possible.
+ */
+async function refuseRoleInternalBinding(db: Queryable, spaceId: string, packageId: string, binding: SkillBindingRequest): Promise<void> {
+  if (!binding.enabled || !await isRoleInternalSkillPackage(db, spaceId, packageId)) return;
+  const detail = "This Skill belongs to an Agent Role: that Role's Agents use it automatically, and it cannot be enabled for selection";
+  throw new HttpError(422, detail, { detail, code: "role_internal_skill" });
+}
 
 /**
  * Who approves a Skill scope decision. Space-scope Skill writes are a Space
@@ -22,6 +34,7 @@ export async function createSkillBindingProposal(
   db: Queryable, identity: SpaceUserIdentity, packageId: string, binding: SkillBindingRequest,
 ) {
   const pkg = await loadSkillPackageContent(db, identity.spaceId, packageId);
+  await refuseRoleInternalBinding(db, identity.spaceId, packageId, binding);
   const key = `skill-binding:${packageId}:${binding.scope_type}:${binding.scope_id ?? ""}:${binding.enabled}:${identity.userId}`;
   await db.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
   const existing = (await db.query<ProposalRow>(`SELECT * FROM proposals WHERE space_id=$1
@@ -73,6 +86,8 @@ export async function applySkillBindingRequest(
   await lockSkillPackage(context.db, context.proposal.space_id, skillPackageId);
   const pkg = await loadSkillPackageContent(context.db, context.proposal.space_id, skillPackageId);
   if (pkg.package_hash !== packageHash) throw new HttpError(409, "Skill package changed after binding proposal");
+  // A proposal filed before its package became Role-internal is refused too.
+  await refuseRoleInternalBinding(context.db, context.proposal.space_id, skillPackageId, binding);
   const now = new Date().toISOString();
   return (await context.db.query<SkillBinding>(`INSERT INTO skill_bindings
     (id,space_id,skill_package_id,project_id,agent_id,user_id,enabled,proposal_id,created_at,updated_at)
@@ -121,7 +136,10 @@ export async function resolveSkillBindings(db: Queryable, scope: {
 /**
  * Effective bindings for several Project/Agent scopes of one person in one
  * query, in the order given: Project > Agent > user > Space, where a
- * narrower disabled binding suppresses a broader enabled one.
+ * narrower disabled binding suppresses a broader enabled one. A binding of a
+ * Role-internal Skill (any release, made before it became Role-internal) is
+ * never effective, so no menu, turn admission or selected-Skill delivery
+ * reaches it; its Role's Agents still get it as a Role system Skill.
  */
 export async function resolveSkillBindingsForScopes(
   db: Queryable, spaceId: string, userId: string | null,
@@ -140,10 +158,11 @@ export async function resolveSkillBindingsForScopes(
            AND scope_agent.access_project_id<>scope.project_id
        )))
        AND (binding.user_id IS NULL OR binding.user_id=$4)
+       AND NOT ${roleInternalSkillPackageSql("$1", "binding.skill_package_id", "$5::varchar[]")}
      ORDER BY scope.ordinality, binding.skill_package_id, CASE WHEN binding.project_id IS NOT NULL THEN 4
        WHEN binding.agent_id IS NOT NULL THEN 3 WHEN binding.user_id IS NOT NULL THEN 2 ELSE 1 END DESC
     ) effective WHERE enabled ORDER BY scope_index, skill_package_id`,
-  [spaceId, scopes.map(scope => scope.project_id), scopes.map(scope => scope.agent_id), userId])).rows;
+  [spaceId, scopes.map(scope => scope.project_id), scopes.map(scope => scope.agent_id), userId, roleInternalSkillKeys()])).rows;
   for (const { scope_index: index, ...binding } of rows) result[index - 1]!.push(binding);
   return result;
 }

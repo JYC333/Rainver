@@ -175,6 +175,17 @@ export class OperationExecutor {
               message ?? 'This conversation cannot change the Task status under its current data-access restrictions. Review the Task on the Project Board.',
               {code: message ? blocker : 'task_status_restricted_context'});
           }
+          if ((id === 'plugin.phd_application.application.update_status' || id === 'plugin.phd_application.contact.log_event')
+            && actor.principal.kind === 'agent'
+            && policy.decision?.decision === 'deny'
+            && policy.decision.policy_rule_id === 'hard_invariant_sensitive_plugin_read_egress') {
+            // Project write authority passed. This refusal depends on the Run's context, never on the target record.
+            throw new OperationRefusal(409, 'plugins',
+              'This conversation includes restricted data from a current or earlier read, so the Agent cannot save this change. '
+              + 'For Gmail-derived changes, the mailbox owner can confirm access for the same mailbox and Project, then continue in this conversation while all its readers can read the Project. '
+              + 'A Project editor can also enter the verified change in Applications or Contacts.',
+              {code: 'phd_application_restricted_context'});
+          }
           if (policy.decision?.decision === 'deny') throw hidden();
           if (policy.status === 'error' || !decisionId) throw new OperationError('operation_audit_unavailable', 503, true);
           const hash = fingerprint(version ?? d.version, item.fingerprintInput ? await runOperationWork(async()=>item.fingerprintInput!(input)) : input, scope.targets);

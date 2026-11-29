@@ -83,7 +83,7 @@ export function summarizeBackfillFailures(rows: FailedBackfillRow[]): BackfillFa
     .map((source) => source.upstream_status)
     .filter((value): value is number => value !== null)
     .map(String));
-  const attempts = Math.max(0, ...failedSources.map((source) => source.automatic_attempts));
+  const attempts = failedSources.reduce((max, source) => Math.max(max, source.automatic_attempts), 0);
   const providerLabel = providers.join(", ") || "a source provider";
   // A timeout is not "could not be reached". That wording sends the reader to
   // check connectivity for a provider that was answering.

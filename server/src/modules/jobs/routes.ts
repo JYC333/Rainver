@@ -1,4 +1,4 @@
-import { AUTOMATION_FIRE_JOB, SKILL_IO_JOB, SOURCE_RETRIEVAL_JOB, CONTENT_RETRIEVAL_JOB, READER_WRITE_JOB } from "@rainver/protocol";
+import { AUTOMATION_FIRE_JOB, SKILL_IO_JOB, SOURCE_RETRIEVAL_JOB, CONTENT_RETRIEVAL_JOB, READER_WRITE_JOB, DEVELOPMENT_VERIFICATION_JOB } from "@rainver/protocol";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
@@ -108,7 +108,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       const events = await queue().getEvents(job.id);
       return reply.send(events.map(event=>{
         const out=jobEventToOut(event);
-        return [AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?{...out,message:out.event_type,data:null}:out;
+        return [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?{...out,message:out.event_type,data:null}:out;
       }));
     } catch (error) {
       return sendRouteError(reply, error);
@@ -139,10 +139,10 @@ export function jobToOut(job: JobRecord): JobOut {
     job_type: job.job_type,
     status: job.status,
     priority: job.priority,
-    payload: [AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.payload_json ?? null,
+    payload: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.payload_json ?? null,
     // Source retrieval results are Source content: only their own reader releases them, under current access.
-    result: [AUTOMATION_FIRE_JOB,SKILL_IO_JOB,SOURCE_RETRIEVAL_JOB,CONTENT_RETRIEVAL_JOB,READER_WRITE_JOB,'activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type) ? null : job.result_json ?? null,
-    error: [AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.error,
+    result: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,SOURCE_RETRIEVAL_JOB,CONTENT_RETRIEVAL_JOB,READER_WRITE_JOB,'activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type) ? null : job.result_json ?? null,
+    error: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.error,
     attempts: job.attempts,
     max_attempts: job.max_attempts,
     scheduled_at: job.scheduled_at,

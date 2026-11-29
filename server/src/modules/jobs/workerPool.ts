@@ -1,5 +1,24 @@
 import type { JobWorker } from "./worker.js";
-import { waitForJobWake } from "./wakeSignal.js";
+import { waitForJobWake, wakeJobWorkers } from "./wakeSignal.js";
+import type { RunRecoveryLoop } from "./runRecoveryLoop.js";
+
+/** Stops admitting work and recovery before waiting for both loops to drain. */
+export function startJobWorkerLoops(
+  runBusiness: (stopped: () => boolean) => Promise<void>,
+  recovery: Pick<RunRecoveryLoop, "start" | "stop">,
+): () => Promise<void> {
+  let stopped = false;
+  recovery.start();
+  const business = runBusiness(() => stopped);
+  return async () => {
+    stopped = true;
+    wakeJobWorkers();
+    const results = await Promise.allSettled([business, recovery.stop()]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+  };
+}
 
 /** Each lane owns a worker identity; one long Run never stalls unrelated jobs. */
 export async function runJobWorkerPool(

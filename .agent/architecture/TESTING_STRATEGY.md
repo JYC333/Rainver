@@ -14,12 +14,30 @@ under the repository root; the production server build keeps `rootDir: src`.
 |---|---|---|
 | `server/` | `test/**/*.test.ts` | Real PostgreSQL for anything durable; shared helpers in `test/support/` |
 | `packages/protocol/` | `test/**/*.test.ts` | Schema parsing and frozen registry fixtures |
-| `packages/host-daemon/` | `test/**/*.test.ts` | Pure node |
+| `packages/host-daemon/` | `test/**/*.test.ts` | Node tests, including temporary Git and local transport fixtures |
 | `packages/agent-cli/` | `test/**/*.test.ts` | Spawns the command as a real child process against a stub control plane |
 | `packages/folder-read/` | `test/**/*.test.ts` | Path policy, reads, and git |
 | `packages/reader-document/` | `test/**/*.test.ts` | Reader tree normalization and the Markdown converter (pure) |
 | `packages/outbound-guard/` | `test/**/*.test.ts` | Outbound block list and fetch guard |
 | `apps/web/` | `src/**/*.test.{ts,tsx}` | jsdom by default; pure-logic files opt out |
+
+Regular CI typechecks Protocol source and test files with the package's
+`typecheck` script. The production build only compiles source, and Vitest
+transpiles the tests without enforcing their type assertions. Regular CI also
+typechecks the Host and runs its ACP conformance, cleanup and frame reconnect
+tests. The Host release workflow runs the full daemon suite and typecheck.
+
+Regular CI runs `pnpm run test:browser` from Web against its production build
+with the locked Playwright Chromium. The PWA fixture serves the real generated
+worker and shell, checks offline reopening of a protected deep link, then
+requires a fresh identity read and the original route to recover in the same
+document. The account fixture drives the built UI and verifies account-scoped
+requests, cross-tab draft clearing, refusal of stale tabs, switch races and
+sign-out with late session rotation. The Project notifications fixture covers
+WeChat preference recovery after an ambiguous save on desktop and mobile,
+including the absence of a duplicate write. APIs are synthetic. The Server's real PostgreSQL browser-account
+suite separately exercises the gateway, cookies, concurrent session operations
+and stale-account rejection. See COMMANDS for the sign-out and two-build cases.
 
 Web layout has a separate `pnpm run test:layout` Chromium check against the
 built app (`src/__tests__/conversation-layout.browser.mjs`, and
@@ -32,7 +50,10 @@ budget, measured under 4× CPU throttling as a low-end proxy; set
 the drag-selection, anchor-placement and highlighting case). It uses Playwright
 Core with browser-local API fixtures to protect Room and Agent Work geometry,
 clipping ancestors and Streamdown CSS integration; jsdom cannot measure these.
-Browser setup and an optional hosted-build target are in COMMANDS.
+Browser setup and an optional hosted-build target are in COMMANDS. The manual
+CI layout step returns test failures as workflow failures when dispatched with
+`browser_layouts`. ACP candidate verification runs on the schedule and on
+default manual dispatches.
 
 Tests are unit-style (deterministic rules, parsers, state transitions, no
 database or network), route-style (status codes, response shapes, validation,
@@ -158,7 +179,8 @@ mocks `src/db/pool.js` — or anything, see Runtime — only if it is already on
 the hygiene test's list, which must only shrink; a module's barrel (`../src/modules/<x>/index.js`) is imported
 only for its `xModule` object — everything else comes from its own file; and a
 family that already has a `*Group.test.ts` takes new small tests there rather
-than in a new file. Test data keys on UUIDs: `resetTables` does not reset
+than in a new file. Each hygiene exemption must name a file in the rule's
+scan set. Test data keys on UUIDs: `resetTables` does not reset
 sequences, so nothing may depend on a sequence value.
 
 ## Test Support Index
@@ -232,7 +254,8 @@ worker. A conservative, reviewed pure-file list gets the same isolation split
 retain `shared` / `isolated` integration setup; a filename containing `Db` is
 not the classifier. Unreviewed files keep integration preparation. Config
 regression checks compare all project assignments with the complete on-disk
-file set and require exactly one assignment and unchanged mock isolation.
+file set and require exactly one assignment and unchanged mock isolation. They
+also reject stale paths in the reviewed pure-file list.
 The hygiene test freezes the mocking list so it only shrinks.
 
 `test/setupIntegration.ts` shares one coordinator-owned setup and root-provided
@@ -292,8 +315,8 @@ still fail. Do not catch arbitrary errors and relabel them as performance warnin
 
 ### Execution deadlines are not completed performance measurements
 
-All eight packages set `testTimeout: 0` and `hookTimeout: 0`. The four
-explicit server browser configs inherit those values. Per-test/hook runtime
+All eight packages set `testTimeout: 0` and `hookTimeout: 0`. The explicit
+server browser configs inherit those values. Per-test/hook runtime
 arguments and the baseline-schema override have been removed; the Node browser
 case's explicit whole-test runtime limit is removed too. No test is failed merely
 for taking longer than a runtime budget.
@@ -337,7 +360,7 @@ Reporter regression checks: `node --test tools/vitest/budgetReporter.test.mjs`
 from the repository root (requires the server's installed Vitest dependency).
 They exercise budget/import warnings and a failing assertion in real Vitest
 subprocesses, plus deterministic threshold details and browser timing warnings. They also load
-all eight package configs and four server browser configs to protect unlimited
+all eight package configs and every discovered server browser config to protect unlimited
 test/hook runtime and budget reporter registration.
 
 Wall clock has two floors: total work divided by workers, and the slowest
@@ -440,3 +463,21 @@ is introduced.
 Compiler-preparation regression: `node --test tools/typescript/prepareIncremental.test.mjs`
 uses temporary libraries to verify warm no-emit, preserved-mtime source/config
 and lock changes, new source files and missing JS/declaration repair.
+
+## Development runner fixtures
+
+A paired development-verification Host can run one server test file in its
+own disposable PG18/pgvector cluster. The regular Vitest setup selects this
+fixture only when the runner supplies its job nonce and the fixed loopback
+server proves the same nonce and required version and extension. The usual
+Testcontainers path remains the default for local and CI runs. Migration,
+template and clone code is shared. Use `postgresFixtureCommand` for PostgreSQL
+CLI integration tests that must work in either environment. The managed runner
+requires at least one passing test and evidence that real PostgreSQL setup ran.
+
+Browser fixtures under `apps/web/src/__tests__/*.browser.mjs` can use
+`CHROMIUM_EXECUTABLE` for the provisioned browser and
+`RAINVER_VERIFICATION_OUTPUT_DIR` for PNG evidence. Provide synthetic API
+fixtures for authenticated pages. The default browser profile can capture an
+application path with no custom fixture. Keep evidence to four PNGs, up to
+2 MiB per file.
