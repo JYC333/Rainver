@@ -19,6 +19,11 @@ it('refreshes roster mutations from the receipt Space and removes with an explic
  expect(await projectsApi.addMember('project',{user_id:'user',role:'viewer'},'member-key')).toEqual({id:'membership',role:'viewer'});expect(new Headers(vi.mocked(fetch).mock.calls[1]![1]!.headers).get('X-Rainver-Space-Id')).toBe('original-space');
  vi.mocked(fetch).mockClear().mockResolvedValueOnce(response({status:'succeeded',data:{id:'user',project_id:'project',space_id:'original-space'}}));await projectsApi.removeMember('project','user','remove-key');expect(fetch).toHaveBeenCalledTimes(1);expect(String(vi.mocked(fetch).mock.calls[0]![0])).toBe('/api/v1/actions/project.member.remove');
 });
+it('returns pending mailbox approval without looking for an uncreated membership', async () => {
+ vi.mocked(fetch).mockResolvedValueOnce(response({status:'succeeded',data:{id:'approval-request',project_id:'project',space_id:'space',pending_mailbox_approval:true}}));
+ expect(await projectsApi.addMember('project',{user_id:'user',role:'viewer'},'invite-key')).toEqual({pending_mailbox_approval:true});
+ expect(fetch).toHaveBeenCalledTimes(1);
+});
 it('keeps Decision children and delivery content out of command receipts and never retries failures',async()=>{
  vi.mocked(fetch).mockResolvedValueOnce(response({status:'succeeded',data:{id:'task',project_id:'project',space_id:'original-space'}}));
  await decisionCasesApi.createDelivery('project','case','commitment','delivery-key');expect(JSON.parse(vi.mocked(fetch).mock.calls[0]![1]!.body as string)).toEqual({project_id:'project',case_id:'case',commitment_id:'commitment'});expect(new Headers(vi.mocked(fetch).mock.calls[0]![1]!.headers).get('Idempotency-Key')).toBe('delivery-key');

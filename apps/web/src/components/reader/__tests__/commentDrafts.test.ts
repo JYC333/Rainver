@@ -1,11 +1,40 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   COMMENT_DRAFT_MAX_AGE_MS, COMMENT_DRAFT_MAX_DOCUMENTS, __clearCommentDraftsForTests, __commentDraftCountForTests,
-  beginCommentSend, commentDraftsVersion, commentSending, finishCommentSend, readCommentDrafts, subscribeCommentDrafts, writeCommentDraft,
+  beginCommentSend, commentDraftsVersion, commentSending, finishCommentSend, readCommentDrafts, retainCommentDrafts, subscribeCommentDrafts, writeCommentDraft,
 } from '../commentDrafts'
 import { clearSessionResidue } from '../../../lib/sessionResidue'
 
-const scope = (documentId = 'doc-1') => ({ spaceId: 'space-1', documentType: 'source_item', documentId })
+const scope = (documentId = 'doc-1') => ({ userId: 'user-1', spaceId: 'space-1', documentType: 'source_item', documentId })
+
+it('drops revoked sends even without a stored draft and leaves another user’s claims intact', () => {
+  const first = scope()
+  const second = { ...first, userId: 'user-2' }
+  const revoked = beginCommentSend(first, 'revoked', 'First account draft')!
+  const stillReadable = beginCommentSend(first, 'kept', 'Still readable')!
+  const other = beginCommentSend(second, 'revoked', 'Second account draft')!
+  retainCommentDrafts(first, ['kept'])
+  expect(commentSending(first, 'revoked')).toBe(false)
+  expect(finishCommentSend(revoked, true)).toBe(false)
+  expect(finishCommentSend(stillReadable, true)).toBe(true)
+  expect(finishCommentSend(other, true)).toBe(true)
+  expect(beginCommentSend(first, 'revoked', 'Authorized again')).not.toBeNull()
+})
+
+it('isolates both draft text and an in-flight send between users reading the same annotation', () => {
+  const first = scope()
+  const second = { ...first, userId: 'user-2' }
+  writeCommentDraft(first, 'ann-1', 'First account draft')
+  const send = beginCommentSend(first, 'ann-1', 'First account draft')!
+  expect(readCommentDrafts(second)).toEqual({})
+  expect(commentSending(second, 'ann-1')).toBe(false)
+  writeCommentDraft(second, 'ann-1', 'Second account draft')
+  expect(beginCommentSend(second, 'ann-1', 'Second account draft')).not.toBeNull()
+  expect(finishCommentSend(send, true)).toBe(true)
+  expect(readCommentDrafts(first)).toEqual({})
+  expect(readCommentDrafts(second)).toEqual({ 'ann-1': 'Second account draft' })
+  expect(commentSending(second, 'ann-1')).toBe(true)
+})
 
 beforeEach(() => {
   vi.useFakeTimers({ now: new Date('2026-10-29T00:00:00Z') })

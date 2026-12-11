@@ -194,6 +194,34 @@ it('treats an explicit empty item list as the omitted one: one scan-first update
  expect(await scans()).toBe(1);expect(await incrementalOps()).toBe(1);
 });
 
+it('reuses an in-flight channel scan for a fresh scan-first incremental request', async () => {
+ await monitoredWorkflow();
+ const first=await trigger({idempotency_key:'first-scan'});
+ expect(first.statusCode,first.body).toBe(202);
+ const second=await trigger({idempotency_key:'next-key'});
+ expect(second.statusCode,second.body).toBe(202);
+ expect(second.json().data.id).toBe(first.json().data.id);
+ expect(await count("SELECT count(*) AS n FROM extraction_jobs WHERE space_id=$1 AND job_type='connection_scan'",[space])).toBe(1);
+ expect(await incrementalOps()).toBe(1);
+});
+
+it('enqueues a regular scan when only a backfill scan is in flight', async () => {
+ const connection=await monitoredWorkflow();
+ await db.pool.query(
+  `INSERT INTO extraction_jobs (id,space_id,connection_id,job_type,status,metadata_json,created_at)
+   VALUES ($1,$2,$3,'connection_scan','pending',$4::jsonb,now())`,
+  [randomUUID(),space,connection,JSON.stringify({source_channel_id:channel,source_backfill_plan_id:randomUUID()})],
+ );
+ const queued=await trigger({idempotency_key:'scan-during-backfill'});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const scans=await db.pool.query(
+  "SELECT metadata_json->>'created_by' AS creator FROM extraction_jobs WHERE space_id=$1 AND job_type='connection_scan'",
+  [space],
+ );
+ expect(scans.rows).toHaveLength(2);
+ expect(scans.rows).toContainEqual({creator:'manual_scan'});
+});
+
 it('refuses named items the Workflow never scanned or the person can no longer read in full, and an unbounded list',async()=>{
  const connection=await monitoredWorkflow();
  const loose=await scannedItem(null);

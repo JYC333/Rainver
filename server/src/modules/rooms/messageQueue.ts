@@ -1,4 +1,4 @@
-import type { QueuedRoomMessage } from "@rainver/protocol";
+import type { QueuedRoomMessage, RoomMessageTextOrigin } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
@@ -47,6 +47,8 @@ interface QueuedSendRequest {
   backends: Array<{ agent_id: string; runtime_profile_id: string; session_config?: unknown[] }>;
   discussion_id?: string | null;
   external_input?: true;
+  /** The sender's composer's declaration of where the text came from, recorded when the message is posted. */
+  text_origin?: RoomMessageTextOrigin;
 }
 
 export const ROOM_QUEUED_MESSAGE_RELEASE_JOB = "room_queued_message_release";
@@ -208,6 +210,8 @@ export class RoomMessageQueue {
       focus_refs: request.focus_refs ?? null,
       backends: request.backends as never ?? [],
       ...(request.external_input ? { preserve_content: true as const } : {}),
+      ...(!request.external_input && (request.text_origin === "typed" || request.text_origin === "appended")
+        ? { text_origin: request.text_origin } : {}),
     });
     return posted.message.id;
   }

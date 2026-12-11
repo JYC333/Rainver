@@ -1,3 +1,5 @@
+import { useAppTranslation } from '../../i18n'
+import { formatDate, formatDateTime } from '../../i18n/format'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
@@ -35,10 +37,6 @@ import { Skeleton } from '../../components/ui/skeleton'
 import { TechnicalIdField } from '../../components/TechnicalIdField'
 
 const WINDOWS = [7, 14, 30, 60, 90]
-
-function fmt(dt: string | null | undefined): string {
-  return dt ? new Date(dt).toLocaleString() : '—'
-}
 
 function countEntries(counts: ContextOpsCountMap): Array<[string, number]> {
   return Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -82,11 +80,12 @@ function Panel({ icon: Icon, title, children }: { icon: LucideIcon; title: strin
   )
 }
 
-function fmtRelative(dt: string | null | undefined): string {
-  return dt ? new Date(dt).toLocaleDateString() : '—'
-}
-
 const ARTIFACT_SECTIONS: ContextOpsDrilldownSection[] = ['maintenance_reports', 'diagnostics_reports', 'explain_reports', 'recent_briefs']
+
+function normalizeExplainMaxResults(value: string): number {
+  const count = Number(value)
+  return Number.isFinite(count) && count > 0 ? Math.max(1, Math.min(50, Math.trunc(count))) : 10
+}
 
 interface ExplainPreset {
   label: string
@@ -231,7 +230,7 @@ function Drilldown({
                         <div className="truncate">{artifact.title}</div>
                         <div className="mt-1 text-[11px] text-muted-foreground">
                           {artifact.surface ?? artifact.artifact_type}
-                          {artifact.finding_count != null ? ` · ${artifact.finding_count} finding(s)` : ''} · {fmtRelative(artifact.created_at)}
+                          {artifact.finding_count != null ? ` · ${artifact.finding_count} finding(s)` : ''} · {formatDate(artifact.created_at)}
                         </div>
                       </Link>
                       {onPacket && (
@@ -284,7 +283,7 @@ function Drilldown({
                 <div className="mt-1 text-[11px] text-muted-foreground">
                   {section === 'embedding_backlog'
                     ? `${obj.missing_chunk_count ?? 0} chunk(s) pending`
-                    : `indexed ${fmtRelative(obj.indexed_at)} · source ${fmtRelative(obj.source_updated_at)}`}
+                    : `indexed ${formatDate(obj.indexed_at)} · source ${formatDate(obj.source_updated_at)}`}
                 </div>
               </div>
             ))
@@ -297,7 +296,14 @@ function Drilldown({
 }
 
 export default function ContextOpsPage() {
-  const { activeSpaceId, activeSpaceName, spaces } = useSpace()
+  // Keep displayed timestamps in sync with the application language.
+  useAppTranslation()
+  const space = useSpace()
+  return <SpaceContextOpsPage key={space.activeSpaceId ?? ''} space={space} />
+}
+
+function SpaceContextOpsPage({ space }: { space: ReturnType<typeof useSpace> }) {
+  const { activeSpaceId, activeSpaceName, spaces } = space
   const activeSpace = spaces.find(space => space.id === activeSpaceId)
   const waitingForSpace = Boolean(activeSpaceId && !activeSpace && spaces.length === 0)
   const [windowDays, setWindowDays] = useState(14)
@@ -333,7 +339,10 @@ export default function ContextOpsPage() {
     }
   }, [activeSpaceId])
 
-  const load = useCallback(async () => {
+  const [refreshCount, setRefreshCount] = useState(0)
+  const refresh = useCallback(() => setRefreshCount(count => count + 1), [])
+
+  useEffect(() => {
     if (!activeSpaceId || waitingForSpace) {
       setSummary(null)
       setLoading(false)
@@ -342,10 +351,13 @@ export default function ContextOpsPage() {
     }
     setLoading(true)
     setPermissionDenied(false)
-    try {
-      setSummary(await contextOpsApi.summary({ window_days: windowDays, limit: 10 }))
+    let current = true
+    void contextOpsApi.summary({ window_days: windowDays, limit: 10 }).then(result => {
+      if (!current) return
+      setSummary(result)
       setSummaryVersion(version => version + 1)
-    } catch (error) {
+    }).catch(error => {
+      if (!current) return
       const message = errMsg(error)
       if (message.includes('403') || message.toLowerCase().includes('permission') || message.toLowerCase().includes('admin')) {
         setPermissionDenied(true)
@@ -353,12 +365,11 @@ export default function ContextOpsPage() {
         toast.error(message)
       }
       setSummary(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [activeSpaceId, waitingForSpace, windowDays])
-
-  useEffect(() => { load() }, [load])
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+    return () => { current = false }
+  }, [activeSpaceId, waitingForSpace, windowDays, refreshCount])
 
   const runMaintenanceScan = useCallback(async () => {
     setScanBusy('maintenance')
@@ -369,13 +380,13 @@ export default function ContextOpsPage() {
           ? 'Maintenance scan complete — review packet created.'
           : 'Maintenance scan complete.',
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [load])
+  }, [refresh])
 
   const runDiagnostics = useCallback(async () => {
     setScanBusy('diagnostics')
@@ -390,13 +401,13 @@ export default function ContextOpsPage() {
           ? 'Diagnostics report generated — review packet created.'
           : 'Diagnostics report generated.',
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [load, windowDays])
+  }, [refresh, windowDays])
 
   const runContextReviewCycle = useCallback(async () => {
     setScanBusy('review')
@@ -413,13 +424,13 @@ export default function ContextOpsPage() {
           ? 'Context Review Cycle complete — review packets created.'
           : 'Context Review Cycle complete.',
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [includeMemoryMaintenance, load, windowDays])
+  }, [includeMemoryMaintenance, refresh, windowDays])
 
   // Deterministic, access-safe contradiction-discovery scan. Reuses the
   // Claim Candidate Packet flow so the only canonical write stays proposal-gated.
@@ -433,13 +444,13 @@ export default function ContextOpsPage() {
           ? `Contradiction scan found ${findings} candidate(s) — review packet created.`
           : `Contradiction scan complete — ${findings} finding(s).`,
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [load, loopReviewScope])
+  }, [refresh, loopReviewScope])
 
   // Deterministic candidate-relation discovery; emits one batched
   // discovery packet of child Knowledge relation/item proposals.
@@ -464,13 +475,13 @@ export default function ContextOpsPage() {
           ? `Discovery found ${candidateSummary} — review packet created.`
           : `Discovery complete — ${candidateSummary}.`,
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [load, loopReviewScope, discoveryIncludeNotes, discoveryIncludeUnresolved])
+  }, [refresh, loopReviewScope, discoveryIncludeNotes, discoveryIncludeUnresolved])
 
   const runShapeSuggestions = useCallback(async () => {
     setScanBusy('shape')
@@ -484,13 +495,13 @@ export default function ContextOpsPage() {
           ? `Schema scan found ${result.finding_count} finding(s) — report saved.`
           : `Schema scan complete — ${result.finding_count} finding(s).`,
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setScanBusy(null)
     }
-  }, [load, loopReviewScope])
+  }, [refresh, loopReviewScope])
 
   const createClaimPacket = useCallback(async (
     artifactIds: string | string[],
@@ -519,25 +530,24 @@ export default function ContextOpsPage() {
           ? reviewScope === 'space_ops' ? 'Space claim packet created.' : 'Claim packet created.'
           : 'Claim packet artifact created.',
       )
-      await load()
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setPacketBusy(null)
     }
-  }, [load])
+  }, [refresh])
 
   const saveExplainPreset = useCallback(() => {
     const query = explainQuery.trim()
     const label = explainPresetLabel.trim()
-    const maxValue = Number(explainMaxResults)
     if (!activeSpaceId || !query || !label) return
     const preset: ExplainPreset = {
       label,
       query,
       objectType: explainObjectType,
       mode: explainMode,
-      maxResults: Number.isFinite(maxValue) && maxValue > 0 ? Math.min(50, Math.trunc(maxValue)) : 10,
+      maxResults: normalizeExplainMaxResults(explainMaxResults),
     }
     const next = [preset, ...explainPresets.filter(item => item.label !== label)].slice(0, 12)
     setExplainPresets(next)
@@ -563,7 +573,6 @@ export default function ContextOpsPage() {
       toast.error('Query and both targets are required')
       return
     }
-    const maxValue = Number(explainMaxResults)
     setExplainBusy(true)
     setExplainArtifactIds([])
     try {
@@ -573,18 +582,19 @@ export default function ContextOpsPage() {
         object_id: objectId,
         object_types: [explainObjectType],
         mode: explainMode,
-        max_results: Number.isFinite(maxValue) && maxValue > 0 ? Math.min(50, Math.trunc(maxValue)) : 10,
+        max_results: normalizeExplainMaxResults(explainMaxResults),
         persist_artifact: true,
       })))
       const ids = responses.map(response => response.artifact_id).filter((id): id is string => Boolean(id))
       setExplainArtifactIds(ids)
       toast.success('Explain comparison saved')
+      refresh()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
       setExplainBusy(false)
     }
-  }, [explainMaxResults, explainMode, explainObjectType, explainQuery, explainTargetA, explainTargetB])
+  }, [explainMaxResults, explainMode, explainObjectType, explainQuery, explainTargetA, explainTargetB, refresh])
 
   const missingEmbeddingRatio = useMemo(() => {
     if (!summary || summary.embedding_backlog.total_chunks === 0) return 0
@@ -601,7 +611,7 @@ export default function ContextOpsPage() {
           <div>
             <h1 className="text-xl font-semibold tracking-tight">Context Health</h1>
           <p className="text-xs text-muted-foreground">
-              {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'} · {summary ? `generated ${fmt(summary.generated_at)}` : 'summary'}
+              {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'} · {summary ? `generated ${formatDateTime(summary.generated_at, { timeStyle: 'medium' })}` : 'summary'}
             </p>
           </div>
         </div>
@@ -622,7 +632,7 @@ export default function ContextOpsPage() {
             />
             Memory
           </label>
-          <Button variant="outline" size="sm" onClick={load} disabled={loading || !activeSpaceId}>
+          <Button variant="outline" size="sm" onClick={refresh} disabled={loading || !activeSpaceId}>
             {loading ? <Loader2 className="size-4 animate-spin" /> : <Activity className="size-4" />}
             Refresh
           </Button>
@@ -666,9 +676,9 @@ export default function ContextOpsPage() {
           <div className="grid gap-4 xl:grid-cols-2">
             <Panel icon={Database} title="Index Freshness">
               <div className="mb-3 grid gap-2 text-xs text-muted-foreground sm:grid-cols-3">
-                <span>oldest indexed: {fmt(summary.index_freshness.oldest_indexed_at)}</span>
-                <span>newest indexed: {fmt(summary.index_freshness.newest_indexed_at)}</span>
-                <span>newest source update: {fmt(summary.index_freshness.newest_source_updated_at)}</span>
+                <span>oldest indexed: {formatDateTime(summary.index_freshness.oldest_indexed_at, { timeStyle: 'medium' })}</span>
+                <span>newest indexed: {formatDateTime(summary.index_freshness.newest_indexed_at, { timeStyle: 'medium' })}</span>
+                <span>newest source update: {formatDateTime(summary.index_freshness.newest_source_updated_at, { timeStyle: 'medium' })}</span>
               </div>
               <CountList counts={summary.index_freshness.object_counts} />
               {summary.index_freshness.stale_projection_count > 0 && (
@@ -871,7 +881,7 @@ export default function ContextOpsPage() {
                       <div className="flex items-center justify-between gap-2">
                         <Link to={`/artifacts/${brief.artifact_id}`} className="min-w-0 flex-1 hover:text-foreground">
                           <div className="truncate">{brief.title}</div>
-                          <div className="mt-1 text-xs text-muted-foreground">{brief.surface ?? 'surface'} · {fmt(brief.created_at)}</div>
+                          <div className="mt-1 text-xs text-muted-foreground">{brief.surface ?? 'surface'} · {formatDateTime(brief.created_at, { timeStyle: 'medium' })}</div>
                         </Link>
                         <div className="flex shrink-0 items-center gap-1.5">
                           <Button

@@ -117,6 +117,10 @@ it('stores exact originals, replays once and checks Project and Artifact permiss
 
     // A Project viewer may read an explicitly shared Artifact at its granted level.
     await db.pool.query("UPDATE artifacts SET visibility='space_shared', access_level='summary' WHERE id=$1", [ids[0]]);
+    const detail = await app.inject({ url: `/api/v1/artifacts/${ids[0]}` });
+    expect(detail.statusCode, detail.body).toBe(200);
+    expect(detail.json()).toMatchObject({ exportable: false });
+    expect((await download(ids[0]!)).statusCode).toBe(404);
     expect((await list()).json().items).toMatchObject([{ id: ids[0], exportable: false }]);
     expect((await download(ids[0]!, project)).statusCode).toBe(404);
     await db.pool.query("UPDATE artifacts SET access_level='full' WHERE id=$1", [ids[0]]);

@@ -3,6 +3,10 @@ import * as protocol from "@rainver/protocol";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { HttpError, objectValue, optionalString, requiredString, withQueryableTransaction } from "../routeUtils/common.js";
 import { assertProjectWriter } from "../projects/access.js";
+import { lineageRelease } from "../retrieval/lineageRelease.js";
+import { sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
+import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
+import { runDestination } from "../runtimeContext/runDestination.js";
 import { sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 import { resolvePrompt } from "../prompts/resolver.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
@@ -288,14 +292,20 @@ export class ProjectResearchQuestionRefineService {
       await conversations.failTurn(identity, turn).catch(() => {});
       throw error;
     }
-    const project = await this.db.query<{ name: string; description: string | null; goal: string | null }>(
-      `SELECT p.name, p.description, bv.goal
+    const project = await this.db.query<{ name: string; description: string | null; goal: string | null; brief_id: string | null }>(
+      `SELECT p.name, p.description, bv.goal, bv.id AS brief_id
          FROM projects p
          LEFT JOIN project_brief_versions bv ON bv.id = p.active_brief_version_id AND bv.space_id = p.space_id
         WHERE p.id=$1 AND p.space_id=$2 AND p.status='active' LIMIT 1`,
       [projectId, identity.spaceId],
     );
     if (!project.rows[0]) throw new HttpError(404, "Project not found");
+    // The goal restates the Brief's citations: it reaches the refinement
+    // prompt only while its whole Source lineage reaches this person and the
+    // ModelProvider's actual destination (`lineageRelease`).
+    if (project.rows[0].brief_id && !await this.briefReachesProvider(identity, project.rows[0].brief_id, execution.modelProviderId)) {
+      project.rows[0].goal = null;
+    }
     const corpus = await this.db.query<{ count: string; titles: string[] | null }>(
       `SELECT count(DISTINCT pci.id)::text AS count,
               array_agg(si.title ORDER BY COALESCE(si.occurred_at, pci.created_at) DESC) FILTER (WHERE si.title IS NOT NULL) AS titles
@@ -479,6 +489,20 @@ export class ProjectResearchQuestionRefineService {
       await conversations.failTurn(identity, turn).catch(() => {});
       throw error;
     }
+  }
+
+  /** Whether the Brief may reach this refinement: its whole Source lineage released to the person and the ModelProvider destination. */
+  private async briefReachesProvider(identity: SpaceUserIdentity, briefId: string, providerId: string): Promise<boolean> {
+    let destination: RetrievalEgressDestination;
+    try {
+      destination = await runDestination(this.db, identity.spaceId, { runtime_key: null, model_provider_id: providerId });
+    } catch (error) {
+      if (error instanceof HttpError) return false;
+      throw error;
+    }
+    const ref = { resource_type: "project_brief_version", id: briefId };
+    const released = await lineageRelease(this.db, identity.spaceId, [ref], { viewerUserId: identity.userId, agentId: null, destination });
+    return released.get(sourcedObjectKey(ref)) === null;
   }
 }
 

@@ -3,6 +3,7 @@ import type { PluginViewOps, PluginViewContext } from '@rainver/protocol';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Textarea } from '../../components/ui/textarea';
+import { DatePicker } from '../../components/ui/date-picker';
 import { Select } from '../../components/ui/select';
 import { Badge } from '../../components/ui/badge';
 import { Card, CardHeader, CardTitle, CardContent } from '../../components/ui/card';
@@ -15,6 +16,7 @@ export interface PluginUi {
   Input: typeof Input;
   Textarea: typeof Textarea;
   Select: typeof Select;
+  DatePicker: typeof DatePicker;
   Badge: typeof Badge;
   Card: typeof Card;
   CardHeader: typeof CardHeader;
@@ -30,10 +32,14 @@ export interface PluginUi {
   formatDay: (day: string) => string;
   formatInstant: (instant: string, options?: {timeZone?: string}) => string;
   locale?: string;
-  loadProjectTasks: () => Promise<{ id: string; title: string; due_at: string | null; status: string }[]>;
+  loadProjectTasks: () => Promise<{ id: string; title: string; due_at: string | null; due_date_only?: boolean; start_after?: string | null; priority: string; updated_at: string; status: string }[]>;
+  /** On the Project overview card in a Space with Calendar: opens the Calendar at that `YYYY-MM-DD` day. Read-only navigation. */
+  CalendarDayLink?: ComponentType<{ day: string; children: ReactNode }>;
   TaskLink: ComponentType<{ id: string; children: ReactNode }>;
+  ProjectUpdatesLink?: ComponentType;
+  renderOverviewGmailNotice?: () => ReactNode;
   hasProjectOverview: boolean;
-  renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }) => ReactNode;
+  renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }, options?: { compact?: boolean }) => ReactNode;
   navigateEntry: (entry: string, search: string) => void;
   ProposalLink: ComponentType<{
     id: string;
@@ -48,11 +54,15 @@ export interface PluginUi {
   }>;
   /** A link to one of this package's own `project.area` entries in the current Project; renders nothing elsewhere. */
   entrySearch: string;
+  /** Acknowledge alerts targeting successfully loaded results in this entry. */
+  captureViewAlerts?: (signal: AbortSignal) => Promise<(
+    isViewing: (search: string, titles: readonly string[]) => boolean,
+  ) => Promise<boolean>>;
   setEntrySearch: (search: string) => void;
   EntryLink: ComponentType<{
     entry: string;
     search?: string;
-    action?: boolean;
+    action?: boolean | 'back';
     children: ReactNode;
   }>;
 }

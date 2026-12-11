@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
+import { toast } from 'sonner'
+import { ApiRequestError } from '../../api/transport'
+import { clearTabResidue } from '../../lib/sessionResidue'
 import userEvent from '@testing-library/user-event'
 
 const { automationsApiMock, agentsApiMock, evolutionApiMock, projectsApiMock } = vi.hoisted(() => ({
@@ -11,16 +14,25 @@ const { automationsApiMock, agentsApiMock, evolutionApiMock, projectsApiMock } =
 }))
 
 vi.mock('../../api/client', () => ({ automationsApi: automationsApiMock, agentsApi: agentsApiMock, evolutionApi: evolutionApiMock, projectsApi: projectsApiMock }))
-vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Test Space' }) }))
+let activeSpaceId = 'space-1'
+let spaceRole = 'member'
+vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, activeSpaceName: 'Test Space', spaces: [{ id: 'space-1', role: spaceRole }, { id: 'other-space', role: 'admin' }] }) }))
 vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ currentUser: { id: 'user-1' } }) }))
 
 import AutomationsPage from './AutomationsPage'
+
+afterEach(() => { spaceRole = 'member' })
+
+async function chooseOption(user: ReturnType<typeof userEvent.setup>, field: string, option: string) {
+  await user.click(screen.getByRole('button', { name: field }))
+  await user.click(await screen.findByRole('option', { name: option }))
+}
 
 describe('AutomationsPage', () => {
   it('creates a pinned workflow automation with structured input', async () => {
     const user = userEvent.setup({ delay: null })
     automationsApiMock.list.mockResolvedValue([])
-    automationsApiMock.create.mockResolvedValue({
+    const created = {
       id: 'automation-1',
       agent_id: 'agent-1',
       project_id: null,
@@ -28,7 +40,11 @@ describe('AutomationsPage', () => {
       trigger_type: 'manual',
       status: 'active',
       config_json: { target_type: 'workflow', workflow_asset_key: 'workflow.alpha', workflow_resolution: 'pin', workflow_version_id: 'version-1', input_json: {} },
-    })
+    }
+    let finishCreate!: (value: typeof created) => void
+    automationsApiMock.create.mockReturnValueOnce(new Promise<typeof created>(resolve => {
+      finishCreate = resolve
+    }))
     automationsApiMock.workflowExecutions.mockResolvedValue([])
     agentsApiMock.list.mockResolvedValue([{ id: 'agent-1', name: 'Agent One' }])
     projectsApiMock.list.mockResolvedValue({ items: [] })
@@ -39,16 +55,28 @@ describe('AutomationsPage', () => {
     render(<AutomationsPage />)
 
     await user.click(await screen.findByRole('button', { name: /New automation/ }))
-    const selects = screen.getAllByRole('combobox')
-    await user.selectOptions(selects[0], 'agent-1')
-    await user.selectOptions(selects[1], 'workflow')
-    await user.selectOptions(screen.getAllByRole('combobox')[3], 'workflow.alpha')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agent-1')
+    await chooseOption(user, 'Target', 'Workflow')
+    await chooseOption(user, 'Trigger', 'Manual only')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Workflow template' }), 'workflow.alpha')
     await waitFor(() => expect(evolutionApiMock.assetVersions).toHaveBeenCalledWith('asset-1'))
-    await user.selectOptions(screen.getAllByRole('combobox')[5], 'version-1')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Version' }), 'version-1')
+    const triggers = ['Target', 'Trigger', 'Resolution'].map(name => screen.getByRole('button', { name }))
+    for (const trigger of triggers) expect(trigger).toBeEnabled()
     await user.click(screen.getByRole('button', { name: 'Create' }))
+
+    for (const trigger of triggers) {
+      expect(trigger).toHaveAttribute('disabled')
+      expect(trigger).toBeDisabled()
+      trigger.focus()
+      expect(trigger).not.toHaveFocus()
+    }
+    await user.keyboard('{Enter}{ArrowDown}')
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
 
     await waitFor(() => expect(automationsApiMock.create).toHaveBeenCalledWith(expect.objectContaining({
       agent_id: 'agent-1',
+      trigger_type: 'manual',
       config_json: expect.objectContaining({
         target_type: 'workflow',
         workflow_asset_key: 'workflow.alpha',
@@ -56,7 +84,8 @@ describe('AutomationsPage', () => {
         workflow_version_id: 'version-1',
         input_json: {},
       }),
-    })))
+    }), expect.any(String), { spaceId: 'space-1' }))
+    await act(async () => finishCreate(created))
     expect(automationsApiMock.list).toHaveBeenCalledTimes(1)
   })
 
@@ -77,22 +106,23 @@ describe('AutomationsPage', () => {
     render(<AutomationsPage />)
 
     await user.click(await screen.findByRole('button', { name: /New automation/ }))
-    const selects = screen.getAllByRole('combobox')
-    await user.selectOptions(selects[0], 'agent-1')
-    await user.selectOptions(selects[1], 'workflow')
-    await user.selectOptions(screen.getAllByRole('combobox')[3], 'workflow.alpha')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Agent' }), 'agent-1')
+    await chooseOption(user, 'Target', 'Workflow')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Workflow template' }), 'workflow.alpha')
     await waitFor(() => expect(evolutionApiMock.assetVersions).toHaveBeenCalledWith('asset-1'))
-    await user.selectOptions(screen.getByDisplayValue('Schedule (cron)'), 'manual')
-    await user.selectOptions(screen.getByDisplayValue('Pin version'), 'follow')
-    await user.selectOptions(screen.getByDisplayValue('Manual only'), 'schedule')
+    await chooseOption(user, 'Trigger', 'Manual only')
+    await chooseOption(user, 'Resolution', 'Follow approved version')
+    await chooseOption(user, 'Trigger', 'Schedule (cron)')
 
-    expect(screen.getByDisplayValue('Pin version')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Resolution' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Resolution' })).toHaveTextContent('Pin version')
     await user.selectOptions(screen.getByDisplayValue('Select version…'), 'version-1')
     await user.click(screen.getByRole('button', { name: 'Create' }))
 
     await waitFor(() => expect(automationsApiMock.create).toHaveBeenCalledWith(expect.objectContaining({
+      trigger_type: 'schedule',
       config_json: expect.objectContaining({ workflow_resolution: 'pin', workflow_version_id: 'version-1' }),
-    })))
+    }), expect.any(String), { spaceId: 'space-1' }))
   })
 
   it('keeps a workflow root-run link inside the current Space', async () => {
@@ -153,7 +183,7 @@ describe('AutomationsPage', () => {
       owner_user_id: 'user-2',
       agent_id: 'agent-1',
       project_folder_id: null,
-      project_id: null,
+      project_id: 'project',
       name: 'Standing digest',
       description: null,
       trigger_type: 'manual',
@@ -169,7 +199,7 @@ describe('AutomationsPage', () => {
     automationsApiMock.get.mockResolvedValue(automation)
     automationsApiMock.fire.mockResolvedValue({ run_id: 'run-1', automation_run_id: 'fire-1' })
     agentsApiMock.list.mockResolvedValue([{ id: 'agent-1', name: 'Agent One' }])
-    projectsApiMock.list.mockResolvedValue({ items: [] })
+    projectsApiMock.list.mockResolvedValue({ items: [{ id: 'project', status: 'active', current_user_can_write: true }] })
     evolutionApiMock.assets.mockResolvedValue([])
 
     render(
@@ -185,6 +215,7 @@ describe('AutomationsPage', () => {
   })
 
   it("shows another member's automation as stop-only, without its content", async () => {
+    spaceRole = 'admin'
     automationsApiMock.list.mockResolvedValue([{
       id: 'automation-ops', space_id: 'space-1', access: 'ops', owner_user_id: 'user-2', agent_id: 'agent-1',
       project_folder_id: null, project_id: null, name: null, description: null, trigger_type: 'manual',
@@ -239,5 +270,318 @@ describe('AutomationsPage', () => {
     expect(screen.getAllByText(/daily digest/).length).toBeGreaterThan(0)
     expect(screen.queryByText('agent run')).not.toBeInTheDocument()
     expect(screen.queryByText('Project binding')).not.toBeInTheDocument()
+  })
+})
+
+describe('automation card actions', () => {
+  const row = {
+    id: 'card', space_id: 'space-1', owner_user_id: 'user-1', access: 'full',
+    name: 'Synthetic automation', agent_id: 'agent-1', project_id: null,
+    trigger_type: 'manual', status: 'active', config_json: { target_type: 'agent_run' },
+  }
+  function openCard(overrides: Record<string, unknown> = {}, projectWriter = true, projectStatus = 'active') {
+    automationsApiMock.list.mockResolvedValue([{ ...row, ...overrides }])
+    automationsApiMock.workflowExecutions.mockResolvedValue([])
+    agentsApiMock.list.mockResolvedValue([])
+    projectsApiMock.list.mockResolvedValue({
+      items: [{ id: 'project', name: 'Synthetic project', status: projectStatus, current_user_can_write: projectWriter }],
+    })
+    evolutionApiMock.assets.mockResolvedValue([])
+    render(<AutomationsPage />)
+    return userEvent.setup({ delay: null })
+  }
+
+  it('keeps a successful pause after the Run now detail returns active', async () => {
+    let finish!: (value: typeof row) => void
+    automationsApiMock.get.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    automationsApiMock.fire.mockResolvedValueOnce({ skipped: false })
+    automationsApiMock.update.mockResolvedValueOnce({ ...row, status: 'paused' })
+    spaceRole = 'admin'
+    const user = openCard()
+    await user.click(await screen.findByRole('button', { name: 'Run now' }))
+    expect(automationsApiMock.get).toHaveBeenCalledWith(row.id)
+    await user.click(screen.getByRole('button', { name: 'Pause' }))
+    await screen.findByText('paused')
+    await act(async () => finish(row))
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Run now' })).toBeNull()
+  })
+
+  it.each(['active', 'paused'])('serializes binding and status changes on a %s card', async status => {
+    const next = status === 'active' ? 'paused' : 'active'
+    let finishSave!: (value: object) => void
+    let finishStatus!: (value: object) => void
+    automationsApiMock.update
+      .mockReturnValueOnce(new Promise(resolve => { finishSave = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { finishStatus = resolve }))
+    spaceRole = 'admin'
+    const user = openCard({ status })
+    const binding = await screen.findByRole('combobox', { name: 'Project binding' })
+    await user.selectOptions(binding, 'project')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const toggle = screen.getByRole('button', { name: status === 'active' ? 'Pause' : 'Resume' })
+    expect(toggle).toBeDisabled()
+    const bound = { ...row, status, project_id: 'project' }
+    await act(async () => finishSave(bound))
+    await user.selectOptions(binding, '')
+    await user.click(toggle)
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    await act(async () => finishStatus({ ...bound, status: next }))
+    expect(screen.getByText(next)).toBeVisible()
+    expect(screen.getByText('Synthetic project', { selector: 'span' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it.each([
+    ['member', 'agent_run', false, true],
+    ['member', 'workflow', false, false],
+    ['member', 'workflow', true, false],
+    ['member', 'information_digest', false, false],
+    ['member', 'information_digest', true, true],
+    ['admin', 'workflow', false, true],
+    ['owner', 'workflow', false, true],
+  ] as const)('matches %s Run now policy for a writable Project %s (own=%s)', async (role, target, own, allowed) => {
+    spaceRole = role
+    openCard({ owner_user_id: own ? 'user-1' : 'other', project_id: 'project', config_json: { target_type: target } })
+    await screen.findByText(row.name)
+    expect(!!screen.queryByRole('button', { name: 'Run now' })).toBe(allowed)
+    expect(!!screen.queryByRole('button', { name: 'Pause' })).toBe((own && allowed) || role !== 'member')
+  })
+
+  it.each([
+    ['member', 'autonomous_tick', true], ['reviewer', 'information_digest', true],
+    ['guest', 'information_digest', false], ['member', 'agent_run', false],
+    ['member', 'knowledge_retrieval_maintenance', false],
+  ] as const)('matches %s owner controls on a personal %s', async (role, target, allowed) => {
+    spaceRole = role
+    openCard({ config_json: { target_type: target } })
+    await screen.findByText(row.name)
+    for (const name of ['Run now', 'Pause', 'Archive']) {
+      expect(!!screen.queryByRole('button', { name })).toBe(allowed)
+    }
+    if (target === 'agent_run') expect(screen.getByRole('combobox', { name: 'Project binding' })).toBeEnabled()
+  })
+
+  it.each(['active', 'paused'])('hides owner writes for a %s automation after loss of Project write access', async status => {
+    openCard({ status, project_id: 'project' }, false)
+    await screen.findByText(row.name)
+    for (const name of ['Run now', 'Pause', 'Resume', 'Archive', 'Save']) {
+      expect(screen.queryByRole('button', { name })).toBeNull()
+    }
+    expect(screen.queryByRole('combobox')).toBeNull()
+  })
+
+  it.each(['writable', 'read-only', 'absent'])('resolves a %s bound Project outside the first active page', async access => {
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({ id: String(index), name: 'Other', status: 'active', current_user_can_write: false }))
+    projectsApiMock.list.mockResolvedValueOnce({ items: firstPage }).mockResolvedValueOnce({
+      items: access === 'absent' ? [] : [{ id: 'bound', name: 'Bound Project', status: 'active', current_user_can_write: access === 'writable' }],
+    })
+    openCard({ project_id: 'bound' })
+    await screen.findByText(row.name)
+    expect(projectsApiMock.list).toHaveBeenCalledWith({ limit: 100, offset: 100 }, expect.objectContaining({ spaceId: 'space-1' }))
+    for (const name of ['Run now', 'Pause', 'Archive']) {
+      expect(!!screen.queryByRole('button', { name })).toBe(access === 'writable')
+    }
+    expect(!!screen.queryByRole('combobox', { name: 'Project binding' })).toBe(access === 'writable')
+    expect(screen.queryByRole('option', { name: 'Other' })).toBeNull()
+  })
+
+  it.each([
+    ['admin', 'full'], ['admin', 'ops'], ['owner', 'full'], ['owner', 'ops'],
+  ] as const)('hides %s stop controls in the %s view of an archived Project', async (role, access) => {
+    spaceRole = role
+    openCard({
+      access, name: access === 'ops' ? null : row.name, status: 'paused', owner_user_id: 'other', project_id: 'project',
+    }, true, 'archived')
+    expect(await screen.findByText('Automation changes are unavailable while its Project is archived.')).toBeVisible()
+    for (const name of ['Run now', 'Pause', 'Resume', 'Archive']) {
+      expect(screen.queryByRole('button', { name })).toBeNull()
+    }
+    expect(screen.queryByRole('combobox', { name: 'Project binding' })).toBeNull()
+  })
+
+  it.each(['admin', 'owner'])('keeps stop-only controls for a Space %s in the operations view of another owner’s active Project automation', async role => {
+    spaceRole = role
+    const opsRow = { ...row, access: 'ops', name: null, owner_user_id: 'other', project_id: 'project' }
+    automationsApiMock.update.mockResolvedValueOnce({ ...opsRow, status: 'paused' })
+    const user = openCard(opsRow)
+    await user.click(await screen.findByRole('button', { name: 'Pause' }))
+    expect(automationsApiMock.update).toHaveBeenCalledWith(row.id, { status: 'paused' })
+    expect(await screen.findByText('paused')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Archive' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Run now' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: 'Project binding' })).toBeNull()
+  })
+
+  it.each(['active', 'paused'])('shows a Space admin’s own %s operations-only row without promising writes', async status => {
+    spaceRole = 'admin'
+    openCard({ status, access: 'ops', name: null, project_id: 'project' })
+    expect(await screen.findByText('Your automation')).toBeVisible()
+    expect(screen.getByText('Automation details are restricted.')).toBeVisible()
+    expect(screen.queryByText(/you can pause or archive/i)).toBeNull()
+    expect(screen.queryByText("Another member's automation")).toBeNull()
+    for (const name of ['Run now', 'Pause', 'Resume', 'Archive']) {
+      expect(screen.queryByRole('button', { name })).toBeNull()
+    }
+    expect(screen.queryByRole('combobox', { name: 'Project binding' })).toBeNull()
+  })
+
+  it('withholds stop controls when a bound Project has no metadata and makes no archived claim', async () => {
+    spaceRole = 'admin'
+    openCard({ owner_user_id: 'other', project_id: 'unknown-project' })
+    await screen.findByText(row.name)
+    expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Archive' })).toBeNull()
+    expect(screen.queryByText(/while its Project is archived/)).toBeNull()
+  })
+})
+
+describe('creating an automation', () => {
+  async function openForm() {
+    automationsApiMock.list.mockResolvedValue([])
+    agentsApiMock.list.mockResolvedValue([{ id: 'agent-1', name: 'Agent One' }])
+    projectsApiMock.list.mockResolvedValue({ items: [] })
+    evolutionApiMock.assets.mockResolvedValue([])
+    const view = render(<AutomationsPage />)
+    const user = userEvent.setup({ delay: null })
+    await user.click(await screen.findByRole('button', { name: 'New automation' }))
+    await user.selectOptions(screen.getByDisplayValue('Select an agent…'), 'agent-1')
+    return { user, ...view }
+  }
+
+  it('shows the scheduled grant and packet controls for each selectable target', async () => {
+    const { user } = await openForm()
+    const grant = /pre-authorizes this automation/
+    expect(screen.getByText(grant)).toBeVisible()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    await chooseOption(user, 'Target', 'Knowledge maintenance scan')
+    expect(screen.queryByText(grant)).toBeNull()
+    expect(screen.getByRole('checkbox', { name: /maintenance proposal packet/ })).toBeVisible()
+    await chooseOption(user, 'Target', 'Context Review Cycle')
+    expect(screen.queryByText(grant)).toBeNull()
+    expect(screen.getByRole('checkbox', { name: /review packets/ })).toBeChecked()
+    await chooseOption(user, 'Target', 'Workflow')
+    expect(screen.getByText(grant)).toBeVisible()
+    expect(screen.queryByText(/do not use model credentials/)).toBeNull()
+    expect(screen.queryByRole('checkbox')).toBeNull()
+    await chooseOption(user, 'Trigger', 'Manual only')
+    expect(screen.queryByText(grant)).toBeNull()
+  })
+
+  it('replays the same create after a lost receipt and an in-progress response', async () => {
+    const saved = new Map<string, object>()
+    automationsApiMock.create.mockReset().mockImplementation(async (body, key) => {
+      if (!saved.has(key)) {
+        saved.set(key, { ...body, id: 'auto-1', status: 'active' })
+        throw new TypeError('Lost response')
+      }
+      if (automationsApiMock.create.mock.calls.length === 2) {
+        throw new ApiRequestError('Still running', 409, 'idempotency_in_progress')
+      }
+      return saved.get(key)
+    })
+    const { user } = await openForm()
+    const create = screen.getByRole('button', { name: 'Create' })
+    await user.click(create)
+    expect(automationsApiMock.create).toHaveBeenCalledTimes(1)
+    await user.click(create)
+    await user.click(create)
+    expect(await screen.findByRole('button', { name: 'New automation' })).toBeVisible()
+    expect(saved.size).toBe(1)
+    expect(automationsApiMock.create.mock.calls.slice(1)).toEqual(Array(2).fill(automationsApiMock.create.mock.calls[0]))
+  })
+
+  it('starts a fresh operation for an edited submission and after a definite refusal', async () => {
+    automationsApiMock.create.mockReset()
+      .mockRejectedValueOnce(new ApiRequestError('Gateway failed', 502))
+      .mockRejectedValue(new ApiRequestError('Invalid', 422))
+    const { user } = await openForm()
+    const create = screen.getByRole('button', { name: 'Create' })
+    await user.click(create)
+    await user.type(screen.getByPlaceholderText('Daily summary'), 'Edited schedule')
+    await user.click(create)
+    await user.click(create)
+    const calls = automationsApiMock.create.mock.calls
+    expect(calls.map(([body]) => body.name)).toEqual(['Automation', 'Edited schedule', 'Edited schedule'])
+    expect(new Set(calls.map(([, key]) => key)).size).toBe(3)
+  })
+
+  it.each(['Space', 'session'] as const)('locks the pending draft and ignores settlement after the %s changes', async scope => {
+    let resolve!: (value: object) => void
+    let reject!: (error: Error) => void
+    automationsApiMock.create.mockReset().mockReturnValue(new Promise((yes, no) => { resolve = yes; reject = no }))
+    const success = vi.spyOn(toast, 'success')
+    const error = vi.spyOn(toast, 'error')
+    try {
+      const { user, rerender } = await openForm()
+      await user.click(screen.getByRole('button', { name: 'Create' }))
+      expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+      expect(screen.getByPlaceholderText('Daily summary')).toBeDisabled()
+      if (scope === 'Space') {
+        activeSpaceId = 'space-2'
+        rerender(<AutomationsPage />)
+        await user.click(await screen.findByRole('button', { name: 'New automation' }))
+        await user.type(screen.getByPlaceholderText('Daily summary'), 'New draft')
+        await act(async () => resolve({ id: 'old', name: 'Old schedule' }))
+        expect(screen.getByDisplayValue('New draft')).toBeVisible()
+      } else {
+        clearTabResidue()
+        await act(async () => reject(new Error('Old failure')))
+      }
+      expect(success).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      activeSpaceId = 'space-1'
+      success.mockRestore()
+      error.mockRestore()
+    }
+  })
+})
+
+describe('switching automation spaces', () => {
+  const oldRows = [{
+    id: 'old-automation', name: 'Old space automation', agent_id: 'agent-1',
+    project_id: null, trigger_type: 'manual', status: 'active', config_json: {},
+  }]
+
+  it.each(['failed', 'late'] as const)('discards old space rows with a %s request', async scenario => {
+    activeSpaceId = 'space-1'
+    agentsApiMock.list.mockResolvedValue([])
+    projectsApiMock.list.mockResolvedValue({ items: [] })
+    evolutionApiMock.assets.mockResolvedValue([])
+
+    let resolveOld!: (rows: typeof oldRows) => void
+    const oldRequest = new Promise<typeof oldRows>(resolve => { resolveOld = resolve })
+    automationsApiMock.list.mockReset()
+      .mockImplementationOnce(() => scenario === 'late' ? oldRequest : Promise.resolve(oldRows))
+      .mockResolvedValueOnce([])
+    const { rerender } = render(<AutomationsPage />)
+
+    try {
+      if (scenario === 'failed') {
+        expect(await screen.findByText('Old space automation')).toBeVisible()
+        evolutionApiMock.assets.mockRejectedValueOnce(new Error('catalog unavailable'))
+      }
+      activeSpaceId = 'space-2'
+      rerender(<AutomationsPage />)
+      if (scenario === 'failed') {
+        expect(await screen.findByRole('alert')).toHaveTextContent('Could not load automations.')
+        expect(screen.queryByText(/No automations yet/)).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: /New automation/ })).not.toBeInTheDocument()
+        expect(screen.queryByText('Old space automation')).not.toBeInTheDocument()
+
+        automationsApiMock.list.mockResolvedValueOnce([{ ...oldRows[0], id: 'new-automation', name: 'New space automation' }])
+        await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+        expect(await screen.findByText('New space automation')).toBeVisible()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      } else {
+        await screen.findByText(/No automations yet/)
+        await act(async () => { resolveOld(oldRows) })
+      }
+      expect(screen.queryByText('Old space automation')).not.toBeInTheDocument()
+    } finally {
+      activeSpaceId = 'space-1'
+    }
   })
 })

@@ -39,6 +39,21 @@ describe("production nginx proxy", () => {
     expect(locationBlock("/assets/")).toContain("immutable");
   });
 
+  it("keeps the web release stream on the static frontend's connection without buffering or credentials", () => {
+    const stream = locationBlock("= /web-release/stream");
+    expect(stream).toContain("proxy_pass http://server:8010/api/v1/server/web-release/stream;");
+    expect(stream).toContain("proxy_buffering off;");
+    expect(stream).toContain("gzip off;");
+    expect(stream).toContain('proxy_set_header Cookie "";');
+    expect(stream).toContain('proxy_set_header Authorization "";');
+    expect(locationBlock("= /version.json")).toContain('add_header Cache-Control "no-store";');
+  });
+
+  it("bounds graceful frontend replacement below the default Compose stop timeout", () => {
+    const image = readFileSync(join(webDir, "Dockerfile"), "utf8");
+    expect(image).toContain('CMD ["nginx", "-g", "daemon off; worker_shutdown_timeout 3s;"]');
+  });
+
   it("serves a missing hashed asset from the previous build only, never the app shell", () => {
     expect(locationBlock("/assets/")).toContain("try_files $uri @previous_build_assets;");
     const previous = locationBlock("@previous_build_assets");

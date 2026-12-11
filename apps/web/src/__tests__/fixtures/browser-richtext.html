@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local document</title>
+<!-- A site-independent document editor: a plain title input and a nameless rich text body taller than the viewport,
+     holding nested text structure, a link and protected non-editable widgets, as common contenteditable editors do. -->
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  main { padding: 16px; }
+  #body { min-height: 2400px; outline: 1px solid #ccc; padding: 8px; }
+  .chip { background: #eef; padding: 0 4px; }
+</style>
+<main>
+  <input id="title" placeholder="Untitled">
+  <button id="save">Save document</button>
+  <!-- Excluded although visible: an editor holding a form field, an editor in a form with a password field, and a
+       rendered, non-editable body. -->
+  <div id="holds-field" contenteditable="true"><p>Editor holding a field</p><input type="password" value="private-held-value"></div>
+  <form><input type="password" value="private-form-password"><div id="guarded" contenteditable="true">private-guarded-value</div></form>
+  <div id="rendered" contenteditable="false">Rendered preview</div>
+  <div id="body" contenteditable="true"></div>
+</main>
+<script>
+  const initial = '<h2>Plan</h2><p>Keep <strong>this</strong> line and <a href="/doc/other">this link</a>.</p>' +
+    '<ul><li>First item</li></ul>' +
+    // Inline parts of the body that the page marks sensitive, read-only or masked receive no text.
+    '<p class="restricted">Before <span class="key" aria-label="API key">key slot</span> between ' +
+    '<span class="locked" aria-readonly="true">locked text</span> and ' +
+    '<span class="masked" style="-webkit-text-security: disc">masked text</span> end</p>' +
+    '<p><span class="chip" contenteditable="false">@Protected chip</span> after the chip</p>' +
+    '<figure contenteditable="false"><span class="caption" contenteditable="true">Protected caption</span></figure>' +
+    '<p id="last"><br></p>'
+  const saved = JSON.parse(localStorage.getItem('document') || 'null')
+  document.querySelector('#title').value = saved?.title ?? ''
+  document.querySelector('#body').innerHTML = saved?.body ?? initial
+  document.querySelector('#save').onclick = () => localStorage.setItem('document', JSON.stringify({
+    title: document.querySelector('#title').value, body: document.querySelector('#body').innerHTML,
+  }))
+</script>

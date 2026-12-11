@@ -1,7 +1,7 @@
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { inquiryPersonReads } from "./personReads.js";
 import {registerInquiryOperationRoutes} from './operationRoutes.js';
 import {registerThreadCreationOperationRoutes} from './threadCreationOperationRoutes.js';
-import {threadReadableSql} from "./threadAccess.js";
-import {assertProjectReadable,canWriteProject} from "../projects/access.js";
 import { InquiryTaskAssociationService } from "./taskAssociations.js";
 import { InquiryProblemEngineService } from "./problemEngineService.js";
 import type { FastifyInstance } from "fastify";
@@ -34,124 +34,37 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   const graphs = () => InquiryGraphService.fromConfig(context.config);
 
   const problems = () => new InquiryProblemEngineService(dbPool(context.config));
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId/problem",async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try { const p=params(request);return reply.send(await problems().projection(identity,requiredString(p.projectId,"project_id"),requiredString(p.threadId,"thread_id"),{limit:intQuery(query(request).limit,50)??50,before_step:query(request).before_step?Number(query(request).before_step):undefined,before_closeout:query(request).before_closeout?Number(query(request).before_closeout):undefined})); } catch(error){return sendRouteError(reply,error);}
-  });
-  app.get('/api/v1/projects/:projectId/inquiry/workspace-threads',async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try{const project=requiredString(params(request).projectId,'project_id'),db=dbPool(context.config),q=query(request);await assertProjectReadable(db,identity.spaceId,project,identity.userId);
-      const status=q.status??'active';if(!['active','history','all'].includes(String(status)))throw new HttpError(422,'Invalid problem filter');
-      const rows=await db.query(`SELECT t.object_id AS id,t.kind,left(t.statement,500) AS statement,length(t.statement)>500 AS statement_truncated,t.lifecycle_status,t.attention_state,so.updated_at,CASE WHEN ${threadReadableSql('so','$3','read_content')} THEN left(COALESCE(qs.current_answer_summary,hs.proposed_claim),300) ELSE NULL END AS judgment FROM inquiry_threads t JOIN space_objects so ON so.id=t.object_id AND so.space_id=t.space_id LEFT JOIN inquiry_question_states qs ON qs.thread_id=t.object_id LEFT JOIN inquiry_hypothesis_states hs ON hs.thread_id=t.object_id WHERE t.space_id=$1 AND t.project_id=$2 AND ${threadReadableSql('so','$3','read')} AND ($4='all' OR ($4='active' AND t.lifecycle_status='active') OR ($4='history' AND t.lifecycle_status<>'active')) AND ($5::varchar IS NULL OR t.object_id>$5) AND t.statement ILIKE $6 ORDER BY t.object_id LIMIT 51`,[identity.spaceId,project,identity.userId,status,q.after_thread_id??null,'%'+String(q.q??'').slice(0,200)+'%']);
-      return reply.send({items:rows.rows.slice(0,50),next_cursor:rows.rows.length>50?rows.rows[49]!.id:null});
-    }catch(error){return sendRouteError(reply,error);}
-  });
-  app.get('/api/v1/projects/:projectId/inquiry/workspace-access',async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try{const project=requiredString(params(request).projectId,'project_id'),db=dbPool(context.config);await assertProjectReadable(db,identity.spaceId,project,identity.userId);return reply.send({can_write:(await db.query(`SELECT id FROM projects WHERE id=$1 AND space_id=$2 AND status='active'`,[project,identity.spaceId])).rowCount===1 && await canWriteProject(db,identity.spaceId,project,identity.userId)});}catch(error){return sendRouteError(reply,error);}
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.problem, (request, reply) => resolveIdentity(context.config, request, reply), problems);
+  // Shared with the personal Assistant (`inquiry.workspace_threads`): the same read, body and refusals.
+  registerPersonReadRoute(app, inquiryPersonReads.workspaceThreads, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => dbPool(context.config));
+  // Shared with the personal Assistant (`inquiry.workspace_access`): the same read, body and refusals.
+  registerPersonReadRoute(app, inquiryPersonReads.workspaceAccess, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => dbPool(context.config));
   const taskAssociations=()=>new InquiryTaskAssociationService(dbPool(context.config));
-  const taskPath="/api/v1/projects/:projectId/inquiry/threads/:threadId/tasks";
-  app.get(taskPath,async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try{const p=params(request);return reply.send(await taskAssociations().tasks(identity,requiredString(p.projectId,"project_id"),requiredString(p.threadId,"thread_id"),optionalString(query(request).after_task_id)??undefined));}catch(error){return sendRouteError(reply,error);}
-  });
-  app.get(`${taskPath}/:taskId/result`,async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try{const p=params(request);return reply.send(await taskAssociations().result(identity,requiredString(p.projectId,"project_id"),requiredString(p.threadId,"thread_id"),requiredString(p.taskId,"task_id")));}catch(error){return sendRouteError(reply,error);}
-  });
-  app.get("/api/v1/projects/:projectId/inquiry/threads", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await threads().listThreads(identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`inquiry.threads.tasks`): the same read, body and refusals.
+  registerPersonReadRoute(app, inquiryPersonReads.threadTasks, (request, reply) => resolveIdentity(context.config, request, reply), taskAssociations);
+  // Shared with the personal Assistant (`inquiry.threads.tasks.result`): the same read, body and refusals.
+  registerPersonReadRoute(app, inquiryPersonReads.threadTaskResult, (request, reply) => resolveIdentity(context.config, request, reply), taskAssociations);
+  registerPersonReadRoute(app, inquiryPersonReads.threads, (request, reply) => resolveIdentity(context.config, request, reply), threads);
 
   registerThreadCreationOperationRoutes(app,context);
 
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const projectId = requiredString(p.projectId, "project_id");
-      const threadId = requiredString(p.threadId, "thread_id");
-      return reply.send(await threads().getThread(identity, projectId, threadId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.thread, (request, reply) => resolveIdentity(context.config, request, reply), threads);
 
 
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId/iterations", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const projectId = requiredString(p.projectId, "project_id");
-      const threadId = requiredString(p.threadId, "thread_id");
-      return reply.send(await iterations().listIterations(identity, projectId, threadId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.iterations, (request, reply) => resolveIdentity(context.config, request, reply), iterations);
 
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId/revisions", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const projectId = requiredString(p.projectId, "project_id");
-      const threadId = requiredString(p.threadId, "thread_id");
-      return reply.send(await iterations().listRevisions(identity, projectId, threadId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.revisions, (request, reply) => resolveIdentity(context.config, request, reply), iterations);
 
 
 
-  app.get("/api/v1/projects/:projectId/inquiry/open-steps", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await iterations().listOpenProjectSteps(identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.openSteps, (request, reply) => resolveIdentity(context.config, request, reply), iterations);
 
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId/steps", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const projectId = requiredString(p.projectId, "project_id");
-      const threadId = requiredString(p.threadId, "thread_id");
-      return reply.send(await iterations().listSteps(identity, projectId, threadId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.steps, (request, reply) => resolveIdentity(context.config, request, reply), iterations);
 
 
-  app.get("/api/v1/projects/:projectId/inquiry/threads/:threadId/work-events", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const projectId = requiredString(p.projectId, "project_id");
-      const threadId = requiredString(p.threadId, "thread_id");
-      return reply.send(await iterations().listWorkEvents(identity, projectId, threadId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.workEvents, (request, reply) => resolveIdentity(context.config, request, reply), iterations);
 
 
 
@@ -159,20 +72,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.get("/api/v1/projects/:projectId/inquiry/focus", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      const [personal, limit] = await Promise.all([
-        threads().listPersonalFocus(identity, projectId),
-        threads().getSharedFocusWipLimit(identity, projectId),
-      ]);
-      return reply.send({ personal_focus: personal, shared_focus_wip_limit: limit });
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, inquiryPersonReads.focus, (request, reply) => resolveIdentity(context.config, request, reply), threads);
 
 
 

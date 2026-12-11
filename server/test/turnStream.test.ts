@@ -1,16 +1,19 @@
 import { recordDroppedSessionConfig, recordRuntimeReportedModel } from "../src/modules/runs/remoteProviderBinding.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedRun } from "./support/domainSeeds.js";
 import { streamingModule } from "../src/modules/streaming/index.js";
+import { TurnEventCursor } from "../src/modules/runs/turnReadModel.js";
 import { runsModule } from "../src/modules/runs/index.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { publishChatTextDelta } from "../src/modules/streaming/conversationDeltaBus.js";
 import { sharedHostConnectionRegistry } from "../src/modules/hosts/connectionRegistry.js";
+import { createThreadEventNormalizer } from "../src/modules/hosts/threadEventNormalization.js";
+import { PgHostThreadEventRepository } from "../src/modules/hosts/threadEventRepository.js";
 import type { RunTurn, TurnStreamFrame } from "@rainver/protocol";
 
 const db = useTestDatabase(import.meta.filename, { max: 8 });
@@ -35,7 +38,7 @@ beforeEach(async () => {
   if (!db.available || !db.pool) return;
   await resetTables(
     db.pool,
-    ["run_events", "host_thread_events", "host_threads", "runs", "agent_versions", "agents",
+    ["run_events", "host_thread_events", "host_threads", "artifacts", "runs", "agent_versions", "agents",
      "messages", "sessions", "space_memberships", "users", "spaces"],
     { cascade: true },
   );
@@ -78,6 +81,35 @@ async function appendRunEvent(runId: string, index: number, type: string, extra:
 }
 
 describe("run turn", () => {
+  it("includes the tail of long logs, reads only the append and resets for a newer attempt", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    const id = "long-run";
+    await seedManagedRun(id);
+    await db.pool.query(`INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,summary,metadata_json,created_at)
+      SELECT gen_random_uuid(),$1,$2,i,'warning','succeeded',i::text,'{}',now()
+      FROM generate_series(0,2010) i`, [SPACE,id]);
+    const response = await app.inject({ method: "GET", url: `/api/v1/runs/${id}/turn` });
+    expect(response.json()).toMatchObject({ cursor: 2010 });
+    expect(response.json().parts.at(-1)).toMatchObject({ text: "2010" });
+    const reader = new TurnEventCursor(137);
+    const first = (await reader.read(db.pool, SPACE, id, null)).snapshot();
+    const queries = vi.spyOn(db.pool, "query");
+    try {
+      const idle = (await reader.read(db.pool, SPACE, id, null)).snapshot();
+      expect(idle.parts.at(-1)).toBe(first.parts.at(-1));
+      expect(queries).toHaveBeenCalledTimes(1);
+    } finally { queries.mockRestore(); }
+    await appendRunEvent(id, 2011, "warning", { summary: "tail" });
+    const next = (await reader.read(db.pool, SPACE, id, null)).snapshot();
+    expect(next.parts[0]).toBe(first.parts[0]);
+    expect(next.parts.at(-1)).toMatchObject({ text: "tail" });
+    await db.pool.query(`INSERT INTO run_events(id,space_id,run_id,event_index,event_type,status,summary,attempt_number,metadata_json,created_at)
+      VALUES(gen_random_uuid(),$1,$2,2012,'warning','succeeded','retry',2,'{}',now())`, [SPACE,id]);
+    const retry = (await reader.read(db.pool, SPACE, id, null)).snapshot();
+    expect(retry.parts).toHaveLength(1);
+    expect(retry.parts[0]).toMatchObject({ text: "retry" });
+  });
+
   it("closes a working Run's live stream when the server shuts down", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
     await seedManagedRun("run-shutdown");
@@ -163,6 +195,39 @@ describe("run turn", () => {
     expect(turn.parts[1]).toMatchObject({ type: "text", text: "Found three." });
   });
 
+  it("updates an earlier failed Gmail page after a separate successful read of the same request", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    await seedManagedRun("read-retry");
+    await db.pool.query(`INSERT INTO host_threads (id, workspace_mode, runtime_key, runtime_installation, agent_id,
+        container_kind, container_user_id, retired_vendor_session_ids, status, created_by_user_id, created_at, updated_at)
+      VALUES ('read-thread','managed','claude_code','own','agent-read-retry','direct',$1,'[]','active',$1,now(),now())`, [USER]);
+    await db.pool.query(`UPDATE runs SET status='running', host_task_thread_id='read-thread' WHERE id='read-retry'`);
+    await db.pool.query(`INSERT INTO run_attempts(id, space_id, run_id, attempt_number, status, launch_id, created_at, updated_at)
+      VALUES(gen_random_uuid()::varchar,$1,'read-retry',1,'running','read-launch',now(),now())`, [SPACE]);
+    const normalizer = createThreadEventNormalizer();
+    const repository = new PgHostThreadEventRepository(db.pool);
+    const read = (toolCallId: string, page: string, status: string) => [
+      { sessionUpdate: "tool_call", toolCallId, kind: "execute", status: "pending",
+        rawInput: { command: `"$RAINVER_CLI" call source.gmail.mail.read '{"page_token":"${page}"}'` } },
+      { sessionUpdate: "tool_call_update", toolCallId, status, rawOutput: { body: "private-mail-body" } },
+    ].flatMap(update => normalizer.pushAcpProtocolEvent({ method: "session/update", params: { sessionId: "s", update } }));
+    const cursor = new TurnEventCursor(2);
+    const url = "/api/v1/runs/read-retry/turn";
+    const append = (...calls: ReturnType<typeof read>[]) => repository.append("read-thread", "read-retry", calls.flat(), 1);
+    await append(read("original", "private-page", "failed"), read("other-page", "different-page", "completed"));
+    const before = (await cursor.read(db.pool, SPACE, "read-retry", "read-thread")).snapshot();
+    expect(before.parts[0]).toMatchObject({ call_id: "original", status: "failed" });
+    expect(before.parts[0]).not.toHaveProperty("recovered");
+    await append(read("retry", "private-page", "completed"));
+    const after = (await cursor.read(db.pool, SPACE, "read-retry", "read-thread")).snapshot();
+    expect(after.parts[0]).toMatchObject({ call_id: "original", status: "failed", recovered: true });
+    expect(before.parts[0]).not.toHaveProperty("recovered");
+    const response = await app.inject({ method: "GET", url });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().parts).toEqual(after.parts);
+    expect(response.body).not.toMatch(/private-page|different-page|private-mail-body|retry_resolves/);
+  });
+
   it("reads a retried Run from its latest attempt, so the earlier attempt's unfinished work is not shown running", async (ctx) => {
     if (!db.available || !app) return ctx.skip();
     await seedManagedRun("run-retry");
@@ -188,6 +253,18 @@ describe("run turn", () => {
     expect(turn.state).toBe("working");
     expect(turn.parts.map((part) => part.type)).toEqual(["text"]);
     expect(JSON.stringify(turn.parts)).not.toContain("old-call");
+
+    await db.pool.query(`INSERT INTO host_thread_events(id,host_task_thread_id,run_id,attempt_number,event_index,
+      event_type,tool_call_id,tool_result_summary,status,created_at)
+      SELECT gen_random_uuid(),'thread-retry','run-retry',2,i,'tool_activity_finished','progress',i::text,'in_progress',now()
+      FROM generate_series(3,2055) i`);
+    await hostEvent(2056, 2, "assistant_text", { text: "After progress." });
+    const replay = (await new TurnEventCursor(64).read(db.pool, SPACE, "run-retry", "thread-retry")).snapshot();
+    expect(replay.cursor).toBe(2056);
+    expect(replay.parts).toMatchObject([
+      { type: "text", text: "Starting over." }, { type: "tool_call", output: "2055" },
+      { type: "text", text: "After progress." },
+    ]);
   });
 
   it("refuses a Run the viewer cannot see", async (ctx) => {
@@ -287,9 +364,10 @@ describe("run turn", () => {
     await appendRunEvent("run-4", 2, "tool_call_completed", { metadata: { call_id: "c", tool_name: "grep" } });
 
     // The reply, then the terminal event that follows it.
+    const replyText = "界".repeat(100_000);
     await db.pool!.query(
       `INSERT INTO messages (id,space_id,session_id,user_id,role,content,run_id,path_depth,branch_path,created_at)
-       VALUES ('m4',$1,'sess4',$2,'assistant','Found it.','run-4',0,'/',now())`, [SPACE, USER]);
+       VALUES ('m4',$1,'sess4',$2,'assistant',$3,'run-4',0,'/',now())`, [SPACE, USER, replyText]);
     await db.pool!.query("UPDATE sessions SET head_message_id='m4' WHERE id='sess4'");
     await appendRunEvent("run-4", 3, "chat_completed", { status: "succeeded" });
     await db.pool!.query("UPDATE runs SET status='succeeded' WHERE id='run-4'");
@@ -327,6 +405,9 @@ describe("run turn", () => {
     expect(frames.some((frame) =>
       (frame.type === "turn.part_updated" || frame.type === "turn.part_appended")
       && frame.part.type === "text" && frame.part.text === "Found it.")).toBe(true);
+    expect(frames.some((frame) =>
+      (frame.type === "turn.part_updated" || frame.type === "turn.part_appended")
+      && frame.part.type === "text" && frame.part.text === replyText)).toBe(true);
     expect(frames.some((frame) => frame.type === "turn.state_changed" && frame.state === "done")).toBe(true);
   });
 
@@ -382,6 +463,76 @@ describe("run turn", () => {
     await appendRunEvent("run-7", 0, "chat_completed", { status: "succeeded" });
     const finished = (await app.inject({ method: "GET", url: "/api/v1/runs/run-7/turn" })).json() as RunTurn;
     expect(finished.state).toBe("done");
+  });
+
+  it("binds each launch's output links to that launch's delivery and streams them as they become openable", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    await seedManagedRun("run-8");
+    await db.pool!.query(
+      `INSERT INTO host_threads (id, workspace_mode, runtime_key, runtime_installation,
+                                 agent_id, container_kind, container_user_id,
+                                 retired_vendor_session_ids, status, created_by_user_id, created_at, updated_at)
+       VALUES ('thread-8', 'managed', 'claude_code', 'own', $1, 'direct', $2,
+               '[]'::jsonb, 'active', $2, now(), now())`,
+      ["agent-run-8", USER]);
+    const [launchA, launchB] = ["launch-8-a", "launch-8-b"];
+    await db.pool!.query(`UPDATE runs SET status='running', host_task_thread_id='thread-8' WHERE id='run-8'`);
+    await db.pool!.query(
+      `INSERT INTO run_attempts (id, space_id, run_id, attempt_number, status, launch_id, created_at, updated_at)
+       VALUES (gen_random_uuid()::varchar, $1, 'run-8', 1, 'running', $2, now(), now())`, [SPACE, launchB]);
+    await db.pool!.query(
+      `INSERT INTO host_thread_events (id, host_task_thread_id, run_id, attempt_number, launch_id, event_index, event_type, text, created_at)
+       VALUES (gen_random_uuid()::text, 'thread-8', 'run-8', 1, $1, 0, 'assistant_text', 'First [p](/__run_output__/p.txt)', now()),
+              (gen_random_uuid()::text, 'thread-8', 'run-8', 1, $2, 1, 'assistant_text', 'Then [p](/__run_output__/p.txt)', now())`,
+      [launchA, launchB]);
+    const output = (launch: string, content: string) => db.pool!.query(
+      `INSERT INTO artifacts (id, space_id, run_id, artifact_type, title, content, mime_type, exportable, export_formats_json,
+         preview, created_at, updated_at, metadata_json, visibility, owner_user_id, trust_level)
+       VALUES (gen_random_uuid()::varchar, $1, 'run-8', 'remote_output', 'p.txt', $2, 'text/plain', true, '["text/plain"]'::jsonb,
+         false, now(), now(), $3::jsonb, 'space_shared', $4, 'unknown')`,
+      [SPACE, content, JSON.stringify({ source_filename: "p.txt", launch_id: launch }), USER]);
+    await output(launchA, "A");
+    const turn = (await app.inject({ method: "GET", url: "/api/v1/runs/run-8/turn" })).json() as RunTurn;
+    const refs = turn.parts.flatMap((part) => part.type === "text" ? [part.output_ref] : []);
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).not.toBe(refs[1]);
+    expect(JSON.stringify(turn)).not.toContain(launchA);
+    expect(turn.outputs).toEqual([{ ref: refs[0], state: "delivered", files: ["p.txt"] }, { ref: refs[1], state: "pending", files: [] }]);
+
+    const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
+    const controller = new AbortController();
+    try {
+      const response = await fetch(`${baseUrl}/api/v1/runs/run-8/turn/stream`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+      });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let pending = "";
+      const nextFrame = async (): Promise<TurnStreamFrame> => {
+        for (;;) {
+          const boundary = pending.indexOf("\n\n");
+          if (boundary !== -1) {
+            const data = /^data: (.*)$/m.exec(pending.slice(0, boundary))?.[1];
+            pending = pending.slice(boundary + 2);
+            if (data) return JSON.parse(data) as TurnStreamFrame;
+          } else {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error("Turn stream ended before the expected frame");
+            pending += decoder.decode(chunk.value, { stream: true });
+          }
+        }
+      };
+      expect(await nextFrame()).toMatchObject({ type: "turn.snapshot", turn: { outputs: turn.outputs } });
+      await output(launchB, "B");
+      expect(await nextFrame()).toMatchObject({
+        type: "turn.state_changed",
+        state: "working",
+        outputs: [{ ref: refs[0], state: "delivered", files: ["p.txt"] }, { ref: refs[1], state: "delivered", files: ["p.txt"] }],
+      });
+    } finally {
+      controller.abort();
+    }
   });
 
   it("reports a paused turn as blocked, and says which kind of waiting it is", async (ctx) => {

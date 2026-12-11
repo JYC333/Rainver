@@ -47,6 +47,7 @@ interface BackendRow {
   provider_capabilities_json: unknown;
   location_status: string | null;
   location_project_id: string | null;
+  location_folder_name: string | null;
   location_execution_ready: boolean | null;
   location_branch: string | null;
   location_git_head: string | null;
@@ -174,11 +175,14 @@ export class ConversationBackendError extends Error {
 export class PgConversationBackendRepository {
   constructor(private readonly db: Queryable) {}
 
-  /** The member binding owns saved selections; historical Run snapshots are read-only fallback. */
+  /** Only the member binding owns the model. Old Runs may have injected defaults. */
   async sessionConfig(spaceId: string, sessionId: string, agentId: string): Promise<RuntimeSessionConfigSelection[]> {
     const result = await this.db.query<{ config: RuntimeSessionConfigSelection[] | null }>(
       `SELECT COALESCE(binding.session_config_json, (
-         SELECT run.model_override_json->'acp_session_config' FROM runs run
+         SELECT jsonb_path_query_array(
+           run.model_override_json->'acp_session_config',
+           '$[*] ? (@.category != "model" || @.category == null)'
+         ) FROM runs run
           WHERE run.space_id = binding.space_id AND run.session_id = binding.session_id
             AND run.agent_id = binding.agent_id AND run.model_override_json ? 'acp_session_config'
             AND run.model_override_json->'wechat_reply' IS DISTINCT FROM 'true'::jsonb
@@ -206,6 +210,7 @@ export class PgConversationBackendRepository {
     agentId: string,
     projectId: string | null = null,
     workspaceScope?: PinnedBackendWorkspace | "room-runtime",
+    onlyProfileId?: string,
   ): Promise<ConversationBackendOption[]> {
     const runtimeOnly = workspaceScope === "room-runtime";
     const pinned = runtimeOnly ? undefined : workspaceScope;
@@ -235,6 +240,7 @@ export class PgConversationBackendRepository {
                 location.status AS location_status,
                 location.project_folder_id AS location_project_folder_id,
                 location_folder.project_id AS location_project_id,
+                location_folder.name AS location_folder_name,
                 location.execution_ready AS location_execution_ready,
                 location.branch AS location_branch,
                 location.git_head AS location_git_head,
@@ -268,13 +274,14 @@ export class PgConversationBackendRepository {
           WHERE profile.space_id = $1
             AND profile.agent_id = $2
             AND profile.enabled = true
+            AND ($8::varchar IS NULL OR profile.id = $8)
           ORDER BY CASE WHEN agent.agent_kind = 'system_assistant'
                         THEN COALESCE(provider_grant.is_default, false)
                         ELSE false END DESC,
                    profile.is_default DESC,
                    profile.created_at ASC, profile.id ASC`,
       [spaceId, agentId, pinned?.runtime_profile_id ?? null, pinned?.execution_host_id ?? null,
-        pinned?.workspace_location_id ?? null, pinned?.workspace_mode ?? null, runtimeOnly],
+        pinned?.workspace_location_id ?? null, pinned?.workspace_mode ?? null, runtimeOnly, onlyProfileId ?? null],
     );
 
     return profiles.rows.flatMap((profile) => {
@@ -334,6 +341,10 @@ export class PgConversationBackendRepository {
       return [{
         runtime_profile_id: profile.runtime_profile_id,
         name: profile.name,
+        is_default: profile.is_default,
+        runtime_name: spec.display_name,
+        runtime_installation: hostBound ? profile.runtime_installation : null,
+        workspace_name: usesProfileLocation ? profile.location_folder_name : null,
         runtime_key: profile.runtime_key,
         model_name: profile.model_name,
         usable,
@@ -348,7 +359,7 @@ export class PgConversationBackendRepository {
         host_owner_is_me: hostBound ? hostOwnerIsMe : null,
         git: runtimeOnly ? null : backendGitSnapshot(profile, hostBound),
         session_config_options: hostBound && profile.runtime_installation
-          ? conversationConfigOptions(profile.runtime_key, hostInstallationOptions(
+          ? conversationConfigOptions(hostInstallationOptions(
               profile.host_capabilities_json,
               profile.runtime_key,
               profile.runtime_installation,
@@ -374,20 +385,22 @@ export class PgConversationBackendRepository {
     requested?: { runtime_profile_id: string } | null;
     usePinnedRuntime?: true;
   }): Promise<ResolvedConversationBackend> {
-    const session = await this.db.query<{ project_id: string | null }>(
-      `SELECT project_id FROM sessions WHERE space_id = $1 AND id = $2`,
-      [input.space_id, input.session_id],
+    const session = await this.db.query<{ project_id: string | null; initialized: boolean; excluded: boolean }>(
+      `SELECT s.project_id, COALESCE(ctx.state = 'initialized', false) AS initialized,
+              s.room_id IS NOT NULL AND COALESCE(ctx.state = 'initialized', false) AND NOT EXISTS (
+                SELECT 1 FROM session_conversation_backends b
+                 WHERE b.space_id = s.space_id AND b.session_id = s.id AND b.agent_id = $3 AND b.participating
+              ) AS excluded
+         FROM sessions s
+         LEFT JOIN conversation_execution_contexts ctx ON ctx.space_id = s.space_id AND ctx.session_id = s.id
+        WHERE s.space_id = $1 AND s.id = $2`,
+      [input.space_id, input.session_id, input.agent_id],
     );
-    if (!session.rows[0]) throw new ConversationBackendError("Session not found", 404);
-    const projectId = session.rows[0].project_id;
-    const participation = await this.db.query(`SELECT 1 FROM sessions s
-      JOIN conversation_execution_contexts ctx ON ctx.space_id=s.space_id AND ctx.session_id=s.id AND ctx.state='initialized'
-      WHERE s.space_id=$1 AND s.id=$2 AND s.room_id IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM session_conversation_backends b WHERE b.space_id=s.space_id AND b.session_id=s.id AND b.agent_id=$3 AND b.participating)`,
-      [input.space_id,input.session_id,input.agent_id]);
-    if (participation.rowCount) throw new ConversationBackendError("Agent is not participating in this Conversation; explicitly add it in Conversation settings first",409);
-
-    const initialized = await this.isInitialized(input.space_id, input.session_id);
+    const placement = session.rows[0];
+    if (!placement) throw new ConversationBackendError("Session not found", 404);
+    if (placement.excluded) throw new ConversationBackendError("Agent is not participating in this Conversation; explicitly add it in Conversation settings first",409);
+    const projectId = placement.project_id;
+    const initialized = placement.initialized;
     if(initialized && !input.usePinnedRuntime)await rebindConversationRuntime(this.db,{spaceId:input.space_id,userId:input.user_id,sessionId:input.session_id,agentId:input.agent_id,requestedProfileId:input.requested?.runtime_profile_id});
     // Once initialized, the Conversation-scoped binding is authoritative.
     // Never let a member's user-scoped Room binding shadow the pinned runtime.
@@ -422,8 +435,7 @@ export class PgConversationBackendRepository {
       // workspace even when the Profile now defaults to another Project.
       // ACP option metadata is read afresh because the installed Agent may
       // legitimately change its catalog without changing this binding.
-      const option = (await this.listOptions(input.space_id, input.user_id, input.agent_id, projectId, existing))
-        .find((candidate) => candidate.runtime_profile_id === existing.runtime_profile_id);
+      const [option] = await this.listOptions(input.space_id, input.user_id, input.agent_id, projectId, existing, existing.runtime_profile_id);
       return { ...existing, session_config_options: option?.session_config_options ?? [], prompt_capabilities: option?.prompt_capabilities ?? null };
     }
     return this.selectBinding(input, projectId, existing);
@@ -456,6 +468,8 @@ export class PgConversationBackendRepository {
       input.user_id,
       input.agent_id,
       projectId,
+      undefined,
+      input.requested?.runtime_profile_id,
     );
     const stored = input.requested ? null : existing;
     const storedOption = stored

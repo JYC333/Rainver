@@ -34,8 +34,13 @@ export default function ProjectAgentChatPage() {
     let active = true
     setLoading(true)
     setFailure(null)
+    setProjectName('')
+    setOnList(null)
+    agentsApi.get(agentId)
+      .then(next => { if (active) setAgent(next) })
+      .catch(error => { if (active) { setAgent(null); setFailure(errMsg(error)) } })
+      .finally(() => { if (active) setLoading(false) })
     Promise.all([
-      agentsApi.get(agentId),
       projectsApi.get(projectId).catch(() => null),
       // One link, asked of the server directly: the answer does not depend on where the Agent sits in the list.
       // Only a 404 means "not on the list"; any other failure leaves the question open rather than warning.
@@ -44,14 +49,11 @@ export default function ProjectAgentChatPage() {
         error => (error instanceof ApiRequestError && error.status === 404 ? false : null),
       ),
     ])
-      .then(([nextAgent, project, linked]) => {
+      .then(([project, linked]) => {
         if (!active) return
-        setAgent(nextAgent)
         setProjectName(project?.name ?? '')
         setOnList(linked)
       })
-      .catch(error => { if (active) { setAgent(null); setFailure(errMsg(error)) } })
-      .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [agentId, projectId])
 
@@ -71,7 +73,7 @@ export default function ProjectAgentChatPage() {
   }
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-3xl flex-col p-4 md:p-6">
+    <div className="mx-auto flex h-full w-full max-w-3xl flex-col p-4 md:p-6 md:pb-20">
       <header className="shrink-0 space-y-2">
         <Link to={`/projects/${projectId}/agents`} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
           <ArrowLeft className="size-3.5" />{t('collab_ui.chat.back')}

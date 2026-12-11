@@ -28,26 +28,309 @@ no automatic generation, assessment, or card-generation path.
   never a third-level global nav tier. PARA (Inbox / Projects / Areas / Resources / Archive)
   is only the default initialization template for a space. `NotesPage` claims
   `notes/*`, and the open note is read from the path, so the tree + tabs stay
-  mounted while switching notes.
+  mounted while switching notes. The center list paginates folder contents and
+  search results. Its summary query omits the rich-text JSON and plain-text
+  body. Opening a note loads its content through the detail reader. While a note is open, desktop search shows results beside the
+  editor. On narrow screens, the search button opens a results pane over the
+  editor and choosing a note closes it. Changing folders, search terms, or the
+  scope starts on page one.
+- Global and Project Notes use the available edit pane width. The title,
+  sticky toolbar, ordinary editable paragraphs and embedded blocks share the
+  same left and right gutters. Tools wrap within the column on phones.
+  Reading mode retains its centered document column and 72ch prose measure.
+  A read-only Domain appears as secondary text.
+- The shared editor keeps an unsaved title and rich-text body in session
+  storage for the current account, Space, and note. Reloading the tab restores
+  the draft after a successful note read. Browsers that restore a tab's
+  session storage may also restore its draft. The existing authenticated-state
+  cleanup clears drafts on sign-out, a session-expiring 401, cross-tab sign-out,
+  or account switch. A pending save stays as a draft in its original Space
+  when switching Spaces before it is sent.
+- The editor retains the submitted snapshot and its idempotency key until it
+  can reconcile the action receipt with the current note. This lets a reload
+  or retry recognize its own committed revision after a lost response or
+  failed read-back. Edits made during the save can advance only to the
+  version from that receipt. A later server revision still requires conflict
+  review when there is a newer local edit. History restore uses the displayed
+  version and cancels any pending autosave when the user confirms discarding
+  the draft.
+- Saves use the draft's original note version. A version conflict keeps the
+  draft editable and pauses autosave. **View latest version** reads the current
+  server title and body, and **Copy draft text** copies plain text. Edit the
+  draft to incorporate the server changes you want, then select **Save merged
+  draft** to retry against the version displayed. A newer server edit will
+  require another review.
 - A Note or Wiki item can be filed into a Domain from its own detail surface.
   The `focus_area_id` read projection shows the current classification, including
   no Domain; the existing Focus Area endpoint enforces the owner/ownerless
   readable-content write rule. Filing does not change content access or the
   Note/Wiki write lifecycle (ADR 0015).
+- The Web personal Assistant shares the browser's Domain list, detail and
+  contents reads. Contents preserve the Projects and objects cursors and use
+  the reader's existing visibility for each object. Model delivery attributes
+  the page to the Domain and the Projects and objects it contains, subject to
+  their Source policies and the source Space's egress settings.
+- The Wiki list reads 80 items per page using the item reader’s `limit` and
+  `offset`. Selecting all statuses sends `status=all`; omitting `status`
+  still selects active items. Changing an applied filter starts on page one.
+  Active-only text searches without other filters use ranked retrieval.
 - Wiki detail and Knowledge Sources lists reset with their user/Space/object
   scope and discard earlier responses. A not-found response from an item
   command or its relation read clears the previously shown item and relations;
   a Sources request failure is presented separately from an empty list.
 - `NotesPage` and `NoteEditor` are **route-agnostic**. The page takes a
   `NotesSurfaceScope` (`basePath`, `tabsScopeKey`, `renderHeader`) and the editor
-  takes `noteId` + `onNoteResolved` as props — no `useParams`, no
-  `useOutletContext`. There is exactly one note editor implementation; a second
+  takes `noteId`, the optional route fragment, a related-link path resolver
+  and `onNoteResolved` as props — no `useParams`, no `useOutletContext`. There is exactly one note editor implementation; a second
   note surface mounts this one rather than growing its own.
+The tree lists active titles and visible placements via `GET /api/v1/knowledge/notes?view=tree`. Its 1,000-entry pages advance by the last note ID and carry no body or excerpt. `collection_ids` scopes the tree to a subtree and `note_id` refreshes one entry after a capture. The center pane retains its separately ordered, searchable pages.
+
+Local recovery checkpoints the document synchronously on the first edit. Further edits keep a bounded journal of changed top-level blocks and title changes in the same tab's session storage. The next checkpoint includes the outstanding save and preserves conflict recovery.
+
+#### Input and reading
+
+In the open note, type `/`, `／`, or `、` in an empty top-level paragraph
+to open the insertion menu, then type to filter block and template choices.
+Use the arrow keys and Enter, or use **Insert** with touch or a pointer.
+While an input method is composing, Enter and Escape remain available to
+confirm or cancel the composition. Outside composition, Escape dismisses the
+choices and preserves the text.
+Concept (2W2H), Research, and Meeting insert editable headings and fields into
+the current note. They are optional and use the same undo and autosave as
+direct edits.
+
+Regular paste recognizes Markdown syntax in a plain-text clipboard and turns
+it into Notes blocks and marks. Rich HTML keeps supported formatting.
+Ctrl/Cmd+Shift+V pastes literal text. An HTML excerpt gets a linked source
+beneath it when the clipboard's CF_HTML header carries a valid HTTP(S)
+`SourceURL`. Standalone links keep their original destination without
+an added source. URI lists, page tags, and quotation citations do not
+establish the copied page's address.
+The source link is part of the note body and does not create a Sources object
+or assign Source lineage.
+
+**Read** presents the current title and body with editing controls hidden and
+text selection and links available. Switching back keeps the editor instance,
+including unsaved text and undo history. **Contents** lists document headings
+in reading and editing modes. In editing mode the jump moves the caret to
+the start of the heading. In reading mode the heading receives focus. Use
+the return control to restore the previous scroll position. Outline state
+belongs to the open note and does not change its route or saved block links.
+Passage actions require a selection wholly within the current Note's authored
+body. Dialog text, embedded previews, and live query rows are excluded.
+
+In Global or Project Notes, **Read → Export saved HTML** downloads a
+standalone manuscript from a fresh full-content read of the saved Note.
+The file contains the saved title, authored rich text and source links;
+open it offline or use the browser's Print / Save as PDF. Embedded block
+previews and live query results have their own access rules and appear
+as labelled placeholders. Unsaved changes remain in the editor.
+With two or more open notes, **Read → Compile notes** lets the reader name
+a manuscript and pick notes in chapter order. The exported HTML includes
+a linked contents list and print page breaks between chapters. Each selected
+note gets a fresh scoped read. If a chapter is unavailable, the dialog stays
+open so the reader can change the selection and retry.
+
+#### Saved Note queries
+
+In Global or Project Notes, use **Insert → Note query** to add a query where
+you want it in the body. **Edit query** sets an optional owning Project,
+an optional exact folder, Active or Archived status, a keyword, and List or
+Table presentation. The conditions combine. **Apply filters** updates the
+block and the ordinary Note autosave saves it. Use a dedicated Note to collect
+saved queries, or keep a query alongside the text it supports. Project Notes
+hosts use the same form. Select the Project or folder explicitly when results
+should stay within that scope.
+
+Use **Copy block link** on a saved query and **Embed note block** in another
+Note to reuse the definition. A live link follows changes to the original
+block. A version link pins its saved definition and still evaluates against
+current data and permissions. The embedding Note and the referenced Note
+must both be currently readable under their respective read gates.
+The query atom stores just its filter definition, view, and stable block ID
+in Note drafts and revisions. Rich copy and cut carry the validated definition
+and its origin and Space. Paste outside that origin or Space drops the query
+block. An accepted paste gets its own block ID. Results live in memory and
+stay out of the document, search text, revision history and clipboard. Old notes load through
+the existing editor and need no migration.
+
+`POST /api/v1/knowledge/notes/query` evaluates `host_note_id`, optional
+`project_id` and `collection_id`, `status` (active or archived), and `q` (up to
+200 characters). It returns `items` containing note ID, title, excerpt and
+status, plus `has_more`. The response is private and has no HTTP cache.
+Evaluation checks current full access and Source lineage for the host, then
+runs the existing Notes visibility, status, folder, owning Project and
+keyword predicates in a read snapshot for the requesting account and Space.
+Project filters also require Project access. A keyword matches a literal
+substring in the title or in searchable plain text. Body-only matches require
+full content access and readable Source lineage. A title match can still
+return a row when its Source lineage is unreadable, with an empty excerpt.
+The host check selects only eligibility, and the result projection reads only
+ID, title, summary and status. The response has at most 20 items, using one
+extra row to detect truncation without a total. This caps returned rows, while
+keyword matching and lineage checks for body-only candidates may examine more
+rows. Folder queries use folder order. Other queries use recency with stable
+ID tie-breaking. The four-second timeout applies to individual SQL statements.
+
+The Pulse weekly review uses the same endpoint with `host_note_id` omitted,
+`project_id` required, and `collection_id: null`. It reads shared Notes in the
+owning Project across all dates and prioritizes Notes with a role before recency. Project and
+Note access are evaluated for the requesting person, and unreadable Source
+lineage withholds excerpts. See [Weekly review on Pulse](../architecture/PROJECT_WORK.md#weekly-review-on-pulse).
+
+Visible query blocks revalidate on foreground activation, local Note change
+notices, and after 15 seconds between polling reads. Focus and visibility
+events from the same activation are coalesced. Simultaneous requests in one
+editor session share an in-flight read when the host and filters match.
+Embedded queries refresh after the source block passes its own revalidation,
+including a conditional 304. Reading mode uses the same live results.
+The last authorized result stays visible during background revalidation.
+Refusals, failures, hidden tabs and access scope changes clear the result.
+Server-side permission changes without a browser notice are picked up at
+revalidation. Query links open through the ordinary Notes route with its own
+access check.
+
+#### Block references
+
+In Global or Project Notes, type `((` followed by words from a title or body.
+Choose the source Note, then a saved paragraph to insert a live block reference.
+The active-note list exposes `can_read_content` from the existing full-access
+and Source-lineage projection. Only eligible titles appear in this picker.
+Selecting one fetches its current detail in the same Space. The picker uses
+text from nonempty top-level blocks with unique persisted IDs and excludes
+blocks containing references. The excerpt is transient. For all three shortcuts, arrow keys focus a result
+and Enter activates the focused button. Enter in the editor starts a new
+paragraph. Tapping a result selects it. Editing the query in the paragraph
+picker searches Notes again. Escape preserves the typed text. A standalone
+paragraph query is replaced by the reference. In a paragraph with other
+content, only the query is removed and the reference follows the top-level block. Composition defers the picker until commit.
+
+Put the caret in a saved top-level block and use **Copy block link** for a
+live reference or **Copy block version link** for the saved revision. In the
+destination Note, use **Embed note block** and paste that link. The optional
+version field pins a link to a specific historical revision. The same
+editor supports references in both Global and Project Notes. **Open source**
+jumps to the live block or opens the exact historical block above the source
+Note's editor. The historical view never restores a revision. Invalid pinned
+links and out-of-range or non-integer version overrides show an error.
+
+The atom stores its own stable `blockId`, the source Note ID and block ID,
+and either a revision number or null for live reads. Notes and their revisions
+keep pointers throughout save, undo, draft recovery and rollback. Preview
+content stays in the viewer and never enters the host Note's text, search
+projection, selection actions or revision history. Rich clipboard copy and cut
+serialize a same-origin, Space-scoped block link with the live or pinned
+pointer. Pasting into Notes in the same Space validates the link and gives the
+new embed its own block ID. Pasting into a different Space drops the embed
+and keeps ordinary selected text. Existing Notes without
+block IDs gain them as they are saved. Historical revisions keep their
+original IDs, if any. Fixed references reuse retained Note revisions and
+remain available after the source block changes or is removed from the live
+body, subject to the current source Note's access and lifecycle.
+
+`GET /api/v1/knowledge/notes/:noteId/block-reference?block_id=…[&version=…]`
+returns one block from the current body or the requested revision. It checks
+current Note visibility, full access and Source lineage in one read snapshot
+and audits every cross-owner response that delivers content through the
+standard detail-read audit. Responses use `private, no-store`. The viewer
+keeps the response ETag with the in-memory preview. A matching conditional
+read returns an empty 304 only after resolving current authority and block
+availability. That response delivers no content and adds no audit entry.
+The Web personal Assistant's `notes.block_reference` calls the same reader
+for the current or pinned block, attributes the result to its source Note,
+and applies the Note's Source policy and source Space's egress settings
+before model delivery. Refreshing its card rechecks current access.
+Missing, deleted, archived and unauthorized content, ambiguous IDs and
+blocks containing references share an unavailable state. Resolution is
+same-Space and single-hop. Open previews revalidate on focus, visibility
+changes and every 15 seconds while visible. They keep the current block
+during visible background revalidation, replace it on a changed response,
+and clear it on refusal, failure, a hidden tab or a change of scope.
+
 #### Project notes surface
 
 `/projects/:projectId/notes` mounts the same `NotesPage`, pinned and hoisted to
 that Project's `system_role = 'project'` collection. There is no separate
-notebook editor. `NotebookChatPanel` lives beside the shared editor on the
+notebook editor. The editor toolbar can copy a link to a saved top-level
+block at the cursor. The link retains the current Notes route and uses
+`#note-block-<blockId>` to locate the block after the existing authorized
+note load. The editor highlights the located block with a ProseMirror
+decoration. An absent block leaves the note open and shows a notice.
+Typing `[[` or `@` in the shared Notes editor offers accessible notes from the
+existing active-note search. Choosing a result inserts an ordinary rich-text
+link and saves it with the body. A normal click on a same-Space Notes link
+in the body or an embedded preview navigates within the current browser tab.
+Project Notes applies its project destination rules and preserves block anchors.
+The Backlinks panel loads paragraph references
+through `GET /api/v1/knowledge/notes/:noteId/block-backlinks`. Project Notes
+uses the pinned Project folder's visible subtree to choose the destination
+for paragraph Backlinks, incoming and outgoing Note entity links, and Relations. A Note placed anywhere in that subtree
+opens inside Project Notes with the saved fragment. Other readable Notes
+open in global Knowledge Notes. A temporary folder focus only narrows the
+tree and search, and can still open a related Note from elsewhere in the
+pinned subtree. The destination performs its ordinary authorized read.
+The bounded read
+finds same-instance Notes links (including copied project block links) in current saved bodies,
+checks note visibility, full access and Source
+lineage in one read snapshot before applying the 100-result limit or returning titles and excerpts, and links back by stable block ID.
+Wiki items, Reader source items, Inquiry threads, Tasks, Artifacts, active
+Active Room conversations and open Project files offer **Copy link for Notes** and
+**Citing notes**. Paste the copied link into a Note paragraph and save it.
+The destination reads citations from the currently saved body and uses the
+same stable block link as Note-to-Note backlinks. It opens the referencing
+Note and highlights the paragraph. Links use the current Space's canonical
+routes. External origins, historical Reader versions and foreign Spaces do
+not match. Opening or refocusing the panel rereads current permissions.
+The server gates both endpoints before returning a Note title or excerpt
+and applies the 100-block cap after Note ACL and Source lineage checks.
+
+`GET /api/v1/knowledge/block-backlinks/:kind/:id` serves Wiki and Inquiry
+(`object`), Reader (`source-item`), Tasks (`task`), Artifacts (`artifact`),
+and Room conversations (`conversation`). The Projects API owns file
+authorization at `GET /api/v1/projects/:projectId/folders/:folderId/file/note-backlinks?path=…`.
+It checks the active file through ordinary Folder reads and rechecks the
+Folder's current Project ACL in the backlink snapshot. File citation links
+accept either order for the `folder` and `path` query parameters. Graph and
+backlinks share the copied Inquiry and Room link forms. Inquiry starts with
+`?thread=<id>`. Room starts with `?room=<id>&conversation=<id>`. Both accept
+trailing parameters and a fragment. IDs use their canonical URL encoding.
+Reordered required parameters and alternate percent encodings do not match.
+
+**Relations** in the shared Global and Project Notes editor opens the current saved
+Note's read-only one-hop graph. The graph and its keyboard-accessible link list show
+outgoing links and incoming backlinks. Select an object to open it, or a paragraph
+to open its Note at the saved block anchor. Sources and Claims with structured
+links open details inside the panel. The panel initially shows 12 relations and
+can expand to the authorized projection's cap of 60. Closing the panel releases
+the graph renderer.
+
+`GET /api/v1/knowledge/notes/:noteId/relation-graph` returns a local
+`GraphProjection` in a private, non-cacheable response. The root requires an
+active Note with full read access and readable Source lineage. In one
+repeatable-read snapshot the producer checks the same gates for linked Notes,
+reuses the paragraph backlink query, and batches distinct endpoint IDs through
+the full-content and Source gates before applying the edge cap. Research-bound
+and release-gated Artifacts also pass their existing dependency checks. Saved links to Notes, Wiki, Inquiry, Reader source items,
+Tasks, Artifacts and active Room conversations can appear as outgoing citations.
+Project file references continue to use the file backlink surface, which
+requires checking the file on its owning host. Embedded Note block pointers use
+their dedicated reader and live or pinned version controls.
+The Web personal Assistant's `notes.relation_graph` shares this projection.
+Its delivery attributes each displayed node to the underlying Note or other
+record, including block excerpts, and applies Source egress to those records
+before the graph reaches the model.
+
+**Save selection to Project Notes** is available on the current extracted
+original in Project Reader. The jot operation atomically creates a private
+Note in the Project collection with the selected text, a Reader link and pinned
+Source lineage. The original artifact and live item access also gate reads
+of the Note and inherited Note lineage, including search candidates and Agent
+retrieval releases. Release locks include the pinned original artifact. The
+receipt carries the Note identity.
+The jot operation matches a contiguous selection in the rendered original,
+including newlines from hard breaks, paragraph boundaries and table cells.
+The existing manually authored `note_links` remain available in the same panel.
+`NotebookChatPanel` lives beside the shared editor on the
 Project surface.
 
 Project membership is by placement in that collection subtree, while governance
@@ -58,6 +341,7 @@ below; ordinary note and folder moves cannot cross a Project workspace boundary.
 
 Project collection reads follow the Project ACL, including descendant folders,
 so the global Notes tree does not reveal private Project names or structure.
+The Notes tree loads all pages of active notes in its current scope.
 Existing workspaces can be opened by Project viewers; creating the workspace or
 mutating its folders and note placements requires Project writer authority.
 Folder moves check the full ancestry for cycles; there is no 64-level cutoff.
@@ -150,9 +434,28 @@ relation type). `ObjectRelation` is the governed cross-object graph;
 `KnowledgeItemSource` is item↔source evidence; the two must not be conflated.
 `ProvenanceLink` records accepted lineage into memory/policy/knowledge targets.
 
+Reads apply the reader's current access to everything a row names, for every
+entry (browser routes and the personal Assistant share them): a claim's
+evidence row shows only when its cited object (with a Note's Source lineage),
+its typed reference (`run_event` by its Run's body, `source_ref_run_id`) and
+every Source connection it carries are readable, and its quote, locator and
+metadata only at full level (`claimEvidenceAccess.ts`); an item's
+`source_refs` only for readable sources; an item's Source links
+(`/items/:itemId/sources`) only when the item and the Source are readable, their
+quote, locator and note only at full level on both, recording the detail read
+except when the person's card shows it again; a relation's `evidence_summary` only
+when its ends and source claim/object are readable in full, and a relation,
+object link (`/entity-links`, `/object-relations`) or backlink with a Note end
+only when that Note passes its Source lineage (`relationAccess.ts`). An item's
+backlink read requires its `itemId`. The personal Assistant's model channel
+additionally releases a row only when every Source connection it carries (a
+cited Source object's metadata, a Note's lineage, a claim's evidence) lets the
+person and the Run's Agent read it and consents to the Run's model destination.
+
 Wiki pages read canonical backlinks through `object_relations`. Notes also expose
 direct working-note links through `note_links`; those links are not canonical graph
 authority and are not projected into retrieval edges.
+Note link reads include current endpoint titles after the existing checks on both objects.
 
 ### Notes vs Collections
 
@@ -287,9 +590,15 @@ row when it passes triage, so the absence is a state with a remedy rather
 than a missing button.
 
 ## Owns
+
+- Cross-object block backlinks (`GET /api/v1/knowledge/block-backlinks/:kind/:id`
+  and the Web personal Assistant's `knowledge.block_backlinks`) use the same
+  server read. It checks the target's current access and returns citing Note
+  blocks only when the person can read those Notes and their lineage.
+  The model release records both the citing Note and the requested target.
 - `Note` model (working-knowledge layer; direct CRUD through `knowledge/noteWriter.ts` `withNoteWrites`)
-- Derived-Note Source lineage: `knowledge/noteSourceLineage.ts` `inheritNoteSourceLineage` copies other Notes' Source provenance (`source_item`/`source_snapshot`/`extracted_evidence`) onto a Note written from them, through the canonical `writeProvenanceLinks`, in the caller's write transaction (used by the plugin `notes.draft` save). Each inherited entry pins the Source connections the text was derived under (`evidence_json.source_connection_ids`, unioned with the live lineage by `loadSourceConnectionIdsForTargets`), so `source.item.update` rebinding or clearing an item's connection does not drop the original Source's policy
-- Note body reads answer to Source lineage: `getNoteRow` (detail, revisions, links, shares and the single-Note mutation gate) returns nothing to a viewer a lineage Source no longer admits (`sourceLineageReadable`); the Reader `research_notebook` resolver and annotation/comment/position gate, Project Research notebook reads and prompt context (`discoverNotebookChat`, rechecked at every provider attempt of a queued Run) apply the same rule (`sourceLineageReadableTargets` per Note); a notebook-chat write-back inherits its context Notes' lineage (`inheritNoteSourceLineage`; an in-place notebook-chat or Ask-AI edit re-pins the target Note's own lineage with `includeTarget`), notebook-chat and Ask-AI edits from directly selected excerpts add pinned `source_item` lineage (`recordNoteSourceItemLineage`; not written when it cannot be kept), and a monitoring comparison excludes any Note with Source lineage as its baseline, also when merging an already terminal result. Lists keep the otherwise visible summaries. Body matches and body hashes require readable Source lineage as well as full Note access.
+- Derived-Note Source lineage: `knowledge/noteSourceLineage.ts` `inheritNoteSourceLineage` copies other Notes' lineage provenance (`source_item`/`source_snapshot`/`extracted_evidence`, and the Note, Artifact or Memory entries they were drawn from) onto a Note written from them, through the canonical `writeProvenanceLinks`, in the caller's write transaction (used by the plugin `notes.draft` save and Project Research write-backs). Each inherited entry pins the Source connections the text was derived under (`evidence_json.source_connection_ids`, unioned with the inputs' whole live lineage by `lineageConnectionIds`; an input whose lineage cannot be verified refuses the write), so `source.item.update` rebinding or clearing an item's connection does not drop the original Source's policy
+- Note body reads answer to Source lineage: `getNoteRow` (detail, revisions, links, shares and the single-Note mutation gate) returns nothing to a viewer a lineage Source no longer admits (`sourceLineageReadable`: a Note's canonical lineage, `objectSourceLineage`, through every Note, Artifact, Memory entry or Source record it was derived from, each Note on that chain keeping its captured-text gate `noteCaptureReadableTargets`; an unverifiable lineage withholds); the Reader `research_notebook` resolver and annotation/comment/position gate, Project Research notebook reads and prompt context (`discoverNotebookChat`, rechecked at every provider attempt of a queued Run) apply the same rule (`sourceLineageReadableTargets` per Note); a notebook-chat write-back inherits its context Notes' lineage (`inheritNoteSourceLineage`; an in-place notebook-chat or Ask-AI edit re-pins the target Note's own lineage with `includeTarget`), notebook-chat and Ask-AI edits from directly selected excerpts add pinned `source_item` lineage (`recordNoteSourceItemLineage`; not written when it cannot be kept), and a monitoring comparison excludes any Note with Source lineage as its baseline, also when merging an already terminal result. Lists keep the otherwise visible summaries. Body matches and body hashes require readable Source lineage as well as full Note access; a body search and block backlinks check every Note with any provenance edge (a Note derived from a Note, Artifact or Memory entry included), not only those with a direct Source-record edge.
 - `NoteCollection` / `NoteCollectionItem` models (space-scoped Notes folder tree)
 - `KnowledgeItem` model (canonical wiki layer)
 - `Source` model (independent provenance/evidence layer)
@@ -333,6 +642,10 @@ Backend source capability is ahead of the visible frontend: `knowledge` routes
 support source CRUD and item-source link CRUD, but `apps/web/src/api/client.ts`
 currently exposes `knowledgeSourcesApi.list` only and `SourcesPage` is a list view. Treat
 this as current product scope, not as missing backend support.
+
+The Sources list API matches `q` as a case-insensitive literal substring of
+the source title or URI. The Claims list API uses the same matching for the
+claim title and readable claim or subject text.
 
 ## Does Not Own
 - Raw capture (activity module)
@@ -512,11 +825,21 @@ Knowledge proposal apply relies on proposal approval and the `proposal.apply` po
 
 Knowledge items promoted from a Note revision, Inquiry Thread revision or Experiment
 interpretation carry that exact source in `knowledge_items.pinned_source_ref_json`.
+The Project review extraction picker reads all pages of active Project notes.
 The `knowledgePromotion` revalidation worker (`knowledgePromotion/revalidationService.ts`)
 consumes `domain_change_outbox` events for later Note or Thread revisions (an
 interpretation is immutable and never revalidated) and records
 one idempotent `knowledge_revalidation_outcomes` row per item and event
-(`no_impact`, `candidate_created`, or `already_superseded`). A material change
+(`no_impact`, `candidate_created`, or `already_superseded`). The Project review summary counts a
+`no_impact` result as a "revalidation result that needed no review" only while the reader may see both its Knowledge
+item in the Wiki (`knowledgeItemReadableSql`, the item list's own gate) and the Note or Thread its change event names
+(`domain_change_outbox.source_id`, through that object's own read gate; a Note also through its Source lineage, as its
+detail reads it — `sourceLineageReadableTargets` in one batch — so a reader its Sources do not admit counts none of its
+results, while a Thread, whose detail has no lineage gate, keeps its content gate alone). The browser's shared read takes
+the Project gate, that lineage judgement and the counts in one `withReadSnapshot` snapshot (the Assistant's read joins its
+own transaction), so a Source revocation committed after the lineage was judged never lets a result added with it be
+counted. A result is attributed to its source only when
+the item's `pinned_source_ref_json` names that same Note or Thread; a provenance link is never the evidence. A material change
 creates a pending revalidation Knowledge Candidate for review; the worker never edits
 the Wiki item, which still changes only through an accepted proposal. An event
 whose processing fails stays unprocessed with `attempt_count`/`last_error` and is

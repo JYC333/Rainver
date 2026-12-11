@@ -343,9 +343,10 @@ export class PgRuntimeContextAcquisitionRepository {
                 && typeof (ref as { id?: unknown }).id === "string"),
           )
         : [];
-      const resolved = await resolveExplicitReferences(this.db, { spaceId, userId }, refs, setup.project_id);
+      // A pinned Brief the person has since lost is left out, not a failed Run.
+      const resolved = await resolveExplicitReferences(this.db, { spaceId, userId }, refs, setup.project_id, { withheldBrief: "omit" });
       pinnedReferences = refs
-        .map((ref, index) => ({ type: ref.type, value: resolved[index]! }))
+        .flatMap((ref, index) => resolved[index] ? [{ type: ref.type, value: resolved[index]! }] : [])
         .filter((pinned) => !excludedKeys.has(`${pinned.type}:${String(pinned.value.id)}`));
     }
     const resolvedProjectId = setup?.project_id ?? projectId;

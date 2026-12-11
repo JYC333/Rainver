@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ChevronRight, RefreshCw, Undo2 } from 'lucide-react'
-import { useParams } from 'react-router-dom'
+import { useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
-import { sessionEpoch } from '../../lib/sessionResidue'
+import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 import { errMsg } from '../../lib/utils'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import type { ProjectWorkUpdate } from '../../types/api'
@@ -13,7 +13,12 @@ import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
+import { useAppTranslation } from '../../i18n'
 import { inProjectHref } from './taskHref'
+
+// Keep only the depth of this history entry. Returning re-reads visible updates.
+const loadedDepth = new Map<string, number>()
+registerInMemoryResidue(() => loadedDepth.clear())
 
 /**
  * How the Project has been going, in the words of whoever did the work.
@@ -26,10 +31,23 @@ import { inProjectHref } from './taskHref'
 export default function ProjectUpdatesPage() {
   const { projectId = '' } = useParams()
   const { userId, activeSpaceId } = useSpace()
-  return <ProjectUpdates key={JSON.stringify([userId, activeSpaceId, projectId])} projectId={projectId} />
+  const [params] = useSearchParams()
+  const eventId = params.get('event')
+  const evidenceCursor = eventId ? params.get('cursor') : null
+  const { key } = useLocation()
+  const epoch = useSyncExternalStore(registerInMemoryResidue, sessionEpoch)
+  const entryKey = JSON.stringify([epoch, userId, activeSpaceId, projectId, key, eventId, evidenceCursor])
+  return <ProjectUpdates key={entryKey} entryKey={entryKey}
+    projectId={projectId} eventId={eventId} evidenceCursor={evidenceCursor} />
 }
 
-function ProjectUpdates({ projectId }: { projectId: string }) {
+function ProjectUpdates({ projectId, entryKey, eventId, evidenceCursor }: {
+  projectId: string
+  entryKey: string
+  eventId: string | null
+  evidenceCursor: string | null
+}) {
+  const { t } = useAppTranslation()
   const version = useRef(0)
   const paging = useRef(false)
   const mounted = useRef(false)
@@ -45,7 +63,7 @@ function ProjectUpdates({ projectId }: { projectId: string }) {
   const [undoing, setUndoing] = useState(false)
   const undoPending = useRef(false)
 
-  const load = useCallback(async (nextCursor?: string) => {
+  const load = useCallback(async (nextCursor?: string, pages = 1) => {
     if (!mounted.current || (nextCursor && paging.current)) return
     const requestVersion = nextCursor ? version.current : ++version.current
     const epoch = sessionEpoch()
@@ -62,15 +80,21 @@ function ProjectUpdates({ projectId }: { projectId: string }) {
       setLoadingMore(true)
     }
     try {
-      const page = await projectsApi.updates(projectId, nextCursor ? { cursor: nextCursor } : {})
-      if (!isCurrent()) return
-      setItems(current => (nextCursor ? [...current, ...page.items] : page.items))
-      setCursor(page.next_cursor)
-      setCanWrite(page.viewer_can_write)
+      const initial = eventId ? { cursor: evidenceCursor ?? undefined, limit: 50 } : {}
+      for (let index = 0; index < pages; index++) {
+        const append = Boolean(nextCursor)
+        const page = await projectsApi.updates(projectId, nextCursor ? { ...initial, cursor: nextCursor } : initial)
+        if (!isCurrent()) return
+        setItems(current => append ? [...current, ...page.items] : page.items)
+        setCursor(page.next_cursor)
+        setCanWrite(page.viewer_can_write)
+        if (append) loadedDepth.set(entryKey, (loadedDepth.get(entryKey) ?? 1) + 1)
+        else loadedDepth.delete(entryKey)
+        if (!page.next_cursor) break
+        nextCursor = page.next_cursor
+      }
     } catch (error) {
       if (!isCurrent()) return
-      // Only a failed first page leaves the state unknown. A failed "load
-      // more" leaves what is already on screen true, so it stays.
       if (!nextCursor) setFailed(true)
       toast.error(errMsg(error))
     } finally {
@@ -80,16 +104,21 @@ function ProjectUpdates({ projectId }: { projectId: string }) {
         setLoadingMore(false)
       }
     }
-  }, [projectId])
+  }, [projectId, entryKey, eventId, evidenceCursor])
 
   useEffect(() => {
     mounted.current = true
-    void load()
+    void load(undefined, loadedDepth.get(entryKey) ?? 1)
     return () => {
       mounted.current = false
       version.current++
     }
-  }, [load])
+  }, [load, entryKey])
+
+  useEffect(() => {
+    if (!eventId || loading) return
+    document.getElementById(`project-update-${eventId}`)?.scrollIntoView?.({ block: 'center' })
+  }, [eventId, items, loading])
 
   const undo = useCallback(async (eventId: string) => {
     const epoch = sessionEpoch()
@@ -173,8 +202,11 @@ function ProjectUpdates({ projectId }: { projectId: string }) {
         />
       ) : (
         <div className="space-y-2">
+          {eventId && !items.some(item => item.id === eventId) && (
+            <p role="status" className="text-sm text-muted-foreground">{t('workspace_ui.weekly_review.evidence_missing')}</p>
+          )}
           {items.map(update => (
-            <Card key={update.id} className="space-y-1 p-4" data-testid={`update-${update.id}`}>
+            <Card key={update.id} id={`project-update-${update.id}`} className={update.id === eventId ? "space-y-1 border-primary p-4" : "space-y-1 p-4"} data-testid={`update-${update.id}`}>
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   {update.members ? (
@@ -248,6 +280,7 @@ function subjectHref(projectId: string, subject: NonNullable<UpdateRow['subject'
     case 'task': return inProjectHref(projectId, `/tasks/${subject.id}`)
     // Memory is the Space's, not the Project's — the entry itself is where
     // its rationale and version chain are read.
+    case 'activity': return null
     case 'memory_entry': return `/memory/${subject.id}`
     case 'inquiry_thread': return `/projects/${projectId}/inquiry?thread=${subject.id}`
     default: {
@@ -261,11 +294,15 @@ function subjectHref(projectId: string, subject: NonNullable<UpdateRow['subject'
 }
 
 function UpdateMeta({ projectId, update }: { projectId: string; update: UpdateRow }) {
+  const { t } = useAppTranslation()
   const subjectTo = update.subject ? subjectHref(projectId, update.subject) : null
   return (
     <p className="text-xs text-muted-foreground">
       {update.actor.display_name ?? 'System'}
-      {update.subject && (
+      {update.subject?.type === 'activity' && update.target_path && (
+        <> · <Link to={update.target_path} className="hover:underline">{t('plugin_phd_application.view_opportunities')}</Link></>
+      )}
+      {update.subject && update.subject.type !== 'activity' && (
         <>
           {' · '}
           {/* One link per subject type. Anything not named here would land

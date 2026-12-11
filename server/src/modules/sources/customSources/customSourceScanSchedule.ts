@@ -34,7 +34,8 @@ export async function reclaimStuckCustomSourceHandlerRuns(
         WHERE status = 'failed' AND failure_class = 'stuck_reclaimed'
      ), settled AS (
        UPDATE extraction_jobs jobs
-          SET status = 'failed', completed_at = $1, error_code = 'stuck_reclaimed'
+          SET status = 'failed', completed_at = $1, error_code = 'stuck_reclaimed',
+              error_message = 'Custom Source scan failed (stuck_reclaimed).'
          FROM paired
         WHERE jobs.id = paired.extraction_job_id AND jobs.space_id = paired.space_id
           AND jobs.status IN ('pending', 'running')
@@ -83,7 +84,7 @@ export async function enqueueDueCustomSourceHandlerRuns(
           `INSERT INTO source_handler_runs (
              id, space_id, source_connection_id, handler_version_id, extraction_job_id, status, created_at
            ) VALUES ($1, $2, $3, $4, $5, 'queued', $6)`,
-          [randomUUID(), row.space_id, row.connection_id, row.active_handler_version_id, jobId, now],
+          [randomUUID(), row.space_id, row.connection_id, row.active_handler_version_id, jobId, new Date().toISOString()],
         );
       },
     });

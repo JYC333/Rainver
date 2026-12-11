@@ -56,6 +56,8 @@ export default function GraphPage() {
   const [depth, setDepth] = useState(String(query.depth ?? 1))
   const [limit, setLimit] = useState(String(query.limit ?? 300))
   const [projection, setProjection] = useState<GraphProjection | null>(null)
+  const [globalKinds, setGlobalKinds] = useState<{ scope: string; kinds: string[] } | null>(null)
+  const clusterScope = graphClusterScope(activeSpaceId, query)
   const [viewState, setViewState] = useState<GraphViewState>(() => normalizeGraphViewState())
   const [loading, setLoading] = useState(false)
   const [expandingNodeId, setExpandingNodeId] = useState<string | null>(null)
@@ -153,6 +155,7 @@ export default function GraphPage() {
     try {
       const next = await graphApi.projection(params)
       if (!isCurrentProjectionRequest(requestId, requestSpaceId)) return
+      if (params.mode === 'global') setGlobalKinds({ scope: graphClusterScope(requestSpaceId, params), kinds: clusterKinds(next) })
       setProjection(current => options.merge && current
         ? mergeProjection(current, next, viewStateRef.current)
         : next)
@@ -188,7 +191,10 @@ export default function GraphPage() {
           return
         }
         const next = await graphApi.projection(query)
-        if (!disposed && isCurrentProjectionRequest(requestId, requestSpaceId)) setProjection(next)
+        if (!disposed && isCurrentProjectionRequest(requestId, requestSpaceId)) {
+          if (query.mode === 'global') setGlobalKinds({ scope: clusterScope, kinds: clusterKinds(next) })
+          setProjection(next)
+        }
       } catch (error) {
         if (!disposed && isCurrentProjectionRequest(requestId, requestSpaceId)) setError(errMsg(error))
       } finally {
@@ -197,7 +203,7 @@ export default function GraphPage() {
     }
     void load()
     return () => { disposed = true }
-  }, [activeSpaceId, queryKey, debugSyntheticCount])
+  }, [activeSpaceId, queryKey, debugSyntheticCount, clusterScope])
 
   function applyQuery() {
     const numericLimit = Number(limit)
@@ -275,6 +281,18 @@ export default function GraphPage() {
     }
   }, [debugSyntheticCount, loadProjection, query.lens_id, query.project_id])
 
+  const rootOptions = new Map<string, string>([['', 'Select a visible object…']])
+  const kinds = new Set([
+    ...(globalKinds?.scope === clusterScope ? globalKinds.kinds : []),
+    ...(projection ? clusterKinds(projection) : []),
+  ])
+  for (const node of projection?.nodes ?? []) {
+    if (node.kind !== 'cluster') rootOptions.set(node.id, `${node.label || node.kind} · ${node.kind}`)
+  }
+  if (mode === 'cluster') {
+    for (const kind of kinds) rootOptions.set(`cluster:${kind}`, `All ${kind}`)
+  }
+
   return (
     <div className="flex h-full min-h-[calc(100vh-8rem)] flex-col bg-background">
       <div className="border-b border-border px-4 py-3">
@@ -299,15 +317,14 @@ export default function GraphPage() {
         </div>
 
         <div className="mt-3 grid gap-2 md:grid-cols-[9rem_minmax(12rem,1fr)_7rem_7rem_auto]">
-          <Select value={mode} onChange={(value) => setMode(value as ServerGraphMode)} options={MODE_OPTIONS} />
+          <Select value={mode} onChange={(value) => {
+            setMode(value as ServerGraphMode)
+            if (value === 'local' && rootId.trim().startsWith('cluster:')) setRootId('')
+          }} options={MODE_OPTIONS} />
           {mode === 'search' ? <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search graph text" /> : mode === 'global' ? <Input value="Whole visible graph" disabled /> : <Select
             value={rootId}
             onChange={setRootId}
-            options={[
-              { value: '', label: 'Select a visible object…' },
-              ...(projection?.nodes ?? []).map(node => ({ value: node.id, label: `${node.label || node.kind} · ${node.kind}` })),
-              ...Array.from(new Set((projection?.nodes ?? []).map(node => node.kind))).map(kind => ({ value: `cluster:${kind}`, label: `All ${kind}` })),
-            ]}
+            options={Array.from(rootOptions, ([value, label]) => ({ value, label }))}
           />}
           <Select value={depth} onChange={setDepth} options={DEPTH_OPTIONS} disabled={mode !== 'local'} />
           <Input value={limit} onChange={(event) => setLimit(event.target.value)} inputMode="numeric" aria-label="Graph node limit" />
@@ -408,9 +425,27 @@ function parseSyntheticDebug(value: string | null): number | null {
   return Number.isInteger(count) && count > 0 ? Math.min(count, SYNTHETIC_NODE_MAX) : 300
 }
 
+function graphClusterScope(spaceId: string | null | undefined, query: GraphProjectionQuery): string {
+  return JSON.stringify([spaceId, query.project_id, query.lens_id])
+}
+
+function clusterKinds(projection: GraphProjection): string[] {
+  const kinds = new Set<string>()
+  for (const node of projection.nodes) {
+    const kind = node.kind === 'cluster'
+      ? (node.id.startsWith('cluster:') ? node.id.slice('cluster:'.length) : '')
+      : node.kind
+    if (kind && kind !== 'cluster') kinds.add(kind)
+  }
+  return [...kinds]
+}
+
 function validateProjectionQuery(params: GraphProjectionQuery): string | null {
   if ((params.mode === 'local' || params.mode === 'cluster') && !params.root_id?.trim()) {
     return 'root_id is required for this graph mode.'
+  }
+  if (params.mode === 'local' && params.root_id?.trim().startsWith('cluster:')) {
+    return 'Select an individual object for a local graph.'
   }
   if (params.mode === 'search' && !params.q?.trim()) {
     return 'Search text is required for search mode.'

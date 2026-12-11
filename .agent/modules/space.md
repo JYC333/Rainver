@@ -33,6 +33,10 @@ SpaceMembership: id, space_id, user_id, role, status
   rows, never bindings. Startup also syncs existing Spaces (see [skills.md](skills.md)).
 - A non-personal Space owner/admin can create a seven-day email-bound invitation. The same fragment link authorizes a new account's registration and Space membership, or lets an existing active account with that email accept membership through an authenticated, atomic claim. Personal Spaces cannot invite additional members.
 - Space writes are core operations (`server/src/modules/spaces/operations.ts`, writers in `writers.ts`; human API only, keyed, identity-only receipts): `space.create` (`POST /spaces`; household or team, creator becomes owner), `space.invitation.create` / `space.invitation.accept`, `space.snapshot_defaults.update`, `space.content_egress.update` and `space.retrieval_settings.update`. A `/spaces/:spaceId/...` URL acts in exactly that Space (`spaceParam` adapter binding; a header naming another Space is refused). The person's user and membership rows are held `FOR SHARE` until commit, so a concurrent role change, exit or account disable serializes against the write; owner/admin standing is required again before a replayed receipt is released. The caller generates the invitation secret (256-bit base64url) and keeps it for the claim link; the server stores only its hash and the fingerprint keys it, so no receipt or replay can disclose it. An embedding-dimension change queues the existing retrieval embedding backfill Job in the same transaction. Reads stay the legacy GET routes in `routes.ts`.
+- The Web personal Assistant shares the browser reads for Space detail,
+  members, snapshot defaults and the copy-out setting. The URL names the
+  Space whose active membership the reader checks. Model delivery is
+  attributed to that Space and, for a roster, to the users returned.
 - All API calls include `space_id` (from session / header / default)
 - Runtime Context requires explicit Space identity and raises on missing or drifting authority
 
@@ -52,3 +56,8 @@ SpaceMembership: id, space_id, user_id, role, status
 
 ## Related Decisions
 - [0001-space-model.md](../decisions/0001-space-model.md)
+
+The personal Assistant attributes the current copy-out setting to the
+verified Space in the request path. A disclosed Team read records that Space
+in the egress ledger. Personal reads keep the same Space pointer in the
+Agent data read log.

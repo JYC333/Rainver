@@ -1,9 +1,12 @@
 import '@testing-library/jest-dom/vitest'
-import { afterEach } from 'vitest'
+import { afterEach, beforeEach, vi } from 'vitest'
 import { cleanup, configure } from '@testing-library/react'
 // Components render with every UI string, as they do in the signed-in app
 // (AuthenticatedApp installs the full set; the boot chunk has the sign-in subset).
-import '../i18n/authenticated'
+import { installAuthenticatedLocale } from '../i18n'
+import { translationResources } from '../i18n/resources'
+installAuthenticatedLocale('en', translationResources.en)
+installAuthenticatedLocale('zh-CN', translationResources['zh-CN'])
 import { clearConversationPageCache } from '../lib/conversationPageCache'
 
 // A page can still be on its Suspense fallback because the lazy chunk has
@@ -14,6 +17,10 @@ import { clearConversationPageCache } from '../lib/conversationPageCache'
 // DOM waits remain functional checks. `maxTestMs` in perf-budget.json is an
 // independent advisory measurement and never changes this wait's result.
 configure({ asyncUtilTimeout: 15000 })
+
+// jsdom has no foreground window. Model an active document unless the test
+// explicitly changes focus.
+beforeEach(() => { vi.spyOn(document, 'hasFocus').mockReturnValue(true) })
 
 // Pure-logic test files opt out of jsdom with `@vitest-environment node`;
 // the DOM shims and the per-test DOM cleanup only apply where a DOM exists.

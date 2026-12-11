@@ -23,6 +23,10 @@ import type { RequestOptions } from './transport'
 import { get, request } from './transport'
 import type { OperationOutput, RunFilePreview, RunLiveInputAvailability, RunLiveInputRequest, RunLiveInputResult } from '@rainver/protocol'
 
+function requestRunStop(id: string, options: RequestOptions = {}) {
+  return commandReceipt('run.stop', { run_id: id }, options.idempotencyKey ?? crypto.randomUUID(), options)
+}
+
 const LIVE_INPUT_READBACK_ATTEMPTS = 6
 
 const LIVE_INPUT_READBACK_DELAY_MS = 500
@@ -32,7 +36,8 @@ const LIVE_INPUT_STATES: readonly RunLiveInputResult['state'][] = ['pending', 'd
 /** Current Room roster after a roster command; the receipt names only the Room. */
 // ── Runs (canonical API) ──────────────────────────────────────────────────
 export const runsApi = {
-  filePreview: (id: string, path: string, options?: RequestOptions) => request<RunFilePreview>("GET", `/runs/${id}/file-preview?path=${encodeURIComponent(path)}`, undefined, options),
+  /** `outputRef`: the launch that wrote the link (`RunTurn.outputs`); a Run output is then read from that launch only. */
+  filePreview: (id: string, path: string, options?: RequestOptions, outputRef?: string) => request<RunFilePreview>("GET", `/runs/${id}/file-preview?path=${encodeURIComponent(path)}${outputRef ? `&output_ref=${encodeURIComponent(outputRef)}` : ''}`, undefined, options),
   list: (params: {
     status?: string
     mode?: string
@@ -59,11 +64,7 @@ export const runsApi = {
   get:    (id: string, options: RequestOptions = {}) => get<Run>(`/runs/${id}`, options),
   logicalIO: (id: string, options: RequestOptions = {}) => get<RunLogicalIO>(`/runs/${id}/io`, options),
   status: (id: string, options: RequestOptions = {}) => get<RunStatusOut>(`/runs/${id}/status`, options),
-  // One keyed command; the process stop completes before the reply, then the Run is re-read.
-  stop:   async (id: string, options: RequestOptions = {}) => {
-    const receipt = await commandReceipt('run.stop', { run_id: id }, options.idempotencyKey ?? crypto.randomUUID(), options)
-    return get<Run>(`/runs/${encodeURIComponent(receipt.run_id)}`, { ...options, spaceId: receipt.space_id })
-  },
+  requestStop: requestRunStop,
   liveInput: (id: string, options: RequestOptions = {}) => get<RunLiveInputAvailability>(`/runs/${id}/live-input`, options),
   sendLiveInput: async (id: string, body: RunLiveInputRequest, options: RequestOptions = {}): Promise<RunLiveInputResult> => {
     const receipt = await commandReceipt('run.live_input.submit', { ...body, run_id: id }, options.idempotencyKey ?? crypto.randomUUID(), options)

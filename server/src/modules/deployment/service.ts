@@ -9,8 +9,8 @@ import type {
   DeploymentStatus,
   DeploymentStageEventRequest,
 } from "@rainver/protocol";
-import { withDbTransaction } from "../routeUtils/common.js";
-import { DeploymentRepository, isUniqueViolation } from "./repository.js";
+import { isUniqueViolation, withDbTransaction } from "../routeUtils/common.js";
+import { DeploymentRepository } from "./repository.js";
 
 /** ADR 0020 §4: the drain waits this long before the deployer proceeds anyway. */
 const DEFAULT_DRAIN_TIMEOUT_SECONDS = 600;

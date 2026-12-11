@@ -1,5 +1,5 @@
 import { useEffect, type CSSProperties } from 'react'
-import { Bookmark, Copy, Highlighter, MessageSquare, Quote } from 'lucide-react'
+import { Bookmark, Copy, Highlighter, MessageSquare, NotebookPen, Quote } from 'lucide-react'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
 import { cn } from '../../lib/utils'
@@ -15,6 +15,7 @@ interface ReaderSelectionToolbarProps {
   onPressChange?: (pressed: boolean) => void
   /** Copies the selected text as shown (no annotation is made). */
   onCopy?: () => void
+  onSaveExcerpt?: () => void
 }
 
 const ACTIONS: { type: ReaderAnnotationType; label: string; Icon: typeof Highlighter }[] = [
@@ -48,7 +49,7 @@ function visibleBounds() {
  * pointer the toolbar prefers the space below. Null means no position keeps
  * the selection uncovered; the toolbar then docks instead.
  */
-export function floatingToolbarStyle(rect: SelectionRect, bounds = visibleBounds(), preferBelow = window.matchMedia?.('(pointer: coarse)').matches === true): CSSProperties | null {
+export function floatingToolbarStyle(rect: SelectionRect, bounds = visibleBounds(), preferBelow = window.matchMedia?.('(pointer: coarse)').matches === true, extraAction = false): CSSProperties | null {
   const minTop = bounds.top + EDGE_GAP
   const maxTop = bounds.top + bounds.height - TOOLBAR_HEIGHT - EDGE_GAP
   const above = rect.top - TOOLBAR_HEIGHT - EDGE_GAP
@@ -57,7 +58,7 @@ export function floatingToolbarStyle(rect: SelectionRect, bounds = visibleBounds
   const fitsBelow = below <= maxTop
   const top = preferBelow ? (fitsBelow ? below : fitsAbove ? above : null) : (fitsAbove ? above : fitsBelow ? below : null)
   if (top === null) return null
-  const width = preferBelow ? TOUCH_TOOLBAR_WIDTH : TOOLBAR_WIDTH
+  const width = (preferBelow ? TOUCH_TOOLBAR_WIDTH : TOOLBAR_WIDTH) + (extraAction ? (preferBelow ? 44 : 36) : 0)
   const center = rect.left + rect.width / 2
   const minLeft = bounds.left + EDGE_GAP
   const maxLeft = Math.max(minLeft, bounds.left + bounds.width - width - EDGE_GAP)
@@ -71,10 +72,11 @@ export function ReaderSelectionToolbar({
   onAction,
   onPressChange,
   onCopy,
+  onSaveExcerpt,
 }: ReaderSelectionToolbarProps) {
   const { t } = useAppTranslation()
   const { keys } = useReaderShortcuts()
-  const style = hasUsableRect(selectionRect) ? floatingToolbarStyle(selectionRect) : null
+  const style = hasUsableRect(selectionRect) ? floatingToolbarStyle(selectionRect, undefined, undefined, Boolean(onSaveExcerpt)) : null
   useEffect(() => {
     if (!onPressChange) return
     // Release after the click that follows the press has run.
@@ -114,6 +116,9 @@ export function ReaderSelectionToolbar({
           <Icon className="size-4" />
         </Button>
       ))}
+      {onSaveExcerpt && <Button variant="ghost" size="icon" className="size-9" disabled={pending}
+        aria-label={t('knowledge_ui.inline_link.save_reader_excerpt')} title={t('knowledge_ui.inline_link.save_reader_excerpt')}
+        onClick={onSaveExcerpt}><NotebookPen className="size-4" /></Button>}
       {onCopy && <Button variant="ghost" size="icon" className="size-9" aria-label={t('reading.copyQuote')} title={t('reading.copyQuote')} onClick={onCopy}>
         <Copy className="size-4" />
       </Button>}

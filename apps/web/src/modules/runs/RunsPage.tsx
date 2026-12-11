@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { Play, FolderKanban, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { agentsApi, runsApi } from '../../api/client'
+import { ApiRequestError, agentsApi, runsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
 import type { AgentOut, Run } from '../../types/api'
@@ -17,13 +17,10 @@ import { PreviewBadge } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { ProjectFolderSelectors } from '../../components/ProjectFolderSelectors'
 import { ProviderTaskBadge, runActorLabel } from './runActor'
+import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
-}
-
-function RunRow({ r, agentName, onRefresh }: { r: Run; agentName: string | null; onRefresh: () => void }) {
+function RunRow({ r, agentName, onRefresh }: { r: Run; agentName: string | null; onRefresh: (id: string, status: Run['status']) => void }) {
   return (
     <Card className="p-4 flex flex-wrap items-start justify-between gap-3">
       <div className="space-y-2 min-w-0 flex-1">
@@ -37,9 +34,9 @@ function RunRow({ r, agentName, onRefresh }: { r: Run; agentName: string | null;
         </div>
         {(r.instruction || r.prompt) && <p className="text-sm font-medium">{r.instruction ?? r.prompt}</p>}
         <p className="text-xs text-muted-foreground">
-          {runActorLabel(r, agentName)} · created {fmt(r.created_at)}
-          {r.started_at && ` · started ${fmt(r.started_at)}`}
-          {r.ended_at && ` · ended ${fmt(r.ended_at)}`}
+          {runActorLabel(r, agentName)} · created {formatDateTime(r.created_at)}
+          {r.started_at && ` · started ${formatDateTime(r.started_at)}`}
+          {r.ended_at && ` · ended ${formatDateTime(r.ended_at)}`}
         </p>
         {r.status === 'failed' && r.error_message && (
           <p className="text-xs text-destructive border border-destructive/20 rounded p-2 bg-destructive/5">
@@ -59,14 +56,14 @@ function RunRow({ r, agentName, onRefresh }: { r: Run; agentName: string | null;
   )
 }
 
-function StopRunButton({ runId, onDone }: { runId: string; onDone: () => void }) {
+function StopRunButton({ runId, onDone }: { runId: string; onDone: (id: string, status: Run['status']) => void }) {
   const [busy, setBusy] = useState(false)
   async function stop() {
     setBusy(true)
     try {
-      await runsApi.stop(runId)
+      const receipt = await runsApi.requestStop(runId)
       toast.success('Stop requested')
-      onDone()
+      onDone(runId, receipt.status as Run['status'])
     } catch (e) {
       toast.error(errMsg(e))
     } finally {
@@ -81,27 +78,40 @@ function StopRunButton({ runId, onDone }: { runId: string; onDone: () => void })
 }
 
 export default function RunsPage() {
-  const { activeSpaceId, activeSpaceName, preferredSpaceId, spaces } = useSpace()
+  const { t } = useAppTranslation()
+  const { activeSpaceId, activeSpaceName, preferredSpaceId, spaces, userId } = useSpace()
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
   const browsingSpaceId = activeSpaceId ?? preferredSpaceId
   const browsingSpaceName = activeSpaceName ?? spaces.find(s => s.id === browsingSpaceId)?.name ?? null
 
-  const [runs, setRuns] = useState<Run[]>([])
+  const [runPage, setRunPage] = useState<{ scope: string; rows: Run[] } | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [agents, setAgents] = useState<AgentOut[]>([])
   const [loading, setLoading] = useState(true)
+  const [refresh, setRefresh] = useState(0)
   const [fStatus, setFStatus] = useState('')
   const [fMode, setFMode] = useState('')
   const fAgent = searchParams.get('agent_id') ?? ''
   const [fWs, setFWs] = useState('')
+  const listScope = JSON.stringify([browsingSpaceId, userId, fStatus, fMode, fAgent, fWs, projectFilter])
+  const runs = runPage?.scope === listScope ? runPage.rows : []
+  function refreshAfterStop(id: string, status: Run['status']) {
+    setRunPage(current => current && ({
+      ...current,
+      rows: current.rows.map(run => run.id === id ? { ...run, status } : run),
+    }))
+    setRefresh(value => value + 1)
+  }
 
   // Filters change faster than the list answers; only the latest request's
   // rows are shown, as loadSubs already does for its own reads.
   const listRequest = useRef(0)
   const load = useCallback(async () => {
     const request = ++listRequest.current
+    setLoadError(null)
     if (!browsingSpaceId) {
-      setRuns([])
+      setRunPage(null)
       setLoading(false)
       return
     }
@@ -116,17 +126,17 @@ export default function RunsPage() {
         project_id: projectFilter || undefined,
       })
       if (request !== listRequest.current) return
-      setRuns(data)
+      setRunPage({ scope: listScope, rows: data })
     } catch (e) {
       if (request !== listRequest.current) return
-      toast.error(errMsg(e))
-      setRuns([])
+      if (e instanceof ApiRequestError && [401, 403, 404].includes(e.status)) setRunPage(null)
+      setLoadError(errMsg(e))
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [fStatus, fMode, fAgent, fWs, projectFilter, browsingSpaceId])
+  }, [fStatus, fMode, fAgent, fWs, projectFilter, browsingSpaceId, listScope])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => { void load() }, [load, refresh])
   useEffect(() => {
     if (!browsingSpaceId) return
     agentsApi.list({ limit: '200', status: 'active' }).then(setAgents).catch(error => toast.error(errMsg(error)))
@@ -249,18 +259,24 @@ export default function RunsPage() {
         <Button variant="secondary" size="sm" onClick={load}>Refresh</Button>
       </div>
 
+      {!loading && loadError !== null && (
+        <div role="alert" className="space-y-2 text-sm text-destructive">
+          <p>{loadError}</p>
+          <Button size="sm" variant="outline" onClick={() => setRefresh(value => value + 1)}>{t('pagination.retry')}</Button>
+        </div>
+      )}
       {loading ? (
         <Card className="p-6 space-y-3">
           <Skeleton className="h-24 w-full" />
           <Skeleton className="h-24 w-full" />
         </Card>
-      ) : runs.length === 0 ? (
+      ) : runs.length === 0 ? loadError === null && (
         <Card className="p-10 text-center text-sm text-muted-foreground">
           {browsingSpaceId ? 'No runs in this operational space.' : 'Select an operational space to browse runs.'}
         </Card>
       ) : (
         <div className="space-y-3">
-          {runs.map(r => <RunRow key={r.id} r={r} agentName={agentName(r.agent_id) ?? null} onRefresh={load} />)}
+          {runs.map(r => <RunRow key={r.id} r={r} agentName={agentName(r.agent_id) ?? null} onRefresh={refreshAfterStop} />)}
         </div>
       )}
     </div>

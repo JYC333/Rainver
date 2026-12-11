@@ -16,6 +16,7 @@ import {canWriteProject} from '../projects/access.js';
 import {assessWorkspaceRetention,classifyLocationRefs,hostReleasesRefs,recordRetention,RECLAIM_PROTOCOL} from './workspaceRetention.js';
 import {CONFIRMED_REF_FAILURES,requiredRefLevel,HISTORY_CHECKPOINT_PROTOCOL} from './workspaceRefRelease.js';
 import {reconcilePublishedWorkspaceChild,reconcileWorkspaceAdoption} from './workspaceAdoption.js';
+import {settlePublishedSquashPredecessors} from './workspaceSquashSettlement.js';
 
 /** Bounded database reconciliation. It repairs intent delivery, never invents completion. */
 export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:string,options:{hostId?:string;after?:string;hosts?:HostConnectionRegistry}={}){
@@ -54,7 +55,10 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
    if(w.state!=='retired'){
    await closeEndedNativeWorkspaceRequests(tx,w.id);
    const candidates=(await tx.query<{type:string;key:string;payload:Record<string,unknown>}>(`SELECT 'execution_workspace_complete' AS type,c.id AS key,jsonb_build_object('change_set_id',c.id) AS payload FROM workspace_change_sets c WHERE c.workspace_id=$1 AND c.state='ready'
-    UNION ALL SELECT 'task_merge',m.id,jsonb_build_object('merge_id',m.id,'workspace_id',m.workspace_id) FROM task_merges m WHERE m.workspace_id=$1 AND m.status IN ('queued','rebasing','resolving','verifying','waiting_local_changes') AND COALESCE(m.detail_json->>'native_integration','false')<>'true'
+    UNION ALL SELECT 'task_merge',m.id,jsonb_build_object('merge_id',m.id,'workspace_id',m.workspace_id) FROM task_merges m
+     WHERE m.workspace_id=$1 AND m.status IN ('queued','rebasing','resolving','verifying','waiting_local_changes')
+      AND (COALESCE(m.detail_json->>'native_integration','false')<>'true'
+       OR (m.status IN ('resolving','verifying') AND m.detail_json->>'background_merge_run_id'=m.detail_json->>'reply_owner_run_id'))
     UNION ALL SELECT 'execution_workspace_native_integrate',c.id,jsonb_build_object('change_set_id',c.id,'request_id',c.verification_json->'native_request'->>'id') FROM workspace_change_sets c WHERE c.workspace_id=$1 AND c.state IN ('open','integrating') AND c.verification_json->'native_progress'->>'status'='pending'`,[w.id])).rows;
    for(const candidate of candidates){
     const active=(await tx.query(`SELECT 1 FROM jobs WHERE job_type=$1 AND status IN ('pending','claimed','running') AND payload_json @> $2::jsonb LIMIT 1`,[candidate.type,JSON.stringify(candidate.payload)])).rowCount;
@@ -104,6 +108,7 @@ export async function reconcileExecutionWorkspaces(db:Queryable,workspaceRoot:st
    }
   });
   if(!hosts.isOnline(w.execution_host_id))continue;
+  try{recovered+=await settlePublishedSquashPredecessors(db,w,user,hosts,workspaceRoot);}catch{/* retried next pass */}
   const proofWaiting=w.retention_json?.proof_refused_reason==='unmerged_source'||Object.values(w.cleanup_json??{}).some(r=>r.state==='retry_wait'&&r.error?.startsWith('checkpoint_not_in_'));
   if(await reconcilePublishedWorkspaceChild(db,w,user,hosts,workspaceRoot))recovered++;
   // Settled work already in the target (external merge/squash/rewrite) or with

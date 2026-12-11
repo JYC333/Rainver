@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "120",
+  "name": "Rainver Browser Tab",
+  "version": "0.9.1",
+  "description": "Share a selected browser tab through the Rainver Browser connector.",
+  "permissions": ["activeTab", "scripting", "storage", "tabCapture"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Share this tab with Rainver" }
+}

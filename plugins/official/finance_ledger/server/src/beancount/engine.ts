@@ -73,7 +73,7 @@ export class FinanceLedgerEngine {
       this.directiveRepository.listMetaStackEvents(db, spaceId, bookId),
       this.repository.listAccounts(db, spaceId, bookId, viewerUserId),
       this.repository.listCommodities(db, spaceId, bookId),
-      this.repository.listTransactions(db, spaceId, bookId, viewerUserId),
+      this.repository.listTransactions(db, spaceId, bookId, viewerUserId, true),
       this.directiveRepository.listBalanceAssertions(db, spaceId, bookId, "posted"),
       this.directiveRepository.listPads(db, spaceId, bookId, "posted"),
       this.directiveRepository.listPrices(db, spaceId, bookId, "posted"),
@@ -236,14 +236,9 @@ export class FinanceLedgerEngine {
       });
     }
 
+    const groups = await this.repository.postingsByTransaction(db, spaceId, bookId, transactions.map(t => t.directive_id), viewerUserId);
     for (const transaction of transactions) {
-      if (transaction.directive.status !== "posted") continue;
-      const postings = await this.repository.getTransactionPostings(
-        db,
-        spaceId,
-        bookId,
-        transaction.directive_id,
-      );
+      const postings = groups.get(transaction.directive_id) ?? [];
       entries.push({
         type: "transaction",
         date: transaction.directive.date,

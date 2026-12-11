@@ -4,7 +4,7 @@
  * - `GET  /api/v1/sources/gmail/connections` — the caller's connections in the active Space
  * - `POST /api/v1/sources/gmail/oauth/start` — a new single-use attempt; returns Google's URL
  * - `GET  /api/v1/sources/gmail/oauth/callback` — the fixed redirect URI; consumes the attempt once
- *   and redirects to `/sources?gmail=<fixed result code>` (no code, token or id in the URL)
+ *   and redirects to `/connectors?gmail=<fixed result code>#gmail` (no code, token or id in the URL)
  * - `POST /api/v1/sources/gmail/connections/:connectionId/disconnect` — `source.gmail.connection.disconnect`
  * - `DELETE /api/v1/sources/gmail/connections/:connectionId` — `source.gmail.connection.forget`
  *
@@ -59,6 +59,7 @@ import { readGmailThread } from "./gmailMailReads.js";
 import { listGmailReadAuditBounded, listGmailSelectionsBounded } from "./gmailSelections.js";
 import { gmailPageScope } from "./gmailReadDeadline.js";
 import { completeGmailOAuth, GmailLifecycleError, startGmailOAuth } from "./gmailOAuthFlow.js";
+import { registerGmailConnectorRoutes } from "./gmailConnectorRoutes.js";
 
 function noStore(reply: FastifyReply, requestId: string): FastifyReply {
   return reply.header("x-request-id", requestId).header("cache-control", "private, no-store").header("referrer-policy", "no-referrer");
@@ -75,6 +76,7 @@ function clientSignal(reply: FastifyReply): AbortSignal {
 
 export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext): void {
   const { config } = context;
+  registerGmailConnectorRoutes(app, config);
   const identityOr = async (request: FastifyRequest, reply: FastifyReply, requestId: string) => {
     const identity = await introspectIdentity(config, request, reply);
     if (identity.ok) return identity;
@@ -225,7 +227,7 @@ export function registerGmailRoutes(app: FastifyInstance, context: ModuleContext
       // Never echo the query (code/state) or an upstream message.
       result = "gmail_connection_unavailable";
     }
-    const target = new URL("/sources", config.frontendUrl);
+    const target = new URL("/connectors#gmail", config.frontendUrl);
     target.searchParams.set("gmail", result);
     return reply.redirect(target.toString(), 303);
   });

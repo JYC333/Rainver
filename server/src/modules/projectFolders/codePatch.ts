@@ -21,7 +21,7 @@ import type {
   ProposalApplyResult,
   ProposalApplierRegistry,
 } from "../proposals/applierRegistry.js";
-import { assertWriteStaysInsideRoot, FolderWriteError, locationGitOutput, runLocationGit, validatePath } from "@rainver/folder-read";
+import { assertWriteStaysInsideRoot, FolderWriteError, runLocationGit, validatePath } from "@rainver/folder-read";
 import { resolveActiveServerHostLocation, locationAbsoluteRoot } from "./workspaceLocations.js";
 import { PgProjectFolderRepository } from "./repository.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
@@ -308,29 +308,65 @@ export async function collectWorktreeChanges(
       skipped.push({ path, status: code, reason: "not_utf8" });
       continue;
     }
-    const preimage = await preimageForPath(worktreePath, path, baseCommitSha);
     operations.push({
       type: "replace_file",
       path,
       content,
-      preimage_sha256: preimage.exists ? sha256(preimage.content) : null,
-      preimage_exists: preimage.exists,
+      preimage_sha256: null,
+      preimage_exists: false,
     });
+  }
+  if (operations.length) {
+    const ok = await readPatchPreimages(worktreePath, baseCommitSha ?? "HEAD", operations);
+    if (!ok) return { operations: [], skipped: [...skipped, { path: ".", status: "error", reason: "git_preimage_failed" }] };
   }
   return { operations, skipped };
 }
 
-async function preimageForPath(
-  worktreePath: string,
-  path: string,
-  baseCommitSha: string | null,
-): Promise<{ exists: boolean; content: Buffer }> {
-  const rev = baseCommitSha ? `${baseCommitSha}:${path}` : `HEAD:${path}`;
-  try {
-    return { exists: true, content: Buffer.from(await locationGitOutput(["show", rev], worktreePath, 30_000), "utf8") };
-  } catch {
-    return { exists: false, content: Buffer.alloc(0) };
-  }
+/** Hash each original blob as git streams it. Large preimages can span many
+ * chunks, and a missing file has only its response header. */
+async function readPatchPreimages(worktree: string, base: string, operations: CodePatchOperation[]) {
+  const objects = operations.map(op => `${base}:${op.path}`);
+  let index = 0;
+  let header = "";
+  let remaining = 0;
+  let hash: ReturnType<typeof createHash> | null = null;
+  const result = await runLocationGit(["cat-file", "--batch=%(objecttype) %(objectsize)"], worktree, 30_000, {
+    input: objects.join("\n") + "\n",
+    onStdout(chunk) {
+      let pos = 0;
+      while (pos < chunk.length) {
+        if (index >= operations.length) return false;
+        if (hash) {
+          const size = Math.min(remaining, chunk.length - pos);
+          hash.update(chunk.subarray(pos, pos + size));
+          pos += size;
+          remaining -= size;
+          if (pos === chunk.length) break;
+          if (chunk[pos++] !== 10 || remaining !== 0) return false;
+          operations[index]!.preimage_exists = true;
+          operations[index++]!.preimage_sha256 = hash.digest("hex");
+          hash = null;
+        } else {
+          const newline = chunk.indexOf(10, pos);
+          // latin1 preserves individual bytes when a UTF-8 path spans chunks.
+          header += chunk.toString("latin1", pos, newline < 0 ? chunk.length : newline);
+          if (newline < 0) break;
+          pos = newline + 1;
+          const line = Buffer.from(header, "latin1").toString("utf8");
+          header = "";
+          if (line === objects[index] + " missing") { index++; continue; }
+          const match = /^blob (\d+)$/.exec(line);
+          if (!match) return false;
+          remaining = Number(match[1]);
+          if (!Number.isSafeInteger(remaining)) return false;
+          hash = createHash("sha256");
+        }
+      }
+      return true;
+    },
+  });
+  return result.code === 0 && !result.stopped && index === operations.length && !header && !hash;
 }
 
 async function applyCodePatchProposal(context: ProposalApplyContext): Promise<ProposalApplyResult> {

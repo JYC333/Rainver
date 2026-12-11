@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { PoolClient } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
@@ -7,6 +9,9 @@ import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { RUN_CANCELLATION_RECONCILE_JOB } from "../src/modules/jobs/agentRunGeneration.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
 import { JobWorker } from "../src/modules/jobs/worker.js";
+import { runJobWorkerPool } from "../src/modules/jobs/workerPool.js";
+import { lockCurrentJobClaim } from "../src/modules/jobs/effectAuthority.js";
+import { settleJobReceipt } from "../src/modules/jobs/settleReceipt.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
@@ -14,6 +19,8 @@ import { jobsModule } from "../src/modules/jobs/index.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
 import { registerAgentRunHandler } from "../src/modules/runs/agentRunHandler.js";
 import { sharedHostConnectionRegistry, type HostFrameSink } from "../src/modules/hosts/connectionRegistry.js";
+import { waitForBlockedBy } from "./support/lockWait.js";
+import { executeSourceDispatch } from "../src/modules/sources/sourceDispatchExecution.js";
 
 /**
  * What the job queue owes the Run behind a job it stops carrying.
@@ -30,7 +37,7 @@ const SPACE = "7a111111-1111-4111-8111-111111111111";
 const OWNER = "7a222222-2222-4222-8222-222222222222";
 const PROJECT = "7a333333-3333-4333-8333-333333333333";
 
-const db = useTestDatabase(import.meta.filename, { max: 2 });
+const db = useTestDatabase(import.meta.filename, { max: 3 });
 
 beforeEach(async () => {
   if (!db.available) return;
@@ -63,6 +70,160 @@ async function runStatus(runId: string): Promise<{ status: string; error_code: s
     error_code: result.rows[0]?.error_json?.error_code ?? null,
   };
 }
+
+it.for(["committed", "delayed_commit", "rolled_back", "confirmation_fault", "rollback_confirmation_fault", "worker_confirmation_fault"] as const)("handles terminal settlement (%s) without rebuilding the receipt in that claim", async (outcome, ctx) => {
+  if (!db.available) return ctx.skip();
+  const queue = new PgJobQueueRepository(db.pool);
+  const type = "terminal_receipt_fixture";
+  const retryAfterRollback = outcome === "rollback_confirmation_fault";
+  const workerConfirmationFault = outcome === "worker_confirmation_fault";
+  const job = await queue.enqueue({ job_type: type, space_id: SPACE, user_id: OWNER, max_attempts: retryAfterRollback ? 2 : 1, payload: {} });
+  const receipt = { value: { answer: "Synthetic settled answer" } };
+  let faultInjected = false;
+  let built = 0;
+  let sends = 0;
+  const pendingCommit = Promise.withResolvers<PoolClient>();
+  const pool = new Proxy(db.pool, {
+    get(target, property) {
+      if (property === "connect") return async () => {
+        const client = await target.connect();
+        let commitInFlight = false;
+        return new Proxy(client, {
+          get(connection, method) {
+            if (method === "query") return async (sql: string, args?: unknown[]) => {
+              if (sql === "COMMIT" && !faultInjected && !workerConfirmationFault) {
+                faultInjected = true;
+                if (outcome === "delayed_commit") {
+                  // Model a severed client while the server still owns its
+                  // transaction. The test resolves COMMIT on that backend.
+                  commitInFlight = true;
+                  pendingCommit.resolve(connection);
+                } else {
+                  await connection.query(outcome === "rolled_back" || retryAfterRollback ? "ROLLBACK" : "COMMIT");
+                }
+                throw new Error("Synthetic lost commit acknowledgement");
+              }
+              if (outcome === "confirmation_fault" && faultInjected && sql.includes("FROM jobs") && sql.endsWith("FOR SHARE")) {
+                throw new Error("Synthetic database fault reading receipt");
+              }
+              if (retryAfterRollback && faultInjected && sql.includes("FROM jobs") && sql.endsWith("FOR SHARE")) {
+                return connection.query("SELECT 'synthetic private query value'::integer");
+              }
+              if (sql === "ROLLBACK" && commitInFlight) throw new Error("Synthetic disconnected settlement client");
+              return connection.query(sql, args);
+            };
+            if (method === "release" && commitInFlight) return () => undefined;
+            const value = Reflect.get(connection, method);
+            return typeof value === "function" ? value.bind(connection) : value;
+          },
+        });
+      };
+      const value = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const registry = new JobHandlerRegistry();
+  registry.register(type, async envelope => {
+    if (outcome === "delayed_commit" || retryAfterRollback || workerConfirmationFault) await executeSourceDispatch(db.pool, envelope, async () => {
+      sends++;
+      return { synthetic_provider_receipt: true };
+    });
+    return settleJobReceipt(pool, envelope, async tx => {
+      await lockCurrentJobClaim(tx, envelope);
+      built++;
+      return receipt;
+    });
+  });
+  const worker = new JobWorker(queue, registry, "lost-commit-worker", [type]);
+  if (workerConfirmationFault) {
+    vi.spyOn(queue, "confirmCompletedJob").mockImplementationOnce(async () => {
+      await db.pool.query("SELECT 'synthetic private query value'::integer");
+      return false;
+    });
+  }
+  if (retryAfterRollback || workerConfirmationFault) {
+    const fail = vi.spyOn(queue, "failJob");
+    const error = vi.fn(), warn = vi.fn();
+    let processed = false;
+    await runJobWorkerPool([{ async processOne(wake) {
+      try { return await worker.processOne(wake); }
+      finally { processed = true; }
+    } }], {
+      stopped: () => processed, pollIntervalMs: 1, postWakeRecheckMs: 1, log: { error, warn },
+    });
+    expect(error.mock.calls).toEqual([[
+      `[jobs-worker] loop error: Job ${job.id} terminal receipt confirmation failed (category=database_other, sqlstate=22P02)`,
+    ]]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(fail).not.toHaveBeenCalled();
+    expect((await queue.getEvents(job.id)).filter(event => event.event_type === "error" || event.message === "Job completed successfully")).toEqual([]);
+    expect({ built, sends }).toEqual({ built: 1, sends: 1 });
+    if (workerConfirmationFault) {
+      expect(await queue.getJob(job.id)).toMatchObject({ status: "completed", result_json: receipt });
+      await expect(worker.processOne()).resolves.toEqual({ status: "idle" });
+      return;
+    }
+    expect(await queue.getJob(job.id)).toMatchObject({ status: "running", result_json: { synthetic_provider_receipt: true } });
+
+    await db.pool.query("UPDATE jobs SET heartbeat_at=now()-interval '20 minutes' WHERE id=$1", [job.id]);
+    expect(await queue.reclaimStuckJobs()).toMatchObject({ reclaimed_count: 1, exhausted_jobs: [], failures: [] });
+    expect(await queue.getJob(job.id)).toMatchObject({ status: "pending" });
+    await expect(worker.processOne()).resolves.toMatchObject({ status: "completed", job_id: job.id });
+    expect(await queue.getJob(job.id)).toMatchObject({ status: "completed", result_json: receipt });
+    expect({ built, sends }).toEqual({ built: 2, sends: 1 });
+    return;
+  }
+  const status = outcome === "rolled_back" ? "failed" : "completed";
+  const running = worker.processOne();
+  if (outcome === "delayed_commit") {
+    const client = await Promise.race([
+      pendingCommit.promise, running.then(() => { throw new Error("Job ended before the synthetic COMMIT fault"); }),
+    ]);
+    try {
+      const pid = Number((await client.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await waitForBlockedBy(db.pool, pid);
+      await delay(2200); // Past the former two-second lock timeout.
+      await client.query("COMMIT");
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+      await Promise.allSettled([running]);
+    }
+    expect(sends).toBe(1);
+  }
+  if (outcome === "confirmation_fault") {
+    await expect(running).rejects.toMatchObject({
+      message: `Job ${job.id} terminal receipt confirmation failed`,
+      cause: { message: "Synthetic database fault reading receipt" },
+    });
+  } else {
+    expect(await running).toMatchObject({ status, job_id: job.id });
+  }
+  expect(await queue.getJob(job.id)).toMatchObject({ status, result_json: status === "completed" ? receipt : null });
+  const events = await queue.getEvents(job.id);
+  expect(events.some(event => event.event_type === "error")).toBe(outcome === "rolled_back");
+  expect(events.filter(event => event.message === "Job completed successfully")).toHaveLength(
+    outcome === "committed" || outcome === "delayed_commit" ? 1 : 0,
+  );
+  expect(await worker.processOne()).toEqual({ status: "idle" });
+  expect(faultInjected).toBe(true);
+  expect(built).toBe(1);
+});
+
+it("skips a failure report when another worker now owns the Job", async () => {
+  const queue = new PgJobQueueRepository(db.pool);
+  const type = "lost_claim_fixture";
+  const job = await queue.enqueue({ job_type: type, space_id: SPACE, user_id: OWNER, payload: {} });
+  const registry = new JobHandlerRegistry();
+  registry.register(type, async () => {
+    await db.pool.query("UPDATE jobs SET claimed_by=$2 WHERE id=$1", [job.id, "next-worker"]);
+    throw new Error("Synthetic late handler failure");
+  });
+  const worker = new JobWorker(queue, registry, "previous-worker", [type]);
+  await expect(worker.processOne()).resolves.toEqual({ status: "skipped", job_id: job.id });
+  expect(await queue.getJob(job.id)).toMatchObject({ status: "running", claimed_by: "next-worker", error: null });
+  expect((await queue.getEvents(job.id)).map(event => event.event_type)).toEqual(["status_change"]);
+});
 
 describe("job settlement of the Run behind a job (real Postgres)", () => {
   it("cancels the queued ProviderTask Run of a cancelled provider_task_run job", async (ctx) => {
@@ -298,6 +459,31 @@ describe("jobs routes (real Postgres)", () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({ total: 1 });
       expect(response.json().items).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("paginates jobs by descending ID when creation times match", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const jobs = new PgJobQueueRepository(db.pool);
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) {
+      const job = await jobs.enqueue({ job_type: "extract_text", space_id: SPACE, user_id: OWNER, payload: {} });
+      ids.push(job.id);
+    }
+    await db.pool.query("UPDATE jobs SET created_at = now() WHERE id = ANY($1::varchar[])", [ids]);
+
+    const server = app();
+    try {
+      const expected = ids.toSorted().reverse();
+      for (const offset of [0, 2]) {
+        const response = await server.inject({ method: "GET", url: `/api/v1/jobs?job_type=extract_text&limit=2&offset=${offset}` });
+        expect(response.statusCode, response.body).toBe(200);
+        const page = response.json<{ items: { id: string }[]; total: number }>();
+        expect(page.total).toBe(3);
+        expect(page.items.map(job => job.id)).toEqual(expected.slice(offset, offset + 2));
+      }
     } finally {
       await server.close();
     }

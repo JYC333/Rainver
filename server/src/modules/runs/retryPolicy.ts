@@ -14,7 +14,18 @@ export const RESUME_SESSION_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "resume_session_unconfirmed",
   "isolated_session_resume_refused",
   "sensitive_resume_unconfirmed",
+  // The personal Assistant's retained context holds rows of a Space that no longer passes (`personalResumeStale`).
+  "model_sources_changed",
 ]);
+
+/**
+ * A resumed launch's bind could not settle its judgement: a Provider route it judged changed in every transaction it
+ * was judged in (`bindAttemptLaunchAfterResumeCheck`, `BIND_JUDGEMENTS`). Nothing was judged stale, bound or sent, and the
+ * vendor session and its retained context are kept, so sending the message again continues the same session. Not a
+ * resume refusal above (a later attempt need not meet it), and not retried by the Supervisor: a retry may take a
+ * fallback route, whose launch could not resume this session — the person resends instead.
+ */
+export const MODEL_ROUTE_UNSETTLED = "model_route_unsettled";
 
 const RETRYABLE_RUN_ERROR_CODES = new Set([
   EXECUTION_CONTROLLER_LOST,

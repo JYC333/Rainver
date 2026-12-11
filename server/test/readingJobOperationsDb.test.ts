@@ -43,6 +43,31 @@ it('owner may stop after Source and Project access are withdrawn',async()=>{
  await db.pool.query("UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2",[PROJECT,OWNER]);
  expect((await write()).statusCode).toBe(200);
 });
+it('checks owner cancellation eligibility without changing the operation or exposing it to another member',async()=>{
+ await db.pool.query("UPDATE source_connections SET capture_policy='reference_only',status='archived' WHERE id=$1",[CONNECTION]);
+ await db.pool.query("UPDATE project_members SET status='revoked' WHERE project_id=$1 AND user_id=$2",[PROJECT,OWNER]);
+ const snapshot=async()=>({
+  runs:(await db.pool.query('SELECT * FROM runs WHERE id=$1',[run])).rows,
+  operations:(await db.pool.query('SELECT * FROM extraction_jobs WHERE id=$1',[operation])).rows,
+  jobs:(await db.pool.query('SELECT * FROM jobs ORDER BY id')).rows,
+  receipts:(await db.pool.query('SELECT * FROM operation_idempotency')).rows,
+  decisions:(await db.pool.query('SELECT count(*) FROM policy_decision_records')).rows,
+ });
+ const before=await snapshot();
+ const eligibility=(id:string)=>app.inject({method:'GET',url:`/api/v1/spaces/${SPACE}/projects/${PROJECT}/reading/deep-reads/${id}/cancel-eligibility`});
+ const owner=await eligibility(operation);
+ expect(owner.statusCode,owner.body).toBe(200);
+ expect(String(owner.headers['cache-control']).split(/,\s*/)).toEqual(expect.arrayContaining(['private','no-store']));
+ expect(owner.json()).toEqual({can_request_cancel:true});
+ __setAuthIdentityForTests({spaceId:SPACE,userId:MEMBER});
+ for(const id of [operation,randomUUID()]){
+  const response=await eligibility(id);
+  expect(response.statusCode,response.body).toBe(200);
+  expect(String(response.headers['cache-control']).split(/,\s*/)).toEqual(expect.arrayContaining(['private','no-store']));
+  expect(response.json()).toEqual({can_request_cancel:false});
+ }
+ expect(await snapshot()).toEqual(before);
+});
 it('a late audit failure rolls back Run and attempt intent and receipt; same-key recovery succeeds',async()=>{
  const key=randomUUID();
  await db.pool.query("CREATE FUNCTION refuse_deep_cancel_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit unavailable'; END $$");
@@ -167,6 +192,7 @@ it('concurrent starts under distinct keys serialize before item write locks and 
  const counts=async()=>Number((await db.pool.query('SELECT count(*) AS n FROM jobs')).rows[0].n),before=await counts();
  const start=()=>app.inject({method:'POST',url:`/api/v1/spaces/${SPACE}/projects/${PROJECT}/reading/items/${item}/deep-reads`,headers:{'idempotency-key':randomUUID()},payload:{agent_id:AGENT,runtime_profile_id:PROFILE}});
  const results=await Promise.all([start(),start()]);for(const result of results)expect(result.statusCode,result.body).toBe(200);
+ expect(results.map(result=>result.json().data.reused_generation).filter(value=>value!==undefined)).toEqual([1]);
  expect(results[0].json().data.processing_id).toBe(results[1].json().data.processing_id);
  expect(results[0].json().data.run_id).toBe(results[1].json().data.run_id);expect(await counts()).toBe(before+1);
 });

@@ -87,7 +87,9 @@ export function nonSupersededMessageSql(alias: string): string {
 /**
  * The human transcript of a Room conversation: the visible path, minus
  * `room_display = internal` execution instructions and retry-superseded
- * replies. Agent replay and continuation lookups read internal rows.
+ * replies. Superseded integration notices also leave the transcript when
+ * the saved batch is confirmed in a later publication.
+ * Agent replay and continuation lookups read internal rows.
  * List, preview, and summary surfaces that people see must not.
  */
 export function visibleRoomTranscriptSql(input: {
@@ -97,6 +99,16 @@ export function visibleRoomTranscriptSql(input: {
 }): string {
   return `${visibleMessagePathSql(input)}
     AND COALESCE(${input.alias}.metadata_json->>'room_display', 'conversation') <> 'internal'
+    AND NOT (
+      ${input.alias}.role='system'
+      AND COALESCE(${input.alias}.metadata_json->>'room_display','')='system_notice'
+      AND COALESCE(${input.alias}.metadata_json->>'execution_event','')='workspace_integration'
+      AND COALESCE(${input.alias}.metadata_json->'execution_details'->>'outcome','') IN ('failed','conflict','verification_failed','repair_started')
+      AND EXISTS (SELECT 1 FROM workspace_change_sets settled_change
+        WHERE settled_change.id=${input.alias}.metadata_json->'execution_details'->>'change_set_id'
+          AND settled_change.space_id=${input.alias}.space_id AND settled_change.state='no_changes'
+          AND settled_change.verification_json ? 'adopted_by_change_id')
+    )
     AND ${nonSupersededMessageSql(input.alias)}`;
 }
 

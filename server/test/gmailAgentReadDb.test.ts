@@ -328,9 +328,17 @@ describe("ADR 0032 on-demand Gmail reads for an Agent", () => {
       { role: "user", content: "Edited excerpt.", user_id: member, run_id: null, metadata_json: {
         shared_from: "private_gmail_summary", source_project_id: project, sensitive_reads: [{ plugin_id: "core:gmail", owner_user_id: member }],
         sensitive_reads_version: 2,
+        // The source conversation's other source facts travel with the excerpt; this one held only the owner's read.
+        source_facts: { ordinary_source_owner_user_ids: [], personal_memory_grant_ids: [], personal_reads: [] }, source_facts_version: 2,
       } },
     ]);
     expect((await db.pool.query(`SELECT 1 FROM runs WHERE session_id=$1`, [destination])).rows).toEqual([]);
+    // The inheritance record stays on the server: a Room reader — the other member or the sender — sees the excerpt and
+    // that it was shared, never whose reads, grants or private content its source conversation held, nor its Project.
+    for (const reader of [spaceOwner, member]) {
+      const read = await new PgSessionRepository(db.pool).listRoomMessages(space, reader, room, destination, 50, 0);
+      expect(read?.map((message) => [message.content, message.metadata_json])).toEqual([["Edited excerpt.", { shared_from: "private_gmail_summary" }]]);
+    }
     // The Room keeps the read's Project constraint: its later Runs inherit the owner's Gmail read.
     expect(await sensitiveConversationReads(db.pool, space, destination)).toEqual({ reads: [{ pluginId: "core:gmail", ownerUserId: member }], complete: true });
     // The source Run's reads decide by the shared rule: an unknown owner, an old entry whose owner cannot be

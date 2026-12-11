@@ -51,8 +51,11 @@ import { assertCurrentActor } from "../../systemActions/operations/actor.js";
 import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
 import { gmailAgentReadAvailable } from "./gmailAgentReadAvailability.js";
+import { gmailAgentTransportFailure } from "./gmailAgentReadErrors.js";
 import { runCarriesWithdrawnPrivateReadBinding } from "./gmailPrivateReadBinding.js";
-import { readGmailForAgent } from "./gmailAgentReads.js";
+import { runToolRequest } from "../../runs/runToolRequest.js";
+import { runLaunchIsCurrent } from "./gmailApplicationUpdateRuns.js";
+import { readGmailForAgent, type GmailBackfillItem } from "./gmailAgentReads.js";
 import { GmailReadError, recheckGmailRead, type GmailReadSnapshot } from "./gmailReadAuthority.js";
 import { GMAIL_CONSENT_ID, gmailAgentReadConsentLive, gmailAgentReadConsentProject } from "./gmailAgentReadGrants.js";
 import { assertProjectReadableLocked } from "../../projects/access.js";
@@ -68,6 +71,7 @@ interface ReleaseFacts {
   /** The consent's Project, locked first at release. */
   projectId: string;
   messageIds: string[];
+  backfill?: { launch_id: string; grant_id: string; items: GmailBackfillItem[] };
   truncated: boolean;
   requestId: string;
 }
@@ -85,38 +89,11 @@ function refuse(status: 409 | 422 | 429, code: string, extra: Record<string, unk
   return new OperationRefusal(status, "sources", MESSAGES[code] ?? code.replaceAll("_", " "), { code, ...extra });
 }
 
-function gmailReadFailureMessage(error: GmailReadError): string {
-  const { stage, cause, upstream_status, upstream_reason } = error.diagnostic;
-  const details = [
-    stage?.replaceAll("_", " "), error.code, cause?.replaceAll("_", " "),
-    upstream_status === undefined ? undefined : `Google HTTP ${upstream_status}`, upstream_reason,
-  ].filter(Boolean);
-  return `Gmail read failed (${details.join(", ")}).`;
-}
-
-class GmailAgentReadUnavailable extends OperationError {
-  constructor(private readonly failure: GmailReadError) {
-    super("operation_temporarily_unavailable", 503, true, "sources");
-  }
-
-  override body(requestId: string) {
-    const body = super.body(requestId);
-    body.error.message = gmailReadFailureMessage(this.failure);
-    body.error.metadata = { code: this.failure.code, ...this.failure.diagnostic };
-    return body;
-  }
-}
-
-/** Only fixed codes and allowlisted fields reach the tool result and Run log. */
+/** Authorization refusals keep their own response; transport diagnostics are shared. */
 function fromGmailError(error: GmailReadError): OperationError {
   if (error.code === "gmail_not_found") return hidden();
-  if (error.status === 429) {
-    return new OperationRefusal(429, "sources", gmailReadFailureMessage(error), {
-      code: error.code, ...error.diagnostic, ...(error.retryAt ? { retry_at: error.retryAt } : {}),
-    });
-  }
   if (error.status === 409 || error.status === 422) return refuse(error.status, error.code);
-  return new GmailAgentReadUnavailable(error);
+  return gmailAgentTransportFailure(error);
 }
 
 async function runSession(db: Queryable, actor: OperationActor): Promise<string | null> {
@@ -211,7 +188,7 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
           return readGmailForAgent(config, pool, {
             spaceId: actor.space_id, ownerUserId: person, connectionId: connection.id, projectId,
             query: input.query ?? null, max: input.max_messages ?? GMAIL_AGENT_PAGE_SIZE.default,
-            pageToken: input.page_token,
+            pageToken: input.page_token, prepareBackfill: input.prepare_application_backfill,
             signal: invocation?.signal ?? new AbortController().signal,
             // Revocation, the opt-out, a changed connection, the owner losing the Project or the Run ending
             // stops the read before its next send. Order: each of those takes effect when its transaction
@@ -230,10 +207,12 @@ export function gmailAgentReadRegistration(definitions: ReadonlyMap<string, Regi
         if (error instanceof GmailReadError) throw fromGmailError(error);
         throw error;
       }
+      const launchId = runToolRequest()?.launchId;
+      if (input.prepare_application_backfill && !launchId) throw withheld();
       const output: GmailAgentReadOutput = result.output;
       Object.defineProperty(output, FACTS, {
         enumerable: false,
-        value: { v: 1, snapshot: result.snapshot, grantId, projectId, messageIds: output.items.map((item) => item.id), truncated: output.truncated, requestId: invocation?.requestId ?? "" } satisfies ReleaseFacts,
+        value: { v: 1, snapshot: result.snapshot, grantId, projectId, ...(input.prepare_application_backfill && launchId ? { backfill: { launch_id: launchId, grant_id: grantId, items: result.backfillItems } } : {}), messageIds: output.items.map((item) => item.id), truncated: output.truncated, requestId: invocation?.requestId ?? "" } satisfies ReleaseFacts,
       });
       return output;
     },
@@ -276,12 +255,14 @@ export async function releaseGmailAgentRead(db: Queryable, config: ServerConfig,
   const consent = await pluginDataFacts(db, config, actor, GMAIL_AGENT_READ_ACTION, true, facts.snapshot.connectionId);
   if (!consent || consent === "pin_mismatch" || !consent.consent || consent.grantId !== facts.grantId) throw withheld();
   if (await gmailAgentReadConsentProject(db, { spaceId: actor.space_id, grantId: facts.grantId }) !== facts.projectId) throw withheld();
+  if (facts.backfill && (runToolRequest()?.launchId !== facts.backfill.launch_id
+    || !await runLaunchIsCurrent(db, { spaceId: actor.space_id, runId: run.id, launchId: facts.backfill.launch_id, lock: true }))) throw withheld();
   // The read stays this Run's input: outward writes of the Run are refused (mail is untrusted data) and no
   // artifact, proposal or memory is derived from its output. Later turns of this Project conversation keep
   // its runtime: the Project-bound read does not mark the conversation for isolation.
   await persistRunContextTaint(db, {
     runId: run.id, spaceId: actor.space_id, instructingUserId: person, runVisibility: run.visibility,
-    items: [{ ownerUserId: person, visibility: "private" }],
+    items: [{ ownerUserId: person, visibility: "private", pluginReadOwner: true }],
     pluginReads: [{ plugin_id: CONSENT_ID, data_class: "sensitive", owner_user_id: person,
       gmail_scope: { project_id: facts.projectId, grant_id: facts.grantId } }],
   });
@@ -290,9 +271,9 @@ export async function releaseGmailAgentRead(db: Queryable, config: ServerConfig,
     resourceType: "gmail_message", resourceIds: facts.messageIds, dataClass: "sensitive", grantId: facts.grantId,
   });
   await db.query(
-    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,selection_id,operation,
+    `INSERT INTO gmail_read_audit_events (id,space_id,owner_user_id,actor_user_id,gmail_connection_id,project_id,selection_id,operation,backfill_selection,
        google_thread_id,item_count,truncated,request_id,run_id,agent_id,accessed_at)
-     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,NULL,'agent_read',NULL,$4,$5,$6,$7,$8,clock_timestamp())`,
-    [actor.space_id, person, facts.snapshot.connectionId, facts.messageIds.length, facts.truncated, facts.requestId.slice(0, 128) || run.id, run.id, actor.agent_id ?? actor.principal.id, facts.projectId],
+     VALUES (gen_random_uuid()::text,$1,$2,$2,$3,$9,NULL,'agent_read',$10::jsonb,NULL,$4,$5,$6,$7,$8,clock_timestamp())`,
+    [actor.space_id, person, facts.snapshot.connectionId, facts.messageIds.length, facts.truncated, facts.requestId.slice(0, 128) || run.id, run.id, actor.agent_id ?? actor.principal.id, facts.projectId, facts.backfill ? JSON.stringify(facts.backfill) : null],
   );
 }

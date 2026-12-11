@@ -50,7 +50,8 @@ export async function renderWechatNotificationFollowup(
     });
     return ["你想看哪条项目通知？请在两分钟内回复编号。", ...labels].join("\n");
   }
-  const summary = await projectWechatSummary(db, frontendUrl, rows[0]!, userId);
-  const inbox = new URL("/activity", frontendUrl);
+  const delivery = rows[0]!;
+  const summary = await projectWechatSummary(db, frontendUrl, delivery, userId);
+  const inbox = new URL(`/spaces/${encodeURIComponent(delivery.space_id)}/activity`, frontendUrl);
   return summary ?? `这条通知暂时没有可在微信展示的摘要。请在 Rainver 收件箱查看：${inbox.href}`;
 }

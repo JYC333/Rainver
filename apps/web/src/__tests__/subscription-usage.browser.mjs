@@ -108,9 +108,12 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.equal(await page.getByRole('progressbar').count(), 2)
       await page.getByText(locale === 'en' ? '2 connections' : '2 个关联连接', { exact: true }).click()
       await capture(page, `detail-${locale}-${theme}-${width}`)
+      state.probeFailure = 'Claude usage updates the next time Claude runs.'
       const refreshed = page.waitForResponse(response => response.url().includes('/hosts/subscription-usage'))
       await page.getByRole('button', { name: locale === 'en' ? 'Refresh quota' : '刷新额度', exact: true }).click()
       await refreshed
+      await page.locator(`#quota-${pool.id}`).getByRole('status').filter({ hasText: locale === 'en' ? 'the next time Claude runs' : '下次运行 Claude' }).waitFor()
+      await capture(page, `waiting-${locale}-${theme}-${width}`)
       assert.equal(state.refreshes, 2)
       await page.getByRole('link', { name: /Desk workstation · Claude Code · own/ }).click()
       await page.getByTestId('host-agent-desk-claude_code').waitFor()

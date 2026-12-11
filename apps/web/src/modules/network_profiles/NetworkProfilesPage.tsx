@@ -7,6 +7,7 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { Input } from '../../components/ui/input'
+import { Select } from '../../components/ui/select'
 import { Badge } from '../../components/ui/badge'
 import { errMsg } from '../../lib/utils'
 import { useAppTranslation } from '../../i18n'
@@ -28,7 +29,7 @@ function ProfileForm({
   const [name, setName] = useState(initial?.name ?? '')
   const [mode, setMode] = useState<NetworkProfileMode>(initial?.mode ?? 'http_proxy')
   const [proxyUrl, setProxyUrl] = useState(initial?.proxy_url ?? '')
-  const [noProxy, setNoProxy] = useState(initial?.no_proxy ?? defaultNoProxy())
+  const [noProxy, setNoProxy] = useState(initial ? (initial.no_proxy ?? '') : defaultNoProxy())
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [saving, setSaving] = useState(false)
 
@@ -71,14 +72,16 @@ function ProfileForm({
       </div>
       <div className="space-y-1.5">
         <label className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">{t('management_ui.network_profiles.mode')}</label>
-        <select
+        <Select
+          overlay
+          ariaLabel={t('management_ui.network_profiles.mode')}
           value={mode}
-          onChange={e => setMode(e.target.value as NetworkProfileMode)}
-          className="flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm"
-        >
-          <option value="http_proxy">{t('management_ui.network_profiles.http_proxy')}</option>
-          <option value="direct">{t('management_ui.network_profiles.direct')}</option>
-        </select>
+          onChange={value => setMode(value as NetworkProfileMode)}
+          options={[
+            { value: 'http_proxy', label: t('management_ui.network_profiles.http_proxy') },
+            { value: 'direct', label: t('management_ui.network_profiles.direct') },
+          ]}
+        />
       </div>
       {mode === 'http_proxy' && (
         <div className="space-y-1.5">
@@ -171,27 +174,39 @@ function ProfileCard({
 }
 
 export default function NetworkProfilesPage() {
-  const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName, spaces } = useSpace()
   const activeSpace = spaces.find(s => s.id === activeSpaceId)
   const manageable = activeSpace?.role === 'owner' || activeSpace?.role === 'admin'
   const waitingForSpace = Boolean(activeSpaceId && !activeSpace && spaces.length === 0)
+  return <ScopedNetworkProfiles
+    key={JSON.stringify([activeSpaceId, manageable])}
+    {...{ activeSpaceId, activeSpaceName, manageable, waitingForSpace }}
+  />
+}
+
+function ScopedNetworkProfiles({ activeSpaceId, activeSpaceName, manageable, waitingForSpace }: {
+  activeSpaceId: string | null
+  activeSpaceName: string | null
+  manageable: boolean
+  waitingForSpace: boolean
+}) {
+  const { t } = useAppTranslation()
   const [profiles, setProfiles] = useState<NetworkProfileOut[]>([])
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(Boolean(activeSpaceId && manageable))
   const [adding, setAdding] = useState(false)
 
-  async function load() {
-    setLoading(true)
-    try {
-      setProfiles(activeSpaceId && manageable ? await networkProfilesApi.list() : [])
-    } catch (err) {
-      toast.error(errMsg(err))
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => { load() }, [activeSpaceId, manageable])
+  useEffect(() => {
+    if (!activeSpaceId || !manageable) return
+    let current = true
+    void networkProfilesApi.list().then(items => {
+      if (current) setProfiles(items)
+    }).catch(error => {
+      if (current) toast.error(errMsg(error))
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+    return () => { current = false }
+  }, [activeSpaceId, manageable])
 
   return (
     <div className="max-w-3xl space-y-6 p-6">

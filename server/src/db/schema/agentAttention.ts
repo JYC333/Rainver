@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, varchar, timestamp, jsonb, boolean, integer, uniqueIndex, index, check } from "drizzle-orm/pg-core";
+import { pgTable, primaryKey, varchar, timestamp, jsonb, boolean, integer, uniqueIndex, index, check } from "drizzle-orm/pg-core";
 import { users } from "./auth.js";
 import { spaces } from "./spaces.js";
 
@@ -30,3 +30,10 @@ export const agentAttentionReadStates = pgTable("agent_attention_read_states", {
   check("ck_agent_attention_state_version", sql`state_version >= 0`),
   check("ck_agent_attention_revision", sql`last_read_revision_json IS NULL OR (jsonb_typeof(last_read_revision_json) = 'object' AND last_read_revision_json->>'schema_version' = '1' AND octet_length(last_read_revision_json::text) <= 2048)`),
 ]);
+
+/** Each writer owns one slot in each affected Space, user, or global scope. */
+export const agentAttentionSourceRevisions = pgTable("agent_attention_source_revisions", {
+  scopeKey: varchar("scope_key", { length: 80 }).default("global").notNull(),
+  backendSlot: integer("backend_slot").notNull(),
+  transactionId: varchar("transaction_id", { length: 20 }).notNull(),
+}, t => [primaryKey({ name: "agent_attention_source_revisions_pkey", columns: [t.scopeKey, t.backendSlot] })]);

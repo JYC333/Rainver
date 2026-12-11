@@ -183,7 +183,8 @@ A copy without that test is a violation, not a shortcut: a hand-maintained list
 drifting from its backend. Do not ship a copy without that test. The
 test is the entire difference between a projection and a fork. Prefer no copy
 at all where protocol already owns the declaration — the Note selection bar
-reads `systemActionsForObjectType` directly and keeps only its own wording.
+reads the same protocol-owned object bindings as `systemActionsForObjectType`
+through `objectActionIdsForType` and keeps only its own wording.
 
 **B12I** — The `ontology` module owns the ontology's own definitions and
 storage: the Object Type / Link Type / entity registries and their interface
@@ -562,12 +563,34 @@ a code contract, not an optional library package.
 
 **B38** — The Rainver core is runtime-agnostic. OpenCode, Claude Code, Codex, Cursor, and any other vendor CLI are optional runtime adapters, not the foundation. Core features (memory, knowledge, flashcards, activity capture, proposals) must work without any coding-agent runtime installed. Assistant chat is an `agent` Run and, like every autonomous multi-turn turn, executes through the ACP runtime on an execution host (ADR 0022): it needs a logged-in CLI copy on some host the person can reach — the built-in Server Host's managed OpenCode by default — but depends on no vendor in particular, and the server keeps no in-process Agent loop to fall back to.
 
-**B38A** — The authenticated, active WeChat binding may invoke the managed
-Assistant of its owner's personal Space in the owner's dedicated,
-project-free Session. The connector does not take a caller-supplied Agent or
-Session. This turn uses the personal Assistant with no Agent-specific tool
+**B38A** — An authenticated browser account and its active WeChat binding
+invoke the same managed Assistant in the owner's dedicated, project-free
+Personal Space Session. Both resolve the Agent and Session from the account. This turn uses the personal Assistant with no Agent-specific tool
 permission overrides and runs inside the existing direct conversation tool
-allowance. A change of eligible backend can replace the settled Host thread
+allowance. Browser personal turns may use existing managed search tools within
+the owner’s Personal Space when that Space enables model egress.
+A Web personal turn may read, through `personal.account.read`, what its
+instructing owner can read: account selectors and the catalog reads that share
+one function with the owner's browser routes, run live as that owner inside
+the launch's transaction. Every result is shown to the owner, and the receipt
+keeps only the selector and counts. A row returns to the runtime only by its
+trusted source Space (the request Space of a Space-confined read, or the row's
+own Space for an account-wide read): any Space the owner is an active member
+of — Personal, Team or Household — under that Space's own existing model
+egress setting, judged live at each read with no per-turn disclosure or
+confirmation; rows of a non-Personal Space are recorded per Run and source
+Space in the egress ledger with pointer-only member notices under that Space's
+live notification setting (ADR 0013, amended 2026-12-06). Rows release
+only with the canonical pointers their read declares; a Session's retained
+model context is retired before a turn in which a source it holds would no
+longer pass, checked at queueing and again at launch, and never resumed when
+its rows have no recorded source; replies written from such rows are not
+replayed as history. Aggregates over withheld rows are dropped and oversized results
+withheld whole. Released rows
+are logged as same-owner Agent reads and end WeChat continuation of the
+Session. The action grants no standing
+authority, no other identity and no route or query beyond the catalog.
+A change of eligible backend can replace the settled Host thread
 and move its managed execution context while the control-plane Session remains
 the authority for the person's chat history. It cannot transfer a vendor
 session or workspace between Hosts. Room dispatch keeps its own execution

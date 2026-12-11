@@ -2,18 +2,16 @@
  * Provider read handlers.
  *
  * Providers/credentials are server-owned. Reads resolve identity through the
- * native auth module, then serve list/detail from the provider DB read port,
- * and the vendor registry and preset catalog from server-owned constants.
+ * native auth module, then serve list/detail from the provider DB read port.
+ * The vendor registry and preset catalog are shared reads (`personReads.ts`).
  */
 
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { listProviderVendors } from "./vendors.js";
 import type { ServerConfig } from "../../config.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
 import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContext.js";
 import { resolveProvidersDbPort } from "./dbReader.js";
 import { introspectIdentity } from "../auth/identity.js";
-import { listProviderPresets as listProviderPresetCatalog } from "./presets/index.js";
 
 function configIdFromRequest(request: FastifyRequest): string | undefined {
   const params = request.params as Record<string, unknown> | undefined;
@@ -121,36 +119,5 @@ export function getProviderConfig(
     reply,
     (spaceId, userId) => requireDbPort(config).getProvider(spaceId, userId, configId),
     (id) => `ModelProvider '${id}' not found`,
-  );
-}
-
-export function listProviderPresets(
-  config: ServerConfig,
-  request: FastifyRequest,
-  reply: FastifyReply,
-): Promise<FastifyReply> {
-  return serveProviderRead(config, request, reply, async () => listProviderPresetCatalog());
-}
-
-/** The server owns the vendor registry and serves it. Do not keep a second copy in the client. */
-export async function listProviderVendorCatalog(
-  config: ServerConfig,
-  request: FastifyRequest,
-  reply: FastifyReply,
-): Promise<FastifyReply> {
-  return serveProviderRead(config, request, reply, async () =>
-    listProviderVendors().map((vendor) => ({
-      id: vendor.id,
-      display_name: vendor.displayName,
-      protocol: vendor.protocol,
-      supports_chat: vendor.supportsChat,
-      supports_structured_output: vendor.supportsStructuredOutput,
-      supports_embedding: vendor.supportsEmbedding,
-      supports_rerank: vendor.supportsRerank,
-      default_base_url: vendor.defaultBaseUrl,
-      api_key_required: vendor.apiKeyRequired,
-      subscription_only: vendor.subscriptionOnly,
-      self_hostable: vendor.selfHostable,
-    })),
   );
 }

@@ -1,4 +1,4 @@
-import { assertResumedResourcesAuthorized } from "./resumedResources.js";
+import { assertResumedBriefsAuthorized, assertResumedSkillsAndDataPacksAuthorized, discoverResumedResources, resumedBriefIds } from "./resumedResources.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { randomUUID } from "node:crypto";
 import { retryTaskInstruction } from "../runs/retryPolicy.js";
@@ -9,9 +9,13 @@ import type { Pool, Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
 import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { isExplicitReferenceType, roomScopedAgentReadSql } from "./workContextService.js";
+import { projectBriefContextText, projectBriefVersionFields } from "../projects/briefConversationProjection.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { retrievalEgressAllowed, type RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
+import { lineagesRelease, releasedConnectionIds } from "../retrieval/lineageRelease.js";
+import type { ObjectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { prepareProjectSourceDelivery } from "./summaryDeliveryAuthority.js";
 import { excerptAroundQuery } from "../retrieval/normalize.js";
 import { RetrievalRegistry } from "../retrieval/registry.js";
 import {
@@ -36,6 +40,7 @@ import {
   InvocationSnapshotService,
   stableJson,
   type InvocationAttemptInput,
+  type InvocationDeliveryAuthorization,
   type InvocationDeliveryAuthorizer,
 } from "./invocationSnapshotService.js";
 import type { RuntimeContextPlanningService } from "./planningService.js";
@@ -56,13 +61,19 @@ import { RuntimeContextContinuityService } from "./continuity/service.js";
 import { trimContextText } from "./windowPlanner.js";
 import { PgRuntimeContextAcquisitionRepository } from "./acquisitionRepository.js";
 import { PgRuntimeSkillProvider } from "../skills/runtimeSkillProvider.js";
-import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
+import { getRuntimeAdapterSpec, isVendorCliAdapter } from "../runtimeAdapters/specs.js";
 import { assertBriefingReferencesDeliverable, lockBriefingReferenceClosure, lockBriefingVersionClosure, pendingBriefingReferences } from "../informationDigest/briefing/referenceDelivery.js";
-import { classifyRunDestination, loadRunProvider } from "./runDestination.js";
+import { classifyRoutedRunDestination, loadRunProvider } from "./runDestination.js";
 import { assertProjectHeld, holdProjects, lockProjectAudience } from "../projects/access.js";
-import type { ReleaseGroup } from "../retrieval/releaseClosure.js";
+import type { ReleaseGroup, RetrievalReleaseOptions } from "../retrieval/releaseClosure.js";
 import { assertRoomsHeld, discoverEnvelopeProjects, readingRunAuthority, type EnvelopeRun } from "./envelopeAuthority.js";
 import { loadConversationMessageContext } from "../sessions/conversationInputService.js";
+
+type PreviewRelease<T> = {
+  retrievalGroups: readonly ReleaseGroup[];
+  workContextProject: string | null;
+  afterGate: (options: RetrievalReleaseOptions) => Promise<T>;
+};
 
 const deliverySourceRegistry = new RetrievalRegistry();
 for (const adapter of [
@@ -220,8 +231,8 @@ export class PgExecutionControlLoader implements ExecutionControlLoaderPort {
 export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthorizer {
   constructor(private readonly config?: ServerConfig) {}
 
-  async authorize(db: Queryable, input: InvocationAttemptInput, control: ExecutionControlSnapshot): Promise<void> {
-    await this.authorizeEnvelope(db, input, control, "delivery");
+  async authorize(db: Queryable, input: InvocationAttemptInput, control: ExecutionControlSnapshot): Promise<InvocationDeliveryAuthorization> {
+    return this.authorizeEnvelope<InvocationDeliveryAuthorization>(db, input, control, "delivery");
   }
 
   /**
@@ -237,7 +248,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     db: Queryable,
     identity: { spaceId: string; userId: string },
     envelope: RuntimeContextEnvelope,
-    release: { retrievalGroups: readonly ReleaseGroup[]; workContextProject: string | null; afterGate: () => Promise<T> },
+    release: PreviewRelease<T>,
   ): Promise<T> {
     const row = (await db.query<{ run_id: string; snapshot_json: unknown; runtime_key: string | null; model_provider_id: string | null }>(
       `SELECT control_row.run_id,control_row.snapshot_json,run.runtime_key,run.model_provider_id
@@ -268,8 +279,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
   }
 
   /**
-   * One outer lock order, all `FOR SHARE` (the canonical release-closure
-   * order, `lockDemotionReleaseClosure`): the Work Context lock → every
+   * One outer lock order: the Work Context lock, the shared Space settings
+   * fence, then the canonical release-closure row locks (`FOR SHARE`): every
    * Project the envelope's checks lock, each with its audience, in id order
    * (`discoverEnvelopeProjects`) → this person's Space membership → Space →
    * the Run's Folder → Rooms and this person's Room member rows
@@ -287,12 +298,15 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     input: InvocationAttemptInput,
     control: ExecutionControlSnapshot,
     mode: "delivery" | "preview",
-    release?: { retrievalGroups: readonly ReleaseGroup[]; workContextProject: string | null; afterGate: () => Promise<T> },
+    release?: PreviewRelease<T>,
   ): Promise<T> {
     if (!input.viewerUserId) throw new HttpError(403, "Invocation Delivery requires a live viewer authority");
     await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
       `work-context:${input.spaceId}:${control.work_context_scope_id ?? input.invocationId}`,
     ]);
+    // Share the settings fence before pinning the Run, provider or Sources.
+    // Only settings writers need its exclusive side.
+    await db.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`runtime-egress-settings:${input.spaceId}`]);
     const unlockedRun = (await db.query<EnvelopeRun>(
       `SELECT ${ENVELOPE_RUN_COLUMNS} FROM runs run WHERE run.id=$1 AND run.space_id=$2`,
       [input.invocationId, input.spaceId],
@@ -300,7 +314,20 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     if (!unlockedRun) throw new HttpError(404, "Runtime Context Run authority is no longer readable");
     const items = gatedItems(input.envelope, mode);
     const roomIds = await this.discoverEnvelopeRooms(db, input, control, items);
-    const projectIds = await discoverEnvelopeProjects(db, input, control, items, unlockedRun, roomIds, release ?? {});
+    const carriesInstruction = carriesRunInstruction(items, unlockedRun);
+    const heldBriefIds = isVendorCliAdapter(unlockedRun.runtime_key)
+      ? resumedBriefIds(await discoverResumedResources(db, input.spaceId, input.invocationId)) : [];
+    const sourcePlan = await prepareProjectSourceDelivery(
+      db, input.spaceId, input.invocationId, items, carriesInstruction, heldBriefIds,
+      mode === "delivery" ? input.viewerUserId : undefined,
+    );
+    const retrieval = release?.retrievalGroups.length
+      ? await (await import("../retrieval/releaseClosure.js")).retrievalReleaseAuthority(db, input.spaceId, release.retrievalGroups)
+      : undefined;
+    const contextProjects = await discoverEnvelopeProjects(db, input, control, items, unlockedRun, roomIds, {
+      retrieval, workContextProject: release?.workContextProject,
+    });
+    const projectIds = [...new Set([...contextProjects, ...(sourcePlan?.projects ?? []), ...(retrieval?.readerAuthority.projects ?? [])])].sort();
     const releaseHeld = holdProjects(db, projectIds);
     try {
       for (const projectId of projectIds) await lockProjectAudience(db, input.spaceId, projectId);
@@ -314,7 +341,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       if (control.project_folder_id) {
         await db.query(`SELECT id FROM project_folders WHERE space_id=$1 AND id=$2 FOR SHARE`, [input.spaceId, control.project_folder_id]);
       }
-      const heldRoomIds = await this.lockEnvelopeRooms(db, input, roomIds);
+      const lockRooms = [...new Set([...roomIds, ...(sourcePlan?.rooms ?? []), ...(retrieval?.readerAuthority.rooms ?? [])])].sort();
+      const heldRoomIds = await this.lockEnvelopeRooms(db, input, lockRooms);
       // A plugin companion Agent's admission locks (plugin scope, Project
       // binding) after its Project and Room and before the Run, the order Run
       // claim takes them, when this envelope carries its Role resources.
@@ -359,7 +387,8 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       }
       // Re-derived under the Run lock: the Run's own Room and a `room_recipient`
       // scope's Room must be ones taken above.
-      assertRoomsHeld([await envelopeRunRoom(db, input.spaceId, input.invocationId), ...await recipientRooms(db, input.spaceId, control)], heldRoomIds);
+      const currentRooms = [await envelopeRunRoom(db, input.spaceId, input.invocationId), ...await recipientRooms(db, input.spaceId, control)];
+      assertRoomsHeld(currentRooms, heldRoomIds);
       if (run.project_id) assertProjectHeld(db, run.project_id);
       if (run.runtime_key !== input.runtimeKey) {
         throw new HttpError(409, "Invocation Delivery adapter does not match the persisted Run");
@@ -371,13 +400,50 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       const revalidatedRun = { ...run, agent_name: agentName, held_room_ids: heldRoomIds };
       await this.authorizeProject(db, input, control);
       const egress = await this.authorizeEgress(db, input, control, run);
-      await this.authorizeAcceptedSources(db, input, control, spaceMember.rows[0].role, egress, revalidatedRun, mode);
-      if (isVendorCliAdapter(run.runtime_key)) {
-        await assertResumedResourcesAuthorized(db, input.spaceId, input.invocationId, items, {
-          viewerUserId: input.viewerUserId, projectId: control.project_id, agentId: control.agent_id, sessionId: run.session_id,
+      if (carriesRunInstruction(items, run) !== carriesInstruction) {
+        throw new HttpError(409, "Invocation Delivery Run instruction changed after planning");
+      }
+      const heldResources = isVendorCliAdapter(run.runtime_key)
+        ? await discoverResumedResources(db, input.spaceId, input.invocationId) : [];
+      if (JSON.stringify(heldBriefIds) !== JSON.stringify(resumedBriefIds(heldResources))) {
+        throw new HttpError(409, "Invocation Delivery previously held Project Briefs changed; read again");
+      }
+      const usesRoom = roomIds.length > 0 || currentRooms.some(Boolean);
+      const isolatedProjectId = usesRoom && await usesIsolatedAgentContext(db, input.spaceId, control.agent_id, control.project_id)
+        ? control.project_id ?? undefined : undefined;
+      const pinned = await sourcePlan?.pin({ heldRoomIds }, isolatedProjectId);
+      const briefLineages = pinned?.briefLineages ?? new Map<string, ObjectSourceLineage | null>();
+      const resumeScope = {
+        viewerUserId: input.viewerUserId, projectId: control.project_id, agentId: control.agent_id, sessionId: run.session_id,
+        destination: egress.destination,
+      };
+      // A refused Brief already in the runtime must retire its session, even
+      // when the same Brief also appears among this envelope's inputs.
+      await assertResumedBriefsAuthorized(db, input.spaceId, heldResources, resumeScope, briefLineages);
+      const summaryLineages = await pinned?.validateSummaries() ?? [];
+      if (summaryLineages.length) {
+        const verdicts = await lineagesRelease(db, input.spaceId, summaryLineages, {
+          viewerUserId: input.viewerUserId, agentId: control.agent_id, destination: egress.destination,
+        });
+        if (verdicts.includes("unverifiable_source")) {
+          throw new HttpError(409, "Invocation Delivery Project summary context is no longer verifiable");
+        }
+        if (verdicts.some(verdict => verdict !== null)) {
+          throw new HttpError(409, "Invocation Delivery Project summary source policy is no longer authorized");
+        }
+      }
+      await this.authorizeAcceptedSources(db, input, control, spaceMember.rows[0].role, egress, revalidatedRun, briefLineages, mode);
+      if (heldResources.length) {
+        await assertResumedSkillsAndDataPacksAuthorized(db, input.spaceId, heldResources, items, resumeScope);
+      }
+      if (release) {
+        // A ranked Note's walked lineage joins the preview's own release closure.
+        return await release.afterGate({
+          heldRooms: { heldRoomIds }, isolatedProjectId, ...(sourcePlan?.releasePins ? { lineagePins: sourcePlan.releasePins } : {}),
         });
       }
-      return release ? await release.afterGate() : undefined as T;
+      // A Delivery reports the destination its content was authorized for: its launch's lease is held to it.
+      return { egress_destination: egress.destination } as T;
     } finally {
       releaseHeld();
     }
@@ -556,9 +622,12 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     control: ExecutionControlSnapshot,
     run: { runtime_key: string | null; model_provider_id: string | null; model_override_json: unknown; runtime_profile_snapshot_json: unknown },
   ): Promise<{ destination: RetrievalEgressDestination; externalEgressEnabled: boolean }> {
-    let external = isVendorCliAdapter(run.runtime_key);
+    const cli = isVendorCliAdapter(run.runtime_key);
+    // A bound runtime this server does not know cannot be shown to stay in
+    // process: judged external, as `classifyRunDestination` judges it.
+    let external = cli || (run.runtime_key !== null && !getRuntimeAdapterSpec(run.runtime_key));
     let destination: RetrievalEgressDestination = external ? "external_provider" : "internal_process";
-    if (external && !run.model_provider_id
+    if (cli && !run.model_provider_id
       && (control.egress.destination_type !== "local_cli"
         || control.egress.destination_id !== run.runtime_key)) {
       throw new HttpError(409, "Invocation Delivery CLI egress authority no longer matches the adapter");
@@ -569,11 +638,13 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         || !control.egress.allowed_provider_ids.includes(run.model_provider_id)) {
         throw new HttpError(409, "Invocation Delivery provider grant is no longer active");
       }
-      destination = classifyRunDestination(run, provider, input.spaceId);
+      // Judged on the route the Run's sends take, before any lease exists (`classifyRoutedRunDestination`):
+      // a Provider declared local but reached through its grant's proxy profile is external here too, as its
+      // lease will be minted, so a Delivery is never authorized local for a send that leaves via a proxy.
+      destination = await classifyRoutedRunDestination(db, { ...run, space_id: input.spaceId }, provider, input.spaceId, { lock: true });
       external = destination === "external_provider";
     }
     if (!external) return { destination, externalEgressEnabled: true };
-    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`runtime-egress-settings:${input.spaceId}`]);
     const settings = await readSpaceRetrievalSettings(db, input.spaceId);
     if (!settings.externalEgressEnabled || !control.egress.external_egress_allowed) {
       throw new HttpError(409, "External Invocation Delivery egress is no longer authorized");
@@ -606,6 +677,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       root_run_id?: string | null;
       held_room_ids: readonly string[];
     },
+    briefLineages: ReadonlyMap<string, ObjectSourceLineage | null>,
     mode: "delivery" | "preview" = "delivery",
   ): Promise<void> {
     const accepted = gatedItems(input.envelope, mode);
@@ -650,7 +722,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         if (mode === "preview") throw new HttpError(409, "Runtime Context preview carries an execution-only grant");
         await this.authorizePersonalMemoryGrant(db, input, item);
       } else if (item.acquisition === "direct" && item.source_ref.type === "project_research_evidence_matrix") {
-        await this.authorizeProjectResearchMatrix(db, input, control, item, run.held_room_ids);
+        await this.authorizeProjectResearchMatrix(db, input, control, item, run, egress.destination);
       } else if (item.acquisition === "direct" && item.source_ref.type === "runtime_skill_binding") {
         // No acquisition produces legacy capability renderings. Old plans
         // must be rebuilt, never delivered without their retired authority.
@@ -670,7 +742,7 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
       } else if (item.acquisition === "explicit"
         || (item.acquisition === "direct"
           && isExplicitReferenceType(item.source_ref.type))) {
-        await this.authorizeExplicitSource(db, input, control, item);
+        await this.authorizeExplicitSource(db, input, control, item, egress.destination, briefLineages);
       } else if (item.acquisition === "direct" && item.source_ref.type === "agent_version") {
         await this.authorizeAgentVersionInstruction(db, input, control, item);
       } else {
@@ -939,21 +1011,33 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
    * this transaction's commit. Preview release and execution Delivery share
    * this check, so a withdrawn dependency withholds the whole preview and
    * refuses Delivery exactly when the Artifact reader withholds the body.
+   *
+   * The matrix is rewritten in place by every later queue, so under those
+   * share locks (no writer can change its body or metadata until commit) the
+   * body delivered must still be the version the Run's queue froze — its
+   * content digest and the Source connections it names
+   * (`frozenEvidenceMatrix`, the Run row held `FOR SHARE` above) — and each
+   * of those connections must still release to this person, the Run's Agent
+   * and this Delivery's actual destination (`releasedConnectionIds`, held
+   * `FOR SHARE`). A contract that froze no version is never delivered one.
    */
   private async authorizeProjectResearchMatrix(
     db: Queryable,
     input: InvocationAttemptInput,
     control: ExecutionControlSnapshot,
     item: ContextItem,
-    heldRoomIds: readonly string[],
+    run: { held_room_ids: readonly string[]; contract_snapshot_json?: unknown },
+    destination: RetrievalEgressDestination,
   ): Promise<void> {
+    const heldRoomIds = run.held_room_ids;
     if (!control.project_id || !input.viewerUserId) throw new HttpError(409, "Project Research Matrix has no Project authority");
     const identity = { spaceId: input.spaceId, userId: input.viewerUserId };
     const { lockArtifactReleaseClosure } = await import("../contentAccess/demotionReleaseClosure.js");
     // Its Rooms were taken before the Run (`lockEnvelopeRooms`); any other is drift.
     await lockArtifactReleaseClosure(db, identity, [item.source_ref.id], { heldRoomIds });
-    const matrix = (await db.query<{ id: string }>(
-      `SELECT artifact.id FROM artifacts artifact
+    const matrix = (await db.query<{ id: string; content: string | null; connections: unknown }>(
+      `SELECT artifact.id, artifact.content, artifact.metadata_json->'source_connection_ids' AS connections
+         FROM artifacts artifact
         WHERE artifact.id=$1 AND artifact.space_id=$2 AND artifact.project_id=$3
           AND artifact.artifact_type='evidence_matrix'`,
       [item.source_ref.id, input.spaceId, control.project_id],
@@ -962,6 +1046,17 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     const body = matrix ? await artifactBodyReleased(db, identity, matrix.id) : null;
     if (!body || contextItemText(item) !== body) {
       throw new HttpError(409, "Invocation Delivery Project Research Matrix changed after planning");
+    }
+    const { evidenceMatrixVersionHeld, frozenEvidenceMatrix } = await import("../projectResearch/artifactService.js");
+    const frozen = frozenEvidenceMatrix(run.contract_snapshot_json);
+    if (!frozen || frozen.artifactId !== item.source_ref.id || !evidenceMatrixVersionHeld(frozen, matrix!.content, matrix!.connections)) {
+      throw new HttpError(409, "Invocation Delivery Project Research Matrix is not the version its Run was queued with");
+    }
+    const released = await releasedConnectionIds(db, input.spaceId, frozen.sourceConnectionIds, {
+      viewerUserId: input.viewerUserId, agentId: control.agent_id, destination,
+    });
+    if (frozen.sourceConnectionIds.some(id => !released.has(id))) {
+      throw new HttpError(409, "Invocation Delivery Project Research Matrix Source is not released to this destination");
     }
     await this.authorizeReferencedProject(db, input.spaceId, control.project_id, input.viewerUserId);
   }
@@ -1220,11 +1315,13 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     input: InvocationAttemptInput,
     control: ExecutionControlSnapshot,
     item: ContextItem,
+    destination: RetrievalEgressDestination,
+    briefLineages: ReadonlyMap<string, ObjectSourceLineage | null>,
   ): Promise<void> {
     const { type, id, version } = item.source_ref;
     if (type === "project_brief_version") {
-      const result = await db.query<{ version: string; project_id: string }>(
-        `SELECT brief.version,brief.project_id FROM project_brief_versions brief
+      const result = await db.query<Record<string, unknown> & { version: string; project_id: string }>(
+        `SELECT brief.* FROM project_brief_versions brief
           JOIN projects project ON project.id=brief.project_id AND project.space_id=brief.space_id
          WHERE brief.id=$1 AND brief.space_id=$2 AND brief.status IN ('published','archived')
            AND brief.published_at IS NOT NULL AND project.deleted_at IS NULL
@@ -1232,10 +1329,23 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
         [id, input.spaceId],
       );
       const row = result.rows[0];
-      if (!row || (version != null && version !== row.version)) {
+      if (!row || (version != null && version !== String(row.version))) {
         throw new HttpError(409, "Invocation Delivery Project Brief reference is no longer current");
       }
+      // The envelope carries exactly this version's text: its semantic fields
+      // as the version holds them, and nothing a Brief reference does not carry.
+      if (!briefTextMatchesVersion(contextItemText(item), row)) {
+        throw new HttpError(409, "Invocation Delivery Project Brief text does not match its version");
+      }
       await this.authorizeReferencedProject(db, input.spaceId, row.project_id, input.viewerUserId!);
+      // A Brief restates what it cites: its whole Source lineage must still
+      // reach this person, this Run's Agent and its actual model destination.
+      const [verdict] = await lineagesRelease(db, input.spaceId, [briefLineages.get(id) ?? null], {
+        viewerUserId: input.viewerUserId!, agentId: control.agent_id, destination,
+      });
+      if (verdict !== null) {
+        throw new HttpError(409, "Invocation Delivery Project Brief source policy is no longer authorized");
+      }
       return;
     }
     if (type === "project_instruction_version") {
@@ -1271,7 +1381,9 @@ export class PgInvocationDeliveryAuthorizer implements InvocationDeliveryAuthori
     const objectType = item.source_ref.type as RetrievalObjectType;
     const adapter = deliverySourceRegistry.adapterFor(objectType);
     if (!adapter) throw new HttpError(409, `Invocation Delivery retrieval source type '${objectType}' is not reauthorizable`);
-    await lockRetrievalAuthority(db, input.spaceId, objectType, item.source_ref.id, viewerUserId);
+    if (objectType !== "project_public_summary") {
+      await lockRetrievalAuthority(db, input.spaceId, objectType, item.source_ref.id, viewerUserId);
+    }
     await this.lockRetrievalAclDependencies(db, input.spaceId, objectType, item.source_ref.id, viewerUserId);
     if (objectType === "source_item" || objectType === "extracted_evidence") {
       await this.lockSourceRetrievalDependencies(db, input.spaceId, objectType, item.source_ref.id, viewerUserId);
@@ -1641,15 +1753,12 @@ async function lockRetrievalAuthority(
     source: "SELECT source.object_id FROM sources source JOIN space_objects object ON object.id=source.object_id AND object.space_id=source.space_id WHERE source.space_id=$1 AND source.object_id=$2 FOR SHARE OF source,object",
     claim: "SELECT claim.object_id FROM claims claim JOIN space_objects object ON object.id=claim.object_id AND object.space_id=claim.space_id WHERE claim.space_id=$1 AND claim.object_id=$2 FOR SHARE OF claim,object",
     memory_entry: "SELECT id FROM memory_entries WHERE space_id=$1 AND id=$2 FOR SHARE",
-    project_public_summary: "SELECT summary.project_id FROM project_public_summary_publications summary JOIN projects project ON project.id=summary.project_id AND project.space_id=summary.space_id WHERE summary.space_id=$1 AND summary.project_id=$2 FOR SHARE OF summary,project",
     source_item: "SELECT id FROM source_items WHERE space_id=$1 AND id=$2 FOR SHARE",
     extracted_evidence: "SELECT id FROM extracted_evidence WHERE space_id=$1 AND id=$2 FOR SHARE",
     inquiry_thread: "SELECT thread.object_id FROM inquiry_threads thread JOIN projects project ON project.id=thread.project_id AND project.space_id=thread.space_id WHERE thread.space_id=$1 AND thread.object_id=$2 FOR SHARE OF thread",
   };
   const sql = queries[objectType];
   if (!sql) throw new HttpError(409, `Invocation Delivery retrieval source type '${objectType}' cannot be locked`);
-  // The Project row this join locks must be one the gate took before its Run.
-  if (objectType === "project_public_summary") assertProjectHeld(db, objectId);
   // A Thread's Project row is locked by `authorizeReferencedProject` (held check), not here.
   const result = await db.query(sql, [spaceId, objectId]);
   if (!result.rows[0]) throw new HttpError(409, "Invocation Delivery retrieval source no longer exists");
@@ -1676,6 +1785,12 @@ function gatedItems(envelope: RuntimeContextEnvelope, mode: "delivery" | "previe
   if (mode === "preview") return envelope.items;
   const decisions = new Map(envelope.window_plan.decisions.map((decision) => [decision.item_id, decision.decision]));
   return envelope.items.filter((item) => decisions.get(item.id) !== "blocked");
+}
+
+function carriesRunInstruction(items: readonly ContextItem[], run: Parameters<typeof instructionInRunRequest>[0]): boolean {
+  return items.some(item => item.acquisition === "direct" && (item.source_ref.type === "run_instruction"
+    || (item.source_ref.type === "run_request" && Boolean(run.instruction?.trim())
+      && (!run.prompt?.trim() || instructionInRunRequest(run)))));
 }
 
 const ENVELOPE_RUN_COLUMNS = "run.project_id,run.session_id,run.agent_id,run.runtime_key,run.model_override_json,run.prompt,run.instruction,run.contract_snapshot_json,run.root_run_id";
@@ -1776,3 +1891,12 @@ export async function lockReadingRunAuthority(db:Queryable,run:import('../runs/r
 export async function lockSourceReadingReferences(db:Queryable,spaceId:string,refs:readonly {item_id:string;artifact_id:string}[],userId:string,targetItemId?:string){await new PgInvocationDeliveryAuthorizer().lockSourceReadingReferences(db,spaceId,refs,userId,targetItemId);}
 
 export async function lockBriefingGenerationAuthority(db:Queryable,run:import('../informationDigest/briefing/settlement.js').BriefingDispatchRun){await new PgInvocationDeliveryAuthorizer().lockBriefingGenerationAuthority(db,run);}
+
+/**
+ * Whether Brief context text is exactly its version's one canonical text
+ * (`projectBriefContextText`), the text every Brief item is acquired with and
+ * the renderer sends unchanged.
+ */
+function briefTextMatchesVersion(text: string, row: Record<string, unknown>): boolean {
+  return text === projectBriefContextText(projectBriefVersionFields(row));
+}

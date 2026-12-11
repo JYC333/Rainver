@@ -133,9 +133,14 @@ verbatim), the path under the base URL, or request count or spend. Its TTL is
 15 minutes, renewed every minute while the Run is active and revoked when the
 Run ends; a Run has no default time budget, so a lease lives as long as the
 Run does (bounded by an explicitly set Run time limit, when there is one) plus
-at most one unrenewed TTL. A holder of a live token
-can spend the Space's provider credential against any model and endpoint at
-that upstream until the Run ends or the lease is revoked.
+at most one unrenewed TTL. A holder of a live token can spend the Space's provider
+credential against any model and endpoint at that upstream while its Run and
+bound launch still admit new requests. The proxy checks the durable Run and
+current attempt at each admission even while the lease is live. An already
+admitted request can finish after cancellation commits. When the mint used an
+Automation credential grant, the bound launch also needs a current grant for
+its root Run at each send admission. Grant revocation cuts off subsequent
+admissions while requests already admitted can finish.
 
 On the built-in strict Host an egress-`none` Run (ADR 0030 §4a) reaches the
 proxy only through its model channel: the daemon relays requests under this

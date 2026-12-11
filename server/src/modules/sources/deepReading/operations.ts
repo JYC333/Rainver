@@ -12,6 +12,11 @@ import {hidden,markedRefusal} from '../../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../../systemActions/operations/types.js';
 import {ownedDeepReading,requestDeepReadingCancel,finishDeepReadingCancel,startDeepReadingIn} from './service.js';
 
+import {assertCurrentActor,assertOperationGrant} from '../../systemActions/operations/actor.js';
+import {registeredPolicyRequest,resolveRegisteredInput} from '../../systemActions/operations/registrationSteps.js';
+import {computeDecision} from '../../policy/gateway.js';
+import {loadActionRegistry} from '../../policy/actionRegistry.js';
+
 type Input=OperationInput<'reading.deep_read.cancel'>;
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 async function check(db:Queryable,input:Input,a:OperationActor){
@@ -19,6 +24,17 @@ async function check(db:Queryable,input:Input,a:OperationActor){
  await lockSpaceRole(db,a.space_id,a.on_behalf_of_user_id!);
  return ownedDeepReading(db,person(a),input.project_id,input.operation_id);
 }
+/** Read the current eligibility without executing or recording a cancellation. */
+export async function canRequestDeepReadingCancel(db:Queryable,config:ServerConfig,item:OperationRegistration,raw:Input,actor:OperationActor){
+ if(raw.space_id!==actor.space_id||!item.definition.input_schema.safeParse(raw).success)throw hidden();
+ await assertCurrentActor(db,actor);
+ await assertOperationGrant(db,actor,item.definition.id);
+ const {input,scope}=await resolveRegisteredInput(item,db,raw,actor);
+ const request=await registeredPolicyRequest(db,item,input,actor,scope,{space:actor.space_id,metadata:{}});
+ const {decision}=computeDecision(await loadActionRegistry(config),request);
+ return decision.decision==='allow';
+}
+
 /** The canonical Run terminal owner admits this exact Run before domain locks.
  * A receipt records the stop intent, never a fabricated Host acknowledgement. */
 export function deepReadingCancelRegistration(config:ServerConfig,defs:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration{

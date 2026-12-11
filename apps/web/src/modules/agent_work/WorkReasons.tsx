@@ -11,7 +11,8 @@ export function WorkReasons({ reasons }: { reasons: AgentAttentionReason[] }) {
       <span className="text-muted-foreground">
         {'code' in reason && <>{t(`agent_work.codes.${reason.code}`, { defaultValue: reason.code })}</>}
         {'status' in reason && <>{'code' in reason && ' · '}{t(`agent_work.status.${reason.status}`)}</>}
-        {'responsible' in reason && <>{('code' in reason || 'status' in reason) && ' · '}{t('agent_work.responsible', { name: reason.responsible.display_name ?? reason.responsible.id ?? t('agent_work.unassigned') })}</>}
+        {'responsible' in reason && (reason.responsible.display_name || !reason.responsible.id) &&
+          <>{('code' in reason || 'status' in reason) && ' · '}{t('agent_work.responsible', { name: reason.responsible.display_name ?? t('agent_work.unassigned') })}</>}
       </span>
     </p>)}
   </div>

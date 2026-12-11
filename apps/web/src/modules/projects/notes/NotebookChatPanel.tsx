@@ -1,3 +1,6 @@
+import { spacePath } from '../../../core/navigation'
+import { useConversationDraft } from '../../conversation/useConversationDraft'
+import { useAppTranslation } from '../../../i18n'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { projectNotebookChatApi, notesApi, sessionsApi, type ModelProviderOut } from '../../../api/client'
@@ -44,11 +47,13 @@ function writeNotebookSessionId(userId: string | undefined, projectId: string, s
  */
 export function NotebookChatPanel({
   projectId,
+  spaceId,
   providers,
   noteTitleById,
   onNotebookChanged,
 }: {
   projectId: string
+  spaceId?: string
   providers: ModelProviderOut[]
   noteTitleById: Map<string, string>
   onNotebookChanged: () => void
@@ -57,7 +62,12 @@ export function NotebookChatPanel({
   const { currentUser } = useAuth()
   const userId = currentUser?.id
   const [sessionId, setSessionId] = useState<string | undefined>(() => readNotebookSessionId(userId, projectId))
-  const [input, setInput] = useState('')
+  const { t } = useAppTranslation()
+  const draftKey = `notebook:${spaceId ?? ''}:${projectId}:${sessionId ?? 'new'}`
+  const { value: input, setValue: setInput } = useConversationDraft({
+    destination: draftKey, flushOnUnmount: true,
+    initialValue: () => '', textOf: value => value, withText: (_value, text) => text,
+  })
   const [sending, setSending] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(Boolean(sessionId))
   const [provider, setProvider] = useState('')
@@ -141,6 +151,20 @@ export function NotebookChatPanel({
           input={input}
           onInputChange={setInput}
           onSend={() => void send()}
+          voiceDestination={spaceId && sessionId && provider ? {
+            title: t('conversation_ui.voice.open_original'),
+            href: spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/notes`),
+            spaceId,
+            draftKey,
+            verifyWritable: async signal => {
+              await sessionsApi.get(sessionId, { spaceId, signal })
+              return true
+            },
+            send: (message, key, signal) => projectNotebookChatApi.submit(projectId, {
+              session_id: sessionId, message,
+              execution: { model_provider_id: provider },
+            }, key, { spaceId, signal }),
+          } : undefined}
           onVoiceSend={text => void send([input.trim(), text].filter(Boolean).join('\n\n'))}
           placeholder="Ask about or update the project's notes…"
           emptyTitle="Discuss the notes"

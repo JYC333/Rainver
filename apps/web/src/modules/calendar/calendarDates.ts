@@ -19,11 +19,8 @@ export function localDay(date: Date) {
   return localDateTime(date).slice(0, 10)
 }
 
-export function newSchedule(date: Date, allDay: boolean): Schedule {
-  const day = localDay(date)
-  return allDay
-    ? { kind: 'all_day', start_date: day, end_date: addCalendarDays(day, 1) }
-    : { kind: 'timed', starts_at: date.toISOString(), ends_at: new Date(+date + 3_600_000).toISOString(), time_zone: browserZone() }
+export function newTimedSchedule(date: Date): Schedule {
+  return { kind: 'timed', starts_at: date.toISOString(), ends_at: new Date(+date + 3_600_000).toISOString(), time_zone: browserZone() }
 }
 
 export function defaultEventTime(day: string) {
@@ -43,17 +40,23 @@ export function scheduleFields(schedule: Schedule) {
 function readLocalInstant(value: string, original?: string) {
   // Preserve seconds and the exact fold occurrence for an untouched field.
   if (original && localDateTime(new Date(original)) === value) return original
+  if (original) {
+    const offset = new Date(original).getTimezoneOffset()
+    const candidate = new Date(Date.parse(value + 'Z') + offset * 60_000)
+    if (localDateTime(candidate) === value && candidate.getTimezoneOffset() === offset) {
+      return candidate.toISOString()
+    }
+  }
   const date = new Date(value)
   // A nonexistent wall time (during a DST gap) normalizes to a different value.
   return Number.isFinite(+date) && localDateTime(date) === value ? date.toISOString() : null
 }
 
-export function timedLastDay(start: string, end: string, original: Schedule) {
+export function timedLastDay(end: string, original: Schedule) {
   const endDay = end.slice(0, 10)
-  if (endDay <= start.slice(0, 10) || !end.endsWith('T00:00')) return endDay
   const instant = readLocalInstant(end, original.kind === 'timed' ? original.ends_at : undefined)
   if (!instant) return endDay
-  // Subtract from the actual instant to handle repeated midnight and untouched seconds.
+  // Subtract from the actual instant to find the last occupied date even when the clock skips midnight.
   return localDay(new Date(Date.parse(instant) - 1))
 }
 

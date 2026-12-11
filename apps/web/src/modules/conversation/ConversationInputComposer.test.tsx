@@ -1,14 +1,16 @@
+import { deferred } from '../projects/__tests__/deferred.test-support'
 import { ConversationScope } from './ConversationScope'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { sha256Utf8 } from '../project_files/draftController'
 import * as React from 'react'
 import type { ConversationInputMediaOut, RuntimePromptCapabilities } from '@rainver/protocol'
+import { ConversationTextEditor } from './ConversationTextEditor'
 import { ConversationComposer } from './ConversationComposer'
 import { useConversationDraft } from './useConversationDraft'
 import { ConversationInputPartsView } from './ConversationInputComposer'
 import { conversationInputApi, projectFoldersApi } from '../../api/client'
-import type { ConversationInputPart } from '@rainver/protocol'
+import { ConversationInputPartsSchema, type ConversationInputPart } from '@rainver/protocol'
 
 vi.mock('../../api/client', () => ({
   conversationInputApi: {
@@ -24,16 +26,18 @@ vi.mock('../../api/client', () => ({
   },
 }))
 
-function Harness({ projectId, projectFolderId, sessionId, inputCapabilities }: { projectId?: string; projectFolderId?: string; sessionId?: string; inputCapabilities?: RuntimePromptCapabilities }) {
+function Harness({ projectId, projectFolderId, sessionId, inputCapabilities, resetToken }: { resetToken?: number; projectId?: string; projectFolderId?: string; sessionId?: string; inputCapabilities?: RuntimePromptCapabilities }) {
   const [parts, setParts] = React.useState<ConversationInputPart[]>([])
   const [sent, setSent] = React.useState(0)
+  const send = () => setSent(value => value + 1)
   return (
     <>
-      <ConversationComposer
-        editor={<textarea aria-label="Message" />}
+      <ConversationComposer submitForm
+        editor={<ConversationTextEditor ariaLabel="Message" placeholder="Message" input="hello" onInputChange={() => undefined} disabled={false} inputParts={parts} onSend={send} />}
+        inputResetToken={resetToken}
         sending={false}
         sendDisabled={false}
-        onSend={() => setSent(value => value + 1)}
+        onSend={send}
         inputParts={parts}
         onInputPartsChange={setParts}
         projectId={projectId}
@@ -142,6 +146,60 @@ describe('shared conversation input composer', () => {
     expect(conversationInputApi.uploadImage).toHaveBeenCalledTimes(4)
   })
 
+  it('retries a failed image only after a slot opens and reserves it before another drop', async () => {
+    const retry = deferred<ConversationInputMediaOut>()
+    const receipt = (filename: string): ConversationInputMediaOut => ({
+      media_id: `media-${filename}`, filename, media_type: 'image/png', byte_size: 4,
+      sha256: 'a'.repeat(64), expires_at: '2030-01-01T00:00:00Z',
+    })
+    const upload = vi.mocked(conversationInputApi.uploadImage)
+      .mockRejectedValueOnce(new Error('synthetic upload failure'))
+      .mockImplementation(async file => receipt(file.name))
+    render(<Harness />)
+    const drop = (...names: string[]) => fireEvent.drop(screen.getByLabelText('Message'), {
+      dataTransfer: { files: names.map(name => imageFile(name)) },
+    })
+    drop('retry.png')
+    const retryButton = await screen.findByRole('button', { name: 'Retry upload' })
+    drop('a.png', 'b.png', 'c.png', 'd.png')
+    await screen.findByRole('button', { name: 'Preview d.png' })
+    fireEvent.click(retryButton)
+    expect(screen.getByRole('alert')).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('You can attach up to 4 images.')
+    expect(upload).toHaveBeenCalledTimes(5)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove a.png' }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    upload.mockReturnValueOnce(retry.promise)
+    act(() => {
+      fireEvent.click(retryButton)
+      drop('extra.png')
+    })
+    expect(upload.mock.calls.map(([file]) => file.name)).toEqual([
+      'retry.png', 'a.png', 'b.png', 'c.png', 'd.png', 'retry.png',
+    ])
+    await act(async () => retry.resolve(receipt('retry.png')))
+    const parts = ConversationInputPartsSchema.parse(JSON.parse(screen.getByTestId('parts').textContent!))
+    expect(parts.map(part => part.kind === 'image' && part.filename)).toEqual(['b.png', 'c.png', 'd.png', 'retry.png'])
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  it('starts only one upload for repeated clicks on the same failed image', async () => {
+    const pending = deferred<ConversationInputMediaOut>()
+    const upload = vi.mocked(conversationInputApi.uploadImage)
+      .mockRejectedValueOnce(new Error('synthetic upload failure'))
+      .mockReturnValue(pending.promise)
+    render(<Harness />)
+    fireEvent.drop(screen.getByLabelText('Message'), { dataTransfer: { files: [imageFile()] } })
+    const retry = await screen.findByRole('button', { name: 'Retry upload' })
+    act(() => {
+      fireEvent.click(retry)
+      fireEvent.click(retry)
+    })
+    expect(upload).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('progressbar', { name: 'Uploading diagram.png' })).toBeInTheDocument()
+  })
+
   it('accepts a dropped image and keeps send disabled while upload is unresolved', async () => {
     let finish!: (value: ConversationInputMediaOut) => void
     vi.mocked(conversationInputApi.uploadImage).mockImplementation((file, onProgress) => {
@@ -200,17 +258,21 @@ describe('shared conversation input composer', () => {
     expect(JSON.parse(screen.getByTestId('parts').textContent ?? '[]')).toHaveLength(1)
   })
 
-  it('searches the authorized Project Folder and creates a bounded file reference', async () => {
-    vi.mocked(projectFoldersApi.tree).mockResolvedValue({
-      name: 'source', path: '.', type: 'dir', children: [{
-        name: 'src', path: 'src', type: 'dir', children: [{ name: 'App.tsx', path: 'src/App.tsx', type: 'file', size: 12 }],
-      }],
+  it('opens a nested directory and follows its returned offset to reference a file', async () => {
+    vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, path, offset) => {
+      if (path === '.') return { name: 'source', path, type: 'dir', children: [{ name: 'src', path: 'src', type: 'dir' }] }
+      if (path === 'src' && offset === 0) return { name: 'src', path, type: 'dir', next_offset: 73, children: [{ name: 'first.txt', path: 'src/first.txt', type: 'file' }] }
+      if (path === 'src' && offset === 73) return { name: 'src', path, type: 'dir', children: [{ name: 'App.tsx', path: 'src/App.tsx', type: 'file', size: 12 }] }
+      throw new Error('Unexpected listing')
     })
     vi.mocked(projectFoldersApi.locations).mockResolvedValue([{ id: 'location-1', project_folder_id: 'folder-1', execution_host_id: 'host-1', execution_host_kind: 'server', display_path: null, status: 'active', execution_ready: true } as never])
     vi.mocked(projectFoldersApi.file).mockResolvedValue({ path: 'src/App.tsx', content: 'export const App = 1', size: 20, line_count: 1, sha256: 'c'.repeat(64) })
 
     render(<Harness projectId="project-1" projectFolderId="folder-1" />)
     fireEvent.click(screen.getByRole('button', { name: 'Reference file' }))
+    fireEvent.click(await screen.findByRole('option', { name: /src\// }))
+    expect(projectFoldersApi.tree).toHaveBeenCalledTimes(2)
+    fireEvent.click(await screen.findByRole('option', { name: /Next page/ }))
     const search = await screen.findByRole('textbox', { name: 'Search files' })
     fireEvent.change(search, { target: { value: 'App' } })
     fireEvent.click(await screen.findByRole('option', { name: /App\.tsx/ }))
@@ -223,6 +285,72 @@ describe('shared conversation input composer', () => {
     expect(parts[0]).toMatchObject({ byte_size: 20, sha256: await sha256Utf8('export const App = 1') })
     expect(screen.getByLabelText('Referenced files')).toContainElement(screen.getByText('src/App.tsx'))
     expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled()
+  })
+
+  it.each(['close', 'switch'])('discards a pending directory page after %s', async action => {
+    const late = deferred<Awaited<ReturnType<typeof projectFoldersApi.tree>>>()
+    const root = { name: 'repo', path: '.', type: 'dir' as const, next_offset: 31, children: [] }
+    vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, _path, offset) => offset ? late.promise : root)
+    vi.mocked(projectFoldersApi.locations).mockResolvedValue([{ id: 'location', status: 'active' }] as never)
+    const props = { projectId: 'project', projectFolderId: 'first' }
+    const { rerender } = render(<Harness {...props} />)
+    const open = () => fireEvent.click(screen.getByRole('button', { name: 'Reference file' }))
+    open()
+    fireEvent.click(await screen.findByRole('option', { name: /Next page/ }))
+    const signal = vi.mocked(projectFoldersApi.tree).mock.lastCall?.[4]?.signal
+    if (action === 'close') open()
+    else rerender(<Harness {...props} projectFolderId="second" />)
+    open()
+    await screen.findByRole('option', { name: /Next page/ })
+    expect(signal?.aborted).toBe(true)
+    await act(async () => late.resolve({ ...root, children: [{ type: 'file', name: 'stale.txt', path: 'stale.txt' }] }))
+    expect(screen.queryByText('stale.txt')).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /Next page/ })).toBeInTheDocument()
+  })
+
+  it.each(['success', 'failure'])('ignores late snapshot %s after reset while a new selection is pending', async outcome => {
+    const props = { projectId: 'project-1', projectFolderId: 'folder-1', sessionId: 'session-1' }
+    const file = { path: 'note.txt', content: 'abc', line_count: 1, size: 3 }
+    vi.mocked(conversationInputApi.searchFiles).mockResolvedValue({ truncated: false, items: [{
+      project_folder_id: 'folder-1', workspace_location_id: 'location-1', relative_path: file.path,
+      kind: 'file', display_name: file.path, size_bytes: 3, source: 'repo',
+    }] })
+    const old = deferred<typeof file>()
+    const next = deferred<typeof file>()
+    vi.mocked(projectFoldersApi.file).mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise)
+    const { rerender } = render(<Harness {...props} />)
+    const send = screen.getByRole('button', { name: 'Send' })
+    const enter = () => fireEvent.keyDown(screen.getByLabelText('Message'), { key: 'Enter' })
+    const submit = () => fireEvent.submit(send.closest('form')!)
+    await select()
+    expect(send).toBeDisabled()
+    fireEvent.click(send)
+    enter()
+    submit()
+    expect(screen.getByTestId('sent')).toHaveTextContent('0')
+
+    rerender(<Harness {...props} resetToken={1} />)
+    expect(send).toBeEnabled()
+    await select()
+    await act(async () => {
+      if (outcome === 'success') old.resolve(file)
+      else old.reject(new Error('obsolete'))
+    })
+    expect(screen.queryByText(/obsolete/)).toBeNull()
+    expect(screen.getByTestId('parts')).toHaveTextContent('[]')
+    expect(send).toBeDisabled()
+    submit()
+    expect(screen.getByTestId('sent')).toHaveTextContent('0')
+    next.resolve(file)
+    await waitFor(() => expect(send).toBeEnabled())
+    expect(JSON.parse(screen.getByTestId('parts').textContent!)).toMatchObject([{ relative_path: file.path }])
+    submit()
+    expect(screen.getByTestId('sent')).toHaveTextContent('1')
+
+    async function select() {
+      if (!screen.queryByRole('option', { name: /note.txt/ })) fireEvent.click(screen.getByRole('button', { name: 'Reference file' }))
+      fireEvent.click(await screen.findByRole('option', { name: /note.txt/ }))
+    }
   })
 
   it('uses the initialized session file-search boundary instead of a generic tree search', async () => {

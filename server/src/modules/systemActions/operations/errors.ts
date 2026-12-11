@@ -49,6 +49,19 @@ export class OperationRefusal extends OperationBusinessError {
     return body;
   }
 }
+/**
+ * A release gate's deliberate refusal: the result is withheld (the gate's audit
+ * transaction rolls back, so nothing it wrote remains) and this fixed domain
+ * refusal answers instead of the generic `operation_audit_unavailable`. Only a
+ * release gate constructs one, for a change it can name (for example an
+ * authorization ended after the work ran); every other release failure stays
+ * generic.
+ */
+export class OperationReleaseRefusal extends Error {
+  constructor(readonly refusal: OperationRefusal) {
+    super('operation_release_refused');
+  }
+}
 /** Only marked business errors: 400/422 invalid input, 409 conflict, 429 limit. */
 export function markedRefusal(error: {statusCode: number; message: string; responseBody?: unknown}, domain: string): OperationRefusal | undefined {
   if (error.statusCode === 429) return new OperationRefusal(429, domain, error.message, error.responseBody);

@@ -5,6 +5,7 @@ import {
 } from "../proposals/continuationRegistry.js";
 import { HttpError } from "../routeUtils/common.js";
 import { ProjectKernelService } from "./kernelService.js";
+import { composeDefinitionBrief } from "./projectDefinitionComposition.js";
 
 /** Publishes a new immutable Project Brief under the accepting owner's identity. */
 export function registerProjectDefinitionProposalAppliers(registry: ProposalApplierRegistry): void {
@@ -15,10 +16,13 @@ export function registerProjectDefinitionProposalAppliers(registry: ProposalAppl
       proposal_type: _proposalType,
       action_id: _actionId,
       project_id: _projectId,
-      ...briefBody
+      ...definition
     } = proposal.payload_json ?? {};
     const kernel = new ProjectKernelService(db);
     const identity = { spaceId: proposal.space_id, userId };
+    // The proposal holds only what its proposer supplied; the rest is
+    // inherited from the Brief it was drafted on, read here and nowhere else.
+    const briefBody = await composeDefinitionBrief(db, identity, proposal.project_id, definition);
     const draft = await kernel.createBriefVersion(identity, proposal.project_id, briefBody);
     const briefId = (draft as { id?: string }).id;
     if (!briefId) throw new HttpError(500, "Project Brief draft did not return an id");

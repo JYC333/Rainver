@@ -218,11 +218,27 @@ connections, deduplicates queued/running handler runs, and reclaims stale
 
 `customSourceScanWorker.ts` conditionally claims queued runs, marks paired
 extraction jobs running/terminal, records blocked/timeout/nonzero-exit/fetch
-failures, advances the `source_connection_scan` scheduler task even on failure
+failures, settles queued work from an earlier activation before fetching and leaves the
+current schedule due. The Handler receipt is blocked and its ExtractionJob
+is skipped. Scans that start under the current activation advance
+the `source_connection_scan` scheduler task even on failure
 to avoid tight retry loops, and materializes validated output through
-`CustomSourceMaterializationService`.
+`CustomSourceMaterializationService`. Failed scans store a message based on the
+failure class for Source Health. Credential resolution and endpoint retrieval
+have separate classes. Materialization uses its terminal status when no class
+is recorded, including during reconciliation. Unexpected worker failures use
+`worker_error`. A saved terminal Handler receipt is preserved if subsequent
+worker steps throw. Reconciliation uses it to settle a still-open ExtractionJob.
+Manual dispatch reconciles its own job immediately before the generic worker
+checks the job status. Normal settlement emits follow-up events only when it
+transitions the ExtractionJob out of an open state.
 
-Manual `POST /api/v1/sources/channels/:channelId/scan` also creates the
+Manual `POST /api/v1/sources/channels/:channelId/scan` authorizes the channel
+creator and uses the shared manual scan enqueue path for active or paused
+channels on an active connection. A new request conflicts while a scan
+for that channel is pending or running. Scan-first Project Research updates
+reuse only ordinary in-flight scans. Backfill scans do not satisfy or hold
+open an incremental update waiting for a scan. Its public enqueue receipt omits internal dispatch metadata. It creates the
 paired handler run for `generated_custom` connections rather than routing them
 through the built-in extraction worker.
 
@@ -421,8 +437,8 @@ Otherwise a proposal is created before activation:
 
 `repair_status` also transitions automatically
 (`customSourceScanWorker.ts`'s `updateRepairStatusAfterRun`): three
-consecutive non-`succeeded` handler runs flip `ok` → `repair_required`; the
-next `succeeded` run flips `repair_required` back to `ok`. `repair_pending`
+consecutive terminal scan failures since the current version’s latest activation flip `ok` → `repair_required`; the
+next successful scan from that activation flips `repair_required` back to `ok`. `repair_pending`
 and `disabled` are never touched automatically — those require the explicit
 repair/proposal flow or admin action.
 
@@ -640,7 +656,7 @@ read-only via the existing
 (`PgCustomSourceHandlerRepository.getHandlerSummary`) returns, alongside the
 active handler version and latest run:
 
-- `repair_status` — `ok`, `repair_required` (3+ consecutive non-succeeded
+- `repair_status` — `ok`, `repair_required` (3+ consecutive terminal failed
   runs, or a failed or rejected repair attempt — see "Repair" above), `repair_pending`
   (a repair or activation is awaiting either a live run or proposal review),
   or `disabled` (nothing sets this automatically).

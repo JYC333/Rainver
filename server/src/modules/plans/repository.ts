@@ -143,6 +143,15 @@ const PLAN_REVIEW_PROPOSAL_TYPE: string = (() => {
   return definition.proposal_type;
 })();
 
+/**
+ * The Run whose graph wrote a Plan's (`p`) name and description: only the formal create writes them, with the first
+ * version, in one transaction and at one timestamp; a revision leaves them. Null when that first version cannot be
+ * shown to be that write.
+ */
+const ORIGIN_PLANNING_RUN_SQL = `(SELECT v1.planning_run_id FROM plan_versions v1
+                WHERE v1.space_id = p.space_id AND v1.plan_id = p.id AND v1.version = 1
+                  AND v1.planner_mode = 'agent' AND v1.created_at = p.created_at)`;
+
 export class PgPlanRepository {
   constructor(
     private readonly db: Queryable,
@@ -152,8 +161,10 @@ export class PgPlanRepository {
 
   private readonly scheduler = new ExecutionGraphScheduler();
 
-  async listPlans(identity: SpaceUserIdentity, limit = 50, offset = 0): Promise<Record<string, unknown>[]> {
+  /** The Plans the reader can see; `attribution` adds each one's `origin_planning_run_id`, as `getPlan` does. */
+  async listPlans(identity: SpaceUserIdentity, limit = 50, offset = 0, options: { attribution?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const result = await this.db.query<PlanRow & {
+      origin_planning_run_id: string | null;
       version_id: string | null;
       version_number: number | null;
       version_status: string | null;
@@ -166,7 +177,8 @@ export class PgPlanRepository {
               p.created_by_user_id, p.created_by_agent_id, p.created_at, p.updated_at,
               v.id AS version_id, v.version AS version_number, v.status AS version_status,
               v.node_count, v.depth,
-              count(n.id) FILTER (WHERE n.status IN ('blocked', 'in_progress', 'waiting_for_dependency'))::text AS pending_node_count
+              count(n.id) FILTER (WHERE n.status IN ('blocked', 'in_progress', 'waiting_for_dependency'))::text AS pending_node_count,
+              ${ORIGIN_PLANNING_RUN_SQL} AS origin_planning_run_id
          FROM plans p
          LEFT JOIN plan_versions v ON v.id = p.current_plan_version_id AND v.space_id = p.space_id
          LEFT JOIN plan_nodes n ON n.plan_version_id = v.id AND n.space_id = p.space_id
@@ -191,6 +203,7 @@ export class PgPlanRepository {
       created_by_agent_id: row.created_by_agent_id,
       created_at: row.created_at,
       updated_at: row.updated_at,
+      ...(options.attribution && { origin_planning_run_id: row.origin_planning_run_id ?? null }),
       current_version: row.version_id
         ? {
             id: row.version_id,
@@ -204,11 +217,19 @@ export class PgPlanRepository {
     }));
   }
 
-  async getPlan(identity: SpaceUserIdentity, planId: string, db: Queryable = this.db): Promise<Record<string, unknown> | null> {
-    const planResult = await db.query<PlanRow>(
+  /**
+   * The Plan as its readers see it. `attribution` adds `origin_planning_run_id` — the Run whose graph wrote the
+   * Plan's name and description — for the model channel's attribution only (`tasks.plan`'s pointers): a reader
+   * of the source Task need not read that Run, so the id never enters a browser, card or model body.
+   */
+  async getPlan(
+    identity: SpaceUserIdentity, planId: string, db: Queryable = this.db, options: { attribution?: boolean } = {},
+  ): Promise<Record<string, unknown> | null> {
+    const planResult = await db.query<PlanRow & { origin_planning_run_id: string | null }>(
       `SELECT id, space_id, project_folder_id, project_id, source_task_id, root_run_id,
               current_plan_version_id, name, description, status, created_by_user_id,
-              created_by_agent_id, created_at, updated_at
+              created_by_agent_id, created_at, updated_at,
+              ${ORIGIN_PLANNING_RUN_SQL} AS origin_planning_run_id
          FROM plans p WHERE space_id = $1 AND id = $2
           AND ${planSourceTaskReadSql("p", "$3")}`,
       [identity.spaceId, planId, identity.userId],
@@ -274,6 +295,7 @@ export class PgPlanRepository {
       root_run_id: plan.root_run_id,
       name: plan.name,
       description: plan.description,
+      ...(options.attribution && { origin_planning_run_id: plan.origin_planning_run_id ?? null }),
       status: plan.status,
       created_by_user_id: plan.created_by_user_id,
       created_by_agent_id: plan.created_by_agent_id,
@@ -306,10 +328,11 @@ export class PgPlanRepository {
     };
   }
 
-  async getPlanForTask(identity: SpaceUserIdentity, taskId: string): Promise<Record<string, unknown> | null> {
+  /** The source Task's Plan, with the internal attribution field when `attribution` asks for it (`getPlan`). */
+  async getPlanForTask(identity: SpaceUserIdentity, taskId: string, options: { attribution?: boolean } = {}): Promise<Record<string, unknown> | null> {
     const result = await this.db.query<{ id: string }>(`SELECT id FROM plans WHERE space_id = $1 AND source_task_id = $2`, [identity.spaceId, taskId]);
     const id = result.rows[0]?.id;
-    return id ? this.getPlan(identity, id) : null;
+    return id ? this.getPlan(identity, id, this.db, options) : null;
   }
 
   async createPlanFromAgent(identity: SpaceUserIdentity, input: AgentPlanProposalInput): Promise<Record<string, unknown>> {

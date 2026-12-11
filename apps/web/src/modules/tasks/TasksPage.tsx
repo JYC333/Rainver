@@ -1,5 +1,7 @@
-import type {OperationInput} from '@rainver/protocol'
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useAppTranslation } from '../../i18n'
+import { formatDate, formatDateTime } from '../../i18n/format'
+import { TASK_STATUSES, type OperationInput } from '@rainver/protocol'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ListTodo, Plus } from 'lucide-react'
 import { toast } from 'sonner'
@@ -23,15 +25,15 @@ import {
 } from '../../components/ui/dialog'
 import TaskCreateForm from './TaskCreateForm'
 import { spacePath } from '../../core/navigation'
+import { TASK_PRIORITY_OPTIONS, TASK_RISK_OPTIONS, TASK_TYPE_OPTIONS } from './taskFormOptions'
+
+const PAGE_SIZE = 50
+const statusOpts = TASK_STATUSES.map(value => ({ value, label: value }))
 
 // `waiting_for_review` is open work: it stopped for a decision, which is the
 // one state most worth seeing. Leaving it out would hide exactly the Tasks
 // that are waiting on the person reading this list.
 const OPEN_STATUSES = new Set(['inbox', 'ready', 'in_progress', 'waiting_for_review', 'blocked'])
-
-function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
-}
 
 function acPreview(task: Task): string | null {
   const raw = task.acceptance_criteria_json
@@ -45,15 +47,24 @@ function acPreview(task: Task): string | null {
 }
 
 export default function TasksPage() {
+  // Refresh formatted timestamps when the app language changes.
+  useAppTranslation()
   const navigate = useNavigate()
   const { activeSpaceId, activeSpaceName, personalSpaceId } = useSpace()
-  const [boards, setBoards] = useState<Board[]>([])
+  const [boardList, setBoardList] = useState<{ spaceId: typeof activeSpaceId; items: Board[] }>()
   // What the New task form offers: the Personal Space's own Boards and
   // Agents, since that is where a context-free Task is written.
   const [createChoices, setCreateChoices] = useState<{ boards: Board[]; agents: AgentOut[] }>({ boards: [], agents: [] })
   const [tasks, setTasks] = useState<Task[]>([])
+  const [page, setPage] = useState({ spaceId: activeSpaceId, offset: 0 })
+  const [total, setTotal] = useState(0)
+  const offset = page.spaceId === activeSpaceId ? page.offset : 0
+  const goTo = (offset: number) => setPage({ spaceId: activeSpaceId, offset })
   const [loading, setLoading] = useState(true)
-  const [boardId, setBoardId] = useState<string>('')
+  const [refresh, setRefresh] = useState(0)
+  const [boardFilter, setBoardFilter] = useState({ spaceId: activeSpaceId, id: '' })
+  const boardId = boardFilter.spaceId === activeSpaceId ? boardFilter.id : ''
+  const boards = boardList?.spaceId === activeSpaceId ? (boardList?.items ?? []) : []
   const [mineOnly, setMineOnly] = useState(true)
   const listRequest = useRef(0)
   const [fStatus, setFStatus] = useState<string>('')
@@ -62,30 +73,22 @@ export default function TasksPage() {
   const [fType, setFType] = useState<string>('')
   const [createOpen, setCreateOpen] = useState(false)
 
-  const loadBoards = useCallback(async () => {
-    if (!activeSpaceId) {
-      setBoards([])
-      return
-    }
-    try {
-      const p = await boardsApi.list({ limit: '100' })
-      setBoards(p.items)
-    } catch {
-      setBoards([])
-    }
-  }, [activeSpaceId])
-
   const loadTasks = useCallback(async () => {
+    const request = ++listRequest.current
     if (!activeSpaceId) {
       setTasks([])
+      setTotal(0)
       setLoading(false)
       return
     }
-    const request = ++listRequest.current
     setLoading(true)
     try {
-      const params: Record<string, string> = { limit: '200' }
+      const params: Record<string, string> = { limit: String(PAGE_SIZE), offset: String(offset) }
       if (boardId) params.board_id = boardId
+      if (fStatus) params.status = fStatus
+      if (fPriority) params.priority = fPriority
+      if (fRisk) params.risk_level = fRisk
+      if (fType) params.task_type = fType
       // Cross-Project "what is mine", not a second Space-wide Task list: a
       // Project's whole set is worked on its Board. The scoping is server-side
       // through the responsibility chain, so this page, the Board and Needs You
@@ -96,16 +99,32 @@ export default function TasksPage() {
       // faster than the list answers.
       if (request !== listRequest.current) return
       setTasks(p.items)
+      setTotal(p.total)
+      if (offset > 0 && offset >= p.total) {
+        setPage({ spaceId: activeSpaceId, offset: Math.floor(Math.max(0, p.total - 1) / PAGE_SIZE) * PAGE_SIZE })
+      }
     } catch (e) {
       if (request !== listRequest.current) return
       toast.error(errMsg(e))
       setTasks([])
+      setTotal(0)
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [boardId, activeSpaceId, mineOnly])
+  }, [boardId, activeSpaceId, mineOnly, fStatus, fPriority, fRisk, fType, offset])
 
-  useEffect(() => { loadBoards() }, [loadBoards])
+  useEffect(() => {
+    setBoardFilter({ spaceId: activeSpaceId, id: '' })
+    setBoardList(undefined)
+    if (!activeSpaceId) return
+    let current = true
+    void boardsApi.list({ limit: '100' }, { spaceId: activeSpaceId })
+      .then(result => {
+        if (current) setBoardList({ spaceId: activeSpaceId, items: result.items })
+      })
+      .catch(() => { if (current) setBoardList(undefined) })
+    return () => { current = false }
+  }, [activeSpaceId])
   useEffect(() => {
     if (!createOpen || !personalSpaceId) return
     let current = true
@@ -120,38 +139,7 @@ export default function TasksPage() {
       .catch(error => { if (current) toast.error(errMsg(error)) })
     return () => { current = false }
   }, [createOpen, personalSpaceId])
-  useEffect(() => { loadTasks() }, [loadTasks])
-
-  const filtered = useMemo(() => {
-    return tasks.filter(t => {
-      if (fStatus && t.status !== fStatus) return false
-      if (fPriority && t.priority !== fPriority) return false
-      if (fRisk && t.risk_level !== fRisk) return false
-      if (fType && t.task_type !== fType) return false
-      return true
-    })
-  }, [tasks, fStatus, fPriority, fRisk, fType])
-
-  const statusOpts = useMemo(() => {
-    const s = new Set<string>()
-    tasks.forEach(t => s.add(t.status))
-    return [...s].sort().map(v => ({ value: v, label: v }))
-  }, [tasks])
-  const priorityOpts = useMemo(() => {
-    const s = new Set<string>()
-    tasks.forEach(t => s.add(t.priority))
-    return [...s].sort().map(v => ({ value: v, label: v }))
-  }, [tasks])
-  const riskOpts = useMemo(() => {
-    const s = new Set<string>()
-    tasks.forEach(t => s.add(t.risk_level))
-    return [...s].sort().map(v => ({ value: v, label: v }))
-  }, [tasks])
-  const typeOpts = useMemo(() => {
-    const s = new Set<string>()
-    tasks.forEach(t => s.add(t.task_type))
-    return [...s].sort().map(v => ({ value: v, label: v }))
-  }, [tasks])
+  useEffect(() => { loadTasks() }, [loadTasks, refresh])
 
   async function createTask(body: Record<string, unknown>) {
     if (!personalSpaceId) { toast.error('Personal Space is unavailable'); return }
@@ -160,7 +148,7 @@ export default function TasksPage() {
       toast.success('Task created')
       setCreateOpen(false)
       navigate(spacePath(t.space_id, `/tasks/${t.task_id}`))
-      await loadTasks()
+      setRefresh(value => value + 1)
     } catch (e) {
       toast.error(errMsg(e))
     }
@@ -170,10 +158,15 @@ export default function TasksPage() {
     try {
       await tasksApi.setStatus(task.id, { status },crypto.randomUUID())
       toast.success('Updated')
-      await loadTasks()
+      setRefresh(value => value + 1)
     } catch (e) {
       toast.error(errMsg(e))
     }
+  }
+
+  const typeOptions = [...TASK_TYPE_OPTIONS]
+  for (const type of new Set([fType, ...tasks.map(task => task.task_type)])) {
+    if (type && !typeOptions.some(option => option.value === type)) typeOptions.push({ value: type, label: type })
   }
 
   const boardOptions = [
@@ -184,7 +177,7 @@ export default function TasksPage() {
   const emptyFilter = (label: string, value: string, set: (v: string) => void, options: { value: string; label: string }[]) => (
     <div className="flex flex-col gap-1 min-w-[120px]">
       <Label className="text-xs">{label}</Label>
-      <Select value={value} options={[{ value: '', label: 'Any' }, ...options]} onChange={set} />
+      <Select value={value} options={[{ value: '', label: 'Any' }, ...options]} onChange={value => { set(value); goTo(0) }} />
     </div>
   )
 
@@ -216,19 +209,19 @@ export default function TasksPage() {
       <div className="flex flex-wrap gap-3 items-end">
         <div className="flex flex-col gap-1 min-w-[160px]">
           <Label className="text-xs">Board</Label>
-          <Select value={boardId} options={boardOptions} onChange={setBoardId} />
+          <Select value={boardId} options={boardOptions} onChange={value => { setBoardFilter({ spaceId: activeSpaceId, id: value }); goTo(0) }} />
         </div>
         <Button
           size="sm"
           variant={mineOnly ? 'default' : 'outline'}
-          onClick={() => setMineOnly(value => !value)}
+          onClick={() => { setMineOnly(value => !value); goTo(0) }}
         >
           {mineOnly ? 'Mine' : 'Everyone'}
         </Button>
         {emptyFilter('Status', fStatus, setFStatus, statusOpts)}
-        {emptyFilter('Priority', fPriority, setFPriority, priorityOpts)}
-        {emptyFilter('Risk', fRisk, setFRisk, riskOpts)}
-        {emptyFilter('Type', fType, setFType, typeOpts)}
+        {emptyFilter('Priority', fPriority, setFPriority, TASK_PRIORITY_OPTIONS)}
+        {emptyFilter('Risk', fRisk, setFRisk, TASK_RISK_OPTIONS)}
+        {emptyFilter('Type', fType, setFType, typeOptions)}
       </div>
 
       {loading ? (
@@ -236,13 +229,13 @@ export default function TasksPage() {
           <Skeleton className="h-24 w-full" />
           <Skeleton className="h-24 w-full" />
         </Card>
-      ) : filtered.length === 0 ? (
+      ) : tasks.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
           {activeSpaceId ? 'No tasks match these filters. Create a task or adjust filters.' : 'Select an operational space to browse tasks.'}
         </Card>
       ) : (
         <div className="grid gap-3 md:grid-cols-2">
-          {filtered.map(task => {
+          {tasks.map(task => {
             const b = boards.find(x => x.id === task.board_id)
             const preview = acPreview(task)
             return (
@@ -263,18 +256,18 @@ export default function TasksPage() {
                 </div>
                 {(task.assigned_agent_id || task.assigned_user_id) && (
                   <p className="text-xs text-muted-foreground mb-1">
-                    {task.assigned_agent_id && <span>Agent {task.assigned_agent_id.slice(0, 8)}… </span>}
-                    {task.assigned_user_id && <span>User {task.assigned_user_id.slice(0, 8)}…</span>}
+                    {task.assigned_agent_id && <span>Assigned Agent </span>}
+                    {task.assigned_user_id && <span>Assigned to a person</span>}
                   </p>
                 )}
                 {task.due_at && (
-                  <p className="text-xs text-muted-foreground mb-1">Due {fmt(task.due_at)}</p>
+                  <p className="text-xs text-muted-foreground mb-1">Due {task.due_date_only ? formatDate(task.due_at, { timeZone: 'UTC' }) : formatDateTime(task.due_at)}</p>
                 )}
                 {(b || task.project_folder_id) && (
                   <p className="text-xs text-muted-foreground mb-1">
                     {b && <span>Board: {b.name}</span>}
                     {b && task.project_folder_id && ' · '}
-                    {task.project_folder_id && <span className="font-mono">ws {task.project_folder_id.slice(0, 8)}…</span>}
+                    {task.project_folder_id && <span>Project folder</span>}
                   </p>
                 )}
                 {preview && (
@@ -294,6 +287,16 @@ export default function TasksPage() {
             )
           })}
         </div>
+      )}
+
+      {!loading && (offset > 0 || total > PAGE_SIZE) && (
+        <nav aria-label="Task pages" className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-sm text-muted-foreground">{total} tasks</span>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => goTo(offset - PAGE_SIZE)}>Previous page</Button>
+            <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= total} onClick={() => goTo(offset + PAGE_SIZE)}>Next page</Button>
+          </div>
+        </nav>
       )}
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>

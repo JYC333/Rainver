@@ -16,6 +16,8 @@ import type {
 import { domainRunAccessLevel } from "./repository.js";
 import { bodyWithheld, type ContentAccessLevel } from "../access/contentAccessTypes.js";
 import type { VerificationResultRecord } from "./verification/index.js";
+import { INTERNAL_RUN_EVENT_METADATA } from "./internalEventMetadata.js";
+import { publicAccountSelection } from "../agents/personalAccountSelector.js";
 
 /**
  * A Run the caller has just created or acted on outside a visible read: its
@@ -267,6 +269,19 @@ export function runStepToOut(row: RunStepDetailRecord, level: ContentAccessLevel
   };
 }
 
+const INTERNAL: ReadonlySet<string> = new Set(INTERNAL_RUN_EVENT_METADATA);
+
+/**
+ * An event's metadata as a reader of its Run is served it: without its internal audit (`INTERNAL_RUN_EVENT_METADATA`),
+ * and an account read's selector as a reader may see it (`publicAccountSelection`: no param its route does not name, no
+ * credential-shaped name an older receipt kept).
+ */
+function publicEventMetadata(metadata: unknown): unknown {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return metadata ?? null;
+  return Object.fromEntries(Object.entries(metadata).filter(([key]) => !INTERNAL.has(key)).map(([key, value]) =>
+    [key, key === "account_read" ? publicAccountSelection(value) : value]));
+}
+
 export function runEventToOut(row: RunEventDetailRecord, level: ContentAccessLevel): Record<string, unknown> {
   const withheld = bodyWithheld(level);
   return {
@@ -287,7 +302,7 @@ export function runEventToOut(row: RunEventDetailRecord, level: ContentAccessLev
     proposal_id: row.proposal_id,
     data_exposure_level: row.data_exposure_level,
     trust_level: row.trust_level,
-    metadata_json: withheld ? null : row.metadata_json ?? null,
+    metadata_json: withheld ? null : publicEventMetadata(row.metadata_json),
     created_at: row.created_at,
   };
 }

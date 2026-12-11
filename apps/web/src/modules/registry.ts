@@ -525,7 +525,7 @@ export const MODULE_REGISTRY: Module[] = [
   {
     id: 'automations', label: 'Automations', path: '/automations',
     section: 'agents', group: 'agents', icon: 'clock',
-    description: 'Schedule agent runs and Knowledge maintenance scans, or trigger them manually.',
+    description: 'Run agents, workflows, Knowledge maintenance scans, and Context Review Cycles manually or on a schedule.',
     source: 'built_in',
     enabled: true, visible: true, planned: false,
     perspectiveType: 'space-scoped',

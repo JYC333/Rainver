@@ -1,20 +1,22 @@
-import {PROJECT_AGENT_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
+import {PROJECT_AGENT_OPERATION_SCHEMAS,type OperationActor,type ProjectAgentConversationDefault,type RegisteredSystemActionDefinition} from '@rainver/protocol';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {OperationError,hidden} from '../systemActions/operations/errors.js';
 import {assertProjectReadable,assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation,ProjectArchivedMutationError} from './access.js';
 import {PgProjectAgentRepository} from './projectAgents.js';
+import {PgConversationBackendRepository} from '../sessions/conversationBackendRepository.js';
+import {ConversationSessionConfigError,validateSessionConfig} from '../sessions/sessionConfig.js';
 
 type Id=keyof typeof PROJECT_AGENT_OPERATION_SCHEMAS;
 type Input={project_id:string;agent_id:string};
 const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 
 /**
- * Adding an existing Agent to a Project, or taking it off the Project's list.
+ * Manage a Project's Agent links and their default models.
  *
  * Project writer authority, rechecked under the archive fence. The add accepts
  * only an Agent the person may link (`linkableAgentSql`): same Space, readable
- * by them, and their own when it is not shared with the Space. Neither command
+ * by them, and their own when it is not shared with the Space. No command here
  * touches a Room roster: joining a Room is its own Room command, and leaving
  * the Project list does not remove the Agent from any Room.
  */
@@ -50,10 +52,22 @@ export function projectAgentRegistrations(definitions:ReadonlyMap<string,Registe
     const link=await repository.upsertActive({spaceId:p.spaceId,projectId:i.project_id,agentId:i.agent_id,userId:p.userId});
     return {id:link.id,space_id:p.spaceId,project_id:i.project_id,agent_id:i.agent_id};
    }
-   // First execution only: nothing to remove is answered like a missing Agent.
+   // First execution only: a missing link is answered like a missing Agent.
    const link=await repository.activeLink({spaceId:p.spaceId,projectId:i.project_id,agentId:i.agent_id,lock:true});
    if(!link)throw hidden();
-   await repository.markRemoved({spaceId:p.spaceId,linkId:link.id});
+   if(id==='project.agent.remove'){
+    await repository.markRemoved({spaceId:p.spaceId,linkId:link.id});
+   }else{
+    const {conversation_default:value}=raw as Input & {conversation_default:ProjectAgentConversationDefault|null};
+    if(value){
+     const [option]=await new PgConversationBackendRepository(db).listOptions(
+      p.spaceId,p.userId,i.agent_id,i.project_id,'room-runtime',value.runtime_profile_id);
+     if(!option?.host_bound||option.usable===false)throw new OperationError('operation_conflict',409,false,'projects');
+     try{validateSessionConfig(value.session_config,option.session_config_options??[]);}
+     catch(error){if(error instanceof ConversationSessionConfigError)throw new OperationError('operation_invalid_input',422,false,'projects');throw error;}
+    }
+    await repository.saveConversationDefault(p.spaceId,link.id,value);
+   }
    return {id:link.id,space_id:p.spaceId,project_id:i.project_id,agent_id:i.agent_id};
   },
  }));

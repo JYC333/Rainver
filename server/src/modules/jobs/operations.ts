@@ -6,12 +6,11 @@ import {OperationBusinessError,hidden} from '../systemActions/operations/errors.
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {PgRunRepository} from '../runs/repository.js';
 import {RunMaterializationService} from '../runs/materializationService.js';
-import {PgJobQueueRepository} from './repository.js';
+import {PgJobQueueRepository,RUN_BACKED_JOB_TYPES} from './repository.js';
 
 type Input=OperationInput<'job.cancel'>;
 /** A person cancels only work that has not started: a running Job is its worker's. */
 const CANCELLABLE=['pending','claimed'] as const;
-const RUN_BACKED=['agent_run','provider_task_run','daily_capture_report'];
 class JobNotCancellable extends OperationBusinessError {constructor(){super('operation_conflict',409,'jobs');}}
 
 /** The Job's own requesting person in this Space; other Jobs are indistinguishable from absent ones. */
@@ -28,10 +27,11 @@ export function jobOperationRegistrations(config:ServerConfig,definitions:Readon
   return [{
     definition:definitions.get('job.cancel')!,
     // The Run a Run-backed Job would perform ends with it; its terminal transition is admitted first.
+    // The queue's own registration (read at call time), so this owner and the cancelling statement agree.
     runTerminalOwner:{async discover(db,raw,a){
       const job=(await db.query<{id:string}>(`SELECT payload_json->>'run_id' AS id FROM jobs WHERE id=$1 AND space_id=$2 AND user_id=$3
         AND job_type=ANY($4::text[]) AND payload_json->>'run_id' IS NOT NULL AND status=ANY($5::text[])`,
-        [(raw as Input).job_id,a.space_id,a.on_behalf_of_user_id,RUN_BACKED,[...CANCELLABLE]])).rows[0];
+        [(raw as Input).job_id,a.space_id,a.on_behalf_of_user_id,[...RUN_BACKED_JOB_TYPES],[...CANCELLABLE]])).rows[0];
       return job?[{space_id:a.space_id,id:job.id}]:[];
     }},
     async resolve(db,raw,a){const id=(raw as Input).job_id;await ownJob(db,a,id);return {authority:`job:${id}`,targets:{job_id:id},resourceType:'job',resourceId:id};},
@@ -49,7 +49,7 @@ export function jobOperationRegistrations(config:ServerConfig,definitions:Readon
     async afterCommit(raw,a){
       const pool=getDbPool(config.databaseUrl!);
       const job=(await pool.query<{job_type:string;run_id:string|null}>(`SELECT job_type,payload_json->>'run_id' AS run_id FROM jobs WHERE id=$1 AND space_id=$2`,[(raw as {job_id:string}).job_id,a.space_id])).rows[0];
-      if(!job?.run_id||!RUN_BACKED.includes(job.job_type))return;
+      if(!job?.run_id||!RUN_BACKED_JOB_TYPES.has(job.job_type))return;
       const run=await new PgRunRepository(pool).getRun(a.space_id,job.run_id);
       if(run?.status==='cancelled')await RunMaterializationService.fromConfig(config).finalizeRun(run);
     },

@@ -201,6 +201,12 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
         const bound = m.project_binding && projectOf(input) ? {project_id: projectOf(input)!} : {};
         const slot = o.id === SEARCH_SAVE ? await scheduledPhdSearchSave(db, actor, bound.project_id!, (input as {criteria: string[]}).criteria) : null;
         if (slot?.batchId) throw new OperationRefusal(409, 'plugins', 'This round already has a saved batch', {reason: 'opportunity_search_already_saved'});
+        // The fact admission above holds this delivery's active rule locked through the write.
+        const projectContacts = o.id === GMAIL_APPLICATION_FACT_ACTION && (await db.query<{allowed: boolean}>(
+          `SELECT (d.runtime_binding->'project_contacts')='true'::jsonb AS allowed
+             FROM gmail_digest_deliveries dl JOIN gmail_digests d ON d.id=dl.digest_id
+            WHERE dl.run_id=$1 AND d.space_id=$2 AND d.owner_user_id=$3 AND dl.status='running'`,
+          [actor.run_id, actor.space_id, actor.on_behalf_of_user_id])).rows[0]?.allowed === true;
         const suppressHistory = o.kind === 'command' && o.id !== GMAIL_APPLICATION_FACT_ACTION
           ? await suppressApplicationHistory(db, m.id, actor) : undefined;
         const run = async (viewer: OperationActor, collect: PluginReference[] | null, applicationRead?: PluginOperationContext['applicationRead']) => {
@@ -227,6 +233,7 @@ export function composePluginOperations(config: ServerConfig, plugin: RainverPlu
               userId: viewer.on_behalf_of_user_id!
             }),
             db: pdb,
+            ...(projectContacts ? {gmailProjectContacts: true} : {}),
             ...(suppressHistory ? {suppressApplicationHistory: suppressHistory} : {}),
             ...(applicationRead ? {applicationRead} : {}),
             core: collect ? pluginCorePorts(pdb, config, m, viewer, o.data_class, {kind: o.kind, references: collect, ...(m.project_binding ? {projectId: projectOf(input)} : {})}) : undefined,

@@ -1,3 +1,4 @@
+import { waitsForClaudeRun } from '../usage/claudeUsage'
 import {useEffect,useMemo,useState} from 'react'
 import type {ConversationSubscriptionLogin,ConversationQuotaDisplayWindow,RoomConversationQuota} from '@rainver/protocol'
 import {useAppTranslation} from '../../i18n'
@@ -108,7 +109,9 @@ export function ConversationUsage({quota,selectedAgents,agents,scope,userId,onRe
       const warning=windows.some(w=>w.utilization!==null&&w.utilization>=(quota?.warn_pct??70))
       return group==='third_party'||group==='other'?<details key={group}><summary className="cursor-pointer text-xs">{t(`conversation_ui.usage.${group==='other'?'other_windows':group}`)} ({windows.length}){warning&&<span className="ml-2 text-warning">{t('conversation_ui.usage.attention')}</span>}</summary>{meters}</details>:<div key={group}>{group==='native'&&<><p className="text-xs font-medium">{t('conversation_ui.usage.native')}</p><p className="text-xs text-muted-foreground">{t('conversation_ui.usage.independent')}</p></>}{meters}</div>
     })}{!a.windows.size&&<p className="text-xs text-muted-foreground">{t('conversation_ui.usage.unknown')}</p>}</div>
-    {refreshes[a.key]?.error&&<p role="alert" className="text-xs text-destructive">{refreshes[a.key].error}</p>}
+    {waitsForClaudeRun(refreshes[a.key]?.error)
+      ? <p role="status" className="text-xs text-muted-foreground">{t('subscription_usage.claude_waiting')}</p>
+      : refreshes[a.key]?.error&&<p role="alert" className="text-xs text-destructive">{refreshes[a.key].error}</p>}
     {a.target&&<Button size="sm" variant="outline" disabled={refreshes[a.key]?.busy} onClick={()=>void refreshAccount(a.key,a.target!)}>{refreshes[a.key]?.busy?t('conversation_ui.usage.refreshing'):t('conversation_ui.usage.refresh')}</Button>}
   </section>
   const content=<div className="space-y-3">

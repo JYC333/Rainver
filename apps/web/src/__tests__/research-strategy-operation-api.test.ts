@@ -33,3 +33,28 @@ it('never resends evaluation after result access is withdrawn or a send outcome 
  vi.mocked(fetch).mockRejectedValue(new Error('withdrawn'));
  await expect(researchDiscoveryApi.waitEvaluation({job_id:'job',strategy_id:'strategy',run_id:null,status:'queued'})).rejects.toThrow('withdrawn');expect(fetch).toHaveBeenCalledTimes(1);
 });
+const settling=()=>new Response(JSON.stringify({detail:'Research evaluation settled during this read; read it again',code:'research_evaluation_settling'}),{status:409,headers:{'Content-Type':'application/json'}});
+const receipt={job_id:'job',strategy_id:'strategy',run_id:null,status:'queued'} as const;
+it('rereads only the same Job, without resending, when the server reports the narrow settling 409',async()=>{
+ vi.useFakeTimers();
+ try{
+  const result={strategy:{id:'strategy',status:'selected'}};
+  vi.mocked(fetch).mockResolvedValueOnce(settling()).mockResolvedValueOnce(new Response(JSON.stringify({...receipt,status:'succeeded',result}),{headers:{'Content-Type':'application/json'}}));
+  const waited=researchDiscoveryApi.waitEvaluation(receipt);await vi.runAllTimersAsync();
+  expect(await waited).toEqual(result);
+  expect(vi.mocked(fetch).mock.calls.map(([url,init])=>[url,init?.method??'GET'])).toEqual([['/api/v1/research/query-evaluations/job','GET'],['/api/v1/research/query-evaluations/job','GET']]);
+ }finally{vi.useRealTimers();}
+});
+it('bounds settling rereads and never retries other conflicts or refusals',async()=>{
+ vi.useFakeTimers();
+ try{
+  vi.mocked(fetch).mockImplementation(async()=>settling());
+  const bounded=researchDiscoveryApi.waitEvaluation(receipt).catch((error:unknown)=>error);await vi.runAllTimersAsync();
+  expect(await bounded).toMatchObject({status:409,code:'research_evaluation_settling'});expect(fetch).toHaveBeenCalledTimes(4);
+  for(const [status,body] of [[409,{detail:'operation_conflict'}],[409,{detail:'Research evaluation changed'}],[404,{detail:'Research evaluation unavailable',code:'research_evaluation_settling'}]] as const){
+   vi.mocked(fetch).mockReset().mockResolvedValue(new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}}));
+   const refused=researchDiscoveryApi.waitEvaluation(receipt).catch((error:unknown)=>error);await vi.runAllTimersAsync();
+   expect(await refused).toMatchObject({status});expect(fetch).toHaveBeenCalledTimes(1);
+  }
+ }finally{vi.useRealTimers();}
+});

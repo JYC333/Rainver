@@ -2,6 +2,7 @@ import {admitFiling} from './admission.js';
 import { resolveContentCreationContext } from "../access/creationContext.js";
 import { PgKnowledgeRepository } from "../knowledge/repository.js";
 import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { SOURCE_LINEAGE_PROVENANCE_TYPES } from "../retrieval/sourcePolicy.js";
 import { contentOwnerOnlySql } from "../access/contentAccessSql.js";
 import { getDbPool } from "../../db/pool.js";
 import type { ServerConfig } from "../../config.js";
@@ -51,6 +52,15 @@ export class CaptureFilingService {
     return withQueryableTransaction(this.pool, async (client) => {
       await admitFiling(client,input);
       const activity = await this.loadOwnedCapture(client, input.userId, input.activityId);
+      const lineage = await client.query(
+        `SELECT 1 FROM provenance_links
+          WHERE space_id = $1 AND target_type = 'activity' AND target_id = $2
+            AND source_type = ANY($3::varchar[]) LIMIT 1`,
+        [activity.space_id, activity.id, [...SOURCE_LINEAGE_PROVENANCE_TYPES]],
+      );
+      if (lineage.rows.length) {
+        throw new HttpError(422, "Source-derived captures must be shared through their Source policy");
+      }
       const targetSpaceId = await this.targetSpaceId(client, input.targetProjectId);
       const context = await resolveContentCreationContext(client, {
         userId: input.userId,

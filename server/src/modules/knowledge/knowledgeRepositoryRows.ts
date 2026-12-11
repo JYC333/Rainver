@@ -1,5 +1,5 @@
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
-import { contentAccessLevelSql, projectReadAccessSql } from "../access/contentAccessSql.js";
+import { contentAccessLevelSql, contentReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
 
 export interface KnowledgeItemRow {
   id: string;
@@ -160,6 +160,8 @@ export interface NoteRow {
   role_project_id: string | null;
 }
 
+export type NoteSummaryRow = Omit<NoteRow, "content_json" | "plain_text" | "content_schema_version" | "created_from_activity_id" | "created_by_user_id" | "archived_at" | "owner_user_id">;
+
 export interface NoteCollectionRow {
   id: string;
   space_id: string;
@@ -195,6 +197,14 @@ const KNOWLEDGE_ITEM_COLUMNS = `
   ki.approved_by_user_id, ki.version, ki.pinned_source_ref_json, so.created_at, so.updated_at,
   so.archived_at, ki.deprecated_at
 `;
+
+/**
+ * Whether the reader may see a Knowledge item's row as the Wiki lists it (`buildItemWhere`): its object's content
+ * gate — owner, Space-shared, an active selected-users grant, or oversight — within a Project they read. Its text is
+ * judged further by its Source lineage (`withSourceLineage`); a count of rows needs only this.
+ */
+export const knowledgeItemReadableSql = (alias: string, userParam: string): string =>
+  contentReadSql("space_object", alias, userParam);
 
 export const KNOWLEDGE_ITEM_FROM = `
   knowledge_items ki
@@ -251,11 +261,10 @@ export const SOURCE_FROM = `
    AND so.object_type = 'source'
 `;
 
-const NOTE_COLUMNS = `
-  n.object_id AS id, n.space_id, so.title, n.content_json, n.content_format,
-  n.content_schema_version, n.plain_text, so.summary AS excerpt, n.status,
-  so.primary_project_id, so.focus_area_id, n.created_from_activity_id, so.created_by_user_id,
-  so.created_at, so.updated_at, so.archived_at, so.deleted_at,
+const NOTE_SUMMARY_COLUMNS = `
+  n.object_id AS id, n.space_id, so.title, n.content_format, so.summary AS excerpt, n.status,
+  so.primary_project_id, so.focus_area_id,
+  so.created_at, so.updated_at, so.deleted_at,
   n.version, n.content_hash, n.updated_by_user_id, n.updated_by_run_id,
   n.project_role, n.role_project_id,
   note_placements.items AS placements
@@ -276,7 +285,7 @@ function spaceObjectAccessLevelSql(userExpr: string): string {
  * the body is searchable only at `full`.
  */
 export function bodyMatchSql(bodyExpr: string, slot: string, userExpr: string): string {
-  return `(${spaceObjectAccessLevelSql(userExpr)}) = 'full' AND ${bodyExpr} ILIKE ${slot}`;
+  return `(${spaceObjectAccessLevelSql(userExpr)}) = 'full' AND ${bodyExpr} ILIKE ${slot} ESCAPE '\\'`;
 }
 
 /** Viewer-facing item SELECT: includes the effective access level for summary redaction. */
@@ -298,9 +307,9 @@ export function sourceColumnsWithAccess(userExpr: string): string {
 }
 
 /** Viewer-facing note SELECT: includes owner and effective access level for summary redaction. */
-export function noteColumnsWithAccess(userExpr: string): string {
-  return `${NOTE_COLUMNS},
-  so.owner_user_id,
+export function noteColumnsWithAccess(userExpr: string, includeBody = true): string {
+  return `${NOTE_SUMMARY_COLUMNS},
+  ${includeBody ? "n.content_json, n.content_schema_version, n.plain_text, n.created_from_activity_id, so.created_by_user_id, so.archived_at, so.owner_user_id," : ""}
   ${spaceObjectAccessLevelSql(userExpr)} AS effective_access_level`;
 }
 

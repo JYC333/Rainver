@@ -67,8 +67,9 @@ export const networkProfiles = pgTable("network_profiles", {
 
 export const credentials = pgTable("credentials", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
-	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	spaceId: varchar("space_id", { length: 36 }),
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
+	gmailBindingId: varchar("gmail_binding_id", { length: 36 }),
 	name: varchar({ length: 256 }).notNull(),
 	credentialType: varchar("credential_type", { length: 64 }).notNull(),
 	secretRef: text("secret_ref").notNull(),
@@ -79,6 +80,7 @@ export const credentials = pgTable("credentials", {
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_credentials_owner_user_id").using("btree", table.ownerUserId.asc().nullsLast()),
 	index("ix_credentials_space_id").using("btree", table.spaceId.asc().nullsLast()),
+	check("ck_credentials_gmail_account_scope", sql`${table.spaceId} IS NOT NULL OR (${table.credentialType} = 'gmail_oauth' AND ${table.gmailBindingId} IS NOT NULL)`),
 	foreignKey({
 			columns: [table.spaceId],
 			foreignColumns: [spaces.id],

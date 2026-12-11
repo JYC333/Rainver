@@ -47,10 +47,6 @@ A completed own CLI update invalidates the affected ACP version probe before
 triggering a heartbeat. The Command Center distinguishes a confirmed version
 change, an unchanged version, and a result without enough version data.
 
-Reuse / Dependency Check: reuse the fixed own-update recipes, streaming updater,
-bounded version probe and the managed installer's staging/rename pattern. npm
-performs package acquisition; native filesystem renames provide promotion and
-rollback. No new dependency or second CLI installation manager is introduced.
 Built-in Hosts remain managed-only. This updates the user's CLI, not a bundled
 ACP adapter or its private CLI. The daemon reads the CLI's `--version` before
 and after and returns both on `tool_result` (`from_version`, `to_version`).
@@ -313,12 +309,16 @@ matching `spaces` routes — hosts are user-scoped, not Space-scoped):
   quota" under "Installations" below.
 - `.../installations/:runtimeKey/:installation/login/stream`, `/login/input`
   and `/login/callback` — the interactive login; see "Installations" below.
+  Loss or replacement of the Host connection ends ordinary tool account
+  setup and login streams. It also ends active interactive login
+  streams and closes their terminal login processes. Agent Auth retains its detached grace period.
 - `PUT /api/v1/hosts/:hostId/provider-proxy-url` — `{ base_url }`, owner
   only (`host.provider_proxy.set`, transactional); sets or clears
   (`null`/empty) the Host's `provider_proxy_base_url` override, which must be
   an absolute http(s) URL.
 - `POST /api/v1/hosts/:hostId/revoke` — `host.revoke`, owner only, terminal;
-  the committed `status = 'revoked'` is the revocation and a revoked host's
+  Command Center shows the revoked status as soon as the server confirms it,
+  even if the list refresh fails. The committed status is the revocation and a revoked host's
   token stops authenticating. A transport replay of the owner's revoke answers
   its original receipt; a new revoke of a revoked Host is the hidden 404. Also closes the host's live WebSocket connection
   immediately if it has one (`HostConnectionRegistry.closeConnection`) — so
@@ -493,15 +493,41 @@ receipt; it does not automatically resubmit refused writes.
   `launch_id` of the attempt they belong to, and the control plane accepts an
   upload only for a Run bound to this host **and** against the attempt whose
   `run_attempts.launch_id` matches, while that attempt is still the Run's
-  current one and still open (`queued`/`running`/`cancelling`). The check and
-  the artifact write happen in one transaction with the attempt row locked,
-  so finalization and a late upload serialize: an upload from a superseded
+  current one and still open (`queued`/`running`/`cancelling`, or parked live
+  in `waiting_for_dependency`/`waiting_for_review` without having ended: a
+  parked turn's process exits and delivers after the park, and a resume
+  relaunches under a new nonce only after that launch's exit is confirmed,
+  which supersedes it). A supervisor review is not a live park: it holds an
+  attempt that already failed, degraded or was orphaned, keeps its `ended_at`
+  and records `held_from_status`, and that launch's uploads stay
+  `attempt_ended`. The check and
+  the artifact write happen in one transaction with the Run row and then the
+  attempt row locked — the order finalization, the dependency park, a resume
+  and a supervisor hold take them in, so none of them can deadlock against an
+  upload — and finalization and a late upload serialize: an upload from a superseded
   attempt answers 409 `attempt_superseded`, one for an attempt that already
   ended answers 409 `attempt_ended`, and neither writes anything. A repeated
   upload of the same delivery (the daemon retrying a lost acknowledgement)
   answers with the artifact ids it already made and rewrites nothing — unique
   partial indexes on `(run_id, metadata_json->>'launch_id'[, title])` back
-  that for `remote_diff` and `remote_output`. The launch nonce is written on
+  that for `remote_diff` and `remote_output`. An output row is found by the
+  uploader's own metadata (`source_filename` and `launch_id`,
+  `hosts/runOutputDelivery.ts`), never by `artifact_type`: a Run's artifact
+  declaration retypes a delivered file, and the replay check and the
+  `/__run_output__/` preview must still find it. The unique index
+  `uq_artifacts_host_output_source` on `(run_id, launch_id, source_filename)`
+  holds whatever type the row now has, so neither a replay nor an older
+  instance that still looks only at `remote_output` can insert a second copy
+  or link it to a Task twice (migration 0034 moved the source key of any
+  earlier duplicate to `replayed_source_filename`, deleting nothing).
+  Each upload answers a receipt (`HostRunDiffReceipt`, `HostRunOutputsReceipt`):
+  `persisted` names every file kept for the launch (on a replay, what the first
+  delivery kept) and `skipped` the refused ones; `diff_state` says whether the
+  diff was `stored` whole, `truncated`, recorded as a read-only `review_basis`,
+  or `absent`. Each first delivery also writes
+  `output_json.output_delivery` `{launch_id, files, skipped, delivered_at}`
+  (kept through finalization), which the preview uses to say why a name has
+  no file. The launch nonce is written on
   the attempt by `PgRunRepository.bindAttemptLaunch` before the launch frame
   is sent (`remoteHostCliAdapter.ts`).
   Size-capped server-side (`MAX_DIFF_BYTES`, `MAX_OUTPUT_FILE_BYTES`,
@@ -828,12 +854,14 @@ logins by Agents × Rooms. So the login stays where it was:
   does not belong.
 
 The built-in strict Host and the paired Host's protected workspace launch
-mount the Claude login read-only. Before constructing either namespace for a
-Claude subscription Run with network egress, the daemon checks the native
-login's expiry. A fresh login goes straight to launch. If expiry is within five
-minutes or has passed, the daemon joins one in-flight preparation for that
-installation and calls the installed Claude's `auth status --json` outside
-the namespace. The fixed command runs without a model prompt, from an empty
+mount the Claude login read-only. A native paired Run starts Claude with the
+installation’s writable credential directory and leaves renewal to the running CLI.
+On Linux a network-enabled Run with a read-only login mount uses Host preparation
+before launch. A fresh login goes
+straight to launch. If expiry is within five minutes or has passed, the
+daemon joins one in-flight preparation per credential directory and calls the
+installed Claude's `auth status --json` outside the Run. The command runs
+without a model prompt, from an empty
 temporary HOME and with only the installation's native credential directory.
 Claude owns the refresh request, native lock and canonical write. Rainver uses
 the saved expiry to verify the write, since the status command can report
@@ -842,20 +870,47 @@ the saved expiry to verify the write, since the status command can report
 The Host binds the current credential only after preparation. A still-valid
 access credential can start while a refresh is temporarily unavailable.
 With no usable access credential, a missing or definitely refused login
-surfaces the existing sign-in action for that exact installation. A temporary
-failure surfaces retry guidance. A short retry delay applies to the same
-credential generation, and a fresh native login is picked up at the next
-launch. A running namespace that pinned the old credential file retains its
-original mount until it exits. Native launches outside this namespace use
-Claude's normal lifecycle. Older Host builds can still dispatch Runs without
-the new preparation. The native selector was verified with Claude 2.1.312,
+surfaces the existing sign-in action for that exact installation. Explicit
+`invalid_grant` or an invalid refresh token establishes a refusal. A bare
+HTTP 400/401 during renewal leaves an unconfirmed refresh and surfaces retry
+guidance when the local grant can still renew. A short retry delay applies to
+the same credential generation, and a fresh native login is picked up at the
+next launch. A running namespace that pinned the old credential file retains its
+original mount until it exits. Native Claude can still attempt its own
+reactive renewal during execution. Native processes and external CLI sessions
+share Claude's credential lock. The native selector was verified with Claude 2.1.312,
 and non-interactive auth renewal with 2.1.318 and 2.1.332.
 
-Reuse / Dependency Check: reuse the adapter state boundary, Host profile
-materializer and Claude's native credential store and refresh locks. Claude's
-inference SDK and a separate OAuth client would introduce a second execution
-or credential writer. The Host uses expiry metadata and the existing native
-CLI instead, with no new dependency.
+The Host service log (for example `journalctl --user -u rainver-host` on a
+paired Linux Host) records three Claude OAuth summaries:
+
+- `claude_oauth_preflight` on a read-only credential mount records the installation, Run and launch IDs,
+  result, elapsed time, remaining access lifetime, whether the check joined
+  another launch, whether the credential generation changed, and any
+  allowlisted renewal diagnostic.
+- `claude_oauth_usage` records the installation, probe request ID, result,
+  elapsed time, and usage and profile HTTP status when available.
+- `claude_oauth_login` records the installation, terminal session ID,
+  login/logout action, exit status, resulting local login state, and elapsed
+  time.
+
+The summaries carry no tokens, credential paths, vendor response bodies or
+terminal output. The Run's own failure evidence remains the source for
+authentication errors that arrive from ACP after launch.
+
+Claude's Host heartbeat and native login completion use the same local OAuth
+metadata as launch preparation. An unexpired access token or a refresh token
+with a usable lifetime counts as a login. A credential file containing only
+leftover metadata reports signed out, and an unreadable file reports unknown.
+Status checks read only the local file. On Linux a Claude ACP option probe defers when a renewable access token has
+ten minutes or less remaining. It retains cached options while waiting for a Run. Probes for a fresh login skip explicit ACP authentication
+and use that exact installation's store. Concurrent capability requests join
+one option probe per installation.
+
+Claude inference enters through ACP and the native CLI owns credential refresh
+and writes. An inference SDK or an independent OAuth client would add an
+execution or credential writer outside those boundaries. See
+[ADR 0008](../decisions/0008-credential-channel-isolation.md).
 
 ### Archiving what an Agent leaves behind
 
@@ -875,10 +930,7 @@ Archive/restore/sweep directory operations serialize locally; cache traversal
 refuses symlinked HOME, cache and intermediate directories. Archive success is
 preserved if eviction fails; the logged background sweep retries it.
 
-Reuse / Dependency Check: extend the existing profile archive/restore/sweep
-owner and daemon connection timers with Node filesystem operations; no new
-cache service, cross-Agent shared mutable HOME, dependency or polling API.
- Two things move, with different owners:
+Two things move, with different owners:
 
 - the Agent's **runtime profile** is the Agent's alone, so it is archived
   whenever that Agent leaves — removed from a Room, or its direct session
@@ -1368,10 +1420,6 @@ Managed CLI updates stage an official npm release under the installation's
 manifest, shared by execution, login and usage probes. The manifest retains
 one previous native executable for rollback; the bridge follows the Host build.
 
-Reuse / Dependency Check: reuse the npm distribution installer, isolated ACP
-health probe, runtime drain, atomic manifest rename and Host authority. No new
-package manager, protocol engine or dependency is introduced.
-
 Install, upgrade, rollback and removal are recorded in
 `host_runtime_changes` and listed on the Updates page
 (`GET /api/v1/hosts/runtime-changes`); `hosts/usageService.ts`'s
@@ -1408,9 +1456,6 @@ runtime draining, atomic promotion, health checks and state isolation apply to
 both kinds of installation.
 
 
-Reuse / Dependency Check: reuse the ACP registry cache, runtime probes, managed
-installer and shared controls. No dependency, new updater or scheduler is added.
-
 The stable HOME protects files, not a vendor guarantee that older binaries can
 read newer session formats.
 
@@ -1437,7 +1482,13 @@ copy's own login and answers `usage_probe_result { quota }` — percentages,
 reset text, and a reason when it could not read one. Never the credential, and
 never a path on the host: the reason passes `sanitizeFailure`, so vendor stderr
 or a spawn error names neither the copy nor its login file.
-Claude's is an OAuth call against `api.anthropic.com/api/oauth/usage`. Its
+Claude's quota check reads the OAuth usage endpoint without renewing credentials.
+As in [Orca's Claude usage reader](https://github.com/stablyai/orca/blob/1e049d4b4dd0f4e8250b515b7a0b490ad8e81de5/src/main/rate-limits/providers/claude/claude-active-usage-fetch.ts),
+the endpoint can accept a token past its locally recorded expiry. If it rejects
+an expired token, scheduled checks hold the rejection for that token for an hour.
+A changed token or explicit refresh allows another read. A renewable stale token
+keeps the previous measurement and shows that usage updates on the next Claude
+run. Revoked or nonrenewable credentials require sign-in. The endpoint's
 `limits[]` rows supply the meter kind, measured percentage, reset and model or
 surface display name. Model-scoped weekly limits such as Fable stay independent
 from the account-wide week. Native rows take precedence over flat fields; the
@@ -1458,10 +1509,9 @@ Missing login, unavailable native measurements and an unsupported terminal
 utility remain explicit unavailable results; direct Cloud Code HTTP is not a
 fallback.
 
-Reuse / Dependency Check: reuse the login PTY builder, Host runtime hold,
-process-group cleanup and canonical quota parser. QuotaKit’s native CLI lifecycle
-was evaluated; the official status-line JSON avoids a private HTTPS protocol or
-TUI scraping. No new dependency is added.
+The status-line contract gives the Host structured measurements without parsing
+terminal output. QuotaKit was evaluated, but the native CLI already supplies
+the lifecycle and keeps credential refresh with the selected installation.
 
 Cursor on Linux uses the same quota probe and the selected installation's CLI
 login path from the adapter state boundary. Cursor 2026.11.22's machine-readable
@@ -1815,9 +1865,11 @@ mode, thought level, model config, then unknown), and requires every
 `session/set_config_option` response to return the requested current value
 before prompting. A Run whose selections came from saved settings rather than
 its request carries `acp_session_config_source: "saved"`; for those the
-controller skips an option or value the live session no longer offers, or does
-not apply, keeps the runtime default, and lists it in the protocol result's
-`dropped_session_config` instead of failing the Run. Each response replaces the option snapshot because a model
+controller can skip a non-model option or value the live session no longer
+offers or does not apply, keeps the runtime default for that option, and lists it in the protocol result's
+`dropped_session_config` instead of failing the Run. A conversation’s model
+stays in the request even when the Host’s cached picker omits it. If the live
+session cannot honour it, the Run stops before prompting. Each response replaces the option snapshot because a model
 change may change available reasoning levels. There are no `set_model`,
 `set_effort`, `modes`, or vendor-config compatibility paths.
 
@@ -2350,14 +2402,14 @@ Every host speaks this contract.
 
 `hello` (the upgrade already authenticated the host bearer; hello records
 capabilities, applies the daemon's complete workspace Location reports, and
-answers `hello_ack { host_id, runtime_probes }`)
+answers `hello_ack { host_id, runtime_probes, host_liveness: true }`)
 and `heartbeat` (refreshes `last_heartbeat_at`, reported capabilities, and
 Location branch/head/dirty/readiness). A remote Location omitted from a
 heartbeat is marked `execution_ready = false`. On socket close, the host is
 marked `offline` immediately; Host liveness remains distinct from Location
 readiness.
 A `hello` reporting a daemon older than `MIN_HOST_DAEMON_VERSION`
-(`hosts/daemonCompatibility.ts`, `0.4.10`) is refused with `daemon_outdated`.
+(`hosts/daemonCompatibility.ts`, `0.4.11`) is refused with `daemon_outdated`.
 The daemon still checks the installer's `update-restart-requested` marker every
 thirty seconds during its fifteen-minute offline backoff. An installed update
 therefore restarts an idle daemon without a successful handshake; an active Run
@@ -2477,7 +2529,56 @@ When a stream exceeds its buffer, the daemon discards its remaining chunks and
 reports a failed completion after the child process finishes. If diff or output
 upload fails, the Run reports delivery failure
 and the daemon attempts to retain the failed diff payload or output directory
-under its private `run-delivery-recovery` directory. An orphan sweep preserves
+under its private `run-delivery-recovery` directory. Within the Run's exit a
+transient failure (unreachable, 5xx, 401/403/408/429) is retried twice (1 s,
+4 s) while the attempt is still open; a 4xx refusal is not.
+A delivered upload is not proof the content is kept: the daemon compares
+every file in the output directory (not just what the collector could send)
+and any payload retained in the recovery receipt against the server's exact
+relative paths and SHA-256 digests of stored bytes. The diff needs the
+`stored` state and a matching digest of the stored text. Replays report the
+digests of what the original upload stored. A filename that cannot be
+represented losslessly in UTF-8 keeps the file or subtree in recovery.
+A file the collector left out (a non-raster binary, over a limit), one the
+control plane skipped, and content an older control plane cannot confirm
+with digests are moved with the output directory into a
+recovery copy with `verdict.json` `state: "unconfirmed"` at once — replaying
+it would be answered the same way — and the Run is not failed for it; so is
+diff text without a matching stored digest.
+`deliveryRecovery.ts` delivers kept copies again at each connection
+(`hello_ack`), one pass at a time and at most 100 copies per pass,
+skipping copies under 60 s old. A copy is removed only when every part lands
+and its receipts confirm all its content, or when it holds no diff text and
+no file at all (removed without an upload). Otherwise — the control plane
+refuses (`attempt_ended`, `attempt_superseded`, `run_not_on_host`, an
+invalid payload) or accepts without confirming — it gets `verdict.json`
+`{version: 2, state: "refused"|"unconfirmed", reasons, pending_diff,
+pending_files, output_files, reclaimable: false}` naming what is still only
+there, and is not retried again, but is kept: no copy is removed by age. A
+verdict written before receipts existed (no `version`) is judged again
+without an upload: an empty copy is removed, and one with diff text or files
+is kept with `reclaimable: false`.
+Migration 0034 carries `-- rainver:maintenance`, so crossing it is enforced
+rather than left to the operator: the deployer's `pull` stage
+(`maintenance-pending`, exit 10) and an ordinary `start.sh`/`migrate.sh`
+refuse it, and only `start.sh --maintenance` applies it. That path drains
+queued and running Runs, then `compose stop`s server, frontend,
+sandbox-runner and deployer before its dump and migration, so no old Server
+process is writing uploads; the built-in Host comes back from the new
+sandbox-runner image. Old paired daemons are kept from replaying by the
+version floor: 0.4.11 is the first daemon with the receipt-confirmed recovery
+rules, so an earlier build's `hello` is refused (`daemon_outdated`) and never
+reaches the `hello_ack` that starts a recovery pass, whether it was online or
+offline during the upgrade. A pass already in flight across the restart
+sends no new hello, so the diff and output upload routes also answer `403
+daemon_outdated` to a Host whose recorded daemon is below the floor; every
+released daemon treats 403 as transient and leaves the copy unjudged for the
+updated daemon to deliver. A row that never reported a version is left to
+the Run binding checks.
+A transient failure leaves the copy for a later pass. Copies made before this
+pass existed mostly answer `attempt_ended`/`attempt_superseded`: before parked
+attempts could deliver, every coordinator turn that parked for a dependency
+left one. An orphan sweep preserves
 undelivered output while removing credentials, and a later attempt refuses to
 reuse an output directory with files still in it. A disconnect past the grace window is an ordinary run
 failure. Do not add a distinct `interrupted` status: that would touch retry
@@ -3615,7 +3716,11 @@ the Run cannot write, with no error.
 - `rainver-host workspace list` / `workspace remove <id>`.
 - The private `dist/daemon.js` systemd entrypoint opens the WS connection, sends
   `hello`, including workspace status reports, then `heartbeat` once on
-  `hello_ack` (now knowing the server's `runtime_probes`) and every 15s after;
+  `hello_ack` (now knowing the server's `runtime_probes`). With negotiated
+  `host_liveness`, a lightweight frame refreshes online status every 15s and
+  a full workspace sample runs every 30s. Older servers receive full reports
+  every 15s. Explicit refreshes request a new sample; concurrent requests
+  share the active scan and queue at most one additional refresh. The daemon
   reconnects with exponential backoff
   (1s → 30s cap) on any disconnect. Handles `launch`/`terminate` frames
   (`src/execution.ts`): spawns the rendered argv in the local workspace path
@@ -3885,11 +3990,8 @@ reference the current Run’s verified `RAINVER_SKILL_ROOT`. Each launch replace
 that Run reference, including an empty manifest when no skills are delivered.
 The Host does not modify the project’s skills, workspace, permissions or models.
 The client identifies itself as Rainver; the CLI controls model availability.
-
-Reuse / Dependency Check: reuse Registry installation, guarded artifact download,
-ACP health checks, native credential links and work-surface materialization.
-Google’s official CLI flags and customization manifest supply state and skill
-isolation; no additional dependency or private transport is required.
+Those official flags and the Skill manifest define the integration. The Host
+uses the shared ACP transport for execution.
 
 Daemon 0.4.3 supports `skill_scan` and `skill_read` on the shared single-frame
 request transport. `globalSkills.ts` resolves fixed personal and managed CLI
@@ -4532,7 +4634,7 @@ archive a previous attempt's still-running profile. Source checkpoints and
 recovery refs remain retained.
 
 
-### Review recovery refinements (2026-11-07)
+### Review recovery refinements
 
 Confirmed checkpoint safety violations (read-only modification,
 changed authority or generation) become blocked bindings and visible change-set attention.
@@ -4608,6 +4710,13 @@ and verifies the original index and HEAD stay unchanged.
 
 
 ### Operational checkpoint recovery and late receipts
+
+The Host completion frame carries the primary and attachment launch
+receipts through WebSocket delivery, including reconnect. A symlink
+refusal during primary checkout reports a typed pre-execution error.
+The checkpoint reader still needs confirmed exit and positive Host
+inspection to close that binding. The checkout protection applies on
+every launch.
 
 A checkpoint Job that exhausts operational retries records
 `execution_workspace_runs.checkpoint_recovery_json.state = exhausted` on the
@@ -4711,6 +4820,10 @@ unmatched result; later edits or retired files can prevent exact adoption proof.
 After verifying that later commits adopted or superseded the work, the owner can
 use “Keep without merging” to close the old batch and retain its saved evidence.
 This is not a new successful publication and must not be labelled as one.
+A collapsed turn with one saved, manageable native batch can ask its Agent to
+merge from the Changes header. Multi-batch choices live in the expanded
+details. Closing a batch without merging is available from workspace management
+and recovery views.
 
 ### Integration before the current Run replies
 
@@ -4740,7 +4853,7 @@ conversation profiles/sessions survive that physical cleanup. Completed native
 Host receipts are reclaimed then, while unfinished evidence remains retained.
 
 
-### Source retention and reclamation (2026-11-08)
+### Source retention and reclamation
 
 Finished worktrees, managed branches and recovery refs no longer accumulate for
 work that is already in the target. `hosts/workspaceRetention.ts` (server) and
@@ -4838,7 +4951,9 @@ exact `release_refs` list. Under the Task lease and expected-tip CAS the Host
 accepts the release only if the tip is target history, the tip's tree equals
 a proof commit that is target history, or the tip's whole delta from a common
 base reverse-applies to the actual target tree or an exact nominated publication still reachable in its history (`workspaceDeltaAlreadyApplied`,
-the same proof as integration adoption). Candidate bases are the Host's own
+the same proof as integration adoption). Git streams the binary-capable diff to
+a private temporary file, with a 256 MiB ceiling. An incomplete diff or a failed
+reverse check cannot authorize adoption or release. Candidate bases are the Host's own
 `merge-base` and recorded batch bases (`reclaim_bases`); a base is used only if
 it is history of both the tip and the target, so a wrong server nomination can
 only fail the proof. This accepts the same change applied by another commit
@@ -5327,7 +5442,7 @@ reclaimed or closed without a branch; a retained child keeps its parent too.
 A reclaimed child that is later continued keeps its recorded base; continued
 children are uncommon and this is not rebuilt from the parent automatically.
 
-### Controlled Git publication (2026-11-09)
+### Controlled Git publication
 
 Workspace completion and integration retry report a workspace conflict when
 the live sensitive-data egress policy denies an otherwise authorized request.
@@ -5353,6 +5468,28 @@ Unsupported execution versions still fail admission; an omitted extension grants
 no dependent operation.
 The daemon offer → normalization → stored heartbeat → conversation admission
 chain is covered by real-PostgreSQL acceptance, including future cleanup offers.
+
+The Changes card starts a merge of a saved conversation batch with
+`workspace.change.complete` and `background:true`. The operation queues the
+original conversation Agent and freezes the saved source and target in the same
+transaction. A click records merge intent without posting a chat message.
+Every Run bound to the batch must have settled and saved its checkpoint, not
+only the Run the card reads it through. Otherwise the click is refused with
+`run_waiting_for_review`, `run_active` or `checkpoint_pending`. The batch read
+model projects the same rule (`workspaceMergeBlockerSql`) as
+`merge_blocker`, and surfaces hide the merge action while it is set.
+The Agent uses the same native prepare, conflict resolution, exact-candidate
+verification and publication path. The existing target-busy handoff can
+continue publication in the background. After a recoverable execution failure,
+the integration Job waits for the previous attempt to exit and its files to be
+saved, then admits one fresh Agent Run for the same batch and target. This
+uses the remaining cost budget, rechecks live authority and requires fresh
+verification before publication. The generic Run Supervisor defers to the
+integration Job, which can release legacy execution-failure reviews with
+durable exit evidence. Genuine authorization pauses still belong to their
+approval workflow. Background merge attempts have a 20-minute ceiling,
+bounded further by the original Run's explicit duration limit. The Changes
+card follows the integration and the conversation receives its final result.
 
 **Publication plan.** `action=prepare` may carry `publication:{strategy,
 target_branch?}`; it is frozen with the integration in
@@ -5407,6 +5544,14 @@ Hosts report `native_workspace_rebase`; an older Host refuses a rebase plan with
 `execution_host_native_rebase_update_required`, never a silent squash. The
 person's retry (controlled Job) publishes a recorded rebase chain like a
 fast-forward and cannot start a replay.
+When a queued native rebase publication finds a moved target, the worker
+queues one continuation in the requesting conversation after rechecking
+authority. The Agent uses the native retry path to replay and resolve conflicts,
+checks the new candidate and publishes with fresh evidence. The saved strategy
+and target are retained. A second target move or an unavailable continuation
+leaves the saved batch recoverable. The worker tracks the continuation until
+native retry takes over or the Run ends. If it ends before taking ownership,
+the original conversation receives the unpublished result.
 
 The Host freezes the chain at prepare (`publicationChain.ts`, journaled with the
 native integration): a clean committed worktree (`native_publication_chain_uncommitted`),
@@ -5673,7 +5818,7 @@ dead Job leaves the intent `needs_attention`, never succeeded. Backup refs are
 attributed to their intent in the Location ref inventory and are never
 released automatically. Nothing is pushed or rewritten remotely.
 
-### Adoption and record reconciliation (2026-11-09)
+### Adoption and record reconciliation
 
 `reconcileWorkspaceAdoption` (`hosts/workspaceAdoption.ts`) runs with the
 existing per-minute reconciliation, after delegated-child adoption. For a
@@ -5688,10 +5833,14 @@ no integration or other unfinished batch, not blocked or quarantined):
   today's tip or one of at most 50 path-affecting historical commits. A common
   base is verified for content comparisons. Evidence records the exact version,
   base, source, generation and target (`target_paths_match`, `already_present_at`).
+  After a squash, the base and source can have identical trees on separate
+  histories. If the exact source is in target history, the batch closes with
+  zero changed paths, even after later edits to the target.
   Later same-file edits do not erase earlier adoption. A force rewrite that
   removes the proof cannot authorize Host deletion. Equal titles, absent
   branches or a person's merge claim never constitute proof. Refused proofs
-  are retried after the target/source changes or six hours; Host faults defer.
+  are cached for six hours for the same base, source and target tip. Older
+  refusals without a base are rechecked on the next pass; Host faults defer.
 
 Limit: a delta beyond the proof bound (more than 500 paths or 128 KiB of path
 list, or any unsafe/credential-like path) is never closed automatically, however
@@ -5702,6 +5851,18 @@ Active & pending) or to publish.
 The recorded target tip joins `reclaimProofCommits`; grace, holds,
 `private_baseline`, quarantine and the Host's own release proof then reclaim the
 worktree and branch exactly as after a publication.
+
+A blocked batch can also close when its immediate successor in the same
+workspace generation successfully publishes a verified squash on the same
+target. Reconciliation checks that the landing is still reachable from the
+target. With the same effective base and identical recorded input trees,
+conflict resolution may change the landing tree. If the squash used the old
+batch's saved tip on a different base or after an earlier failed attempt,
+the Host verifies the ancestry from the failed input through the saved tip to
+the checked successor. Its full tree must match the landing named by the
+passed verification receipt. The settled predecessor takes the publication's
+completion time, so reconciliation does not present it as a new result.
+The stopped notice leaves the conversation. Host release requires its own proof.
 
 **Missing branches.** When the Host inventory reports neither branch nor
 worktree for a never-released generation that still holds unpublished, blocked
@@ -5721,7 +5882,7 @@ read models (`currentRetention`: overview, change views, Active & pending,
 batch's latest update to that work, which then reads as saved/unsaved. A
 reading with no newer open work, or without an assessment time, still stands.
 
-### Active management (2026-11-09)
+### Active management
 
 `workspace.change.list` (Agent tool and public API, `workspaceChangeList.ts`)
 pages visible change sets through `readVisibleWorkspaceChanges`, so hidden rows
@@ -5799,11 +5960,7 @@ The branch and physical tree are removed, while recovery refs have bounded
 retention (30 days by default), after which normal Git GC can collect unreferenced
 objects. This is not immediate object-store erasure or a bypass for unsaved files.
 
-Reuse / Dependency Check: extends existing Operation Core admission, durable
-workspace cleanup/ref-release Jobs, Task leases, Git CAS and Run-history expiry;
-no new scheduler, dependency, generic transport or deletion runner is introduced.
-
-### Idle content preservation (2026-11-12)
+### Idle content preservation
 
 Physical-only cleanup waits 24 hours from Run end or observed content change,
 independent of branch/ref eligibility and state-only timestamps. On a dirty
@@ -5938,11 +6095,6 @@ child checkpoint cleanup, refuse Hosts below reclaim:6 once adoption-checkpoint
 facts exist. Existing leases, rebuild epochs, ref CAS, shared-source fences and
 retention/dependency checks still apply.
 
-Reuse / Dependency Check: extend Task worktree cleanup, durable files, Git tree
-capture, retention/ref-page Jobs and Host capability gates. Git and Node's
-filesystem APIs supply snapshot/rename primitives; no additional dependency,
-scheduler or general cleanup engine is needed.
-
 Post-publication source cleanup is enqueued immediately. Proven merged/no-change
 generations release their branch and worktree after the last using Run settles,
 with no ten-minute grace (including legacy configured grace). Existing Host Git
@@ -5990,7 +6142,8 @@ deletion authority. Incomplete native journals/preimages and retained pins remai
 recoverable; their existence does not delay unrelated redundant generic replies.
 No unproved ref-discard command is added.
 
-Existing sweeps select 256-name pages, up to four per directory per slice. One
+Existing sweeps select up to four 256-name pages in a single directory scan
+per slice, subject to the remaining name budget. One
 Host pass shares a 2,048-name / two-second budget across nested directories;
 independent ignored-snapshot visitors use at most eight concurrent operations.
 The budget is checked between operations; an in-flight filesystem/Git operation
@@ -6002,7 +6155,7 @@ continuation. Name frontiers survive restart/unlink/reorder; earlier insertions
 join the following cycle. Terminal scheduling files are removed, including old
 null cursors; missing-directory or thirty-day dormant scheduling records can be
 forgotten safely because they grant no deletion authority. A bounded max-heap
-uses O(page) memory; selecting each page still streams O(directory size) names
+uses O(slice size) memory; selecting each slice still streams O(directory size) names
 because portable readdir has no durable offset. No full-directory array is loaded.
 Failures isolate each item, and a lost cursor write safely repeats its page.
 
@@ -6062,6 +6215,8 @@ real PostgreSQL fixture; no live unknown assets are inventoried or reclaimed:
 | Capture admission progresses past both directory and retry limits | `workspaceRetention.test.ts`: 4100 shells, concrete uncertain-inventory block and owner-governed recovery; `workspaceRetentionDb.test.ts`: 4100 shells, complete serialized census, no retry-budget loss, actual branch/tree removal with unique bytes retained |
 | Terminal receipt expiry is bounded and replay-safe | `workspaceRetention.test.ts`: 4200 native replies, malformed/interrupted journal, candidate live-tree hold, metadata expiry, owner epoch replay refusal, lock-time receipt rewrite, stale/epoch-less launch refusal |
 | Proof movement wakes actual cleanup and pin release | `workspaceRetentionDb.test.ts`: external ff merge in the next pass, target/source movement resets pin waits, physical ref/tree deletion or readable retained Git bytes |
+| Slow-round fairness across pages | [workspaceRetentionDb.test.ts](../../server/test/workspaceRetentionDb.test.ts), `-t 'probes all 250 waiting owners'` |
+| Epoch and cleanup plan rollback after interrupted persistence | [workspaceRetentionDb.test.ts](../../server/test/workspaceRetentionDb.test.ts), `-t 'rolls back the release epoch'` |
 | Existing protection boundaries | Host retention/worktree/review/capability and server source-fence suites: live lease, dirty/new source, distinct index, unknown ignored, parent/child pins, epochs, ref CAS, Host protocol gates |
 
 ### Native child adoption receipt
@@ -6127,10 +6282,6 @@ content remain under existing preservation and quarantine rules. A captured new
 version is acknowledged before the next cleanup attempt. This is not a claim that
 retained bytes, branches or quarantine storage have all been released.
 
-Reuse / Dependency Check: reuse existing integration JSON, Job queue, cleanup
-resources, Host journal/lease and exact adoption proof. No new scheduler, queue,
-external dependency or schema column is needed for these state additions.
-
 ### Bounded temporary slots and failed-source preservation
 
 `delegatedWorkspaceSlots.ts` runs under the existing parent admission lock. The
@@ -6182,10 +6333,6 @@ A publication Run without a conversation receives the private Inbox notice alone
 that outcome leaves an already dismissed notice dismissed.
 A temporary lifecycle completes only with branch/tree/registration absence and
 confirmed cleanup, and a later slot use cannot reopen that completed release.
-
-Reuse / Dependency Check: extend existing Operation Core, deferred Jobs, Git,
-Host leases, source fences, epochs, durable refs/journals and manifest recovery.
-No dependency, schema column, scheduler or execution engine is added.
 
 
 ### Reused-slot publication and reconciliation fences
@@ -6287,21 +6434,11 @@ files are checkpointed normally, never relabelled as a never-started Run.
 Unknown/live observations remain pending. Source refs and files are never
 discarded by recovery.
 
-Reuse / Dependency Check: reuse the current PostgreSQL Jobs, Host inspection and
-stop acknowledgements, canonical checkpoint writer and existing fences. This is
-domain state reconciliation, with no new queue, Agent process, schema or workflow
-dependency. The design follows the distinction between desired and observed state
-in [Kubernetes controllers](https://kubernetes.io/docs/concepts/architecture/controller/)
-and between transient failures and bounded retry policy in
-[Temporal](https://docs.temporal.io/encyclopedia/retry-policies); adopting a second
-workflow engine would duplicate the existing durable Job owner.
-
-Reuse / Dependency Check: extend existing deferred Jobs, Run wait JSON, row locks,
-lifecycle refresh and cleanup evidence. PostgreSQL owns the persistent clock;
-Git and existing Host leases/journals own physical proof. No new dependency,
-schema column, scheduler, cleanup engine or UI control is introduced.
-
 ### Queued slot admission and wake recovery
+
+The existing PostgreSQL Jobs own deferred reconciliation and bounded retries.
+The Host journal, Git proofs and leases record what actually happened. A separate
+controller or workflow engine would duplicate those owners.
 
 `executeRun` resolves the Host and enforces runtime policy, then admits the
 canonical delegated primary workspace before `markRunRunning`. Scope alias and
@@ -6400,13 +6537,6 @@ the existing retention retry (including a manually instructed Agent with current
 revision and generation authority). See project-files for authority and
 diagnostic contracts.
 
-Reuse / Dependency Check: extend Operation Core, its existing retention action,
-PostgreSQL Jobs, checkpoint coordinator, source cleanup resource, Host journal
-and real-Git fixtures. Existing installed dependencies suffice. This is domain
-authority and reconciliation, so an external workflow engine would duplicate the
-canonical queue and lease owners; no dependency, schema or second cleanup system
-is introduced.
-
 Reused delegation slots scope kept-without-merging retention to the current
 `slot_use_id` and generation, like adoption proof. A previous use may be reused
 only after the existing slot admission proves release or exact preservation;
@@ -6427,12 +6557,6 @@ as kept history, never saved, merged or reclaimed. Reappearance, open work or a 
 materialization invalidates the receipt. Missing/incomplete/offline Host observations
 and whole-tree quarantines cannot close attention. See project-files for the shared
 missing-child dependency disposition and Agent retry contract.
-
-Reuse / Dependency Check: extends the existing reconciliation pass, Operation Core
-retention command, PostgreSQL cleanup Jobs and Host manifest transaction. Git and
-Node no-follow filesystem operations remain the physical authorities. These fixes
-are domain state and ownership rules; no new dependency, scheduler or workflow
-engine is introduced.
 
 
 ### Dependency-only interrupted-removal remnants

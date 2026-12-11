@@ -1,3 +1,4 @@
+import { useMountedSession } from '../../hooks/useMountedSession'
 import { useState, type FormEvent } from 'react'
 import { Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
@@ -25,6 +26,7 @@ interface TaskCreateFormProps {
 }
 
 export default function TaskCreateForm({ boards, agents, submitLabel, busy = false, onSubmit, onCancel }: TaskCreateFormProps) {
+  const inScope = useMountedSession()
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [taskType, setTaskType] = useState('general')
@@ -58,9 +60,9 @@ export default function TaskCreateForm({ boards, agents, submitLabel, busy = fal
         ...DEFAULT_TASK_LIMITS,
       })
     } catch (error) {
-      toast.error(errMsg(error))
+      if (inScope()) toast.error(errMsg(error))
     } finally {
-      setSaving(false)
+      if (inScope()) setSaving(false)
     }
   }
 

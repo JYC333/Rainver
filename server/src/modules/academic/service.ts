@@ -1,6 +1,6 @@
 import {AcademicInputError as HttpError} from './operationErrors.js';
 import type { ServerConfig } from "../../config.js";
-import { dateIso, dbPool, page, requiredString, optionalString, numberValue, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { isUniqueViolation, dateIso, dbPool, page, requiredString, optionalString, numberValue, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { AcademicRepository, type AcademicAuthorRow, type AcademicCitationRow, type AcademicPaperRow } from "./repository.js";
 import { contentOwnerFromDb } from "../access/contentAccessQuery.js";
 import { PgKnowledgeRepository } from "../knowledge/repository.js";
@@ -50,12 +50,17 @@ function paperOut(row: AcademicPaperRow): PaperOut {
   };
 }
 
+/**
+ * An author or citation row names the `object_relation` it is read through (`object_relation_id`) for its attribution
+ * alone: the browser route sends the row without it (`academic/personReads.ts`).
+ */
 function authorOut(row: AcademicAuthorRow) {
   return {
     person_object_id: row.person_object_id,
     title: row.title,
     author_position: row.author_position,
     is_corresponding: row.is_corresponding,
+    object_relation_id: row.object_relation_id,
   };
 }
 
@@ -65,6 +70,7 @@ function citationOut(row: AcademicCitationRow) {
     title: row.title,
     doi: row.doi,
     arxiv_id: row.arxiv_id,
+    object_relation_id: row.object_relation_id,
   };
 }
 
@@ -131,7 +137,7 @@ export class AcademicService {
 
   async listPapers(
     identity: SpaceUserIdentity,
-    filters: { q: string | null; limit: number; offset: number },
+    filters: { q: string | null; limit: number; offset: number; order?: "title" },
   ): Promise<{ items: PaperOut[]; total: number; limit: number; offset: number }> {
     const { rows, total } = await this.repository.listPapers(identity.spaceId, identity.userId, filters);
     return page(rows.map(paperOut), total, filters.limit, filters.offset);
@@ -215,8 +221,4 @@ export class AcademicService {
       throw new HttpError(404, "Paper not found");
     }
   }
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: string }).code === "23505";
 }

@@ -132,6 +132,39 @@ Internal references are carried by the `SourceItem`'s `source_object_type` and
 `capture_method: "internal"` and the `job_id`), not by fake `run://`,
 `artifact://`, `activity://`, or `file://` URIs.
 
+Library item and Evidence list/detail reads check normalized copies against
+their original body access before counting, paging or returning the copy.
+Artifact copies follow the Artifact's current content, Room and research
+gates and its bounded Source lineage, including provenance, stored documents
+and canonical metadata. A copy cannot authorize reopening its original
+Reader Artifact. Copies of reports with a separate retrieval release closure
+are withheld. Activity copies require a live, full-readable, non-owner-only
+record. Run event copies require full current access to their parent Run and
+inherit the lineage of any attached Artifact. Events from context-tainted
+Runs and missing or malformed origins are withheld. Model delivery also
+requires each Source's current consent for the Agent and destination. The
+model release lineage also follows an event's Run, an Activity's
+`source_run_id`, and an Artifact's `run_id`. It withholds output from any
+context-tainted Run because a materialized Artifact or Activity may carry
+inputs beyond its recorded Source connections. A personal Assistant output
+requires a settled Run and its original personal Session with no markers of
+received model context. These copies carry no producing-launch attribution
+or history release receipt. Missing Run or personal Session attribution
+withholds the model result. The browser continues to judge the original's
+body access. The Source retrieval adapter checks these Run output markers
+before projecting a normalized copy and again before reusing its indexed
+text. Revalidation also checks the reader's current access to the original.
+
+The normalization Worker writes an internal item without a connection,
+external identity or channel match. The Project link writer requires a
+matching channel link or a connection on the item or a connected snapshot.
+Channel scans match external identities, URL updates only move manual URL
+items, and retained documents inherit the item's connection. These writers
+leave normalized copies outside the Project's linked Source item collection.
+Managed personal lexical retrieval withholds dependencies whose closure
+cannot be pinned, including an Artifact with independently written reverse
+links.
+
 ## Reader extraction
 
 Reader extraction preserves article structure for human reading while keeping a

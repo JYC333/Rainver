@@ -5,6 +5,9 @@ import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 
 import SourceChannelDetailPage from '../SourceChannelDetailPage'
 import { ApiRequestError, sourcesApi } from '../../../api/client'
 import { toast } from 'sonner'
+import { waitForJobResult } from '../../../api/jobReads'
+
+vi.mock('../../../api/jobReads', () => ({ waitForJobResult: vi.fn() }))
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -55,7 +58,7 @@ function monitor(id: string, name: string, query: Record<string, unknown>) {
     provider: { key: 'arxiv', display_name: 'arXiv' },
     connection_status: 'active',
     capture_policy: 'extract_text' as const,
-    scan_state: { status: 'active', cursor: {}, watermark: {}, next_run_at: null, last_run_at: null },
+    scan_state: { status: 'active', cursor: {}, watermark: {}, next_run_at: null, last_run_at: null as string | null },
   }
 }
 
@@ -78,6 +81,42 @@ describe('Source detail', () => {
       monitor('monitor-1', 'Agent memory', { mode: 'search', search_query: 'all:"agent memory"' }),
       monitor('monitor-2', 'Planning methods', { mode: 'search', search_query: 'all:planning' }),
     ])
+  })
+
+  it.each(['paused', 'archived'] as const)('opens %s Goal draft details in read-only mode', async status => {
+    vi.mocked(sourcesApi.channels).mockResolvedValue([{
+      ...monitor('draft-1', 'Agent search draft', {}),
+      status,
+      connection_status: status,
+      goal_id: status === 'paused' ? 'goal-1' : null,
+      fetch_frequency: 'manual',
+    }])
+    renderPage()
+    expect(await screen.findByText('Agent search draft')).toBeInTheDocument()
+    expect(screen.getAllByText(status === 'archived' ? 'Archived' : 'Paused')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Scan now' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Adjust/i })).toBeDisabled()
+    if (status === 'paused') expect(screen.getByRole('button', { name: /manage.*goal/i })).toBeEnabled()
+    else expect(screen.queryByRole('button', { name: /manage.*goal/i })).not.toBeInTheDocument()
+    expect(sourcesApi.channels).toHaveBeenCalledWith({ source_connection_id: 'connection-1' })
+  })
+
+  it('shows a paused source even when its monitor is active', async () => {
+    vi.mocked(sourcesApi.channels).mockResolvedValue([{ ...monitor('monitor-1', 'Agent memory', {}), connection_status: 'paused' }])
+    renderPage()
+    await screen.findByText('Agent memory')
+    expect(screen.getByText('Paused')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Scan now' })).toBeDisabled()
+  })
+
+  it.each(['archived', 'paused'] as const)('checks manual scan availability for a %s monitor on an active connection', async status => {
+    vi.mocked(sourcesApi.channels).mockResolvedValue([{ ...monitor('monitor-1', 'Agent memory', {}), status }])
+    renderPage()
+    await screen.findByText('Agent memory')
+    const scan = screen.getByRole('button', { name: 'Scan now' })
+    if (status === 'archived') expect(scan).toBeDisabled()
+    else expect(scan).toBeEnabled()
   })
 
   it('does not restore an older monitor snapshot after overlapping changes', async () => {
@@ -209,7 +248,46 @@ describe('Source detail', () => {
     expect(screen.getByText('2')).toBeInTheDocument()
   })
 
+  it.each(['completed', 'failed'])('reloads scan time after the queued scan reports %s', async status => {
+    const channel = monitor('monitor-1', 'Agent memory', {})
+    const lastRun = '2026-11-03T00:00:00.000Z'
+    let finish!: () => void
+    vi.mocked(waitForJobResult).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ status } as never)
+    }))
+    vi.mocked(sourcesApi.channels).mockResolvedValueOnce([channel]).mockResolvedValueOnce([
+      { ...channel, scan_state: { ...channel.scan_state, last_run_at: lastRun } },
+    ])
+    vi.mocked(sourcesApi.scanChannel).mockResolvedValueOnce({ id: 'extraction' } as never)
+    vi.mocked(sourcesApi.runJob).mockResolvedValueOnce({
+      job_id: 'dispatch', status: 'pending', source_channel_id: null, extraction_job_id: 'extraction', extraction_status: 'pending',
+    })
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Scan now' }))
+    await waitFor(() => expect(waitForJobResult).toHaveBeenCalled())
+    expect(sourcesApi.channels).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('Last scan: Not yet scanned')).toBeVisible()
+    await act(async () => finish())
+    expect(screen.getByText(`Last scan: ${new Date(lastRun).toLocaleString()}`)).toBeVisible()
+    if (status === 'failed') expect(toast.error).toHaveBeenCalledWith('Monitor scan failed')
+    else expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('reports an already failed scan from a noop receipt', async () => {
+    vi.mocked(sourcesApi.scanChannel).mockResolvedValueOnce({ id: 'extraction' } as never)
+    vi.mocked(sourcesApi.runJob).mockResolvedValueOnce({
+      job_id: null, status: 'noop', source_channel_id: null, extraction_job_id: 'extraction', extraction_status: 'failed',
+    })
+    renderPage()
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Scan now' }))[0]!)
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Monitor scan failed'))
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(waitForJobResult).not.toHaveBeenCalled()
+  })
+
   it('reports queued dispatch on the parent Source surface without claiming completion',async()=>{
+    vi.mocked(waitForJobResult).mockResolvedValueOnce({ status: 'completed' } as never)
     renderPage();await screen.findByText('Agent memory');
     vi.mocked(sourcesApi.scanChannel).mockResolvedValue({id:'job-1'} as never);
     vi.mocked(sourcesApi.runJob).mockResolvedValue({job_id:'dispatch-1',status:'pending',source_channel_id:null,extraction_job_id:'job-1',extraction_status:'pending'});

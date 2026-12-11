@@ -11,9 +11,10 @@ interface PaginationProps {
   offset: number
   onChange: (offset: number) => void
   className?: string
+  busy?: boolean
 }
 
-export function Pagination({ total, limit, offset, onChange, className }: PaginationProps) {
+export function Pagination({ total, limit, offset, onChange, className, busy }: PaginationProps) {
   const { t } = useAppTranslation()
   const page     = Math.floor(offset / limit) + 1
   const pages    = Math.ceil(total / limit)
@@ -40,10 +41,11 @@ export function Pagination({ total, limit, offset, onChange, className }: Pagina
         <Button
           variant="ghost"
           size="sm"
-          className="h-7 w-7 p-0"
-          disabled={!hasPrev}
+          className="h-7 w-7 p-0 aria-disabled:opacity-40 aria-disabled:pointer-events-none"
+          disabled={busy === undefined && !hasPrev}
+          aria-disabled={busy !== undefined ? busy || !hasPrev : undefined}
           aria-label={t('core_ui.pagination.previous')}
-          onClick={() => onChange(offset - limit)}
+          onClick={() => { if (!busy && hasPrev) onChange(offset - limit) }}
         >
           <ChevronLeft className="size-3.5" />
         </Button>
@@ -51,10 +53,11 @@ export function Pagination({ total, limit, offset, onChange, className }: Pagina
         <Button
           variant="ghost"
           size="sm"
-          className="h-7 w-7 p-0"
-          disabled={!hasNext}
+          className="h-7 w-7 p-0 aria-disabled:opacity-40 aria-disabled:pointer-events-none"
+          disabled={busy === undefined && !hasNext}
+          aria-disabled={busy !== undefined ? busy || !hasNext : undefined}
           aria-label={t('core_ui.pagination.next')}
-          onClick={() => onChange(offset + limit)}
+          onClick={() => { if (!busy && hasNext) onChange(offset + limit) }}
         >
           <ChevronRight className="size-3.5" />
         </Button>

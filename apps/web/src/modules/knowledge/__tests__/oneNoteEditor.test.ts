@@ -36,7 +36,7 @@ describe('there is one note editor', () => {
     // `useAutosave` over a note is what an editor *is* here: it owns the
     // document, the debounce and the optimistic-concurrency save. A second
     // component doing that is a second editor whatever it is called.
-    expect(matching(source => source.includes('useAutosave') && /notesApi\.update\(/.test(source)))
+    expect(matching(source => source.includes('useAutosave') && /notesApi\.update(?:Receipt)?\(/.test(source)))
       .toEqual(['modules/knowledge/NoteEditor.tsx'])
   })
 

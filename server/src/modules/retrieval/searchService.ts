@@ -8,7 +8,7 @@ import type {
   RetrievalSearchResponse,
   RetrievalSearchResult,
 } from "@rainver/protocol";
-import { escapeLikePattern, independentPoolOrNull, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { escapeLikePattern, independentPoolOrNull, withQueryableTransaction, withReadSnapshot, type Queryable } from "../routeUtils/common.js";
 import { normalizeAlias, tokenizeSimple } from "./normalize.js";
 import { normalizeTextForSearch } from "./normalize.js";
 import { toVectorLiteral } from "./embeddingStore.js";
@@ -61,6 +61,7 @@ import {
   sourcePolicyAllowsRead,
 } from "./sourcePolicy.js";
 import type { RetrievalRegistry } from "./registry.js";
+import type { ReleaseGroup } from "./releaseClosure.js";
 import {
   ContentAccessAuditService,
   contentResourceTypeForRetrievalObject,
@@ -494,6 +495,28 @@ export interface RetrievalSearchServiceOptions {
   // rerank/synthesis providers.
   egressPolicy?: RetrievalEgressPolicy;
   sendAuthority?: import("./egress/egressPolicy.js").RetrievalSendAuthority;
+  // Authorizes returning the final page to its caller, before the read audit.
+  // A managed tool binds it to the verified launch; it is not a Provider send.
+  replyAuthority?: RetrievalReplyAuthority;
+}
+
+/**
+ * Authorizes a final page's return in ONE transaction the caller owns: it pins
+ * the page's release closure (`groups`, exact publication versions), then its
+ * own authority, then runs `recheck` under those locks. `recheck` compares each
+ * returned object's exact version, title, text and live Source lineage with what
+ * the page carries and returns the stale keys; the authority returns them plus
+ * any summary whose lineage it could not pin. The caller withholds every
+ * returned key and backfills nothing. Throwing withholds the whole reply.
+ */
+export type RetrievalReplyAuthority = (
+  groups: readonly ReleaseGroup[],
+  recheck: (tx: Queryable) => Promise<ReadonlySet<string>>,
+) => Promise<ReadonlySet<string>>;
+
+interface RankedCandidates {
+  visible: ScoredCandidate[];
+  revalidationCache: Map<string, RevalidatedObject | null>;
 }
 
 /**
@@ -511,6 +534,7 @@ export class RetrievalSearchService {
   private readonly synthesisConfig: SynthesisConfig;
   private readonly egressPolicy: RetrievalEgressPolicy;
   private readonly sendAuthority?: import("./egress/egressPolicy.js").RetrievalSendAuthority;
+  private readonly replyAuthority?: RetrievalReplyAuthority;
 
   constructor(
     private readonly db: Queryable,
@@ -526,6 +550,7 @@ export class RetrievalSearchService {
     this.synthesisConfig = options.synthesisConfig ?? DEFAULT_SYNTHESIS_CONFIG;
     this.egressPolicy = options.egressPolicy ?? ALLOW_ALL_EGRESS;
     this.sendAuthority = options.sendAuthority;
+    this.replyAuthority = options.replyAuthority;
   }
 
   async search(input: SearchInput): Promise<RetrievalSearchResponse> {
@@ -536,25 +561,29 @@ export class RetrievalSearchService {
     // shared with buildBrief() via collectRankedVisible so the single revalidate
     // read gate is never duplicated.
     const { visible, revalidationCache } = await this.collectRankedVisible(input, c, trace);
-    const items = buildItems(visible, revalidationCache, c.query, c.maxResults, input.includeTrace);
 
     // ── Rewrite section: variants searched SEPARATELY and returned apart from
     // `items` — never blended into or co-ranked with the primary results.
-    let rewriteItems: RetrievalSearchResult[] = [];
-    if (c.doRewrite && this.queryRewriter) {
-      const primaryKeys = new Set(items.map((item) => `${item.object_type}:${item.object_id}`));
-      rewriteItems = await this.runRewriteSection(
-        input,
-        c.query,
-        c.objectTypes,
-        c.objectProfiles,
-        c.maxResults,
-        c.runVector,
-        c.useCache,
-        primaryKeys,
-        c.rankingCfg,
-        trace,
-      );
+    const rewrite = c.doRewrite && this.queryRewriter
+      ? await this.runRewriteSection(input, c, trace)
+      : null;
+    const current = await this.recheckReturned(visible, input, revalidationCache, c.maxResults, rewrite);
+    trace.arms = visibleArmCounts(current);
+    let items = buildItems(current, revalidationCache, c.query, c.maxResults, input.includeTrace);
+    const primaryKeys = new Set(items.map(item => `${item.object_type}:${item.object_id}`));
+    let rewriteItems = rewrite
+      ? buildItems(rewrite.visible, rewrite.revalidationCache, c.query, c.maxResults, input.includeTrace, primaryKeys)
+      : [];
+    if (this.replyAuthority) {
+      const rewriteKeys = new Set(rewriteItems.map(item => `${item.object_type}:${item.object_id}`));
+      const withheld = await this.authorizeReply(input, [
+        ...current.filter(candidate => primaryKeys.has(candidateKey(candidate))).map(candidate => ({ candidate, cache: revalidationCache })),
+        ...(rewrite?.visible ?? []).filter(candidate => rewriteKeys.has(candidateKey(candidate)))
+          .map(candidate => ({ candidate, cache: rewrite!.revalidationCache })),
+      ]);
+      const kept = (item: RetrievalSearchResult) => !withheld.has(`${item.object_type}:${item.object_id}`);
+      items = items.filter(kept);
+      rewriteItems = rewriteItems.filter(kept);
     }
     if (!input.skipAudit) {
       await this.recordReturnedReads(
@@ -586,16 +615,28 @@ export class RetrievalSearchService {
   async buildBrief(input: SearchInput): Promise<RetrievalBriefResponse> {
     const c = this.deriveControls(input);
     const trace: RetrievalTrace = { arms: {}, dropped: 0, dropped_reasons: {}, mode: c.mode, intent: c.intent };
-    const { visible, revalidationCache } = await this.collectRankedVisible(input, c, trace);
+    const ranked = await this.collectRankedVisible(input, c, trace);
+    const { revalidationCache } = ranked;
+    let { visible } = ranked;
 
     // Brief candidates carry ONLY live-revalidated title/text (invariant 1/2): a
     // redacted object contributes its visible title with null text, so no
     // unreadable content reaches the synthesizer or the gap analysis.
-    const candidates = buildBriefCandidates(
-      visible,
-      revalidationCache,
-      Math.min(this.synthesisConfig.sourceWindow, c.maxResults),
-    );
+    const sourceWindow = Math.min(this.synthesisConfig.sourceWindow, c.maxResults);
+    let candidates = buildBriefCandidates(visible, revalidationCache, sourceWindow);
+    if (this.synthesizer && c.query && candidates.length > 0) {
+      // Rechecked live just before the synthesis send, as the reranker's
+      // window is: a stale source leaves the Brief and the returned items.
+      const keys = new Set(candidates.map((candidate) => candidateKey(candidate)));
+      const stale = await this.dropStaleCandidates(
+        visible.filter((candidate) => keys.has(candidateKey(candidate))),
+        input.viewerUserId, input.spaceId, input.agentId, revalidationCache,
+      );
+      if (stale.size) {
+        visible = visible.filter((candidate) => !stale.has(candidateKey(candidate)));
+        candidates = candidates.filter((candidate) => !stale.has(candidateKey(candidate)));
+      }
+    }
     let synth: SynthesisResult | null = null;
     if (this.synthesizer && c.query && candidates.length > 0) {
       try {
@@ -610,6 +651,26 @@ export class RetrievalSearchService {
         synth = null;
       }
     }
+    // The synthesis inputs are a prefix of the visible page (sourceWindow is
+    // capped by maxResults). This check covers them and any page replacements.
+    visible = await this.recheckReturned(visible, input, revalidationCache, c.maxResults);
+    // A synthesized sentence may depend on a withdrawn source even when it
+    // does not cite it. Keep only the currently readable deterministic brief.
+    if (candidates.some(candidate => !revalidationCache.get(candidateKey(candidate)))) synth = null;
+    if (this.replyAuthority) {
+      // The page is final here; a withheld object leaves it without backfill,
+      // and the synthesis inputs (a prefix of it) withhold the answer as above.
+      const page = visible.filter(candidate => revalidationCache.get(candidateKey(candidate))).slice(0, c.maxResults);
+      const withheld = await this.authorizeReply(input, page.map(candidate => ({ candidate, cache: revalidationCache })));
+      if (withheld.size) {
+        visible = page.filter(candidate => !withheld.has(candidateKey(candidate)));
+        if (candidates.some(candidate => withheld.has(candidateKey(candidate)))) synth = null;
+      }
+    }
+    if (!synth) {
+      candidates = buildBriefCandidates(visible, revalidationCache, sourceWindow);
+    }
+    trace.arms = visibleArmCounts(visible);
     const brief = assembleBrief(candidates, synth, Date.now(), this.synthesisConfig);
     trace.synthesis = { sources: candidates.length, synthesized: brief.synthesized };
 
@@ -705,7 +766,6 @@ export class RetrievalSearchService {
       input.spaceId,
       revalidationCache,
       input.agentId,
-      trace,
     );
     const target = revalidationCache.get(candidateKey(targetProjection));
     if (!target) return null;
@@ -785,7 +845,7 @@ export class RetrievalSearchService {
     input: SearchInput,
     controls: RetrievalControls,
     trace: RetrievalTrace,
-  ): Promise<{ visible: ScoredCandidate[]; revalidationCache: Map<string, RevalidatedObject | null> }> {
+  ): Promise<RankedCandidates> {
     const { objectTypes, objectProfiles, maxResults, query, normalized, runLexical, runVector, runRerankStage, useCache, rankingCfg } = controls;
 
     // A caller's scope applies before anything is ranked or cut: inside each
@@ -800,8 +860,11 @@ export class RetrievalSearchService {
     const readable: ReadableGate = {
       target: maxResults,
       count: async (candidates) => {
-        await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, revalidationCache, input.agentId, trace);
-        return candidates.filter((candidate) => revalidationCache.get(candidateKey(candidate))).length;
+        await this.revalidateCandidates(candidates, input.viewerUserId, input.spaceId, revalidationCache, input.agentId);
+        return candidates.filter((candidate) => {
+          const row = revalidationCache.get(candidateKey(candidate));
+          return row && exactEvidenceIsCurrent(candidate, row);
+        }).length;
       },
     };
 
@@ -812,6 +875,16 @@ export class RetrievalSearchService {
     const lexical = runLexical
       ? await this.lexicalArm(input.spaceId, objectTypes, objectProfiles, query, maxResults, scope, readable)
       : [];
+
+    if (runVector && this.queryEmbedder && objectTypes.includes("project_public_summary")) {
+      // Direct matches already selected must keep their publication through
+      // query embedding, even when the arms returned short pages that did not
+      // fill the revalidation cache. A republish during embedding is drift.
+      await this.revalidateCandidates(
+        [...exact, ...lexical].filter(candidate => candidate.objectType === "project_public_summary"),
+        input.viewerUserId, input.spaceId, revalidationCache, input.agentId,
+      );
+    }
 
     // Vector recall (hybrid tiers only, and only when an embedder is injected). It
     // is just another candidate source: results still pass the same `revalidate`
@@ -833,9 +906,12 @@ export class RetrievalSearchService {
       input.spaceId,
       revalidationCache,
       input.agentId,
-      trace,
     );
-    const readableSeeds = pickGraphSeeds([...exact, ...lexical, ...vector], revalidationCache);
+    const liveExact = maxPoolPerObject(exact).filter(candidate => {
+      const row = revalidationCache.get(candidateKey(candidate));
+      return !row || exactEvidenceIsCurrent(candidate, row);
+    });
+    const readableSeeds = pickGraphSeeds([...liveExact, ...lexical, ...vector], revalidationCache);
     const visibleSeeds = scope ? await scope.filter(readableSeeds) : readableSeeds;
     const graph = runLexical && visibleSeeds.length
       ? await this.graphArm(
@@ -871,14 +947,14 @@ export class RetrievalSearchService {
     // high-score candidate cannot calibrate floor-ratio boosts.
     const rankingTelemetry = newRankingTelemetry();
     const allFused = fuseCandidates([
-      ...maxPoolPerObject(exact),
+      ...liveExact,
       ...maxPoolPerObject(lexical),
       ...maxPoolPerObject(graph),
       ...maxPoolPerObject(relational),
       ...maxPoolPerObject(vector),
     ]);
     const fused = scope ? await scope.filter(allFused) : allFused;
-    await this.revalidateCandidates(fused, input.viewerUserId, input.spaceId, revalidationCache, input.agentId, trace);
+    await this.revalidateCandidates(fused, input.viewerUserId, input.spaceId, revalidationCache, input.agentId);
     let visible = applyRankingSignals(
       collectVisibleCandidates(fused, revalidationCache, trace),
       query,
@@ -905,6 +981,7 @@ export class RetrievalSearchService {
       visible = await this.runRerank(
         input.spaceId,
         input.viewerUserId,
+        input.agentId,
         query,
         visible,
         revalidationCache,
@@ -1062,8 +1139,8 @@ export class RetrievalSearchService {
     );
     for (const candidate of exactMatches) {
       const row = revalidated.get(candidateKey(candidate));
-      const result = row
-        ? resultFromCandidate(candidate, row.title, row.text, input.title ?? input.uri ?? "")
+      const result = row && exactEvidenceIsCurrent(candidate, row)
+        ? resultFromCandidate({ ...candidate, sourceConnectionIds: liveSourceConnectionIds(candidate, row) }, row.title, row.text, input.title ?? input.uri ?? "")
         : null;
       if (result && excludeSelf(result)) exactItems.push(result);
     }
@@ -1112,7 +1189,8 @@ export class RetrievalSearchService {
     };
   }
 
-  private async recordReturnedReads(
+  /** Records the subset released by a caller that owns an additional delivery gate. */
+  async recordReturnedReads(
     input: Pick<SearchInput, "spaceId" | "viewerUserId" | "agentId" | "runId" | "actionId">,
     items: readonly Pick<RetrievalSearchResult, "object_type" | "object_id">[],
     accessType: string,
@@ -1529,7 +1607,10 @@ export class RetrievalSearchService {
       candidates.push(...await this.lexicalArm(spaceId, objectTypes, objectProfiles, phrase, maxResults, scope));
     }
     await this.revalidateCandidates(candidates, viewerUserId, spaceId, cache, agentId);
-    return pickGraphSeeds(candidates, cache);
+    return pickGraphSeeds(candidates.filter(candidate => {
+      const row = cache.get(candidateKey(candidate));
+      return row && exactEvidenceIsCurrent(candidate, row);
+    }), cache);
   }
 
   private async walkGraph(options: GraphWalkOptions): Promise<GraphWalkResult> {
@@ -1903,16 +1984,10 @@ export class RetrievalSearchService {
    */
   private async runRewriteSection(
     input: SearchInput,
-    query: string,
-    objectTypes: RetrievalObjectType[],
-    objectProfiles: string[],
-    maxResults: number,
-    runVector: boolean,
-    useCache: boolean,
-    excludeKeys: Set<string>,
-    rankingCfg: RankingSignalConfig,
+    controls: RetrievalControls,
     trace: RetrievalTrace,
-  ): Promise<RetrievalSearchResult[]> {
+  ): Promise<RankedCandidates | null> {
+    const { query, objectTypes, objectProfiles, maxResults, runVector, useCache, rankingCfg } = controls;
     let variants: string[] | null = null;
     try {
       variants = await this.queryRewriter!.rewrite(input.spaceId, input.viewerUserId, query);
@@ -1922,7 +1997,7 @@ export class RetrievalSearchService {
     // Drop the original (index 0) — the primary list already covers it.
     const variantQueries = mergeRewriteVariants(query, variants ?? []).slice(1);
     trace.rewrite = { variants: variantQueries.length, applied: variantQueries.length > 0 };
-    if (variantQueries.length === 0) return [];
+    if (variantQueries.length === 0) return null;
 
     // The caller's scope binds the variants exactly as it binds the primary list.
     const scope = input.candidateScope ? new CandidateScopeGate(input.candidateScope) : undefined;
@@ -1945,14 +2020,14 @@ export class RetrievalSearchService {
       : [];
     const allFused = fuseCandidates([...maxPoolPerObject(lexical), ...maxPoolPerObject(vector)]);
     const fused = scope ? await scope.filter(allFused) : allFused;
-    const cache = await this.revalidateCandidates(fused, input.viewerUserId, input.spaceId, undefined, input.agentId, trace);
+    const cache = await this.revalidateCandidates(fused, input.viewerUserId, input.spaceId, undefined, input.agentId);
     const visible = applyRankingSignals(
       collectVisibleCandidates(fused, cache, trace),
       query,
       Date.now(),
       rankingCfg,
     );
-    return buildItems(visible, cache, query, maxResults, input.includeTrace, excludeKeys);
+    return { visible, revalidationCache: cache };
   }
 
   /**
@@ -1966,6 +2041,7 @@ export class RetrievalSearchService {
   private async runRerank(
     spaceId: string,
     viewerUserId: string,
+    agentId: string | null | undefined,
     query: string,
     visible: ScoredCandidate[],
     cache: Map<string, RevalidatedObject | null>,
@@ -1981,10 +2057,28 @@ export class RetrievalSearchService {
     // Token budget: the window shares one payload budget (`boundRerankTexts`),
     // so every candidate is judged on some of its text and the whole payload
     // stays bounded however long the revalidated texts are.
-    const windowed = visible.slice(0, windowSize).flatMap((candidate) => {
+    // Rechecked live just before the send: a candidate whose title, text or
+    // Source lineage changed since it was revalidated, or that the viewer or
+    // Agent may no longer read, is not sent.
+    // A candidate that failed or drifted is also dropped from the result and
+    // its cached content cleared, so neither the response nor a Brief built
+    // from this pass carries what the live recheck no longer releases.
+    // Only the window that was rechecked is sent: a dropped candidate's place
+    // is not backfilled from past the window, whose candidates were never
+    // rechecked live. The survivors stay the head of `visible` in their order.
+    const checked = visible.slice(0, windowSize);
+    const stale = await this.dropStaleCandidates(checked, viewerUserId, spaceId, agentId, cache);
+    const survivors = checked.filter((candidate) => !stale.has(candidateKey(candidate)));
+    if (stale.size) visible = [...survivors, ...visible.slice(windowSize)];
+    const sentWindow = survivors.length;
+    const windowed = survivors.flatMap((candidate) => {
       const revalidated = cache.get(candidateKey(candidate));
       return revalidated ? [{ candidate, revalidated }] : [];
     });
+    if (!windowed.length) {
+      trace.rerank = { sent: 0, applied: false };
+      return visible;
+    }
     const bounded = boundRerankTexts(
       windowed.map(({ revalidated }) => ({ title: revalidated.title, text: revalidated.text })),
       query,
@@ -1997,7 +2091,7 @@ export class RetrievalSearchService {
       objectId: candidate.objectId,
       title: revalidated.title,
       text: bounded.texts[index]!,
-      sourceConnectionIds: candidate.sourceConnectionIds,
+      sourceConnectionIds: liveSourceConnectionIds(candidate, revalidated),
     }));
     let scores: RerankScore[] | null = null;
     try {
@@ -2006,7 +2100,7 @@ export class RetrievalSearchService {
         viewerUserId,
         query,
         rerankCandidates,
-        await this.egressPolicyForSourcePayload(spaceId, windowed.map(({candidate, revalidated}) => ({objectType:candidate.objectType,objectId:candidate.objectId,...revalidated,sourceConnectionIds:candidate.sourceConnectionIds}))),
+        await this.egressPolicyForSourcePayload(spaceId, windowed.map(({candidate, revalidated}) => ({objectType:candidate.objectType,objectId:candidate.objectId,...revalidated,sourceConnectionIds:liveSourceConnectionIds(candidate, revalidated)}))),
       );
     } catch {
       scores = null;
@@ -2014,9 +2108,116 @@ export class RetrievalSearchService {
     const applied = Boolean(scores && scores.length);
     trace.rerank = { sent: rerankCandidates.length, applied, ...(truncated ? { truncated } : {}) };
     if (!scores || scores.length === 0) return visible;
-    const reranked = applyRerank(visible, scores, windowSize);
-    trace.rerank.moved = countMoved(visible, reranked, windowSize);
+    const reranked = applyRerank(visible, scores, sentWindow);
+    trace.rerank.moved = countMoved(visible, reranked, sentWindow);
     return reranked;
+  }
+
+  /**
+   * Recheck the selected primary and rewrite pages together after ranking
+   * and provider work. Each round checks the entire proposed response, so
+   * adding a replacement also checks the survivors against the new snapshot.
+   */
+  private async recheckReturned(
+    visible: ScoredCandidate[],
+    input: Pick<SearchInput, "spaceId" | "viewerUserId" | "agentId">,
+    cache: Map<string, RevalidatedObject | null>,
+    maxResults: number,
+    rewrite?: RankedCandidates | null,
+  ): Promise<ScoredCandidate[]> {
+    let previousPrimary = new Set<string>();
+    let previousRewrite = new Set<string>();
+    for (;;) {
+      const primaryPage = visible.filter(candidate => cache.get(candidateKey(candidate))).slice(0, maxResults);
+      const primaryKeys = new Set(primaryPage.map(candidateKey));
+      const rewritePage = rewrite
+        ? rewrite.visible.filter(candidate => {
+          const key = candidateKey(candidate);
+          return !primaryKeys.has(key) && rewrite.revalidationCache.get(key);
+        }).slice(0, maxResults)
+        : [];
+      const window = [...primaryPage, ...rewritePage];
+      if (primaryPage.every(candidate => previousPrimary.has(candidateKey(candidate))) &&
+          rewritePage.every(candidate => previousRewrite.has(candidateKey(candidate)))) return visible;
+
+      const windowCache = new Map(primaryPage.map(candidate => [candidateKey(candidate), cache.get(candidateKey(candidate)) ?? null]));
+      for (const candidate of rewritePage) {
+        const key = candidateKey(candidate);
+        windowCache.set(key, rewrite?.revalidationCache.get(key) ?? null);
+      }
+      const stale = await this.dropStaleCandidates(
+        window, input.viewerUserId, input.spaceId, input.agentId, windowCache,
+      );
+      if (!stale.size) return visible;
+      for (const key of stale) {
+        cache.set(key, null);
+        rewrite?.revalidationCache.set(key, null);
+      }
+      visible = visible.filter(candidate => !stale.has(candidateKey(candidate)));
+      // A rewrite hit can move into the primary page. Even if it was checked
+      // as a rewrite hit, its primary snapshot must pass on its own.
+      previousPrimary = primaryKeys;
+      previousRewrite = new Set(rewritePage.map(candidateKey));
+    }
+  }
+
+  /**
+   * The final page's reply authorization: the reply authority pins the page's
+   * exact publications and its own authority in one transaction, and the same
+   * live comparison as `dropStaleCandidates` runs under those locks. Withheld
+   * keys are cleared from each candidate's cache. Returns them.
+   */
+  private async authorizeReply(
+    input: Pick<SearchInput, "spaceId" | "viewerUserId" | "agentId">,
+    page: readonly { candidate: ScoredCandidate; cache: Map<string, RevalidatedObject | null> }[],
+  ): Promise<ReadonlySet<string>> {
+    const window = page.map(({ candidate }) => candidate);
+    const refs = page.map(({ candidate, cache }) => ({
+      object_type: candidate.objectType,
+      object_id: candidate.objectId,
+      ...cache.get(candidateKey(candidate))?.summaryPublication,
+    }));
+    const withheld = await this.replyAuthority!([{ registry: this.registry, refs }], tx => this.dropStaleCandidates(
+      window, input.viewerUserId, input.spaceId, input.agentId,
+      // A fresh copy per attempt: the authority may retry its transaction.
+      new Map(page.map(({ candidate, cache }) => [candidateKey(candidate), cache.get(candidateKey(candidate)) ?? null])),
+      tx,
+    ));
+    for (const { candidate, cache } of page) if (withheld.has(candidateKey(candidate))) cache.set(candidateKey(candidate), null);
+    return withheld;
+  }
+
+  /**
+   * Rechecks `window` live just before its content is sent anywhere: a
+   * candidate whose title, text or Source lineage changed since it was
+   * revalidated, or that the viewer or Agent may no longer read, is stale.
+   * Its cache entry is cleared (`null`), so no later reader of this pass's
+   * cache — the response items, a Brief — can carry it. Returns the stale keys.
+   */
+  private async dropStaleCandidates(
+    window: readonly ScoredCandidate[],
+    viewerUserId: string,
+    spaceId: string,
+    agentId: string | null | undefined,
+    cache: Map<string, RevalidatedObject | null>,
+    /** The caller's locked transaction; otherwise one read snapshot. */
+    tx?: Queryable,
+  ): Promise<Set<string>> {
+    const stale = new Set<string>();
+    if (!window.length) return stale;
+    const current = tx
+      ? await this.revalidateCandidates(window, viewerUserId, spaceId, new Map(), agentId, tx)
+      : await withReadSnapshot(this.db, db =>
+        this.revalidateCandidates(window, viewerUserId, spaceId, new Map(), agentId, db)
+      );
+    for (const candidate of window) {
+      const key = candidateKey(candidate);
+      const revalidated = cache.get(key), now = current.get(key);
+      if (revalidated && now && exactEvidenceIsCurrent(candidate, now) && sameRevalidation(candidate, revalidated, now)) continue;
+      stale.add(key);
+      cache.set(key, null);
+    }
+    return stale;
   }
 
   private async revalidateCandidates(
@@ -2025,7 +2226,7 @@ export class RetrievalSearchService {
     spaceId: string,
     cache: Map<string, RevalidatedObject | null> = new Map(),
     agentId?: string | null,
-    trace?: RetrievalTrace,
+    db = this.db,
   ): Promise<Map<string, RevalidatedObject | null>> {
     const byType = new Map<RetrievalObjectType, string[]>();
     const seen = new Set<string>();
@@ -2049,7 +2250,7 @@ export class RetrievalSearchService {
 
       if (adapter.revalidateMany) {
         const readable = await adapter.revalidateMany(
-          this.db,
+          db,
           spaceId,
           objectType,
           objectIds,
@@ -2064,11 +2265,13 @@ export class RetrievalSearchService {
       for (const objectId of objectIds) {
         cache.set(
           `${objectType}:${objectId}`,
-          await adapter.revalidate(this.db, spaceId, objectType, objectId, viewerUserId),
+          await adapter.revalidate(db, spaceId, objectType, objectId, viewerUserId),
         );
       }
     }
-    await this.enforceSourceReadPolicy(pending, viewerUserId, spaceId, agentId, cache, trace);
+    // The Source read policy judges each object's live lineage when its adapter resolved one.
+    const live = pending.map(candidate => ({ ...candidate, sourceConnectionIds: liveSourceConnectionIds(candidate, cache.get(candidateKey(candidate))) }));
+    await this.enforceSourceReadPolicy(live, viewerUserId, spaceId, agentId, cache, db);
     return cache;
   }
 
@@ -2078,14 +2281,12 @@ export class RetrievalSearchService {
     spaceId: string,
     agentId: string | null | undefined,
     cache: Map<string, RevalidatedObject | null>,
-    trace?: RetrievalTrace,
+    db: Queryable,
   ): Promise<void> {
     const sourceIds = uniqueSourceConnectionIds(candidates);
     if (sourceIds.length === 0) return;
-    const [snapshots, viewerSpaceRole] = await Promise.all([
-      loadSourcePolicySnapshots(this.db, spaceId, sourceIds),
-      loadViewerSpaceRole(this.db, spaceId, viewerUserId),
-    ]);
+    const snapshots = await loadSourcePolicySnapshots(db, spaceId, sourceIds);
+    const viewerSpaceRole = await loadViewerSpaceRole(db, spaceId, viewerUserId);
     for (const candidate of candidates) {
       const key = candidateKey(candidate);
       const candidateSourceIds = candidate.sourceConnectionIds ?? [];
@@ -2275,4 +2476,33 @@ function explainScoreBucket(score: number): string {
   if (score >= 0.5) return "ge_0_50";
   if (score >= 0.25) return "ge_0_25";
   return "lt_0_25";
+}
+
+/** Whether a candidate reads the same now as when it was revalidated: title, text and live Source lineage. */
+function sameRevalidation(candidate: ReleaseCandidate, before: RevalidatedObject, now: RevalidatedObject): boolean {
+  const lineage = (value: RevalidatedObject) => [...liveSourceConnectionIds(candidate, value) ?? []].sort().join("\0");
+  return before.title === now.title && before.text === now.text && lineage(before) === lineage(now)
+    && before.summaryPublication?.publication_id === now.summaryPublication?.publication_id
+    && before.summaryPublication?.source_draft_version === now.summaryPublication?.source_draft_version;
+}
+
+function exactEvidenceIsCurrent(candidate: Pick<SearchCandidate, "evidence">, row: RevalidatedObject): boolean {
+  const evidence = candidate.evidence;
+  if (row.exactAliases === undefined || evidence.source !== "exact") return true;
+  // Match the raw evidence that would be returned, including its spelling and type.
+  if (evidence.kind === "exact_title_match") return evidence.matched_text === row.title;
+  return evidence.kind === "alias_hit" && evidence.matched_text !== undefined
+    && row.exactAliases.includes(evidence.matched_text);
+}
+
+/**
+ * The Source connections a candidate is judged and delivered by: the ones its
+ * adapter resolved live at revalidation when it did, otherwise the projected
+ * ones. A stale projection never outlives a lineage change.
+ */
+export function liveSourceConnectionIds(
+  candidate: { sourceConnectionIds?: readonly string[] },
+  revalidated: RevalidatedObject | null | undefined,
+): string[] | undefined {
+  return revalidated?.sourceConnectionIds ?? (candidate.sourceConnectionIds ? [...candidate.sourceConnectionIds] : undefined);
 }

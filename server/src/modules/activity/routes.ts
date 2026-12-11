@@ -3,18 +3,16 @@ import { basename } from "node:path";
 import {resolveRequestId} from '../../gateway/requestContext.js';
 import {operationRuntime} from '../systemActions/operations/runtime.js';
 import {sessionActor} from '../systemActions/operations/actor.js';
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
   HttpError,
   dbPool,
-  optionalString,
-  parsePage,
-  params,
-  query,
   resolveIdentity,
   sendRouteError,
 } from "../routeUtils/common.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { activityPersonReads } from "./personReads.js";
 import { PgActivityRepository } from "./repository.js";
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -41,44 +39,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  const list = async (request: FastifyRequest, reply: FastifyReply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const forUserId = optionalString(q.for_user_id);
-      if (forUserId && forUserId !== identity.userId) {
-        return reply.code(403).send({ detail: "for_user_id must match the authenticated user" });
-      }
-      const { limit, offset } = parsePage(q);
-      const rows = await repository().list(identity, {
-        userId: forUserId,
-        projectFolderId: optionalString(q.project_folder_id),
-        sourceType: optionalString(q.source_type),
-        status: optionalString(q.status),
-        projectId: optionalString(q.project_id),
-        limit,
-        offset,
-      });
-      return reply.send(rows);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  };
-  app.get("/api/v1/activity", list);
-  app.get("/api/v1/activity/", list);
-
-  app.get("/api/v1/activity/:activityId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const row = await repository().getOut(identity, params(request).activityId ?? "");
-      if (!row) return reply.code(404).send({ detail: "Activity record not found" });
-      return reply.send(row);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // The list and detail reads are shared with the personal Assistant (`personReads.ts`): one body each.
+  for (const entry of Object.values(activityPersonReads)) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context.config, request, reply), repository);
+  }
 
   registerOperationAdapters(app,context.config,[{method:'PATCH',url:'/api/v1/activity/:activityId/review',operation:'activity.review',params:{activityId:'activity_id'}}]);
 

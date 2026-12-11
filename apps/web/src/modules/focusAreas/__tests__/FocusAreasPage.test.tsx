@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import i18n from '../../../i18n'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { FocusAreaDetail } from '../FocusAreasPage'
+import FocusAreaList, { FocusAreaDetail } from '../FocusAreasPage'
 import { focusAreasApi, knowledgeApi, notesApi, projectsApi } from '../../../api/client'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
@@ -12,6 +13,8 @@ vi.mock('../../../core/spaceNav', () => ({
 vi.mock('../../knowledge/KnowledgeSectionHeader', () => ({ default: () => null }))
 vi.mock('../../../api/client', () => ({
   focusAreasApi: {
+    create: vi.fn(),
+    list: vi.fn(),
     get: vi.fn(),
     contents: vi.fn(),
     setForProject: vi.fn().mockResolvedValue(undefined),
@@ -132,4 +135,111 @@ describe('Domain classification pickers', () => {
     expect(await pickerOptions('Add a note or knowledge item…'))
       .toEqual(['Add a note or knowledge item…', 'Sleep log', 'Untitled note', 'Vitamin D'])
   })
+})
+
+it('shows a retryable error when domains fail to load and recovers the list', async () => {
+  vi.mocked(focusAreasApi.list)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce([{ id: AREA, name: 'Health', description: null }] as never)
+  render(<FocusAreaList />)
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load domains.')
+  expect(screen.queryByText('No domains yet')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+  expect(await screen.findByRole('link', { name: 'Health' })).toHaveAttribute('href', '/knowledge/domains/area-1')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it.each(['success', 'failure'])('ignores a late initial list %s after creating a domain', async (outcome) => {
+  let finishInitialList!: () => void
+  vi.mocked(focusAreasApi.list)
+    .mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finishInitialList = () => outcome === 'success' ? resolve([]) : reject(new Error('offline'))
+    }))
+    .mockResolvedValueOnce([{ id: AREA, name: 'Health', description: null }] as never)
+  vi.mocked(focusAreasApi.create).mockResolvedValueOnce({ id: AREA } as never)
+  render(<FocusAreaList />)
+
+  fireEvent.change(screen.getByLabelText('New domain'), { target: { value: 'Health' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+  expect(await screen.findByRole('link', { name: 'Health' })).toBeInTheDocument()
+
+  await act(async () => { finishInitialList() })
+
+  expect(screen.getByRole('link', { name: 'Health' })).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('recovers domain details after an in-page retry', async () => {
+  vi.mocked(focusAreasApi.get).mockRejectedValueOnce(new Error('offline'))
+  renderDetail()
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load this domain')
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+  expect(await screen.findByText('Health')).toBeVisible()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(focusAreasApi.get).toHaveBeenCalledTimes(2)
+})
+
+it('keeps existing domain contents visible when adding options fail to load', async () => {
+  vi.mocked(notesApi.list)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce(page([{ id: 'available-note', title: 'Available note' }], 1) as never)
+  vi.mocked(focusAreasApi.contents).mockResolvedValue(contents({
+    objects: [{ id: 'filed-note', title: 'Filed note', object_type: 'note' }],
+  }) as never)
+  renderDetail()
+
+  expect(await screen.findByRole('alert')).toHaveTextContent('Could not load some options')
+  expect(screen.getByText('Health')).toBeVisible()
+  expect(screen.getByText('Filed note')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+  await waitFor(() => expect(notesApi.list).toHaveBeenCalledTimes(2))
+  expect(await pickerOptions('Add a note or knowledge item…')).toContain('Available note')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(projectsApi.list).toHaveBeenCalledTimes(1)
+  expect(knowledgeApi.list).toHaveBeenCalledTimes(1)
+  expect(focusAreasApi.contents).toHaveBeenCalledTimes(1)
+  expect(screen.getByText('Filed note')).toBeVisible()
+})
+
+it('translates untitled options on language change without reloading them', async () => {
+  vi.mocked(notesApi.list).mockResolvedValue(page([{ id: 'untitled', title: null }], 1) as never)
+  renderDetail()
+  expect(await pickerOptions('Add a note or knowledge item…')).toContain('Untitled note')
+
+  try {
+    await act(async () => { await i18n.changeLanguage('zh-CN') })
+    expect(await pickerOptions('添加笔记或知识条目…')).toContain('未命名笔记')
+    expect(notesApi.list).toHaveBeenCalledTimes(1)
+  } finally {
+    await act(async () => { await i18n.changeLanguage('en') })
+  }
+})
+
+it('ignores IME confirmation and concurrent Enter submissions when creating a domain', async () => {
+  vi.mocked(focusAreasApi.list).mockResolvedValue([])
+  let finish!: () => void
+  vi.mocked(focusAreasApi.create).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({} as never)
+  }))
+  render(<FocusAreaList />)
+  await screen.findByText('No domains yet')
+  const input = screen.getByLabelText('New domain')
+  fireEvent.change(input, { target: { value: '健康' } })
+  fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+  expect(focusAreasApi.create).not.toHaveBeenCalled()
+
+  act(() => {
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+  })
+  expect(focusAreasApi.create).toHaveBeenCalledTimes(1)
+  expect(focusAreasApi.create).toHaveBeenCalledWith({ name: '健康' })
+  await act(async () => { finish() })
+  expect(input).toHaveValue('')
 })

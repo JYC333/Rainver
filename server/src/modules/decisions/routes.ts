@@ -1,33 +1,16 @@
 import {registerProjectManagementOperationRoutes} from '../projects/managementOperationRoutes.js';
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { dbPool, params, query, requiredString, resolveIdentity, sendRouteError } from "../routeUtils/common.js";
+import { dbPool, resolveIdentity } from "../routeUtils/common.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { DecisionCaseService } from "./caseService.js";
+import { decisionPersonReads } from "./personReads.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   registerProjectManagementOperationRoutes(app,context,'decisions');
   const cases = () => new DecisionCaseService(dbPool(context.config));
-
-  app.get("/api/v1/projects/:projectId/decision-cases", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await cases().listCases(identity, projectId, query(request).status));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/projects/:projectId/decision-cases/:caseId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      return reply.send(await cases().getCase(identity, requiredString(p.projectId, "project_id"), requiredString(p.caseId, "case_id")));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
+  const identity = (request: Parameters<typeof resolveIdentity>[1], reply: Parameters<typeof resolveIdentity>[2]) => resolveIdentity(context.config, request, reply);
+  // Shared with the personal Assistant (`decisions.cases.list`, `decisions.cases.get`): the same read, body and refusals.
+  registerPersonReadRoute(app, decisionPersonReads.cases, identity, cases);
+  registerPersonReadRoute(app, decisionPersonReads.case, identity, cases);
 }

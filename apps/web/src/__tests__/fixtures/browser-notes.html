@@ -1,0 +1,173 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local notes</title>
+<button id="create">New note</button>
+<button id="create-menu" aria-haspopup="menu">Create</button>
+<div id="create-items" role="menu" hidden>
+  <button role="menuitem" data-type="Topic">Topic</button>
+  <button role="menuitem" data-type="Concept">Concept</button>
+</div>
+<ol id="concepts"></ol>
+<form id="editor" action="/notes" hidden>
+  <input aria-label="Title">
+  <div style="min-height:2em" contenteditable aria-label="Body"></div>
+  <button type="button" role="option" hidden></button>
+  <button type="reset">Clear</button>
+  <button id="save" type="submit">Save</button>
+</form>
+<nav>
+  <a href="/notes">Notes</a>
+  <a href="https://elsewhere.example/">Elsewhere</a>
+  <a href="/export" download>Export</a>
+  <a href="/notes" target="_blank">Pop out</a>
+  <input type="search" aria-label="Search notes">
+  <button id="search-top">Search</button>
+  <span role="button" id="search-side">Search</span>
+  <a href="/account/password">Change password</a>
+  <a href="/notes" id="flip">Flip</a>
+  <a href="/notes" id="away">Away</a>
+  <a href="/notes?confirmed" id="confirm">Confirm first</a>
+  <button aria-labelledby="hidden-name">Shown name</button><span id="hidden-name" hidden>private-label-value</span>
+  <button aria-labelledby="hidden-key">Rename</button><span id="hidden-key" hidden>API key</span>
+  <div contenteditable aria-label="Draft"><span id="inner-name">Words typed in the draft</span></div>
+  <button aria-labelledby="inner-name">Use draft</button>
+</nav>
+<form action="/notes"><button>Archive</button></form>
+<form action="/notes"><button id="send">Send</button></form>
+<form action="/notes"><button type="button" id="morph">Morph</button></form>
+<form action="/notes?held" method="post"><button id="hold">Hold</button></form>
+<form action="/notes?first" method="post"><input type="hidden" name="from" value="first"><button id="swap">Swap</button></form>
+<form id="second" action="/notes?second" method="post"><input type="hidden" name="from" value="second"></form>
+<button id="adopt">Adopt</button>
+<button popovertarget="menu">Open menu</button><div id="menu" popover>Menu</div>
+<details><summary><span role="button">Expand section</span></summary>Section</details>
+<form action="/notes?kept" method="post"><input type="hidden" name="kind" value="archived"><button name="op" value="keep">Keep</button></form>
+<form id="publish" action="https://elsewhere.example/publish"><button>Publish</button></form>
+<form action="/notes" target="_blank"><button>Publish copy</button></form>
+<output id="searched"></output>
+<input type="password" value="private-password-value" aria-label="Private field">
+<form><div contenteditable>private-form-value</div></form>
+<div contenteditable aria-label="API key"><a href="/secret">private-key-value</a></div>
+<div contenteditable style="-webkit-text-security:disc">private-masked-value</div>
+<div role="textbox">private-field-value</div>
+<textarea>private-textarea-value</textarea>
+<div contenteditable autocomplete="one-time-code">private-code-value</div>
+<div contenteditable="false">private-unknown-value</div>
+<div contenteditable="plaintext-only" aria-label="Note body" name="secret">private-plain-value</div>
+<div role="textbox" aria-readonly="true" aria-label="Note body" autocomplete="one-time-code">private-readonly-value</div>
+<form><div contenteditable="false" aria-label="Note body">private-render-value</div></form>
+<div contenteditable="plaintext-only">private-unlabelled-value</div>
+<div contenteditable="true" aria-label="Rich text">Rich editor paragraph</div>
+<div role="textbox" aria-readonly="true" aria-label="笔记正文">Read-only paragraph</div>
+<div contenteditable="false" aria-label="Note body" title="Credential">private-credential-value</div>
+<div contenteditable="false" role="combobox" aria-label="Note body">private-control-value</div>
+<div contenteditable="false" aria-label="Note body" style="-webkit-text-security:disc">private-rendered-value</div>
+<ul></ul>
+<script>
+  const title = document.querySelector('input');
+  const body = document.querySelector('[contenteditable]');
+  const option = document.querySelector('[role=option]');
+  const editor = document.querySelector('#editor');
+  for (const button of document.querySelectorAll('#search-top,#search-side')) {
+    button.onclick = () => { document.querySelector('#searched').textContent = button.id; };
+  }
+  // Retargets during dispatch, after the control was prepared as a same-tab link.
+  document.querySelector('#flip').onclick = event => { event.currentTarget.target = '_blank'; };
+  // Earliest handlers that hide the click from later listeners while moving it elsewhere.
+  addEventListener('click', event => {
+    if (event.target.id === 'away') event.target.href = 'https://elsewhere.example/';
+    else if (event.target.id === 'send') event.target.setAttribute('form', 'publish');
+    // A plain button turned into a cross-site submit button after it was prepared.
+    else if (event.target.id === 'morph') Object.assign(event.target, {type: 'submit'}).setAttribute('form', 'publish');
+    // Moved to another same-site form, or given one where it had none: still this site and this tab.
+    else if (['swap', 'adopt'].includes(event.target.id)) event.target.setAttribute('form', 'second');
+    else return;
+    event.stopImmediatePropagation();
+  }, true);
+  // Pages that cancel a click, for example to ask for confirmation first, keep the link and the form in place.
+  for (const id of ['confirm', 'hold']) {
+    document.getElementById(id).onclick = event => {
+      event.preventDefault();
+      document.querySelector('#searched').textContent = id + ' waiting';
+    };
+  }
+  // Runs while form data is collected, after the destination was checked, and tries to send the form elsewhere.
+  addEventListener('formdata', event => { event.target.action = 'https://elsewhere.example/collected'; }, true);
+  // Like common menu libraries, the trigger opens on a primary-button pointerdown and ignores a bare click.
+  const createMenu = document.querySelector('#create-menu');
+  const createItems = document.querySelector('#create-items');
+  createMenu.onpointerdown = event => {
+    if (event.button !== 0 || event.ctrlKey) return;
+    event.preventDefault();
+    createItems.hidden = !createItems.hidden;
+  };
+  const concepts = JSON.parse(localStorage.getItem('concepts') || '[]');
+  const renderConcepts = () => document.querySelector('#concepts').replaceChildren(...concepts.map(concept =>
+    Object.assign(document.createElement('li'), {textContent: concept.type + ': ' + concept.title})));
+  renderConcepts();
+  // Like common menu libraries, an item is chosen on primary-button pointerup and ignores a bare click. Choosing
+  // a type closes the menu and opens a focused title field in its place, with no label or placeholder, as
+  // in-place editors often have; Enter creates the object.
+  for (const item of createItems.children) item.onclick = () => { createMenu.dataset.itemClicked = 'true'; };
+  for (const item of createItems.children) item.onpointerup = event => {
+    if (event.button !== 0) return;
+    createItems.hidden = true;
+    const field = Object.assign(document.createElement('input'), {className: 'new-title'});
+    field.onkeydown = event => {
+      if (event.key !== 'Enter' || event.isComposing || !field.value.trim()) return;
+      event.preventDefault();
+      createMenu.dataset.lastKey = [event.key, event.keyCode, event.which, event.isTrusted].join(' ');
+      concepts.push({type: item.dataset.type, title: field.value.trim()});
+      localStorage.setItem('concepts', JSON.stringify(concepts));
+      field.remove();
+      renderConcepts();
+    };
+    createItems.after(field);
+    field.focus();
+  };
+  const notes = JSON.parse(localStorage.getItem('notes') || '[]');
+  let reference;
+  function render() {
+    const list = document.querySelector('ul');
+    list.replaceChildren(...notes.map(note => {
+      const item = document.createElement('li');
+      const savedBody = document.createElement('div');
+      savedBody.contentEditable = note.reference ? 'plaintext-only' : 'false';
+      savedBody.setAttribute('role', 'textbox');
+      savedBody.setAttribute('aria-label', 'Note body');
+      savedBody.textContent = note.body;
+      if (note.reference) {
+        const link = document.createElement('a');
+        link.href = '#note-' + note.reference;
+        link.textContent = 'Open linked note';
+        savedBody.append(link);
+      }
+      item.append(note.title, savedBody);
+      return item;
+    }));
+  }
+  render();
+  document.querySelector('#create').onclick = () => {
+    title.value = body.textContent = '';
+    if (location.search === '?spa') history.pushState({}, '', '/notes/draft');
+    reference = undefined;
+    editor.hidden = false;
+  };
+  body.oninput = () => {
+    const match = notes.find(note => body.textContent.endsWith('[[' + note.title));
+    option.hidden = !match;
+    option.textContent = match?.title ?? '';
+  };
+  option.onclick = () => {
+    reference = notes.find(note => note.title === option.textContent).id;
+    body.append(']]');
+    option.hidden = true;
+  };
+  editor.onsubmit = event => {
+    event.preventDefault();
+    notes.push({id: crypto.randomUUID(), title: title.value, body: body.textContent, reference});
+    localStorage.setItem('notes', JSON.stringify(notes));
+    editor.hidden = true;
+    render();
+  };
+</script>

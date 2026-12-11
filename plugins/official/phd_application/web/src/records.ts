@@ -15,7 +15,7 @@ export interface Application {
 export interface Detail {
   application: Application & { notes: string | null; created_at: string };
   outreach?: { opportunity: Opportunity; current_opportunity: Opportunity | null; task: { id: string; title: string | null; status: string } | null };
-  deadlines: { id: string; kind: string; label: string | null; due_on: string; task_id: string | null }[];
+  deadlines: { id: string; kind: string; label: string | null; due_on: string; task_id: string | null; attended?: boolean }[];
   materials: MaterialRow[];
   history: HistoryEntry[];
   funding: Application[];
@@ -25,7 +25,7 @@ export interface Contact {
   id: string; application_ids: string[]; name: string; role: string; email: string | null; affiliation: string | null; note: string | null; events: number;
   last_event: { occurred_on: string; channel: string; direction: string; response: string; next_step: string | null } | null;
 }
-export interface ContactEvent { id: string; occurred_on: string; channel: string; direction: string; summary: string; response: string; next_step: string | null }
+export interface ContactEvent { id: string; occurred_on: string; channel: string; direction: string; summary: string; response: string; next_step: string | null; automatic_reply?: boolean }
 export interface LibraryItem {
   id: string; kind: string; label: string | null; created_at: string;
   note: { note_id: string; title: string | null; current_version: number | null; available: boolean };
@@ -48,3 +48,9 @@ export function statusVariant(status: string): 'default' | 'success' | 'warning'
 }
 /** How a record is named in lists and links: a program at its institution, a funding record by its name and funder. */
 export const recordName = (a: Pick<Application, 'track' | 'institution' | 'program'>) => a.track === 'funding' ? `${a.program} · ${a.institution}` : `${a.institution} · ${a.program}`;
+
+/** Inbound correspondence describes what the recipient received, including legacy defaults. */
+export function contactResponse(event: Pick<ContactEvent, 'direction' | 'response'>) {
+  if (event.direction === 'inbound' && ['none', 'awaiting', 'replied'].includes(event.response)) return 'received';
+  return event.response;
+}

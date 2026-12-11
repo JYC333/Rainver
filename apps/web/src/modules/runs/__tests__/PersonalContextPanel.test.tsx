@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { PersonalContextPanel } from '../PersonalContextPanel'
 import { personalMemoryGrantsApi } from '../../../api/client'
@@ -32,6 +32,39 @@ beforeEach(() => {
 // The preview is what the person reads before pressing Allow; a grant must
 // not be created with parameters the preview never showed.
 describe('PersonalContextPanel preview', () => {
+  it('previews the full value of an expiry entered in exponent notation', async () => {
+    render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
+
+    const preview = await screen.findByRole('button', { name: 'Preview personal context attachment' })
+    const expiry = screen.getAllByRole('spinbutton')[1]!
+    fireEvent.change(expiry, { target: { value: '7.2e3' } })
+    fireEvent.click(preview)
+
+    expect(await screen.findByRole('button', { name: 'Allow personal context for this run' })).toBeInTheDocument()
+    expect(personalMemoryGrantsApi.previewPersonalMemoryGrant).toHaveBeenCalledWith(
+      expect.objectContaining({ read_expires_in_seconds: 7200 }),
+    )
+    expect(personalMemoryGrantsApi.createPersonalMemoryGrant).not.toHaveBeenCalled()
+  })
+
+  it('discards a pending preview after a parameter changes', async () => {
+    const previewApi = vi.mocked(personalMemoryGrantsApi.previewPersonalMemoryGrant)
+    const result = await previewApi.getMockImplementation()!({} as never)
+    let finishPreview!: (value: typeof result) => void
+    previewApi.mockImplementationOnce(() => new Promise(resolve => { finishPreview = resolve }))
+    render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
+
+    const preview = await screen.findByRole('button', { name: 'Preview personal context attachment' })
+    fireEvent.click(preview)
+    fireEvent.change(screen.getAllByRole('spinbutton')[0]!, { target: { value: '5' } })
+    await act(async () => finishPreview(result))
+    expect(screen.queryByRole('button', { name: 'Allow personal context for this run' })).not.toBeInTheDocument()
+
+    fireEvent.click(preview)
+    expect(await screen.findByRole('button', { name: 'Allow personal context for this run' })).toBeInTheDocument()
+    expect(previewApi).toHaveBeenLastCalledWith(expect.objectContaining({ memory_filter: { max_items: 5 } }))
+  })
+
   it('withdraws the preview, and Allow with it, when the parameters change afterwards', async () => {
     render(<PersonalContextPanel run={run} currentUserId="user-1" personalSpaceId="personal-1" spaces={spaces} />)
 

@@ -1,8 +1,8 @@
 import { roomAgentUseSql } from "../rooms/agentUsageSql.js";
 import { randomUUID } from "node:crypto";
-import type { ProjectAgent, ProjectAgentCandidate } from "@rainver/protocol";
-import { contentReadSql } from "../access/contentAccessSql.js";
-import { escapeLikePattern, type Queryable } from "../routeUtils/common.js";
+import type { ProjectAgent, ProjectAgentCandidate, ProjectAgentConversationDefault } from "@rainver/protocol";
+import { contentReadSql, runReadSql } from "../access/contentAccessSql.js";
+import { escapeLikePattern, withReadSnapshot, type Queryable } from "../routeUtils/common.js";
 import { assertProjectReadable, canWriteProject } from "./access.js";
 
 /**
@@ -127,9 +127,52 @@ export class PgProjectAgentRepository {
   async markRemoved(input: { spaceId: string; linkId: string }): Promise<void> {
     await this.db.query(
       `UPDATE project_agent_links
-          SET status = 'removed', removed_at = now(), updated_at = now()
+          SET status = 'removed', removed_at = now(), updated_at = now(), conversation_default_json = NULL
         WHERE space_id = $1 AND id = $2 AND status = 'active'`,
       [input.spaceId, input.linkId],
+    );
+  }
+
+  async conversationDefaults(spaceId: string, projectId: string, agentIds: string[]) {
+    if (!agentIds.length) return [];
+    const result = await this.db.query<ProjectAgentConversationDefault & { agent_id: string }>(
+      `SELECT agent_id, conversation_default_json->>'runtime_profile_id' AS runtime_profile_id,
+              conversation_default_json->'session_config' AS session_config
+         FROM project_agent_links
+        WHERE space_id = $1 AND project_id = $2 AND status = 'active'
+          AND agent_id = ANY($3::text[]) AND conversation_default_json IS NOT NULL`,
+      [spaceId, projectId, agentIds],
+    );
+    return result.rows;
+  }
+
+  async lastUsedConversationModel(input: { spaceId: string; userId: string; projectId: string; agentId: string }, profileIds: string[]) {
+    if (!profileIds.length) return null;
+    const result = await this.db.query<{ runtime_profile_id: string; model: string }>(
+      `SELECT r.runtime_profile_id, r.model_override_json->>'runtime_reported_model' AS model
+         FROM runs r
+         JOIN agent_runtime_profiles p ON p.id = r.runtime_profile_id AND p.space_id = r.space_id
+        WHERE r.space_id = $1 AND r.project_id = $3 AND r.agent_id = $4
+          AND r.owner_user_id = $2 AND r.instructed_by_user_id = $2 AND r.access_level = 'full'
+          AND r.session_id IS NOT NULL AND r.trigger_origin = 'manual' AND r.status = 'succeeded'
+          AND r.runtime_profile_id = ANY($5::text[])
+          AND r.runtime_profile_snapshot_json->>'execution_host_id' = p.execution_host_id
+          AND r.runtime_profile_snapshot_json->>'runtime_installation' = p.runtime_installation
+          AND r.runtime_profile_snapshot_json->>'runtime_key' = p.runtime_key
+          AND NULLIF(r.model_override_json->>'runtime_reported_model', '') <> 'default'
+          AND ${runReadSql("$2", "r", { includeOversight: false })}
+        ORDER BY r.ended_at DESC NULLS LAST, r.created_at DESC, r.id DESC
+        LIMIT 1`,
+      [input.spaceId, input.userId, input.projectId, input.agentId, profileIds],
+    );
+    return result.rows[0] ?? null;
+  }
+
+  async saveConversationDefault(spaceId: string, linkId: string, value: ProjectAgentConversationDefault | null) {
+    await this.db.query(
+      `UPDATE project_agent_links SET conversation_default_json = $3::jsonb, updated_at = now()
+        WHERE space_id = $1 AND id = $2 AND status = 'active'`,
+      [spaceId, linkId, value === null ? null : JSON.stringify(value)],
     );
   }
 
@@ -229,10 +272,12 @@ export class ProjectAgentReadService {
   constructor(private readonly db: Queryable) {}
 
   async list(identity: { spaceId: string; userId: string }, projectId: string, input: { q?: string | null; limit: number; offset: number }) {
-    await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
-    const page = await new PgProjectAgentRepository(this.db).list({ ...identity, projectId, ...input });
-    const viewerCanWrite = await canWriteProject(this.db, identity.spaceId, projectId, identity.userId);
-    return { ...page, limit: input.limit, offset: input.offset, viewer_can_write: viewerCanWrite };
+    return withReadSnapshot(this.db, async tx => {
+      await assertProjectReadable(tx, identity.spaceId, projectId, identity.userId);
+      const page = await new PgProjectAgentRepository(tx).list({ ...identity, projectId, ...input });
+      const viewerCanWrite = await canWriteProject(tx, identity.spaceId, projectId, identity.userId);
+      return { ...page, limit: input.limit, offset: input.offset, viewer_can_write: viewerCanWrite };
+    });
   }
 
   /**
@@ -240,13 +285,17 @@ export class ProjectAgentReadService {
    * direct-chat page uses, independent of how long the list is.
    */
   async get(identity: { spaceId: string; userId: string }, projectId: string, agentId: string): Promise<ProjectAgent | null> {
-    await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
-    return new PgProjectAgentRepository(this.db).get({ ...identity, projectId, agentId });
+    return withReadSnapshot(this.db, async tx => {
+      await assertProjectReadable(tx, identity.spaceId, projectId, identity.userId);
+      return new PgProjectAgentRepository(tx).get({ ...identity, projectId, agentId });
+    });
   }
 
   async candidates(identity: { spaceId: string; userId: string }, projectId: string, input: { q?: string | null; limit: number; offset: number }) {
-    await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
-    const page = await new PgProjectAgentRepository(this.db).candidates({ ...identity, projectId, ...input });
-    return { ...page, limit: input.limit, offset: input.offset };
+    return withReadSnapshot(this.db, async tx => {
+      await assertProjectReadable(tx, identity.spaceId, projectId, identity.userId);
+      const page = await new PgProjectAgentRepository(tx).candidates({ ...identity, projectId, ...input });
+      return { ...page, limit: input.limit, offset: input.offset };
+    });
   }
 }

@@ -116,10 +116,12 @@ export class PgProposalRepository {
    * provenance. Those fields follow the report's current release closure
    * (`proposalReportWithheld`); a withheld one keeps its id, type, status and
    * decision fields with the type label as title. Visibility is unchanged.
+   * A legacy definition Proposal, whose stored Brief may repeat an inherited
+   * goal, follows its citations the same way (`proposalDisplayWithheld`).
    */
   private async releaseReportFields(spaceId: string, userId: string, row: ProposalRow, out: ProposalOut): Promise<ProposalOut> {
-    const { proposalReportWithheld, withheldProposalTitle } = await import("../retrieval/proposalReportRelease.js");
-    if (!await proposalReportWithheld(this.db, { spaceId, userId }, row)) return out;
+    const { proposalDisplayWithheld, withheldProposalTitle } = await import("../retrieval/proposalReportRelease.js");
+    if (!await proposalDisplayWithheld(this.db, { spaceId, userId }, row)) return out;
     return {
       ...out,
       proposed_title: withheldProposalTitle(row.proposal_type),
@@ -168,8 +170,8 @@ export class PgProposalRepository {
 /**
  * Whether the Proposal detail reader would show this person the Proposal's
  * own title now: its content ACL and creating Run's Room (as `getVisible`),
- * then the report-derived release closure (`proposalReportWithheld`) that
- * replaces a report-derived title with its type label. Records no read.
+ * then the release closure (`proposalDisplayWithheld`) that replaces a
+ * report-derived or legacy definition title with its type label. Records no read.
  */
 export async function proposalTitleReleased(db: Queryable, identity: { spaceId: string; userId: string }, proposalId: string): Promise<boolean> {
   const row = (await db.query<{ proposal_type: string; payload_json: unknown }>(
@@ -180,8 +182,8 @@ export async function proposalTitleReleased(db: Queryable, identity: { spaceId: 
     [identity.spaceId, proposalId, identity.userId],
   )).rows[0];
   if (!row) return false;
-  const { proposalReportWithheld } = await import("../retrieval/proposalReportRelease.js");
-  return !await proposalReportWithheld(db, identity, row);
+  const { proposalDisplayWithheld } = await import("../retrieval/proposalReportRelease.js");
+  return !await proposalDisplayWithheld(db, identity, row);
 }
 
 function buildVisibleWhere(
@@ -378,7 +380,12 @@ function proposalExpired(row: ProposalRow, now: Date): boolean {
   return expiresAt ? expiresAt.getTime() < now.getTime() : false;
 }
 
-function provenanceEntriesFromPayload(payload: Record<string, unknown>): Array<Record<string, unknown>> {
+/**
+ * The provenance a Proposal DTO shows (`provenance`): its payload's entries, then those its legacy origin fields
+ * name (`source_activity_id`, `source_run_id`, `source_memory_id`, `derived_from_memory_id`), each normalized and
+ * once. The model projection attributes the same list (`proposalModelProjection.ts`).
+ */
+export function provenanceEntriesFromPayload(payload: Record<string, unknown>): Array<Record<string, unknown>> {
   const merged: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
   const add = (entry: Record<string, unknown> | null): void => {

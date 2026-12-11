@@ -4,6 +4,7 @@ import { act, fireEvent, render as testingRender, screen, waitFor, within } from
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   UsageDimensionsResponse,
+  UsageDashboardResponse,
   UsageBudgetPreviewResponse,
   UsageEventsResponse,
   UsageSessionsResponse,
@@ -39,12 +40,7 @@ vi.mock('../../../contexts/AuthContext', () => ({
 vi.mock('../../../api/client', () => ({
   usageApi: {
     summary: vi.fn(),
-    timeseries: vi.fn(),
-    dimensions: vi.fn(),
-    subjects: vi.fn(),
-    sessions: vi.fn(),
-    budgetPreview: vi.fn(),
-    events: vi.fn(),
+    dashboard: vi.fn(),
   },
 }))
 
@@ -213,32 +209,28 @@ const budgetPreview: UsageBudgetPreviewResponse = {
   }],
 }
 
-function setupMocks() {
-  vi.mocked(usageApi.summary).mockImplementation(async (params = {}) => summary(params.group_by ?? 'provider'))
-  vi.mocked(usageApi.timeseries).mockResolvedValue(timeseries)
-  vi.mocked(usageApi.dimensions).mockResolvedValue(dimensions)
-  vi.mocked(usageApi.subjects).mockResolvedValue(subjects)
-  vi.mocked(usageApi.sessions).mockResolvedValue(sessions)
-  vi.mocked(usageApi.budgetPreview).mockResolvedValue(budgetPreview)
-  vi.mocked(usageApi.events).mockResolvedValue(events)
-}
+const payload = (overrides: Partial<UsageDashboardResponse> = {}): UsageDashboardResponse => ({
+  summary: summary(), timeseries, dimensions, subjects, sessions, events: events.items,
+  dimension_summary: null, budget_preview: budgetPreview, ...overrides,
+})
 
 describe('UsagePage', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    setupMocks()
+    vi.mocked(usageApi.dashboard).mockImplementation(async params => payload({ summary: summary(params.group_by) }))
+    vi.mocked(usageApi.summary).mockImplementation(async (params = {}) => summary(params.group_by))
   })
 
   it('scales each day against the largest daily token total and keeps a minimum bar width', async () => {
     const point = timeseries.items[0]!
-    vi.mocked(usageApi.timeseries).mockResolvedValue({
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({ timeseries: {
       ...timeseries,
       items: [
         { ...point, group_label: 'Large day', totals: { ...totals, total_tokens: 200 } },
         { ...point, bucket_start: '2026-07-08T00:00:00.000Z', group_label: 'Half day', totals: { ...totals, total_tokens: 100 } },
         { ...point, bucket_start: '2026-07-07T00:00:00.000Z', group_label: 'Small day', totals: { ...totals, total_tokens: 1 } },
       ],
-    })
+    } }))
     render(<UsagePage />)
     expect((await screen.findByTitle(/^Large day:/)).parentElement).toHaveStyle({ width: '100%' })
     expect(screen.getByTitle(/^Half day:/).parentElement).toHaveStyle({ width: '50%' })
@@ -246,13 +238,14 @@ describe('UsagePage', () => {
   })
 
   it.each(['run_attempt_aggregate', 'unrecognized_scope'])('distinguishes model calls, token scope %s, estimates and occupancy', async usageScope => {
-    vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), totals: { ...totals, request_count: 0, unknown_request_count_events: 1 } })
-    vi.mocked(usageApi.events).mockResolvedValue({ ...events, items: [{
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({
+      summary: { ...summary(), totals: { ...totals, request_count: 0, unknown_request_count_events: 1 } },
+      events: [{
       ...events.items[0]!, execution_channel: 'local_cli', request_count: 0, request_count_known: false,
       cache_creation_input_tokens: 200, cache_creation_1h_input_tokens: 50, cache_read_input_tokens: 100,
       dimensions: { run_purpose: 'handoff', run_outcome: 'failed', run_attempt_number: 2 },
       metadata: { cli_usage: { acp_turns: 2, occupancy_used: 9000, occupancy_size: 1000000, usage_scope: usageScope, usage_updates: 7, usage_updates_used_total: 61000, estimated_total: 500, estimate_instructions: 100, resumed_session: false } },
-    }] })
+    }] }))
     render(<UsagePage />)
     expect(await screen.findByText('1 record did not report internal model calls')).toBeInTheDocument()
     const diagnostics = (await screen.findByText('Usage diagnostics')).closest('details')!
@@ -271,7 +264,7 @@ describe('UsagePage', () => {
   })
 
   it('shows a lower bound when only part of the model call count is known', async () => {
-    vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), totals: { ...totals, unknown_request_count_events: 1 } })
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({ summary: { ...summary(), totals: { ...totals, unknown_request_count_events: 1 } } }))
     render(<UsagePage />)
     expect(await screen.findByText('≥ 3')).toBeInTheDocument()
   })
@@ -280,39 +273,43 @@ describe('UsagePage', () => {
     render(<UsagePage />)
 
     expect((await screen.findAllByText('OpenAI')).length).toBeGreaterThan(0)
-    expect(usageApi.summary).toHaveBeenCalledWith(expect.objectContaining({ view: 'mine' }))
+    expect(usageApi.dashboard).toHaveBeenCalledWith(expect.objectContaining({ view: 'mine' }), expect.anything())
 
     fireEvent.click(screen.getByRole('button', { name: 'Shared in space' }))
     await waitFor(() => {
-      expect(usageApi.summary).toHaveBeenCalledWith(expect.objectContaining({ view: 'shared' }))
+      expect(usageApi.dashboard).toHaveBeenCalledWith(expect.objectContaining({ view: 'shared' }), expect.anything())
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Group by' }))
     fireEvent.click(await screen.findByRole('option', { name: 'Session path' }))
 
     await waitFor(() => {
-      expect(usageApi.summary).toHaveBeenCalledWith(expect.objectContaining({
+      expect(usageApi.dashboard).toHaveBeenCalledWith(expect.objectContaining({
         group_by: 'session_path',
-      }))
+      }), expect.anything())
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Accuracy' }))
     fireEvent.click(await screen.findByRole('option', { name: 'Transcript lower bound' }))
 
     await waitFor(() => {
-      expect(usageApi.summary).toHaveBeenCalledWith(expect.objectContaining({
+      expect(usageApi.dashboard).toHaveBeenCalledWith(expect.objectContaining({
         group_by: 'session_path',
         accuracy: 'transcript_lower_bound',
-      }))
+      }), expect.anything())
     })
   })
 
   it('keeps the latest filter answer when an earlier window answers later', async () => {
-    let answerEarlier: (value: UsageSummaryResponse) => void = () => {}
-    vi.mocked(usageApi.summary).mockImplementation(async (params = {}) => {
-      if (params.from?.startsWith('2025-01')) return new Promise(resolve => { answerEarlier = resolve })
-      if (params.from?.startsWith('2026-06')) return { ...summary(), items: [{ ...summary().items[0], group_label: 'June Provider' }] }
-      return summary()
+    let answerEarlier: (value: UsageDashboardResponse) => void = () => {}
+    let earlierSignal: AbortSignal | undefined
+    vi.mocked(usageApi.dashboard).mockImplementation(async (params, options) => {
+      if (params.from?.startsWith('2025-01')) {
+        earlierSignal = options?.signal
+        return new Promise(resolve => { answerEarlier = resolve })
+      }
+      return payload({ summary: params.from?.startsWith('2026-06')
+        ? { ...summary(), items: [{ ...summary().items[0], group_label: 'June Provider' }] } : summary() })
     })
     render(<UsagePage />)
     expect((await screen.findAllByText('OpenAI')).length).toBeGreaterThan(0)
@@ -323,7 +320,8 @@ describe('UsagePage', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh usage' })).toBeEnabled())
 
     await act(async () => {
-      answerEarlier({ ...summary(), items: [{ ...summary().items[0], group_label: 'Year-Old Provider' }] })
+      expect(earlierSignal?.aborted).toBe(true)
+      answerEarlier(payload({ summary: { ...summary(), items: [{ ...summary().items[0], group_label: 'Year-Old Provider' }] } }))
     })
     expect(screen.queryByText('Year-Old Provider')).not.toBeInTheDocument()
     expect(screen.getAllByText('June Provider').length).toBeGreaterThan(0)
@@ -333,8 +331,9 @@ describe('UsagePage', () => {
     // One session on the page, four matched: their 1670 tokens average to 418
     // per session. The summary's larger total also counts usage seen only at
     // summary level, which no session in the list stands for.
-    vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), totals: { ...totals, total_tokens: 99_999 } })
-    vi.mocked(usageApi.sessions).mockResolvedValue({ ...sessions, total: 4 })
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({
+      summary: { ...summary(), totals: { ...totals, total_tokens: 99_999 } }, sessions: { ...sessions, total: 4 },
+    }))
     render(<UsagePage />)
 
     const row = (await screen.findByRole('cell', { name: 'Session' })).closest('tr')!
@@ -342,33 +341,66 @@ describe('UsagePage', () => {
   })
 
   it('pages through every matched group instead of stopping at the first page', async () => {
-    vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), total: 150, limit: 100, offset: 0 })
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({ summary: { ...summary(), total: 150 } }))
+    vi.mocked(usageApi.summary).mockImplementation(async params => ({ ...summary(), total: 150, limit: 100, offset: params?.offset ?? 0 }))
     render(<UsagePage />)
 
     expect(await screen.findByText('1–100 of 150')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
-    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 })))
+    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 }), expect.anything()))
+
+    expect(await screen.findByText('101–150 of 150')).toBeInTheDocument()
 
     // Back to the first page reads it again, rather than keeping page 2's rows.
     vi.mocked(usageApi.summary).mockClear()
     fireEvent.click(await screen.findByRole('button', { name: 'Previous page' }))
-    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 })))
+    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }), expect.anything()))
 
     // Refresh starts again from the first page.
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
-    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 })))
+    await waitFor(() => expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 }), expect.anything()))
     vi.mocked(usageApi.summary).mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Refresh usage' }))
-    await waitFor(() => expect(usageApi.summary).toHaveBeenCalledWith(expect.objectContaining({ offset: 0 })))
+    await waitFor(() => expect(usageApi.dashboard).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }), expect.anything()))
     expect(await screen.findByText('1–100 of 150')).toBeInTheDocument()
   })
 
+  it('returns to the last valid group page when the requested page becomes empty', async () => {
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({ summary: { ...summary(), total: 150 } }))
+    vi.mocked(usageApi.summary)
+      .mockResolvedValueOnce({ ...summary(), items: [], total: 50, limit: 100, offset: 100 })
+      .mockResolvedValueOnce({ ...summary(), total: 50, limit: 100, offset: 0 })
+    render(<UsagePage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    await waitFor(() => expect(usageApi.summary).toHaveBeenCalledTimes(2))
+    expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }), expect.anything())
+    expect(screen.queryByText('No grouped usage.')).not.toBeInTheDocument()
+  })
+
+  it('keeps the displayed group page on failure and retries that page', async () => {
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({ summary: { ...summary(), total: 250 } }))
+    vi.mocked(usageApi.summary)
+      .mockRejectedValueOnce(new Error('Page unavailable'))
+      .mockResolvedValueOnce({ ...summary(), total: 250, limit: 100, offset: 100 })
+    render(<UsagePage />)
+    expect(await screen.findByText('1–100 of 250')).toBeInTheDocument()
+    const next = screen.getByRole('button', { name: 'Next page' })
+    fireEvent.click(next)
+    await waitFor(() => expect(usageApi.summary).toHaveBeenCalledTimes(1))
+    expect(screen.getByText('1–100 of 250')).toBeInTheDocument()
+    fireEvent.click(next)
+    expect(await screen.findByText('101–200 of 250')).toBeInTheDocument()
+    expect(usageApi.summary).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 100 }), expect.anything())
+  })
+
   it('renders shared empty-state panels instead of empty tables when there is no usage', async () => {
-    vi.mocked(usageApi.summary).mockResolvedValue({ ...summary(), totals: { ...totals, event_count: 0, request_count: 0, total_tokens: 0 }, items: [] })
-    vi.mocked(usageApi.timeseries).mockResolvedValue({ ...timeseries, items: [] })
-    vi.mocked(usageApi.dimensions).mockResolvedValue({ ...dimensions, execution_channels: [] })
-    vi.mocked(usageApi.sessions).mockResolvedValue({ items: [], total: 0, totals: { ...totals, total_tokens: 0, event_count: 0, request_count: 0 } })
-    vi.mocked(usageApi.events).mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 })
+    vi.mocked(usageApi.dashboard).mockResolvedValue(payload({
+      summary: { ...summary(), totals: { ...totals, event_count: 0, request_count: 0, total_tokens: 0 }, items: [] },
+      timeseries: { ...timeseries, items: [] },
+      dimensions: { ...dimensions, execution_channels: [] },
+      sessions: { items: [], total: 0, totals: { ...totals, total_tokens: 0, event_count: 0, request_count: 0 } },
+      events: [],
+    }))
 
     render(<UsagePage />)
 
@@ -395,7 +427,7 @@ describe('UsagePage', () => {
   })
 
   it('reads in Chinese, with dates, numbers and costs in Chinese form', async () => {
-    await i18n.changeLanguage('zh-CN')
+    await act(async () => { await i18n.changeLanguage('zh-CN') })
     try {
       render(<UsagePage />)
 
@@ -413,7 +445,7 @@ describe('UsagePage', () => {
       expect(screen.getAllByText('OpenAI').length).toBeGreaterThan(0)
       expect(screen.getByRole('cell', { name: '每个会话' })).toBeInTheDocument()
     } finally {
-      await i18n.changeLanguage('en')
+      await act(async () => { await i18n.changeLanguage('en') })
     }
   })
 })

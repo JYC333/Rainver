@@ -1,7 +1,29 @@
+import { runTool } from "./support/runTool.js";
+import { PgRunToolIdentityRepository } from "../src/modules/runs/runToolIdentityRepository.js";
+import { withRunToolRequest } from "../src/modules/runs/runToolRequest.js";
+import { createPersonalAssistantSession, PersonalAssistantWebOnlyError, queuePersonalAssistantText } from "../src/modules/agents/personalAssistant.js";
+import { ConversationTurnInProgressError } from "../src/modules/sessions/conversationRuntimeSessionRepository.js";
+import { loadConversationContinuityThroughMessage } from "../src/modules/runtimeContext/conversationContinuity.js";
+import { readWechatPersonalReply } from "../src/modules/notifications/wechatPersonalReply.js";
+import { SystemActionDispatcher } from "../src/modules/systemActions/systemActionDispatcher.js";
 import { CrossSpaceRetrievalService, personalAggregatedRetrievalRegistry } from "../src/modules/crossSpaceRetrieval/service.js";
+import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
+import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
+import { normalizeActions, normalizeInputConfig, normalizeTriggerConfig, PgSourcePostProcessingRepository } from "../src/modules/sources/postProcessing/repository.js";
+import { SourcePostProcessingService } from "../src/modules/sources/postProcessing/service.js";
+import { reindexSourceItemAndEvidenceForRetrieval } from "../src/modules/sources/retrievalIndexing.js";
+import { parseSourceDependencies, sourceDependenciesHeld, type SourceDependencies } from "../src/modules/agents/personalSourceRelease.js";
+import { PERSONAL_CONTEXT_MARKED_SQL, personalHistoryWithheld, personalResumeStale } from "../src/modules/agents/personalModelSources.js";
+import { retainReaderBody } from "./support/readingMaterial.js";
 import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
-import { updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
+import { readSpaceRetrievalSettings, updateSpaceRetrievalSettings } from "../src/modules/retrieval/settings.js";
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
+import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
+import { writeProvenanceLinks } from "../src/modules/memory/memoryApplyProvenance.js";
+import { seedTestModelProvider } from "./support/providerTaskFixture.js";
+import { providerProxyLeases } from "../src/modules/providers/proxy/lease.js";
+import { authorizeCredentialSpend } from "../src/modules/policy/credentialSpend.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import { sessionsModule } from "../src/modules/sessions/index.js";
 import { notificationsModule } from "../src/modules/notifications/index.js";
@@ -12,7 +34,7 @@ import { RuntimeContextPolicyRepository } from "../src/modules/policy/runtimeCon
 import { ProjectKernelService } from "../src/modules/projects/kernelService.js";
 import { WorkContextService } from "../src/modules/runtimeContext/workContextService.js";
 import { createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
-import { currentRuntimeContextInputRef } from "../src/modules/runs/orchestrationService.js";
+import { currentRuntimeContextInputRef, RunOrchestrationService } from "../src/modules/runs/orchestrationService.js";
 import { persistRunContextTaint } from "../src/modules/runs/contextTaint.js";
 import { resolveRemoteRunBinding } from "../src/modules/runs/remoteProviderBinding.js";
 import { ILinkClient } from "../src/modules/notifications/ilink.js";
@@ -20,7 +42,7 @@ import { WechatConnector } from "../src/modules/notifications/wechatConnector.js
 import { WechatRoomBridge } from "../src/modules/notifications/wechatRoomBridge.js";
 import { WECHAT_LOOKUP_CONFIRMATION } from "../src/modules/notifications/wechatLookup.js";
 import { lockProjectAudienceForChange } from "../src/modules/projects/access.js";
-import { seedSpaceMember } from "./support/domainSeeds.js";
+import { seedAgentWithVersion, seedSpaceMember } from "./support/domainSeeds.js";
 import { waitForBlockedBy, waitForLockWaiter } from "./support/lockWait.js";
 import { LegacyStoredCollaborationSchema } from "./support/legacyCollaborationSchema.js";
 import type { FastifyInstance } from "fastify";
@@ -38,9 +60,11 @@ import type { ApplyProposal } from "../src/modules/memory/memoryApplyRepository.
 import { SYSTEM_ACTION_REGISTRY, SkillPackageSchema, agentMentionRoute, normalizeMentionText, renderMentionTokens, type AgentMentionToken } from "@rainver/protocol";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { PgConversationBackendRepository } from "../src/modules/sessions/conversationBackendRepository.js";
-import { SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
+import { MODEL_ROUTE_UNSETTLED, SUBSCRIPTION_QUOTA_EXHAUSTED } from "../src/modules/runs/retryPolicy.js";
+import { semanticFailureErrorJson, terminalStatusFromAdapter } from "../src/modules/runs/orchestrationResults.js";
+import { recordHostThreadOutcome } from "../src/modules/hosts/threadOutcome.js";
 import { PgRunSupervisor } from "../src/modules/runs/supervisor.js";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -56,13 +80,15 @@ import { registerProposalDecisionExecutor } from "../src/modules/proposals/propo
 import { registerProposalsProjectIntegration } from "../src/modules/proposals/projectIntegration.js";
 import { ProjectAttentionService } from "../src/modules/projects/attentionService.js";
 import type { SystemActionId } from "@rainver/protocol";
-import { POLICY_ACTION_REGISTRY } from "@rainver/protocol";
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, PERSONAL_ACCOUNT_READ_ACTION, PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES, POLICY_ACTION_REGISTRY, ROOM_MESSAGE_PROJECTION, ProjectConversationsResponseSchema, type RunAdapterResultEnvelope } from "@rainver/protocol";
+import { readPersonalAccountResults } from "../src/modules/agents/personalAccountRead.js";
 import { engineCheck } from "../src/modules/policy/decisionCore.js";
 import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.js";
 import { seedConversationMessages, seedRun } from "./support/domainSeeds.js";
 import { registerBuiltInAttentionAdapters } from "../src/modules/projects/attentionService.js";
 import { SpaceAssistantService } from "../src/modules/agents/spaceAssistantService.js";
 import { PgRunRepository, RunCreateValidationError, type RunRecord } from "../src/modules/runs/repository.js";
+import { outputRef } from "../src/modules/hosts/runOutputDelivery.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { runAssignedTask } from "../src/modules/runs/runAssignedTask.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
@@ -87,7 +113,7 @@ import { roomsModule } from "../src/modules/rooms/index.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { agentGroupsModule } from "../src/modules/agentGroups/index.js";
 import { providersModule } from "../src/modules/providers/index.js";
-import { withDbTransaction } from "../src/modules/routeUtils/common.js";
+import { withDbTransaction, withQueryableTransaction } from "../src/modules/routeUtils/common.js";
 import type { QuotaSource } from "../src/modules/rooms/subscriptionLogins.js";
 import { latestSummaryArtifactId, registerAgentHandoffExecutors, reusableModelHandoff } from "../src/modules/agentGroups/sessionHandoff.js";
 import { settleAutomaticHandoff } from "../src/modules/agentGroups/autoHandoff.js";
@@ -108,6 +134,8 @@ import { deliverRunLiveInput, liveInputDeliveryState, recordDeferredRunLiveInput
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
 import { ConversationInputResourceService } from "../src/modules/sessions/conversationInputResourceService.js";
 import { finalizeChatTurn } from "../src/modules/runs/chatTurnFinalizer.js";
+import { agentReadingDocument, agentReadingMetadata, saveSourceReadingDocument } from "../src/modules/sources/materialProcessing/documents.js";
+import { ReaderFilePreparation } from "../src/modules/reader/repository.js";
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
 import { recordUsageObservation } from "../src/modules/usage/service.js";
 import { ensureExecutionWorkspace, ensurePrimaryExecutionWorkspace } from "../src/modules/projectFolders/executionWorkspaces.js";
@@ -123,7 +151,8 @@ import type { ProviderCommandStore } from "../src/modules/providers/commands/sto
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { InquiryThreadService } from "../src/modules/inquiry/threadService.js";
-import { PROJECT_APPLICATIONS_TOOL_ALLOWANCE, ROOM_CONVERSATION_TOOL_ALLOWANCE } from "../src/modules/systemActions/scenarioToolAllowance.js";
+import { PROJECT_APPLICATIONS_TOOL_ALLOWANCE, ROOM_CONVERSATION_TOOL_ALLOWANCE, dispatchToolAllowance } from "../src/modules/systemActions/scenarioToolAllowance.js";
+import { buildRunToolGrants } from "../src/modules/systemActions/runToolGrants.js";
 import { effectiveRunTrigger } from "../src/modules/systemActions/effectiveRunTrigger.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { PgUsageRepository } from "../src/modules/usage/repository.js";
@@ -579,7 +608,7 @@ describe("WeChat Room bridge", () => {
     };
   }
 
-  async function setupBridge(selectRoom = true) {
+  async function setupBridge(selectRoom = true, bindAccount = true) {
     const owner = { spaceId: "space-1", userId: "user-1" };
     const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
     await new RuntimeContextPolicyRepository(db.pool).write(owner, "space", owner.spaceId, {
@@ -709,7 +738,7 @@ describe("WeChat Room bridge", () => {
       return (runIds as string[])[0]!;
     }
     const discussions = new RoomDiscussionService(config, db.pool);
-    await bind();
+    if (bindAccount) await bind();
     if (selectRoom) await db.pool.query(
       "UPDATE personal_notification_connectors SET room_session_id=$2,room_route_revision=$2 WHERE user_id=$1",
       [owner.userId, first.id],
@@ -742,6 +771,8 @@ describe("WeChat Room bridge", () => {
     await f.bridge.receive(f.owner.userId);
     await f.bridge.deliverPending();
     expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("这条通知暂时没有可在微信展示的摘要");
+    const inboxUrl = new URL(`/spaces/${f.owner.spaceId}/activity`, loadConfig({}).frontendUrl);
+    expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain(inboxUrl.href);
     expect((await db.pool.query("SELECT inbound_text_ref,personal_run_id FROM wechat_room_inputs WHERE vendor_message_id='41'")).rows)
       .toEqual([{ inbound_text_ref: null, personal_run_id: null }]);
     await db.pool.query("UPDATE project_notification_deliveries SET connector_generation=$1 WHERE user_id=$2",
@@ -960,8 +991,11 @@ describe("WeChat Room bridge", () => {
     expect(sent).toContain("wechatResult");
     expect(sent).not.toMatch(/AuroraProtocol|Launch review|CONFIDENTIAL|HISTORY BODY|MATERIAL SUMMARY|UNRELEASED/);
     expect((await db.pool.query("SELECT id FROM content_access_logs WHERE reason LIKE 'WeChat lookup%' OR reason='cross-space retrieval pointer resolution'")).rowCount).toBe(0);
-    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), [notificationsModule]);
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), [notificationsModule, agentsModule]);
     const get = (index: number) => app.inject({ method: "GET", url: `/api/v1/me/connectors/wechat/results/${rows[index].id}` });
+    const assistantRead = () => app.inject({
+      method: "POST", url: "/api/v1/me/assistant/reads", payload: { kind: "materials", query: marker },
+    });
     try {
       __setAuthIdentityForTests({ spaceId: f.owner.spaceId, userId: "wechat-other-user" });
       expect((await get(0)).statusCode).toBe(404);
@@ -973,7 +1007,13 @@ describe("WeChat Room bridge", () => {
       expect(material.body).toContain("CONFIDENTIAL LOOKUP BODY");
       expect(material.body).toContain("VISIBLE MATERIAL SUMMARY");
       expect(material.body).not.toContain("UNRELEASED FULL TEXT");
+      const inApp = await assistantRead();
+      expect(inApp.statusCode, inApp.body).toBe(200);
+      expect(inApp.json().items).toHaveLength(3);
+      expect(inApp.body).toContain("VISIBLE MATERIAL SUMMARY");
+      expect(inApp.body).not.toContain("UNRELEASED FULL TEXT");
       await db.pool.query("UPDATE content_access_grants SET revoked_at=now() WHERE id=$1", [grant]);
+      expect((await assistantRead()).json().items).toHaveLength(2);
       expect((await get(0)).json().items).toHaveLength(2);
       expect((await get(1)).body).toContain("DIRECT HISTORY BODY");
       expect((await get(1)).body).toContain("ROOM HISTORY BODY");
@@ -982,6 +1022,7 @@ describe("WeChat Room bridge", () => {
       expect((await get(1)).body).not.toContain("ROOM HISTORY BODY");
       await f.connector.disconnect(f.owner.userId);
       expect((await get(0)).statusCode).toBe(404);
+      expect((await assistantRead()).json().items).toHaveLength(1);
       await f.bind();
       expect((await get(1)).statusCode).toBe(404);
     } finally {
@@ -1006,7 +1047,7 @@ describe("WeChat Room bridge", () => {
       await projection.reindex(home, "knowledge_item", id);
     }
     await db.pool.query(`INSERT INTO provenance_links (id,space_id,target_type,target_id,source_type,source_id,created_at)
-      VALUES ($1,$2,'knowledge',$3,'knowledge',$4,now())`, [randomUUID(), home, retained, short]);
+      VALUES ($1,$2,'knowledge',$3,'external_source',$4,now())`, [randomUUID(), home, retained, short]);
     async function lookup(id: number, value: string) {
       await f.setUpdates(`lookup-${id}`, [inbound(id, value)]);
       await f.bridge.receiveDue();
@@ -1108,7 +1149,1717 @@ describe("WeChat Room bridge", () => {
     expect(await lookup(56, WECHAT_LOOKUP_CONFIRMATION)).toContain("确认已失效");
   });
 
-  it("keeps the WeChat personal Session when switching between native CLI and provider-backed OpenCode", async () => {
+  it("routes project questions through the personal account tool and rechecks browser access", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+      VALUES ('archived-personal-project',$1,$2,'Archived Project','archived',now(),now())`, [home, f.owner.userId]);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule]);
+    const base = "/api/v1/me/assistant";
+    const send = (text: string, requestId: string) => app.inject({
+      method: "POST", url: base + "/turns", payload: { text, request_id: requestId },
+    });
+    const projectRead = "personal.account.read";
+    // The team Space's own model switch is off: its rows stay on the person's card (ADR 0013, 2026-12-06).
+    await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const requestId = randomUUID();
+      const receipt = await send("列一下所有的项目", requestId);
+      expect(receipt.statusCode, receipt.body).toBe(202);
+      const id = receipt.json().run_id;
+      expect((await send("列一下所有的项目", requestId)).json()).toEqual({ run_id: id });
+      expect((await send("我有哪些项目？", requestId)).statusCode).toBe(409);
+      expect((await app.inject({ url: base })).json().messages).toEqual([
+        expect.not.objectContaining({ account_reads: expect.anything() }),
+      ]);
+      await dispatchQueuedRoomRuns([id], home);
+      const launchId = randomUUID();
+      expect(await new PgRunRepository(db.pool).bindAttemptLaunch({
+        space_id: home, run_id: id, launch_id: launchId,
+      })).toBe(true);
+      const identities = new PgRunToolIdentityRepository(db.pool);
+      const args = { kind: "projects", status: "all" };
+      const unboundToken = await identities.issue({ id, space_id: home }, 60_000);
+      expect((await runTool(config, id, unboundToken, projectRead, args)).json()).toMatchObject({ ok: false });
+      const token = await identities.issue({ id, space_id: home }, 60_000, null, launchId);
+      expect((await runTool(config, id, token)).json().tools).toContainEqual(expect.objectContaining({ name: projectRead }));
+      expect((await runTool(config, id, token, projectRead, { ...args, user_id: "user-2" })).json()).toMatchObject({ ok: false });
+      const output = await runTool(config, id, token, projectRead, args);
+      expect(output.statusCode, output.body).toBe(200);
+      // The Personal Space's own rows return to the model under its egress
+      // setting; the team Space's own switch is off, so its project is read and
+      // shown on the card only, and the model is not told of it.
+      expect(output.json()).toEqual({
+        ok: true, tool: projectRead, display_requested: true, delivered: true,
+        result: { kind: "projects", status: "all", items: [expect.objectContaining({ id: "archived-personal-project", name: "Archived Project", space_id: home })] },
+      });
+      expect(output.body).not.toContain("project-1");
+      expect((await runTool(config, id, token, projectRead, { ...args, status: "active" })).statusCode).toBe(200);
+      const page = await app.inject({ url: base });
+      expect(page.statusCode, page.body).toBe(200);
+      expect(page.json().messages).toMatchObject([{
+        role: "user", content: "列一下所有的项目", account_reads: [
+          { kind: "projects", status: "active", items: [expect.objectContaining({ id: "project-1", space_id: f.owner.spaceId, status: "active" })] },
+          { kind: "projects", status: "all", items: expect.arrayContaining([
+            expect.objectContaining({ id: "project-1" }),
+            expect.objectContaining({ id: "archived-personal-project", status: "archived" }),
+          ]) },
+        ],
+      }]);
+      await new OperationalAlertService(db.pool).emit({
+        kind: "gmail_monitor_matches", title: "Account test notice", message: "Unread fixture",
+        userId: f.owner.userId, projectId: "project-1", spaceId: f.owner.spaceId, dedupeKey: randomUUID(),
+      });
+      const delivered = [];
+      for (const input of [{ kind: "spaces" }, { kind: "tasks" }, { kind: "notifications" }, { kind: "settings" }]) {
+        delivered.push((await runTool(config, id, token, projectRead, input)).json());
+      }
+      expect(delivered).toEqual([
+        // The Team whose switch is off is not told of: its count and reason stay on the receipt for the card.
+        { ok: true, tool: projectRead, display_requested: true, delivered: true, result: { kind: "spaces", items: [{ id: home, name: "Personal" }] } },
+        // The tasks the model reads are its own summary of the Personal Space, which holds no active Project: the team
+        // Space's rows on the card are not told of.
+        { ok: true, tool: projectRead, display_requested: true, delivered: true, result: { kind: "tasks", items: [] } },
+        // So are the notifications: the team Space's alert on the card is not told of.
+        { ok: true, tool: projectRead, display_requested: true, delivered: true, result: { kind: "notifications", items: [] } },
+        { ok: true, tool: projectRead, display_requested: true, delivered: true, result: { kind: "settings", model: null, voice_shortcut: "default" } },
+      ]);
+      const all = (await app.inject({ url: base })).json().messages[0].account_reads;
+      // Each card also says what its model received, from the receipt: counts and reasons only.
+      // Each card has the server's display identity, its own.
+      expect(all).toEqual(expect.arrayContaining([
+        { kind: "spaces", items: expect.arrayContaining([expect.objectContaining({ id: f.owner.spaceId })]), card_id: expect.any(String),
+          model_delivery: { delivered: true, count: 1, withheld: 1, withheld_reason: "model_egress_disabled" } },
+        { kind: "tasks", items: expect.arrayContaining([expect.objectContaining({ title: expect.any(String), space_id: f.owner.spaceId })]), card_id: expect.any(String),
+          model_delivery: { delivered: true, count: 0, withheld: expect.any(Number), withheld_reason: "outside_personal_space" } },
+        { kind: "notifications", items: expect.arrayContaining([expect.objectContaining({ title: "Account test notice", space_id: f.owner.spaceId })]), card_id: expect.any(String),
+          model_delivery: { delivered: true, count: 0, withheld: expect.any(Number), withheld_reason: "outside_personal_space" } },
+        { kind: "settings", model: null, voice_shortcut: "default", card_id: expect.any(String), model_delivery: { delivered: true, count: 1, withheld: 0 } },
+      ]));
+      expect(new Set(all.map((card: { card_id: string }) => card.card_id)).size).toBe(all.length);
+      // Every row on the tasks card is the team Space's, and its receipt counts each as withheld.
+      const tasksCard = all.find((item: { kind: string }) => item.kind === "tasks");
+      expect(tasksCard.items.every((item: { space_id: string }) => item.space_id === f.owner.spaceId)).toBe(true);
+      expect(tasksCard.model_delivery.withheld).toBe(tasksCard.items.length);
+      // The dialog's quick reads and the tool's cards resolve through the same readers.
+      for (const payload of [{ kind: "tasks", query: "" }, { kind: "notifications" }]) {
+        const quick = await app.inject({ method: "POST", url: base + "/reads", payload });
+        // The tab's rows keep their shape: a tasks row's `space_id` is the card's alone.
+        expect(quick.json(), quick.body).toEqual({ items: all.find((item: { kind: string }) => item.kind === payload.kind).items
+          .map(({ title, space, text }: { title: string | null; space: string | null; text: string }) => ({ title, space, text })) });
+      }
+      // The Run keeps selectors only; names are resolved for the browser at read time.
+      const receipts = (await db.pool.query(
+        "SELECT metadata_json FROM run_events WHERE run_id=$1 AND metadata_json ? 'account_read' ORDER BY event_index", [id],
+      )).rows;
+      expect(receipts.map(row => row.metadata_json.account_read)).toEqual([
+        args, { ...args, status: "active" }, { kind: "spaces" }, { kind: "tasks" }, { kind: "notifications" }, { kind: "settings" },
+      ]);
+      expect(JSON.stringify(receipts)).not.toMatch(/Archived Project|Account test notice/);
+      expect(receipts.map(row => row.metadata_json.model_delivery)).toEqual([
+        { delivered: true, count: 1, withheld: 1, withheld_reason: "model_egress_disabled" },
+        { delivered: true, count: 0, withheld: 1, withheld_reason: "model_egress_disabled" },
+        { delivered: true, count: 1, withheld: 1, withheld_reason: "model_egress_disabled" },
+        // The tasks and notifications summaries: the team Space's rows on the card, untold.
+        { delivered: true, count: 0, withheld: 1, withheld_reason: "outside_personal_space" },
+        { delivered: true, count: 0, withheld: 1, withheld_reason: "outside_personal_space" }, { delivered: true, count: 1, withheld: 0 },
+      ]);
+      // Account content is now in this Session's model context: WeChat may not continue it.
+      await expect(queuePersonalAssistantText(db.pool, config, f.owner.userId, "继续", { wechat: true }))
+        .rejects.toBeInstanceOf(PersonalAssistantWebOnlyError);
+
+      // The model answers from the returned rows and asks a follow-up; the person answers on Web.
+      const running = (await new PgRunRepository(db.pool).getRun(home, id))!;
+      await db.pool.query(
+        `UPDATE runs SET status='succeeded', output_json=$2::jsonb, ended_at=now() WHERE id=$1`,
+        [id, JSON.stringify({ schema_version: "run_output.v1", status: "succeeded", summary: "Personal Space 有已归档的 Archived Project。", result: {
+          asked_user: { question: "要查看它的任务吗？", options: ["要", "不用"] },
+        }, output_manifest: [] })],
+      );
+      await settleThreadTurn(running.host_task_thread_id!, { lastRunId: id, vendorSessionId: "assistant-read-vendor", sessionReset: false, landed: true });
+      const runRepository = new PgRunRepository(db.pool);
+      await finalizeChatTurn(config, runRepository, (await runRepository.getRun(home, id))!, {
+        loadActionPreviews: async () => [], continuity: { async finalizeChatTurn() { return {} as never; } },
+      });
+      const answered = (await app.inject({ url: base })).json();
+      expect(answered.messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "assistant", content: expect.stringContaining("Archived Project"), awaiting_answer: true }),
+      ]));
+      const followUp = await send("要", randomUUID());
+      expect(followUp.statusCode, followUp.body).toBe(202);
+      expect((await runRepository.getRun(home, followUp.json().run_id))).toMatchObject({ session_id: running.session_id, project_id: null, visibility: "private" });
+      await db.pool.query("UPDATE space_memberships SET status='revoked' WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+      const reduced = await app.inject({ url: base });
+      expect(reduced.statusCode, reduced.body).toBe(200);
+      expect(reduced.json().messages[0].account_reads.filter((item: { kind: string }) => item.kind === "projects")).toMatchObject([
+        { status: "active", items: [] }, { status: "all", items: [expect.objectContaining({ id: "archived-personal-project" })] },
+      ]);
+      // The finished turn's launch can no longer read anything.
+      const ended = await runTool(config, id, token, projectRead, args);
+      expect(ended.json()).toEqual({ detail: "Run tool identity is no longer active" });
+      expect(f.sends).toEqual([]);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("keeps WeChat continuing a Session whose account summaries withheld Spaces and Projects untold, as for an empty one, and stops it once a withholding is told (real PostgreSQL, formal tool)", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule]);
+    const tool = "personal.account.read";
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const receipt = await app.inject({ method: "POST", url: "/api/v1/me/assistant/turns", payload: { text: "我有哪些项目？", request_id: randomUUID() } });
+      expect(receipt.statusCode, receipt.body).toBe(202);
+      const id = receipt.json().run_id;
+      await dispatchQueuedRoomRuns([id], home);
+      const launchId = randomUUID();
+      expect(await new PgRunRepository(db.pool).bindAttemptLaunch({ space_id: home, run_id: id, launch_id: launchId })).toBe(true);
+      const token = await new PgRunToolIdentityRepository(db.pool).issue({ id, space_id: home }, 60_000, null, launchId);
+      const read = async (args: Record<string, unknown>) => {
+        const response = await runTool(config, id, token, tool, args);
+        expect(response.statusCode, response.body).toBe(200);
+        return response.json();
+      };
+      const sessionId = (await db.pool.query<{ session_id: string }>("SELECT session_id FROM runs WHERE id=$1", [id])).rows[0]!.session_id;
+      const marked = async () => (await db.pool.query(`SELECT ${PERSONAL_CONTEXT_MARKED_SQL} AS marked FROM sessions WHERE id=$1`, [sessionId])).rows[0].marked;
+      const wechat = () => queuePersonalAssistantText(db.pool, config, f.owner.userId, "继续", { wechat: true });
+
+      // The Personal Space holds no Project and its model egress is closed; the Team, whose own switch is closed too,
+      // holds one.
+      await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: false });
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
+      // First with the Team's Project archived: no active Project exists anywhere.
+      await db.pool.query("UPDATE projects SET status='archived' WHERE id='project-1'");
+      const none = await read({ kind: "projects", status: "active" });
+      await db.pool.query("UPDATE projects SET status='active' WHERE id='project-1'");
+      const teamOnly = await read({ kind: "projects", status: "active" });
+      const spaces = await read({ kind: "spaces" });
+      // The model is given the same empty summary whether nothing exists or everything is withheld untold.
+      expect(none).toEqual({ ok: true, tool, display_requested: true, delivered: true, result: { kind: "projects", status: "active", items: [] } });
+      expect(teamOnly).toEqual(none);
+      expect(spaces).toEqual({ ok: true, tool, display_requested: true, delivered: true, result: { kind: "spaces", items: [] } });
+      // Only the receipts, for the person's card, count what was withheld.
+      expect((await db.pool.query("SELECT metadata_json->'model_delivery' AS d FROM run_events WHERE run_id=$1 AND metadata_json ? 'account_read' ORDER BY event_index", [id]))
+        .rows.map(row => row.d)).toEqual([
+        { delivered: true, count: 0, withheld: 0 },
+        { delivered: true, count: 0, withheld: 1, withheld_reason: "model_egress_disabled" },
+        { delivered: true, count: 0, withheld: 2, withheld_reason: "model_egress_disabled" },
+      ]);
+      // Nothing of either reached the model's context: the Session is unmarked and WeChat may continue it — its message
+      // passes the Web-only gate and waits only for this turn, still running, to finish.
+      expect(await marked()).toBe(false);
+      await expect(wechat()).rejects.toBeInstanceOf(ConversationTurnInProgressError);
+
+      // A withholding the model is told of (the notifications summary, its Personal Space's model egress closed) marks it:
+      // WeChat stops.
+      expect(await read({ kind: "notifications" })).toEqual({ ok: true, tool, display_requested: true, delivered: false, withheld_reason: "model_egress_disabled" });
+      expect(await marked()).toBe(true);
+      await expect(wechat()).rejects.toBeInstanceOf(PersonalAssistantWebOnlyError);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  /**
+   * The shared personal Session's WeChat side around a Web Reader body read, over a synthetic iLink transport (nothing
+   * leaves the test): a Personal Space Source item whose Reader body is a file, a WeChat message's turn whose reply the
+   * bridge sends (the ordinary send), and a Web turn of that same Session that reads the body — the file read once, the
+   * Session marked.
+   */
+  async function readerBodyBridge() {
+    const f = await setupBridge(false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: true });
+    // A Personal Space Source the person owns, released to external models, with one item whose Reader body is a file.
+    const connector = randomUUID(), provider = randomUUID(), mapping = randomUUID(), connection = randomUUID(), channel = randomUUID(), item = randomUUID();
+    await db.pool.query(`INSERT INTO source_connectors (id,connector_key,display_name,connector_type,ingestion_mode,status,capabilities_json,created_at,updated_at)
+      VALUES ($1,$2,'Feed','external_feed','pull','active','{}'::jsonb,now(),now())`, [connector, `feed_${connector}`]);
+    await db.pool.query(`INSERT INTO source_providers (id,provider_key,display_name,provider_kind,category,status,capabilities_json,created_at,updated_at)
+      VALUES ($1,$2,'Feed','generic','academic','active','{}'::jsonb,now(),now())`, [provider, `feed_${provider}`]);
+    await db.pool.query(`INSERT INTO source_provider_connectors (id,provider_id,connector_id,status,priority,capabilities_json,created_at,updated_at)
+      VALUES ($1,$2,$3,'active',0,'{}'::jsonb,now(),now())`, [mapping, provider, connector]);
+    await db.pool.query(`INSERT INTO source_connections (id,space_id,provider_connector_id,owner_user_id,name,status,capture_policy,trust_level,consent_json,policy_json,config_json,created_at,updated_at)
+      VALUES ($1,$2,$3,$4,'Synthetic bridge feed','active','reference_only','normal',$5::jsonb,$6::jsonb,'{}'::jsonb,now(),now())`,
+    [connection, home, mapping, f.owner.userId, JSON.stringify({ schema_version: 1, owner_user_id: f.owner.userId, allowed_reader_user_ids: [f.owner.userId],
+      allowed_agent_ids: [], allow_space_admins: false, allow_local_provider_egress: true, allow_external_model_egress: true }),
+    JSON.stringify({ schema_version: 1, source_egress_class: "external_provider_allowed" })]);
+    await db.pool.query(`INSERT INTO source_channels (id,space_id,source_connection_id,created_by_user_id,name,channel_type,status,fetch_frequency,created_at,updated_at)
+      VALUES ($1,$2,$3,$4,'Fixture channel','feed','active','daily',now(),now())`, [channel, home, connection, f.owner.userId]);
+    await db.pool.query(`INSERT INTO source_channel_user_subscriptions (id,space_id,source_channel_id,user_id,status,created_at,updated_at)
+      VALUES ($1,$2,$3,$4,'subscribed',now(),now())`, [randomUUID(), home, channel, f.owner.userId]);
+    await db.pool.query(`INSERT INTO source_items (id,space_id,owner_user_id,connection_id,visibility,item_type,title,excerpt,first_seen_at,last_seen_at,content_state,retention_policy,created_at,updated_at)
+      VALUES ($1,$2,$3,$4,'private','feed_entry','Bridge article','Bridge excerpt',now(),now(),'excerpt_saved','summary_only',now(),now())`, [item, home, f.owner.userId, connection]);
+    const content = { kind: "article" as const, format: "agent_summary" as const, syntax: "plain" as const,
+      text: "Synthetic bridge body.\n\nBridge paragraph kept on disk.", sources: ["https://example.test/bridge"] };
+    const body = await saveSourceReadingDocument(db.pool, { spaceId: home, itemId: item, document: agentReadingDocument(content, "https://example.test/bridge"),
+      agentProvided: true, metadata: agentReadingMetadata(content) });
+    const stored = (await db.pool.query<{ content: string }>("SELECT content FROM artifacts WHERE id=$1", [body.artifactId])).rows[0]!.content;
+    await mkdir(join(config.artifactStorageRoot, "reader"), { recursive: true });
+    const path = `reader/${randomUUID()}.json`;
+    await writeFile(join(config.artifactStorageRoot, path), stored);
+    await db.pool.query("UPDATE artifacts SET storage_path=$2, content=NULL WHERE id=$1", [body.artifactId, path]);
+
+    const runs = new PgRunRepository(db.pool);
+    // A turn settled as the runtime and the chat finalizer settle it: its reply recorded on the Session.
+    const finish = async (runId: string, text: string, vendor: string) => {
+      const run = (await runs.getRun(home, runId))!;
+      await db.pool.query(`UPDATE runs SET status='succeeded', output_json=$2::jsonb, ended_at=now() WHERE id=$1`,
+        [runId, JSON.stringify({ schema_version: "run_output.v1", status: "succeeded", summary: text, result: {}, output_manifest: [] })]);
+      await settleThreadTurn(run.host_task_thread_id!, { lastRunId: runId, vendorSessionId: vendor, sessionReset: false, landed: true });
+      await finalizeChatTurn(config, runs, (await runs.getRun(home, runId))!, {
+        loadActionPreviews: async () => [], continuity: { async finalizeChatTurn() { return {} as never; } },
+      });
+    };
+    const inputOf = async (message: string) => (await db.pool.query<{ id: string; personal_run_id: string | null; status: string }>(
+      "SELECT id, personal_run_id, status FROM wechat_room_inputs WHERE vendor_message_id=$1", [message])).rows[0]!;
+    // Sends after the binding's own activation message.
+    const bound = f.sends.length;
+    const sends = () => f.sends.slice(bound);
+    const texts = () => sends().map(send => (send.msg as { item_list: Array<{ text_item: { text: string } }> }).item_list.map(part => part.text_item.text).join(""));
+    const runsOf = async (session: string) => (await db.pool.query("SELECT count(*)::int AS n FROM runs WHERE session_id=$1", [session])).rows[0].n as number;
+    const marked = async (session: string) => (await db.pool.query(`SELECT ${PERSONAL_CONTEXT_MARKED_SQL} AS marked FROM sessions WHERE id=$1`, [session])).rows[0].marked as boolean;
+    const fileReads = vi.spyOn(ReaderFilePreparation.prototype, "read");
+    const app = buildModuleServer(config, [agentsModule]);
+
+    // A WeChat message, received through iLink and turned by the bridge into a personal turn of the Session, finished
+    // with `reply`: its receipt is linked to the turn and still pending, its reply not yet sent.
+    const wechatTurn = async (id: number, text: string, reply: string) => {
+      await f.setUpdates(`bridge-${id}`, [inbound(id, text)]);
+      await f.bridge.receiveDue();
+      await f.bridge.deliverPending();
+      const input = await inputOf(String(id));
+      expect(input).toMatchObject({ personal_run_id: expect.any(String), status: "pending" });
+      const session = (await runs.getRun(home, input.personal_run_id!))!.session_id!;
+      await dispatchQueuedRoomRuns([input.personal_run_id!], home);
+      await finish(input.personal_run_id!, reply, `bridge-vendor-${id}`);
+      return { input, session };
+    };
+    const due = (id: number) => db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id=$1", [String(id)]);
+    // A Web turn of that same Session reading the Source item's Reader body through the formal tool: the file is read once
+    // and its text given, and the Session is marked.
+    const webRead = async (session: string) => {
+      __setAuthIdentityForTests(f.owner);
+      const receipt = await app.inject({ method: "POST", url: "/api/v1/me/assistant/turns", payload: { text: "读一下那篇文章", request_id: randomUUID() } });
+      expect(receipt.statusCode, receipt.body).toBe(202);
+      const web = receipt.json().run_id as string;
+      expect((await runs.getRun(home, web))!.session_id).toBe(session);
+      await dispatchQueuedRoomRuns([web], home);
+      const launchId = randomUUID();
+      expect(await runs.bindAttemptLaunch({ space_id: home, run_id: web, launch_id: launchId })).toBe(true);
+      const token = await new PgRunToolIdentityRepository(db.pool).issue({ id: web, space_id: home }, 60_000, null, launchId);
+      fileReads.mockClear();
+      const read = await runTool(config, web, token, "personal.account.read",
+        { kind: "entry", read: "reader.documents.get", space_id: home, params: { documentType: "source_item", documentId: item }, query: {} });
+      expect(read.statusCode, read.body).toBe(200);
+      expect(read.json()).toMatchObject({ delivered: true, result: { result: { document_id: item } } });
+      expect(read.json().result.result.text).toContain("Bridge paragraph kept on disk.");
+      expect(fileReads.mock.calls.map(call => call[1])).toEqual([path]);
+      expect(await marked(session)).toBe(true);
+      await finish(web, "The article says: Bridge paragraph kept on disk.", `bridge-vendor-web-${web}`);
+      return web;
+    };
+    const close = async () => {
+      fileReads.mockRestore();
+      __setAuthIdentityForTests(null);
+      await app.close();
+    };
+    return { f, wechatTurn, due, webRead, inputOf, sends, texts, runsOf, marked, close };
+  }
+  const WEB_ONLY = "Rainver\n\n这段个人助理对话包含网页检索内容，请在 Rainver 网页继续对话。";
+  const BODY = /Bridge paragraph|Synthetic bridge body|Bridge article|Bridge excerpt/;
+
+  it("simulates the WeChat bridge end to end around a Web Reader body read of the shared personal Session, over a synthetic iLink transport (nothing leaves the test): a WeChat message's reply is sent (the ordinary send); a second WeChat message's turn, linked to its receipt by the bridge, finishes while its reply waits unsent; a Web turn of that same Session then reads a Personal Space Source item's Reader body kept in a file, marking the Session; driven again, the bridge's check before sending reads that pending receipt, refuses its reply and sends nothing; the next WeChat message starts no turn and is answered by the bridge's Web-only notice alone, word for word; no send ever carries the body (real PostgreSQL, formal tool)", async () => {
+    const t = await readerBodyBridge();
+    try {
+      // 1. The ordinary send: a WeChat message's turn, its reply sent once due.
+      const first = await t.wechatTurn(31, "早上好", "Good morning from the bridge.");
+      const session = first.session;
+      await t.due(31);
+      await t.f.bridge.deliverPending();
+      expect(t.texts()).toEqual([expect.stringMatching(/ · 微信个人对话\n\nGood morning from the bridge\.$/)]);
+      expect((await t.inputOf("31")).status).toBe("accepted");
+      expect(await t.marked(session)).toBe(false);
+
+      // 2. A second WeChat message's turn finishes; its receipt, linked to that turn, stays pending — the reply unsent.
+      const second = await t.wechatTurn(33, "那篇文章呢", "Second WeChat reply, still waiting.");
+      expect(second.session).toBe(session);
+      expect(t.sends().length).toBe(1);
+
+      // 3. A Web turn of that same Session reads the Reader body: the Session is marked.
+      await t.webRead(session);
+
+      // 4. The bridge, driven with that receipt due, reads it, refuses the reply before sending and sends nothing.
+      await t.due(33);
+      await t.f.bridge.receiveDue();
+      await t.f.bridge.deliverPending();
+      expect(await t.inputOf("33")).toMatchObject({ personal_run_id: second.input.personal_run_id, status: "skipped" });
+      expect(t.sends().length).toBe(1);
+      expect(t.texts().join("\n")).not.toContain("Second WeChat reply");
+
+      // 5. The next WeChat message: no turn is started, and the bridge's Web-only notice is its only send.
+      const runsBefore = await t.runsOf(session);
+      await t.f.setUpdates("bridge-second", [inbound(32, "继续说说")]);
+      await t.f.bridge.receiveDue();
+      await t.f.bridge.deliverPending();
+      expect(await t.inputOf("32")).toMatchObject({ personal_run_id: null, status: "accepted" });
+      expect(await t.runsOf(session)).toBe(runsBefore);
+      expect(t.texts()).toEqual([expect.stringMatching(/Good morning from the bridge\.$/), WEB_ONLY]);
+      // No send, before or after, carries the body or names the document.
+      expect(t.texts().join("\n")).not.toMatch(BODY);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it("refuses a WeChat personal reply at the bridge's preflight before its send when a Web Reader body read marks the shared personal Session after the bridge claimed it, over a synthetic iLink transport (nothing leaves the test): the reply was ready and claimed when planned, the Web turn's read lands before the part is sent, and the preflight's fresh read of the reply refuses it, so nothing is sent and the receipt is settled as failed, never replayed; the next WeChat message starts no turn and gets the Web-only notice alone (real PostgreSQL, formal tool)", async () => {
+    const t = await readerBodyBridge();
+    const deliver = WechatConnector.prototype.deliverRoomReply;
+    const planned: string[] = [];
+    // What the stand-in observed, asserted after the bridge returns: the bridge catches anything thrown inside its send
+    // and settles the receipt as failed, so a fixture failure there must not read as the preflight's refusal.
+    const observed: { before?: { marked: boolean; status: string }; webRead?: "done"; fixtureError?: unknown; preflight: string[] } = { preflight: [] };
+    const spy = vi.spyOn(WechatConnector.prototype, "deliverRoomReply");
+    try {
+      const { input, session } = await t.wechatTurn(41, "早上好", "Reply claimed before the Web read.");
+      // The bridge plans the reply ready and claims it; before its part is sent, the Web turn reads the body.
+      spy.mockImplementationOnce(async function (this: WechatConnector, ...args: Parameters<WechatConnector["deliverRoomReply"]>) {
+        planned.push(args[6]);
+        try {
+          observed.before = { marked: await t.marked(session), status: (await t.inputOf("41")).status };
+          await t.webRead(session);
+          observed.webRead = "done";
+        } catch (error) {
+          observed.fixtureError = error;
+          throw error;
+        }
+        // The bridge's own preflight, called by the real iLink client before the part: its outcome is recorded as is.
+        const preflight = args[8];
+        return deliver.apply(this, [...args.slice(0, 8), async () => {
+          try {
+            await preflight();
+            observed.preflight.push("passed");
+          } catch (error) {
+            observed.preflight.push(error instanceof Error ? error.message : String(error));
+            throw error;
+          }
+        }] as Parameters<WechatConnector["deliverRoomReply"]>);
+      });
+      await t.due(41);
+      await t.f.bridge.deliverPending();
+      expect(planned).toEqual([expect.stringMatching(/ · 微信个人对话\n\nReply claimed before the Web read\.$/)]);
+      // The fixture ran whole: the receipt was claimed and the Session unmarked before the Web read, which completed.
+      expect(observed.fixtureError).toBeUndefined();
+      expect(observed.before).toEqual({ marked: false, status: "attempted" });
+      expect(observed.webRead).toBe("done");
+      expect(await t.marked(session)).toBe(true);
+      // The real preflight ran once, before the only part, and refused because the personal reply's authority changed.
+      expect(observed.preflight).toEqual(["WeChat personal reply authority changed"]);
+      // The preflight refused it: nothing reached iLink, and the claimed receipt is failed, not pending again.
+      expect(t.sends()).toEqual([]);
+      expect(await t.inputOf("41")).toMatchObject({ personal_run_id: input.personal_run_id, status: "failed" });
+      await t.f.bridge.deliverPending();
+      expect(t.sends()).toEqual([]);
+
+      // The next WeChat message: no turn, the Web-only notice alone, word for word.
+      const runsBefore = await t.runsOf(session);
+      await t.f.setUpdates("bridge-preflight-next", [inbound(42, "继续说说")]);
+      await t.f.bridge.receiveDue();
+      await t.f.bridge.deliverPending();
+      expect(await t.inputOf("42")).toMatchObject({ personal_run_id: null, status: "accepted" });
+      expect(await t.runsOf(session)).toBe(runsBefore);
+      expect(t.texts()).toEqual([WEB_ONLY]);
+      expect(t.texts().join("\n")).not.toMatch(BODY);
+    } finally {
+      spy.mockRestore();
+      await t.close();
+    }
+  });
+
+  it("answers a two-turn Project review on Web: the runtime finds a Project by a partial name, answers, then reads the discussion it offered", async () => {
+    // Real: Web turn route, disclosure check, queue worker, dispatcher, Host
+    // launch, Run tool identity and gateway, shared reads, delivery, egress
+    // ledger, chat finalizer and conversation read. Stand-in: the Host daemon
+    // and its ACP agent (SyntheticAcpHost), which decides from its tool list
+    // and the catalog what to read, as a CLI agent would, and calls no model.
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const homeProject = randomUUID();
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+      VALUES ($1,$2,$3,'Kitchen plan','active',now(),now())`, [homeProject, home, f.owner.userId]);
+    await db.pool.query("UPDATE projects SET name='博士申请规划' WHERE id='project-1' AND space_id=$1", [f.owner.spaceId]);
+    await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: true });
+    await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: true });
+    const homeIdentity = { spaceId: home, userId: f.owner.userId };
+    await new RuntimeContextPolicyRepository(db.pool).write(homeIdentity, "space", home, {
+      base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Personal Space test policy",
+    });
+    await new PgTaskRepository(db.pool).createTask(homeIdentity, { project_id: homeProject, title: "Measure cabinets", status: "ready", visibility: "private" });
+    const homeQuestion = await new InquiryThreadService(db.pool).createThread(homeIdentity, homeProject, { kind: "question", statement: "Which countertop fits the budget?" });
+    const teamQuestion = await new InquiryThreadService(db.pool).createThread(f.owner, "project-1", { kind: "question", statement: "Which launch week works?" });
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule]);
+    const base = "/api/v1/me/assistant";
+    const tool = "personal.account.read";
+    // What the agent's own session remembers between turns, keyed by its vendor session.
+    const offered = new Map<string, { space_id: string; projectId: string; threadId: string; statement: string }>();
+    const reads: Array<{ run: string; args: Record<string, unknown>; body: Record<string, any> }> = [];
+    const memoryAttempts: Array<{ run: string; status: number; body: Record<string, any> }> = [];
+    const historyLookups: Array<{ run: string; query: string; hits: Array<Record<string, any>>; read: Array<Record<string, any>> }> = [];
+    // What each vendor session said in its first answer: a later turn of the same session may restate it without reading.
+    const said = new Map<string, string>();
+    const restated: string[] = [];
+    const host = new SyntheticAcpHost(sharedHostConnectionRegistry, "host-1", async (prompt) => {
+      const frame = host.launchFrames.get(prompt.runId) as Record<string, any>;
+      const call = async (args: Record<string, unknown>) => {
+        const response = await runTool(config, prompt.runId, frame.work_surface.run_tool_token, tool, args);
+        expect(response.statusCode, response.body).toBe(200);
+        reads.push({ run: prompt.runId, args, body: response.json() });
+        return response.json() as Record<string, any>;
+      };
+      const listed = (await runTool(config, prompt.runId, frame.work_surface.run_tool_token)).json().tools as Array<{ name: string }>;
+      if (!listed.some(item => item.name === tool)) return { text: "I cannot read your account here." };
+      const text = JSON.stringify(prompt.prompt);
+      const said_ = String(prompt.prompt.map(part => part.text ?? "").join(""));
+      const asksForPhd = prompt.prompt.some(part =>
+        /(?:^|## Current user input \[rainver:[^\]]+\]\n)梳理一下博士那个项目的情况(?:\n|$)/.test(typeof part.text === "string" ? part.text : ""));
+      if (asksForPhd) {
+        expect(said_.includes("before asking the person for its exact name"), said_.slice(-2300)).toBe(true);
+        expect(said_).toContain('{"kind":"projects","status":"active"}');
+        expect(said_).toContain("params.projectId");
+        expect(said_).not.toContain("Use `task.list` and `inquiry.list_threads` to read the Project");
+      }
+      // The person asks to hear the last answer again: the session restates it from what it holds, reading nothing.
+      if (said_.includes("再复述一遍") && said.has(prompt.sessionId)) {
+        restated.push(prompt.runId);
+        return { text: `复述：${said.get(prompt.sessionId)}` };
+      }
+      // Small talk: answered from the turn alone, reading nothing.
+      const chat = /闲聊#([^#]+)#/.exec(said_);
+      if (chat) return { text: `闲聊回复：${chat[1]}` };
+      // The person asks what was said before: search and read this conversation's history,
+      // and read any messages they name by id.
+      const searched = /搜索历史#([^#]+)#/.exec(said_);
+      if (searched) {
+        const named = /读取消息#([^#]+)#/.exec(said_)?.[1]?.split("|") ?? [];
+        for (const query of searched[1]!.split("|")) {
+          const found = await runTool(config, prompt.runId, frame.work_surface.run_tool_token, "conversation.search", { query, max_results: 20 });
+          expect(found.statusCode, found.body).toBe(200);
+          const ids = [...(found.json().hits as Array<{ kind: string; id: string }>).filter(hit => hit.kind === "message").map(hit => hit.id), ...named];
+          const read = ids.length
+            ? (await runTool(config, prompt.runId, frame.work_surface.run_tool_token, "conversation.read", { message_ids: ids })).json()
+            : { messages: [] };
+          historyLookups.push({ run: prompt.runId, query, hits: found.json().hits, read: read.messages });
+        }
+        return { text: "我查了之前的对话。" };
+      }
+      // The person names one Project and its Space in this turn: read its discussions.
+      const named = [...text.matchAll(/查看项目#([^#\s]+)#空间#([^#\s]+)#/g)].at(-1);
+      if (named) {
+        const got = await call({ kind: "entry", read: "inquiry.threads.list", space_id: named[2], params: { projectId: named[1] } });
+        if (!got.delivered) return { text: `那个项目的讨论我拿不到（${got.withheld_reason}）。` };
+        const threads = (Array.isArray(got.result.result) ? got.result.result : got.result.result.items ?? []) as Array<{ statement: string }>;
+        if (String(prompt.prompt.map(part => part.text ?? "").join("")).includes("并记住")) {
+          const remembered = await runTool(config, prompt.runId, frame.work_surface.run_tool_token, "memory.remember",
+            { content: `Team discussions: ${threads.map(thread => thread.statement).join("; ")}`, memory_type: "semantic", rationale: "The person asked." });
+          memoryAttempts.push({ run: prompt.runId, status: remembered.statusCode, body: remembered.json() });
+        }
+        return { text: `讨论：${threads.map(thread => thread.statement).join("；")}` };
+      }
+      const remembered = offered.get(prompt.sessionId);
+      if (remembered && text.includes("要")) {
+        const detail = await call({ kind: "entry", read: "inquiry.threads.get", space_id: remembered.space_id, params: { projectId: remembered.projectId, threadId: remembered.threadId } });
+        if (!detail.delivered) return { text: "That discussion is not available to me." };
+        const thread = detail.result.result;
+        return { text: `讨论「${thread.statement}」目前状态：${thread.lifecycle_status}。` };
+      }
+      // Discover the shared reads, then choose the ones that describe a Project.
+      const catalog = (await call({ kind: "catalog" })).result.items as Array<{ read: string; description: string }>;
+      const wanted = catalog.filter(item => /^One Project's (overview|Task board|Inquiry threads)/.test(item.description)).map(item => item.read);
+      const projects = (await call({ kind: "projects", status: "active" })).result.items as Array<{ id: string; name: string; space_id: string }>;
+      const lines: string[] = [];
+      let offer: { space_id: string; projectId: string; threadId: string; statement: string } | undefined;
+      for (const project of projects.filter(project => !asksForPhd || project.name.includes("博士"))) {
+        const parts = [project.name];
+        for (const read of wanted) {
+          const got = await call({ kind: "entry", read, space_id: project.space_id, params: { projectId: project.id } });
+          if (!got.delivered || "error" in got.result) continue;
+          const body = got.result.result;
+          if (read === "projects.board") parts.push(`看板 ${body.columns?.length ?? 0} 列`);
+          if (read === "projects.overview") parts.push(`概况：${body.project?.name ?? project.name}`);
+          if (read === "inquiry.threads.list") {
+            const threads = (Array.isArray(body) ? body : body.items ?? []) as Array<{ id: string; statement: string }>;
+            parts.push(`讨论：${threads.map(thread => thread.statement).join("；") || "无"}`);
+            if (!offer && threads[0]) offer = { space_id: project.space_id, projectId: project.id, threadId: threads[0].id, statement: threads[0].statement };
+          }
+        }
+        lines.push(parts.join(" · "));
+      }
+      if (offer) offered.set(prompt.sessionId, offer);
+      if (!said.has(prompt.sessionId)) said.set(prompt.sessionId, lines.join("\n"));
+      return { text: `${lines.join("\n")}${offer ? `\n要我展开「${offer.statement}」吗？` : ""}` };
+    }, [{ id: "model", category: "model", type: "select", currentValue: "opencode/big-pickle", options: [{ value: "opencode/big-pickle" }] }]).connect();
+    const handlers = new JobHandlerRegistry();
+    const { registerAgentRunHandler } = await import("../src/modules/runs/agentRunHandler.js");
+    registerAgentRunHandler(handlers, config);
+    const worker = new JobWorker(new PgJobQueueRepository(db.pool), handlers, "personal-two-turn", ["agent_run"], 0);
+    const execute = async (runId: string) => {
+      for (let job = 0; job < 8; job += 1) {
+        const state = (await db.pool.query("SELECT status FROM runs WHERE id=$1", [runId])).rows[0];
+        if (["succeeded", "failed", "cancelled", "orphaned"].includes(state.status)) break;
+        if (!await worker.processOne()) break;
+      }
+      return (await db.pool.query("SELECT status,session_id FROM runs WHERE id=$1", [runId])).rows[0];
+    };
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const disclosed = (await app.inject({ url: base })).json().model_sources;
+      expect(disclosed).toEqual([
+        expect.objectContaining({ space_id: home, kind: "personal" }),
+        expect.objectContaining({ space_id: f.owner.spaceId, kind: "team", notifies_members: false }),
+      ]);
+      const turn = (text: string) => app.inject({ method: "POST", url: base + "/turns", payload: {
+        text, request_id: randomUUID(), model_sources: disclosed.map(({ space_id, notifies_members }: { space_id: string; notifies_members: boolean }) => ({ space_id, notifies_members })),
+      } });
+      const first = await turn("梳理一下博士那个项目的情况");
+      expect(first.statusCode, first.body).toBe(202);
+      const firstRun = await execute(first.json().run_id);
+      expect(firstRun.status, (await db.pool.query("SELECT error_message FROM runs WHERE id=$1", [first.json().run_id])).rows[0]?.error_message).toBe("succeeded");
+      // The runtime chose the reads itself: catalog, Projects, then each Project's overview, board and discussions.
+      const firstReads = reads.filter(item => item.run === first.json().run_id).map(item => item.args.kind === "entry" ? item.args.read : item.args.kind);
+      expect(firstReads.slice(0, 2)).toEqual(["catalog", "projects"]);
+      expect(new Set(firstReads.slice(2))).toEqual(new Set(["projects.overview", "projects.board", "inquiry.threads.list"]));
+      const answered = (await app.inject({ url: base })).json();
+      const reply = answered.messages.find((message: { role: string }) => message.role === "assistant");
+      expect(reply?.content).toContain("博士申请规划");
+      expect(reply?.content).not.toContain("Kitchen plan");
+      expect(reply?.content).toContain("Which launch week works?");
+      expect(reply?.content).toMatch(/要我展开「.+」吗？/);
+      // The person's card shows what was read; the Team Space's release is in its ledger.
+      expect(answered.messages.find((message: { role: string }) => message.role === "user").account_reads.map((item: { kind: string; read?: string }) => item.read ?? item.kind))
+        .toEqual(expect.arrayContaining(["projects", "projects.overview", "projects.board", "inquiry.threads.list"]));
+      expect((await db.pool.query("SELECT source_space_id,target_run_id,notification_enabled FROM content_egress_records WHERE target_run_id=$1", [first.json().run_id])).rows)
+        .toEqual([{ source_space_id: f.owner.spaceId, target_run_id: first.json().run_id, notification_enabled: false }]);
+      expect((await db.pool.query("SELECT source_pointers_json FROM content_egress_records WHERE target_run_id=$1", [first.json().run_id])).rows[0].source_pointers_json)
+        .toEqual(expect.arrayContaining([{ resource_type: "project", id: "project-1" }, { resource_type: "space_object", id: String(teamQuestion.id) }]));
+
+      // The person answers the follow-up; the same Session's runtime reads the discussion it offered and answers.
+      const second = await turn("要");
+      expect(second.statusCode, second.body).toBe(202);
+      const secondRun = await execute(second.json().run_id);
+      expect(secondRun).toMatchObject({ status: "succeeded", session_id: firstRun.session_id });
+      const prompts = [...host.promptsFor(first.json().run_id), ...host.promptsFor(second.json().run_id)];
+      expect(prompts.map(item => item.sessionId)).toEqual([prompts[0]!.sessionId, prompts[0]!.sessionId]);
+      expect(prompts[1]!.prompt.map(part => part.text ?? "").join("\n")).toContain("before asking the person for its exact name");
+      // The second turn read exactly the discussion the first reply offered, and answered with its real state.
+      const offeredStatement = /要我展开「(.+)」吗？/.exec(reply!.content)![1]!;
+      const offeredThread = [homeQuestion, teamQuestion].find(thread => thread.statement === offeredStatement)!;
+      expect(offeredThread, offeredStatement).toBeDefined();
+      const secondReads = reads.filter(item => item.run === second.json().run_id);
+      expect(secondReads.map(item => item.args.read)).toEqual(["inquiry.threads.get"]);
+      expect(secondReads[0]!.args).toMatchObject({ params: { threadId: String(offeredThread.id) } });
+      expect(secondReads[0]!.body).toMatchObject({ delivered: true, result: { result: { id: String(offeredThread.id), statement: offeredStatement } } });
+      const status = (await db.pool.query<{ lifecycle_status: string }>(
+        "SELECT lifecycle_status FROM inquiry_threads WHERE object_id=$1", [String(offeredThread.id)],
+      )).rows[0]!.lifecycle_status;
+      expect(status).toMatch(/^[a-z_]+$/);
+      expect(secondReads[0]!.body.result.result.lifecycle_status).toBe(status);
+      const after = (await app.inject({ url: base })).json();
+      const last = after.messages.at(-1);
+      expect(last).toMatchObject({ role: "assistant", content: `讨论「${offeredStatement}」目前状态：${status}。` });
+      expect(last.content).not.toContain("undefined");
+
+      // The person asks to hear the first answer again: the same vendor session
+      // restates the Team's rows it holds and reads nothing. The Run is still
+      // attributed the retained sources, so its reply is rechecked like the
+      // replies that read them.
+      const restate = await turn("再复述一遍");
+      expect(restate.statusCode, restate.body).toBe(202);
+      expect(await execute(restate.json().run_id)).toMatchObject({ status: "succeeded", session_id: firstRun.session_id });
+      expect(restated).toEqual([restate.json().run_id]);
+      expect(host.promptsFor(restate.json().run_id).map(item => item.sessionId)).toEqual([prompts[0]!.sessionId]);
+      expect(reads.filter(item => item.run === restate.json().run_id)).toEqual([]);
+      const restatedReply = (await db.pool.query<{ id: string; content: string }>(
+        "SELECT id,content FROM messages WHERE run_id=$1 AND role='assistant'", [restate.json().run_id])).rows[0]!;
+      expect(restatedReply.content).toContain("Which launch week works?");
+      expect((await db.pool.query<{ runs: Record<string, string[]> }>(
+        "SELECT metadata_json->'personal_model_context_runs' AS runs FROM sessions WHERE id=$1", [firstRun.session_id],
+      )).rows[0]!.runs[restate.json().run_id]).toEqual([home, f.owner.spaceId].sort());
+
+      // The Team stops model egress. The vendor session that holds its rows is
+      // not resumed: the next turn starts a fresh one from the Session's history.
+      const vendorSession = prompts[0]!.sessionId;
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
+      const narrowed = (await app.inject({ url: base })).json().model_sources;
+      expect(narrowed.map((source: { kind: string }) => source.kind)).toEqual(["personal"]);
+      // A turn sent by an older client naming the old sources is not refused: what the composer showed is ignored, and
+      // each read is judged live (ADR 0013, 2026-12-06).
+      const askTeam = `查看项目#project-1#空间#${f.owner.spaceId}# 的讨论`;
+      const third = await app.inject({ method: "POST", url: base + "/turns", payload: {
+        text: `再看看，${askTeam}`, request_id: randomUUID(), model_sources: disclosed.map(({ space_id, notifies_members }: { space_id: string; notifies_members: boolean }) => ({ space_id, notifies_members })),
+      } });
+      expect(third.statusCode, "a turn sent against the old disclosure is accepted").toBe(202);
+      const retired = (await db.pool.query<{ retired: string[]; current: string | null }>(
+        "SELECT retired_vendor_session_ids AS retired, vendor_session_id AS current FROM host_threads WHERE session_id=$1", [firstRun.session_id],
+      )).rows[0]!;
+      expect(retired.retired).toContain(vendorSession);
+      expect(retired.current).toBeNull();
+      expect(await execute(third.json().run_id)).toMatchObject({ status: "succeeded", session_id: firstRun.session_id });
+      expect(host.promptsFor(third.json().run_id).map(item => item.sessionId)).not.toContain(vendorSession);
+      // The fresh ACP session is given no transcript, so none of the Team's rows.
+      expect(JSON.stringify(host.promptsFor(third.json().run_id).map(item => item.prompt))).not.toContain("Which launch week works?");
+      // The runtime asked for the Team Project by name; with the Team's switch off its rows stayed on the card.
+      const teamReads = reads.filter(item => item.run === third.json().run_id && item.args.space_id === f.owner.spaceId);
+      expect(teamReads.length).toBeGreaterThan(0);
+      expect(teamReads.map(item => item.body)).toEqual(teamReads.map(() => expect.objectContaining({ delivered: false, withheld_reason: "model_egress_disabled" })));
+
+      // Revoked after the turn is queued and before it launches: the vendor
+      // session holding the Team's rows is not resumed, and nothing is sent.
+      const send = (text: string, sources: Array<{ space_id: string; notifies_members: boolean }>) => app.inject({ method: "POST", url: base + "/turns", payload: {
+        text, request_id: randomUUID(), model_sources: sources.map(({ space_id, notifies_members }) => ({ space_id, notifies_members })),
+      } });
+      const threadState = async () => (await db.pool.query<{ retired: string[]; current: string | null }>(
+        "SELECT retired_vendor_session_ids AS retired, vendor_session_id AS current FROM host_threads WHERE session_id=$1", [firstRun.session_id],
+      )).rows[0]!;
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: true });
+      const fourth = await send(`${askTeam}，并记住`, disclosed);
+      expect(fourth.statusCode, fourth.body).toBe(202);
+      // A refused tool call leaves the answered turn degraded, not failed.
+      expect(await execute(fourth.json().run_id)).toMatchObject({ status: "degraded" });
+      // The Team's rows are in this conversation's model context: nothing is copied into the person's Memory.
+      expect(memoryAttempts).toEqual([{ run: fourth.json().run_id, status: expect.any(Number), body: expect.anything() }]);
+      expect(JSON.stringify(memoryAttempts[0]!.body)).toContain("holds content from a Team Space");
+      expect((await db.pool.query("SELECT count(*)::int AS n FROM memory_entries WHERE content ILIKE '%Which launch week%'")).rows[0].n).toBe(0);
+      expect(reads.filter(item => item.run === fourth.json().run_id).map(item => item.body)).toEqual([
+        expect.objectContaining({ delivered: true, result: expect.objectContaining({ space_id: f.owner.spaceId }) }),
+      ]);
+      const fourthSession = host.promptsFor(fourth.json().run_id)[0]!.sessionId;
+      expect((await threadState()).current).toBe(fourthSession);
+      const fifth = await send("再说说", disclosed);
+      expect(fifth.statusCode, fifth.body).toBe(202);
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
+      expect(await execute(fifth.json().run_id)).toMatchObject({ status: "failed" });
+      expect((await db.pool.query("SELECT error_code FROM run_attempts WHERE run_id=$1 ORDER BY attempt_number DESC LIMIT 1", [fifth.json().run_id])).rows[0].error_code).toBe("model_sources_changed");
+      expect(host.promptsFor(fifth.json().run_id)).toEqual([]);
+      expect(await threadState()).toMatchObject({ current: null, retired: expect.arrayContaining([fourthSession]) });
+      const sixth = await send("还有吗", narrowed);
+      expect(sixth.statusCode, sixth.body).toBe(202);
+      expect(await execute(sixth.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(host.promptsFor(sixth.json().run_id).map(item => item.sessionId)).not.toContain(fourthSession);
+      expect(JSON.stringify(host.promptsFor(sixth.json().run_id).map(item => item.prompt))).not.toContain("Which launch week works?");
+      // Nor can the runtime fetch them back through the conversation's history
+      // tools, including the reply that only restated them, read by its id.
+      const lookup = await send(`搜索历史#Which launch week|拿不到|查看项目# 读取消息#${restatedReply.id}#`, narrowed);
+      expect(await execute(lookup.json().run_id)).toMatchObject({ status: "succeeded" });
+      const looked = historyLookups.filter(item => item.run === lookup.json().run_id);
+      expect(looked.map(item => item.query)).toEqual(["Which launch week", "拿不到", "查看项目"]);
+      // The tools really ran in this Run, through its gateway.
+      expect((await db.pool.query<{ action: string }>(
+        `SELECT metadata_json->>'action_id' AS action FROM run_events WHERE run_id=$1 AND event_type='action_completed' AND status='succeeded'
+          AND metadata_json->>'action_id' LIKE 'conversation.%' ORDER BY event_index`, [lookup.json().run_id],
+      )).rows.map(row => row.action)).toEqual(["conversation.search", "conversation.read", "conversation.search", "conversation.read", "conversation.search", "conversation.read"]);
+      // Only the person's own message naming the query matches; no reply or tool activity carrying the Team's rows.
+      expect(looked[0]!.hits.map(hit => hit.role)).toEqual(["user"]);
+      expect(looked[0]!.read.filter(message => message.id !== restatedReply.id).map(message => message.role)).toEqual(["user"]);
+      // The restating reply, asked for by id, reads as the placeholder.
+      expect(looked[0]!.read.find(message => message.id === restatedReply.id)).toMatchObject({ role: "assistant", content: expect.stringContaining("An earlier reply is left out here") });
+      // The rest of the history stays: a reply written without Team rows, and the person's own messages.
+      expect(looked[1]!.hits.filter(hit => hit.role === "assistant").length).toBeGreaterThan(0);
+      expect(looked[1]!.read.map(message => message.content).join("\n")).toContain("拿不到");
+      expect(looked[2]!.hits.filter(hit => hit.role === "user").length).toBeGreaterThan(0);
+      expect(JSON.stringify(looked)).not.toContain("Which launch week works?");
+      // Before the Team's egress was turned off the same search found its replies, so the filter is what withholds them.
+      expect((await db.pool.query("SELECT count(*)::int AS n FROM messages WHERE session_id=$1 AND role='assistant' AND content LIKE '%Which launch week works?%'", [firstRun.session_id])).rows[0].n).toBeGreaterThan(0);
+      // Where a transcript is replayed (bounded provider work), the replies
+      // written from the Team's rows are left out for this turn; the person
+      // still sees them, and the reply from Personal rows alone stays.
+      const userMessage = async (runId: string) => (await db.pool.query<{ id: string }>(
+        "SELECT id FROM messages WHERE run_id=$1 AND role='user'", [runId])).rows[0]!.id;
+      const replyOf = async (runId: string) => (await db.pool.query<{ id: string; content: string }>(
+        "SELECT id,content FROM messages WHERE run_id=$1 AND role='assistant'", [runId])).rows[0]!;
+      const replayed = await loadConversationContinuityThroughMessage(db.pool, {
+        spaceId: home, sessionId: firstRun.session_id, workContextScopeId: randomUUID(), currentMessageId: await userMessage(sixth.json().run_id),
+      });
+      const replayedById = new Map(replayed.messages.map(message => [message.id, message]));
+      for (const run of [first.json().run_id, restate.json().run_id, fourth.json().run_id]) {
+        const reply = await replyOf(run);
+        expect(reply.content).toContain("Which launch week works?");
+        expect(replayedById.get(reply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here"), metadata_json: { personal_history_withheld: true } });
+      }
+      const homeOnly = await replyOf(third.json().run_id);
+      expect(replayedById.get(homeOnly.id)?.content).toBe(homeOnly.content);
+      expect(JSON.stringify(replayed.messages)).not.toContain("Which launch week works?");
+
+      // A Session that received rows before their sources were recorded:
+      // its vendor session is retired when the next turn is queued, or, when
+      // it becomes such after queueing, refused at launch; its earlier replies
+      // are not replayed.
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: true });
+      const seventh = await send(askTeam, disclosed);
+      expect(await execute(seventh.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(reads.filter(item => item.run === seventh.json().run_id).map(item => item.body.delivered)).toEqual([true]);
+      const seventhSession = host.promptsFor(seventh.json().run_id)[0]!.sessionId;
+      // A Session from before Runs were recorded keeps its retained list but no
+      // per-Run record: no reply can be said to be free of a Space, so none is
+      // given back as history, even one written without account rows. Checked
+      // both as read (a launch that writes nothing) and once the launch's own
+      // write has marked the Session.
+      const thirdReply = await replyOf(third.json().run_id);
+      expect(thirdReply.content).toContain("拿不到");
+      // Every Run's entry as recorded now, the restating Run's included (kept for the upgrade states below).
+      const recordedRuns = (await db.pool.query<{ runs: Record<string, string[]> }>(
+        "SELECT metadata_json->'personal_model_context_runs' AS runs FROM sessions WHERE id=$1", [firstRun.session_id])).rows[0]!.runs;
+      expect(recordedRuns[restate.json().run_id]).toEqual([home, f.owner.spaceId].sort());
+      for (const received of [[], [f.owner.spaceId]]) {
+        await db.pool.query(`UPDATE sessions SET metadata_json=metadata_json - 'personal_model_context_runs' - 'personal_model_context_unattributed_until' - 'personal_model_context_legacy' - 'personal_model_context_verified_runs'
+          - 'personal_model_context_version' || jsonb_build_object('personal_model_context_sources',$2::jsonb) WHERE id=$1`, [firstRun.session_id, JSON.stringify(received)]);
+        const preUpgrade = await send(`搜索历史#拿不到# 读取消息#${thirdReply.id}#`, disclosed);
+        expect(await execute(preUpgrade.json().run_id)).toMatchObject({ status: "succeeded" });
+        const preUpgradeLooked = historyLookups.filter(item => item.run === preUpgrade.json().run_id);
+        expect(preUpgradeLooked.map(item => item.query)).toEqual(["拿不到"]);
+        expect(preUpgradeLooked[0]!.hits.filter(hit => hit.role !== "user"), JSON.stringify(received)).toEqual([]);
+        expect(preUpgradeLooked[0]!.read.find(message => message.id === thirdReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+        const marked = (await db.pool.query<{ m: Record<string, unknown> }>("SELECT metadata_json AS m FROM sessions WHERE id=$1", [firstRun.session_id])).rows[0]!.m;
+        // The launch's bind marks the replies so far before it can reply; a resumed launch is attributed the retained list.
+        expect(marked).toMatchObject({ personal_model_context_version: 3, personal_model_context_legacy: true });
+        if (received.length) expect(marked).toMatchObject({ personal_model_context_runs: { [preUpgrade.json().run_id]: received } });
+        else expect(marked.personal_model_context_runs).toEqual({});
+      }
+      const legacy = () => db.pool.query(
+        `UPDATE sessions SET metadata_json=metadata_json - 'personal_model_context_sources' - 'personal_model_context_runs'
+           - 'personal_model_context_unattributed_until' - 'personal_model_context_legacy' - 'personal_model_context_verified_runs' - 'personal_model_context_version'
+          WHERE id=$1 AND metadata_json->'personal_web_retrieval'='true'::jsonb`, [firstRun.session_id],
+      );
+      expect((await legacy()).rowCount).toBe(1);
+      const eighth = await send("我们聊到哪了", disclosed);
+      expect(eighth.statusCode, eighth.body).toBe(202);
+      expect(await threadState()).toMatchObject({ current: null, retired: expect.arrayContaining([seventhSession]) });
+      expect(await execute(eighth.json().run_id)).toMatchObject({ status: "succeeded" });
+      const eighthPrompt = JSON.stringify(host.promptsFor(eighth.json().run_id).map(item => item.prompt));
+      expect(host.promptsFor(eighth.json().run_id)[0]!.sessionId).not.toBe(seventhSession);
+      expect(eighthPrompt).not.toContain("Which launch week works?");
+      expect(eighthPrompt).not.toContain("Which countertop fits the budget?");
+      const eighthSession = host.promptsFor(eighth.json().run_id)[0]!.sessionId;
+      const ninth = await send("继续", disclosed);
+      expect(ninth.statusCode, ninth.body).toBe(202);
+      expect((await legacy()).rowCount).toBe(1);
+      expect(await execute(ninth.json().run_id)).toMatchObject({ status: "failed" });
+      expect((await db.pool.query("SELECT error_code FROM run_attempts WHERE run_id=$1 ORDER BY attempt_number DESC LIMIT 1", [ninth.json().run_id])).rows[0].error_code).toBe("model_sources_changed");
+      expect(host.promptsFor(ninth.json().run_id)).toEqual([]);
+      expect(await threadState()).toMatchObject({ current: null, retired: expect.arrayContaining([eighthSession]) });
+
+      // A Session recorded with per-Run entries, but before a launch was
+      // attributed the retained list it continued: the Run that only restated
+      // the Team's rows has no entry, as the earlier code left it. Its retained
+      // list kept, or cleared when its vendor session was retired. The reply
+      // passes no per-Run check, so nothing written before the first launch of
+      // the current version is given back — by search, by id or in a replayed
+      // transcript — even with the Team's egress on.
+      const restateRun = restate.json().run_id;
+      const { [restateRun]: _unrecorded, ...olderRuns } = recordedRuns;
+      const upgradeQuery = `搜索历史#Which launch week|拿不到# 读取消息#${restatedReply.id}|${thirdReply.id}#`;
+      // Written before the upgrade by an application whose clock ran ahead of the database's: its stored times are
+      // later than any mark the database could set. History is judged by the Runs verified at their bind, never by
+      // comparing those clocks, so these replies still stay out.
+      for (const run of [restateRun, third.json().run_id]) {
+        await db.pool.query("UPDATE messages SET created_at=now()+interval '1 hour' WHERE run_id=$1 AND role<>'user'", [run]);
+        await db.pool.query("UPDATE host_thread_events SET created_at=now()+interval '1 hour' WHERE run_id=$1", [run]);
+      }
+      const lookups: string[] = [];
+      for (const received of [[f.owner.spaceId], []]) {
+        await db.pool.query(`UPDATE sessions SET metadata_json=metadata_json - 'personal_model_context_version' - 'personal_model_context_unattributed_until' - 'personal_model_context_legacy' - 'personal_model_context_verified_runs'
+            - 'personal_model_context_unattributed' || jsonb_build_object('personal_model_context_sources',$2::jsonb,'personal_model_context_runs',$3::jsonb)
+          WHERE id=$1`, [firstRun.session_id, JSON.stringify(received), JSON.stringify(olderRuns)]);
+        const replayedBefore = await loadConversationContinuityThroughMessage(db.pool, {
+          spaceId: home, sessionId: firstRun.session_id, workContextScopeId: randomUUID(), currentMessageId: await userMessage(ninth.json().run_id),
+        });
+        const before = new Map(replayedBefore.messages.map(message => [message.id, message]));
+        for (const reply of [restatedReply, thirdReply]) {
+          expect(before.get(reply.id), JSON.stringify(received)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+        }
+        expect(JSON.stringify(replayedBefore.messages)).not.toContain("Which launch week works?");
+        const upgraded = await send(upgradeQuery, disclosed);
+        expect(upgraded.statusCode, upgraded.body).toBe(202);
+        expect(await execute(upgraded.json().run_id)).toMatchObject({ status: "succeeded" });
+        lookups.push(upgraded.json().run_id);
+        const found = historyLookups.filter(item => item.run === upgraded.json().run_id);
+        expect(found.map(item => item.query)).toEqual(["Which launch week", "拿不到"]);
+        for (const item of found) {
+          expect(item.hits.filter(hit => hit.role !== "user"), JSON.stringify(received)).toEqual([]);
+          expect(item.read.find(message => message.id === restatedReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+          expect(item.read.find(message => message.id === thirdReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+        }
+        expect(JSON.stringify(found)).not.toContain("Which launch week works?");
+        // The tools really ran, in this Run, through its gateway.
+        expect((await db.pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM run_events WHERE run_id=$1 AND event_type='action_completed' AND status='succeeded'
+            AND metadata_json->>'action_id' IN ('conversation.search','conversation.read')`, [upgraded.json().run_id])).rows[0]!.n).toBe(4);
+        expect((await db.pool.query<{ m: Record<string, unknown> }>("SELECT metadata_json AS m FROM sessions WHERE id=$1", [firstRun.session_id])).rows[0]!.m)
+          .toMatchObject({ personal_model_context_version: 3, personal_model_context_legacy: true });
+        // A session retired with its list cleared: the next turn starts a fresh one.
+        if (received.length) await db.pool.query("UPDATE host_threads SET vendor_session_id=NULL WHERE session_id=$1", [firstRun.session_id]);
+      }
+      // Ordinary chat written after the mark, in a session that holds no account
+      // rows, continues that session and is given back as history; the
+      // restating reply still is not.
+      const chatA = await send("闲聊#天气不错#", disclosed);
+      expect(await execute(chatA.json().run_id)).toMatchObject({ status: "succeeded" });
+      const chatB = await send("闲聊#再聊一句#", disclosed);
+      expect(await execute(chatB.json().run_id)).toMatchObject({ status: "succeeded" });
+      const lastLookupSession = host.promptsFor(lookups.at(-1)!)[0]!.sessionId;
+      expect([...host.promptsFor(chatA.json().run_id), ...host.promptsFor(chatB.json().run_id)].map(item => item.sessionId))
+        .toEqual([lastLookupSession, lastLookupSession]);
+      const cleanRuns = (await db.pool.query<{ runs: Record<string, string[]> }>(
+        "SELECT metadata_json->'personal_model_context_runs' AS runs FROM sessions WHERE id=$1", [firstRun.session_id])).rows[0]!.runs;
+      expect(cleanRuns).not.toHaveProperty(chatA.json().run_id);
+      expect(cleanRuns).not.toHaveProperty(chatB.json().run_id);
+      const chatReply = await replyOf(chatA.json().run_id);
+      const recall = await send(`搜索历史#闲聊回复# 读取消息#${restatedReply.id}#`, disclosed);
+      expect(await execute(recall.json().run_id)).toMatchObject({ status: "succeeded" });
+      expect(host.promptsFor(recall.json().run_id)[0]!.sessionId).toBe(lastLookupSession);
+      const recalled = historyLookups.filter(item => item.run === recall.json().run_id);
+      expect(recalled[0]!.hits.filter(hit => hit.role === "assistant").map(hit => hit.id)).toEqual(expect.arrayContaining([chatReply.id]));
+      expect(recalled[0]!.read.find(message => message.id === chatReply.id)).toMatchObject({ content: "闲聊回复：天气不错" });
+      expect(recalled[0]!.read.find(message => message.id === restatedReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+      const replayedAfter = new Map((await loadConversationContinuityThroughMessage(db.pool, {
+        spaceId: home, sessionId: firstRun.session_id, workContextScopeId: randomUUID(), currentMessageId: await userMessage(recall.json().run_id),
+      })).messages.map(message => [message.id, message]));
+      expect(replayedAfter.get(chatReply.id)?.content).toBe("闲聊回复：天气不错");
+      expect(replayedAfter.get(restatedReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+
+      // A Supervisor retry keeps the Run's id. A Run whose first launch, before
+      // the current version, wrote text from the Team's rows with no entry of
+      // its own failed before its reply was saved; its retry launches under the
+      // version, into a fresh session, and answers without them. Only what the
+      // retry's launch wrote is history: the first launch's text stays out of
+      // search, and a reply that names no launch stays out of reads by id and
+      // of a replayed transcript — even with the Team's egress back on.
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: true });
+      const retried = await send(askTeam, disclosed);
+      expect(retried.statusCode, retried.body).toBe(202);
+      const retriedId = retried.json().run_id as string;
+      expect(await execute(retriedId)).toMatchObject({ status: "succeeded" });
+      const firstLaunch = (await db.pool.query<{ launch_id: string }>("SELECT launch_id FROM run_attempts WHERE run_id=$1", [retriedId])).rows[0]!.launch_id;
+      expect((await db.pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM host_thread_events WHERE run_id=$1 AND launch_id=$2 AND event_type='assistant_text' AND text LIKE '%Which launch week works?%'",
+        [retriedId, firstLaunch])).rows[0]!.n).toBeGreaterThan(0);
+      // As the earlier code left it: the attempt failed before finalization, the Run has no entry, the Session predates the version.
+      await db.pool.query(`UPDATE sessions SET head_message_id=(SELECT parent_message_id FROM messages WHERE run_id=$2 AND role='assistant')
+        WHERE id=$1`, [firstRun.session_id, retriedId]);
+      await db.pool.query("DELETE FROM messages WHERE run_id=$1 AND role='assistant'", [retriedId]);
+      await db.pool.query("DELETE FROM run_events WHERE run_id=$1 AND event_type='chat_completed'", [retriedId]);
+      await db.pool.query("UPDATE run_attempts SET status='failed', ended_at=now() WHERE run_id=$1", [retriedId]);
+      await db.pool.query("UPDATE runs SET status='failed', ended_at=now() WHERE id=$1", [retriedId]);
+      await db.pool.query(`UPDATE sessions SET metadata_json=(metadata_json - 'personal_model_context_version' - 'personal_model_context_legacy'
+          - 'personal_model_context_verified_launches' - 'personal_model_context_verified_runs' - 'personal_model_context_unattributed')
+          || jsonb_build_object('personal_model_context_sources','[]'::jsonb,'personal_model_context_runs',(metadata_json->'personal_model_context_runs') - $2::text)
+        WHERE id=$1`, [firstRun.session_id, retriedId]);
+      // The retry starts a fresh vendor session: the thread holds none, and the turn names none to resume.
+      await db.pool.query("UPDATE host_threads SET vendor_session_id=NULL WHERE session_id=$1", [firstRun.session_id]);
+      await db.pool.query("UPDATE runs SET model_override_json=model_override_json #- '{host_thread,runtime_session_id}' WHERE id=$1", [retriedId]);
+      // The retry reads the Team again, but the Team no longer releases rows to the model: it answers without them.
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: false });
+      const runs = new PgRunRepository(db.pool);
+      expect(await runs.requeueRunForRetry({ run_id: retriedId, space_id: home, updated_at: new Date().toISOString(), reason_code: "runtime_nonzero_exit", attempt_number: 2 })).not.toBeNull();
+      await new PgJobQueueRepository(db.pool).ensureAgentRunJob({
+        job_type: "agent_run", space_id: home, user_id: f.owner.userId, agent_id: (await runs.getRun(home, retriedId))!.agent_id,
+        project_folder_id: null, max_attempts: 3, payload: { run_id: retriedId, supervisor_attempt: 2 },
+      });
+      expect(await execute(retriedId)).toMatchObject({ status: "succeeded" });
+      const retryLaunch = (await db.pool.query<{ launch_id: string }>(
+        "SELECT launch_id FROM run_attempts WHERE run_id=$1 AND attempt_number=2", [retriedId])).rows[0]!.launch_id;
+      expect(retryLaunch).not.toBe(firstLaunch);
+      expect((await db.pool.query<{ m: Record<string, unknown> }>("SELECT metadata_json AS m FROM sessions WHERE id=$1", [firstRun.session_id])).rows[0]!.m)
+        .toMatchObject({ personal_model_context_legacy: true, personal_model_context_verified_launches: expect.arrayContaining([retryLaunch]) });
+      const retriedReply = await replyOf(retriedId);
+      expect(retriedReply.content).toContain("model_egress_disabled");
+      expect(retriedReply.content).not.toContain("Which launch week works?");
+      // The reply names its producing launch as the opaque digest, never the nonce.
+      expect((await db.pool.query<{ ref: string }>("SELECT metadata_json->>'output_ref' AS ref FROM messages WHERE id=$1", [retriedReply.id])).rows[0]!.ref).toBe(outputRef(retryLaunch));
+      await updateSpaceRetrievalSettings(db.pool, f.owner.spaceId, { external_egress_enabled: true });
+      const afterRetry = await send(`搜索历史#Which launch week|model_egress_disabled# 读取消息#${retriedReply.id}#`, disclosed);
+      expect(await execute(afterRetry.json().run_id)).toMatchObject({ status: "succeeded" });
+      const retryLooked = historyLookups.filter(item => item.run === afterRetry.json().run_id);
+      expect(retryLooked.map(item => item.query)).toEqual(["Which launch week", "model_egress_disabled"]);
+      // The first launch's text, of a Run whose later launch is verified, is not found.
+      expect(retryLooked[0]!.hits.filter(hit => hit.role !== "user")).toEqual([]);
+      expect(JSON.stringify(retryLooked)).not.toContain("Which launch week works?");
+      // The retry's own reply and text are history: found, and read by id.
+      expect(retryLooked[1]!.hits.map(hit => hit.id)).toEqual(expect.arrayContaining([retriedReply.id]));
+      expect(retryLooked[1]!.read.find(message => message.id === retriedReply.id)).toMatchObject({ content: retriedReply.content });
+      // A reply that names no launch (saved before launches were recorded on replies) is not shown to be the retry's.
+      await db.pool.query("UPDATE messages SET metadata_json=metadata_json - 'output_ref' WHERE id=$1", [retriedReply.id]);
+      const unmarked = await send(`搜索历史#model_egress_disabled# 读取消息#${retriedReply.id}#`, disclosed);
+      expect(await execute(unmarked.json().run_id)).toMatchObject({ status: "succeeded" });
+      const unmarkedLooked = historyLookups.filter(item => item.run === unmarked.json().run_id);
+      expect(unmarkedLooked[0]!.hits.map(hit => hit.id)).not.toContain(retriedReply.id);
+      expect(unmarkedLooked[0]!.read.find(message => message.id === retriedReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+      const replayedUnmarked = new Map((await loadConversationContinuityThroughMessage(db.pool, {
+        spaceId: home, sessionId: firstRun.session_id, workContextScopeId: randomUUID(), currentMessageId: await userMessage(unmarked.json().run_id),
+      })).messages.map(message => [message.id, message]));
+      expect(replayedUnmarked.get(retriedReply.id)).toMatchObject({ content: expect.stringContaining("An earlier reply is left out here") });
+      expect(JSON.stringify([...replayedUnmarked.values()])).not.toContain("Which launch week works?");
+    } finally {
+      host.disconnect();
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("queues the first Web personal turn for a never-bound account", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule, systemActionsModule]);
+    const base = "/api/v1/me/assistant";
+    try {
+      __setAuthIdentityForTests(f.owner);
+      // Before the first turn the composer already discloses the model sources.
+      expect((await app.inject({ url: base })).json()).toEqual({
+        messages: [], has_older: false, busy: false, failed: false,
+        model_sources: [
+          { space_id: home, space_name: "Personal", kind: "personal", notifies_members: false },
+          { space_id: "space-1", space_name: "Room Space", kind: "team", notifies_members: false },
+        ],
+      });
+      const send = (payload: object) => app.inject({ method: "POST", url: base + "/turns", payload });
+      expect((await send({ text: "", input_parts: [], request_id: randomUUID() })).statusCode).toBe(422);
+      expect((await send({ text: "", request_id: randomUUID(), input_parts: [{
+        kind: "image", media_id: randomUUID(), filename: "missing.png", media_type: "image/png", byte_size: 12,
+      }] })).statusCode).toBe(422);
+      // An older tab still sends what its composer once showed; any length or shape is accepted and never read (ADR 0013,
+      // 2026-12-06), so it is not refused for more Spaces than it once allowed or for fields it added.
+      const turn = await send({ text: "First message from the browser", request_id: randomUUID(), model_sources:
+        Array.from({ length: 201 }, (_, index) => ({ space_id: `space-${index}`, notifies_members: index % 2 === 0, kind: "household" })) });
+      expect(turn.statusCode, turn.body).toBe(202);
+      const id = turn.json().run_id;
+      const run = (await new PgRunRepository(db.pool).getRun(home, id))!;
+      expect(run).toMatchObject({ space_id: home, owner_user_id: f.owner.userId, project_id: null, visibility: "private" });
+      expect(run.model_override_json).not.toHaveProperty("wechat_reply");
+      if (run.execution_kind !== "agent") throw new Error("Expected an agent Run");
+      expect((await SystemActionDispatcher.create(config, run)).listGrantedDefinitions().map(tool => tool.name))
+        .not.toContain("retrieval.search");
+      // The Personal Space's managed-run tool mode stays at its default (off): it governs other Agents' Runs, not the
+      // personal Assistant's search, which its model egress setting alone gates (ADR 0013, 2026-12-06).
+      expect((await readSpaceRetrievalSettings(db.pool, home)).retrievalToolMode).toBe("off");
+      await dispatchQueuedRoomRuns([id], home);
+      const repository = new PgRunRepository(db.pool);
+      const running = (await repository.getAgentRun(home, id))!;
+      const launchId = randomUUID();
+      expect(await repository.bindAttemptLaunch({ space_id: home, run_id: id, launch_id: launchId })).toBe(true);
+      const identities = new PgRunToolIdentityRepository(db.pool);
+      await identities.issue(running, 600_000, null, launchId);
+      const identity = { spaceId: home, userId: f.owner.userId };
+      const initialPolicy = await new RuntimeContextPolicyRepository(db.pool).write(identity, "space", home, {
+        base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Personal Space test policy",
+      });
+      const snapshots = new ExecutionControlSnapshotRepository(db.pool);
+      const scope = await snapshots.resolveEffectiveBindingsForRun(running);
+      await new WorkContextService(db.pool).ensureForInvocation(identity, scope.workContextScopeId, {
+        agentId: running.agent_id, runtimeProfileId: running.runtime_profile_id ?? null,
+      });
+      const bindings = await snapshots.resolveEffectiveBindingsForRun(running);
+      const policy = await new RuntimeContextPolicyRepository(db.pool).resolveForExecution({
+        ...identity, projectId: bindings.projectId, projectFolderId: bindings.projectFolderId, agentId: bindings.agentId,
+      });
+      await snapshots.createForRun(running, policy, {}, bindings);
+      const dispatcher = await SystemActionDispatcher.create(config, running);
+      expect(dispatcher.listGrantedDefinitions().map(tool => tool.name)).toContain("retrieval.search");
+      expect(dispatcher.retrieval?.toolDefinitions.every(tool => tool.name.endsWith(".search"))).toBe(true);
+      // The search runs locally (no embedding or rerank call), so its tools offer only the modes it runs.
+      expect(new Set(dispatcher.retrieval?.toolDefinitions.map(tool => JSON.stringify((tool.input_schema as any).properties.mode.enum))))
+        .toEqual(new Set([JSON.stringify(["exact", "lexical"])]));
+
+      const search = (opts: { callerLaunch?: string; query?: string; limit?: number; signal?: AbortSignal; mode?: unknown } = {}) =>
+        withRunToolRequest({ launchId: opts.callerLaunch ?? launchId, startedAt: Date.now(), signal: opts.signal },
+        () => dispatcher.dispatch({
+          id: randomUUID(), name: "retrieval.search", arguments_json: JSON.stringify({ query: opts.query ?? "lattice", max_results: opts.limit, mode: opts.mode ?? "lexical" }),
+        }));
+      const decisions = async () => Number((await db.pool.query("SELECT count(*) FROM policy_decision_records WHERE run_id=$1", [id])).rows[0]!.count);
+      // A mode it does not run, or one of another type, is refused as the formal dispatcher's input error naming the
+      // field (never the value), before any policy is decided: never run silently as another mode.
+      for (const [mode, code] of [["hybrid", "invalid_enum_value"], ["semantic", "invalid_enum_value"], [3, "invalid_type"], [["exact"], "invalid_type"], [{}, "invalid_type"]] as const) {
+        const refused = await search({ mode });
+        expect(refused.modelResult, JSON.stringify(mode)).toMatchObject({
+          ok: false, error_code: "system_action_invalid_input",
+          metadata: { fields: [{ field: "mode", code }], guidance: expect.stringContaining("mode is one of exact, lexical, or omitted") },
+        });
+        expect(JSON.stringify(refused)).not.toContain("semantic");
+        expect(refused.summary).toMatchObject({ ok: false, error_code: "system_action_invalid_input" });
+      }
+      expect(await decisions()).toBe(0);
+      // A mode it runs is decided and run as that mode.
+      const exact = await search({ mode: "exact", query: "unmatchedalphabet" });
+      expect(exact.modelResult).toMatchObject({ ok: true, total: 0, items: [] });
+      expect(await decisions()).toBe(1);
+      expect(exact.summary).toMatchObject({ ok: true, mode: "exact" });
+      expect((await search({ callerLaunch: randomUUID() })).modelResult).toMatchObject({ ok: false });
+      expect((await search({ query: "unmatchedalphabet" })).modelResult).toMatchObject({ ok: true, total: 0, items: [] });
+      expect((await db.pool.query("SELECT metadata_json FROM sessions WHERE id=$1", [run.session_id])).rows[0]!.metadata_json)
+        .not.toHaveProperty("personal_model_context_sources");
+      for (const [spaceId, title] of [[home, "lattice fallback"], [f.owner.spaceId, "lattice other space"]] as const) {
+        const resourceId = randomUUID();
+        await insertKnowledgeItem(db.pool, {
+          id: resourceId, spaceId, title, content: "lattice fixture",
+          visibility: "private", ownerUserId: f.owner.userId,
+        });
+        await new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry)
+          .reindex(spaceId, "knowledge_item", resourceId);
+      }
+      expect((await search()).modelResult).toMatchObject({ ok: true, items: [expect.objectContaining({ title: "lattice fallback" })] });
+      const sourceOwner = { spaceId: home, ownerUserId: f.owner.userId };
+      const feed = await seedSourceConnection(db.pool, { ...sourceOwner, egress: "internal_only" });
+      const item = randomUUID(), derived = randomUUID();
+      await db.pool.query(
+        `INSERT INTO source_items (id, space_id, owner_user_id, connection_id, visibility, item_type, title, source_uri,
+          first_seen_at,last_seen_at,content_state,retention_policy,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,'private','feed_entry','lattice', $5,now(),now(),'metadata_only','metadata_only',now(),now())`,
+        [item, home, f.owner.userId, feed, `https://example.invalid/${item}`],
+      );
+      await insertKnowledgeItem(db.pool, {
+        id: derived, spaceId: home, title: "lattice", content: "lattice restricted fixture",
+        visibility: "private", ownerUserId: f.owner.userId,
+      });
+      await db.pool.query(
+        `INSERT INTO provenance_links (id,space_id,target_type,target_id,source_type,source_id,created_at)
+         VALUES ($1,$2,'knowledge',$3,'source_item',$4,now())`, [randomUUID(), home, derived, item],
+      );
+      await new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry).reindex(home, "knowledge_item", derived);
+      const sourcedAudit = async () => (await db.pool.query(
+        "SELECT resource_ids_json FROM agent_data_read_logs WHERE run_id=$1 AND action_id='retrieval.search'", [id],
+      )).rows.flatMap(row => row.resource_ids_json);
+      const refusedSource = (await search({ limit: 1 })).modelResult;
+      expect(refusedSource).toMatchObject({ ok: true, items: [expect.objectContaining({ title: "lattice fallback" })] });
+      expect(await sourcedAudit()).not.toContain(derived);
+      await setSourceConnectionPolicy(db.pool, feed, sourceOwner);
+      expect((await search({ limit: 1 })).modelResult).toMatchObject({
+        ok: true, total: 1, items: [expect.objectContaining({ object_id: derived, title: "lattice" })],
+      });
+      expect(await sourcedAudit()).toContain(derived);
+      // Artifact reverse links can acquire more Sources without an Artifact-row
+      // change. Even an allowed connection cannot make that dependency lockable.
+      const artifact = await new PgSourcePostProcessingRepository(db.pool).insertArtifact({
+        spaceId: home, runId: null, ownerUserId: f.owner.userId, projectId: null,
+        artifactType: "summary", title: "opalpendulum", content: "opalpendulum report", metadata: {},
+      });
+      await db.pool.query("UPDATE source_items SET summary_artifact_id=$2 WHERE id=$1", [item, artifact]);
+      const job = randomUUID();
+      await db.pool.query(`INSERT INTO extraction_jobs(id,space_id,source_object_type,source_object_id,job_type,status,created_at)
+        VALUES($1,$2,'artifact',$3,'normalize_artifact','pending',now())`, [job, home, artifact]);
+      const normalized = await new SourceExtractionWorker(db.pool, config).runPendingJob(job, home);
+      expect(normalized.status).toBe("succeeded");
+      const copied = randomUUID();
+      await insertKnowledgeItem(db.pool, {
+        id: copied, spaceId: home, title: "opalpendulum", content: "opalpendulum report",
+        visibility: "private", ownerUserId: f.owner.userId,
+      });
+      await writeProvenanceLinks(db.pool, {
+        spaceId: home, targetType: "knowledge", targetId: copied,
+        entries: [{ source_type: "source_item", source_id: normalized.source_item_id! }],
+      });
+      await new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry).reindex(home, "knowledge_item", copied);
+      const browserSearch = new RetrievalSearchService(db.pool, personalAggregatedRetrievalRegistry, {
+        egressPolicy: { externalEgressEnabled: false },
+      });
+      const browser = await browserSearch.search({
+        spaceId: home, viewerUserId: f.owner.userId, query: "opalpendulum", mode: "lexical",
+        objectTypes: ["knowledge_item"], skipAudit: true,
+      });
+      expect(browser.items).toEqual([expect.objectContaining({ object_id: copied })]);
+      expect((await search({ query: "opalpendulum" })).modelResult).toMatchObject({ ok: true, total: 0, items: [] });
+      expect(await sourcedAudit()).not.toContain(copied);
+
+      const auditsBeforeWithdrawal = (await sourcedAudit()).filter(resource => resource === derived).length;
+      const race = async (mutate: (writer: import("pg").PoolClient) => Promise<unknown>, opts: Parameters<typeof search>[0] = {}, abort?: AbortController) => {
+        const writer = await db.pool.connect();
+        let pending: ReturnType<typeof search> | undefined;
+        let settled = false;
+        try {
+          await writer.query("BEGIN");
+          const pid = (await writer.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+          await mutate(writer);
+          pending = search(opts).finally(() => { settled = true; });
+          await waitForBlockedBy(db.pool, pid, { settled: () => settled });
+          expect(settled).toBe(false);
+          abort?.abort();
+          await writer.query("COMMIT");
+          return (await pending).modelResult;
+        } finally {
+          await writer.query("ROLLBACK");
+          writer.release();
+          await pending;
+        }
+      };
+      const fallback = { ok: true, total: 1, items: [expect.objectContaining({ title: "lattice fallback" })] };
+      expect(await race(writer => setSourceConnectionPolicy(writer, feed, { ...sourceOwner, egress: "internal_only" }), { limit: 1 }))
+        .toMatchObject(fallback);
+      expect((await sourcedAudit()).filter(resource => resource === derived)).toHaveLength(auditsBeforeWithdrawal);
+
+      const acl = randomUUID();
+      await insertKnowledgeItem(db.pool, {
+        id: acl, spaceId: home, ownerUserId: "user-2", title: "revocableacl", content: "Cross-person ACL fixture",
+      });
+      const projection = new RetrievalProjectionService(db.pool, personalAggregatedRetrievalRegistry);
+      await projection.reindex(home, "knowledge_item", acl);
+      const aclAudits = async () => (await db.pool.query(
+        "SELECT resource_id FROM content_access_logs WHERE run_id=$1 AND resource_id=$2 AND access_type='search_hit'", [id, acl],
+      )).rows;
+      expect((await search({ query: "revocableacl" })).modelResult).toMatchObject({ ok: true, total: 1 });
+      expect(await aclAudits()).toEqual([{ resource_id: acl }]);
+      expect(await race(writer => writer.query("UPDATE space_objects SET visibility='private' WHERE id=$1", [acl]), { query: "revocableacl" }))
+        .toMatchObject({ ok: true, total: 0, items: [] });
+      expect(await aclAudits()).toHaveLength(1);
+
+      const late = randomUUID();
+      await insertKnowledgeItem(db.pool, {
+        id: late, spaceId: home, ownerUserId: f.owner.userId, visibility: "private", title: "lateattachment", content: "Late provenance fixture",
+      });
+      const upstream = await new PgKnowledgeRepository(db.pool).createNote(identity, { title: "Provenance dependency" });
+      const upstreamId = upstream.id as string;
+      await writeProvenanceLinks(db.pool, {
+        spaceId: home, targetType: "knowledge", targetId: late, entries: [{ source_type: "note", source_id: upstreamId }],
+      });
+      await projection.reindex(home, "knowledge_item", late);
+      expect((await search({ query: "lateattachment" })).modelResult).toMatchObject({ ok: true, total: 1 });
+      const auditBeforeAttach = (await sourcedAudit()).filter(resource => resource === late).length;
+      // Attach the restricted Source through the production polymorphic writer.
+      expect(await race(writer => writeProvenanceLinks(writer, {
+        spaceId: home, targetType: "note", targetId: upstreamId, entries: [{ source_type: "source_item", source_id: item }],
+      }), { query: "lateattachment" })).toMatchObject({ ok: true, total: 0, items: [] });
+      expect((await sourcedAudit()).filter(resource => resource === late)).toHaveLength(auditBeforeAttach);
+
+      const abort = new AbortController();
+      const auditBeforeAbort = await sourcedAudit();
+      expect(await race(writer => writer.query("SELECT id FROM run_attempts WHERE run_id=$1 FOR UPDATE", [id]), { signal: abort.signal }, abort))
+        .toMatchObject({ ok: false });
+      expect(await sourcedAudit()).toEqual(auditBeforeAbort);
+      expect(await race(writer => new PgRunToolIdentityRepository(writer).revoke(id))).toMatchObject({ ok: false });
+      expect(await sourcedAudit()).toEqual(auditBeforeAbort);
+      await identities.issue(running, 600_000, null, launchId);
+      expect(await race(writer => writer.query("UPDATE run_attempts SET cancel_requested_at=now() WHERE run_id=$1", [id])))
+        .toMatchObject({ ok: false });
+      expect(await sourcedAudit()).toEqual(auditBeforeAbort);
+      await db.pool.query("UPDATE run_attempts SET cancel_requested_at=NULL WHERE run_id=$1", [id]);
+
+      expect(await race(writer => writer.query("UPDATE runs SET owner_user_id='user-2' WHERE id=$1", [id])))
+        .toMatchObject({ ok: false });
+      await db.pool.query("UPDATE runs SET owner_user_id=$2,trigger_origin='automation' WHERE id=$1", [id, f.owner.userId]);
+      expect((await search()).modelResult).toMatchObject({ ok: false });
+      await db.pool.query("UPDATE runs SET trigger_origin='manual' WHERE id=$1", [id]);
+      expect(await sourcedAudit()).toEqual(auditBeforeAbort);
+
+      // Raise PostgreSQL's serialization error at COMMIT after the audit
+      // has been inserted. Its non-transactional sequence counts retries.
+      await db.pool.query(`
+        CREATE SEQUENCE lexical_release_attempts;
+        CREATE FUNCTION fail_lexical_release() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN
+          PERFORM nextval('lexical_release_attempts');
+          RAISE EXCEPTION 'forced fixture serialization failure' USING ERRCODE='40001';
+        END;
+        $body$;
+        CREATE CONSTRAINT TRIGGER fail_lexical_release AFTER INSERT ON agent_data_read_logs
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_lexical_release();`);
+      try {
+        expect((await search({ limit: 1 })).modelResult).toMatchObject({
+          ok: false, error: "Personal assistant retrieval could not read a consistent state; try again.",
+        });
+        expect((await db.pool.query("SELECT last_value::int FROM lexical_release_attempts")).rows)
+          .toEqual([{ last_value: 4 }]);
+        expect(await sourcedAudit()).toEqual(auditBeforeAbort);
+      } finally {
+        await db.pool.query("DROP TRIGGER fail_lexical_release ON agent_data_read_logs; DROP FUNCTION fail_lexical_release(); DROP SEQUENCE lexical_release_attempts");
+      }
+
+      // Bind a different backend after dispatcher creation to force the
+      // executor to reload the Run. No model endpoint is contacted.
+      const provider = await seedTestModelProvider(db.pool, { space: home, owner: f.owner.userId });
+      const providerConfig = { deployment: "trusted_local", openai_compatible_base_url: "http://localhost:11434/v1" };
+      await db.pool.query("UPDATE model_providers SET config_json=$2::jsonb WHERE id=$1", [provider, JSON.stringify(providerConfig)]);
+      await db.pool.query("UPDATE runs SET model_provider_id=$2,runtime_key='opencode' WHERE id=$1", [id, provider]);
+      await setSourceConnectionPolicy(db.pool, feed, { ...sourceOwner, egress: "local_provider_allowed" });
+      const spend = await authorizeCredentialSpend(config, {
+        space_id: home, provider_id: provider, basis: { kind: "run", run: running },
+      }, { db: db.pool, enforcer: async () => ({ status: "allow", policy_decision_record_id: null }) });
+      const leaseFor = (local: boolean) => providerProxyLeases.create(spend, {
+        run_id: id, space_id: home, launch_id: launchId, runtime_key: "opencode", provider_id: provider,
+        upstream_base_url: local ? providerConfig.openai_compatible_base_url : "https://example.invalid/v1",
+        local_destination: local, ttl_ms: 600_000,
+      });
+      const externalLease = leaseFor(false);
+      try {
+        expect((await search({ limit: 1 })).modelResult).toMatchObject(fallback);
+      } finally {
+        providerProxyLeases.revoke(externalLease.id);
+      }
+      const localLease = leaseFor(true);
+      try {
+        expect((await search({ limit: 1 })).modelResult).toMatchObject({ ok: true, total: 1, items: [expect.objectContaining({ object_id: derived })] });
+        // The grant now routes the local upstream through a proxy profile: the local lease no longer holds on the
+        // route it was minted on, so the search refuses on its own judgement, releasing and auditing nothing.
+        const routed = randomUUID();
+        await db.pool.query(`INSERT INTO network_profiles (id,space_id,name,mode,proxy_url,no_proxy,enabled,created_at,updated_at)
+          VALUES ($1,$2,'Office proxy','http_proxy','http://127.0.0.1:9',NULL,true,now(),now())`, [routed, home]);
+        await db.pool.query("UPDATE model_provider_space_grants SET network_profile_id=$2 WHERE provider_id=$1", [provider, routed]);
+        const beforeRoute = await sourcedAudit();
+        expect((await search({ limit: 1 })).modelResult).toMatchObject({
+          ok: false, error: "Personal assistant retrieval: the launch's model route changed since it was judged local; nothing was released.",
+        });
+        expect(await sourcedAudit()).toEqual(beforeRoute);
+        await db.pool.query("UPDATE model_provider_space_grants SET network_profile_id=NULL WHERE provider_id=$1", [provider]);
+        expect((await search({ limit: 1 })).modelResult).toMatchObject({ ok: true, total: 1 });
+        const beforeGrant = await sourcedAudit();
+        expect(await race(writer => writer.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1", [provider])))
+          .toMatchObject({ ok: false });
+        expect(await sourcedAudit()).toEqual(beforeGrant);
+      } finally {
+        providerProxyLeases.revoke(localLease.id);
+        await db.pool.query("UPDATE runs SET model_provider_id=$2,runtime_key=$3 WHERE id=$1", [id, running.model_provider_id, running.runtime_key]);
+      }
+      await expect(withDbTransaction(db.pool, tx => queuePersonalAssistantText(
+        tx, config, f.owner.userId, "Repeat the last result", { wechat: true },
+      ))).rejects.toBeInstanceOf(PersonalAssistantWebOnlyError);
+      expect(await readWechatPersonalReply(db.pool, home, f.owner.userId, id)).toEqual({ status: "skipped" });
+      // Each retained-context marker alone keeps the reply on Web.
+      const metadata = (await db.pool.query<{ m: unknown }>("SELECT metadata_json AS m FROM sessions WHERE id=$1", [run.session_id])).rows[0]!.m;
+      expect(metadata).toMatchObject({ personal_web_retrieval: true, personal_model_context_sources: [home] });
+      for (const marker of [{}, { personal_model_context_sources: [home] }, { personal_model_context_unattributed: true },
+        { personal_model_context_runs: { [id]: [home] } }, { personal_model_context_unattributed_until: new Date().toISOString() }]) {
+        await db.pool.query(`UPDATE sessions SET metadata_json=(metadata_json - 'personal_web_retrieval'
+          - 'personal_model_context_sources' - 'personal_model_context_unattributed' - 'personal_model_context_runs'
+          - 'personal_model_context_unattributed_until' - 'personal_model_context_legacy' - 'personal_model_context_verified_runs') || $2::jsonb WHERE id=$1`, [run.session_id, JSON.stringify(marker)]);
+        expect((await readWechatPersonalReply(db.pool, home, f.owner.userId, id)).status, JSON.stringify(marker))
+          .toBe(Object.keys(marker).length ? "skipped" : "waiting");
+      }
+      await db.pool.query("UPDATE sessions SET metadata_json=$2::jsonb WHERE id=$1", [run.session_id, JSON.stringify(metadata)]);
+
+      await db.pool.query("UPDATE run_attempts SET cancel_requested_at=now() WHERE run_id=$1", [id]);
+      expect((await search()).modelResult).toMatchObject({ ok: false });
+      await db.pool.query("UPDATE run_attempts SET cancel_requested_at=NULL WHERE run_id=$1", [id]);
+      await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: false });
+      expect((await search()).modelResult).toMatchObject({ ok: false });
+      await updateSpaceRetrievalSettings(db.pool, home, { external_egress_enabled: true });
+      await new RuntimeContextPolicyRepository(db.pool).write(identity, "space", home, {
+        base_version_id: initialPolicy.id, policy: { constraints: {}, preferences: { retrieval_enabled: false } },
+        reason: "Revoke personal retrieval",
+      });
+      expect((await search()).modelResult).toMatchObject({ ok: false });
+      expect((await SystemActionDispatcher.create(config, running)).listGrantedDefinitions().map(tool => tool.name))
+        .not.toContain("retrieval.search");
+
+
+      expect((await app.inject({ url: base })).json()).toMatchObject({
+        messages: [{ role: "user", content: "First message from the browser" }],
+        busy: true, latest_run: { id, space_id: home, status: "running", stoppable: true },
+      });
+      expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='agent_run' AND payload_json->>'run_id'=$1", [id])).rowCount).toBe(1);
+      expect((await db.pool.query("SELECT 1 FROM personal_notification_connectors WHERE user_id=$1", [f.owner.userId])).rowCount).toBe(0);
+      expect((await db.pool.query("SELECT 1 FROM wechat_room_inputs WHERE user_id=$1", [f.owner.userId])).rowCount).toBe(0);
+      await db.pool.query("UPDATE runs SET status='waiting_for_review' WHERE id=$1", [id]);
+      expect((await app.inject({ url: base })).json()).toMatchObject({
+        busy: true, latest_run: { id, space_id: home, status: "waiting_for_review", awaiting_review: true },
+      });
+      const stop = () => app.inject({
+        method: "POST", url: "/api/v1/actions/run.stop", payload: { run_id: id },
+        headers: { "x-rainver-space-id": home, "idempotency-key": randomUUID() },
+      });
+      __setAuthIdentityForTests({ spaceId: home, userId: "user-2" });
+      expect((await stop()).statusCode).toBe(404);
+      __setAuthIdentityForTests({ spaceId: home, userId: f.owner.userId });
+      const stopped = await stop();
+      expect(stopped.statusCode, stopped.body).toBe(200);
+      expect((await app.inject({ url: base })).json()).toMatchObject({
+        // A launch-bound cancellation keeps its slot until the Host settles.
+        busy: true, latest_run: { id, space_id: home, stoppable: false },
+      });
+      expect(f.sends).toEqual([]);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("tells the person a turn whose Provider route never settled may be resent, by its stable code alone, and a new request continues the same conversation", async () => {
+    // Real: Web turn route, Run terminal row and chat finalizer, conversation read. The failure is the Host adapter's
+    // own refusal envelope (`remoteHostCliAdapter` route_unsettled), recorded as the orchestrator records an adapter failure.
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule]);
+    const base = "/api/v1/me/assistant";
+    const runs = new PgRunRepository(db.pool);
+    const providerSecret = `provider-${randomUUID()}`;
+    const send = (text: string, request_id: string) => app.inject({ method: "POST", url: base + "/turns", payload: { text, request_id } });
+    const fail = async (runId: string, errorCode: string, message: string) => {
+      const envelope = { runtime_key: "claude_code", adapter_kind: "local_cli", success: false, output_text: "", output_json: { runtime_key: "claude_code" },
+        exit_code: 1, error_code: errorCode, error_message: message, started_at: new Date().toISOString(), completed_at: new Date().toISOString(),
+        usage: null, metadata_json: {} } as RunAdapterResultEnvelope;
+      expect(terminalStatusFromAdapter(envelope)).toBe("failed");
+      await db.pool.query("UPDATE runs SET status='failed', error_json=$2::jsonb, ended_at=now() WHERE id=$1",
+        [runId, JSON.stringify(semanticFailureErrorJson(envelope, null))]);
+      // The terminal settlement every entrypoint runs: a failure with no session back resets nothing.
+      const ended = (await runs.getRun(home, runId))!;
+      expect(await recordHostThreadOutcome(config, ended.host_task_thread_id!, ended, true)).toMatchObject({ claim: "released" });
+      await finalizeChatTurn(config, runs, (await runs.getRun(home, runId))!, {
+        loadActionPreviews: async () => [], continuity: { async finalizeChatTurn() { return {} as never; } },
+      });
+    };
+    try {
+      __setAuthIdentityForTests(f.owner);
+      // An ordinary failure: failed, with no code the person could act on and none of its text.
+      const firstRequest = randomUUID();
+      const first = await send("Plan the week", firstRequest);
+      expect(first.statusCode, first.body).toBe(202);
+      const firstId = first.json().run_id as string;
+      // The conversation's vendor session, from an earlier landed turn.
+      const threadId = (await runs.getRun(home, firstId))!.host_task_thread_id!;
+      expect(threadId).toEqual(expect.any(String));
+      await db.pool.query("UPDATE host_threads SET vendor_session_id='vendor-kept' WHERE id=$1", [threadId]);
+      await fail(firstId, "provider_network_error", `Provider ${providerSecret} at http://proxy.example.invalid refused grant g-1`);
+      const ordinary = await app.inject({ url: base });
+      expect(ordinary.json()).toMatchObject({ busy: false, failed: true, latest_run: { id: firstId, status: "failed", stoppable: false } });
+      expect(ordinary.json().latest_run).not.toHaveProperty("failure_code");
+      expect(ordinary.body).not.toMatch(new RegExp(`${providerSecret}|provider_network_error|proxy\\.example|grant`));
+
+      // The Provider route kept changing: the stable code, never the adapter's text, Provider or grant.
+      const requestId = randomUUID();
+      const second = await send("Plan the week again", requestId);
+      expect(second.statusCode, second.body).toBe(202);
+      const secondId = second.json().run_id as string;
+      const sessionId = (await runs.getRun(home, secondId))!.session_id;
+      expect(MODEL_ROUTE_UNSETTLED).toBe(PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES[0]);
+      await fail(secondId, MODEL_ROUTE_UNSETTLED,
+        `A model Provider's grant or network route kept changing (${providerSecret}), so nothing was launched. The earlier session is kept; send the message again to continue it.`);
+      const unsettled = await app.inject({ url: base });
+      expect(unsettled.statusCode, unsettled.body).toBe(200);
+      expect(unsettled.json()).toMatchObject({
+        session_id: sessionId, busy: false, failed: true,
+        latest_run: { id: secondId, space_id: home, status: "failed", stoppable: false, awaiting_review: false, failure_code: MODEL_ROUTE_UNSETTLED },
+      });
+      expect(unsettled.body).not.toMatch(new RegExp(`${providerSecret}|Provider|grant|nothing was launched`));
+      // Not retried for the person: the turn stays failed with no second job.
+      expect((await db.pool.query("SELECT count(*)::int AS n FROM jobs WHERE job_type='agent_run' AND payload_json->>'run_id'=$1", [secondId])).rows[0].n).toBe(1);
+
+      // The browser lost this send's receipt (its POST queued the turn, the response never arrived): asked by the request
+      // id it minted, the read says that turn failed, so a resend takes a new id. Nothing more of it is told.
+      const asked = (requestId: string) => app.inject({ url: `${base}?request_id=${requestId}` });
+      const lost = await asked(requestId);
+      expect(lost.statusCode, lost.body).toBe(200);
+      expect(lost.json()).toMatchObject({ request: { request_id: requestId, failed: true }, latest_run: { id: secondId, failure_code: MODEL_ROUTE_UNSETTLED } });
+      expect(Object.keys(lost.json().request).sort()).toEqual(["failed", "request_id"]);
+      expect(lost.body).not.toMatch(new RegExp(`${providerSecret}|Provider|grant|nothing was launched|provider_network_error`));
+      // An earlier request's ordinary failure is that request's own, and says no more than failed.
+      expect((await asked(firstRequest)).json().request).toEqual({ request_id: firstRequest, failed: true });
+      // A receipt still unknown (no turn queued for the id) is not answered, whatever the latest turn's state:
+      // the browser keeps its id, so a retry stays idempotent.
+      const unknown = await asked(randomUUID());
+      expect(unknown.json()).toMatchObject({ failed: true, latest_run: { id: secondId } });
+      expect(unknown.json()).not.toHaveProperty("request");
+      expect((await app.inject({ url: base })).json()).not.toHaveProperty("request");
+      expect((await app.inject({ url: `${base}?request_id=not-a-request` })).statusCode).toBe(422);
+
+      // The same request replays the failed turn; a new request is a new turn in the same conversation.
+      const replay = await send("Plan the week again", requestId);
+      expect(replay.statusCode, replay.body).toBe(202);
+      expect(replay.json().run_id).toBe(secondId);
+      expect((await app.inject({ url: base })).json().latest_run).toMatchObject({ id: secondId, failure_code: MODEL_ROUTE_UNSETTLED });
+      const resentRequest = randomUUID();
+      const resent = await send("Plan the week again", resentRequest);
+      expect(resent.statusCode, resent.body).toBe(202);
+      expect(resent.json().run_id).not.toBe(secondId);
+      expect(await runs.getRun(home, resent.json().run_id)).toMatchObject({ session_id: sessionId, host_task_thread_id: threadId, project_id: null, visibility: "private" });
+      // Nothing reset the conversation's vendor session: the new turn resumes it.
+      expect((await db.pool.query("SELECT vendor_session_id FROM host_threads WHERE id=$1", [threadId])).rows[0]).toMatchObject({ vendor_session_id: "vendor-kept" });
+      const continued = (await app.inject({ url: base })).json();
+      expect(continued).toMatchObject({ session_id: sessionId, busy: true, failed: false, latest_run: { id: resent.json().run_id } });
+      expect(continued.latest_run).not.toHaveProperty("failure_code");
+      // A turn still running has not failed: a lost receipt for it keeps its id. The failed request is still failed,
+      // though the latest turn is now another one.
+      expect((await asked(resentRequest)).json()).toMatchObject({ busy: true, request: { request_id: resentRequest, failed: false } });
+      expect((await asked(requestId)).json()).toMatchObject({ busy: true, request: { request_id: requestId, failed: true } });
+      expect(continued.messages.filter((message: { role: string }) => message.role === "user").map((message: { content: string }) => message.content))
+        .toEqual(["Plan the week", "Plan the week again", "Plan the week again"]);
+      expect(f.sends).toEqual([]);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("gives a personal Source search hit of evidence the formal post-processing wrote (no Artifact) only as its own detail gives it: with its writing Run's frozen closure, never a rewritten, withheld or revoked extracted text, and records nothing it refused", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule, systemActionsModule]);
+    const model = vi.spyOn(RunOrchestrationService.prototype, "executeRun");
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const turn = await app.inject({ method: "POST", url: "/api/v1/me/assistant/turns", payload: { text: "Search my Sources", request_id: randomUUID() } });
+      expect(turn.statusCode, turn.body).toBe(202);
+      const id = turn.json().run_id as string;
+      const session = (await new PgRunRepository(db.pool).getRun(home, id))!.session_id!;
+      await updateSpaceRetrievalSettings(db.pool, home, { retrieval_tool_mode: "manual_tool_only", external_egress_enabled: true });
+      await dispatchQueuedRoomRuns([id], home);
+      const repository = new PgRunRepository(db.pool);
+      const running = (await repository.getAgentRun(home, id))!;
+      const launchId = randomUUID();
+      expect(await repository.bindAttemptLaunch({ space_id: home, run_id: id, launch_id: launchId })).toBe(true);
+      await new PgRunToolIdentityRepository(db.pool).issue(running, 600_000, null, launchId);
+      const identity = { spaceId: home, userId: f.owner.userId };
+      await new RuntimeContextPolicyRepository(db.pool).write(identity, "space", home, {
+        base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Personal Space test policy",
+      });
+      const snapshots = new ExecutionControlSnapshotRepository(db.pool);
+      const scope = await snapshots.resolveEffectiveBindingsForRun(running);
+      await new WorkContextService(db.pool).ensureForInvocation(identity, scope.workContextScopeId, {
+        agentId: running.agent_id, runtimeProfileId: running.runtime_profile_id ?? null,
+      });
+      const bindings = await snapshots.resolveEffectiveBindingsForRun(running);
+      await snapshots.createForRun(running, await new RuntimeContextPolicyRepository(db.pool).resolveForExecution({
+        ...identity, projectId: bindings.projectId, projectFolderId: bindings.projectFolderId, agentId: bindings.agentId,
+      }), {}, bindings);
+      const dispatcher = await SystemActionDispatcher.create(config, running);
+      expect(dispatcher.listGrantedDefinitions().map(tool => tool.name)).toContain("source.retrieval.search");
+      const search = async (query: string) => (await withRunToolRequest({ launchId, startedAt: Date.now() }, () => dispatcher.dispatch({
+        id: randomUUID(), name: "source.retrieval.search", arguments_json: JSON.stringify({ query, mode: "lexical" }),
+      }))).modelResult as { ok: boolean; items?: Array<{ object_type: string; object_id: string; snippet: string | null }> };
+
+      // The owner's own Source in their Personal Space, one channel, one item with its extracted text.
+      const owner = { spaceId: home, ownerUserId: f.owner.userId };
+      const feed = await seedSourceConnection(db.pool, owner);
+      await setSourceConnectionPolicy(db.pool, feed, owner);
+      const channel = randomUUID(), item = randomUUID();
+      await db.pool.query(`INSERT INTO source_channels (id,space_id,source_connection_id,created_by_user_id,name,channel_type,status,fetch_frequency,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'Personal feed','feed','active','daily',now(),now())`, [channel, home, feed, f.owner.userId]);
+      await db.pool.query(
+        `INSERT INTO source_items (id,space_id,owner_user_id,visibility,connection_id,item_type,title,first_seen_at,last_seen_at,content_state,retention_policy,excerpt,created_at,updated_at)
+         VALUES ($1,$2,$3,'private',$4,'feed_entry','Quarzite memo',now(),now(),'excerpt_saved','summary_only','Feed excerpt',now(),now())`,
+        [item, home, f.owner.userId, feed]);
+      await db.pool.query(`INSERT INTO source_channel_item_links (id,space_id,source_channel_id,source_item_id,status,matched_at,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,'active',now(),now(),now())`, [randomUUID(), home, channel, item]);
+      const extracted = await retainReaderBody(db.pool, { space: home, owner: f.owner.userId, item, text: "Quarzite extracted wording" });
+      // The formal post-processing writer, extracting evidence only (no digest, so no Artifact), on the owner's own
+      // Agent, its model stubbed.
+      const processor = randomUUID();
+      await seedAgentWithVersion(db.pool, { agent: processor, version: randomUUID(), space: home, owner: f.owner.userId, seedDefaultRuntimeProfile: true });
+      const rule = await new PgSourcePostProcessingRepository(db.pool).createRule({
+        spaceId: home, sourceChannelId: channel, agentId: processor, projectId: null, name: "Extract", triggerType: "manual",
+        triggerConfig: normalizeTriggerConfig(null, "manual"),
+        inputConfig: normalizeInputConfig({ content_source: "prefer_extracted_text_for_candidates" }),
+        actions: normalizeActions({ batch_digest: false, extract_evidence: true }), createdByUserId: f.owner.userId,
+      });
+      model.mockImplementation(async input => {
+        const output = {
+          digest_markdown: "", item_summaries: [], proposal_markdown: "",
+          item_decisions: [{ source_item_id: item, relevance: "relevant", confidence: 0.9, reason: "Match.", matched_context_refs: [] }],
+          evidence_candidates: [{ source_item_id: item, title: "Zephyrine evidence", content_excerpt: "Zephyrine evidence excerpt", confidence: 0.8, matched_context_refs: [] }],
+        };
+        await db.pool.query(`UPDATE runs r SET status='succeeded', started_at=now(), output_json=$2::jsonb, runtime_profile_id=p.id,
+            runtime_profile_selection_source='default', runtime_key=p.runtime_key, runtime_profile_snapshot_json=to_jsonb(p)
+            FROM agent_runtime_profiles p WHERE r.id=$1 AND p.agent_id=r.agent_id AND p.is_default=true AND p.enabled=true`,
+          [input.run_id, JSON.stringify({ schema_version: "run_output.v1", result: { output_text: JSON.stringify(output) } })]);
+        return { run_id: input.run_id, status: "succeeded" } as never;
+      });
+      const pass = await new SourcePostProcessingService(db.pool, config).runRuleForItems({ spaceId: home, ruleId: rule.id, itemIds: [item] });
+      expect(pass?.status, JSON.stringify(pass)).toBe("succeeded");
+      const { rows: [evidence] } = await db.pool.query<{ id: string; artifact_id: string | null; created_by_run_id: string }>(
+        "SELECT id, artifact_id, created_by_run_id FROM extracted_evidence WHERE source_item_id=$1", [item]);
+      expect(evidence).toMatchObject({ artifact_id: null });
+      const writer = evidence!.created_by_run_id;
+      expect((await db.pool.query("SELECT contract_snapshot_json->'source_post_processing_inputs_json' AS frozen FROM runs WHERE id=$1", [writer])).rows[0].frozen)
+        .toMatchObject({ items: [item], extracted_text: [{ item, artifact: extracted }] });
+      await reindexSourceItemAndEvidenceForRetrieval(db.pool, { spaceId: home, itemId: item, trigger: "test" });
+
+      const audited = async () => (await db.pool.query<{ ids: string[] }>(
+        "SELECT resource_ids_json AS ids FROM agent_data_read_logs WHERE run_id=$1 AND action_id='source.retrieval.search'", [id])).rows.flatMap(row => row.ids);
+      const hits = async () => (await db.pool.query<{ resource_id: string }>(
+        "SELECT resource_id FROM content_access_logs WHERE run_id=$1 AND access_type='search_hit'", [id])).rows.map(row => row.resource_id);
+      const recorded = async () => (await db.pool.query<{ meta: Record<string, unknown> }>(
+        "SELECT metadata_json AS meta FROM sessions WHERE id=$1", [session])).rows[0]!.meta;
+      const stored = async () => ((await recorded()).personal_model_context_source_dependencies as Record<string, unknown> | undefined)?.[home];
+      const evidenceHit = (result: Awaited<ReturnType<typeof search>>) => (result.items ?? []).filter(hit => hit.object_id === evidence!.id);
+
+      // Readable: the hit and its snippet are given, audited, and recorded with the evidence through its formal gate and
+      // its writing Run through the Run's own gate, the extracted text at the version read.
+      const given = await search("Zephyrine");
+      expect(given.ok).toBe(true);
+      expect(evidenceHit(given)).toEqual([expect.objectContaining({ object_type: "extracted_evidence", snippet: expect.stringContaining("Zephyrine") })]);
+      expect(await audited()).toContain(evidence!.id);
+      const first = parseSourceDependencies(await stored())!;
+      expect(first.roots).toEqual(expect.arrayContaining([
+        expect.objectContaining({ resource_type: "extracted_evidence", id: evidence!.id, gate: "content", level: "full" }),
+        expect.objectContaining({ resource_type: "run", id: writer, gate: "run", level: "full" }),
+        expect.objectContaining({ resource_type: "artifact", id: extracted, gate: "artifact", level: "full" }),
+      ]));
+      const continued = (record: SourceDependencies) => withQueryableTransaction(db.pool, tx => sourceDependenciesHeld(tx, home, record,
+        { viewerUserId: f.owner.userId, agentId: running.agent_id }));
+      expect(await continued(first)).not.toBeNull();
+
+      /**
+       * A search that must not give the hit, and records nothing of it: no audit, no read log, no dependency root of the
+       * evidence, its writing Run or the extracted text beyond what earlier deliveries recorded (the item itself, which
+       * matches through its evidence edge, may still be given on its own gate).
+       */
+      const ofHit = (ids: string[]) => ids.filter(value => value === evidence!.id);
+      const hitRoots = async () => JSON.stringify((parseSourceDependencies(await stored())?.roots ?? [])
+        .filter(root => [evidence!.id, writer, extracted].includes(root.id)));
+      const refused = async () => {
+        const before = { audited: ofHit(await audited()), hits: ofHit(await hits()), roots: await hitRoots() };
+        const result = await search("Zephyrine");
+        expect(result.ok).toBe(true);
+        expect(evidenceHit(result)).toEqual([]);
+        expect(JSON.stringify(result)).not.toContain("Zephyrine evidence excerpt");
+        expect(ofHit(await audited())).toEqual(before.audited);
+        expect(ofHit(await hits())).toEqual(before.hits);
+        expect(await hitRoots()).toBe(before.roots);
+      };
+      // The extracted text the Run read rewritten in place: the detail withholds the text, and so does the search;
+      // the earlier delivery is not continued.
+      await db.pool.query("UPDATE artifacts SET content=replace(content, 'Quarzite extracted wording', 'Changed wording') WHERE id=$1", [extracted]);
+      await refused();
+      expect(await continued(first)).toBeNull();
+      await db.pool.query("UPDATE artifacts SET content=replace(content, 'Changed wording', 'Quarzite extracted wording') WHERE id=$1", [extracted]);
+      // The extracted text no longer the person's to read (another member's, private): withheld and not recorded.
+      await db.pool.query("UPDATE artifacts SET owner_user_id='user-2', visibility='private' WHERE id=$1", [extracted]);
+      await refused();
+      // Given back to them: the hit is given again under a new generation; the delivery before the revocation is not continued.
+      await db.pool.query("UPDATE artifacts SET visibility='space_shared' WHERE id=$1", [extracted]);
+      expect(evidenceHit(await search("Zephyrine"))).toHaveLength(1);
+      expect(await continued(first)).toBeNull();
+      // The Session holds both deliveries: the extracted text at the generation before the revocation and at the new
+      // one, so the retained context as a whole is not continued either.
+      const generations = (parseSourceDependencies(await stored())!.roots).filter(root => root.id === extracted).map(root => root.generation);
+      expect(new Set(generations).size).toBe(2);
+      expect(await continued(parseSourceDependencies(await stored())!)).toBeNull();
+    } finally {
+      model.mockRestore();
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("gives a personal Source search hit on a Source item through the item's own read in full, pinned to the reader's generation on it: a demotion, or a revocation and re-grant, stops the earlier delivery's continuation with the connection unchanged", async () => {
+    const f = await setupBridge(false, false);
+    const home = await seedWechatLookupHome(f.owner.userId);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const app = buildModuleServer(config, [agentsModule, systemActionsModule]);
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const turn = await app.inject({ method: "POST", url: "/api/v1/me/assistant/turns", payload: { text: "Search my Sources", request_id: randomUUID() } });
+      expect(turn.statusCode, turn.body).toBe(202);
+      const id = turn.json().run_id as string;
+      const session = (await new PgRunRepository(db.pool).getRun(home, id))!.session_id!;
+      await updateSpaceRetrievalSettings(db.pool, home, { retrieval_tool_mode: "manual_tool_only", external_egress_enabled: true });
+      await dispatchQueuedRoomRuns([id], home);
+      const repository = new PgRunRepository(db.pool);
+      const running = (await repository.getAgentRun(home, id))!;
+      const launchId = randomUUID();
+      expect(await repository.bindAttemptLaunch({ space_id: home, run_id: id, launch_id: launchId })).toBe(true);
+      await new PgRunToolIdentityRepository(db.pool).issue(running, 600_000, null, launchId);
+      const identity = { spaceId: home, userId: f.owner.userId };
+      await new RuntimeContextPolicyRepository(db.pool).write(identity, "space", home, {
+        base_version_id: null, policy: { constraints: {}, preferences: {} }, reason: "Personal Space test policy",
+      });
+      const snapshots = new ExecutionControlSnapshotRepository(db.pool);
+      const scope = await snapshots.resolveEffectiveBindingsForRun(running);
+      await new WorkContextService(db.pool).ensureForInvocation(identity, scope.workContextScopeId, {
+        agentId: running.agent_id, runtimeProfileId: running.runtime_profile_id ?? null,
+      });
+      const bindings = await snapshots.resolveEffectiveBindingsForRun(running);
+      await snapshots.createForRun(running, await new RuntimeContextPolicyRepository(db.pool).resolveForExecution({
+        ...identity, projectId: bindings.projectId, projectFolderId: bindings.projectFolderId, agentId: bindings.agentId,
+      }), {}, bindings);
+      const dispatcher = await SystemActionDispatcher.create(config, running);
+      const search = async (query: string) => (await withRunToolRequest({ launchId, startedAt: Date.now() }, () => dispatcher.dispatch({
+        id: randomUUID(), name: "source.retrieval.search", arguments_json: JSON.stringify({ query, mode: "lexical" }),
+      }))).modelResult as { ok: boolean; items?: Array<{ object_type: string; object_id: string; snippet: string | null }> };
+
+      // The owner's own Source and one item of it, indexed for retrieval.
+      const owner = { spaceId: home, ownerUserId: f.owner.userId };
+      const feed = await seedSourceConnection(db.pool, owner);
+      await setSourceConnectionPolicy(db.pool, feed, owner);
+      const item = randomUUID();
+      await db.pool.query(
+        `INSERT INTO source_items (id,space_id,owner_user_id,visibility,connection_id,item_type,title,first_seen_at,last_seen_at,content_state,retention_policy,excerpt,created_at,updated_at)
+         VALUES ($1,$2,$3,'private',$4,'feed_entry','Obsidianite memo',now(),now(),'excerpt_saved','summary_only','Obsidianite feed excerpt',now(),now())`,
+        [item, home, f.owner.userId, feed]);
+      await reindexSourceItemAndEvidenceForRetrieval(db.pool, { spaceId: home, itemId: item, trigger: "test" });
+      const connection = async () => (await db.pool.query("SELECT access_revision FROM source_connections WHERE id=$1", [feed])).rows[0].access_revision;
+      const revision = await connection();
+      const stored = async () => parseSourceDependencies(((await db.pool.query<{ meta: Record<string, unknown> }>(
+        "SELECT metadata_json AS meta FROM sessions WHERE id=$1", [session])).rows[0]!.meta.personal_model_context_source_dependencies as Record<string, unknown>)?.[home]);
+      const itemHit = (result: Awaited<ReturnType<typeof search>>) => (result.items ?? []).filter(hit => hit.object_id === item);
+      const continued = (record: SourceDependencies) => withQueryableTransaction(db.pool, tx => sourceDependenciesHeld(tx, home, record,
+        { viewerUserId: f.owner.userId, agentId: running.agent_id }));
+
+      const searchHits = async () => (await db.pool.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM content_access_logs WHERE run_id=$1 AND access_type='search_hit' AND resource_id=$2", [id, item])).rows[0]!.n;
+      const readLogged = async () => (await db.pool.query<{ ids: string[] }>(
+        "SELECT resource_ids_json AS ids FROM agent_data_read_logs WHERE run_id=$1 AND action_id='source.retrieval.search'", [id])).rows
+        .flatMap(row => row.ids).filter(value => value === item).length;
+      /** The Session's retained context as the queued turn, the launch's bind and a later history read judge it. */
+      const stale = async () => {
+        const record = (await db.pool.query("SELECT * FROM runs WHERE id=$1", [id])).rows[0];
+        return {
+          queued: await personalResumeStale(db.pool, record, { lock: false }),
+          bound: await withQueryableTransaction(db.pool, tx => personalResumeStale(tx, record, { lock: true })),
+          history: [...(await personalHistoryWithheld(db.pool, { spaceId: home, sessionId: session },
+            { lock: true, recipient: { agentId: running.agent_id, destination: async () => "external_provider" as const } }))!.runs].includes(id),
+        };
+      };
+
+      // Given: the snippet, audited, and recorded through the item's own read at full level with the reader's generation.
+      expect(itemHit(await search("Obsidianite"))).toEqual([expect.objectContaining({ object_type: "source_item", snippet: expect.stringContaining("Obsidianite") })]);
+      // The owner's own item: the Agent's read log records it (B11 logs only another person's content).
+      expect(await readLogged()).toBe(1);
+      const audited = [await searchHits(), await readLogged()];
+      expect(await stale()).toEqual({ queued: false, bound: false, history: false });
+      const first = (await stored())!;
+      expect(first.roots).toEqual(expect.arrayContaining([
+        { resource_type: "source_item", id: item, gate: "item", level: "full", generation: expect.any(String) },
+      ]));
+      expect(first.roots).not.toContainEqual({ resource_type: "source_item", id: item });
+      expect(await continued(first)).not.toBeNull();
+      // The item handed to another member and shared at summary level only: the search no longer gives it, and the
+      // earlier delivery is not continued.
+      await db.pool.query("UPDATE source_items SET owner_user_id='user-2', visibility='space_shared', access_level='summary' WHERE id=$1", [item]);
+      const refused = await search("Obsidianite");
+      expect(itemHit(refused)).toEqual([]);
+      expect(JSON.stringify(refused)).not.toContain("Obsidianite feed excerpt");
+      // Nothing of the refused hit is audited or logged.
+      expect([await searchHits(), await readLogged()]).toEqual(audited);
+      expect(await continued(first)).toBeNull();
+      expect(await stale()).toEqual({ queued: true, bound: true, history: true });
+      // Shared in full: given again under a new generation, which continues on its own.
+      await db.pool.query("UPDATE source_items SET access_level='full' WHERE id=$1", [item]);
+      expect(itemHit(await search("Obsidianite"))).toHaveLength(1);
+      expect(await continued(first)).toBeNull();
+      const earlier = first.roots.find(root => root.id === item)!.generation;
+      const regained = (await stored())!.roots.find(root => root.resource_type === "source_item" && root.id === item && root.generation !== earlier)!;
+      const record = { ...first, roots: [regained] };
+      expect(await continued(record)).not.toBeNull();
+      // Revoked (made private to its owner) and shared again: the delivery before the revocation is not continued.
+      await db.pool.query("UPDATE source_items SET visibility='private' WHERE id=$1", [item]);
+      expect(itemHit(await search("Obsidianite"))).toEqual([]);
+      expect(await continued(record)).toBeNull();
+      await db.pool.query("UPDATE source_items SET visibility='space_shared' WHERE id=$1", [item]);
+      expect(itemHit(await search("Obsidianite"))).toHaveLength(1);
+      expect(await continued(record)).toBeNull();
+      expect(await connection()).toBe(revision);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("shares the personal Session across Web and WeChat while switching managed backends", async () => {
     const f = await setupBridge(false);
     await db.pool.query(`INSERT INTO spaces (id,name,type,created_by_user_id,created_at,updated_at)
       VALUES ('wechat-home-space','Personal','personal',$1,now(),now());
@@ -1149,17 +2900,16 @@ describe("WeChat Room bridge", () => {
         wechat_model_alternatives: ["opencode/deepseek-v4-flash-free"],
       },
     });
-    expect(run.instruction).toContain("RAINVER_WECHAT_INTENT");
     await f.bridge.receiveDue();
     expect((await db.pool.query("SELECT personal_run_id FROM wechat_room_inputs WHERE vendor_message_id='11'")).rows)
       .toEqual([{ personal_run_id: run.id }]);
     const runs = new PgRunRepository(db.pool);
     const queued = (await runs.getRun("wechat-home-space", run.id))!;
-    async function finishPersonal(runId: string, threadId: string, text: string, vendorSession: string) {
+    async function finishPersonal(runId: string, threadId: string, text: string, vendorSession: string, result = {}) {
       await dispatchQueuedRoomRuns([runId], "wechat-home-space");
       await db.pool.query(
         `UPDATE runs SET status='succeeded', output_json=$2::jsonb, ended_at=now() WHERE id=$1`,
-        [runId, JSON.stringify({ schema_version: "run_output.v1", status: "succeeded", summary: text, result: {}, output_manifest: [] })],
+        [runId, JSON.stringify({ schema_version: "run_output.v1", status: "succeeded", summary: text, result, output_manifest: [] })],
       );
       await settleThreadTurn(threadId, {
         lastRunId: runId, vendorSessionId: vendorSession, sessionReset: false, landed: true,
@@ -1173,7 +2923,7 @@ describe("WeChat Room bridge", () => {
     await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id='11'");
     await f.bridge.deliverPending();
     expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("Private reply");
-    const settingsApp = buildModuleServer(config, [notificationsModule, sessionsModule]);
+    const settingsApp = buildModuleServer(config, [notificationsModule, sessionsModule, agentsModule]);
     try {
       __setAuthIdentityForTests({ ...f.owner, spaceId: "wechat-home-space" });
       const sessions = new PgSessionRepository(db.pool);
@@ -1203,9 +2953,10 @@ describe("WeChat Room bridge", () => {
       const withEvidence = await settingsApp.inject({ method: "GET", url });
       expect(withEvidence.json().last_reply).toEqual({ model: "opencode/observed" });
       const selection = { mode: "cli", runtime_profile_id: profile.id, model: "opencode/deepseek-v4-flash-free", fallback: true };
-      const save = await settingsApp.inject({ method: "PUT", url, payload: selection });
+      const save = await settingsApp.inject({ method: "PUT", url: "/api/v1/me/assistant/model", payload: selection });
       expect(save.statusCode, save.body).toBe(200);
       expect(save.json().selection).toEqual(selection);
+      expect((await settingsApp.inject({ method: "GET", url })).json().selection).toEqual(selection);
       expect((await settingsApp.inject({ method: "GET", url: "/api/v1/me/connectors/wechat/room" })).statusCode).toBe(404);
     } finally {
       __setAuthIdentityForTests(null);
@@ -1286,6 +3037,9 @@ describe("WeChat Room bridge", () => {
       const legacy = { mode: "api", provider_id: apiProvider, model: "test-model", fallback: false };
       await db.pool.query("UPDATE personal_notification_connectors SET home_reply_model=$1 WHERE user_id=$2 AND channel='wechat'",
         [JSON.stringify(legacy), f.owner.userId]);
+      const sharedSetting = (await switchApp.inject({ method: "GET", url })).json().selection;
+      expect(sharedSetting.model).toBe("opencode/deepseek-v4-flash-free");
+      await db.pool.query("UPDATE sessions SET metadata_json=metadata_json - 'personal_reply_model' WHERE id=$1", [queued.session_id]);
       const settings = await switchApp.inject({ method: "GET", url });
       expect(settings.json().selection).toEqual(switches[1]!.selection);
       expect(settings.json().options).toEqual(expect.arrayContaining([
@@ -1351,46 +3105,62 @@ describe("WeChat Room bridge", () => {
       FROM wechat_room_inputs WHERE vendor_message_id='16'`)).rows)
       .toEqual([{ status: "accepted", personal_run_id: null, inbound_text_ref: null }]);
 
-    const modelTurns = [
-      { text: "我参与了哪些项目，能帮忙查查吗？", result: '{"kind":"projects"}', expected: "Room Project" },
-      { text: "给 Room Project 建个任务：清理草稿", result: '{"kind":"task_create","query":"Room Project"}', expected: "确认发送你的原文" },
-      { text: "新建任务列表的设计思路是什么", result: "先明确任务的状态和展示顺序。", expected: "明确任务的状态" },
-      { text: "进入下一步", result: "接下来可以验证设计。", expected: "接下来可以验证" },
-      { text: "  请不要外发这份草稿  ", result: "我会保留草稿。", expected: "我会保留草稿" },
-      { text: "  What does link only mean?  ", result: "It means sharing a URL.", expected: "sharing a URL" },
-      { text: "QuartzNotebook 那份资料帮我翻一下，link only", result: '{"kind":"materials","query":"QuartzNotebook"}', expected: "请在 Rainver 内查找和查看内容" },
-      { text: "Weekly review 那段旧聊天帮我翻一下，请不要外发", result: '{"kind":"history","query":"Weekly review"}', expected: "请在 Rainver 内查找和查看内容" },
-      { text: "Weekly review 那段旧聊天帮我翻一下", result: '{"kind":"history","query":"Weekly review"}', expected: "wechatResult" },
-      { text: "帮忙打开 Other conversation 吧", result: '{"kind":"switch","query":"Other conversation","target":"conversation"}', expected: "确认切换对话" },
-    ];
-    for (const [index, turn] of modelTurns.entries()) {
-      const id = 41 + index;
-      await f.setUpdates(`model-intent-${id}`, [inbound(id, turn.text)]);
-      await f.bridge.receiveDue();
-      await f.bridge.deliverPending();
-      const modelRun = (await db.pool.query(
-        `SELECT r.id,r.host_task_thread_id FROM wechat_room_inputs i JOIN runs r ON r.id=i.personal_run_id
-           WHERE i.vendor_message_id=$1`, [String(id)],
-      )).rows[0]!;
-      expect(modelRun).toBeDefined();
-      const output = turn.result.startsWith("{") ? `RAINVER_WECHAT_INTENT ${turn.result}` : turn.result;
-      await finishPersonal(modelRun.id, modelRun.host_task_thread_id, output, "vendor-15");
-      await db.pool.query("UPDATE wechat_room_inputs SET next_check_at=now() WHERE vendor_message_id=$1", [String(id)]);
-      await f.bridge.deliverPending();
-      await f.bridge.deliverPending();
-      const sent = JSON.stringify(f.sends.find(send => send.msg.context_token === `context-${id}`)?.msg);
-      expect(sent).toContain(turn.expected);
-      if (turn.expected.startsWith("请在 Rainver 内查找")) {
-        expect((await db.pool.query("SELECT lookup_pointers FROM wechat_room_inputs WHERE vendor_message_id=$1", [String(id)])).rows)
-          .toEqual([{ lookup_pointers: null }]);
-      }
-      expect(JSON.stringify(f.sends.at(-1)?.msg)).not.toContain("RAINVER_WECHAT_INTENT");
+    // Browser dispatch remains usable after disconnect and cannot create a
+    // WeChat outbound receipt. Replaying a lost response returns the same Run.
+    await f.connector.disconnect(f.owner.userId);
+    const web = buildModuleServer(config, [agentsModule]);
+    const base = "/api/v1/me/assistant";
+    try {
+      __setAuthIdentityForTests(f.owner);
+      const payload = { text: "Continue in the browser", request_id: randomUUID() };
+      const send = (body = payload) => web.inject({ method: "POST", url: base + "/turns", payload: body });
+      const [first, replay] = await Promise.all([send(), send()]);
+      expect(first.statusCode, first.body).toBe(202);
+      expect(replay.statusCode, replay.body).toBe(202);
+      expect(replay.json()).toEqual(first.json());
+      expect((await send({ ...payload, text: "Different text" })).statusCode).toBe(409);
+      expect((await send({ ...payload, request_id: randomUUID() })).statusCode).toBe(409);
+      const webRun = (await runs.getRun("wechat-home-space", first.json().run_id))!;
+      expect(webRun).toMatchObject({ session_id: queued.session_id, project_id: null, visibility: "private" });
+      expect(webRun.model_override_json).toHaveProperty("wechat_personal_reply", true);
+      expect(webRun.model_override_json).not.toHaveProperty("wechat_reply");
+      await finishPersonal(webRun.id, webRun.host_task_thread_id!, "Browser reply", "vendor-15", {
+        asked_user: { question: "Which option?", options: ["One", "Two"] },
+      });
+      const transcript = await web.inject({ url: base });
+      expect(transcript.statusCode, transcript.body).toBe(200);
+      expect(transcript.json()).toMatchObject({
+        busy: false,
+        messages: expect.arrayContaining([
+          expect.objectContaining({ content: "Continue in the browser" }),
+          expect.objectContaining({ content: "Reply 15" }),
+          expect.objectContaining({ content: expect.stringContaining("Which option?"), awaiting_answer: true }),
+        ]),
+      });
+      const latestReply = await web.inject({ url: base + "/latest-reply" });
+      expect(latestReply.statusCode, latestReply.body).toBe(200);
+      expect(latestReply.json()).toEqual({
+        reply_id: transcript.json().messages.find((m: { awaiting_answer?: boolean }) => m.awaiting_answer).id,
+      });
+      __setAuthIdentityForTests({ spaceId: f.owner.spaceId, userId: "user-2" });
+      const other = await web.inject({ url: base + "/latest-reply" });
+      expect(other.statusCode, other.body).toBe(200);
+      expect(other.json()).toEqual({ reply_id: null });
+      __setAuthIdentityForTests(f.owner);
+      const answer = await send({ text: "One", request_id: randomUUID() });
+      expect(answer.statusCode, answer.body).toBe(202);
+      expect(await runs.getRun("wechat-home-space", answer.json().run_id)).toMatchObject({
+        session_id: webRun.session_id, host_task_thread_id: webRun.host_task_thread_id,
+      });
+      expect((await db.pool.query("SELECT id FROM wechat_room_inputs WHERE personal_run_id=$1", [webRun.id])).rows).toEqual([]);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await web.close();
     }
 
     const history = (await db.pool.query("SELECT content FROM messages WHERE session_id=$1 ORDER BY created_at,id", [queued.session_id]))
       .rows.map(message => message.content);
     expect(history).toEqual(expect.arrayContaining(["  Hello in my private chat  ", "Personal turn 13", "Personal turn 14", "Personal turn 15", "Reply 15"]));
-    expect(history).toEqual(expect.arrayContaining(modelTurns.map(turn => turn.text)));
     expect(history).not.toContain("Refused turn");
     expect(await f.readQueue()).toEqual([]);
   });
@@ -1829,7 +3599,7 @@ describe("WeChat Room bridge", () => {
     expect(JSON.stringify(f.sends.at(-1)?.msg)).toContain("该对话已无法在微信继续");
   });
 
-  it("delivers a persisted Room baseline and withholds restricted or unproven taint", async () => {
+  it("delivers a persisted Room baseline, keeps an unverifiable Brief from the model and withholds unproven taint", async () => {
     const f = await setupBridge();
     const kernel = new ProjectKernelService(db.pool);
     const projectId = "project-1";
@@ -1840,7 +3610,9 @@ describe("WeChat Room bridge", () => {
       await kernel.publishBrief(f.owner, projectId, String(draft.id));
     }
     await publishBrief();
-    const cases = ["baseline", "mismatched_prompt", "plugin", "missing", "legacy", "malformed", "mismatched_brief", "restricted"] as const;
+    // A plugin read comes after every case that must still prove a baseline in its conversation: each later turn of it
+    // inherits the read (the resumed session holds it), so none of them could prove a Room baseline of its own.
+    const cases = ["baseline", "mismatched_prompt", "missing", "legacy", "malformed", "plugin", "mismatched_brief", "restricted"] as const;
     for (const [index, source] of cases.entries()) {
       const conversation = source === "restricted" ? f.other : f.first;
       if (source === "mismatched_brief") {
@@ -1864,6 +3636,9 @@ describe("WeChat Room bridge", () => {
         const deliveredText = delivery.message_blocks.map((block) => block.content).join("\n");
         expect(deliveredText).toContain(goal);
         expect(deliveredText).toContain("A formal Project goal/core problem is already defined");
+        // The goal reaches the model only as this Run's gated Brief item, never in the prompt shared by every recipient.
+        const prompt = (await db.pool.query<{ prompt: string }>("SELECT prompt FROM runs WHERE id=$1", [runId])).rows[0]!.prompt;
+        expect(prompt).not.toContain(goal);
         expect(deliveredText).toContain("[Room execution rules]");
         const agent = (await db.pool.query<{system_prompt: string}>(
           `SELECT version.system_prompt FROM runs run
@@ -1876,9 +3651,13 @@ describe("WeChat Room bridge", () => {
       const proof = (await db.pool.query<{ baseline: boolean }>(
         "SELECT (context_taint_json->>'room_reply_baseline_only')::boolean AS baseline FROM runs WHERE id=$1", [runId],
       )).rows[0]?.baseline;
-      expect(proof).toBe(!["mismatched_prompt", "mismatched_brief", "restricted"].includes(source));
+      // A Brief whose citation cannot be verified never reaches the model: the
+      // turn then carries only its baseline, so nothing restricted taints it.
+      expect(proof).toBe(!["mismatched_prompt", "mismatched_brief"].includes(source));
       if (source === "restricted") {
-        expect(delivery.message_blocks.map((block) => block.content).join("\n")).toContain("restricted-reference");
+        const deliveredText = delivery.message_blocks.map((block) => block.content).join("\n");
+        expect(deliveredText).not.toContain("restricted-reference");
+        expect(deliveredText).not.toContain(goal);
       }
       await f.finish(runId, `Answer with ${source} provenance`);
       if (source === "plugin") {
@@ -1904,9 +3683,35 @@ describe("WeChat Room bridge", () => {
       (send.msg.item_list as Array<{ text_item: { text: string } }>)[0]!.text_item.text);
     expect(replies).toHaveLength(cases.length);
     expect(replies[0]).toMatch(/ · First conversation\n\nAnswer with baseline provenance$/);
-    expect(replies.slice(1)).toEqual(cases.slice(1).map(() => "Rainver\n\n请在 Rainver 查看回复。"));
+    expect(replies.slice(1, -1)).toEqual(cases.slice(1, -1).map(() => "Rainver\n\n请在 Rainver 查看回复。"));
+    // The restricted Brief was kept from the model, so that reply is baseline-only and relayed.
+    expect(replies.at(-1)).toMatch(/ · Other conversation\n\nAnswer with restricted provenance$/);
     expect((await db.pool.query("SELECT status FROM wechat_room_inputs WHERE vendor_message_id IN ('1','2','3','4','5','6','7','8') ORDER BY vendor_message_id")).rows)
       .toEqual(cases.map(() => ({ status: "accepted" })));
+  });
+
+  it.each(["queued", "released"])("settles a %s WeChat input when Room access is revoked", async (state) => {
+    const f = await setupBridge();
+    const text = "Question before revocation";
+    await f.setUpdates("late-revocation", [inbound(1, text)]);
+    await f.bridge.receiveDue();
+    if (state === "released") {
+      await expect(f.discussions.releaseQueued(f.owner.spaceId, f.first.id)).resolves.toBe("released");
+      await f.finish(await f.runFor(f.first.id, text), "Private Room answer");
+    }
+    await db.pool.query("DELETE FROM room_user_members WHERE space_id=$1 AND user_id=$2", [f.owner.spaceId, f.owner.userId]);
+
+    await f.bridge.deliverPending();
+    await f.bridge.deliverPending();
+
+    const sends = f.sends.filter((send) => send.msg.context_token === "context-1");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]!.msg.item_list).toEqual([
+      { type: 1, text_item: { text: "Rainver\n\n该对话已无法在微信继续，请回 Rainver 查看。" } },
+    ]);
+    expect(await f.readQueue()).toEqual([{
+      content: text, session_id: f.first.id, status: state === "queued" ? "withdrawn" : "released",
+    }]);
   });
 
   it("keeps late replies bound to their source and suppresses them after access or binding revocation", async () => {
@@ -2928,11 +4733,21 @@ describe("Room workflow (real Postgres)", () => {
     await addRoomMember(created.room.id, "user-2");
     const conversation = await seedConversation(owner, created.room.id, "Member speaks");
     const dispatched = await service.sendMessage(member, created.room.id, conversation.id, { content: "Member task." });
+    expect(dispatched.message).toMatchObject({ user_id: member.userId, author_display_name: "Room Member" });
     const groupId = dispatched.task_group_ids[0]!;
     await expect(groupService.getGroup(member, groupId)).resolves.toMatchObject({ group: { id: groupId, manager_user_id: "user-2" } });
     expect((await groupService.listGroups(member, { limit: 50, offset: 0 })).items.map((group) => group.id)).toContain(groupId);
 
     await service.removeUser(owner, created.room.id, "user-2");
+
+    const page = { limit: 20, offset: 0 };
+    const authoredMessage = { id: dispatched.message.id, user_id: member.userId, author_display_name: "Room Member" };
+    await expect(service.listMessages(owner, created.room.id, conversation.id, page))
+      .resolves.toMatchObject({ items: expect.arrayContaining([expect.objectContaining(authoredMessage)]) });
+    await expect(service.listMessages(owner, created.room.id, conversation.id, { ...page, message_id: dispatched.message.id }))
+      .resolves.toMatchObject({ items: [authoredMessage] });
+    await expect(service.listMessages(member, created.room.id, conversation.id, page))
+      .rejects.toMatchObject({ statusCode: 404 });
 
     await expect(groupService.getGroup(member, groupId)).rejects.toMatchObject({ statusCode: 404 });
     await expect(groupService.getTimeline(member, groupId, { limit: 20, offset: 0 })).rejects.toMatchObject({ statusCode: 404 });
@@ -3505,6 +5320,28 @@ describe("Room workflow (real Postgres)", () => {
       statusCode: 404,
       message: "The managed Assistant can only run through a Room conversation",
     });
+  });
+
+  it("retries a Room model handoff using the currently saved selection", async ctx => {
+    if (!db.available || !service) return ctx.skip();
+    const owner = { spaceId: "space-1", userId: "user-1" };
+    const created = await service.createRoom(owner, { project_id: "project-1", title: "Model switch" });
+    const conversation = await seedConversation(owner, created.room.id, "Model switch");
+    const sent = await service.sendMessage(owner, created.room.id, conversation.id, {
+      content: "Continue this turn.",
+      backends: [{ agent_id: "agent-1", runtime_profile_id: "runtime-cli" }],
+    });
+    await dispatchQueuedRoomRuns(sent.run_ids);
+    const model = (value: string) => [{ id: "model", category: "model", type: "select", value }];
+    await db.pool.query(`UPDATE runs SET status='failed',error_json='{"error_code":"runtime_model_handoff_required"}',
+      model_override_json=model_override_json||jsonb_build_object('acp_session_config',$2::jsonb) WHERE id=$1`,
+      [sent.run_ids[0], JSON.stringify(model("gpt-5.6-sol"))]);
+    await db.pool.query("UPDATE session_conversation_backends SET session_config_json=$2::jsonb WHERE session_id=$1 AND agent_id='agent-1'",
+      [conversation.id, JSON.stringify(model("gpt-6.2-sol"))]);
+    await db.pool.query("UPDATE host_threads SET dispatch_lock_id=NULL WHERE session_id=$1", [conversation.id]);
+    const retried = await service.retryMessage(owner, created.room.id, conversation.id, { run_id: sent.run_ids[0]! });
+    const next = await new PgRunRepository(db.pool).getRun(owner.spaceId, retried.run_ids[0]!);
+    expect(next?.model_override_json).toMatchObject({ acp_session_config: model("gpt-6.2-sol") });
   });
 
   it("retries a Skill-only Room message with its original recipient and package version", async ctx => {
@@ -4454,12 +6291,44 @@ describe("Room workflow (real Postgres)", () => {
       await expect(service.listMessages(owner, created.room.id, other.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [] });
 
+      // The Project directory names the Runs its is_running rests on, with their status versions, from the same read.
+      const directoryRow = async (viewer: typeof owner) => (await service!.listProjectConversations(
+        viewer, created.room.project_id, { limit: 50, offset: 0, enrol: false },
+      )).items.find(item => item.id === conversation.id);
+      const statusVersion = async (runId: string) => Number((await db.pool.query<{ status_version: number }>(
+        "SELECT status_version FROM runs WHERE id = $1", [runId],
+      )).rows[0]!.status_version);
+      const named = async (viewer: typeof owner) => new Map(((await directoryRow(viewer))?.running_runs ?? []).map(run => [run.run_id, run.status_version]));
+      expect(await named(member)).toEqual(new Map([[parent, await statusVersion(parent)], [child, await statusVersion(child)]]));
+      expect(await directoryRow(member)).toMatchObject({ is_running: true });
+
       await db.pool.query("UPDATE runs SET visibility = 'private' WHERE id = $1", [child]);
       await expect(service.listMessages(member, created.room.id, conversation.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [parent] });
+      // A Run the viewer cannot read is never named; the row says only that it is running.
+      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: null });
+      expect(new Set((await directoryRow(owner))?.running_runs?.map(run => run.run_id))).toEqual(new Set([parent, child]));
       await db.pool.query("UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1", [child]);
       await expect(service.listMessages(owner, created.room.id, conversation.id, { limit: 50, offset: 0 }))
         .resolves.toMatchObject({ active_run_ids: [parent] });
+      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: await statusVersion(parent) }] });
+      // Held for review is not running in the directory, and names nothing.
+      const beforeHold = await statusVersion(parent);
+      await db.pool.query("UPDATE runs SET status = 'waiting_for_review' WHERE id = $1", [parent]);
+      expect(await statusVersion(parent)).toBe(beforeHold + 1);
+      expect(await directoryRow(member)).toMatchObject({ is_running: false, running_runs: [] });
+      // Resumed after review under the same id: a later version than the hold, so a late
+      // projection of the hold can never answer this read.
+      await db.pool.query("UPDATE runs SET status = 'running' WHERE id = $1", [parent]);
+      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: beforeHold + 2 }] });
+      // Failed, then requeued under the same id: again a later version than the failure.
+      await db.pool.query("UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1", [parent]);
+      await db.pool.query("UPDATE runs SET status = 'queued', ended_at = NULL WHERE id = $1", [parent]);
+      expect(await directoryRow(member)).toMatchObject({ is_running: true, running_runs: [{ run_id: parent, status_version: beforeHold + 4 }] });
+      // Only a status change moves it, and no writer sets it.
+      await db.pool.query("UPDATE runs SET status = 'queued', updated_at = now() WHERE id = $1", [parent]);
+      await db.pool.query("UPDATE runs SET status_version = 0 WHERE id = $1", [parent]);
+      expect(await statusVersion(parent)).toBe(beforeHold + 4);
     });
 
     it("sends an idle Room message without waiting for live-input audience locks", async (ctx) => {
@@ -4487,6 +6356,195 @@ describe("Room workflow (real Postgres)", () => {
         await holder.query("ROLLBACK").finally(() => holder.release());
         await sending;
       }
+    });
+
+    it("gives a member's personal Assistant the Room messages people wrote — however their text was entered — paged among them alone, by passages for a long text, with a receipt its card is told and a context the Space switch alone retires", async (ctx) => {
+      if (!db.available || !service) return ctx.skip();
+      const { owner, created, conversation } = await roomWithSpecialist("Person body");
+      const room = created.room.id, session = conversation.id;
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+      const runtime = await operationRuntime(config);
+      const reader = "user-2";
+      await addRoomMember(room, reader);
+      await updateSpaceRetrievalSettings(db.pool, "space-1", { external_egress_enabled: true });
+
+      // Messages sent through the Room's formal send, each describing (or not) how its text was entered.
+      const send = async (content: string, text_origin?: "typed" | "appended") => {
+        const receipt = await runtime.execute("room.message.send", {
+          room_id: room, session_id: session, queue: true, content, ...(text_origin && { text_origin }),
+        }, sessionActor(owner), randomUUID(), randomUUID());
+        expect(receipt.http_status, JSON.stringify(receipt.body)).toBe(201);
+        return (receipt.body as { data: { status: string } }).data.status;
+      };
+      const messageId = async (content: string) => (await db.pool.query<{ id: string }>(
+        "SELECT id FROM messages WHERE session_id=$1 AND content=$2", [session, content])).rows[0]?.id;
+      const freeTurn = async () => {
+        const runs = (await db.pool.query<{ id: string }>(
+          "SELECT id FROM runs WHERE session_id=$1 AND status IN ('queued','running')", [session])).rows.map(row => row.id);
+        await dispatchQueuedRoomRuns(runs);
+        for (const run of runs) {
+          await db.pool.query("UPDATE runs SET status='succeeded', ended_at=now(), updated_at=now() WHERE id=$1", [run]);
+          await releaseConversationTurn(run);
+          await seedChatCompletion(run);
+        }
+      };
+      // A long text: past the page's passage, with a character of two code units across its first passage's end.
+      const LONG = `${"L".repeat(1_999)}😀${"M".repeat(6_000)}😀${"N".repeat(3_000)}LONG-END`;
+      expect(await send("Book the venue for Friday", "typed")).toBe("sent");
+      // Sent while the turn is busy: it waits, and the queued release posts it with what it said.
+      expect(await send("Friday at ten works", "typed")).toBe("queued");
+      await freeTurn();
+      const discussions = new RoomDiscussionService(config, db.pool);
+      expect(await discussions.releaseQueued("space-1", session)).toBe("released");
+      await freeTurn();
+      expect(await send("Look at this\n\nPASTED-BODY", "appended")).toBe("sent");
+      await freeTurn();
+      expect(await send("UNDESCRIBED text")).toBe("sent");
+      await freeTurn();
+      expect(await send(LONG, "appended")).toBe("sent");
+      await freeTurn();
+      const typed = await messageId("Book the venue for Friday"), queued = await messageId("Friday at ten works");
+      const pasted = await messageId("Look at this\n\nPASTED-BODY"), undescribed = await messageId("UNDESCRIBED text");
+      const long = await messageId(LONG);
+      // A person's message written before any description was kept, an Agent's reply, a Gmail summary a member shared
+      // into the Room (its text copied from their mail), and a person's message with an attachment.
+      const [history, reply, shared, attached] = await seedConversationMessages(db.pool, { space: "space-1", session, messages: [
+        { id: randomUUID(), role: "user", content: "HISTORY body", userId: owner.userId, metadata: { room_id: room } },
+        { id: randomUUID(), role: "assistant", content: "AGENT-REPLY body", senderAgentId: "agent-2", metadata: { room_id: room, status: "succeeded" } },
+        { id: randomUUID(), role: "user", content: "GMAIL-SHARED summary", userId: owner.userId, metadata: {
+          room_id: room, shared_from: "private_gmail_summary", sensitive_reads: [{ plugin_id: "gmail", owner_user_id: owner.userId }], sensitive_reads_version: 2 } },
+        { id: randomUUID(), role: "user", content: "See the floor plan", userId: owner.userId, metadata: { room_id: room } },
+      ] });
+      await withQueryableTransaction(db.pool, async client => {
+        // Its image's media row is not this test's concern: only that the message carries a part.
+        await client.query("SET LOCAL session_replication_role = replica");
+        await client.query(
+          `INSERT INTO message_input_parts (id,space_id,session_id,message_id,position,kind,media_id,display_name,media_type,byte_size,sha256)
+           VALUES ($1,'space-1',$2,$3,0,'image',$4,'ATTACHED-PLAN.png','image/png',1,$5)`,
+          [randomUUID(), session, attached, randomUUID(), "a".repeat(64)]);
+      });
+      // How each formal send's text was entered is kept as its description — and decides nothing below.
+      expect((await db.pool.query("SELECT message_id,origin FROM room_message_text_origins WHERE session_id=$1 ORDER BY created_at", [session])).rows)
+        .toEqual([{ message_id: typed, origin: "typed" }, { message_id: queued, origin: "typed" },
+          { message_id: pasted, origin: "appended" }, { message_id: long, origin: "appended" }]);
+
+      // The member's personal Assistant, reading the conversation as the member.
+      const home = randomUUID();
+      await db.pool.query("INSERT INTO spaces (id,name,type,created_by_user_id,created_at,updated_at) VALUES ($1,'Personal','personal',$2,now(),now())", [home, reader]);
+      await db.pool.query("INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())",
+        [randomUUID(), home, reader]);
+      const assistant = randomUUID(), assistantVersion = randomUUID();
+      const turn = async () => {
+        const id = randomUUID();
+        await seedRun(db.pool, { id, space: home, owner: reader, agent: assistant, version: assistantVersion, existingAgent: Boolean(
+          (await db.pool.query("SELECT 1 FROM agents WHERE id=$1", [assistant])).rowCount) });
+        await db.pool.query("UPDATE agents SET agent_kind='system_assistant',project_id=NULL WHERE id=$1", [assistant]);
+        const own = await createPersonalAssistantSession(db.pool, home, reader);
+        const allowance = [...dispatchToolAllowance(), PERSONAL_ACCOUNT_READ_ACTION];
+        const grants = await buildRunToolGrants(allowance, { allowed_tools: allowance });
+        await db.pool.query(
+          `UPDATE runs SET status='running',project_id=NULL,session_id=$2,instructed_by_user_id=$3,owner_user_id=$3,
+                  visibility='private',trigger_origin='manual',parent_run_id=NULL,
+                  model_override_json='{"wechat_personal_reply":true}'::jsonb,permission_snapshot_json=$4::jsonb WHERE id=$1`,
+          [id, own.id, reader, JSON.stringify({ tool_grants: grants, scenario_tool_allowance: allowance })]);
+        const launch = randomUUID();
+        await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,launch_id,created_at,updated_at)
+                             VALUES ($1,$2,$3,1,'running',$4,now(),now())`, [randomUUID(), home, id, launch]);
+        const token = await new PgRunToolIdentityRepository(db.pool).issue({ id, space_id: home }, 60_000, null, launch);
+        const read = async (query?: Record<string, string>) => {
+          const response = await runTool(config, id, token, PERSONAL_ACCOUNT_READ_ACTION,
+            { kind: "entry", space_id: "space-1", read: "rooms.conversation_messages", params: { roomId: room, sessionId: session }, ...(query && { query }) });
+          expect(response.statusCode, response.body).toBe(200);
+          return response.json();
+        };
+        return { id, session: own.id, read };
+      };
+      const items = (result: unknown) => (result as { result: { result: { items: Array<Record<string, unknown>> } } }).result.result.items;
+      const stale = async (run: { id: string }) =>
+        personalResumeStale(db.pool, (await db.pool.query("SELECT * FROM runs WHERE id=$1", [run.id])).rows[0], { lock: false });
+      const receipts = async (run: { id: string }) => (await db.pool.query<{ m: Record<string, any> }>(
+        `SELECT metadata_json AS m FROM run_events WHERE run_id=$1 AND event_type='action_completed' AND status='succeeded' ORDER BY event_index`, [run.id])).rows.map(row => row.m);
+      const people = [typed, queued, pasted, undescribed, long, history, attached];
+      const held = new RegExp(`AGENT-REPLY|GMAIL-SHARED|ATTACHED-PLAN|${reply}|${shared}|withheld|unverifiable|skipped`);
+
+      const readRun = await turn();
+      const given = await readRun.read();
+      // Every message a person wrote, typed or not, described or not, in transcript order; nothing else of the page.
+      expect(given).toMatchObject({ delivered: true, result: { result: { limit: 200, offset: 0 } } });
+      expect(Object.keys((given as { result: { result: object } }).result.result).sort()).toEqual(["items", "limit", "offset"]);
+      expect(items(given).map(item => item.id)).toEqual(people);
+      expect(JSON.stringify(given)).not.toMatch(held);
+      expect(Object.keys(items(given)[0]!).sort()).toEqual(["author_display_name", "content", "created_at", "id", "role", "room_id", "session_id", "space_id", "user_id"]);
+      expect(items(given).find(item => item.id === attached)).toMatchObject({ content: "See the floor plan" });
+      // The long text: its first passage in whole characters, where it ends and where to read on.
+      const first = items(given).find(item => item.id === long)!;
+      expect(first).toMatchObject({ content: "L".repeat(1_999), text_offset: 0, text_end: 1_999, text_length: LONG.length, next_text_offset: 1_999 });
+      // Read on with the message and the offset, passage after passage, to the end: the whole text, nothing twice.
+      let text = first.content as string, next = first.next_text_offset as number | undefined, passages = 1;
+      while (next !== undefined) {
+        const on = await readRun.read({ message_id: long!, text_offset: String(next), text_limit: "5000" });
+        const [passage] = items(on);
+        expect(items(on)).toHaveLength(1);
+        expect(passage).toMatchObject({ id: long, text_offset: next, text_length: LONG.length });
+        text += passage!.content as string;
+        next = passage!.next_text_offset as number | undefined;
+        passages++;
+      }
+      expect(text).toBe(LONG);
+      expect(passages).toBe(3);
+      // A text window of no one message is refused before anything is read.
+      expect(await readRun.read({ text_offset: "10" })).toMatchObject({ ok: false });
+
+      // Paged among those messages alone: `offset` and `limit` count only them, so the Agent's reply and the shared
+      // summary between them neither take a place nor leave a gap.
+      const paged: unknown[] = [];
+      for (let offset = 0; offset <= people.length; offset++) {
+        const page = await readRun.read({ limit: "1", offset: String(offset) });
+        expect(Object.keys((page as { result: { result: object } }).result.result).sort()).toEqual(["items", "limit", "offset"]);
+        expect(JSON.stringify(page)).not.toMatch(held);
+        paged.push(...items(page).map(item => item.id));
+      }
+      expect(paged).toEqual([...people].reverse());
+      // One message by its id: one the model may not be given reads as one that does not exist.
+      expect(items(await readRun.read({ message_id: typed! })).map(item => item.id)).toEqual([typed]);
+      for (const id of [reply, shared]) expect(items(await readRun.read({ message_id: id! }))).toEqual([]);
+
+      // The receipt counts what was given, the long text and the attached message as given in part, and names the
+      // projection; the card built from it by the formal readback is told that projection.
+      const [receipt] = await receipts(readRun);
+      expect(receipt).toMatchObject({ room_message_projection: ROOM_MESSAGE_PROJECTION,
+        model_delivery: { delivered: true, count: people.length, withheld: 0, narrowed: 2 } });
+      const cards = (await readPersonalAccountResults(db.pool, { userId: reader, spaceId: home, sessionId: readRun.session }, [readRun.id], config)).get(readRun.id)!;
+      const card = cards.find(entry => entry.kind === "entry" && entry.read === "rooms.conversation_messages" && !entry.query?.limit && !entry.query?.message_id && !entry.query?.text_offset)!;
+      expect(card).toMatchObject({ model_projection: ROOM_MESSAGE_PROJECTION,
+        model_delivery: { delivered: true, count: people.length, withheld: 0, narrowed: 2 } });
+      // The card itself shows the browser's transcript, the reply and the shared summary included.
+      expect((card as { result: { items: Array<{ id: string }> } }).result.items.map(item => item.id)).toEqual(expect.arrayContaining([reply, shared, ...people]));
+
+      // The ledger and the continuation hold the given messages alone, the conversation by reference.
+      const ledger = JSON.stringify((await db.pool.query("SELECT source_pointers_json FROM content_egress_records WHERE target_run_id=$1", [readRun.id])).rows);
+      for (const id of people) expect(ledger).toContain(id);
+      for (const id of [reply, shared]) expect(ledger).not.toContain(id);
+      expect(ledger).toContain(session);
+      const roots = (await db.pool.query<{ m: Record<string, any> }>("SELECT metadata_json AS m FROM sessions WHERE id=$1", [readRun.session]))
+        .rows[0]!.m.personal_model_context_source_dependencies?.["space-1"]?.roots;
+      expect(roots).toEqual(expect.arrayContaining(people.map(id => ({ resource_type: "room_message", id }))));
+      expect(roots).toHaveLength(people.length);
+      expect(await stale(readRun)).toBe(false);
+
+      // The Space's model-read switch turned off, and nothing else: the context stops and nothing more is given.
+      await updateSpaceRetrievalSettings(db.pool, "space-1", { external_egress_enabled: false });
+      expect(await stale(readRun)).toBe(true);
+      expect(await (await turn()).read()).toMatchObject({ delivered: false, withheld_reason: "model_egress_disabled" });
+      await updateSpaceRetrievalSettings(db.pool, "space-1", { external_egress_enabled: true });
+
+      // Removed from the Room: the context is retired and the transcript is refused as it is to the browser.
+      const kept = await turn();
+      expect(items(await kept.read())).toHaveLength(people.length);
+      expect(await stale(kept)).toBe(false);
+      await service.removeUser(owner, room, reader);
+      expect(await stale(kept)).toBe(true);
+      expect(await (await turn()).read()).toMatchObject({ delivered: true, result: { error: { status: 404 } } });
     });
 
     it("returns the committed Room send while the runtime is still accepting live input", async () => {
@@ -9034,14 +11092,15 @@ describe("Room workflow (real Postgres)", () => {
     expect(firstRun.rows[0]!.prompt).toContain('You are now in "Main".');
     expect(firstRun.rows[0]!.prompt).toContain("Research this remotely.");
     // A Project Room declares the application package's tools too; it is not enabled here, so none is granted.
-    const projectRoomAllowance = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+    const projectRoomAllowance = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
     expect(firstRun.rows[0]!.capabilities_json).toEqual(projectRoomAllowance);
     expect(firstRun.rows[0]!.capabilities_json).not.toContain("project.reading.read_public");
     expect(firstRun.rows[0]!.permission_snapshot_json?.scenario_tool_allowance)
       .toEqual(projectRoomAllowance);
     expect(new Set(
       firstRun.rows[0]!.permission_snapshot_json?.tool_grants?.map((grant) => grant.action_id) ?? [],
-    )).toEqual(new Set(["authorization.request", ...ROOM_CONVERSATION_TOOL_ALLOWANCE.filter((id) => id !== "source.gmail.mail.read" && id !== "source.gmail.delegated.read")]));
+    )).toEqual(new Set(["authorization.request", BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION,
+      ...ROOM_CONVERSATION_TOOL_ALLOWANCE.filter((id) => id !== "source.gmail.mail.read" && id !== "source.gmail.delegated.read")]));
     // The on-demand Gmail read is offered in a Room only to a person whose Gmail allows Agent reads (ADR 0033 §6), and nobody here has Gmail;
     // a delegated read only to a member someone delegated a mailbox to for this Project (ADR 0035 §4).
     const firstRunRecord = await new PgRunRepository(db.pool).getAgentRun("space-1", first.run_ids[0]!);
@@ -9748,7 +11807,7 @@ describe("Room workflow (real Postgres)", () => {
     expect(denied.rows.map((row) => row.metadata_json.reason_code)).toEqual(["run_spawn_child_capacity_limit"]);
   });
 
-  it("does not duplicate the resume path when a Manager is already waiting on the completed delegation", async (ctx) => {
+  it.for(["completion first", "recovery first"] as const)("does not duplicate the resume path for a completed delegation (%s)", async (order, ctx) => {
     if (!db.available || !service || !groupService || !testRoot) return ctx.skip();
     const owner = { spaceId: "space-1", userId: "user-1" };
     const now = new Date().toISOString();
@@ -9938,13 +11997,23 @@ describe("Room workflow (real Postgres)", () => {
     const childRun = await runs.getRun("space-1", spawned.child_run_id!);
     if (!childRun) throw new Error("child run not found");
 
-    await projector.markDelegatedRunTerminal(childRun);
-
-    // The child projector sees the durable waiter but must not enqueue it while
-    // the Manager's ACP invocation still owns its execution lock.
+    if (order === "completion first") await projector.markDelegatedRunTerminal(childRun);
+    // The Manager cannot be enqueued while its ACP invocation owns the lock.
     expect((await runs.getRun("space-1", managerRunId))?.status).toBe("waiting_for_dependency");
     await db.pool.query("DELETE FROM run_execution_locks WHERE run_id=$1", [managerRunId]);
     await projector.reconcileWaitingRun(pausedManager!);
+    if (order === "recovery first") {
+      await projector.markDelegatedRunTerminal(childRun);
+      const registry = new JobHandlerRegistry();
+      registerRoomDelegationCompletionRetryHandler(registry, loadConfig({
+        SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot,
+      }));
+      await registry.dispatch({
+        job_id: randomUUID(), space_id: "space-1", user_id: "user-1",
+        job_type: ROOM_DELEGATION_COMPLETION_RETRY_JOB, attempts: 1, max_attempts: 3,
+        worker_id: "test-worker", payload: { delegation_id: spawned.delegation.id, child_run_id: childRun.id },
+      });
+    }
 
     // After the execution lock is released, recovery resumes the same Run and
     // attempt with the completed result in its continuation prompt.
@@ -11214,6 +13283,122 @@ describe("Room workflow (real Postgres)", () => {
       .rejects.toMatchObject({ statusCode: 404 });
   });
 
+  it("lists Project conversations as a pure read without enrolling or touching a roster", async (ctx) => {
+    if (!db.available || !service) return ctx.skip();
+    const owner = { spaceId: "space-1", userId: "user-1" };
+    const reader = { spaceId: "space-1", userId: "user-2" };
+    const mainline = await service.getProjectMainline(owner, "project-1");
+    await seedConversation(owner, mainline.room.id);
+    const roster = async () => (await db.pool.query<{ members: string; revision: string }>(
+      `SELECT (SELECT count(*) FROM room_user_members WHERE room_id = $1 AND user_id = 'user-2')::text AS members,
+              (SELECT roster_revision::text FROM rooms WHERE id = $1) AS revision`,
+      [mainline.room.id],
+    )).rows[0]!;
+    const before = await roster();
+    expect(before.members).toBe("0");
+
+    // A directory expands, pages and refreshes the Project: nothing is joined.
+    for (const offset of [0, 1, 0]) {
+      const page = await service.listProjectConversations(reader, "project-1", { limit: 1, offset, enrol: false });
+      expect(page.items).toEqual([]);
+      expect(page.total).toBe(0);
+    }
+    expect(await roster()).toEqual(before);
+    // Not in the Project: refused just the same, and nothing written.
+    await expect(service.listProjectConversations({ spaceId: "space-1", userId: "user-9" }, "project-1", { limit: 1, offset: 0, enrol: false }))
+      .rejects.toMatchObject({ statusCode: 404 });
+
+    // Entering the Project keeps its enrolment; the pure read then lists the mainline it joined.
+    await service.listProjectConversations(reader, "project-1", { limit: 50, offset: 0 });
+    const after = await roster();
+    expect(after.members).toBe("1");
+    const pure = await service.listProjectConversations(reader, "project-1", { limit: 50, offset: 0, enrol: false });
+    expect(pure.items.map(item => item.room_id)).toEqual([mainline.room.id]);
+    expect(await roster()).toEqual(after);
+  });
+
+  it("versions the whole Project conversation list in one snapshot with its total, on the strict route contract", async (ctx) => {
+    if (!db.available || !service) return ctx.skip();
+    const owner = { spaceId: "space-1", userId: "user-1" };
+    const mainline = await service.getProjectMainline(owner, "project-1");
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot }), [roomsModule]);
+    __setAuthIdentityForTests(owner);
+    try {
+      // The real route over real PG, parsed by the strict public schema: an
+      // item carrying a list-level column (version, total, sort key) fails here.
+      const read = async (offset: number, limit = 1) => {
+        const response = await app.inject({ method: "GET", url: `/api/v1/projects/project-1/conversations?enrol=false&limit=${limit}&offset=${offset}` });
+        expect(response.statusCode, response.body).toBe(200);
+        return ProjectConversationsResponseSchema.parse(response.json());
+      };
+      // An empty list has no version, and nothing to page.
+      expect(await read(0)).toMatchObject({ items: [], total: 0, list_version: null });
+
+      const first = await seedConversation(owner, mainline.room.id, "A");
+      const second = await seedConversation(owner, mainline.room.id, "B");
+      const [page1, page2] = [await read(0), await read(1)];
+      // Every page of one list carries the version of the whole list, not of its own rows.
+      expect(page1.list_version).toEqual(expect.any(String));
+      expect(page2.list_version).toBe(page1.list_version);
+      expect([...page1.items, ...page2.items].map(item => item.id)).toEqual([second.id, first.id]);
+      // A page past the end is still cut from the same list: its total and version, no rows.
+      expect(await read(5)).toMatchObject({ items: [], total: 2, list_version: page1.list_version });
+
+      // Same rows and total, new order: A speaks and moves ahead.
+      await new PgSessionRepository(db.pool).addRoomUserMessage(owner.spaceId, owner.userId, mainline.room.id, first.id, { content: "A again" });
+      const reordered = await read(0, 50);
+      expect(reordered.items.map(item => item.id)).toEqual([first.id, second.id]);
+      expect(reordered.total).toBe(2);
+      expect(reordered.list_version).not.toBe(page1.list_version);
+      expect((await read(1)).list_version).toBe(reordered.list_version);
+
+      // A leaves and X arrives: the total is unchanged, the list is not.
+      await db.pool.query(`UPDATE sessions SET status='archived' WHERE id=$1`, [first.id]);
+      const third = await seedConversation(owner, mainline.room.id, "X");
+      const changed = await read(1);
+      expect(changed.total).toBe(page1.total);
+      expect(changed.list_version).not.toBe(reordered.list_version);
+      expect((await read(0)).list_version).toBe(changed.list_version);
+
+      // Under concurrent changes every answer is one list at one moment:
+      // its rows match its total, and one version always means one list.
+      const ids = [first.id, second.id, third.id];
+      const full = new Map<string, string[]>();
+      const pages: Array<{ version: string | null; offset: number; ids: string[]; total: number }> = [];
+      let writing = true;
+      const writer = (async () => {
+        for (let step = 0; step < 30; step++) {
+          await db.pool.query(`UPDATE sessions SET status = CASE WHEN status='active' THEN 'archived' ELSE 'active' END WHERE id=$1`, [ids[step % ids.length]]);
+        }
+        writing = false;
+      })();
+      const readers = Array.from({ length: 3 }, async (_, reader) => {
+        for (let round = 0; writing || round < 2; round++) {
+          const whole = await read(0, 50);
+          expect(whole.items).toHaveLength(whole.total);
+          const listed = whole.items.map(item => item.id);
+          if (whole.list_version != null) {
+            expect(full.get(whole.list_version) ?? listed).toEqual(listed);
+            full.set(whole.list_version, listed);
+          } else expect(whole.total).toBe(0);
+          const offset = (round + reader) % 4;
+          const part = await read(offset);
+          pages.push({ version: part.list_version ?? null, offset, ids: part.items.map(item => item.id), total: part.total });
+        }
+      });
+      await Promise.all([writer, ...readers]);
+      for (const part of pages) {
+        const listed = part.version === null ? [] : full.get(part.version);
+        if (!listed) continue;
+        expect(part.total).toBe(listed.length);
+        expect(part.ids).toEqual(listed.slice(part.offset, part.offset + 1));
+      }
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
   it("decides, on the person's word, a proposal this conversation produced — and no other", async (ctx) => {
     if (!db.available || !service) return ctx.skip();
     const owner = { spaceId: "space-1", userId: "user-1" };
@@ -11336,6 +13521,78 @@ describe("Room commands through the operation core", () => {
       return await work((method, url, payload = {}, key = randomUUID()) => app.inject({ method, url, ...(method === "GET" ? {} : { payload }), headers: { "idempotency-key": key } }), app);
     } finally { __setAuthIdentityForTests(null); await app.close(); }
   }
+
+  it("reuses the person's unused set-up draft by default and opens a new conversation when a new one is asked for", async (ctx) => {
+    if (!db.available || !service) return ctx.skip();
+    const sessionsOf = async (roomId: string) => (await db.pool.query<{ id: string }>(
+      "SELECT id FROM sessions WHERE space_id = 'space-1' AND room_id = $1 ORDER BY created_at, id", [roomId])).rows.map(row => row.id);
+    let roomId = "";
+    await withApp(owner, async (call) => {
+      const room = await call("POST", "/api/v1/rooms", { project_id: "project-1", title: "Draft reuse" });
+      expect(room.statusCode, room.body).toBe(201);
+      roomId = room.json().data.room_id as string;
+      const opened = async (url: string, payload: object = {}) => {
+        const response = await call("POST", url, payload);
+        expect(response.statusCode, response.body).toBe(201);
+        return response.json().data.session_id as string;
+      };
+      const formal = `/api/v1/rooms/${roomId}/conversations`;
+      const generic = "/api/v1/actions/room.conversation.create";
+      const first = await opened(formal);
+      // Existing callers keep their behaviour: the unused set-up draft comes back.
+      expect(await opened(formal)).toBe(first);
+      expect(await opened(generic, { room_id: roomId })).toBe(first);
+      // A new conversation the person chose is always a new one, on either entry.
+      const fresh = await opened(generic, { room_id: roomId, reuse_open_draft: false });
+      expect(fresh).not.toBe(first);
+      const another = await opened(formal, { reuse_open_draft: false });
+      expect([first, fresh]).not.toContain(another);
+      expect(await sessionsOf(roomId)).toHaveLength(3);
+      // By default the newest unused draft is the one reused; a used conversation never is.
+      expect(await opened(formal)).toBe(another);
+      await new PgSessionRepository(db.pool).addRoomUserMessage("space-1", owner.userId, roomId, another, { content: "Now used" });
+      expect(await opened(generic, { room_id: roomId })).toBe(fresh);
+      expect((await call("POST", generic, { room_id: roomId, reuse_open_draft: "no" })).statusCode).toBe(422);
+    });
+    // Asking for a new one changes nothing about who may: an outsider is refused alike, and nothing is created.
+    await withApp({ spaceId: "space-1", userId: "user-3" }, async (call) => {
+      const plain = await call("POST", `/api/v1/rooms/${roomId}/conversations`);
+      const fresh = await call("POST", `/api/v1/rooms/${roomId}/conversations`, { reuse_open_draft: false });
+      expect(plain.statusCode).toBe(404);
+      expect(fresh.statusCode).toBe(plain.statusCode);
+      expect(fresh.json().error?.code).toBe(plain.json().error?.code);
+    });
+    expect(await sessionsOf(roomId)).toHaveLength(3);
+  });
+
+  it("answers a new conversation's setup asked again under its key with the conversation it already made", async (ctx) => {
+    if (!db.available || !service) return ctx.skip();
+    const sessionsOf = async (roomId: string) => (await db.pool.query<{ id: string }>(
+      "SELECT id FROM sessions WHERE space_id = 'space-1' AND room_id = $1", [roomId])).rows.map(row => row.id);
+    await withApp(owner, async (call) => {
+      const room = await call("POST", "/api/v1/rooms", { project_id: "project-1", title: "Setup replay" });
+      expect(room.statusCode, room.body).toBe(201);
+      const roomId = room.json().data.room_id as string;
+      const generic = "/api/v1/actions/room.conversation.create";
+      // The browser's setup of one draft: the receipt was lost, so it asks again with the same key.
+      const key = randomUUID();
+      const first = await call("POST", generic, { room_id: roomId, reuse_open_draft: false }, key);
+      expect(first.statusCode, first.body).toBe(201);
+      const again = await call("POST", generic, { room_id: roomId, reuse_open_draft: false }, key);
+      expect(again.statusCode, again.body).toBe(201);
+      expect(again.json().data.session_id).toBe(first.json().data.session_id);
+      expect(await sessionsOf(roomId)).toEqual([first.json().data.session_id]);
+      // The key belongs to that request: another one under it is refused and creates nothing.
+      const changed = await call("POST", generic, { room_id: roomId }, key);
+      expect(changed.statusCode).toBe(422);
+      expect(changed.json().error?.code).toBe("idempotency_key_reused");
+      // Another draft asks under its own key and gets its own conversation.
+      const other = await call("POST", generic, { room_id: roomId, reuse_open_draft: false });
+      expect(other.statusCode, other.body).toBe(201);
+      expect(other.json().data.session_id).not.toBe(first.json().data.session_id);
+      expect(await sessionsOf(roomId)).toHaveLength(2);
+    });
+  });
 
   it("creates, replays and hides Rooms across the formal and generic entries", async (ctx) => {
     if (!db.available || !service) return ctx.skip();

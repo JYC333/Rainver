@@ -22,7 +22,7 @@
  *   automation was re-carded (another Room, the mainline, other facts). Members read the records themselves through Applications' own
  *   permissions.
  *
- * Lock order is the digest writers' (`gmailDigests.ts`): Project → person → owner + Space mutex → connection →
+ * Lock order is the digest writers' (`gmailDigests.ts`): Project → person → owner mutex → connection →
  * digest → delivery → sessions, with Applications install and enablement locks
  * taken after person and before the Gmail mutex, as in the fact writer.
  */

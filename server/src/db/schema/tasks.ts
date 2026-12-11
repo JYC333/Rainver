@@ -127,6 +127,7 @@ export const tasks = pgTable("tasks", {
 	acceptanceCriteriaJson: jsonb("acceptance_criteria_json"),
 	definitionOfDone: text("definition_of_done"),
 	requiredOutputsJson: jsonb("required_outputs_json"),
+	dueDateOnly: boolean("due_date_only").default(false).notNull(),
 	dueAt: timestamp("due_at", { withTimezone: true, mode: 'string' }),
 	startAfter: timestamp("start_after", { withTimezone: true, mode: 'string' }),
 	completedAt: timestamp("completed_at", { withTimezone: true, mode: 'string' }),
@@ -146,6 +147,13 @@ export const tasks = pgTable("tasks", {
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
 	visibility: varchar({ length: 32 }).default('space_shared').notNull(),
 	accessLevel: varchar("access_level", { length: 16 }).default('full').notNull(),
+	/**
+	 * Grant generation of the Task's read policy: advanced by the `tasks_access_revision` trigger (migration 0050) on
+	 * any change of its Space, Project, Folder, owner, visibility, access level or deletion, by every writer. With the
+	 * reader's own grant row it is what a Task given to a model is continued under (`taskReadHolds`): a share withdrawn
+	 * and restored, or a deletion undone, leaves a different revision even for a reader who holds no grant of their own.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_tasks_board_id").using("btree", table.boardId.asc().nullsLast()),
 	index("ix_tasks_column_id").using("btree", table.columnId.asc().nullsLast()),

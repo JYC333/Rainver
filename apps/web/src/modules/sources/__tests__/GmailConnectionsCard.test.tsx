@@ -1,17 +1,19 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { GMAIL_MANUAL_REVOCATION_URL, type GmailConnection, type GmailConnectionList } from '@rainver/protocol'
+import { GMAIL_MANUAL_REVOCATION_URL, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailProjectApplicationAutomation } from '@rainver/protocol'
 import { ApiRequestError } from '../../../api/client'
-import { gmailApi } from '../../../api/gmail'
+import { gmailApi, gmailConnectorApi } from '../../../api/gmail'
+import { GmailConnectorSection } from '../../connectors/GmailConnectorSection'
 import { ProjectGmailUpdates } from '../gmail/ProjectGmailUpdates'
 import { GmailConnectionsCard } from '../gmail/GmailConnectionsCard'
 
-const space = vi.hoisted(() => ({ activeSpaceId: 'space-a', userId: 'user-a' }))
+const space = vi.hoisted(() => ({ activeSpaceId: 'space-a', userId: 'user-a', spaces: [], preferredSpaceId: null }))
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => space }))
 vi.mock('../../../api/gmail', async importOriginal => ({
   ...await importOriginal<typeof import('../../../api/gmail')>(),
-  gmailApi: { connections: vi.fn(), digests: vi.fn(), setDigestStatus: vi.fn(), endDigest: vi.fn(), startOAuth: vi.fn(), disconnect: vi.fn(), forget: vi.fn(), setAgentRead: vi.fn(), revokeAgentReadGrant: vi.fn(), revokeDelegation: vi.fn() },
+  gmailConnectorApi: { state: vi.fn(), start: vi.fn(), changeProjects: vi.fn(), disconnect: vi.fn(), forget: vi.fn() },
+  gmailApi: { connections: vi.fn(), digests: vi.fn(), projectApplicationUpdates: vi.fn(), setProjectApplicationUpdateStatus: vi.fn(), setDigestStatus: vi.fn(), endDigest: vi.fn(), startOAuth: vi.fn(), disconnect: vi.fn(), forget: vi.fn(), setAgentRead: vi.fn(), revokeAgentReadGrant: vi.fn(), revokeDelegation: vi.fn() },
 }))
 
 const now = '2026-11-16T09:00:00.000Z'
@@ -22,7 +24,11 @@ async function disconnect() {
   fireEvent.click((await screen.findAllByRole('button', { name: 'Disconnect' }))[0]!)
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Disconnect' }))
 }
-const view = (entry = '/spaces/space-a/sources/access') => <MemoryRouter initialEntries={[entry]}><GmailConnectionsCard /><Location /></MemoryRouter>
+const view = (entry = '/spaces/space-a/sources/access') => <MemoryRouter initialEntries={[entry]}><GmailConnectionsCard spaceId={space.activeSpaceId} /><Location /></MemoryRouter>
+
+const accountView = (entry = '/connectors#gmail') => <MemoryRouter initialEntries={[entry]}><GmailConnectionsCard /><Location /></MemoryRouter>
+const connector = (data: GmailConnectionList, projects: GmailConnectorState['projects'] = []): GmailConnectorState =>
+  ({ owner_user_id: space.userId, configured: data.configured, projects, mailboxes: data.connections.map(connection => ({ connection, project_ids: [], owner_only_project_ids: [] })) })
 
 const projectView = () => <MemoryRouter initialEntries={['/spaces/space-a/projects/p1/plugins/phd_application/board']}>
   <ProjectGmailUpdates projectId="p1" spaceId="space-a" scopeKey="user-a|space-a|p1" />
@@ -33,6 +39,8 @@ beforeEach(() => {
   space.activeSpaceId = 'space-a'; space.userId = 'user-a'
   vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [] })
   vi.mocked(gmailApi.digests).mockResolvedValue([])
+  vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([])
+  vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [] }))
 })
 
 describe('Personal Gmail connections', () => {
@@ -43,7 +51,7 @@ describe('Personal Gmail connections', () => {
     const section = await screen.findByLabelText('Agent access')
     expect(within(section).getByText('Off')).toBeInTheDocument()
     expect(within(section).getByText(/5 messages per page by default and up to 500/)).toBeInTheDocument()
-    expect(within(section).getByText(/once per Project, on the card in the conversation where you ask/)).toBeInTheDocument()
+    expect(within(section).getByText(/Choose Projects under Manage Project access in Connectors/)).toBeInTheDocument()
     // Only an active connection offers it.
     expect(screen.getAllByLabelText('Agent access')).toHaveLength(1)
     expect(gmailApi.setAgentRead).not.toHaveBeenCalled()
@@ -191,7 +199,65 @@ describe('Personal Gmail connections', () => {
     expect(gmailApi.setDigestStatus).not.toHaveBeenCalled()
   })
 
-  it('links from the mailbox to its project applications and keeps revocation in Sources', async () => {
+  // ADR 0034 §8: another member's shared automation, content-free, with the caller's own pause/resume authority.
+  const sharedAutomation = (over: Partial<GmailProjectApplicationAutomation> = {}): GmailProjectApplicationAutomation => ({
+    digest_id: 'd9', owner_user_id: 'user-b', owner_name: 'Alex', mine: false, status: 'paused', effects: ['interview'], agent_name: 'Claude',
+    model_label: 'opus (Default)', covered_until: now, last_delivered_at: now, last_run: { status: 'failed', finished_at: now, error_code: 'gmail_digest_run_failed' },
+    last_error_code: null, retry_at: null, failure_count: 0, can_pause: false, can_resume: true, ...over })
+
+  it('shows a Project editor another member’s shared automation without its mail, and resumes one paused by hand under its existing permission', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation()])
+    vi.mocked(gmailApi.setProjectApplicationUpdateStatus).mockResolvedValue({ digest_id: 'd9', project_id: 'p1', status: 'active' })
+    render(projectView())
+    expect(await screen.findByText('Shared with this Project')).toBeInTheDocument()
+    expect(screen.getByText("Alex's mailbox")).toBeInTheDocument()
+    expect(screen.getByText('Claude on opus (Default)')).toBeInTheDocument()
+    expect(screen.getByText(/^Last round did not complete/)).toBeInTheDocument()
+    expect(screen.getByText(/Anyone who can edit this Project can resume it/)).toBeInTheDocument()
+    expect(screen.getByText(/Only the mailbox owner sees its mail, ends it/)).toBeInTheDocument()
+    expect(screen.queryByText(/Could not load/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Open in Gmail' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Open private conversation' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation({ status: 'active', can_pause: true, can_resume: false })])
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
+    await waitFor(() => expect(gmailApi.setProjectApplicationUpdateStatus).toHaveBeenCalledWith('p1', 'd9', 'active', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+    expect(await screen.findByRole('button', { name: 'Pause' })).toBeInTheDocument()
+    expect(gmailApi.setDigestStatus).not.toHaveBeenCalled()
+  })
+
+  it('shows a read-only member the shared status without controls, and keeps a reason-paused automation for its owner’s card', async () => {
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([
+      sharedAutomation({ digest_id: 'active', status: 'active', can_pause: false, can_resume: false, last_error_code: 'gmail_digest_model_unavailable', retry_at: now }),
+      sharedAutomation({ digest_id: 'reason', owner_name: null, last_error_code: 'gmail_digest_run_failed', can_resume: false }),
+    ])
+    render(projectView())
+    expect(await screen.findByText('Shared with this Project')).toBeInTheDocument()
+    expect(screen.getByText('The last round did not complete. It retries automatically.')).toBeInTheDocument()
+    expect(screen.getByText('Only people who can edit this Project can pause or resume it.')).toBeInTheDocument()
+    expect(screen.getByText("A member's mailbox")).toBeInTheDocument()
+    expect(screen.getByText('Paused until the mailbox owner confirms it again on a new card.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
+  })
+
+  it('lets the owner resume their own shared automation paused by hand on the board, still not a private one', async () => {
+    const digest = { id: 'd5', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's5', room_id: null, agent_id: 'a1', kind: 'application' as const,
+      effects: ['interview' as const], runtime: { agent_name: 'Claude', model_label: 'opus (Default)' }, mail_items: { pending: 0, review: 0, failed: 0 },
+      local_time: null, time_zone: null, status: 'paused' as const, covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: null,
+      failure_count: 0, last_error_code: null, last_delivery: null, created_at: now }
+    vi.mocked(gmailApi.digests).mockResolvedValue([digest])
+    vi.mocked(gmailApi.projectApplicationUpdates).mockResolvedValue([sharedAutomation({ digest_id: 'd5', owner_user_id: 'user-a', mine: true })])
+    vi.mocked(gmailApi.setProjectApplicationUpdateStatus).mockResolvedValue({ digest_id: 'd5', project_id: 'p1', status: 'active' })
+    render(projectView())
+    expect(await screen.findByText(/Resume continues under your existing Gmail permission/)).toBeInTheDocument()
+    // The owner's own automation is not repeated in the shared list.
+    expect(screen.queryByText('Shared with this Project')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
+    await waitFor(() => expect(gmailApi.setProjectApplicationUpdateStatus).toHaveBeenCalledWith('p1', 'd5', 'active', expect.any(String), expect.objectContaining({ spaceId: 'space-a' })))
+  })
+
+  it('links from the mailbox to its project applications and keeps revocation in Connectors', async () => {
     vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1')] })
     vi.mocked(gmailApi.digests).mockResolvedValue([{
       id: 'd3', connection_id: 'c1', project_id: 'p1', project_name: 'Thesis', session_id: 's3', room_id: null, agent_id: 'a1',
@@ -205,57 +271,100 @@ describe('Personal Gmail connections', () => {
   })
 
   it('explains a server without Gmail configuration and asks for no secret', async () => {
-    vi.mocked(gmailApi.connections).mockResolvedValue({ configured: false, connections: [] })
-    const { container } = render(view())
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: false, connections: [] }))
+    const { container } = render(accountView())
     expect(await screen.findByText(/Gmail is not set up on this server yet/)).toBeInTheDocument()
     expect(container.querySelector('input')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Connect Gmail' })).not.toBeInTheDocument()
   })
 
+  it('saves one list of permitted Projects across Spaces without starting OAuth', async () => {
+    const state = connector({ configured: true, connections: [connection('c1')] }, [
+      { id: 'p1', space_id: 'space-a', name: 'Thesis', space_name: 'My Space' },
+      { id: 'p2', space_id: 'space-b', name: 'Archive', space_name: 'Lab' },
+    ])
+    state.mailboxes[0]!.owner_only_project_ids = ['p1']
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(state)
+    render(accountView())
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Project access' }))
+    const dialog = within(await screen.findByRole('dialog'))
+    const thesis = dialog.getByRole('checkbox', { name: /Thesis/ })
+    expect(thesis).not.toBeChecked()
+    expect(dialog.getByText(/Your own access is already enabled/)).toBeInTheDocument()
+    fireEvent.click(thesis)
+    fireEvent.click(dialog.getByRole('checkbox', { name: /Archive/ }))
+    expect(gmailConnectorApi.changeProjects).not.toHaveBeenCalled()
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Project access' }))
+    await waitFor(() => expect(gmailConnectorApi.changeProjects).toHaveBeenCalledWith(
+      'c1', { connected_at: now, share_with_project_members: true, allow: ['p1', 'p2'], revoke: [] }, expect.any(AbortSignal),
+    ))
+    expect(gmailConnectorApi.start).not.toHaveBeenCalled()
+  })
+
   it('opens Google only through the person’s own click on the returned consent link', async () => {
-    vi.mocked(gmailApi.startOAuth).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
+    vi.mocked(gmailConnectorApi.start).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
     const before = window.location.href
-    render(view())
+    render(accountView())
     fireEvent.click(await screen.findByRole('button', { name: 'Connect Gmail' }))
     const consent = await screen.findByRole('link', { name: 'Continue to Google' })
     expect(consent).toHaveAttribute('href', 'https://accounts.google.com/o/oauth2/v2/auth?state=s')
     expect(window.location.href).toBe(before)
-    expect(gmailApi.startOAuth).toHaveBeenCalledWith({}, expect.objectContaining({ spaceId: 'space-a' }))
+    expect(gmailConnectorApi.start).toHaveBeenCalledWith(null, expect.any(AbortSignal))
   })
 
   it('reconnects an expired grant by naming the person’s own connection', async () => {
-    vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1', 'reauth_required')] })
-    vi.mocked(gmailApi.startOAuth).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=r' })
-    render(view())
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [connection('c1', 'reauth_required')] }))
+    vi.mocked(gmailConnectorApi.start).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=r' })
+    render(accountView())
     expect(await screen.findByText('Needs reconnecting')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
     await screen.findByRole('link', { name: 'Continue to Google' })
-    expect(gmailApi.startOAuth).toHaveBeenCalledWith({ reconnect_connection_id: 'c1' }, expect.anything())
+    expect(gmailConnectorApi.start).toHaveBeenCalledWith('c1', expect.any(AbortSignal))
   })
 
-  it('disconnects locally, links Google’s page for manual revocation and retries with the same key', async () => {
-    vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1')] })
-    vi.mocked(gmailApi.disconnect).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce({ connection_id: 'c1', space_id: 'space-a', status: 'disconnected', generation: 3, remote_revocation: 'not_requested', manual_revocation_url: GMAIL_MANUAL_REVOCATION_URL })
-    render(view())
+  it('disconnects locally, links Google’s page for manual revocation and retries safely', async () => {
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [connection('c1')] }))
+    vi.mocked(gmailConnectorApi.disconnect).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce({ connection_id: 'c1', space_id: 'space-a', status: 'disconnected', generation: 3, remote_revocation: 'not_requested', manual_revocation_url: GMAIL_MANUAL_REVOCATION_URL })
+    render(accountView())
     fireEvent.click(await screen.findByRole('button', { name: 'Disconnect' }))
     const dialog = await screen.findByRole('dialog')
     expect(within(dialog).getByText(/does not contact Google/)).toBeInTheDocument()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Disconnect' }))
     expect(await screen.findByText(/Could not reach Rainver/)).toBeInTheDocument()
-    vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1', 'disconnected')] })
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [connection('c1', 'disconnected')] }))
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }))
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Disconnect' }))
     const revoke = await screen.findByRole('link', { name: /Google Account third-party access/ })
     expect(revoke).toHaveAttribute('href', GMAIL_MANUAL_REVOCATION_URL)
-    const [first, second] = vi.mocked(gmailApi.disconnect).mock.calls
-    expect(second![1]).toBe(first![1])
+    const [first, second] = vi.mocked(gmailConnectorApi.disconnect).mock.calls
+    expect(second![0]).toBe(first![0])
     expect(screen.getByRole('button', { name: 'Remove from list' })).toBeEnabled()
   })
 
   it('shows a known callback result once, removes it from the URL and ignores unknown values', async () => {
-    render(view('/spaces/space-a/sources/access?gmail=gmail_scope_excess&keep=1'))
+    render(accountView('/connectors?gmail=gmail_scope_excess&keep=1'))
     expect(await screen.findByText(/more access than read-only/)).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByLabelText('location')).toHaveTextContent('/spaces/space-a/sources/access?keep=1'))
+    await waitFor(() => expect(screen.getByLabelText('location')).toHaveTextContent('/connectors?keep=1'))
+  })
+
+  it('closes the previous account’s management dialog and refuses its mailbox list after switching', async () => {
+    const previous = connector({ configured: true, connections: [connection('owner-a')] }, [
+      { id: 'project-a', name: 'Shared Project', space_id: 'space-a', space_name: 'Shared Space' },
+    ])
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(previous)
+    const entry = () => <MemoryRouter initialEntries={['/connectors']}><GmailConnectorSection /></MemoryRouter>
+    const { rerender } = render(entry())
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage Project access' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('owner-a@example.test')
+    space.userId = 'user-b'
+    rerender(entry())
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/no longer available to you/)
+    expect(screen.queryByText('owner-a@example.test')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Manage Project access' })).not.toBeInTheDocument()
+    vi.mocked(gmailConnectorApi.state).mockResolvedValue(connector({ configured: true, connections: [] }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('button', { name: 'Connect Gmail' })).toBeInTheDocument()
   })
 
   it('drops the list when the Space changes and ignores the previous Space’s late reply', async () => {
@@ -271,19 +380,19 @@ describe('Personal Gmail connections', () => {
   })
 
   it('keeps the refresh after a disconnect when an earlier, slower list read arrives later', async () => {
-    const slow = deferred<GmailConnectionList>()
-    vi.mocked(gmailApi.connections).mockResolvedValueOnce({ configured: true, connections: [connection('c1')] })
+    const slow = deferred<GmailConnectorState>()
+    vi.mocked(gmailConnectorApi.state).mockResolvedValueOnce(connector({ configured: true, connections: [connection('c1')] }))
       .mockReturnValueOnce(slow.promise)
-      .mockResolvedValueOnce({ configured: true, connections: [connection('c1', 'disconnected')] })
-    vi.mocked(gmailApi.disconnect).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce({ connection_id: 'c1', space_id: 'space-a', status: 'disconnected', generation: 3, remote_revocation: 'not_requested', manual_revocation_url: GMAIL_MANUAL_REVOCATION_URL })
-    render(view())
+      .mockResolvedValueOnce(connector({ configured: true, connections: [connection('c1', 'disconnected')] }))
+    vi.mocked(gmailConnectorApi.disconnect).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce({ connection_id: 'c1', space_id: 'space-a', status: 'disconnected', generation: 3, remote_revocation: 'not_requested', manual_revocation_url: GMAIL_MANUAL_REVOCATION_URL })
+    render(accountView())
     await disconnect()
     expect(await screen.findByText(/Could not reach Rainver/)).toBeInTheDocument()
-    expect(gmailApi.connections).toHaveBeenCalledTimes(2)
+    expect(gmailConnectorApi.state).toHaveBeenCalledTimes(2)
     await disconnect()
     expect(await screen.findByText('Disconnected')).toBeInTheDocument()
-    expect(vi.mocked(gmailApi.connections).mock.calls[1]![0].signal!.aborted).toBe(true)
-    await act(async () => { slow.resolve({ configured: true, connections: [connection('c1')] }) })
+    expect(vi.mocked(gmailConnectorApi.state).mock.calls[1]![0].aborted).toBe(true)
+    await act(async () => { slow.resolve(connector({ configured: true, connections: [connection('c1')] })) })
     expect(screen.getByText('Disconnected')).toBeInTheDocument()
     expect(screen.queryByText('Connected')).not.toBeInTheDocument()
   })
@@ -294,35 +403,35 @@ describe('Personal Gmail connections', () => {
     ['404', () => new ApiRequestError('x', 404, 'gmail_not_found'), /no longer available to you/],
     ['reauth', () => new ApiRequestError('x', 409, 'gmail_reauth_required'), /Google no longer accepts this connection/],
   ] as const)('a %s refusal of disconnect clears the list and consent link, and an older read cannot restore them', async (_name, refusal, message) => {
-    const slow = deferred<GmailConnectionList>()
-    vi.mocked(gmailApi.connections).mockResolvedValueOnce({ configured: true, connections: [connection('c1'), connection('c2', 'reauth_required')] })
+    const slow = deferred<GmailConnectorState>()
+    vi.mocked(gmailConnectorApi.state).mockResolvedValueOnce(connector({ configured: true, connections: [connection('c1'), connection('c2', 'reauth_required')] }))
       .mockReturnValueOnce(slow.promise)
-    vi.mocked(gmailApi.startOAuth).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
-    vi.mocked(gmailApi.forget).mockRejectedValueOnce(new TypeError('Failed to fetch'))
-    vi.mocked(gmailApi.disconnect).mockRejectedValueOnce(refusal())
-    render(view())
+    vi.mocked(gmailConnectorApi.start).mockResolvedValue({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
+    vi.mocked(gmailConnectorApi.forget).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.mocked(gmailConnectorApi.disconnect).mockRejectedValueOnce(refusal())
+    render(accountView())
     fireEvent.click(await screen.findByRole('button', { name: 'Connect Gmail' }))
     await screen.findByRole('link', { name: 'Continue to Google' })
     // An ordinary failure leaves a list re-read in flight.
     fireEvent.click(screen.getByRole('button', { name: 'Remove from list' }))
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Remove from list' }))
-    await waitFor(() => expect(gmailApi.connections).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(gmailConnectorApi.state).toHaveBeenCalledTimes(2))
     await disconnect()
     expect(await screen.findByText(message)).toBeInTheDocument()
     expect(screen.queryByText('c1@example.test')).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Continue to Google' })).not.toBeInTheDocument()
-    await act(async () => { slow.resolve({ configured: true, connections: [connection('c1')] }) })
+    await act(async () => { slow.resolve(connector({ configured: true, connections: [connection('c1')] })) })
     expect(screen.queryByText('c1@example.test')).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Continue to Google' })).not.toBeInTheDocument()
     expect(screen.getByText(message)).toBeInTheDocument()
   })
 
   it.each(['start', 'forget'] as const)('a refused %s clears the list and consent link too', async kind => {
-    vi.mocked(gmailApi.connections).mockResolvedValueOnce({ configured: true, connections: [connection('c2', 'reauth_required')] })
-    vi.mocked(gmailApi.startOAuth).mockResolvedValueOnce({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
-    if (kind === 'start') vi.mocked(gmailApi.startOAuth).mockRejectedValueOnce(new ApiRequestError('x', 403, 'forbidden'))
-    else vi.mocked(gmailApi.forget).mockRejectedValueOnce(new ApiRequestError('x', 403, 'forbidden'))
-    render(view())
+    vi.mocked(gmailConnectorApi.state).mockResolvedValueOnce(connector({ configured: true, connections: [connection('c2', 'reauth_required')] }))
+    vi.mocked(gmailConnectorApi.start).mockResolvedValueOnce({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?state=s' })
+    if (kind === 'start') vi.mocked(gmailConnectorApi.start).mockRejectedValueOnce(new ApiRequestError('x', 403, 'forbidden'))
+    else vi.mocked(gmailConnectorApi.forget).mockRejectedValueOnce(new ApiRequestError('x', 403, 'forbidden'))
+    render(accountView())
     fireEvent.click(await screen.findByRole('button', { name: 'Connect Gmail' }))
     await screen.findByRole('link', { name: 'Continue to Google' })
     if (kind === 'start') fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
@@ -348,8 +457,8 @@ describe('Personal Gmail connections', () => {
     'https://accounts.google.com/signin?continue=https://evil.example',
     'javascript:alert(1)',
   ])('renders no consent link for %s and says why', async url => {
-    vi.mocked(gmailApi.startOAuth).mockResolvedValue({ authorize_url: url })
-    const { container } = render(view())
+    vi.mocked(gmailConnectorApi.start).mockResolvedValue({ authorize_url: url })
+    const { container } = render(accountView())
     fireEvent.click(await screen.findByRole('button', { name: 'Connect Gmail' }))
     expect(await screen.findByText(/did not return Google’s sign-in page/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Continue to Google' })).not.toBeInTheDocument()

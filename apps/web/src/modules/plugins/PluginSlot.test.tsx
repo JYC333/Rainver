@@ -10,13 +10,15 @@ import { pluginsApi, projectsApi, queryPluginOperation, callPluginOperation } fr
 const captured = vi.hoisted(() => ({
   context: null as PluginSlotContext | null,
   fail: false,
-  declareGmail: false
+  declareGmail: false,
+  spaces: undefined as { id: string; type: string; role: string }[] | undefined
 }));
 vi.mock('../../contexts/SpaceContext', () => ({
   useSpace: () => ({
     userId: 'user',
     activeSpaceId: 'space',
-    preferredSpaceId: 'space'
+    preferredSpaceId: 'space',
+    spaces: captured.spaces
   })
 }));
 vi.mock('./useEffectivePlugins', () => ({
@@ -87,6 +89,7 @@ beforeEach(() => {
   captured.context = null;
   captured.fail = false;
   captured.declareGmail = false;
+  captured.spaces = undefined;
   vi.mocked(pluginsApi.list).mockResolvedValue({
     items: [{
       descriptor: {
@@ -291,4 +294,21 @@ it.each([
   mount(false, search, overview);
   await screen.findByText('Bundled records');
   expect(screen.queryByText('Application mail digest')).toBeNull();
+});
+
+it.each([
+  { label: 'a Personal Space owner on the overview', space: { type: 'personal', role: 'owner' }, overview: true, link: true },
+  { label: 'a Household member on the overview', space: { type: 'household', role: 'member' }, overview: true, link: true },
+  { label: 'a Team Space', space: { type: 'team', role: 'owner' }, overview: true, link: false },
+  { label: 'a Project area outside the overview', space: { type: 'personal', role: 'owner' }, overview: false, link: false },
+  { label: 'an unknown membership', space: null, overview: true, link: false },
+])('offers the Calendar day link only where Calendar opens: $label', async ({ space, overview, link }) => {
+  captured.spaces = space ? [{ id: 'space', ...space }, { id: 'other-space', type: 'personal', role: 'owner' }] : [{ id: 'other-space', type: 'personal', role: 'owner' }];
+  mount(false, '', overview);
+  await screen.findByText('Bundled records');
+  const DayLink = captured.context!.ui.CalendarDayLink;
+  expect(Boolean(DayLink)).toBe(link);
+  if (!DayLink) return;
+  render(<MemoryRouter><DayLink day="2026-12-05">Open in Calendar</DayLink></MemoryRouter>);
+  expect(screen.getByRole('link', { name: 'Open in Calendar' }).getAttribute('href')).toBe('/spaces/space/calendar?date=2026-12-05');
 });

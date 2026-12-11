@@ -11,7 +11,7 @@ import { PgJobQueueRepository } from "../jobs/repository.js";
 import { wakeJobWorkers } from "../jobs/wakeSignal.js";
 import { lockAgentRunProjectBeforeActor } from "../projects/access.js";
 import type { Queryable } from "../routeUtils/common.js";
-import { hasSensitivePluginRead, readRunContextTaint } from "../runs/contextTaint.js";
+import { hasEgressRestrictedPluginRead, readRunContextTaint } from "../runs/contextTaint.js";
 import { redactEvidenceText } from "../runs/evidenceRedaction.js";
 import { PgRunRepository } from "../runs/repository.js";
 import { assertCurrentActor, assertDirectInstructionActor, assertOperationGrant, runActor } from "../systemActions/operations/actor.js";
@@ -56,7 +56,7 @@ async function liveWorkspace(db: Queryable, actor: OperationActor, changeId: str
     [actor.run_id, actor.space_id, change.workspace_id, changeId],
   )).rows[0];
   if (!launch) throw hidden();
-  if (hasSensitivePluginRead(await readRunContextTaint(db, actor.space_id, actor.run_id))
+  if (hasEgressRestrictedPluginRead(await readRunContextTaint(db, actor.space_id, actor.run_id))
     || await workspacePublicationNeedsReview(db, {
     spaceId: actor.space_id, changeSetId: changeId, requesterId: actor.on_behalf_of_user_id,
     repairRunId: null, instructionRunId: actor.run_id,

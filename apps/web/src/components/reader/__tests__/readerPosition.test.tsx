@@ -35,7 +35,7 @@ const saved = (over: Partial<ReaderPosition> = {}): ReaderPosition => ({
   current_client_at: '2026-10-29T00:00:00.000Z', updated_at: '2026-10-29T00:00:00.000Z', revision: 1, ...over,
 })
 const shell = () => document.querySelector('.reader-document-shell') as HTMLElement
-const view = (document = doc()) => <ReaderWorkspace document={document} annotations={[] as ReaderAnnotation[]} onAnnotationsChange={() => {}} />
+const view = (document = doc()) => <ReaderWorkspace userId={null} document={document} annotations={[] as ReaderAnnotation[]} onAnnotationsChange={() => {}} />
 const deferred = <T,>() => { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
 
 beforeEach(() => {

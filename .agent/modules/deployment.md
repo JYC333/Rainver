@@ -30,6 +30,19 @@ Both entries live in the same process and share nothing else: the socket allowli
 is exactly three job types, the pull loop's is exactly two, and neither takes caller
 arguments.
 
+The production server image includes the migration SQL files read by the
+runtime migrator. Drizzle schema snapshots stay in the checkout for generation
+and schema checks.
+
+The Host release workflow can reuse the two architectures' six archives when
+the immutable release tag resolves to the pinned commit, its build ID and
+installer match, and all eight manifest entries match locally computed
+checksums. Missing or inconsistent assets trigger the normal build. Both
+paths run verification for the pinned source before publishing the channel.
+If a rebuilt commit already has an immutable release whose assets failed
+verification, promotion stops before moving the channel tag. Installed daemons
+use that immutable release for later adapter downloads.
+
 For a host without a checkout, the `prod-stable` release publishes a small
 installer and a `BUILD_ID` pointer. The installer downloads the immutable
 `prod-sha-<commit>` bundle, verifies its SHA-256 checksum, and activates
@@ -213,6 +226,12 @@ immutable image references, and verifies their revision labels. The later
 stages inherit that same image tag through their process environment. The job
 continues to identify the configured channel. The pull loop holds the instance
 lock until the final stage and its report are complete.
+Pull also asks the new image's `migrateCli maintenance-pending`: a pending
+migration marked `-- rainver:maintenance` (for example 0024, which old Server
+upload writers and old Host daemons must not cross) fails the job before
+`drain`, and only `start.sh --maintenance` applies it after stopping the
+application services. The `drain` stage counts Runs, not uploads, so it is not
+what isolates such a migration.
 
 An `update` is refused outside production at creation, not queued and failed: dev and
 test build their images from a checkout the sidecar does not mount, and a queued job
@@ -461,6 +480,66 @@ docker compose --env-file "$RAINVER_ROOT/prod/.env" -p rainver-prod \
 It passes when the pre-migration dump appears under the host mode root's `db/dumps/`
 and the one-shot server container starts with the instance's own `.server.env` — that is,
 when the container resolved the same directories the host daemon did.
+
+## Web release notification
+
+Production and test serve the frontend image through Nginx. Replacing that
+container closes the downstream `/web-release/stream` connections during a
+frontend-only release, a full-stack restart, or a rollback. Reconnecting
+browsers read `/version.json` from the frontend that accepted the stream. The
+signal assumes replacement of the serving frontend, as in Compose. Copying
+files into a running frontend's static root does not signal a release.
+
+The frontend image uses the base Nginx image's graceful `SIGQUIT` with
+`worker_shutdown_timeout 3s`. In-flight requests can finish within that
+window. At the deadline Nginx closes remaining requests, including long
+streams and WebSockets. This keeps open streams from consuming Compose's
+default ten-second stop window, with the policy carried by the frontend
+image itself.
+
+Keep the stream on the same frontend as the HTML and version manifest when
+configuring an external reverse proxy. Pass through streaming responses
+without buffering or compression and allow more than 20 seconds between
+upstream reads. The public stream sends SSE heartbeat comments only. Nginx
+drops cookies and authorization on the dedicated frontend path. The server
+requires an explicit `Accept: text/event-stream` for admission and allows
+128 active release streams per server process across the frontend path and
+the API path combined. Excess requests get a retryable 503. A disconnect or
+server drain releases the slot and timer. The budget uses no address or
+client-supplied identity, so clients sharing a proxy or NAT share the instance
+budget without an address-specific quota. One visible tab uses one slot and
+two Nginx connections (downstream and upstream). At saturation the release
+watcher still checks the manifest when entering the foreground and backs off
+its stream retries. Health probes should use the health route. Ordinary SSE
+and requests are outside this release-stream budget.
+
+### Compatibility policy
+
+`apps/web/release.json` is the checked-in release policy. Vite puts
+`compatibilityEpoch` in the HTML and both `compatibilityEpoch` and
+`minimumCompatibilityEpoch` in the uncached `version.json`. Both are
+nonnegative integers, and the served build's epoch must support its own floor.
+The build ID identifies a particular build for notification and deferral. A
+required update occurs when the running HTML's epoch is below the served floor.
+
+- Introduce the watcher and the epoch fields with both values at zero. The
+  initial release needs the server endpoint and the frontend image. Tabs on
+  code predating the epoch-aware watcher must load it before they can enforce
+  an epoch. A missing pair of fields on an older manifest means floor zero.
+- For a breaking change, raise the running epoch and the minimum supported
+  epoch explicitly. For example, R2 can move both from 0 to 1. R3 and later
+  ordinary releases keep both values at 1 by inheriting the checked-in policy.
+  A client still on R1 continues to see the required update. A client on R2
+  can defer R3. Keep the policy when cutting a release from another branch.
+- A rollback uses the rollback image's manifest floor. It can clear a
+  requirement or reduce it for a less restrictive release. A rollback that
+  remains on the same policy retains the requirement for older clients.
+  Pair the frontend rollback with the server compatibility it advertises.
+  Browsers leave the last verified notice in place when the network or
+  manifest is invalid. A failed read never creates a requirement.
+
+See [Mobile Client](mobile-client.md) for update behavior and
+[Commands](../COMMANDS.md#pwa-lifecycle-browser-checks) for verification.
 
 ## Related Files
 

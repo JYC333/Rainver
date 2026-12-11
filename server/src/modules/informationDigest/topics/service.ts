@@ -84,7 +84,7 @@ export async function settleThemeRound(db:Queryable,config:ServerConfig,id:strin
   try{
    if(round.execution_json.profile_hash!==await nativeProfileFingerprint(tx,round.execution_json.runtime_profile_id))throw new HttpError(409,'Collection execution configuration changed; start a new authorized round',{code:'theme_execution_changed'});
    if(!round.execution_json.frozen_context)throw new HttpError(409,'Frozen collection context missing');
-   const contextState=await adapter.contextState(tx,round.execution_json.frozen_context.map(c=>c.source));
+   const contextState=await adapter.contextState(tx,round.execution_json.frozen_context.map(c=>c.source),{egress:{agent_id:round.execution_json.agent_id,runtime_profile_id:round.execution_json.runtime_profile_id}});
    if(contextState.outdated||round.execution_json.frozen_context.some(c=>!contextState.allowed.has(`${c.source.type}:${c.source.id}`)))throw new HttpError(409,'Collection context changed; start a new authorized round');
    const inFlight=await repository.findInFlight(adapter.scope);
    if(inFlight&&inFlight.id!==round.briefing_id){await tx.query("UPDATE project_reading_rounds SET status='blocked',error_code='theme_scope_busy' WHERE id=$1",[id]);await tx.query('RELEASE SAVEPOINT theme_admission');return;}

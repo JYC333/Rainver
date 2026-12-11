@@ -1,6 +1,7 @@
+import { TodayQuickNote } from './TodayQuickNote'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSpaceNavigate as useNavigate, SpaceLink as Link } from '../../core/spaceNav'
-import { ChevronRight, FolderKanban, Plus } from 'lucide-react'
+import { ChevronRight, FolderKanban } from 'lucide-react'
 import { toast } from 'sonner'
 import { proposalsApi, sessionsApi, homeApi, projectsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -12,6 +13,8 @@ import type {
 } from '../../types/api'
 import { PreviewBadge, UrgencyBadge } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
+import { Button } from '../../components/ui/button'
+import { Card } from '../../components/ui/card'
 import { EmptyState } from '../../components/ui/empty-state'
 import { codePatchAcceptOptions } from '../memory/codePatchConfirm'
 import { acceptRefusalKey, decisionOpen } from '../memory/acceptOutcome'
@@ -129,7 +132,7 @@ function ProductLoopStrip({ runs, tasks, proposals }: { runs: HomeRunSummaryItem
   )
 }
 
-function ProposalStatusCard({ proposals, onDecide }: { proposals: HomePendingProposalItem[]; onDecide: (proposal: HomePendingProposalItem, action: 'accept' | 'reject') => void }) {
+function ProposalStatusCard({ proposals, deciding, onDecide }: { proposals: HomePendingProposalItem[]; deciding: ReadonlySet<string>; onDecide: (proposal: HomePendingProposalItem, action: 'accept' | 'reject') => void }) {
   // A maintenance update waiting for its revision is decided on its own page,
   // where it can be revised; a quick accept here would only be refused.
   const { t } = useAppTranslation()
@@ -150,10 +153,10 @@ function ProposalStatusCard({ proposals, onDecide }: { proposals: HomePendingPro
               <Link to={`/proposals/${p.id}`} className="flex-1 min-w-0 text-[12px] text-foreground truncate hover:underline">{proposalTitle(p.title, p.title_parts)}</Link>
               {canQuick(p) && (
                 <div className="flex gap-1 shrink-0">
-                  <button type="button" onClick={() => onDecide(p, 'accept')} title={t('workspace_ui.today.accept')} aria-label={t('workspace_ui.today.accept')} className="w-[22px] h-[22px] rounded flex items-center justify-center" style={{ background: 'color-mix(in oklch, var(--success) 15%, transparent)', border: '1px solid color-mix(in oklch, var(--success) 30%, transparent)', color: 'var(--success)' }}>
+                  <button type="button" disabled={deciding.has(p.id)} onClick={() => onDecide(p, 'accept')} title={t('workspace_ui.today.accept')} aria-label={t('workspace_ui.today.accept')} className="w-[22px] h-[22px] rounded flex items-center justify-center disabled:opacity-50" style={{ background: 'color-mix(in oklch, var(--success) 15%, transparent)', border: '1px solid color-mix(in oklch, var(--success) 30%, transparent)', color: 'var(--success)' }}>
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="20 6 9 17 4 12" /></svg>
                   </button>
-                  <button type="button" onClick={() => onDecide(p, 'reject')} title={t('workspace_ui.today.reject')} aria-label={t('workspace_ui.today.reject')} className="w-[22px] h-[22px] rounded flex items-center justify-center" style={{ background: 'transparent', border: '1px solid var(--border)', color: 'var(--muted-foreground)' }}>
+                  <button type="button" disabled={deciding.has(p.id)} onClick={() => onDecide(p, 'reject')} title={t('workspace_ui.today.reject')} aria-label={t('workspace_ui.today.reject')} className="w-[22px] h-[22px] rounded flex items-center justify-center disabled:opacity-50" style={{ background: 'transparent', border: '1px solid var(--border)', color: 'var(--muted-foreground)' }}>
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
                   </button>
                 </div>
@@ -180,13 +183,15 @@ function SourceAttentionCard({ source }: { source: HomeSourceSummarySection }) {
         {source.due_connections > 0 && <span style={{ color: 'var(--warning)' }}>{t('workspace_ui.today.due_connections', { count: source.due_connections, formatted: formatNumber(source.due_connections) })}</span>}
         {source.pending_reading_items > 0 && <span className="text-muted-foreground">{t('workspace_ui.today.items_to_read', { count: source.pending_reading_items, formatted: formatNumber(source.pending_reading_items) })}</span>}
         {source.candidate_evidence > 0 && <span className="text-muted-foreground">{t('workspace_ui.today.evidence_candidates', { count: source.candidate_evidence, formatted: formatNumber(source.candidate_evidence) })}</span>}
+        {source.pending_extraction_jobs > 0 && <span className="text-muted-foreground">{t('workspace_ui.today.pending_extractions', { count: source.pending_extraction_jobs, formatted: formatNumber(source.pending_extraction_jobs) })}</span>}
         {source.failed_extraction_jobs > 0 && <span style={{ color: 'var(--destructive)' }}>{t('workspace_ui.today.failed_extractions', { count: source.failed_extraction_jobs, formatted: formatNumber(source.failed_extraction_jobs) })}</span>}
       </div>
     </div>
   )
 }
 
-function ProjectsCard({ projects }: { projects: Project[] }) {
+function ProjectsCard({ read, retry }: { read: { data: Project[] | null } | null; retry: () => void }) {
+  const projects = read?.data
   const navigate = useNavigate()
   const { t } = useAppTranslation()
   return (
@@ -195,8 +200,15 @@ function ProjectsCard({ projects }: { projects: Project[] }) {
         <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground flex items-center gap-1.5"><FolderKanban className="size-3" /> {t('workspace_ui.today.projects')}</span>
         <Link to="/projects" className="text-[11px] text-accent-foreground flex items-center gap-1 hover:underline">{t('workspace_ui.today.all_projects')} <ChevronRight className="size-3" /></Link>
       </div>
-      {projects.length === 0 ? (
-        <Link to="/projects" className="inline-flex items-center gap-1 text-[11px] text-accent-foreground hover:underline"><Plus className="size-3" /> {t('workspace_ui.today.create_first_project')}</Link>
+      {!read ? (
+        <p role="status" className="text-sm text-muted-foreground">{t('workspace_ui.today.projects_loading')}</p>
+      ) : !projects ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-destructive">{t('workspace_ui.today.projects_failed')}</p>
+          <Button size="sm" variant="outline" onClick={retry}>{t('pagination.retry')}</Button>
+        </div>
+      ) : projects.length === 0 ? (
+        <p className="text-sm text-muted-foreground">{t('workspace_ui.today.no_active_projects')}</p>
       ) : (
         <div className="flex flex-col">
           {projects.slice(0, 5).map((p, i) => (
@@ -272,15 +284,28 @@ function SuggestedActionsCard({ actions }: { actions: HomeSuggestedActionItem[] 
   )
 }
 
-function RecentCard({ sessions, artifacts }: { sessions: Session[]; artifacts: HomeArtifactSummaryItem[] }) {
+function RecentCard({ read, artifacts, retry }: {
+  read: { data: Session[] | null } | null
+  artifacts: HomeArtifactSummaryItem[] | undefined
+  retry: () => void
+}) {
+  const sessions = read?.data ?? []
   const navigate = useNavigate()
   const { t } = useAppTranslation()
-  const recent = artifacts.filter(a => a.artifact_type === 'summary' || a.artifact_type === 'daily_capture_report').slice(0, 3)
+  const recent = (artifacts ?? []).filter(a => a.artifact_type === 'summary' || a.artifact_type === 'daily_capture_report').slice(0, 3)
   const has = sessions.length > 0 || recent.length > 0
   return (
     <div className="bg-card border border-border rounded-lg p-4 flex flex-col gap-3">
       <span className="text-[11px] font-bold tracking-[.1em] uppercase text-muted-foreground">{t('workspace_ui.today.recent')}</span>
-      {!has ? <p className="text-[12px] text-muted-foreground">{t('workspace_ui.today.nothing_recent')}</p> : (
+      {!read ? (
+        <p role="status" className="text-sm text-muted-foreground">{t('workspace_ui.today.sessions_loading')}</p>
+      ) : !read.data ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-destructive">{t('workspace_ui.today.sessions_failed')}</p>
+          <Button size="sm" variant="outline" onClick={retry}>{t('workspace_ui.today.sessions_retry')}</Button>
+        </div>
+      ) : artifacts && !has && <p className="text-[12px] text-muted-foreground">{t('workspace_ui.today.nothing_recent')}</p>}
+      {has && (
         <div className="flex flex-col">
           {recent.map((a, i) => (
             <button key={a.id} onClick={() => navigate(`/artifacts/${a.id}`)} className="flex items-center gap-2.5 py-2 text-left w-full hover:bg-accent rounded transition-colors -mx-1 px-1" style={{ borderTop: i === 0 ? 'none' : '1px solid color-mix(in oklch, var(--border) 50%, transparent)' }}>
@@ -304,72 +329,106 @@ function RecentCard({ sessions, artifacts }: { sessions: Session[]; artifacts: H
   )
 }
 
-function emptyHomeSummary(): HomeSummaryOut {
-  return {
-    recent_runs: [], active_runs: [], pending_proposals: { count: 0, items: [] }, recent_artifacts: [],
-    task_summary: { by_status: {}, total_open: 0, needs_review_count: 0, blocked_count: 0, done_count: 0 },
-    active_tasks: [], activity_summary: { recent_count: 0, raw_count: 0, today_count: 0 },
-    run_stats_today: { created: 0, queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0, dry_run_count: 0 },
-    job_queue_status: { queued: 0, running: 0, failed: 0, retryable: 0, recent_error_preview: null },
-    runtime_status: { real_adapters_configured_count: 0, configured_runtime_keys: [], message: '' },
-    model_provider_status: { model_providers_count: 0, enabled_model_providers_count: 0, missing_model_provider_config: true, message: '' },
-    suggested_actions: [],
-    operations_in_progress: [],
-    source_summary: { pending_reading_items: 0, new_items_today: 0, pending_extraction_jobs: 0, failed_extraction_jobs: 0, candidate_evidence: 0, active_evidence: 0, due_connections: 0 },
-  }
-}
-
 export default function TodayPage() {
   const { activeSpaceId, activeSpaceName } = useSpace()
   const { t } = useAppTranslation()
-  const [summary, setSummary] = useState<HomeSummaryOut | null>(null)
-  const [sessions, setSessions] = useState<Session[]>([])
-  const [projects, setProjects] = useState<Project[]>([])
+  const [summaryRead, setSummaryRead] = useState<{
+    spaceId: string
+    data: HomeSummaryOut | null
+  } | null>(null)
+  const [sessionsRead, setSessionsRead] = useState<{ spaceId: string; data: Session[] | null } | null>(null)
+  const sessionsRequest = useRef(0)
+  const [projectsRead, setProjectsRead] = useState<{ spaceId: string; data: Project[] | null } | null>(null)
+  const projectsRequest = useRef(0)
   // The switcher keeps this page mounted when it moves to another Space's
   // Today, so only the latest summary request may fill the page.
   const summaryRequest = useRef(0)
+  const summarySpace = useRef(activeSpaceId)
+  const pendingDecisions = useRef(new Set<string>())
+  const [deciding, setDeciding] = useState<ReadonlySet<string>>(() => new Set())
 
   const loadSummary = useCallback(async () => {
     const request = ++summaryRequest.current
-    if (!activeSpaceId) { setSummary(emptyHomeSummary()); setSessions([]); setProjects([]); return }
+    if (!activeSpaceId) return
+    setSummaryRead(previous => previous?.spaceId === activeSpaceId && previous.data ? previous : null)
     try {
-      const s = await homeApi.summary({ recent_runs_limit: '5', active_tasks_limit: '8', pending_preview_limit: '10' })
-      if (request === summaryRequest.current) setSummary(s)
+      const s = await homeApi.summary({ recent_runs_limit: '5', active_tasks_limit: '8', pending_preview_limit: '10', recent_artifacts: 'reports' })
+      if (request === summaryRequest.current) setSummaryRead({ spaceId: activeSpaceId, data: s })
     } catch {
-      if (request === summaryRequest.current) setSummary(emptyHomeSummary())
+      if (request === summaryRequest.current) setSummaryRead({ spaceId: activeSpaceId, data: null })
+    }
+  }, [activeSpaceId])
+
+  const loadProjects = useCallback(async () => {
+    const request = ++projectsRequest.current
+    if (!activeSpaceId) return
+    setProjectsRead(null)
+    try {
+      const result = await projectsApi.list({ status: 'active', limit: 5 }, { spaceId: activeSpaceId })
+      if (request === projectsRequest.current) setProjectsRead({ spaceId: activeSpaceId, data: result.items })
+    } catch {
+      if (request === projectsRequest.current) setProjectsRead({ spaceId: activeSpaceId, data: null })
     }
   }, [activeSpaceId])
 
   useEffect(() => {
-    // Nothing from the previous Space stays on screen while this one loads,
-    // or after one of its lists fails.
-    setSummary(null); setSessions([]); setProjects([])
-    void loadSummary()
+    void loadProjects()
+    return () => { projectsRequest.current++ }
+  }, [loadProjects])
+
+  const loadSessions = useCallback(async () => {
+    const request = ++sessionsRequest.current
     if (!activeSpaceId) return
-    let active = true
-    sessionsApi.list().then(r => { if (active) setSessions(r.items) }).catch(() => {})
-    projectsApi.list({ status: 'active', limit: 5 }).then(r => { if (active) setProjects(r.items) }).catch(() => {})
-    return () => { active = false }
+    setSessionsRead(null)
+    try {
+      const result = await sessionsApi.list({ limit: '5' }, { spaceId: activeSpaceId })
+      if (request === sessionsRequest.current) setSessionsRead({ spaceId: activeSpaceId, data: result.items })
+    } catch {
+      if (request === sessionsRequest.current) setSessionsRead({ spaceId: activeSpaceId, data: null })
+    }
+  }, [activeSpaceId])
+
+  useEffect(() => {
+    void loadSessions()
+    return () => { sessionsRequest.current++ }
+  }, [loadSessions])
+
+  useEffect(() => {
+    summarySpace.current = activeSpaceId
+    setSummaryRead(null)
+    void loadSummary()
   }, [loadSummary, activeSpaceId])
 
   async function decide(proposal: HomePendingProposalItem, action: 'accept' | 'reject') {
+    const spaceId = activeSpaceId
+    if (!spaceId) return
+    const refresh = async () => {
+      if (summarySpace.current === spaceId) await loadSummary()
+    }
+    const pending = pendingDecisions.current
+    if (pending.has(proposal.id)) return
+    pending.add(proposal.id)
+    setDeciding(new Set(pending))
     try {
       if (action === 'accept') {
         const detail = proposal.proposal_type === 'code_patch'
-          ? await proposalsApi.get(proposal.id)
+          ? await proposalsApi.get(proposal.id, { spaceId })
           : null
         const options = detail ? codePatchAcceptOptions(detail) : {}
         if (options === null) return
-        const out=await proposalsApi.accept(proposal.id,options);const refusal=acceptRefusalKey(out);if(refusal){notifyReviewAttentionChanged();toast.error(t(refusal));await loadSummary();return;}if(out.result_type==='code_patch_pending'){notifyReviewAttentionChanged();toast.info(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));await loadSummary();return;}
+        const out=await proposalsApi.accept(proposal.id, { ...options, spaceId });const refusal=acceptRefusalKey(out);if(refusal){notifyReviewAttentionChanged();toast.error(t(refusal));await refresh();return;}if(out.result_type==='code_patch_pending'){notifyReviewAttentionChanged();toast.info(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));await refresh();return;}
       } else {
-        await proposalsApi.reject(proposal.id)
+        await proposalsApi.reject(proposal.id, { spaceId })
       }
       notifyReviewAttentionChanged()
       toast.success(t(action === 'accept' ? 'workspace_ui.today.proposal_accepted' : 'workspace_ui.today.proposal_rejected'))
-      await loadSummary()
+      await refresh()
     } catch (e) {
       toast.error(errMsg(e))
-      await loadSummary()
+      await refresh()
+    } finally {
+      pending.delete(proposal.id)
+      setDeciding(new Set(pending))
     }
   }
 
@@ -381,15 +440,16 @@ export default function TodayPage() {
     )
   }
 
-  const s = summary ?? emptyHomeSummary()
-  const stats: Stat[] = [
+  const read = summaryRead?.spaceId === activeSpaceId ? summaryRead : null
+  const s = read?.data
+  const stats: Stat[] = s ? [
     { value: s.pending_proposals.count, label: t('workspace_ui.today.stat.pending_proposals', { count: s.pending_proposals.count }), warn: s.pending_proposals.count > 0 },
     { value: s.task_summary.total_open, label: t('workspace_ui.today.stat.open_tasks', { count: s.task_summary.total_open }), warn: s.task_summary.blocked_count > 0 },
     { value: s.run_stats_today.created, label: t('workspace_ui.today.stat.runs_today', { count: s.run_stats_today.created }), warn: s.run_stats_today.failed > 0 },
     { value: s.activity_summary.raw_count, label: t('workspace_ui.today.stat.raw_activities', { count: s.activity_summary.raw_count }), warn: s.activity_summary.raw_count > 0 },
     { value: s.source_summary.pending_reading_items, label: t('workspace_ui.today.stat.items_to_read', { count: s.source_summary.pending_reading_items }), warn: s.source_summary.failed_extraction_jobs > 0 },
     { value: s.source_summary.candidate_evidence, label: t('workspace_ui.today.stat.evidence_candidates', { count: s.source_summary.candidate_evidence }) },
-  ]
+  ] : []
 
   return (
     <div className="page-dashboard">
@@ -400,22 +460,36 @@ export default function TodayPage() {
             <h1 className="text-2xl font-semibold tracking-tight m-0">{activeSpaceName ?? t('workspace_ui.today.this_space')}</h1>
             <p className="text-[13px] text-muted-foreground">{t('workspace_ui.today.description')}</p>
           </div>
-          <TodaySummaryCard stats={stats} />
+          {s && <TodaySummaryCard stats={stats} />}
         </div>
 
-        <Eyebrow>{t('workspace_ui.today.product_loop')}</Eyebrow>
-        <ProductLoopStrip runs={s.recent_runs.slice(0, 5)} tasks={s.active_tasks.slice(0, 6)} proposals={s.pending_proposals.items.slice(0, 5)} />
+        <TodayQuickNote />
+        {s ? <>
+          <Eyebrow>{t('workspace_ui.today.product_loop')}</Eyebrow>
+          <ProductLoopStrip runs={s.recent_runs.slice(0, 5)} tasks={s.active_tasks.slice(0, 6)} proposals={s.pending_proposals.items.slice(0, 5)} />
+        </> : read ? (
+          <Card className="flex flex-wrap items-center gap-3 p-4">
+            <p role="alert" className="text-sm text-destructive">{t('workspace_ui.today.summary_failed')}</p>
+            <Button size="sm" variant="outline" onClick={() => void loadSummary()}>{t('pagination.retry')}</Button>
+          </Card>
+        ) : (
+          <p role="status" className="text-sm text-muted-foreground">{t('workspace_ui.today.summary_loading')}</p>
+        )}
       </div>
 
       <div className="flex flex-col gap-3 min-w-0">
-        <ProposalStatusCard proposals={s.pending_proposals.items} onDecide={decide} />
-        <SourceAttentionCard source={s.source_summary} />
-        <OperationsCard operations={s.operations_in_progress} />
-        <ProjectsCard projects={projects} />
-        <ModelProviderStatusCard status={s.model_provider_status} />
-        <RuntimeStatusCard status={s.runtime_status} />
-        <SuggestedActionsCard actions={s.suggested_actions} />
-        <RecentCard sessions={sessions} artifacts={s.recent_artifacts} />
+        {s && <>
+          <ProposalStatusCard proposals={s.pending_proposals.items} deciding={deciding} onDecide={decide} />
+          <SourceAttentionCard source={s.source_summary} />
+          <OperationsCard operations={s.operations_in_progress} />
+        </>}
+        <ProjectsCard read={projectsRead?.spaceId === activeSpaceId ? projectsRead : null} retry={() => void loadProjects()} />
+        {s && <>
+          <ModelProviderStatusCard status={s.model_provider_status} />
+          <RuntimeStatusCard status={s.runtime_status} />
+          <SuggestedActionsCard actions={s.suggested_actions} />
+        </>}
+        <RecentCard read={sessionsRead?.spaceId === activeSpaceId ? sessionsRead : null} artifacts={s?.recent_artifacts} retry={() => void loadSessions()} />
       </div>
     </div>
   )

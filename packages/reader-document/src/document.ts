@@ -151,8 +151,7 @@ function cleanMarks(value: unknown, code: boolean): ReaderMark[] | undefined {
 }
 
 function inline(value: unknown): ReaderNode[] {
-  if (!isRecord(value)) return [];
-  if (value.type !== "text" && value.type !== "hardBreak") {
+  if (!isRecord(value) || (value.type !== "text" && value.type !== "hardBreak")) {
     // Anything else inside text keeps its words, not its structure.
     const text = nodeText(value, 0);
     return text ? [{ type: "text", text }] : [];
@@ -199,7 +198,7 @@ function blocks(content: unknown, depth = 0): ReaderNode[] {
       if (!takeNode()) break;
       const node = block(child, depth);
       if (node) out.push(node);
-    } else if (isRecord(child) && (INLINES.has(String(child.type)))) {
+    } else if (isRecord(child) && typeof child.type === "string" && INLINES.has(child.type)) {
       pending.push(...inline(child));
     } else {
       // Unsupported or misplaced structure becomes a paragraph of its text.

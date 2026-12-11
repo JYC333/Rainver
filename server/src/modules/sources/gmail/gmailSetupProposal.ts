@@ -16,7 +16,7 @@
  *   conversation audience inside the Project, Applications binding, pinned model, time zone, re-confirmation in
  *   its own conversation), so the combined card can never admit what a single card would refuse.
  *
- * Lock order as every Gmail writer: Project → person → Run → owner + Space mutex → connection → digest → consent.
+ * Lock order as every Gmail writer: Project → person → Run → owner mutex → connection → digest → consent.
  */
 import {
   GmailDigestProposalPayloadSchema, GmailSetupProposalPayloadSchema, GMAIL_APPLICATION_UPDATE_EFFECTS,
@@ -32,7 +32,7 @@ import type { RunRecord } from "../../runs/repository.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { lockActivePerson } from "../../access/activePerson.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailConnections.js";
 import { GMAIL_AGENT_READ_PURPOSE, GMAIL_CONSENT_ID } from "./gmailAgentReadGrants.js";
 import { applyGmailDigestCard, gmailDigestConversationAdmits, type DigestRow } from "./gmailDigests.js";
 import { proposeGmailDigest } from "./gmailDigestProposal.js";
@@ -75,7 +75,7 @@ export function gmailSetupSummary(input: {
     ...(input.onDemandRead ? [`On request: Agents may read and search ${input.mailboxEmail} in every conversation of this Project (your private conversations, its Rooms and the mainline), 5 messages per page by default and up to 500, until you revoke it; never in another Project. Answers are visible to whoever reads the conversation you asked in, including people who join later and can read its history.`] : []),
     ...input.partLines,
     ...(input.reused.length ? [`Already allowed and kept as is: ${input.reused.join(", ")}.`] : []),
-    "Each part is kept, paused and ended on its own under Sources → Access and Gmail.",
+    "Each part is kept, paused and ended on its own under Connectors → Gmail.",
   ];
   return lines.map((line) => `• ${line}`).join("\n") + (input.audience && input.onDemandRead && !input.partLines.length ? `\n${gmailCardAudienceText(input.audience)}` : "");
 }
@@ -96,7 +96,7 @@ export async function proposeGmailSetup(db: Queryable, config: ServerConfig, run
       `SELECT id,mailbox_email,generation FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2 AND status='active' AND agent_read_enabled ORDER BY connected_at FOR SHARE`,
       [spaceId, owner])).rows;
     const chosen = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
-    if (!chosen.length) return refusal("gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Sources → Access and Gmail first.");
+    if (!chosen.length) return refusal("gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Connectors → Gmail first.");
     if (chosen.length > 1) return refusal("gmail_digest_mailbox_ambiguous", "Ask the owner which mailbox, then pass mailbox_email.", shared ? {} : { mailboxes: chosen.map((row) => row.mailbox_email) });
     const connection = chosen[0]!;
     const mailbox = connection.mailbox_email.toLowerCase();
@@ -140,6 +140,7 @@ export async function proposeGmailSetup(db: Queryable, config: ServerConfig, run
       // (no `conversation_launch`, any backend) is never reused: it waits for a new card, and its start pauses it until
       // one is accepted (ADR 0037 §6, §7), so it is drafted again here and changed in place on acceptance.
       const same = current && current.runtime_binding?.conversation_launch === true && !!current.runtime_binding.sent_from
+        && (!effects.includes("contact") || current.runtime_binding.project_contacts === true)
         && JSON.stringify(sortedEffects(current.effects ?? [])) === JSON.stringify(effects)
         && (current.notice_session_id ?? null) === (shared ? run.session_id : null)
         && await applicationUpdateRuntimeMatches(tx, current);
@@ -200,7 +201,7 @@ export function registerGmailSetupProposalApplier(registry: ProposalApplierRegis
     if (payload.on_demand_read) {
       try { await assertProjectReadableLocked(db, identity.spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
       try { await lockActivePerson(db, identity.spaceId, userId); } catch { throw hidden(); }
-      await lockGmailOwnerSpace(db, identity);
+      await lockGmailOwner(db, identity);
       const connection = (await db.query<{ status: string; agent_read_enabled: boolean; generation: number }>(
         `SELECT status,agent_read_enabled,generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
         [payload.connection_id, identity.spaceId, userId])).rows[0];

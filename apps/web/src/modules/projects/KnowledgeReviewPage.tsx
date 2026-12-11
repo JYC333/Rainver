@@ -56,22 +56,39 @@ export default function KnowledgeReviewPage({ embedded = false }: { embedded?: b
 
   useEffect(() => { load().catch(error => toast.error(message(error))) }, [load])
   useEffect(() => {
+    let current = true
+    setExtractSourceId('')
+    setNotes([])
+    async function loadNotes() {
+      const limit = 100
+      const notes = new Map<string, NoteSummary>()
+      for (let offset = 0; current; offset += limit) {
+        const page = await notesApi.list({ project_id: projectId, status: 'active', limit, offset })
+        if (!current) break
+        for (const note of page.items) notes.set(note.id, note)
+        if (page.items.length < limit || offset + page.items.length >= page.total) break
+      }
+      return [...notes.values()]
+    }
     async function loadExtractionChoices() {
-      const [agentRows, threadRows, notePage, definitions] = await Promise.all([
+      const [agentRows, threadRows, noteRows, definitions] = await Promise.all([
         agentsApi.list({ status: 'active' }),
         inquiryApi.listThreads(projectId),
-        notesApi.list({ project_id: projectId, status: 'active', limit: 100 }),
+        loadNotes(),
         experimentsApi.listDefinitions(projectId),
       ])
+      if (!current) return
       const interpretationRows = (await Promise.all(
         definitions.map(definition => experimentsApi.listInterpretations(projectId, definition.id)),
       )).flat()
+      if (!current) return
       setAgents(agentRows.filter(agent => agent.status === 'active' && agent.current_version_id))
       setThreads(threadRows)
-      setNotes(notePage.items)
+      setNotes(noteRows)
       setInterpretations(interpretationRows)
     }
-    loadExtractionChoices().catch(error => toast.error(message(error)))
+    void loadExtractionChoices().catch(error => { if (current) toast.error(message(error)) })
+    return () => { current = false }
   }, [projectId])
   useEffect(() => {
     setTitle(selected?.proposed_title ?? '')

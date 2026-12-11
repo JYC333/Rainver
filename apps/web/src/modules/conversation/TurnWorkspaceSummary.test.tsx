@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { Run } from '../../types/api'
+import type { WorkspaceChangeView } from '@rainver/protocol'
 import { run as fixture } from '../agent_work/fixtures.test-support'
 import { workspaceChange } from '../runs/workspaceFixtures.test-support'
 
@@ -23,6 +24,8 @@ import { agentWorkspacesApi, runsApi, callOperation, ApiRequestError } from '../
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
 import { ConversationPendingWork } from './ConversationPendingWork'
 import { ConversationScope } from './ConversationScope'
+import { planTurnSummaries, useBusyChangeSets, useMergeHolds } from './turnWorkspacePresentation'
+import type { RoomTurnGroup } from './roomTimeline'
 
 const workspaceRun = (overrides: Partial<Run> = {}) => fixture({ contract_snapshot_json: { execution_workspace_version: 1 }, ...overrides })
 const show = (runs: Run[], exclude?: Set<string>, onPresented?: (ids: readonly string[]) => void) => render(<MemoryRouter><TurnWorkspaceSummary runs={runs} projectId="project" exclude={exclude} onPresented={onPresented} agentName={run => run.agent_id === 'agent-b' ? 'Builder' : 'Reviewer'} /></MemoryRouter>)
@@ -38,6 +41,445 @@ it('shows nothing for a read-only turn that saved no changes', async () => {
   const view = show([readOnly])
   await waitFor(() => expect(runsApi.get).toHaveBeenCalled())
   expect(view.container).toBeEmptyDOMElement()
+})
+
+it('offers one merge action for an already saved Host batch before refresh or diff download', () => {
+  const saved = workspaceRun({ status: 'succeeded', host_task_thread_id: 'host-thread', workspace_changes: [workspaceChange({ native_integration: true })] })
+  vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+  vi.mocked(runsApi.artifacts).mockReturnValueOnce(new Promise(() => {}))
+  show([saved])
+  const details = screen.getByTestId('turn-workspace-summary')
+  const merge = screen.getByRole('button', { name: 'Merge into dev' })
+  expect(details).not.toHaveAttribute('open')
+  expect(details).not.toContainElement(merge)
+  expect(merge).toBeEnabled()
+  expect(details).not.toHaveTextContent('Let Agent verify and integrate')
+  expect(details).not.toHaveTextContent('Keep without merging')
+})
+
+/** One summary under the conversation's batch holds, fed the batches later Runs still use. */
+function HeldSummary({ runs, busy }: { runs: Run[]; busy: ReadonlySet<string> }) {
+  return <TurnWorkspaceSummary runs={runs} projectId="project" mergeHolds={useMergeHolds(busy)} />
+}
+const summaryWith = (runs: Run[], busy: ReadonlySet<string> = new Set()) => <MemoryRouter><HeldSummary runs={runs} busy={busy} /></MemoryRouter>
+
+it('holds the merge of a batch a later turn\'s Run is using and rereads it before offering it again', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    vi.mocked(runsApi.get).mockResolvedValue(earlier)
+    const view = render(summaryWith([earlier]))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(screen.getByRole('button', { name: 'Merge into dev' })).toBeEnabled()
+    // The later Run's binding is known to the conversation before this summary rereads.
+    vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+    view.rerender(summaryWith([earlier], new Set(['shared'])))
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Let Agent verify and integrate' })).not.toBeInTheDocument()
+    expect(runsApi.get).toHaveBeenCalledTimes(2)
+    // It settles with its checkpoint still owed: the server reading keeps the merge held and is read again.
+    vi.mocked(runsApi.get).mockResolvedValueOnce(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: 'checkpoint_pending' }] }))
+      .mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: null }] }))
+    view.rerender(summaryWith([earlier], new Set()))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(runsApi.get).toHaveBeenCalledTimes(3)
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(screen.getByRole('button', { name: 'Merge into dev' })).toBeEnabled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+const settleLater = <T,>() => {
+  let resolve!: (value: T) => void, reject!: (error: unknown) => void
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail })
+  return { promise, resolve, reject }
+}
+
+it('keeps a released batch\'s collapsed merge held through a slow, older or failed read until a fresh read confirms it', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    const clear = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: null }] })
+    const merge = { name: 'Merge into dev' }
+    const older = settleLater<Run>(), fresh = settleLater<Run>()
+    vi.mocked(runsApi.get).mockReturnValueOnce(new Promise(() => {})).mockReturnValueOnce(older.promise).mockReturnValueOnce(fresh.promise)
+    const view = render(summaryWith([earlier]))
+    // The already saved, eligible batch is offered from existing facts at once.
+    expect(screen.getByRole('button', merge)).toBeEnabled()
+    view.rerender(summaryWith([earlier], new Set(['shared'])))
+    expect(screen.queryByRole('button', merge)).not.toBeInTheDocument()
+    view.rerender(summaryWith([earlier], new Set()))
+    // The later Run is gone, but nothing has been read since: still held.
+    expect(screen.queryByRole('button', merge)).not.toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    expect(runsApi.get).toHaveBeenCalledTimes(3)
+    // A read that began before the release says nothing about it.
+    await act(async () => { older.resolve(clear); await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.queryByRole('button', merge)).not.toBeInTheDocument()
+    // Neither does a failed read, however many times reading is retried.
+    vi.mocked(runsApi.get).mockRejectedValue(new ApiRequestError('Bad gateway', 502))
+    await act(async () => { fresh.reject(new ApiRequestError('Bad gateway', 502)); await vi.advanceTimersByTimeAsync(0) })
+    await act(() => vi.advanceTimersByTimeAsync(6 * 3000))
+    expect(runsApi.get).toHaveBeenCalledTimes(9)
+    expect(screen.queryByRole('button', merge)).not.toBeInTheDocument()
+    // Reading continues past the forced refreshes, so the batch recovers.
+    vi.mocked(runsApi.get).mockResolvedValue(clear)
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(screen.getByRole('button', merge)).toBeEnabled()
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('keeps a released batch\'s expanded merge held while its fresh read is slow or still reports a blocker', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const free = workspaceChange({ change_set_id: 'free', native_integration: true })
+    const finished = workspaceRun({ id: 'finished', status: 'succeeded', workspace_changes: [shared, free] })
+    const read = (blocker: WorkspaceChangeView['merge_blocker']) => workspaceRun({ id: 'finished', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: blocker }, free] })
+    const action = { name: 'Let Agent verify and integrate' }
+    const slow = settleLater<Run>()
+    vi.mocked(runsApi.get).mockResolvedValue(read(null)).mockReturnValueOnce(new Promise(() => {})).mockReturnValueOnce(new Promise(() => {})).mockReturnValueOnce(slow.promise)
+    const view = render(summaryWith([finished], new Set(['shared'])))
+    fireEvent.click(screen.getByTestId('turn-workspace-summary').querySelector('summary')!)
+    const row = (id: string) => within(screen.getByTestId(`workspace-change-${id}`))
+    expect(row('shared').queryByRole('button', action)).not.toBeInTheDocument()
+    expect(row('free').getByRole('button', action)).toBeEnabled()
+    expect(runsApi.get).toHaveBeenCalledTimes(2)
+    view.rerender(summaryWith([finished], new Set()))
+    expect(row('shared').queryByRole('button', action)).not.toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(2000))
+    expect(row('shared').queryByRole('button', action)).not.toBeInTheDocument()
+    // The fresh read still reports a bound Run owing its checkpoint.
+    await act(async () => { slow.resolve(read('checkpoint_pending')); await vi.advanceTimersByTimeAsync(0) })
+    expect(row('shared').queryByRole('button', action)).not.toBeInTheDocument()
+    expect(row('free').getByRole('button', action)).toBeEnabled()
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(row('shared').getByRole('button', action)).toBeEnabled()
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+/**
+ * The conversation's wiring of turn summaries (as ConversationSurface does it):
+ * one summary per settled request group, keyed by its anchor message, each
+ * batch shown once by planTurnSummaries, under the conversation's batch holds.
+ */
+function HandoffTree({ groups, runs }: { groups: RoomTurnGroup[]; runs: Record<string, Run> }) {
+  const mergeHolds = useMergeHolds(useBusyChangeSets(runs))
+  const plans = planTurnSummaries(groups, runs)
+  return <MemoryRouter>{groups.map(group => {
+    const plan = plans.get(group.anchorMessageId)
+    return plan && <div key={group.anchorMessageId} data-testid={`turn-${group.anchorMessageId}`}>
+      <TurnWorkspaceSummary runs={plan.runs} exclude={plan.exclude} mergeHolds={mergeHolds} projectId="project" />
+    </div>
+  })}</MemoryRouter>
+}
+
+it.each([
+  ['collapsed', false],
+  ['expanded', true],
+] as const)('keeps a batch released by a later turn held in the %s entry when that turn\'s new summary takes it over', async (_entry, withOtherBatch) => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const free = workspaceChange({ change_set_id: 'free', native_integration: true })
+    const laterChanges = withOtherBatch ? [shared, free] : [shared]
+    const groups = [{ anchorMessageId: 'first', runIds: ['earlier'] }, { anchorMessageId: 'second', runIds: ['later'] }]
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    const running = workspaceRun({ id: 'later', status: 'running', workspace_changes: laterChanges })
+    const fresh = settleLater<Run>()
+    vi.mocked(runsApi.get).mockImplementation(async id => id === 'earlier' ? earlier : new Promise<Run>(() => {}))
+    const view = render(<HandoffTree groups={groups} runs={{ earlier, later: running }} />)
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    // The earlier turn shows the batch the later Run still uses, without its merge.
+    expect(within(screen.getByTestId('turn-first')).getByTestId('workspace-change-shared')).toBeInTheDocument()
+    expect(screen.queryByTestId('turn-second')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    // The later Run settles: its group now owns the batch, and its Run record
+    // (a snapshot that predates the release) carries no blocker.
+    vi.mocked(runsApi.get).mockImplementation(async id => id === 'earlier' ? earlier : fresh.promise)
+    const settled = workspaceRun({ id: 'later', status: 'succeeded', workspace_changes: laterChanges })
+    view.rerender(<HandoffTree groups={groups} runs={{ earlier, later: settled }} />)
+    const second = within(screen.getByTestId('turn-second'))
+    expect(within(screen.getByTestId('turn-first')).queryByTestId('workspace-change-shared')).not.toBeInTheDocument()
+    expect(second.getByTestId('turn-workspace-summary')).toBeInTheDocument()
+    const action = withOtherBatch ? { name: 'Let Agent verify and integrate' } : { name: 'Merge into dev' }
+    const row = (id: string) => within(second.getByTestId(`workspace-change-${id}`))
+    const sharedAction = () => withOtherBatch ? row('shared').queryByRole('button', action) : second.queryByRole('button', action)
+    if (withOtherBatch) fireEvent.click(second.getByTestId('turn-workspace-summary').querySelector('summary')!)
+    expect(sharedAction()).not.toBeInTheDocument()
+    // The later Run released both of its batches: neither is offered from the snapshot.
+    if (withOtherBatch) expect(row('free').queryByRole('button', action)).not.toBeInTheDocument()
+    await act(() => vi.advanceTimersByTimeAsync(2000))
+    expect(sharedAction()).not.toBeInTheDocument()
+    // The new summary's own read, started after the release, still reports a blocker.
+    vi.mocked(runsApi.get).mockImplementation(async id => id === 'earlier' ? earlier
+      : workspaceRun({ id: 'later', status: 'succeeded', workspace_changes: laterChanges.map(c => ({ ...c, merge_blocker: null })) }))
+    await act(async () => {
+      fresh.resolve(workspaceRun({ id: 'later', status: 'succeeded', workspace_changes: laterChanges.map(c => ({ ...c, merge_blocker: c.change_set_id === 'shared' ? 'checkpoint_pending' : null })) }))
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(sharedAction()).not.toBeInTheDocument()
+    // Each batch is confirmed on its own.
+    if (withOtherBatch) expect(row('free').getByRole('button', action)).toBeEnabled()
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(sharedAction()).toBeEnabled()
+    view.unmount()
+    // A new conversation surface starts with no holds: its saved batch is offered at once.
+    vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+    render(<HandoffTree groups={groups} runs={{ earlier, later: settled }} />)
+    if (withOtherBatch) fireEvent.click(within(screen.getByTestId('turn-second')).getByTestId('turn-workspace-summary').querySelector('summary')!)
+    expect(withOtherBatch ? within(screen.getByTestId('workspace-change-shared')).getByRole('button', action) : screen.getByRole('button', action)).toBeEnabled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('abandons a confirmation read that never answers, reports it and reads again', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    const signals: (AbortSignal | undefined)[] = []
+    vi.mocked(runsApi.get).mockImplementation((_id, options) => { signals.push(options?.signal); return new Promise(() => {}) })
+    const view = render(summaryWith([earlier], new Set(['shared'])))
+    view.rerender(summaryWith([earlier]))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    const calls = vi.mocked(runsApi.get).mock.calls.length
+    expect(signals.at(-1)?.aborted).toBe(false)
+    await act(() => vi.advanceTimersByTimeAsync(19_999))
+    expect(screen.getByTestId('turn-workspace-summary').querySelector('summary')).not.toHaveTextContent('Status unavailable')
+    await act(() => vi.advanceTimersByTimeAsync(1))
+    expect(signals.at(-1)?.aborted).toBe(true)
+    expect(screen.getByTestId('turn-workspace-summary').querySelector('summary')).toHaveTextContent('Status unavailable')
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    // The next read is scheduled even though the last one never answered.
+    vi.mocked(runsApi.get).mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: null }] }))
+    await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(runsApi.get).toHaveBeenCalledTimes(calls + 1)
+    expect(screen.getByRole('button', { name: 'Merge into dev' })).toBeEnabled()
+    expect(screen.getByTestId('turn-workspace-summary').querySelector('summary')).not.toHaveTextContent('Status unavailable')
+    // Unmounting abandons a read still in flight.
+    vi.mocked(runsApi.get).mockImplementation((_id, options) => { signals.push(options?.signal); return new Promise(() => {}) })
+    view.rerender(summaryWith([earlier], new Set(['shared'])))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    const pending = signals.at(-1)
+    view.unmount()
+    expect(pending?.aborted).toBe(true)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('keeps reading a released batch past the ordinary poll limit at a capped, backed-off interval', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    vi.mocked(runsApi.get).mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: 'checkpoint_pending' }] }))
+    const view = render(summaryWith([earlier], new Set(['shared'])))
+    view.rerender(summaryWith([earlier]))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    const start = vi.mocked(runsApi.get).mock.calls.length
+    const readsWithin = async (ms: number) => {
+      const before = vi.mocked(runsApi.get).mock.calls.length
+      await act(() => vi.advanceTimersByTimeAsync(ms))
+      return vi.mocked(runsApi.get).mock.calls.length - before
+    }
+    // Quick at first, then slower, never further apart than 30 seconds.
+    expect(await readsWithin(30_000)).toBe(10)
+    expect(await readsWithin(6_000 + 12_000 + 24_000)).toBe(3)
+    for (let read = 0; read < 130; read += 1) {
+      expect(await readsWithin(29_999)).toBe(0)
+      expect(await readsWithin(1)).toBe(1)
+    }
+    expect(vi.mocked(runsApi.get).mock.calls.length - start).toBeGreaterThan(120)
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    // Once the blocker clears, the next read, at most 30 seconds away, offers the merge.
+    vi.mocked(runsApi.get).mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: null }] }))
+    await act(() => vi.advanceTimersByTimeAsync(30_000))
+    expect(screen.getByRole('button', { name: 'Merge into dev' })).toBeEnabled()
+    // Once confirmed, nothing more is read.
+    expect(await readsWithin(120_000)).toBe(0)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('keeps polling a released batch its confirming read finds still merging, then stops at the ordinary limit', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    const read = (change: Partial<WorkspaceChangeView>) => workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, ...change }] })
+    vi.mocked(runsApi.get).mockResolvedValue(read({ merge_blocker: 'checkpoint_pending' }))
+    const view = render(summaryWith([earlier], new Set(['shared'])))
+    view.rerender(summaryWith([earlier]))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    const reads = () => vi.mocked(runsApi.get).mock.calls.length
+    const readsWithin = async (ms: number) => {
+      const before = reads()
+      await act(() => vi.advanceTimersByTimeAsync(ms))
+      return reads() - before
+    }
+    // Confirmation outlasts its quick reads, so its own read count exceeds ten.
+    expect(await readsWithin(30_000 + 6_000 + 12_000)).toBe(12)
+    // The blocker clears while the batch is already merging: the read that
+    // confirms it must not end reading, as the summary's previous waiting set
+    // and its confirmation timer would.
+    vi.mocked(runsApi.get).mockResolvedValue(read({ merge_blocker: null, state: 'integrating' }))
+    const before = reads()
+    for (let waited = 0; reads() === before && waited < 30_000; waited += 1000) await act(() => vi.advanceTimersByTimeAsync(1000))
+    expect(reads()).toBe(before + 1)
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    // Now ordinary pending work: every 3 seconds, 120 reads counted from that
+    // confirming read, regardless of how many confirmation reads came first.
+    for (let poll = 1; poll < 120; poll += 1) expect(await readsWithin(3000)).toBe(1)
+    expect(await readsWithin(120_000)).toBe(0)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('starts backed-off confirmation reads at most 30 seconds apart when they time out', async () => {
+  vi.useFakeTimers()
+  try {
+    const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+    const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [shared] })
+    vi.mocked(runsApi.get).mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: 'checkpoint_pending' }] }))
+    const view = render(summaryWith([earlier], new Set(['shared'])))
+    view.rerender(summaryWith([earlier]))
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    const readsWithin = async (ms: number) => {
+      const before = vi.mocked(runsApi.get).mock.calls.length
+      await act(() => vi.advanceTimersByTimeAsync(ms))
+      return vi.mocked(runsApi.get).mock.calls.length - before
+    }
+    // Reach the 30 second cap; the last of these reads starts at the window's end.
+    expect(await readsWithin(30_000)).toBe(10)
+    expect(await readsWithin(6_000 + 12_000 + 24_000)).toBe(3)
+    // Every read now hangs and is abandoned after 20 seconds. The next one
+    // starts 30 seconds after the abandoned one started, not 30 after it failed.
+    vi.mocked(runsApi.get).mockImplementation(() => new Promise(() => {}))
+    for (let read = 0; read < 4; read += 1) {
+      expect(await readsWithin(29_999)).toBe(0)
+      expect(await readsWithin(1)).toBe(1)
+    }
+    expect(screen.getByTestId('turn-workspace-summary').querySelector('summary')).toHaveTextContent('Status unavailable')
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    // The server answers again: the next read, within 30 seconds, confirms it.
+    vi.mocked(runsApi.get).mockResolvedValue(workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...shared, merge_blocker: null }] }))
+    expect(await readsWithin(30_000)).toBe(1)
+    expect(screen.getByRole('button', { name: 'Merge into dev' })).toBeEnabled()
+    expect(await readsWithin(120_000)).toBe(0)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('still stops ordinary pending polling after 120 reads', async () => {
+  vi.useFakeTimers()
+  try {
+    const pending = workspaceRun({ workspace_changes: [workspaceChange({ state: 'integrating' })] })
+    vi.mocked(runsApi.get).mockResolvedValue(pending)
+    const view = show([pending])
+    await act(() => vi.advanceTimersByTimeAsync(0))
+    for (let read = 0; read < 125; read += 1) await act(() => vi.advanceTimersByTimeAsync(3000))
+    expect(runsApi.get).toHaveBeenCalledTimes(120)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+/** A summary over one Run with an ordinary pending batch and a just-released one. */
+async function twoBatches(merging: Partial<WorkspaceChangeView>, released: Partial<WorkspaceChangeView>) {
+  const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+  const other = workspaceChange({ change_set_id: 'other', state: 'integrating' })
+  const read = (a: Partial<WorkspaceChangeView>, b: Partial<WorkspaceChangeView>) =>
+    workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [{ ...other, ...a }, { ...shared, ...b }] })
+  const earlier = workspaceRun({ id: 'earlier', status: 'succeeded', workspace_changes: [other, shared] })
+  vi.mocked(runsApi.get).mockResolvedValue(read(merging, released))
+  const view = render(summaryWith([earlier], new Set(['shared'])))
+  view.rerender(summaryWith([earlier]))
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  const readsWithin = async (ms: number) => {
+    const before = vi.mocked(runsApi.get).mock.calls.length
+    await act(() => vi.advanceTimersByTimeAsync(ms))
+    return vi.mocked(runsApi.get).mock.calls.length - before
+  }
+  return { view, read, readsWithin }
+}
+
+it('gives a batch that becomes ordinary pending work its own 120 reads when another batch used up its own', async () => {
+  vi.useFakeTimers()
+  try {
+    // The first read after the release is ordinary read 1 for the merging batch.
+    const { view, read, readsWithin } = await twoBatches({}, { merge_blocker: 'checkpoint_pending' })
+    for (let poll = 2; poll < 120; poll += 1) expect(await readsWithin(3000)).toBe(1)
+    // Read 120 finds the merging batch done and confirms the released one,
+    // which the server still reports merging.
+    vi.mocked(runsApi.get).mockResolvedValue(read({ state: 'integrated', cleanup_state: 'cleaned' }, { merge_blocker: null, state: 'integrating' }))
+    expect(await readsWithin(3000)).toBe(1)
+    // Its 120 ordinary reads count from that read, not from the other batch's.
+    for (let poll = 1; poll < 120; poll += 1) expect(await readsWithin(3000)).toBe(1)
+    expect(await readsWithin(120_000)).toBe(0)
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('does not restart a batch that used up its ordinary reads while another batch keeps confirmation reading', async () => {
+  vi.useFakeTimers()
+  try {
+    const { view, readsWithin } = await twoBatches({}, { merge_blocker: 'checkpoint_pending' })
+    for (let poll = 2; poll <= 120; poll += 1) expect(await readsWithin(3000)).toBe(1)
+    // Still merging, but its limit is spent: only backed-off confirmation reads follow.
+    for (let read = 0; read < 5; read += 1) {
+      expect(await readsWithin(29_999)).toBe(0)
+      expect(await readsWithin(1)).toBe(1)
+    }
+    expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
+    view.unmount()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('holds collapsed and expanded merges for a batch another bound Run still uses', async () => {
+  const reviewed = workspaceChange({ change_set_id: 'reviewed', native_integration: true, merge_blocker: 'run_waiting_for_review' })
+  const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+  const free = workspaceChange({ change_set_id: 'free', native_integration: true })
+  const finished = workspaceRun({ id: 'finished', status: 'succeeded', workspace_changes: [reviewed, shared, free] })
+  const running = workspaceRun({ id: 'running', status: 'running', workspace_changes: [shared] })
+  vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+  render(summaryWith([finished, running]))
+  fireEvent.click(screen.getByTestId('turn-workspace-summary').querySelector('summary')!)
+  const action = { name: 'Let Agent verify and integrate' }
+  expect(within(screen.getByTestId('workspace-change-reviewed')).queryByRole('button', action)).not.toBeInTheDocument()
+  expect(within(screen.getByTestId('workspace-change-shared')).queryByRole('button', action)).not.toBeInTheDocument()
+  expect(within(screen.getByTestId('workspace-change-free')).getByRole('button', action)).toBeEnabled()
+})
+
+it('offers no collapsed merge for a single saved batch while another of its Runs works', () => {
+  const shared = workspaceChange({ change_set_id: 'shared', native_integration: true })
+  vi.mocked(runsApi.get).mockReturnValue(new Promise(() => {}))
+  render(summaryWith([workspaceRun({ id: 'finished', status: 'succeeded', workspace_changes: [shared] }), workspaceRun({ id: 'review', status: 'waiting_for_review', workspace_changes: [shared] })]))
+  expect(screen.getByTestId('turn-workspace-summary')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Merge into dev' })).not.toBeInTheDocument()
 })
 
 it('reports a failed workspace read instead of treating it as no changes', async () => {
@@ -137,7 +579,7 @@ it('can retry a checked native publication through the existing integration acti
   expect(callOperation).toHaveBeenCalledWith('workspace.integration.retry', { integration_id: 'integration', expected_revision: 4 }, expect.any(String), expect.any(Object))
 })
 
-it('claims only the batches it displays: nothing while checking or after a failed read of that Run', async () => {
+it('claims already displayed batches while refreshing and leaves unreadable batches to the pending line', async () => {
   const shown = workspaceChange({ change_set_id: 'shown', state: 'open' })
   const blocked = workspaceChange({ change_set_id: 'blocked', state: 'blocked' })
   const readable = workspaceRun({ id: 'readable', workspace_changes: [shown] })
@@ -149,10 +591,10 @@ it('claims only the batches it displays: nothing while checking or after a faile
   const reports: string[][] = []
   const view = show([readable, unreadable], undefined, ids => reports.push([...ids]))
   await waitFor(() => expect(reports.length).toBeGreaterThan(0))
-  expect(reports[reports.length - 1]).toEqual([])
+  expect(reports[reports.length - 1]).toEqual(['shown'])
   release()
-  await screen.findByTestId('turn-workspace-summary')
-  await waitFor(() => expect(reports[reports.length - 1]).toEqual(['shown']))
+  await screen.findByText(/Status unavailable/)
+  expect(reports[reports.length - 1]).toEqual(['shown'])
   expect(reports.flat()).not.toContain(blocked.change_set_id)
   view.unmount()
   expect(reports[reports.length - 1]).toEqual([])

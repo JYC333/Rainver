@@ -30,7 +30,9 @@ artifact's production context remains unchanged.
     the read rules once and returns `total` with the page, so both come from
     one snapshot, and a page past the end still carries the total. Order is
     `created_at DESC, id DESC`, so equal timestamps page without repeats or
-    gaps. Run I/O and `/runs/{id}/artifacts` use the same list.)
+    gaps. The Source origin level is shared by the row filter and the access-level
+    projection. List, trace and metadata-only detail reads query inline-content presence only.
+    A detail request with content, a body release or an export loads the body. Run I/O and `/runs/{id}/artifacts` use the same list.)
   - `GET /api/v1/artifacts/{artifact_id}`
   - `GET /api/v1/artifacts/{artifact_id}/export`
 - Artifact reads are scoped by space identity and artifact visibility.
@@ -54,11 +56,15 @@ artifact's production context remains unchanged.
   checks the requesting session before accepting the response and again before
   saving the file. Logout or cancellation prevents a late response from
   triggering a download.
-- List and detail Export controls follow `exportable`. An export refusal
-  clears stale data and rereads the current metadata: summary-only content can
-  remain visible with Export disabled, while a revoked object shows the
-  not-found/not-accessible state. A transient detail read failure has its own
-  error state rather than claiming that the object is missing.
+- Export controls follow `exportable`. List, Run detail, and Artifact detail
+  reread the affected artifact metadata after an export 404. Summary-only
+  artifacts remain visible with Export disabled. Artifact detail distinguishes
+  a temporary read error from an artifact that is missing or inaccessible.
+- Task detail refreshes the linked artifact list after an export 404. The Tasks
+  repository calls the Artifacts module's `artifactExportAvailable` reader for
+  linked artifacts marked exportable, so it uses the same body and origin
+  checks as Artifact detail without recording a detail read. A missing origin
+  or one requiring reconciliation disables export for the affected row.
 
 ## Project document originals
 
@@ -115,6 +121,35 @@ invariant. The Artifact commits or rolls back with the plugin command
   readable but withhold the body. Reader document loading applies these same
   origin gates plus the artifact's own full-content and Room gates, so opening
   a document cannot bypass an export refusal.
+- A Source post-processing output (`metadata_json.generated_by =
+  'source_post_processing'`: a per-item summary or batch digest) restates its
+  input items and evidence, its retrieval context and the Project summary
+  versions it bound (`project_summary_bindings`: each version's whole cited
+  lineage when written — the connections and Notes its citations carry,
+  directly or through a cited Note, Memory entry or Artifact — and the objects
+  it cites, read again; a binding written before `cited_refs` was recorded
+  also carries the Project's current publication). List, detail, export and
+  export availability release its title, body and metadata only while the
+  reader reads that whole canonical lineage (`readableObjectLineage` on the
+  Artifact, in `originWithholding`); otherwise it lists as "Source
+  post-processing output" with no body, metadata or export, and an
+  unverifiable lineage is withheld the same way.
+- Any other Artifact that carries Source lineage — its own `provenance_links`,
+  a Source item whose summary it is (`summary_artifact_id`), or metadata
+  naming Sources (`source_connection_id(s)`, `deep_read`,
+  `reading_history_refs`, `source_item_id`, input ids, retrieval context) —
+  follows the same rule; withheld, it lists as "Source-derived artifact" with
+  no body, metadata or export. Release-gated retrieval and context reports
+  keep their own gate. List reads compute the lineage edge with the page
+  (`hasLineageEdgeSql`), not per row.
+- `artifacts.lineage_revision` (migration 0039) is advanced by triggers in the
+  transaction of every writer of a row naming the Artifact as Source content
+  (Source item raw/Reader/summary document, Source snapshot, provenance link
+  targeting it, research Operation scope/synthesis/recorded Artifacts,
+  research report, research workflow node Run). Readers that release an
+  Artifact's lineage to a model hold it `FOR SHARE` (personal Assistant first
+  delivery and continuation), so such a writer serializes with them. It is not
+  an editing version and nothing else reads it.
 
 ## Retrieval-derived Briefs and Explain reports
 
@@ -134,6 +169,11 @@ and metadata are derived from other Space objects.
   `retrieval_brief`) must lie inside that domain's contributions. A session
   without `contributions` (written before this gate), an unknown domain, a ref
   outside its domain, or a missing/foreign nested Brief fails closed.
+  Project summary items and session contributions record the actual
+  publication ID and source draft version. Citations and gap refs reuse
+  those item bindings. Nested Briefs must match the session's full version
+  binding. A missing binding, replacement, or withdrawal withholds the
+  whole result, even when the current publication is readable.
 - **Domain lineage, one ordered lock set.** Knowledge/Memory: root
   (`space_object`/`memory`), extension row (`knowledge_items`, `notes`,
   `claims`, `sources`), Source connections, accepted `provenance_links` and
@@ -141,7 +181,12 @@ and metadata are derived from other Space objects.
   `space_object` (grants, shares, Project audience) and `inquiry_threads`.
   Project summary: the Project audience, its
   `project_public_summary_publications` row and the publication's Source
-  connections. Source: its `source_item`/`extracted_evidence` closure. Order
+  connections. Version-bound summary citations add the resolved publication
+  rows and their Projects to the same lock order. A strict binding to an
+  archived or deleted Project withholds the dependent body. When the
+  publication cites a captured Note, the same closure
+  locks the Note, its provenance, the captured Source item and the Reader
+  Artifact before release. Source: its `source_item`/`extracted_evidence` closure. Order
   (all `FOR SHARE`): Project audiences (sorted) → person, Space, folders, roots
   with shares and grants, Source channels/subscriptions/windows → every
   domain's extension rows (sorted) → provenance/claim-source rows. This is the
@@ -153,7 +198,10 @@ and metadata are derived from other Space objects.
   serialize with the closure on the Project; publication publish/revoke
   X-lock only the publication row. The writer-by-writer contract is in
   `releaseClosure.ts`. Rediscovery after waiting must match, else 409 (fails
-  closed).
+  closed). If a summary's lineage remains unresolved during rediscovery,
+  the closure withholds that summary for the transaction. A sealed report
+  plan records this decision alongside its locked inputs, so later reads
+  cannot use dependencies that became available after rediscovery.
 - **Decision.** Each ref needs its canonical root decision `full`
   (`contentDecisionFromDb` on `space_object`/`memory`; a Thread or Knowledge
   root at `summary` does not prove its full content is readable), its adapter's
@@ -344,7 +392,9 @@ Their existing report foreign keys, producing Workflow/Run and Operation output
 IDs establish provenance; copied titles, visibility or metadata do not grant
 access. The canonical Artifact ACL additionally checks originating Thread/Run
 and direct Source dependencies for list/count/detail/export and references.
-Full content reads also validate call input references and originating research
+The Artifact page and Run trace list identify direct research origins in their list queries before
+checking individual dependency chains. Full content reads also validate call
+input references and originating research
 artifact dependencies (bounded to 200 distinct artifacts; excess requires
 reconciliation). Reader uses the same gate. Missing direct authority hides the
 archive; classified input-content withdrawal may return only a generic summary

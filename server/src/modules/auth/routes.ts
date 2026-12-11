@@ -1,5 +1,6 @@
 import {registerOperationAdapters} from '../systemActions/operations/routeAdapter.js';
-import { InstanceInvitationCreateSchema } from "@rainver/protocol";
+import { keyboardShortcutSettings } from "./keyboardShortcuts.js";
+import { InstanceInvitationCreateSchema, KeyboardShortcutUpdateSchema } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
@@ -52,7 +53,10 @@ function loginFailure(key: string): number {
   const value = loginLimits.get(key) ?? { failures: 0, blockedUntil: 0, lastSeen: now };
   value.failures = Math.min(value.failures + 1, 8);
   value.blockedUntil = now + Math.min(30_000, 250 * (2 ** (value.failures - 1)));
-  value.lastSeen = now; loginLimits.set(key, value);
+  value.lastSeen = now;
+  loginLimits.delete(key);
+  loginLimits.set(key, value);
+  pruneLoginLimits(now);
   return value.blockedUntil - now;
 }
 
@@ -268,9 +272,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
     const result = await authResponse(runtime, request, "/sign-in/email", { email: normalizedEmail, password, rememberMe: input.rememberMe === true });
     if (result.status >= 400) {
-      const delay = loginFailure(key);
-      await recordAuthSecurityEvent(runtime.pool, { eventType: "password_login", outcome: "failure", requestId: resolveRequestId(request), sourceIp: clientIp(request), details: { route: "/auth/sign-in/email", email_domain: normalizedEmail.split("@").pop() ?? "", retry_after_seconds: Math.ceil(delay / 1000) } }).catch(() => {});
-      return reply.code(result.status === 429 ? 429 : 401).send({ code: "invalid_credentials", message: "Invalid email or password" });
+      const throttled = result.status === 429;
+      const details = throttled
+        ? { route: "/auth/sign-in/email" }
+        : { route: "/auth/sign-in/email", email_domain: normalizedEmail.split("@").pop() ?? "", retry_after_seconds: Math.ceil(loginFailure(key) / 1000) };
+      await recordAuthSecurityEvent(runtime.pool, { eventType: "password_login", outcome: throttled ? "throttled" : "failure", requestId: resolveRequestId(request), sourceIp: clientIp(request), details }).catch(() => {});
+      return reply.code(throttled ? 429 : 401).send({ code: "invalid_credentials", message: "Invalid email or password" });
     }
     loginSuccess(key);
     await recordAuthSecurityEvent(runtime.pool, { eventType: "password_login", outcome: "success", requestId: resolveRequestId(request), sourceIp: clientIp(request), details: { route: "/auth/sign-in/email", email_domain: normalizedEmail.split("@").pop() ?? "" } }).catch(() => {});
@@ -409,6 +416,22 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const repository = authRepositoryFromConfig(context.config); if (!repository) return sendErrorEnvelope(reply, 502, errorEnvelope("identity_db_unavailable", "Identity database is unavailable", requestId));
     const user = await repository.getCurrentUser(sessionTokenFromRequest(request), sessionRefreshSink(reply)); if (isFailure(user)) return reply.code(user.statusCode).send({ detail: user.detail });
     return reply.send(await repository.getUserSpaces(user.id));
+  });
+  app.get("/api/v1/me/keyboard-shortcuts/voice_record", async (request, reply) => {
+    if (!runtime) return runtimeOrError(context, reply);
+    const user = await currentUser(context, request, reply);
+    if (!user || isFailure(user)) return reply.code(401).send({ code: "authentication_required" });
+    reply.header("Cache-Control", "no-store");
+    return keyboardShortcutSettings(runtime.pool, user.id).read();
+  });
+  app.put("/api/v1/me/keyboard-shortcuts/voice_record", async (request, reply) => {
+    if (!runtime) return runtimeOrError(context, reply);
+    const user = await currentUser(context, request, reply);
+    if (!user || isFailure(user)) return reply.code(401).send({ code: "authentication_required" });
+    const value = KeyboardShortcutUpdateSchema.safeParse(body(request));
+    if (!value.success) return reply.code(400).send({ code: "invalid_keyboard_shortcut" });
+    reply.header("Cache-Control", "no-store");
+    return keyboardShortcutSettings(runtime.pool, user.id).save({ binding: value.data.binding }, value.data.import_if_missing === true);
   });
   app.get("/api/v1/auth/capabilities", async (request, reply) => {
     const identity = await introspectIdentity(context.config, request, reply);

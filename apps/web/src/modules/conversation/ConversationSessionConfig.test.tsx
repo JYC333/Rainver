@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { ConversationAgentConfiguration, ConversationAgentSessionConfigs, SavedConversationSessionConfig, type SessionConfigSelection } from './ConversationSessionConfig'
+import { ConversationAgentConfiguration, ConversationAgentSessionConfigs, ConversationSessionConfig, mergeSessionConfig, SavedConversationSessionConfig, type SessionConfigSelection } from './ConversationSessionConfig'
 import { RunModelLabel } from './RunModelLabel'
 
 const initial: SessionConfigSelection[] = [{ id: 'fast', type: 'boolean', category: 'model_config', value: false }]
@@ -59,7 +59,7 @@ describe('explicit conversation settings', () => {
 
   it('says when a saved choice is no longer offered by the runtime', () => {
     render(<Editor save={vi.fn()} persisted={[{ id: 'model', type: 'select', category: 'model', value: 'retired' }]} />)
-    expect(screen.getByRole('note')).toHaveTextContent('Saved model “retired” is no longer offered by this runtime')
+    expect(screen.getByRole('note')).toHaveTextContent('Saved model “retired” is absent from the latest model list')
   })
 
   it('shows server readback as saved after reload', () => {
@@ -78,7 +78,7 @@ describe('model identity display', () => {
     expect(screen.getByText('Runtime-reported model: Unknown')).toBeInTheDocument()
     rerender(<RunModelLabel model={{ requested: 'ops', reported: 'canonical-ops', status: 'reported' }} />)
     expect(screen.getByText('Runtime-reported model: canonical-ops')).toBeInTheDocument()
-    rerender(<RunModelLabel model={{ requested: null, reported: 'opus', status: 'reported',
+    rerender(<RunModelLabel model={{ requested: 'default', reported: 'opus', status: 'reported',
       dropped: [{ id: 'model', category: 'model', value: 'retired', reason: 'value_unavailable' }] }} />)
     expect(screen.getByText('Requested model: Runtime default')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('Saved model “retired” is no longer offered by this runtime; this run used the runtime default.')
@@ -87,6 +87,26 @@ describe('model identity display', () => {
 
 const modelOptions = [{ id: 'model', name: 'Model', description: null, category: 'model', type: 'select' as const, current_value: 'default',
   options: [{ value: 'default', name: 'Default model', description: null, group: null }, { value: 'saved', name: 'Saved model', description: null, group: null }] }]
+it('shows the runtime default in the picker until the user selects a model', () => {
+  const { rerender } = render(<ConversationSessionConfig options={modelOptions} value={[]} onChange={vi.fn()} />)
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('Runtime default')
+  rerender(<ConversationSessionConfig options={modelOptions}
+    value={[{ id: 'model', type: 'select', category: 'model', value: 'saved' }]} onChange={vi.fn()} />)
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('Saved model')
+})
+
+it('keeps a withdrawn saved model visible and asks for a model when Rainver has no default', () => {
+  const options = modelOptions.map(option => ({ ...option, current_value: '' }))
+  const saved: SessionConfigSelection[] = [{ id: 'model', type: 'select', category: 'model', value: 'withdrawn' }]
+  expect(mergeSessionConfig(options, saved)).toEqual(saved)
+  expect(mergeSessionConfig([], saved)).toEqual(saved)
+  expect(mergeSessionConfig(options, [])).toEqual([])
+  const { rerender } = render(<ConversationSessionConfig options={options} value={saved} onChange={vi.fn()} />)
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('withdrawn')
+  rerender(<ConversationSessionConfig options={options} value={[]} onChange={vi.fn()} />)
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('Choose model')
+})
+
 const agentConfig = { id: 'agent', name: 'Assistant', options: modelOptions, value: [{ id: 'model', type: 'select' as const, category: 'model', value: 'default' }], onChange: vi.fn() }
 it('shows the participant count even without parameters, and expands only the selected Agent', () => {
   render(<ConversationAgentSessionConfigs agents={[agentConfig, { ...agentConfig, id: 'reviewer', name: 'Reviewer', options: [] }]} />)
@@ -131,7 +151,7 @@ it('does not report a valid model as withdrawn when the other parameters are exp
   render(<ConversationAgentConfiguration defaultExpanded agent={{...agentConfig,
     persistedValue: agentConfig.value, quotaModelSwitchAvailable: true, status: 'saved', onSave: vi.fn(),
   }} />)
-  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('Default model')
+  expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('Runtime default')
   expect(screen.queryByText(/no longer offered/)).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument()
 })

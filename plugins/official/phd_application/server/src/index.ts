@@ -5,7 +5,7 @@ import {preparationBlock, type Opportunity} from '../../discovery.js';
 import {applicationHistory, withApplicationHistory} from './history.js';
 import {lockOutreachOpportunity, opportunityHandlers} from './opportunities.js';
 import manifest, {inputs, PLUGIN_ID, STATUS_PROPOSAL_TYPE, type ApplicationsOperation} from '../../operationManifest.js';
-import {CLOSED_STATUSES, DECISION_STATUSES, EXTERNAL_RESULT_RANK, FUNDING_LINKS_MAX, MATERIAL_DONE, PERSON_DECIDED_STATUSES, TRACK_CONFIG, type ApplicationTrack} from '../../domain.js';
+import {CLOSED_STATUSES, CONTACT_LINKS_MAX, DECISION_STATUSES, EXTERNAL_RESULT_RANK, FUNDING_LINKS_MAX, MATERIAL_DONE, PERSON_DECIDED_STATUSES, TRACK_CONFIG, type ApplicationTrack} from '../../domain.js';
 
 /**
  * Server runtime of the PhD Application package.
@@ -36,7 +36,7 @@ const iso = (value: unknown) => value instanceof Date ? value.toISOString() : St
 /** Task titles are written in plain English; the person can rename the Task on the Board. */
 const DEADLINE_TITLE: Record<string, string> = {
   application: 'Application deadline', funding: 'Funding deadline', references: 'References due', supervisor_contact: 'Contact supervisor',
-  interview: 'Interview', decision: 'Decision due', other: 'Deadline',
+  interview: 'Interview', meeting: 'Meeting', decision: 'Decision due', other: 'Deadline',
 };
 
 type UpcomingDeadline = {kind: string; label: string | null; due_on: string; official_at?: string};
@@ -47,7 +47,7 @@ interface ApplicationDbRow {
   result_note: string | null; notes: string | null; source_label: string | null; source_url: string | null; archived: boolean; revision: number;
   outreach_task_id: string | null; opportunity_snapshot: Opportunity | null;
   current_opportunity: Opportunity | null;
-  created_at: Date; updated_at: Date; next_deadline: UpcomingDeadline | null; deadlines: number; materials_done: number; materials_total: number;
+  created_at: Date; updated_at: Date; next_deadline: UpcomingDeadline | null; deadlines: number; materials_done: number; materials_total: number; pending_materials: number;
   funding_ids: string[]; applies_to: string[];
 }
 const APPLICATION_COLUMNS = (projectOnly: boolean) => `a.id,a.user_id,a.user_id=current_setting('rainver.user_id') AS owned_by_caller,
@@ -69,7 +69,9 @@ const APPLICATION_COLUMNS = (projectOnly: boolean) => `a.id,a.user_id,a.user_id=
     ORDER BY d.due_on,d.created_at,d.id LIMIT 1) AS next_deadline,
   (SELECT count(*)::int FROM application_deadlines d WHERE d.space_id=a.space_id AND d.user_id=a.user_id AND d.project_id=a.project_id AND d.application_id=a.id) AS deadlines,
   (SELECT count(*)::int FROM application_materials m WHERE m.space_id=a.space_id AND m.user_id=a.user_id AND m.project_id=a.project_id AND m.application_id=a.id AND m.status=ANY($2::text[])) AS materials_done,
-  (SELECT count(*)::int FROM application_materials m WHERE m.space_id=a.space_id AND m.user_id=a.user_id AND m.project_id=a.project_id AND m.application_id=a.id) AS materials_total`;
+  (SELECT count(*)::int FROM application_materials m WHERE m.space_id=a.space_id AND m.user_id=a.user_id AND m.project_id=a.project_id AND m.application_id=a.id) AS materials_total,
+  (SELECT count(*)::int FROM application_materials m WHERE m.space_id=a.space_id AND m.user_id=a.user_id AND m.project_id=a.project_id
+    AND m.application_id=a.id AND m.required AND m.kind<>'reference' AND NOT (m.status=ANY($2::text[]))) AS pending_materials`;
 /** Source Notes one material may record. */
 const MATERIAL_SOURCES_MAX = 20;
 const projectApplications = `a.space_id=current_setting('rainver.space_id') AND a.project_id=$1`;
@@ -79,12 +81,12 @@ function applicationAccess(alias: 'a' | 'linked', projectOnly: boolean): string 
   return projectOnly ? `${alias}.project_shared` : `(${alias}.project_shared OR ${alias}.user_id=current_setting('rainver.user_id'))`;
 }
 
-function officialApplicationDeadline(row: ApplicationDbRow): UpcomingDeadline | null {
+function officialApplicationDeadline(row: ApplicationDbRow, includeElapsed = false): UpcomingDeadline | null {
   const opportunity = row.current_opportunity;
   const verification = opportunity?.verification;
   const deadline = verification?.deadline;
   if (!opportunity || verification?.status?.state !== 'open' || verification.conflicts.length
-    || deadline?.kind !== 'fixed' || preparationBlock(opportunity, Date.now())) return null;
+    || deadline?.kind !== 'fixed' || preparationBlock(opportunity, includeElapsed ? -Infinity : Date.now())) return null;
   // Use the source's calendar day for ordering with date-only records.
   return {kind: 'application', label: null, due_on: deadline.at.slice(0, 10), official_at: deadline.at};
 }
@@ -199,6 +201,47 @@ async function insertContactLinks(db: Queryable, project: string, contactId: str
     SELECT ${SPACE},$4,$1,$2,unnest($3::text[]) ON CONFLICT DO NOTHING`, [project, contactId, [...ids], owner]);
 }
 
+async function mergeContacts(db: Queryable, {project_id: project, contact_id: sourceId, target_contact_id: targetId}: In<'contact.merge'>) {
+  if (sourceId === targetId) throw refuse('invalid', 'contact_merge_same');
+  type Card = {id: string; user_id: string; project_shared: boolean; note: string | null; email: string | null; affiliation: string | null};
+  const ids = [sourceId, targetId];
+  const pair = async (lock: boolean) => (await db.query<Card>(
+    `SELECT id,user_id,project_shared,note,email,affiliation FROM application_contacts
+      WHERE ${EDITABLE} AND id=ANY($2::text[]) ORDER BY id ${lock ? 'FOR UPDATE' : ''}`, [project, ids])).rows;
+  const seen = await pair(false);
+  if (seen.length !== 2) throw refuse('invalid', 'contact_not_found');
+  const links = await Promise.all(seen.map(card => contactLinks(db, project, card.id, card.user_id)));
+  const combined = [...new Set(links.flat())];
+  // As in lockContact, lock the applications before the contacts to serialize relinking and correspondence.
+  const applications = await lockApplications(db, project, combined, new Set());
+  const locked = await pair(true);
+  if (locked.length !== 2) throw refuse('invalid', 'contact_not_found');
+  for (const [index, card] of locked.entries()) {
+    const latest = await contactLinks(db, project, card.id, card.user_id);
+    if (card.user_id !== seen[index].user_id || latest.join() !== links[index].join()) {
+      throw refuse('conflict', 'revision_conflict');
+    }
+  }
+  const source = locked.find(card => card.id === sourceId)!;
+  const target = locked.find(card => card.id === targetId)!;
+  if (source.project_shared !== target.project_shared ||
+    (target.project_shared && [...applications.values()].some(app => !app.project_shared))) {
+    throw refuse('conflict', 'contact_merge_visibility');
+  }
+  if (contactFrozen(combined, id => applications.get(id)?.archived === true)) throw refuse('conflict', 'application_archived');
+  if (combined.length > CONTACT_LINKS_MAX) throw refuse('conflict', 'link_limit');
+  const note = [...new Set([target.note, source.note].filter(Boolean))].join('\n\n');
+  if (note.length > 2000) throw refuse('conflict', 'contact_merge_notes');
+
+  await insertContactLinks(db, project, targetId, target.user_id, combined);
+  await db.query(`UPDATE application_contact_events SET contact_id=$4,user_id=$5
+    WHERE ${applicationChild} AND contact_id=$2`, [project, sourceId, source.user_id, targetId, target.user_id]);
+  await db.query(`UPDATE application_contacts SET note=$4,email=coalesce(email,$5),affiliation=coalesce(affiliation,$6),
+    updated_at=now() WHERE ${applicationChild} AND id=$2`, [project, targetId, target.user_id, note || null, source.email, source.affiliation]);
+  await db.query(`DELETE FROM application_contacts WHERE ${applicationChild} AND id=$2`, [project, sourceId, source.user_id]);
+  return {contact_id: targetId};
+}
+
 async function insertContact(db: Queryable, owner: string, input: In<'contact.create'>, targets: readonly string[], projectShared: boolean): Promise<string> {
   const id = randomUUID();
   await db.query(`INSERT INTO application_contacts(space_id,user_id,project_id,id,name,role,email,affiliation,note,project_shared)
@@ -207,6 +250,10 @@ async function insertContact(db: Queryable, owner: string, input: In<'contact.cr
   await insertContactLinks(db, input.project_id, id, owner, targets);
   return id;
 }
+
+const AUTOMATIC_REPLY_SUMMARY = 'Automatic email reply received';
+// Gmail-generated events already persist this marker. Keep recognizing historical events.
+const automaticReplyEvent = `(e.direction='inbound' AND e.channel='email' AND e.response='none' AND e.summary='${AUTOMATIC_REPLY_SUMMARY}')`;
 
 async function insertContactEvent(db: Queryable, owner: string, input: In<'contact.log_event'>): Promise<string> {
   const id = randomUUID();
@@ -338,32 +385,43 @@ const mailFactOut = (r: MailFactRow) => ({
 type MailFactDecision = {outcome: MailFactRow['outcome']; reason: string | null; before: string | null; after: string | null; deadlineId: string | null};
 const conflict = (reason: string, before: string | null = null): MailFactDecision => ({outcome: 'conflict', reason, before, after: null, deadlineId: null});
 
-async function applyMailContact(ctx: Ctx, input: In<'mail_fact.apply'>, effect: Extract<In<'mail_fact.apply'>['effect'], {kind: 'contact'}>): Promise<MailFactDecision> {
+async function applyMailContact(ctx: Ctx, input: In<'mail_fact.apply'>, effect: Extract<In<'mail_fact.apply'>['effect'], {kind: 'contact'}>, sharedApplication: boolean): Promise<MailFactDecision> {
   const {db, actor} = ctx;
   const owner = actor.on_behalf_of_user_id!;
   const email = effect.email.toLowerCase();
   const {project_id, application_id} = input;
+  const shareContact = sharedApplication && ctx.gmailProjectContacts === true;
   const linked = `EXISTS (SELECT 1 FROM application_contact_links l
     WHERE l.space_id=c.space_id AND l.user_id=c.user_id AND l.project_id=c.project_id
       AND l.contact_id=c.id AND l.application_id=$2)`;
-  const matches = (await db.query<{id: string; user_id: string; linked: boolean}>(`SELECT c.id,c.user_id,${linked} AS linked
+  const matches = (await db.query<{id: string; user_id: string; linked: boolean; project_shared: boolean; name_key: string; role: string}>(
+    `SELECT c.id,c.user_id,c.project_shared,lower(btrim(c.name)) AS name_key,c.role,${linked} AS linked
     FROM application_contacts c
     WHERE c.space_id=${SPACE} AND c.project_id=$1 AND lower(btrim(c.email))=$3
-      AND ((c.project_shared AND ${linked}) OR c.user_id=${PERSON} AND (NOT c.project_shared OR ${linked}))
-    ORDER BY linked DESC,c.id LIMIT 2 FOR UPDATE OF c`, [project_id, application_id, email])).rows;
-  if (matches.length > 1 && matches[0]!.linked === matches[1]!.linked) return conflict('ambiguous_contact');
-  const contact = matches[0] ?? {
-    // An address learned from mail stays with the mailbox owner. Existing shared contacts retain their visibility.
-    id: await insertContact(db, owner, {project_id, name: effect.name || email, role: effect.role ?? 'other', email}, [application_id], false),
+      AND ((c.project_shared AND $4 AND ${linked})
+        OR (NOT c.project_shared AND NOT $5 AND c.user_id=${PERSON}))
+    ORDER BY linked DESC,c.id LIMIT 3 FOR UPDATE OF c`, [project_id, application_id, email, sharedApplication, shareContact])).rows;
+  const [first, second, third] = matches;
+  let match = first;
+  if (first && second && first.linked === second.linked) {
+    // Older rules can reuse an already shared identity without sharing private card history.
+    if (!first.linked || third?.linked || first.user_id !== second.user_id
+      || first.project_shared === second.project_shared || first.name_key !== second.name_key || first.role !== second.role)
+      return conflict('ambiguous_contact');
+    match = first.project_shared ? first : second;
+  }
+  const contact = match ?? {
+    // Use only details supplied for this message when creating the new card.
+    id: await insertContact(db, owner, {project_id, name: effect.name || email, role: effect.role ?? 'other', email}, [application_id], shareContact),
     user_id: owner,
     linked: true,
   };
   if (!contact.linked) await insertContactLinks(db, project_id, contact.id, contact.user_id, [application_id]);
   const outbound = effect.direction === 'outbound';
-  const summary = outbound ? 'Email sent' : effect.automatic_reply ? 'Automatic email reply received' : 'Email received';
+  const summary = outbound ? 'Email sent' : effect.automatic_reply ? AUTOMATIC_REPLY_SUMMARY : 'Email received';
   await insertContactEvent(db, contact.user_id, {
     project_id, contact_id: contact.id, occurred_on: new Date(input.source.received_at).toISOString().slice(0, 10),
-    channel: 'email', direction: effect.direction, summary, response: outbound ? 'awaiting' : 'none',
+    channel: 'email', direction: effect.direction, summary, response: outbound ? 'awaiting' : effect.automatic_reply ? 'none' : 'replied',
   });
   return {outcome: 'recorded', reason: null, before: null, after: effect.direction, deadlineId: null};
 }
@@ -402,7 +460,7 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
   if (app.archived) decision = conflict('application_archived', app.status);
   else if (app.revision !== input.expected_revision) decision = conflict('revision_conflict', app.status);
   else if (input.effect.kind === 'contact') {
-    decision = await applyMailContact(ctx, input, input.effect);
+    decision = await applyMailContact(ctx, input, input.effect, app.project_shared);
     if (decision.outcome === 'recorded') revision = await touch(db, input.project_id, app.id);
   } else if (input.effect.kind === 'deadline') {
     const {deadline_kind: kind, due_on: dueOn, label} = input.effect;
@@ -420,7 +478,7 @@ async function applyMailFact(ctx: Ctx, input: In<'mail_fact.apply'>) {
       if (current.due_on === dueOn) decision = {outcome: 'unchanged', reason: null, before: current.due_on, after: dueOn, deadlineId: current.id};
       else if (current.date_changed_at.getTime() > receivedAt.getTime()) decision = {...conflict('newer_deadline', current.due_on), deadlineId: current.id};
       else {
-        await db.query(`UPDATE application_deadlines SET due_on=$3::date,label=coalesce($4,label),date_changed_at=$5,updated_at=now() WHERE ${applicationChildScope('application_deadlines')} AND id=$2`,
+        await db.query(`UPDATE application_deadlines SET due_on=$3::date,label=coalesce($4,label),attended=false,date_changed_at=$5,updated_at=now() WHERE ${applicationChildScope('application_deadlines')} AND id=$2`,
           [input.project_id, current.id, dueOn, label ?? null, receivedAt.toISOString()]);
         decision = {outcome: 'recorded', reason: null, before: current.due_on, after: dueOn, deadlineId: current.id};
       }
@@ -491,8 +549,8 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
     const row = (await applicationRows(ctx, input.project_id, 'AND a.id=$3', [input.application_id]))[0];
     if (!row) throw refuse('invalid', 'application_not_found');
     const callerOwnsRecord = row.owned_by_caller && !ctx.applicationRead!.projectOnly;
-    const deadlines = (await db.query<{id: string; kind: string; label: string | null; due_on: string; task_id: string | null}>(
-      `SELECT id,kind,label,${day('due_on')} AS due_on,task_id FROM application_deadlines WHERE ${applicationChild} AND application_id=$2 ORDER BY due_on,created_at,id`, [input.project_id, input.application_id, row.user_id])).rows;
+    const deadlines = (await db.query<{id: string; kind: string; label: string | null; due_on: string; task_id: string | null; attended: boolean}>(
+      `SELECT id,kind,label,${day('due_on')} AS due_on,task_id,attended FROM application_deadlines WHERE ${applicationChild} AND application_id=$2 ORDER BY due_on,created_at,id`, [input.project_id, input.application_id, row.user_id])).rows;
     const materials = (await db.query<{id: string; kind: string; label: string | null; required: boolean; status: string; position: number; ref_type: string | null; ref_id: string | null; note_id: string | null}>(
       `SELECT id,kind,label,required,status,position,ref_type,ref_id,note_id FROM application_materials WHERE ${applicationChild} AND application_id=$2 ORDER BY position,id`, [input.project_id, input.application_id, row.user_id])).rows;
     const ids = materials.map(m => m.id);
@@ -547,7 +605,8 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
       ? await core!.references!.resolve({type: 'task', id: row.outreach_task_id, includeTaskStatus: true})
       : null;
     return {
-      application: {...applicationOut(row, includeOwnership), notes: row.notes, created_at: iso(row.created_at)}, deadlines, materials: out, history: await applicationHistory(ctx, input.project_id, row.id),
+      application: {...applicationOut(row, includeOwnership), notes: row.notes, created_at: iso(row.created_at)},
+      deadlines: deadlines.map(({attended, ...deadline}) => attended ? {...deadline, attended} : deadline), materials: out, history: await applicationHistory(ctx, input.project_id, row.id),
       ...(row.opportunity_snapshot ? {outreach: {
         opportunity: row.opportunity_snapshot,
         current_opportunity: row.current_opportunity,
@@ -576,11 +635,52 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
       .sort((a, b) => a.due_on.localeCompare(b.due_on) || a.institution.localeCompare(b.institution))
       .slice(0, 5);
     ctx.applicationRead!.record(upcoming.map(row => row.application_id));
+    let overview;
+    if (input.include_overview) {
+      const active = all.filter(isOpen);
+      const grouped = new Map<string, (UpcomingDeadline & {id: string; task_id: string | null; attended?: boolean})[]>();
+      if (active.length) {
+        // All deadline kinds and elapsed dates remain available for the Overview projection.
+        // Match the same readable parent and storage owner used by the application list.
+        const deadlines = (await ctx.db.query<UpcomingDeadline & {id: string; task_id: string | null; attended: boolean; application_id: string}>(
+          `SELECT d.id,d.application_id,d.kind,d.label,${day('d.due_on')} AS due_on,d.task_id,d.attended FROM application_deadlines d
+           JOIN applications a ON a.space_id=d.space_id AND a.user_id=d.user_id AND a.project_id=d.project_id AND a.id=d.application_id
+           WHERE ${projectApplications} AND ${applicationAccess('a', ctx.applicationRead!.projectOnly)} AND a.id=ANY($2::text[])
+           ORDER BY d.due_on,d.id`, [input.project_id, active.map(row => row.id)])).rows;
+        for (const {application_id, attended, ...deadline} of deadlines) {
+          if (!grouped.has(application_id)) grouped.set(application_id, []);
+          grouped.get(application_id)!.push(attended ? {...deadline, attended} : deadline);
+        }
+      }
+      const taskIds = new Set([...grouped.values()].flatMap(rows => rows.flatMap(d => d.task_id ? [d.task_id] : [])));
+      // A linked Task is released only through the Core reference gate; its closed state comes
+      // with it, so a Done or Cancelled Task the Board hides still settles its deadline.
+      const visibleTasks = new Map<string, string | undefined>();
+      await Promise.all([...taskIds].map(async id => {
+        const task = await ctx.core?.references?.resolve({type: 'task', id, includeTaskStatus: true});
+        if (task) visibleTasks.set(id, task.status);
+      }));
+      overview = {records: active.map(row => {
+        const deadlines = (grouped.get(row.id) ?? []).map(d => {
+          if (!d.task_id || !visibleTasks.has(d.task_id)) return {...d, task_id: null};
+          const status = visibleTasks.get(d.task_id);
+          return {...d, ...(status === 'done' || status === 'cancelled' ? {task_status: status} : {})};
+        });
+        const official = officialApplicationDeadline(row, true);
+        if (official) {
+          deadlines.push({...official, id: row.current_opportunity!.id, task_id: null});
+        }
+        const {id, track, institution, program, status, submission} = row;
+        return {id, track, institution, program, status, submission, deadlines, pending_materials: row.pending_materials,
+          opportunity_closed: row.current_opportunity?.verification?.status?.state === 'closed'};
+      })};
+    }
     return {
       total: rows.length, open: open.length, by_status: byStatus,
       materials: {done: open.reduce((n, r) => n + r.materials_done, 0), total: open.reduce((n, r) => n + r.materials_total, 0)},
       funding: {total: funding.length, open: funding.filter(isOpen).length},
       upcoming, recent_changes: await applicationHistory(ctx, input.project_id),
+      ...(overview && {overview}),
     };
   },
   async 'application.create'(input, ctx) {
@@ -665,11 +765,27 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
     await lockChildApplication(db, 'application_deadlines', input.project_id, input.deadline_id, 'deadline_not_found');
     const {sets, values} = patchSet(input, {kind: 'kind', label: 'label', due_on: 'due_on'}, 3);
     // The person's new date or kind is newer than any message that set the old one (ADR 0034).
-    if (input.kind !== undefined || input.due_on !== undefined) sets.push('date_changed_at=now()');
+    if (input.kind !== undefined || input.due_on !== undefined) {
+      const sameMeeting = sets.filter(set => set.startsWith('kind=') || set.startsWith('due_on=')).join(' AND ');
+      sets.push('date_changed_at=now()', `attended=attended AND ${sameMeeting}`);
+    }
     const row = (await db.query<{application_id: string}>(`UPDATE application_deadlines SET ${[...sets, 'updated_at=now()'].join(',')} WHERE ${applicationChildScope('application_deadlines')} AND id=$2 RETURNING application_id`,
       [input.project_id, input.deadline_id, ...values])).rows[0];
     if (!row) throw refuse('invalid', 'deadline_not_found');
     await touch(db, input.project_id, row.application_id);
+    return {deadline_id: input.deadline_id};
+  },
+  async 'deadline.confirm_attendance'(input, {db}) {
+    const app = await lockChildApplication(db, 'application_deadlines', input.project_id, input.deadline_id, 'deadline_not_found');
+    const params = [input.project_id, input.deadline_id, input.due_on];
+    const match = `${applicationChildScope('application_deadlines')} AND id=$2 AND kind IN ('meeting','interview')
+      AND due_on=$3::date AND due_on<(now() AT TIME ZONE 'UTC')::date`;
+    const updated = await db.query(`UPDATE application_deadlines SET attended=true,updated_at=now()
+      WHERE ${match} AND NOT attended RETURNING id`, params);
+    if (updated.rows.length) await touch(db, input.project_id, app.id);
+    else if (!(await db.query(`SELECT id FROM application_deadlines WHERE ${match} AND attended`, params)).rows.length) {
+      throw refuse('conflict', 'attendance_date_changed');
+    }
     return {deadline_id: input.deadline_id};
   },
   async 'deadline.remove'(input, {db}) {
@@ -941,8 +1057,9 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
           ORDER BY l.created_at,l.application_id) AS application_ids,
         c.name,c.role,c.email,c.affiliation,c.note,
         (SELECT count(*)::int FROM application_contact_events e WHERE e.space_id=c.space_id AND e.user_id=c.user_id AND e.project_id=c.project_id AND e.contact_id=c.id) AS events,
-        (SELECT json_build_object('occurred_on',${day('e.occurred_on')},'channel',e.channel,'direction',e.direction,'response',e.response,'next_step',e.next_step)
+        (SELECT jsonb_build_object('occurred_on',${day('e.occurred_on')},'channel',e.channel,'direction',e.direction,'response',e.response,'next_step',e.next_step)
           FROM application_contact_events e WHERE e.space_id=c.space_id AND e.user_id=c.user_id AND e.project_id=c.project_id AND e.contact_id=c.id
+            AND NOT ${automaticReplyEvent}
           ORDER BY e.occurred_on DESC,e.created_at DESC,e.id DESC LIMIT 1) AS last_event
       FROM application_contacts c WHERE c.space_id=${SPACE} AND c.project_id=$1
         AND (c.project_shared OR ($3 AND c.user_id=${PERSON}))
@@ -958,7 +1075,8 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
     if (!contact) throw refuse('invalid', 'contact_not_found');
     applicationRead!.record([input.contact_id]);
     const rows = (await db.query<{id: string; occurred_on: string; channel: string; direction: string; summary: string; response: string; next_step: string | null; created_at: Date}>(
-      `SELECT id,${day('occurred_on')} AS occurred_on,channel,direction,summary,response,next_step,created_at FROM application_contact_events
+      `SELECT id,${day('occurred_on')} AS occurred_on,channel,direction,summary,response,next_step,created_at,
+        ${automaticReplyEvent} AS automatic_reply FROM application_contact_events e
         WHERE ${applicationChild} AND contact_id=$2 ORDER BY occurred_on DESC,created_at DESC,id DESC`, [input.project_id, input.contact_id, contact.user_id])).rows;
     return {items: rows.map(r => ({...r, created_at: iso(r.created_at)}))};
   },
@@ -983,6 +1101,17 @@ const handlers: {[K in ApplicationsOperation]: (input: In<K>, ctx: Ctx) => Promi
       await insertContactLinks(db, input.project_id, input.contact_id, current.owner, target);
     }
     return {contact_id: input.contact_id};
+  },
+  'contact.merge': (input, {db}) => mergeContacts(db, input),
+  async 'contact.delete'({project_id, contact_id}, {db}) {
+    const contact = await lockContact(db, project_id, contact_id);
+    const params = [project_id, contact_id, contact.owner];
+    if (contact.links.length || (await db.query(
+      `SELECT 1 FROM application_contact_events WHERE ${applicationChild} AND contact_id=$2 LIMIT 1`, params)).rows.length) {
+      throw refuse('conflict', 'contact_delete_in_use');
+    }
+    await db.query(`DELETE FROM application_contacts WHERE ${applicationChild} AND id=$2`, params);
+    return {contact_id};
   },
   async 'contact.log_event'(input, {db}) {
     const contact = await lockContact(db, input.project_id, input.contact_id);

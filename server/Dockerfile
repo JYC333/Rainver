@@ -169,7 +169,7 @@ COPY --from=prod-deps /app/packages/reader-document/node_modules ./packages/read
 COPY --from=prod-deps /app/server/node_modules ./server/node_modules
 WORKDIR /app/server
 
-COPY server/migrations ./migrations
+COPY server/migrations/*.sql ./migrations/
 COPY --from=build /app/server/dist ./dist
 
 # CLI login helper processes need a writable HOME before their state is synced

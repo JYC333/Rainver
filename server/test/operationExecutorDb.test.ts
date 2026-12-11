@@ -1,3 +1,5 @@
+import { upsertSourceChannelScanTask } from "../src/modules/sources/sourceConnectionScheduler.js";
+import { computeNextCheckAt } from "../src/modules/sources/sourceScanCadence.js";
 import {AUTHORIZATION_REQUEST_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {SKILL_LOCAL_OPERATION_SCHEMAS,SKILL_IO_OPERATION_SCHEMAS} from '@rainver/protocol';
 import {EVOLUTION_ASSET_OPERATION_SCHEMAS,PROMPT_OPERATION_SCHEMAS,RUNTIME_CONTEXT_REQUEST_OPERATION_SCHEMAS,EVOLUTION_OPERATION_SCHEMAS,RUNTIME_CONTEXT_OPERATION_SCHEMAS,SPACE_OPERATION_SCHEMAS,ACADEMIC_OPERATION_SCHEMAS,READER_OPERATION_SCHEMAS,CONTENT_RETRIEVAL_OPERATION_SCHEMAS} from '@rainver/protocol';
@@ -71,7 +73,7 @@ ENABLED_USER_OPERATIONS.push('knowledge.note.jot','knowledge.note.link.create','
 ENABLED_USER_OPERATIONS.push('knowledge.note.trash.purge','source.backfill.start.propose','source.custom.credential.create','source.custom.draft.create','source.custom.handler.activate','source.custom.handler.generate','source.custom.handler.test.request','source.custom.pipeline_bridge','source.custom.repair.request','source.custom.rollback','source.custom.settings.instance.update','source.custom.settings.space.update','source.material.cancel','source.material.request_storage','source.material.show_markdown','source.material.start','source.processing.decision.queue','source.processing.decision.review','source.processing.run_once','source.query.preview','source.recipe.activate','source.recipe.dry_run.request','source.recipe.plan.request','source.retrieval.brief.request','source.retrieval.reindex','source.retrieval.search.request');
 // Note/Source block, Gmail: the owner's own connection disconnect/forget and thread selection add/remove (human-only, never grantable; explicit).
 // The owner's opt-in for on-demand Agent reads (ADR 0032) is a human command too; the Agent read itself is not a user operation.
-ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.selection.remove','source.gmail.monitor.set_status','source.gmail.monitor.delete',
+ENABLED_USER_OPERATIONS.push('source.gmail.application_updates.execution_options','source.gmail.application_updates.select_execution','source.gmail.application_updates.project_list','source.gmail.application_updates.project_set_status','source.gmail.connection.disconnect','source.gmail.connection.forget','source.gmail.connection.set_agent_read','source.gmail.selection.remove','source.gmail.monitor.set_status','source.gmail.monitor.delete',
   'source.gmail.delegation.revoke','source.gmail.digest.set_status','source.gmail.digest.set_time','source.gmail.digest.end','source.gmail.summary.preview','source.gmail.summary.share');
 // Note/Source block, Goals family: goal setup, controls, preview request and theme analysis (human-only, never grantable; explicit).
 ENABLED_USER_OPERATIONS.push('source.goal.binding.confirm_source','source.goal.binding.rollback','source.goal.check','source.goal.create','source.goal.delete','source.goal.edit','source.goal.explore','source.goal.feedback','source.goal.follow','source.goal.pause','source.goal.preview.request','source.goal.repair.publish','source.goal.resume','source.goal.save','source.goal.setup.begin','source.goal.setup.compatibility_rollback','source.goal.setup.legacy','source.goal.setup.message','source.goal.theme.cancel','source.goal.theme.configure','source.goal.theme.retry');
@@ -1342,6 +1344,45 @@ it('isolates the same Agent/key by instructing person and reauthorizes a revoked
   expect((await engine.execute(r.definition.id,{name:'first-person'},first,'first-retry',key)).body).toMatchObject({data:{name:'first-person'}});
   await db.pool.query('DELETE FROM project_members WHERE project_id=$1 AND user_id=$2',[project,other]);
   expect((await engine.execute(r.definition.id,{name:'second-person'},second,'revoked',key)).http_status).toBe(404);
+});
+
+it.each(["weekly", "manual"] as const)("synchronizes the scan task when approving a %s source channel", async (frequency) => {
+  if (!db.available) return;
+  const channel = randomUUID();
+  const connection = randomUUID();
+  const now = new Date().toISOString();
+  await seedArxivSourceChain(db.pool, { space, owner, connector: randomUUID(), connection, channel, now });
+  const rule = frequency === "weekly" ? { frequency, weekday: 1, hour: 9, minute: 0 } : null;
+  await db.pool.query("UPDATE source_connections SET status='paused' WHERE id=$1", [connection]);
+  await db.pool.query(
+    "UPDATE source_channels SET status='paused',fetch_frequency=$2,schedule_rule_json=$3::jsonb WHERE id=$1",
+    [channel, frequency, JSON.stringify(rule)],
+  );
+  await upsertSourceChannelScanTask(db.pool, {
+    channel: { id: channel, space_id: space, owner_user_id: owner, status: "paused", fetch_frequency: frequency },
+    nextRunAt: null,
+  });
+  const proposal = await insertProposalRow(db.pool, {
+    spaceId: space,
+    proposalType: "source_channel_activation",
+    title: "Activate source channel",
+    rationale: "Verify scheduling after approval",
+    payload: { source_channel_id: channel, draft_updated_at: now, action_id: "source.channel.propose_activation" },
+    createdByUserId: owner,
+    visibility: "space_shared",
+  });
+
+  const service = new PgProposalApplyService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+  expect(await service.accept(proposal.id, { spaceId: space, userId: owner })).not.toBeNull();
+
+  const active = (await db.pool.query("SELECT status,updated_at FROM source_channels WHERE id=$1", [channel])).rows[0];
+  expect(active?.status).toBe("active");
+  const expected = computeNextCheckAt(frequency, active.updated_at, { scheduleRule: rule });
+  const task = await db.pool.query(
+    "SELECT status,user_id,next_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1",
+    [channel],
+  );
+  expect(task.rows).toEqual([{ status: "active", user_id: owner, next_run_at: expected ? new Date(expected) : null }]);
 });
 
 describe('P5 canonical Proposal writer transitions',()=>{

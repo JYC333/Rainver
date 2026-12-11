@@ -23,7 +23,7 @@ export function AppVersionPanel() {
   }
   async function update() {
     setStatus('updating')
-    try { await reloadLatestBuild(); setStatus('kept') } catch { setStatus('error') }
+    try { await reloadLatestBuild(latest?.id); setStatus('kept') } catch { setStatus('error') }
   }
   return <Card className="space-y-3 p-5">
     <CardTitle>{t('app_version.title')}</CardTitle>
@@ -33,7 +33,7 @@ export function AppVersionPanel() {
     <p role="status" className="text-xs">{status !== 'idle' && t(`app_version.${status}`)}</p>
     <div className="flex flex-wrap gap-2">
       <Button variant="outline" size="sm" onClick={() => void check()} disabled={status === 'checking' || status === 'updating'}>{t('app_version.check')}</Button>
-      {(status === 'available' || status === 'kept') && <Button size="sm" onClick={() => void update()}>{t('app_version.reload')}</Button>}
+      {latest && (status === 'available' || status === 'kept' || status === 'error') && <Button size="sm" onClick={() => void update()}>{t('app_version.reload')}</Button>}
     </div>
     {status === 'available' && <p className="text-xs text-muted-foreground">{t('app_version.reload_hint')}</p>}
     <details className="text-xs">

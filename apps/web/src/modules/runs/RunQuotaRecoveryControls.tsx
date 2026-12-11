@@ -4,6 +4,7 @@ import type { RequestOptions } from '../../api/client'
 import type { Run } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
+import { formatDateTime } from '../../i18n/format'
 import { useRunActions } from './useRunActions'
 
 export function runQuotaRecovery(run: Run) {
@@ -25,7 +26,7 @@ export function RunQuotaRecoveryControls({ run: supplied, scope, canControl, onC
   const actions = useRunActions(run.id, scope, async next => { setRun(next); await onChanged?.(next) })
   const recovery = runQuotaRecovery(run)
   if (!recovery) return null
-  const reset = recovery.resets_at ? new Date(recovery.resets_at).toLocaleString() : null
+  const reset = formatDateTime(recovery.resets_at, { fallback: '' })
   return <div className="flex flex-wrap items-center gap-2 text-xs" data-testid={`quota-recovery-${run.id}`}>
     <span>{t(recovery.auto_continue ? 'conversation_ui.run.quota_waiting' : 'conversation_ui.run.quota_paused')}
       {reset ? ` · ${t('conversation_ui.run.quota_check_after', { time: reset })}` : ` · ${t('conversation_ui.run.quota_unknown')}`}</span>

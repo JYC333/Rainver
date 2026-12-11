@@ -14,6 +14,37 @@ import {loadSourcePolicySnapshots,loadViewerSpaceRole,sourcePolicyAllowsRead} fr
 import {hidden,OperationError} from '../../systemActions/operations/errors.js';
 
 const conflict=()=>new OperationError('operation_conflict',409,false,'research');
+/** Same code, status and body as any closure conflict, so every other caller is
+ * unchanged. Thrown only when the locked recheck differs from the unlocked
+ * discovery solely by an evaluation settlement (see `settlementOnly`) and the
+ * full ACL and Source policy still admit the person on the identical authority
+ * rows. The shape alone does not attribute the change to a formal Job: it carries
+ * both closures so the evaluation result read can match them against that Job's
+ * own persisted receipt before narrowing it to a reread signal. */
+export class StrategyClosureSettled extends OperationError {constructor(readonly before:StrategyClosure,readonly after:StrategyClosure){super('operation_conflict',409,false,'research');}}
+export type StrategyClosure=Awaited<ReturnType<typeof discoverStrategyAdmission>>;
+type Closure=StrategyClosure;
+/** What a committed formal evaluation settlement can change. A failed Job flushes
+ * nothing. A successful one creates and completes (`completed_at`) its attempts
+ * in one transaction, and every plan it evaluated ends with a selection on one
+ * of those new attempts (an explicit retry deletes the plan's old selection and
+ * inserts that one). So: no attempt or selection removed, every new attempt
+ * completed and its plan selected onto a new attempt, and no selection newly
+ * pointing at an earlier attempt. Any other difference (contexts, strategies,
+ * plans, specs, channels, Source parents, bindings, workflows, threads) is not
+ * narrowed. Completion is read in the caller's transaction, not added to the
+ * compared closure. */
+async function settlementOnly(db:Queryable,space:string,before:Closure,after:Closure){
+ for(const key of ['strategy','contexts','strategies','plans','specs','channels','parents','bindings','workflows','threads'] as const)if(canonical(before[key])!==canonical(after[key]))return false;
+ const had=new Set(before.attempts.map(r=>r.id)),ids=new Set(after.attempts.map(r=>r.id)),plans=new Set(after.plans.map(r=>r.id));
+ const added=after.attempts.map(r=>r.id).filter(id=>!had.has(id)),fresh=new Set(added);
+ if(!added.length||!before.attempts.every(r=>ids.has(r.id)))return false;
+ const prior=new Map(before.selections.map(r=>[r.provider_plan_id,r.attempt_id])),next=new Map(after.selections.map(r=>[r.provider_plan_id,r.attempt_id]));
+ if([...prior.keys()].some(plan=>!next.has(plan)))return false;
+ if(after.selections.some(r=>!ids.has(r.attempt_id)||!plans.has(r.provider_plan_id)||(prior.get(r.provider_plan_id)!==r.attempt_id&&!fresh.has(r.attempt_id))))return false;
+ const done=(await db.query<{id:string;provider_plan_id:string}>('SELECT id,provider_plan_id FROM research_query_attempts WHERE id=ANY($1::varchar[]) AND space_id=$2 AND completed_at IS NOT NULL',[added,space])).rows;
+ return done.length===added.length&&done.every(r=>fresh.has(next.get(r.provider_plan_id)??''));
+}
 export const strategyPerson=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 type Context={id:string;project_id:string;provenance_json:unknown};
 /** Discover without locks, including superseded selections and inherited context
@@ -51,9 +82,12 @@ export async function discoverStrategyAdmission(db:Queryable,space:string,strate
  const threads=contexts.flatMap(c=>{const id=objectValue(c.provenance_json).thread_id;return typeof id==='string'?[{id,project_id:c.project_id}]:[];}).sort((a,b)=>a.id.localeCompare(b.id));
  return {strategy,contexts,strategies,plans,attempts,selections,specs,channels,parents,bindings,workflows,threads};
 }
-export async function admitStrategy(db:Queryable,config:ServerConfig,a:OperationActor,strategyId:StrategyAdmissionTarget,extraChannels:readonly string[]=[],credentialIds:readonly string[]=[],access:'write'|'read'='write',additionalStrategies:readonly string[]=[]){
+/** `creation` is the monitor-creation key mode. Admission that creates nothing
+ * (result reads, the evaluation worker gate) shares it: creators stay excluded,
+ * but a read and a worker of the same person no longer refuse each other. */
+export async function admitStrategy(db:Queryable,config:ServerConfig,a:OperationActor,strategyId:StrategyAdmissionTarget,extraChannels:readonly string[]=[],credentialIds:readonly string[]=[],access:'write'|'read'='write',additionalStrategies:readonly string[]=[],creation:'exclusive'|'shared'=access==='read'?'shared':'exclusive'){
  const person=strategyPerson(a);
- await lockMonitorCreation(db,person); // try only: never wait on a new key after core admission
+ await lockMonitorCreation(db,person,false,creation==='shared'); // try only: never wait on a new key after core admission
  const discover=async()=>{
   const first=await discoverStrategyAdmission(db,a.space_id,strategyId,person.userId,extraChannels);
   for(const id of [...new Set(additionalStrategies)].sort()){
@@ -67,6 +101,8 @@ export async function admitStrategy(db:Queryable,config:ServerConfig,a:Operation
   return first;
  };
  const before=await discover();
+ let settled=null as Closure|null; // assigned by recheck; the cast keeps it unnarrowed
+ const recheck=async()=>{const after=await discover();if(canonical(before)===canonical(after))return;if(!await settlementOnly(db,a.space_id,before,after))throw conflict();settled=after;};
  const refs=[...before.parents.map(r=>({object_type:'source_connection' as const,object_id:r.id})),...before.workflows.map(r=>({object_type:'space_object' as const,object_id:r.object_id})),...before.threads.map(r=>({object_type:'space_object' as const,object_id:r.id}))];
  const projects=[...new Set([before.strategy.project_id,...before.contexts.map(r=>r.project_id),...before.bindings.map(r=>r.project_id),...before.workflows.map(r=>r.project_id)])].sort();
  await lockSourceRetrievalRelease(db,a.space_id,person.userId,refs,projects,async()=>{
@@ -77,7 +113,7 @@ export async function admitStrategy(db:Queryable,config:ServerConfig,a:Operation
   await db.query('SELECT provider_plan_id FROM research_query_provider_selections WHERE provider_plan_id=ANY($1::varchar[]) AND space_id=$2 ORDER BY provider_plan_id FOR SHARE',[before.plans.map(r=>r.id),a.space_id]);
 
  },[],[],refs,access==='write'?[before.strategy.project_id]:[]);
- if(canonical(before)!==canonical(await discover()))throw conflict();
+ await recheck();
  for(const p of projects){if(p===before.strategy.project_id&&access==='write')await assertProjectWriterForMutation(db,a.space_id,p,person.userId);else await assertProjectReadable(db,a.space_id,p,person.userId);}
  for(const t of before.threads)await assertThreadReadable(db,person,t.project_id,t.id,'read_content');
  for(const w of before.workflows)if(await contentDecisionFromDb(db,person,'space_object',w.object_id,{includeOversight:false})!=='full')throw hidden();
@@ -86,13 +122,15 @@ export async function admitStrategy(db:Queryable,config:ServerConfig,a:Operation
  await db.query('SELECT id FROM project_source_bindings WHERE id=ANY($1::varchar[]) AND space_id=$2 ORDER BY id FOR UPDATE',[before.bindings.map(r=>r.id),a.space_id]);
  await db.query('SELECT id FROM scheduler_tasks WHERE space_id=$1 AND task_type=\'source_channel_scan\' AND task_key=ANY($2::text[]) ORDER BY id FOR UPDATE',[a.space_id,before.channels.map(r=>r.id)]);
  await db.query('SELECT id FROM credentials WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,[...new Set(credentialIds)].sort()]);
- if(canonical(before)!==canonical(await discover()))throw conflict();
+ await recheck();
  const sourcePolicies=await loadSourcePolicySnapshots(db,a.space_id,before.parents.map(p=>p.id));
  const role=await loadViewerSpaceRole(db,a.space_id,person.userId);
  for(const parent of before.parents){
   const policy=sourcePolicies.get(parent.id);
   if(!policy||!sourcePolicyAllowsRead(policy,{viewerUserId:person.userId,viewerSpaceRole:role}))throw hidden();
  }
+ // ACL and Source policy above ran on authority rows identical in both closures.
+ if(settled)throw new StrategyClosureSettled(before,settled);
  if(access==='read')return before;
  const gate=await enforce({...config,auditTransaction:db},await loadActionRegistry(config),{action:'project.source.bind',actor_type:'user',actor_id:person.userId,space_id:a.space_id,resource_type:'project_source',resource_id:before.strategy.project_id,force_record:true,context:{trigger_origin:a.effective_origin}});
  if(gate.status==='blocked')throw hidden();if(gate.status!=='allow'||!gate.policy_decision_record_id)throw new OperationError('operation_audit_unavailable',503,true);

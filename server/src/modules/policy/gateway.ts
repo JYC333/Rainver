@@ -304,6 +304,7 @@ const PROPOSAL_TYPE_RISK: Record<string, RiskLevel> = {
   gmail_digest_create: "high",
   gmail_setup: "high",
   gmail_read_delegation: "high",
+  project_member_mailbox_approval: "high",
   gmail_private_read: "high",
   gmail_private_check: "high",
 };

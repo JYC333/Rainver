@@ -20,7 +20,7 @@ import { PgJobQueueRepository } from "../jobs/repository.js";
 import type { RecoveryCursor } from "../runs/recoveryCursor.js";
 
 const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "cancelled"]);
-const OBSERVATION_SOURCES = new Set(["manual", "parsed", "agent"]);
+const OBSERVATION_SOURCES = new Set(["manual", "agent"]);
 
 interface VersionRow {
   id: string; definition_id: string; executor_type: string; config_json: unknown; status: string;
@@ -28,6 +28,7 @@ interface VersionRow {
 
 interface RunRow {
   id: string; space_id: string; version_id: string; run_id: string | null;
+  managed_outcome?: boolean;
   is_baseline: boolean; hypothesis: string | null; patch_summary: string | null; commit_ref: string | null;
   status: string; config_snapshot_json: unknown; artifact_ids_json: unknown;
   created_by_user_id: string | null; created_at: unknown; updated_at: unknown;
@@ -37,6 +38,16 @@ interface ObservationRow {
   id: string; run_id: string; metric_name: string; value_number: number | null; value_text: string | null;
   value_json: unknown; is_primary: boolean; source: string; recorded_by_user_id: string | null; created_at: unknown;
 }
+
+// The launch contract names the Experiment Run owned by reconciliation.
+const managedOutcomeFor = (run: "r" | "governed", experiment: "e" | "er" | "r") => `
+  ${run}.contract_snapshot_json #>> '{workflow_input_json,kind}' = 'managed_experiment'
+  AND ${run}.contract_snapshot_json #>> '{workflow_input_json,experiment_run_id}' = ${experiment}.id`;
+
+const MANAGED_OUTCOME_COLUMN = `EXISTS (
+  SELECT 1 FROM runs governed WHERE governed.id = r.run_id AND governed.space_id = r.space_id
+    AND ${managedOutcomeFor("governed", "r")}
+) AS managed_outcome`;
 
 function runToOut(
   row: RunRow,
@@ -52,6 +63,7 @@ function runToOut(
     run_id: row.run_id && visibleManagedRunIds && !visibleManagedRunIds.has(row.run_id)
       ? null
       : row.run_id,
+    manual_completion_allowed: !row.managed_outcome,
     is_baseline: row.is_baseline,
     hypothesis: row.hypothesis, patch_summary: row.patch_summary, commit_ref: row.commit_ref,
     status: row.status, config_snapshot: objectValue(row.config_snapshot_json),
@@ -270,6 +282,7 @@ export class ExperimentRunService {
       `SELECT r.id, r.space_id, r.created_at::text AS created_at
          FROM experiment_runs e JOIN runs r ON r.id=e.run_id AND r.space_id=e.space_id
         WHERE e.status IN ('queued','running')
+          AND ${managedOutcomeFor("r", "e")}
           AND r.status IN ('succeeded','failed','degraded','cancelled','orphaned')
           AND ($2::timestamptz IS NULL OR (r.created_at,r.id) > ($2::timestamptz,$3::varchar))
           -- This pass handles absent or previously settled finalizations. The ordinary
@@ -294,7 +307,8 @@ export class ExperimentRunService {
            FROM experiment_runs er
            JOIN experiment_versions v ON v.id=er.version_id AND v.space_id=er.space_id
            JOIN runs r ON r.id=er.run_id AND r.space_id=er.space_id
-          WHERE er.space_id=$1 AND er.run_id=$2 FOR UPDATE OF er`,
+          WHERE er.space_id=$1 AND er.run_id=$2
+            AND ${managedOutcomeFor("r", "er")} FOR UPDATE OF er`,
         [spaceId, managedRunId],
       );
       const row = result.rows[0];
@@ -376,7 +390,7 @@ export class ExperimentRunService {
       clause = " AND r.version_id = $3";
     }
     const rows = await this.db.query<RunRow>(
-      `SELECT r.* FROM experiment_runs r
+      `SELECT r.*, ${MANAGED_OUTCOME_COLUMN} FROM experiment_runs r
          JOIN experiment_versions v ON v.id = r.version_id AND v.space_id = r.space_id
         WHERE r.space_id = $1 AND v.definition_id = $2${clause}
         ORDER BY r.created_at DESC, r.id ASC`,
@@ -413,6 +427,9 @@ export class ExperimentRunService {
       if (!run) throw new HttpError(404, "Experiment Run not found");
       if (TERMINAL_RUN_STATUSES.has(run.status)) {
         throw new ExperimentMutationError(409, `Experiment Run is already ${run.status}`);
+      }
+      if (run.managed_outcome) {
+        throw new ExperimentMutationError(409, "A governed Run records this Experiment outcome");
       }
       const artifactIds = [...new Set(stringArray(body.artifact_ids))];
       await this.assertArtifactsBelongToRun(
@@ -464,6 +481,9 @@ export class ExperimentRunService {
       if (TERMINAL_RUN_STATUSES.has(run.status)) {
         throw new ExperimentMutationError(409, `Experiment Run is already ${run.status}`);
       }
+      if (run.managed_outcome) {
+        throw new ExperimentMutationError(409, "A governed Run records this Experiment's observations");
+      }
       return observationToOut(await this.insertObservation(db, identity, runId, body));
     });
   }
@@ -484,6 +504,9 @@ export class ExperimentRunService {
     const valueJson = body.value_json !== undefined && body.value_json !== null ? body.value_json : null;
     if (valueNumber === null && valueText === null && valueJson === null) {
       throw new ExperimentMutationError(422, "one of value_number, value_text, or value_json is required");
+    }
+    if (body.source === "parsed") {
+      throw new ExperimentMutationError(422, "Only governed reconciliation can record parsed observations");
     }
     const source = enumValue(body.source, OBSERVATION_SOURCES, "source") ?? "manual";
     const id = randomUUID();
@@ -516,7 +539,7 @@ export class ExperimentRunService {
   }
 
   private async runRow(db: Queryable, spaceId: string, runId: string): Promise<RunRow | null> {
-    const result = await db.query<RunRow>(`SELECT * FROM experiment_runs WHERE id=$1 AND space_id=$2`, [runId, spaceId]);
+    const result = await db.query<RunRow>(`SELECT r.*, ${MANAGED_OUTCOME_COLUMN} FROM experiment_runs r WHERE r.id=$1 AND r.space_id=$2`, [runId, spaceId]);
     return result.rows[0] ?? null;
   }
 
@@ -530,7 +553,7 @@ export class ExperimentRunService {
     db: Queryable, spaceId: string, definitionId: string, runId: string, options: { forUpdate?: boolean } = {},
   ): Promise<RunRow | null> {
     const result = await db.query<RunRow>(
-      `SELECT r.* FROM experiment_runs r
+      `SELECT r.*, ${MANAGED_OUTCOME_COLUMN} FROM experiment_runs r
          JOIN experiment_versions v ON v.id = r.version_id AND v.space_id = r.space_id
         WHERE r.id=$1 AND r.space_id=$2 AND v.definition_id=$3${options.forUpdate ? " FOR UPDATE OF r" : ""}`,
       [runId, spaceId, definitionId],
@@ -646,13 +669,17 @@ function parsedManagedObservations(
   const outputValue = objectValue(output);
   const metrics = objectValue(outputValue.experiment_metrics);
   const rows: Array<{ metric_name: string; value_number: number | null; value_text: string | null; value_json: unknown; is_primary: boolean }> = [];
-  for (const [name, value] of Object.entries(metrics)) {
+  for (const [rawName, value] of Object.entries(metrics)) {
+    const name = rawName.trim();
+    if (!name || [...name].length > 128 || value == null
+      || (typeof value === "string" && !value.trim())
+      || (typeof value === "number" && !Number.isFinite(value))) continue;
     rows.push({
       metric_name: name,
       value_number: typeof value === "number" && Number.isFinite(value) ? value : null,
       value_text: typeof value === "string" ? value : null,
       value_json: typeof value === "number" || typeof value === "string" ? null : value,
-      is_primary: configuredName ? name === configuredName : rows.length === 0,
+      is_primary: configuredName ? name === configuredName && !rows.some(row => row.is_primary) : rows.length === 0,
     });
   }
   return rows;

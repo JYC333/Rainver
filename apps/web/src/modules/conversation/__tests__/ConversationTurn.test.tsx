@@ -186,7 +186,7 @@ describe('ConversationTurn states', () => {
     expect(screen.queryByText('Checking details.')).not.toBeInTheDocument()
   })
 
-  it('working: shows the latest tool and expands the consecutive activity in order', () => {
+  it('working: summarizes the group and expands the consecutive activity in order', () => {
     show(<ConversationTurn turn={turn('working', [
       tool(0, 'inquiry.list_threads', 'succeeded'),
       tool(1, 'task.create', 'succeeded'),
@@ -196,9 +196,10 @@ describe('ConversationTurn states', () => {
     ])} />)
     expect(screen.queryByText(/tool calls completed/)).not.toBeInTheDocument()
     expect(screen.queryByText('search')).not.toBeInTheDocument()
-    expect(screen.getByText('write')).toBeInTheDocument()
+    const summary = screen.getByRole('button', { name: /Tools.*1 failed.*1 running.*3 completed/ })
     expect(screen.queryByText('task.create')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /write/ }))
+    fireEvent.click(summary)
+    expect(screen.getByText('write')).toBeInTheDocument()
     expect(screen.getByText('search')).toBeInTheDocument()
     expect(screen.getByText('task.create')).toBeInTheDocument()
   })
@@ -212,6 +213,37 @@ describe('ConversationTurn states', () => {
     expect(screen.getByText('Between calls.')).toBeInTheDocument()
     expect(screen.getByText('first')).toBeInTheDocument()
     expect(screen.getByText('second')).toBeInTheDocument()
+  })
+
+  it('reports a mixed group even if its last tool succeeded, and distinguishes recovery and cancellation', () => {
+    show(<ConversationTurn turn={turn('done', [
+      tool(0, 'read', 'failed'),
+      { ...tool(1, 'stop', 'failed'), details: { cancelled: true } },
+      { ...tool(2, 'run command', 'failed'), details: { exit_code: 1 } },
+      tool(3, 'unreported', 'running'),
+      { ...tool(4, 'retry', 'failed'), recovered: true },
+      tool(5, 'read', 'succeeded'),
+      { type: 'text', index: 6, text: 'Done.' },
+    ])} />)
+    fireEvent.click(screen.getByRole('button', { name: /show work/ }))
+    const summary = screen.getByRole('button', { name: /1 failed/ })
+    for (const outcome of ['1 cancelled', '1 with exit codes', '1 unreported', '1 recovered', '1 completed']) {
+      expect(summary).toHaveTextContent(outcome)
+    }
+    fireEvent.click(summary)
+    expect(screen.getByText('Recovered')).toBeInTheDocument()
+    expect(screen.getByText('Result not reported')).toBeInTheDocument()
+  })
+
+  it('keeps an ended retry wait in diagnostics and keeps the current wait in progress', () => {
+    show(<ConversationTurn turn={turn('working', [
+      { type: 'diagnostic', index: 0, level: 'info', error_code: 'runtime_retry_waiting', text: '2026-12-11T10:00:00Z' },
+      { type: 'diagnostic', index: 1, level: 'info', error_code: 'runtime_retry_finished', text: '' },
+      { type: 'diagnostic', index: 2, level: 'info', error_code: 'runtime_retry_waiting', text: '2026-12-11T11:00:00Z' },
+    ])} />)
+    expect(screen.getAllByText(/The runtime is waiting to retry/)).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Diagnostic logs' }))
+    expect(screen.getAllByText(/The runtime is waiting to retry/)).toHaveLength(2)
   })
 
   it('done: the reply stays prominent and completed tools remain in the work disclosure', () => {
@@ -246,11 +278,11 @@ describe('ConversationTurn states', () => {
     expect(screen.getByText('Upstream refused.')).toBeInTheDocument()
     expect(screen.queryByText(/tool call completed/)).not.toBeInTheDocument()
     expect(screen.queryByText('inspect')).not.toBeInTheDocument()
-    expect(screen.getByText('write')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Tools.*1 failed/ })).toBeInTheDocument()
     expect(screen.queryByText(/show work/)).not.toBeInTheDocument()
-    fireEvent.click(screen.getByText('write'))
+    fireEvent.click(screen.getByRole('button', { name: /Tools.*1 failed/ }))
     expect(screen.getByText('inspect')).toBeInTheDocument()
-    fireEvent.click(screen.getAllByText('write')[1])
+    fireEvent.click(screen.getByText('write'))
     expect(screen.getAllByText('Upstream refused.')).toHaveLength(2)
     expect(screen.queryByText('null')).not.toBeInTheDocument()
   })

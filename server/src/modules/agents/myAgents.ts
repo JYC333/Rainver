@@ -33,7 +33,8 @@ export async function listMyAgents(
   db: Queryable,
   config: ServerConfig | undefined,
   userId: string,
-  query: MyAgentsQuery & { limit: number; offset: number },
+  /** `spaces`: only these Spaces' Agents (a model page's scan, `PersonReadInput.spaces`); the browser's list names none. */
+  query: MyAgentsQuery & { limit: number; offset: number; spaces?: readonly string[] },
 ): Promise<MyAgentsPage> {
   const readable = contentReadSql("agent", "a", "$1");
   const owner = contentOwnerFilterSql("agent", "a", "$1");
@@ -69,6 +70,7 @@ export async function listMyAgents(
              AND home.deleted_at IS NULL AND home.status = 'active'
        WHERE a.agent_kind <> 'system_assistant' AND a.status <> 'archived'
          AND (${readable} OR ${roomUse})
+         AND ($4::varchar[] IS NULL OR a.space_id = ANY($4::varchar[]))
     )`;
   // One statement, so one snapshot: the page, its total and the revision of the whole list agree.
   // The revision digests exactly what the list shows of each entry, already redacted, and where
@@ -95,7 +97,7 @@ export async function listMyAgents(
     SELECT meta.list_total, meta.list_revision, page.agent_id IS NOT NULL AS listed, page.*
       FROM meta LEFT JOIN LATERAL (SELECT * FROM f v ORDER BY ${order} LIMIT $2 OFFSET $3) page ON true
      ORDER BY ${order.replaceAll("v.", "page.")}`,
-    [userId, query.limit, query.offset],
+    [userId, query.limit, query.offset, query.spaces ? [...query.spaces] : null],
   )).rows;
   const rows = result.filter((row) => row.listed);
   const listTotal = Number(result[0]?.list_total ?? 0);

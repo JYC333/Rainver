@@ -25,7 +25,7 @@ vi.mock('../../api/client', () => ({
 vi.mock('../../contexts/SpaceContext', () => ({
   useSpace: () => ({
     activeSpaceId: 'space-1',
-    spaces: [{ id: 'space-1', role: 'member' }],
+    spaces: [{ id: 'space-1', role: 'admin' }],
   }),
 }))
 
@@ -86,6 +86,26 @@ describe('Project Folder settings route', () => {
     expect(projectFoldersApi.get).toHaveBeenCalledWith('project-1', 'folder-1')
     expect(screen.getByText('Project Folder settings')).toBeInTheDocument()
     expect(screen.getByText('/managed/source')).toBeInTheDocument()
+  })
+
+  it('saves the full numerical values of snapshot limits written with exponents', async () => {
+    render(
+      <MemoryRouter initialEntries={['/projects/project-1/folders/folder-1']}>
+        <Routes>
+          <Route path="/projects/:projectId/folders/:folderId" element={<ProjectFolderSettingsPage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    const [days, count] = await screen.findAllByRole('spinbutton')
+    fireEvent.change(days!, { target: { value: '1e3' } })
+    fireEvent.change(count!, { target: { value: '2e2' } })
+    fireEvent.click(screen.getByRole('button', { name: i18n.t('management_ui.folder_settings.save') }))
+
+    await waitFor(() => expect(projectFoldersApi.update).toHaveBeenCalledWith('project-1', 'folder-1', {
+      snapshot_retention_days: 1000,
+      snapshot_max_count: 200,
+    }))
   })
 
   it('lets a Project writer confirm a stale Location for new conversations', async () => {

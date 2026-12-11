@@ -1,3 +1,5 @@
+import { TaskScheduleDateSchema } from "@rainver/protocol";
+import { artifactExportAvailable } from "../artifacts/repository.js";
 import type { ServerConfig } from "../../config.js";
 import {TaskControlError} from './controlErrors.js';
 import { selectBoardColumn, taskColumnPlacement } from "./boardColumns.js";
@@ -7,6 +9,7 @@ import type { Pool, PoolClient } from "../../db/pool.js";
 import {
   HttpError,
   countFromRow,
+  escapeLikePattern,
   numberValue,
   objectValue,
   optionalObject,
@@ -24,6 +27,7 @@ import { assertBudgetSourcesAvailable } from "../runs/budgetEnforcement.js";
 import { contractRouteHints, budgetSourcesFromPolicy, type RunBudgetSource } from "../runs/contractSnapshot.js";
 import { runToOut, runViewFor } from "../runs/runReadModel.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { taskReadableSql } from "./releaseGate.js";
 import { resolveRunRemoteness } from "../runs/runRemoteness.js";
 import { PgUsageRepository } from "../usage/repository.js";
 import {
@@ -193,6 +197,13 @@ export class ProjectTaskPlacementRequiresCore extends HttpError {
   constructor() { super(422, "Use task.move_to_column for Project placement or task.place_in_space_board for standalone placement"); }
 }
 
+function taskScheduleDate(value: unknown, field: "due_at" | "start_after"): string | null {
+  if (value == null) return null;
+  const parsed = TaskScheduleDateSchema.safeParse(value);
+  if (!parsed.success) throw new TaskControlError(422, `Invalid ${field}: expected an ISO date or timestamp with a timezone`);
+  return parsed.data;
+}
+
 export class PgTaskRepository {
   /**
    * `config` is the server's own: a dispatched Task Run's grants are built against
@@ -348,6 +359,9 @@ export class PgTaskRepository {
     projectFolderId: string | null;
     projectId: string | null;
     status: string | null;
+    priority?: string | null;
+    riskLevel?: string | null;
+    taskType?: string | null;
     assignedToMe: boolean;
     q: string | null;
     limit: number;
@@ -372,7 +386,11 @@ export class PgTaskRepository {
     return page(rows.rows.map(taskOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
   }
 
-  async listMyTasks(identity: SpaceUserIdentity, filters: { status: string | null; limit: number; offset: number }) {
+  async listMyTasks(
+    identity: SpaceUserIdentity,
+    /** `spaces`: only these Spaces' Tasks (a model page's scan, `PersonReadInput.spaces`); the browser's list names none. */
+    filters: { status: string | null; limit: number; offset: number; spaces?: readonly string[] },
+  ) {
     const params: unknown[] = [identity.userId];
     const clauses = [
       "sm.user_id = $1",
@@ -388,6 +406,10 @@ export class PgTaskRepository {
     if (filters.status) {
       params.push(filters.status);
       clauses.push(`t.status = $${params.length}`);
+    }
+    if (filters.spaces) {
+      params.push([...filters.spaces]);
+      clauses.push(`t.space_id = ANY($${params.length}::varchar[])`);
     }
     const where = `WHERE ${clauses.join(" AND ")}`;
     const total = await this.pool.query<{ total: string }>(
@@ -448,6 +470,7 @@ export class PgTaskRepository {
     }
     // The parent is readable and share-held by the closure above.
     if (taskRole === "subtask" && !parentTaskId) throw new TaskControlError(422, "Subtasks require a parent task");
+    const dueDate = taskScheduleDate(body.due_at, "due_at");
     const result = await db.query<TaskRow>(
       `INSERT INTO tasks (
          id, space_id, project_folder_id, project_id, board_id, column_id, parent_task_id,
@@ -456,7 +479,7 @@ export class PgTaskRepository {
          source_activity_id, source_run_id, source_proposal_id, source_artifact_id,
          acceptance_criteria_json, definition_of_done, required_outputs_json,
          due_at, start_after, max_runs, max_cost, max_duration_seconds,
-         policy_json, metadata_json, tags, created_at, updated_at
+         policy_json, metadata_json, tags, created_at, updated_at, due_date_only
        ) VALUES (
          $1, $2, $3, $4, $5, $6, $7,
          $8, $9, $10, $11, $12, $13, $14, $15,
@@ -464,7 +487,7 @@ export class PgTaskRepository {
          $19, $20, $21, $22,
          $23::jsonb, $24, $25::jsonb,
          $26::timestamptz, $27::timestamptz, $28::int, $29::float, $30::int,
-         $31::jsonb, $32::jsonb, $33::jsonb, $34, $34
+         $31::jsonb, $32::jsonb, $33::jsonb, $34, $34, $35
        ) RETURNING ${TASK_COLUMNS}`,
       [
         randomUUID(),
@@ -492,8 +515,8 @@ export class PgTaskRepository {
         JSON.stringify(optionalObject(body.acceptance_criteria_json)),
         optionalString(body.definition_of_done),
         JSON.stringify(Array.isArray(body.required_outputs_json) ? body.required_outputs_json : null),
-        toDbDate(body.due_at),
-        toDbDate(body.start_after),
+        toDbDate(dueDate),
+        toDbDate(taskScheduleDate(body.start_after, "start_after")),
         defaultNumber(body.max_runs, DEFAULT_TASK_LIMITS.maxRuns),
         defaultNumber(body.max_cost, DEFAULT_TASK_LIMITS.maxCost),
         numberValue(body.max_duration_seconds),
@@ -501,6 +524,7 @@ export class PgTaskRepository {
         JSON.stringify(optionalObject(body.metadata_json)),
         JSON.stringify(Array.isArray(body.tags) ? body.tags : null),
         now,
+        dueDate?.length === 10,
       ],
     );
     const created = result.rows[0]!;
@@ -556,6 +580,7 @@ export class PgTaskRepository {
     const now = new Date().toISOString();
     if (Object.hasOwn(body, "deleted_at")) throw new TaskControlError(422, "Use the Task delete action instead of editing deleted_at");
     const write = async (client: Queryable) => {
+      const dueDate = taskScheduleDate(body.due_at, "due_at");
       // Discover scope first, then lock Projects before the Task, matching
       // problem association and Task Run admission. Re-read under the Task
       // lock before evaluating completion; a scope move requires a retry.
@@ -666,6 +691,7 @@ export class PgTaskRepository {
          metadata_json = CASE WHEN $56::boolean THEN $57::jsonb ELSE metadata_json END,
          tags = CASE WHEN $58::boolean THEN $59::jsonb ELSE tags END,
          deleted_at = CASE WHEN $60::boolean THEN $61::timestamptz ELSE deleted_at END,
+         due_date_only = CASE WHEN $40::boolean THEN $64::boolean ELSE due_date_only END,
          updated_at = $62
        WHERE space_id = $1 AND id = $2`,
       [
@@ -709,9 +735,9 @@ export class PgTaskRepository {
         Object.hasOwn(body, "required_outputs_json"),
         JSON.stringify(Array.isArray(body.required_outputs_json) ? body.required_outputs_json : null),
         Object.hasOwn(body, "due_at"),
-        toDbDate(body.due_at),
+        toDbDate(dueDate),
         Object.hasOwn(body, "start_after"),
-        toDbDate(body.start_after),
+        toDbDate(taskScheduleDate(body.start_after, "start_after")),
         Object.hasOwn(body, "estimated_effort"),
         optionalString(body.estimated_effort),
         Object.hasOwn(body, "actual_effort"),
@@ -732,6 +758,7 @@ export class PgTaskRepository {
         toDbDate(body.deleted_at),
         now,
         flowChanged && requestedStatus === "done",
+        dueDate?.length === 10,
         ],
       );
       await recordTaskContentChange(client,eventContext,
@@ -1399,7 +1426,8 @@ export class PgTaskRepository {
       `SELECT ta.id, ta.space_id, ta.task_id, ta.artifact_id, ta.run_id AS task_artifact_run_id,
               ta.role, ta.created_at,
               a.space_id AS artifact_space_id, a.run_id AS artifact_run_id, a.proposal_id, a.artifact_type,
-              a.title, a.mime_type, a.visibility, a.created_at AS artifact_created_at
+              a.title, a.mime_type, a.visibility, a.created_at AS artifact_created_at,
+              a.exportable AS artifact_exportable
          FROM task_artifacts ta
          JOIN tasks t ON t.id = ta.task_id AND t.space_id = ta.space_id
          JOIN artifacts a ON a.id = ta.artifact_id AND a.space_id = ta.space_id
@@ -1409,7 +1437,11 @@ export class PgTaskRepository {
         LIMIT $4 OFFSET $5`,
       [identity.spaceId, taskId, identity.userId, limit, offset],
     );
-    return page(rows.rows.map(taskArtifactOut), countFromRow(total.rows[0]), limit, offset);
+    const items = await Promise.all(rows.rows.map(async row => taskArtifactOut({
+      ...row,
+      artifact_exportable: Boolean(row.artifact_exportable) && await artifactExportAvailable(this.pool, identity, row.artifact_id),
+    })));
+    return page(items, countFromRow(total.rows[0]), limit, offset);
   }
 
   async listTaskProposals(identity: SpaceUserIdentity, taskId: string, limit: number, offset: number) {
@@ -1440,8 +1472,12 @@ export class PgTaskRepository {
     return page(rows.rows.map(taskProposalOut), countFromRow(total.rows[0]), limit, offset);
   }
 
-  async listTaskEvaluations(identity: SpaceUserIdentity, taskId: string, limit: number, offset: number) {
-    if (!(await getVisibleTaskRow(this.pool, identity, taskId))) throw new HttpError(404, "Task not found");
+  /**
+   * `ownRight`: the Task judged as the reader alone (no oversight) before anything of its evaluations is queried — one
+   * read only through the Space's oversight is refused as one never readable is (the personal Assistant's model read).
+   */
+  async listTaskEvaluations(identity: SpaceUserIdentity, taskId: string, limit: number, offset: number, { ownRight = false }: { ownRight?: boolean } = {}) {
+    if (!(await getVisibleTaskRow(this.pool, identity, taskId, ownRight ? { includeOversight: false } : {}))) throw new HttpError(404, "Task not found");
     const total = await this.pool.query<{ total: string }>(
       `SELECT count(*)::text AS total
          FROM task_evaluations te
@@ -1451,7 +1487,14 @@ export class PgTaskRepository {
     const rows = await this.pool.query<TaskEvaluationRow>(
       `SELECT te.id, te.space_id, te.task_id, te.run_id, te.run_evaluation_id, te.evaluator_type,
               te.evaluator_user_id, te.evaluator_agent_id, te.score, te.confidence, te.summary,
-              te.checklist_json, te.known_issues_json, te.evidence_artifact_ids,
+              te.checklist_json, te.known_issues_json,
+              -- Only the evidence Artifacts this reader can read: an id is never an existence oracle.
+              CASE WHEN jsonb_typeof(te.evidence_artifact_ids) = 'array' THEN (
+                SELECT COALESCE(jsonb_agg(evidence.id ORDER BY evidence.ordinality), '[]'::jsonb)
+                  FROM jsonb_array_elements_text(te.evidence_artifact_ids) WITH ORDINALITY AS evidence(id, ordinality)
+                 WHERE EXISTS (SELECT 1 FROM artifacts a WHERE a.id = evidence.id AND a.space_id = te.space_id
+                   AND ${artifactReadSql("$3")})
+              ) ELSE te.evidence_artifact_ids END AS evidence_artifact_ids,
               te.recommendation, te.created_at
          FROM task_evaluations te
         WHERE te.space_id = $1 AND te.task_id = $2 AND ${runInheritedReadSql("te.run_id", "te.space_id", "$3")}
@@ -1564,12 +1607,11 @@ async function getVisibleTaskRow(
   db: Queryable,
   identity: SpaceUserIdentity,
   taskId: string,
-  options: { lock?: boolean; full?: boolean } = {},
+  options: { lock?: boolean; full?: boolean; includeOversight?: false } = {},
 ): Promise<TaskRow | null> {
   const result = await db.query<TaskRow>(
     `SELECT ${TASK_COLUMNS} FROM tasks t
-      WHERE t.space_id = $1 AND t.id = $2 AND t.deleted_at IS NULL
-        AND ${contentReadSql("task", "t", "$3")}
+      WHERE t.space_id = $1 AND t.id = $2 AND ${taskReadableSql("t", "$3", options.includeOversight === false ? { includeOversight: false } : undefined)}
         ${options.full ? `AND ${contentAccessLevelSql({definition:contentResourceDefinition("task")!,alias:"t",userExpr:"$3"})}='full'` : ""}${options.lock ? " FOR UPDATE OF t" : ""}`,
     [identity.spaceId, taskId, identity.userId],
   );
@@ -1595,7 +1637,7 @@ async function assertRunnableAgent(
   if (!result.rows[0]) throw new HttpError(404, message);
 }
 
-function buildTaskWhere(identity: SpaceUserIdentity, filters: { boardId: string | null; projectFolderId: string | null; projectId: string | null; status: string | null; assignedToMe: boolean; q: string | null }) {
+function buildTaskWhere(identity: SpaceUserIdentity, filters: { boardId: string | null; projectFolderId: string | null; projectId: string | null; status: string | null; priority?: string | null; riskLevel?: string | null; taskType?: string | null; assignedToMe: boolean; q: string | null }) {
   const params: unknown[] = [identity.spaceId, identity.userId];
   const clauses = [
     "t.space_id = $1",
@@ -1610,10 +1652,16 @@ function buildTaskWhere(identity: SpaceUserIdentity, filters: { boardId: string 
   if (filters.projectFolderId) clauses.push(`t.project_folder_id = ${add(filters.projectFolderId)}`);
   if (filters.projectId) clauses.push(`t.project_id = ${add(filters.projectId)}`);
   if (filters.status) clauses.push(`t.status = ${add(filters.status)}`);
+  if (filters.priority) clauses.push(`t.priority = ${add(filters.priority)}`);
+  if (filters.riskLevel) clauses.push(`t.risk_level = ${add(filters.riskLevel)}`);
+  if (filters.taskType) clauses.push(`t.task_type = ${add(filters.taskType)}`);
   // The same chain the Board, Needs You and `/me/tasks` use. Do not keep a
   // third definition of "mine". A Task an Agent has claimed is the Agent's.
   if (filters.assignedToMe) clauses.push(`${responsibleUserSql("t", "fp")} = $2`);
-  if (filters.q) clauses.push(`(t.title ILIKE ${add(`%${filters.q}%`)} OR t.description ILIKE $${params.length})`);
+  if (filters.q) {
+    const queryParam = add(`%${escapeLikePattern(filters.q)}%`);
+    clauses.push(`(t.title ILIKE ${queryParam} ESCAPE '\\' OR t.description ILIKE ${queryParam} ESCAPE '\\')`);
+  }
   return { where: `WHERE ${clauses.join(" AND ")}`, params };
 }
 

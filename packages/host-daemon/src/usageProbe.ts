@@ -151,27 +151,53 @@ export function parseClaudeOAuthUsage(value: unknown): HostUsageQuota {
   return result;
 }
 
-async function probeClaude(home: string, state: RuntimeStateBoundary | null, timeoutSeconds: number): Promise<HostUsageQuota> {
-  const credentialPath = join(home, state?.home_subdir ?? ".claude", state?.credential_file ?? ".credentials.json");
+interface ClaudeQuotaCheck {
+  outcome: "measured" | "copy_missing" | "login_missing" | "login_expired" | "renewal_pending" | "credential_unreadable"
+    | "missing_profile_scope" | "timeout" | "unreachable" | "http_error" | "invalid_response" | "no_windows" | "credentials_changed";
+  http_status?: number;
+  profile_http_status?: number;
+}
+
+// Like Orca, retain a vendor rejection only for the same expired access token.
+const rejectedClaudeTokens = new Map<string, { fingerprint: string; until: number; revoked: boolean }>();
+
+async function probeClaude(credentialPath: string, timeoutSeconds: number, check: ClaudeQuotaCheck, force: boolean): Promise<HostUsageQuota> {
+  const unavailable = (outcome: ClaudeQuotaCheck["outcome"], message: string) => {
+    check.outcome = outcome;
+    return failed(message);
+  };
   let accessToken: string;
+  let accessExpiresAt: number | null;
+  let refreshExpiresAt: number | null;
+  let hasRefreshToken: boolean;
   try {
     const oauth = asRecord(asRecord(JSON.parse(await readFile(credentialPath, "utf8")))?.claudeAiOauth);
     accessToken = typeof oauth?.accessToken === "string" ? oauth.accessToken.trim() : "";
-    if (!accessToken) return failed("Log in to Claude Code on this host before reading usage.");
-    const expiresAt = num(oauth?.expiresAt);
-    if (expiresAt === null || Date.now() >= expiresAt) {
-      const refreshExpiresAt = num(oauth?.refreshTokenExpiresAt);
-      const renewable = typeof oauth?.refreshToken === "string" && oauth.refreshToken.length > 0
-        && (refreshExpiresAt === null || refreshExpiresAt > Date.now());
-      return failed(renewable
-        ? "Claude usage will be available after Claude Code renews this login on the host."
-        : "This copy's Claude login has expired; log in again.");
-    }
+    accessExpiresAt = num(oauth?.expiresAt);
+    refreshExpiresAt = num(oauth?.refreshTokenExpiresAt);
+    hasRefreshToken = typeof oauth?.refreshToken === "string" && oauth.refreshToken.length > 0;
+    if (!accessToken) return unavailable("login_missing", "Log in to Claude Code on this host before reading usage.");
     const scopes = Array.isArray(oauth?.scopes) ? oauth.scopes.filter((item): item is string => typeof item === "string") : [];
-    if (scopes.length > 0 && !scopes.includes("user:profile")) return failed("This copy's Claude login cannot read usage (missing user:profile scope).");
-  } catch {
-    return failed("Log in to Claude Code on this host before reading usage.");
+    if (scopes.length > 0 && !scopes.includes("user:profile")) {
+      return unavailable("missing_profile_scope", "This copy's Claude login cannot read usage (missing user:profile scope).");
+    }
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? unavailable("login_missing", "Log in to Claude Code on this host before reading usage.")
+      : unavailable("credential_unreadable", "Claude credentials could not be read. Retry in a moment.");
   }
+  const rejectedLogin = (revoked: boolean) => {
+    if (!revoked && hasRefreshToken && (refreshExpiresAt === null || refreshExpiresAt > Date.now())) {
+      return unavailable("renewal_pending", "Claude usage updates the next time Claude runs.");
+    }
+    return unavailable("login_expired", "This copy's Claude login has expired; log in again.");
+  };
+  const fingerprint = createHash("sha256").update(accessToken).digest("hex");
+  const held = rejectedClaudeTokens.get(credentialPath);
+  if (!force && held?.fingerprint === fingerprint && held.until > Date.now() && accessExpiresAt !== null && accessExpiresAt <= Date.now()) {
+    return rejectedLogin(held.revoked);
+  }
+  rejectedClaudeTokens.delete(credentialPath);
   // The control plane budgets its own wait on the host giving up first, so a
   // bare fetch — which would hang to the HTTP client's own multi-minute
   // default — would leave the daemon answering a request nobody is holding.
@@ -197,19 +223,33 @@ async function probeClaude(home: string, state: RuntimeStateBoundary | null, tim
           "User-Agent": "claude-code/2.1.0",
         },
       });
-    } catch (error) {
-      return failed(abort.signal.aborted
-        ? "Claude usage API did not answer in time."
-        : `Claude usage API was unreachable: ${error instanceof Error ? error.message : String(error)}`);
+    } catch {
+      return abort.signal.aborted
+        ? unavailable("timeout", "Claude usage API did not answer in time.")
+        : unavailable("unreachable", "Claude usage API was unreachable.");
     }
-    if (!response.ok) return failed(`Claude usage API returned HTTP ${response.status}.`);
+    check.http_status = response.status;
+    if (response.status === 401 || response.status === 403) {
+      const body = asRecord(await response.json().catch(() => null));
+      const detail = asRecord(body?.error)?.message;
+      const message = typeof detail === "string" ? detail : "";
+      if (response.status === 403 && message.includes("user:profile")) {
+        return unavailable("missing_profile_scope", "This copy's Claude login cannot read usage (missing user:profile scope).");
+      }
+      const revoked = /revoked/i.test(message);
+      if (accessExpiresAt !== null && accessExpiresAt <= Date.now()) {
+        rejectedClaudeTokens.set(credentialPath, { fingerprint, revoked, until: Date.now() + 3_600_000 });
+      }
+      return rejectedLogin(revoked);
+    }
+    if (!response.ok) return unavailable("http_error", `Claude usage API returned HTTP ${response.status}.`);
     let quota: HostUsageQuota;
     try {
       quota = parseClaudeOAuthUsage(await response.json());
     } catch {
-      return failed(abort.signal.aborted
-        ? "Claude usage API did not answer in time."
-        : "Claude usage API returned a response this host could not read.");
+      return abort.signal.aborted
+        ? unavailable("timeout", "Claude usage API did not answer in time.")
+        : unavailable("invalid_response", "Claude usage API returned a response this host could not read.");
     }
     // Optional identity enrichment shares this token and deadline. A profile
     // failure must not discard valid quota or guess from an unrelated config.
@@ -220,6 +260,7 @@ async function probeClaude(home: string, state: RuntimeStateBoundary | null, tim
           redirect: "error", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(2000)]),
           headers: { Accept: "application/json", Authorization: `Bearer ${accessToken}` },
         });
+        check.profile_http_status = profile.status;
         if (profile.ok) {
           const value = await profile.json();
           quota.account = claudeSubscriptionIdentity(value);
@@ -227,7 +268,7 @@ async function probeClaude(home: string, state: RuntimeStateBoundary | null, tim
         }
       } catch { /* Keep the measured quota, unidentified and unmerged. */ }
     }
-    return quota.available ? quota : failed("Claude usage API returned no quota windows.");
+    return quota.available ? quota : unavailable("no_windows", "Claude usage API returned no quota windows.");
   } finally {
     clearTimeout(timer);
   }
@@ -608,6 +649,7 @@ async function probeCursor(home: string, state: RuntimeStateBoundary | null, tim
 // --- Entry point -----------------------------------------------------------
 
 type UsageProbeFrame = {
+  force?: boolean;
   runtime_key: string;
   installation: string;
   login: RuntimeLoginSpec | null;
@@ -615,16 +657,27 @@ type UsageProbeFrame = {
   timeout_seconds: number;
 };
 
-export async function probeUsage(frame: UsageProbeFrame): Promise<HostUsageQuota> {
+export async function probeUsage(
+  frame: UsageProbeFrame,
+  reportClaude?: (check: ClaudeQuotaCheck & { elapsed_ms: number }) => void,
+): Promise<HostUsageQuota> {
+  const started = performance.now();
   const copy = copyHome(frame.runtime_key, frame.installation);
-  if (!copy) return failed(`This host does not have ${frame.runtime_key} ${frame.installation} installed.`);
+  if (!copy) {
+    if (frame.runtime_key === "claude_code") reportClaude?.({ outcome: "copy_missing", elapsed_ms: Math.round(performance.now() - started) });
+    return failed(`This host does not have ${frame.runtime_key} ${frame.installation} installed.`);
+  }
   if (frame.runtime_key === "acp_cursor") return probeCursor(copy.home, frame.state ?? null, frame.timeout_seconds);
   if (frame.runtime_key === "acp_antigravity_acp") return probeAntigravity(copy.home, frame.state ?? null, frame.timeout_seconds, copy.manifest?.command ?? "agy", copy.manifest?.entry_args ?? []);
   if (frame.runtime_key === "claude_code") {
     const path = join(copy.home, frame.state?.home_subdir ?? ".claude", frame.state?.credential_file ?? ".credentials.json");
     const before = await loginFileFingerprint(path);
-    const quota = await probeClaude(copy.home, frame.state ?? null, frame.timeout_seconds);
-    if (before !== await loginFileFingerprint(path)) return { ...failed("The Claude login changed during this check. Refresh usage again."), account: null };
+    const check: ClaudeQuotaCheck = { outcome: "measured" };
+    const quota = await probeClaude(path, frame.timeout_seconds, check, frame.force === true);
+    const changed = before !== await loginFileFingerprint(path);
+    if (changed) check.outcome = "credentials_changed";
+    reportClaude?.({ ...check, elapsed_ms: Math.round(performance.now() - started) });
+    if (changed) return { ...failed("The Claude login changed during this check. Refresh usage again."), account: null };
     return quota;
   }
   if (frame.runtime_key === "codex_cli") {

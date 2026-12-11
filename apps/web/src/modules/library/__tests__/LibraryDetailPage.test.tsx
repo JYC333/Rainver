@@ -1,10 +1,15 @@
-import { render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import LibraryDetailPage from '../LibraryDetailPage'
 import { sourcesApi } from '../../../api/client'
 import type { SourcePostProcessingBriefingDetail } from '../../../types/api'
+import { clearTabResidue } from '../../../lib/sessionResidue'
+
+vi.mock('../../../contexts/SpaceContext', () => ({
+  useSpace: () => ({ activeSpaceId: 'space-1', userId: 'reader-1' }),
+}))
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -65,6 +70,29 @@ function makeDecision(overrides: Partial<BriefingDecision> & Pick<BriefingDecisi
 }
 
 describe('LibraryDetailPage', () => {
+  it('keeps the selected digest when an earlier read finishes late', async () => {
+    const record = (id: string, title: string): SourcePostProcessingBriefingDetail => ({
+      source_channel_id: id, connection_name: title, date: '2026-07-07',
+      project_id: null, runs: [], digests: [], item_summaries: [], item_decisions: [],
+    })
+    let finish!: (briefing: SourcePostProcessingBriefingDetail) => void
+    vi.mocked(sourcesApi.briefing)
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(record('channel-2', 'Second briefing'))
+    render(<MemoryRouter initialEntries={['/library/digests/channel-1/2026-07-07']}>
+      <Link to="/library/digests/channel-2/2026-07-07">Open second channel</Link>
+      <Routes><Route path="/library/digests/:connectionId/:date" element={<LibraryDetailPage />} /></Routes>
+    </MemoryRouter>)
+    fireEvent.click(screen.getByRole('link', { name: 'Open second channel' }))
+    expect(await screen.findByRole('heading', { name: 'Second briefing' })).toBeVisible()
+    await act(async () => finish(record('channel-1', 'Old briefing')))
+    expect(screen.queryByRole('heading', { name: 'Old briefing' })).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Second briefing' })).toBeVisible()
+    vi.mocked(sourcesApi.briefing).mockReturnValueOnce(new Promise(() => {}))
+    act(() => clearTabResidue())
+    expect(screen.queryByRole('heading', { name: 'Second briefing' })).not.toBeInTheDocument()
+  })
+
   it('renders the digest markdown and item decisions grouped by relevance', async () => {
     vi.mocked(sourcesApi.briefing).mockResolvedValue({
       source_channel_id: 'channel-1',

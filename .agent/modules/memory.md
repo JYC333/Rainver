@@ -62,6 +62,12 @@ a vendor CLI's own auto-memory.
 
 ## Runtime Context boundary
 
+The canonical Source lineage walk follows typed `activity` provenance from
+accepted Memory into the underlying Activity record, including the connections
+and Artifact dependencies of formal Source briefings. Ordinary Activity
+records can resolve without any Source connections. The untyped legacy
+`memory_entries.source_id` can carry a Run ID and stays outside this walk.
+
 Memory search is a read-only candidate authority. Runtime Context may acquire
 Memory candidates for the instructing user and exact Project scope, but it
 revalidates the canonical rows and immutable execution-control snapshot before

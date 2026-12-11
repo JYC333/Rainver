@@ -123,11 +123,11 @@ describe("managed installations", () => {
     const home = join(configDir, "managed-state", "acp_goose", "home");
     await mkdir(join(toolsDir(), "half", "0.1"), { recursive: true }); // no manifest: not installed
     expect([...(await installedTools()).keys()]).toEqual(["acp_goose"]);
-    expect(loggedIn(home, STATE)).toBe(false);
+    await expect(loggedIn("acp_goose", home, STATE)).resolves.toBe(false);
     await mkdir(join(home, ".goose"), { recursive: true });
     await writeFile(join(home, ".goose", "auth.json"), "{}");
-    expect(loggedIn(home, STATE)).toBe(true);
-    expect(loggedIn(home, null)).toBeNull();
+    await expect(loggedIn("acp_goose", home, STATE)).resolves.toBe(true);
+    await expect(loggedIn("acp_goose", home, null)).resolves.toBeNull();
 
     const capabilities = await detectCapabilities(undefined, [
       { runtime_key: "acp_goose", runtime: null, login: LOGIN, state: STATE },
@@ -149,6 +149,36 @@ describe("managed installations", () => {
     // A managed copy is not a PATH binary; it exists only under its adapter.
     expect(capabilities.runtimes).not.toContain("acp_goose");
     expect(capabilities.installations.acp_other).toBeUndefined();
+  });
+
+  it("rechecks Claude's login on every report and recognizes a revoked credential file", async () => {
+    await writeManifest("claude_code", "0.101.0", "/opt/claude");
+    const storage = join(configDir, "managed-state", "claude_code", "home", ".claude");
+    const file = join(storage, ".credentials.json");
+    const state = { env: { CLAUDE_CONFIG_DIR: ".claude" }, home_subdir: ".claude", credential_file: ".credentials.json" };
+    const report = async () => {
+      const capabilities = await detectCapabilities(undefined, [
+        { runtime_key: "claude_code", runtime: null, login: LOGIN, state },
+      ]);
+      return capabilities.installations.claude_code?.[0]?.logged_in;
+    };
+    await mkdir(storage);
+    await expect(report()).resolves.toBe(false);
+    const future = Date.now() + 60_000;
+    await writeFile(file, JSON.stringify({ claudeAiOauth: { accessToken: "fixture", expiresAt: future } }));
+    await expect(report()).resolves.toBe(true);
+    await writeFile(file, JSON.stringify({ claudeAiOauth: { refreshTokenExpiresAt: future } }));
+    await expect(report()).resolves.toBe(false);
+    await writeFile(file, JSON.stringify({ claudeAiOauth: {
+      accessToken: "expired", expiresAt: 1, refreshToken: "fixture", refreshTokenExpiresAt: future,
+    } }));
+    await expect(report()).resolves.toBe(true);
+    await writeFile(file, JSON.stringify({ claudeAiOauth: {
+      accessToken: "expired", expiresAt: 1, refreshToken: "expired", refreshTokenExpiresAt: 1,
+    } }));
+    await expect(report()).resolves.toBe(false);
+    await writeFile(file, "{");
+    await expect(report()).resolves.toBeNull();
   });
 
   it("still reports a managed copy when the machine's own copy is held back", async () => {

@@ -28,16 +28,16 @@ export function waitForJobResult<T>(receipt: { job_id: string; space_id: string 
 }
 
 /** One keyed command, followed only by current-authority result reads. */
-export async function contentRequest<T>(operation: keyof typeof import('@rainver/protocol').CONTENT_RETRIEVAL_OPERATION_SCHEMAS, input: unknown, key: string = crypto.randomUUID()): Promise<T> {
+export async function contentRequest<T>(operation: keyof typeof import('@rainver/protocol').CONTENT_RETRIEVAL_OPERATION_SCHEMAS, input: unknown, key: string = crypto.randomUUID(), options: RequestOptions = {}): Promise<T> {
   const epoch = sessionEpoch()
   const receipt = operation === 'ask_space.think'
-    ? await operationAt<OperationOutput<'ask_space.think'>>('POST', '/ask-space/think', input, key)
-    : await commandReceipt(operation, input as never, key)
+    ? await operationAt<OperationOutput<'ask_space.think'>>('POST', '/ask-space/think', input, key, options)
+    : await commandReceipt(operation, input as never, key, options)
   const domain = operation.startsWith('memory.') ? 'memory' : 'knowledge'
   const path = operation === 'ask_space.think'
     ? `/ask-space/requests/${encodeURIComponent(receipt.job_id)}`
     : `/${domain}/retrieval/requests/${encodeURIComponent(receipt.job_id)}`
-  return pollRead({ ...jobPolling('Retrieval', {}, epoch), sessionChanged: 'The session changed while retrieval was running' }, signal =>
+  return pollRead({ ...jobPolling('Retrieval', options, epoch), sessionChanged: 'The session changed while retrieval was running' }, signal =>
     get<{ status: string; result: T | null; withheld: number }>(path, { spaceId: receipt.space_id, signal }),
   view => {
     if (view.status === 'completed' && view.result !== null) return view.result

@@ -137,6 +137,108 @@ against a deliberate insider are out of scope.
 15. **Space membership stays the outer gate.** Direct reads of a resource id
     outside the request Space still 404 with no existence oracle.
 
+    *Amendment (2026-12-03): the Web personal Assistant reads, controlled
+    delivery.* The Assistant may read whatever its instructing owner can read
+    through a shared read entry (the same function as the owner's browser
+    route), and the owner sees the result. Reading is not release: a row
+    reaches the model only by its trusted source Space (the request Space of
+    a Space-confined read, or the row's own Space for an account-wide read).
+    Rows from the owner's own Personal Space go under that Space's model
+    egress setting, as decisions 11 and 14 already allow for the Assistant's
+    managed search. *Revised (2026-12-03):* rows from a Team Space go under
+    that Team's own model egress setting when the composer disclosed it
+    before the turn (decision 14: Space name and whether members are
+    notified; a turn sent against a changed disclosure is refused), and the
+    Run is the egress target: one `content_egress_records` row per Run and
+    source Space, pointer metadata only, announced to members when the
+    Team's notification setting is on, and cross-person rows enter that
+    Space's B11 log. *Revised (2026-12-03, review):* the pointers are the
+    canonical keys of every object a released row carries, declared per
+    read from its actual body; a row that cannot be attributed is not
+    released; each release that adds pointers is announced with the added
+    pointers; and a retained model context holding rows of a Space that no
+    longer passes is not resumed. *Revised (2026-12-03, second review):* the
+    retained context is rechecked when the turn is queued and again when it
+    launches, so a revocation in between fails the turn before anything is
+    sent; a context whose rows have no recorded source (received before
+    sources were recorded) is never resumed; managed search records its
+    source like an account read; and a reply written from rows that no
+    longer pass is not replayed as history to a fresh model session.
+    *Revised (2026-12-03, third review):* taint is per Run and conservative
+    (decision 18): a Run that continues a retained context inherits its
+    sources, so a reply that only restates earlier rows is attributed as
+    the reply that read them; history (a replayed transcript or the
+    conversation history tools) never gives back a reply drawing on a Team
+    Space, which leaves only through a read with its ledger record and
+    notice; a reply drawing on the Personal Space is given back only while
+    that Space passes, and then becomes a source of the receiving Run; a
+    Session that recorded its sources before Runs were recorded withholds
+    all its earlier replies. *Revised (2026-12-03, fourth review):* a
+    launch records its sources only once bound, in the bind's transaction,
+    and only what its model is actually given (a resumed session's retained
+    sources; nothing for a fresh session); every Session recorded before
+    launches were attributed this way withholds all its earlier replies,
+    with or without a per-Run record, until its first write marks a
+    boundary; and the person's lock orders every transaction over this
+    state. *Revised (2026-12-03, fifth review):* that boundary is a stored
+    fact about each Run, not a time: a Session with content from before
+    the current attribution version is marked legacy, and from then on
+    only replies of Runs whose launch was bound under the current version
+    are judged by their own record — a reply stamped by an application
+    clock ahead of the database's stays out. Empty containers that an
+    earlier reset left on a Session that never read anything are not
+    content: its history and WeChat continuation are kept. A launch
+    stopped in-process before its bind commits leaves neither a launch
+    nonce nor a source record; one stopped after the commit but before its
+    frame left gives the nonce back, so a cancellation never waits on a
+    Host for a launch that was not sent. *Revised (2026-12-03, sixth
+    review):* the stored fact is about each launch, not each Run — a
+    Supervisor retry keeps the Run's id, so text written by an earlier
+    attempt stays out even after the retry's clean launch is verified. An
+    Agent event names its launch; the personal Assistant's reply carries
+    its producing launch as an opaque digest (`output_ref`, never the
+    nonce). A record that names no launch stays out, and the earlier
+    per-Run list is ignored. The adapter gives back every launch whose
+    frame never left (including one abandoned while queued for a Host
+    slot), and a stop waits for an in-process launch still being prepared
+    before choosing what to stop on the Host. The person's card records a
+    self-recording read (a cross-person detail read, a Memory trace and
+    count) once per selector: at the launch's own successful read, or at
+    the card's first successful display after a refusal, claimed so
+    concurrent displays record once; refreshes record nothing and each
+    display reads live. This is the eligibility WeChat lookup previews already
+    use; household Spaces are not sources and their rows stay on the card.
+    No extra per-read approval is added. WeChat continuation of a Session
+    that received account rows stops, as after managed search.
+
+    *Amendment (2026-12-06): one same-person rule for the personal
+    Assistant.* Supersedes, for the personal Assistant's reads only, the
+    composer-disclosure and Space-type parts of decision 14 and of the
+    2026-12-03 amendment above. When the instructing person can read a
+    row through the product's real read path (the canonical viewer ACL the
+    browser route applies) and the row's source Space has its existing model
+    egress setting ("allow model read") on, the Assistant may give that row to
+    its model on request; when the person cannot read it, or that switch is
+    off, it is withheld. Both are judged live at each read, in the read's own
+    transaction. In particular: no Space is disclosed in the composer before
+    a turn and no turn is refused for what the composer showed (the
+    `model_sources` list is informational); a changed notification setting
+    withholds nothing; Household Spaces are sources like Team Spaces; and the
+    Personal Space's managed-run `retrieval_tool_mode` does not withhold the
+    Assistant's own search. Unchanged: the egress ledger record per Run and
+    non-Personal source Space with canonical pointers, the pointer-only member
+    notice when that Space's live notification setting is on, the B11 read log
+    for cross-person rows, and the retained-context recheck at queue and bind
+    (a revocation or a switch turned off retires a vendor session holding
+    that Space's rows, so earlier context cannot keep disclosing them). Other
+    Agents, Rooms, credentials and the ordinary user ACL are not changed. A
+    Source connection's own reader list is part of the person's ACL; its
+    separate model-facing settings (`allowed_agent_ids`, the egress class and
+    `allow_external_model_egress` consent) are still applied by the release
+    and are recorded as an open decision in the Assistant's read guide
+    ([agents](../modules/agents.md#account-personal-assistant)) rather than
+    folded into the ACL.
+
 ### Derivation
 
 16. **Taint propagates to defaults, not as a hard ceiling.** A derived output

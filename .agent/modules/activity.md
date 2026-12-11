@@ -13,7 +13,9 @@ report generation. `POST /api/v1/daily-capture-report/run` is the strict keyed
 `daily_capture.run` command; it returns a 202 intent (`job_id`, `run_id`,
 `user_id`, current `status`); completed intents also return their original
 business result. Active intent flags/snapshot changes refuse with 409. The typed settings page
-links to that Run; report history remains the existing authorized GET.
+links to that Run; report history remains the existing authorized GET. Schedule
+inputs are disabled while settings are saving and available again when the
+request settles.
 
 The request and scheduler reuse the same queued ProviderTask Run and one-attempt
 `daily_capture_report` Job. The frozen capture/settings versions and complete
@@ -34,8 +36,20 @@ spend; canonical Job cancellation/reclaim also ends its Run. Generic Job views
 withhold report payload, results, errors and event details. Real-PG evidence is
 in `dailyReportsDb.test.ts`; route inventory alone is not effect acceptance.
 
-Worker gates retain Source/current-authority locks before Job claim → Run,
-matching canonical Job cancellation; failure cleanup also takes Job before Run.
+Worker gates retain Source/current-authority locks before Run → Job claim,
+matching canonical Job cancellation; failure cleanup also takes Run before Job.
+A formal `run.stop` commits `cancelling` with its reconcile Job, then settles
+after commit. A worker gate in that window refuses; its failure cleanup still
+ends its own Job (refused before its own start marker, it records no
+`daily_report_retry_safe`; see the rules below), but neither it nor the queue's final failure writes the Run: the stop
+settles it `cancelled` (`cancellationOwnsRun`). If that reconcile Job
+exhausts after the daily Job ended, Run recovery ensures a new one for the
+never-started Run, which settles it `cancelled`; the report is not re-sent.
+A Run that already started its send is not given a new canceller: its Job ended
+with the send markers (no `daily_report_retry_safe`), and Run recovery's stale
+preparation settles the Run `cancelled` an hour after its start. The resend
+gate reads only those Job markers, so a fresh request for that day answers
+`daily_report_outcome_unknown` and the provider call is never repeated.
 See [Database and Transactions](../architecture/DATABASE_AND_TRANSACTIONS.md)
 for terminal-owner admission and nonwaiting reclaim boundaries.
 
@@ -45,7 +59,7 @@ Raw input boundary for raw inputs. Nothing bypasses this layer into active memor
 ## Owns
 - `ActivityRecord` model
 - `PgActivityRepository` (`repository.ts`), consolidation (`consolidationRepository.ts`, `consolidationJob.ts`), and notification pointer rows (`notificationPointers.ts`)
-- `/api/v1/activity` routes
+- `/api/v1/activity` routes; the list and one record are person reads shared with the personal Assistant (`personReads.ts`, `activity.list` / `activity.get`; see [agents](agents.md) for the model channel: a record held only through oversight reaches the model as an explicit minimum of fields, and a formal daily briefing carries its connection, counted post-processing Runs and Artifacts, each Artifact pinned through its own gate — `sources/postProcessing/briefingOrigins.ts`; a context gathered before the reduction is judged by its Session's Activity read receipts)
 - Activity → proposal pipeline
 
 ## Key Model
@@ -80,7 +94,10 @@ proposal generation becomes `proposals_generated`, and worker errors become
 - Activity-derived proposals inherit the source Activity's visibility because
   the proposed content is the Activity's own text.
 - `access_level=summary` withholds `content` and `metadata_json` from
-  non-owners on list/detail. Consolidation requires effective `full` and is
+  non-owners on list/detail. A Source annotation recovery notice's
+  `metadata_json` omits its writer's internal `attribution` record on
+  list, detail, review and archive (`publicActivityPayload`); the stored
+  payload keeps it for source resolution. Consolidation requires effective `full` and is
   the record owner's alone (`owner_user_id`, else `user_id`): a reader of a
   shared capture, a Space owner/admin included, is refused with 403 rather
   than turning someone else's record into their own Memory.
@@ -110,9 +127,13 @@ proposal generation becomes `proposals_generated`, and worker errors become
 
 Daily report retries distinguish effect stages. A failed/cancelled Job before
 any dispatch can create a fresh Run with current settings, inputs and flags.
-Once dispatch has started, only the owned failure transaction can mark
-`daily_report_retry_safe`, and only if neither send-admitted nor effect-started
-was recorded. Historical/unknown starts and admitted sends refuse new-key resend;
+Once dispatch has started, only the owned failure transaction of the claim
+that itself committed the start marker can mark `daily_report_retry_safe`, and
+only if neither send-admitted nor effect-started was recorded. A later claim of
+a Job that already carries a start marker (for example an operator requeue) is
+refused at its gate and leaves the marker unmarked. Historical/unknown starts,
+including a start whose commit outcome this claim cannot prove, and admitted
+sends refuse new-key resend;
 no status filter alone permits repeated provider I/O. Completed results remain
 subject to current Source authority. Active Jobs reuse their identity and expose
 queued/running state; the settings page describes completed/running reuse.

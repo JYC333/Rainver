@@ -26,6 +26,8 @@ afterEach(async () => {
 describe("collectWorkspaceStatus", () => {
   it("reports a checkout's branch, head and clean or dirty work tree", async () => {
     await git(["init", "-q", "-b", "main"], dir);
+    const [unborn] = await collectWorkspaceStatus({ loc: dir });
+    expect(unborn).toMatchObject({ branch: null, git_head: null, dirty: false, execution_ready: true });
     await git(["config", "user.email", "test@example.com"], dir);
     await git(["config", "user.name", "Test"], dir);
     await writeFile(join(dir, "a.txt"), "one\n");
@@ -35,6 +37,9 @@ describe("collectWorkspaceStatus", () => {
     const [clean] = await collectWorkspaceStatus({ loc: dir });
     expect(clean).toMatchObject({ location_id: "loc", branch: "main", dirty: false, execution_ready: true });
     expect(clean?.git_head).toMatch(/^[0-9a-f]{40}$/);
+    await git(["checkout", "--detach", "--quiet"], dir);
+    const [detached] = await collectWorkspaceStatus({ loc: dir });
+    expect(detached).toMatchObject({ branch: "HEAD", git_head: clean?.git_head, dirty: false });
 
     await writeFile(join(dir, "a.txt"), "two\n");
     const [dirty] = await collectWorkspaceStatus({ loc: dir });

@@ -1,5 +1,12 @@
 import {freezeReview,frozenReview} from '../src/modules/projectFolders/delegatedWorkspaceReview.js';
 import { readRunFilePreview } from "../src/modules/runs/filePreview.js";
+import { finalizeChatTurn } from "../src/modules/runs/chatTurnFinalizer.js";
+import { loadTurnOutputs } from "../src/modules/runs/turnOutputs.js";
+import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
+import { PgSessionRepository } from "../src/modules/sessions/repository.js";
+import { outputRef, producingOutputRef } from "../src/modules/hosts/runOutputDelivery.js";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { loadConfig } from "../src/config.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { HostRunDiffUploadSchema } from "@rainver/protocol";
@@ -231,6 +238,231 @@ describe("host upload authorization and artifact recording (ADR 0016 D7)", () =>
       .toMatchObject({ kind: "image", mime_type: "image/png", content_base64: png });
   });
 
+  it("keeps a declared output previewable and its replay idempotent after the declaration retypes it", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const now = new Date().toISOString();
+    const task = "99999999-9999-4999-8999-999999999999";
+    await db.pool.query(
+      `INSERT INTO tasks (id, space_id, project_id, project_folder_id, title, status, created_by_user_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'Report', 'in_progress', $5, $6, $6)`,
+      [task, SPACE, PROJECT, FOLDER_A, OWNER, now],
+    );
+    await db.pool.query(
+      `INSERT INTO run_artifact_declarations (id, space_id, run_id, task_id, path, artifact_type, role, created_at, updated_at)
+       VALUES (gen_random_uuid()::varchar, $1, $2, $3, 'report.md', 'report', 'output', $4, $4)`,
+      [SPACE, RUN_A, task, now],
+    );
+    const files = [{ name: "report.md", content: "# Report" }, { name: "preview.txt", content: "preview" }];
+    const first = accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files }));
+    const types = await db.pool.query<{ title: string; artifact_type: string }>(`SELECT title, artifact_type FROM artifacts WHERE run_id = $1 ORDER BY title`, [RUN_A]);
+    expect(types.rows).toEqual([{ title: "preview.txt", artifact_type: "remote_output" }, { title: "report.md", artifact_type: "report" }]);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const identity = { spaceId: SPACE, userId: OWNER };
+    // The retyped file is still this Run's output.
+    expect(await readRunFilePreview(db.pool, config, identity, RUN_A, "/__run_output__/report.md")).toEqual({ kind: "text", name: "report.md", content: "# Report" });
+    // A Host replay of the same delivery returns the same rows: no duplicate,
+    // no second Task link, declarations not applied again.
+    const replay = accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files }));
+    expect(replay.artifact_ids).toEqual(first.artifact_ids);
+    const counts = await db.pool.query<{ artifacts: string; links: string }>(
+      `SELECT (SELECT count(*)::text FROM artifacts WHERE run_id = $1) AS artifacts,
+              (SELECT count(*)::text FROM task_artifacts WHERE run_id = $1) AS links`,
+      [RUN_A],
+    );
+    expect(counts.rows[0]).toEqual({ artifacts: "2", links: "1" });
+    // The delivery record survives the Run's finalization.
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    await new PgRunRepository(db.pool).markRunTerminal({
+      run_id: RUN_A, space_id: SPACE, status: "succeeded", output_json: { summary: "done" }, completed_at: new Date().toISOString(),
+    });
+    const finalized = await db.pool.query<{ output_json: Record<string, unknown> }>(`SELECT output_json FROM runs WHERE id = $1`, [RUN_A]);
+    expect(finalized.rows[0]!.output_json).toMatchObject({
+      summary: "done",
+      output_delivery: { launch_id: LAUNCH_A, files: ["preview.txt", "report.md"], skipped: [] },
+    });
+  });
+
+  it("names the producing attempt's launch on a reply finalized after a retry bound a newer launch", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const runs = new PgRunRepository(db.pool);
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    const terminal = await runs.markRunTerminal({
+      run_id: RUN_A, space_id: SPACE, status: "failed", output_json: { reply: "attempt one" }, completed_at: new Date().toISOString(),
+    });
+    // The output records the attempt it came from, in the same write.
+    expect(terminal!.output_json).toMatchObject({ reply: "attempt one", producing_attempt: 1 });
+    // A retry binds a newer launch before the first attempt's reply is finalized.
+    await db.pool.query(
+      `INSERT INTO run_attempts (id, space_id, run_id, attempt_number, status, launch_id, started_at, created_at, updated_at)
+       VALUES (gen_random_uuid()::varchar, $1, $2, 2, 'running', $3, now(), now(), now())`,
+      [SPACE, RUN_A, LAUNCH_STALE],
+    );
+    expect(await producingOutputRef(db.pool, SPACE, RUN_A, terminal!.output_json, { strict: true })).toBe(outputRef(LAUNCH_A));
+    // An output written before the attempt was recorded: a reply judged by its launch names none; a link reply keeps the current launch.
+    expect(await producingOutputRef(db.pool, SPACE, RUN_A, { reply: "older" }, { strict: true })).toBeNull();
+    expect(await producingOutputRef(db.pool, SPACE, RUN_A, { reply: "older" })).toBe(outputRef(LAUNCH_STALE));
+  });
+
+  it("tells a pending output from a refused, missing or never-received one", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const preview = (name: string) => readRunFilePreview(db.pool, config, identity, RUN_A, `/__run_output__/${name}`);
+    // Ended with no upload of its outputs.
+    expect(await preview("a.txt")).toEqual({ kind: "output_unavailable", name: "a.txt", reason: "not_received" });
+    // Parked for a dependency: its attempt has not uploaded yet.
+    await db.pool.query(`UPDATE runs SET status = 'waiting_for_dependency' WHERE id = $1`, [RUN_A]);
+    await db.pool.query(`UPDATE run_attempts SET status = 'waiting_for_dependency' WHERE id = $1`, [ATTEMPT_A]);
+    expect(await preview("a.txt")).toEqual({ kind: "output_unavailable", name: "a.txt", reason: "pending" });
+    // The parked attempt's own upload is accepted (its process exits after the park).
+    const svg = Buffer.from("<svg/>").toString("base64");
+    accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "a.txt", content: "A" }, { name: "x.svg", content: svg, encoding: "base64" }] }));
+    expect(await preview("a.txt")).toMatchObject({ kind: "text", content: "A" });
+    expect(await preview("x.svg")).toEqual({ kind: "output_unavailable", name: "x.svg", reason: "rejected" });
+    expect(await preview("b.txt")).toEqual({ kind: "output_unavailable", name: "b.txt", reason: "not_delivered" });
+    // A resume relaunches under a new nonce: until it uploads, its names are pending.
+    await db.pool.query(`UPDATE run_attempts SET status = 'running', launch_id = $2 WHERE id = $1`, [ATTEMPT_A, LAUNCH_STALE]);
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    const previewOf = (name: string, launch: string) => readRunFilePreview(db.pool, config, identity, RUN_A, `/__run_output__/${name}`, outputRef(launch));
+    expect(await previewOf("b.txt", LAUNCH_STALE)).toEqual({ kind: "output_unavailable", name: "b.txt", reason: "pending" });
+    expect(await previewOf("a.txt", LAUNCH_A)).toMatchObject({ kind: "text", content: "A" });
+    // Without a reference, two launches are known: neither is guessed.
+    expect(await preview("a.txt")).toEqual({ kind: "output_unavailable", name: "a.txt", reason: "launch_unknown" });
+  });
+
+  it("reads a reply without a reference only when the Run had one known launch", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const preview = () => readRunFilePreview(db.pool, config, { spaceId: SPACE, userId: OWNER }, RUN_A, "/__run_output__/a.txt");
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    await db.pool.query(`UPDATE run_attempts SET status = 'running' WHERE id = $1`, [ATTEMPT_A]);
+    accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "a.txt", content: "A" }] }));
+    expect(await preview()).toMatchObject({ kind: "text", content: "A" });
+    // Rebound to a new nonce that has delivered nothing: the attempt row no longer
+    // names launch A, but its delivered file does, so two launches are known.
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE id = $1`, [ATTEMPT_A, LAUNCH_STALE]);
+    expect(await preview()).toEqual({ kind: "output_unavailable", name: "a.txt", reason: "launch_unknown" });
+  });
+
+  it("says a supervisor-held ended attempt's undelivered file is missing, not still to come", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const runs = new PgRunRepository(db.pool);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const ref = outputRef(LAUNCH_A);
+    await db.pool.query(`UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1`, [RUN_A]);
+    await db.pool.query(`UPDATE run_attempts SET status = 'failed', ended_at = now() WHERE id = $1`, [ATTEMPT_A]);
+    expect((await runs.holdRunForSupervisorReview({ space_id: SPACE, run_id: RUN_A, updated_at: new Date().toISOString(), reason_code: "supervisor_review", message: "Review" }))?.status).toBe("waiting_for_review");
+    expect(await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER, refs: [ref] }))
+      .toEqual([{ ref, state: "unavailable", files: [] }]);
+    expect(await readRunFilePreview(db.pool, config, { spaceId: SPACE, userId: OWNER }, RUN_A, "/__run_output__/a.txt", ref))
+      .toEqual({ kind: "output_unavailable", name: "a.txt", reason: "not_received" });
+    expect(await readRunFilePreview(db.pool, config, { spaceId: SPACE, userId: OWNER }, RUN_A, "/__run_output__/a.txt"))
+      .toEqual({ kind: "output_unavailable", name: "a.txt", reason: "not_received" });
+    // A live park of the same launch is still pending.
+    await db.pool.query(`UPDATE run_attempts SET ended_at = NULL, error_json = NULL WHERE id = $1`, [ATTEMPT_A]);
+    expect(await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER, refs: [ref] }))
+      .toEqual([{ ref, state: "pending", files: [] }]);
+  });
+
+  it("accepts uploads from a live parked current attempt and still refuses an ended one", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    for (const status of ["waiting_for_dependency", "waiting_for_review"]) {
+      await db.pool.query(`UPDATE run_attempts SET status = $2 WHERE id = $1`, [ATTEMPT_A, status]);
+      expect((await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+x", truncated: false })).ok).toBe(true);
+    }
+    for (const status of ["succeeded", "failed", "cancelled", "orphaned"]) {
+      await db.pool.query(`UPDATE run_attempts SET status = $2 WHERE id = $1`, [ATTEMPT_A, status]);
+      await expect(hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [] }))
+        .resolves.toEqual({ ok: false, reason: "attempt_ended" });
+    }
+  });
+
+  it("keeps a supervisor review of an ended attempt closed to that launch's nonce", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const runs = new PgRunRepository(db.pool);
+    // The attempt failed and ended; the supervisor then holds it for review.
+    await db.pool.query(`UPDATE runs SET status = 'failed', ended_at = now() WHERE id = $1`, [RUN_A]);
+    await db.pool.query(`UPDATE run_attempts SET status = 'failed', ended_at = now() WHERE id = $1`, [ATTEMPT_A]);
+    const held = await runs.holdRunForSupervisorReview({ space_id: SPACE, run_id: RUN_A, updated_at: new Date().toISOString(), reason_code: "supervisor_review", message: "Review" });
+    expect(held?.status).toBe("waiting_for_review");
+    const attempt = await db.pool.query<{ status: string; ended_at: string | null }>(`SELECT status, ended_at FROM run_attempts WHERE id = $1`, [ATTEMPT_A]);
+    expect(attempt.rows[0]).toMatchObject({ status: "waiting_for_review" });
+    expect(attempt.rows[0]!.ended_at).not.toBeNull();
+    await expect(hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "late.txt", content: "late" }] }))
+      .resolves.toEqual({ ok: false, reason: "attempt_ended" });
+    await expect(hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+late", truncated: false }))
+      .resolves.toEqual({ ok: false, reason: "attempt_ended" });
+    // A held row without `ended_at` (older data) is still recognised by its recorded outcome.
+    await db.pool.query(`UPDATE run_attempts SET ended_at = NULL WHERE id = $1`, [ATTEMPT_A]);
+    await expect(hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [] }))
+      .resolves.toEqual({ ok: false, reason: "attempt_ended" });
+    const rows = await db.pool.query<{ count: string }>(`SELECT count(*)::text AS count FROM artifacts WHERE run_id = $1`, [RUN_A]);
+    expect(rows.rows[0]!.count).toBe("0");
+  });
+
+  it("takes the runs row before the attempt row, so an upload and a finalization never deadlock", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    for (const kind of ["outputs", "diff"] as const) {
+      await db.pool.query(`UPDATE run_attempts SET status = 'running', ended_at = NULL WHERE id = $1`, [ATTEMPT_A]);
+      await db.pool.query(`UPDATE runs SET status = 'running', ended_at = NULL WHERE id = $1`, [RUN_A]);
+      // Finalization's order: the runs row, then the attempt row (PgRunRepository.markRunTerminal).
+      const finalizer = await db.pool.connect();
+      try {
+        await finalizer.query("BEGIN");
+        await finalizer.query(`SELECT id FROM runs WHERE id = $1 FOR UPDATE`, [RUN_A]);
+        const upload = kind === "outputs"
+          ? hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "r.txt", content: "r" }] })
+          : hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+r", truncated: false, git_after: { branch: "main", head: "h" } });
+        // Wait until the upload is queued behind the runs row lock.
+        for (let i = 0; i < 100; i += 1) {
+          const waiting = await db.pool.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR NO KEY UPDATE OF r%'`);
+          if (waiting.rows.length > 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        // Holding the attempt row here would deadlock against an upload that took it first.
+        await finalizer.query(`UPDATE run_attempts SET status = 'succeeded', ended_at = now() WHERE id = $1`, [ATTEMPT_A]);
+        await finalizer.query(`UPDATE runs SET status = 'succeeded', ended_at = now() WHERE id = $1`, [RUN_A]);
+        await finalizer.query("COMMIT");
+        // The upload ran after the attempt closed and is refused, not a deadlock error.
+        await expect(upload).resolves.toEqual({ ok: false, reason: "attempt_ended" });
+      } finally {
+        finalizer.release();
+      }
+    }
+  });
+
+  it("answers which files and how much of the diff it kept, on the first delivery and on a replay", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const svg = Buffer.from("<svg/>").toString("base64");
+    const files = [{ name: "b.txt", content: "b" }, { name: "a.txt", content: "a" }, { name: "x.svg", content: svg, encoding: "base64" as const }];
+    const sha = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a4ff0000000049454e44ae426082", "hex");
+    const first = accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [...files, { name: "p.png", content: png.toString("base64"), encoding: "base64" }] }));
+    expect(first).toMatchObject({ persisted: ["a.txt", "b.txt", "p.png"], skipped: ["x.svg"] });
+    // Digests of the stored bytes (base64 decoded), by exact source name.
+    expect(first.persisted_files).toEqual([{ name: "a.txt", sha256: sha("a") }, { name: "b.txt", sha256: sha("b") }, { name: "p.png", sha256: sha(png) }]);
+    // A replay with other bytes under the same names answers what the first delivery stored.
+    const replay = accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "a.txt", content: "a, changed" }] }));
+    expect(replay.persisted_files).toEqual(first.persisted_files);
+    expect(replay.persisted).toEqual(first.persisted);
+    const diff = accepted(await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+x \u00e9", truncated: false }));
+    expect(diff).toMatchObject({ diff_state: "stored", diff_sha256: sha(Buffer.from("+x \u00e9", "utf8")) });
+    expect(accepted(await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+x \u00e9", truncated: false }))).toEqual(diff);
+    // The same launch replayed with other text: still `stored`, but the digest is of the first text.
+    expect(accepted(await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, diff: "+other", truncated: false })).diff_sha256).toBe(diff.diff_sha256);
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE id = $1`, [ATTEMPT_A, LAUNCH_STALE]);
+    expect(accepted(await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_STALE, diff: "x".repeat(1_048_577), truncated: false })).diff_state).toBe("truncated");
+    expect(accepted(await hosts.recordDiffArtifact(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_STALE, diff: "+y", truncated: false })).diff_state).toBe("truncated");
+  });
+
   it("records one artifact per output file, skipping oversized files and capping the count", async (ctx) => {
     if (!db.available || !db.pool) return ctx.skip();
     const repo = new PgHostRepository(db.pool);
@@ -451,5 +683,172 @@ describe("host upload authorization and artifact recording (ADR 0016 D7)", () =>
       [RUN_A],
     );
     expect(rows.rows).toEqual([{ artifact_type: "remote_diff", count: "1" }, { artifact_type: "remote_output", count: "2" }]);
+  });
+  it("keeps one row and one Task link per source key when every delivered file was retyped, for replays and an older instance", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const now = new Date().toISOString();
+    const task = "99999999-9999-4999-8999-999999999999";
+    await db.pool.query(
+      `INSERT INTO tasks (id, space_id, project_id, project_folder_id, title, status, created_by_user_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'Report', 'in_progress', $5, $6, $6)`,
+      [task, SPACE, PROJECT, FOLDER_A, OWNER, now],
+    );
+    await db.pool.query(
+      `INSERT INTO run_artifact_declarations (id, space_id, run_id, task_id, path, artifact_type, role, created_at, updated_at)
+       VALUES (gen_random_uuid()::varchar, $1, $2, $3, 'report.md', 'report', 'output', $4, $4)`,
+      [SPACE, RUN_A, task, now],
+    );
+    // The only file is retyped: no `remote_output` row is left for this launch.
+    const files = [{ name: "report.md", content: "# Report" }];
+    const first = accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files }));
+    const replays = await Promise.all([1, 2, 3].map(() => hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files })));
+    for (const replay of replays) expect(accepted(replay)).toEqual(first);
+    // An instance that still finds outputs only by `remote_output` inserts again: the source key refuses it.
+    const olderInstance = db.pool.query(
+      `INSERT INTO artifacts (id, space_id, run_id, artifact_type, title, content, mime_type, exportable, export_formats_json,
+         preview, created_at, updated_at, metadata_json, visibility, owner_user_id, trust_level, project_id, project_folder_id)
+       VALUES (gen_random_uuid()::varchar, $1, $2, 'remote_output', 'report.md', '# Report', 'text/plain', true, '["text/plain"]'::jsonb,
+         false, now(), now(), $3::jsonb, 'space_shared', $4, 'unknown', $5, $6)`,
+      [SPACE, RUN_A, JSON.stringify({ source_filename: "report.md", launch_id: LAUNCH_A }), OWNER, PROJECT, FOLDER_A],
+    );
+    await expect(olderInstance).rejects.toMatchObject({ code: "23505" });
+    const counts = await db.pool.query<{ artifacts: string; links: string; type: string }>(
+      `SELECT (SELECT count(*)::text FROM artifacts WHERE run_id = $1) AS artifacts,
+              (SELECT count(*)::text FROM task_artifacts WHERE run_id = $1) AS links,
+              (SELECT string_agg(artifact_type, ',') FROM artifacts WHERE run_id = $1) AS type`,
+      [RUN_A],
+    );
+    expect(counts.rows[0]).toEqual({ artifacts: "1", links: "1", type: "report" });
+  });
+
+  it("moves an existing duplicate's source key aside without deleting it so the source index can be built", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const sql = readFileSync(new URL("../migrations/0024_research_assistant_and_workspace_workflows.sql", import.meta.url), "utf8")
+      .split("--> statement-breakpoint").map((statement) => statement.trim());
+    const dedupe = sql.find((statement) => statement.includes("replayed_source_filename"))!;
+    const index = await db.pool.query<{ definition: string }>(
+      "SELECT pg_get_indexdef('uq_artifacts_host_output_source'::regclass) AS definition",
+    );
+    await db.pool.query(`DROP INDEX uq_artifacts_host_output_source`);
+    try {
+      for (const [offset, type] of [[0, "report"], [1, "remote_output"]] as const) {
+        await db.pool.query(
+          `INSERT INTO artifacts (id, space_id, run_id, artifact_type, title, content, mime_type, exportable, export_formats_json,
+             preview, created_at, updated_at, metadata_json, visibility, owner_user_id, trust_level, project_id, project_folder_id)
+           VALUES ($7, $1, $2, $8, 'report.md', '# Report', 'text/plain', true, '["text/plain"]'::jsonb,
+             false, now() + make_interval(secs => $9), now(), $3::jsonb, 'space_shared', $4, 'unknown', $5, $6)`,
+          [SPACE, RUN_A, JSON.stringify({ source_filename: "report.md", launch_id: LAUNCH_A }), OWNER, PROJECT, FOLDER_A,
+            `aaaaaaaa-0000-4000-8000-00000000000${offset}`, type, offset],
+        );
+      }
+      await db.pool.query(dedupe);
+    } finally {
+      await db.pool.query(index.rows[0]!.definition);
+    }
+    const rows = await db.pool.query<{ id: string; source: string | null; replayed: string | null }>(
+      `SELECT id, metadata_json->>'source_filename' AS source, metadata_json->>'replayed_source_filename' AS replayed
+         FROM artifacts WHERE run_id = $1 ORDER BY id`, [RUN_A]);
+    expect(rows.rows).toEqual([
+      { id: "aaaaaaaa-0000-4000-8000-000000000000", source: "report.md", replayed: null },
+      { id: "aaaaaaaa-0000-4000-8000-000000000001", source: null, replayed: "report.md" },
+    ]);
+  });
+
+  it("opens a Run output only from the launch that wrote the link, and lists what each launch made openable", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const hosts = new PgHostRepository(db.pool);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const refA = outputRef(LAUNCH_A);
+    const refB = outputRef(LAUNCH_STALE);
+    await db.pool.query(`UPDATE runs SET status = 'waiting_for_dependency' WHERE id = $1`, [RUN_A]);
+    await db.pool.query(`UPDATE run_attempts SET status = 'waiting_for_dependency' WHERE id = $1`, [ATTEMPT_A]);
+    accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "preview.txt", content: "from A" }] }));
+    // Resumed under a new nonce: launch B has not uploaded its own preview.txt yet.
+    await db.pool.query(`UPDATE run_attempts SET status = 'running', launch_id = $2 WHERE id = $1`, [ATTEMPT_A, LAUNCH_STALE]);
+    await db.pool.query(`UPDATE runs SET status = 'running' WHERE id = $1`, [RUN_A]);
+    const preview = (ref: string | null) => readRunFilePreview(db.pool, config, identity, RUN_A, "/__run_output__/preview.txt", ref);
+    expect(await preview(refA)).toEqual({ kind: "text", name: "preview.txt", content: "from A" });
+    // Never A's file in place of B's.
+    expect(await preview(refB)).toEqual({ kind: "output_unavailable", name: "preview.txt", reason: "pending" });
+    const pending = await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER, refs: [refA, refB] });
+    expect(pending).toEqual([{ ref: refA, state: "delivered", files: ["preview.txt"] }, { ref: refB, state: "pending", files: [] }]);
+    accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_STALE, files: [{ name: "preview.txt", content: "from B" }] }));
+    expect(await preview(refB)).toEqual({ kind: "text", name: "preview.txt", content: "from B" });
+    expect(await preview(refA)).toEqual({ kind: "text", name: "preview.txt", content: "from A" });
+    const sessions = new PgSessionRepository(db.pool);
+    const session = await sessions.createSession(SPACE, OWNER, {});
+    const metadata = { chat_turn: {
+      schema_version: "chat_turn.v1", session_id: session.id, user_id: OWNER, user_message_id: "message-user",
+      agent_id: AGENT, agent_version_id: AGENT_VERSION, project_id: null,
+    } };
+    const reply = "See [the report](/__run_output__/preview.txt).";
+    await db.pool.query(`UPDATE runs SET status = 'succeeded', session_id = $2, model_override_json = $3,
+        output_json = output_json || jsonb_build_object('summary', $4::text) WHERE id = $1`, [RUN_A, session.id, metadata, reply]);
+    const runs = new PgRunRepository(db.pool, config);
+    const completion = await finalizeChatTurn(config, runs, (await runs.getRun(SPACE, RUN_A))!, {
+      sessions, continuity: { async finalizeChatTurn() { return {} as never; } },
+    });
+    expect(completion?.assistant_message).toMatchObject({ content: reply, output_ref: refB });
+    const stored = await db.pool.query<{ output_ref: string }>(
+      `SELECT metadata_json->>'output_ref' AS output_ref FROM messages WHERE id = $1`, [completion?.assistant_message?.id],
+    );
+    expect(stored.rows[0]?.output_ref).toBe(refB);
+    // A reply without a reference, from a Run with two launches: neither file is guessed.
+    expect(await preview(null)).toEqual({ kind: "output_unavailable", name: "preview.txt", reason: "launch_unknown" });
+    expect(await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER, refs: [refB] }))
+      .toEqual([{ ref: refB, state: "delivered", files: ["preview.txt"] }]);
+    // A reader who cannot open the artifact is offered nothing; an ended launch without delivery is unavailable.
+    await db.pool.query(`UPDATE artifacts SET visibility = 'private' WHERE run_id = $1`, [RUN_A]);
+    expect(await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: MEMBER, refs: [refB] }))
+      .toEqual([{ ref: refB, state: "delivered", files: [] }]);
+    const refC = outputRef("88888888-8888-4888-8888-dddddddddddd");
+    expect(await loadTurnOutputs(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER, refs: [refC] }))
+      .toEqual([{ ref: refC, state: "unavailable", files: [] }]);
+    await expect(preview("not-a-ref")).rejects.toMatchObject({ statusCode: 422 });
+  });
+
+  it("keeps a verification-failed chat turn working until its reply and output ref are saved, and an ordinary failure failed at once", async (ctx) => {
+    if (!db.available || !db.pool) return ctx.skip();
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const hosts = new PgHostRepository(db.pool);
+    accepted(await hosts.recordOutputArtifacts(HOST_A, OWNER, RUN_A, { launch_id: LAUNCH_A, files: [{ name: "report.txt", content: "kept" }] }));
+    const sessions = new PgSessionRepository(db.pool);
+    const session = await sessions.createSession(SPACE, OWNER, {});
+    const metadata = { chat_turn: {
+      schema_version: "chat_turn.v1", session_id: session.id, user_id: OWNER, user_message_id: "message-user",
+      agent_id: AGENT, agent_version_id: AGENT_VERSION, project_id: null,
+    } };
+    const reply = "See [the report](/__run_output__/report.txt).";
+    // Published `failed` first; the reply is written by finalization afterwards.
+    await db.pool.query(`UPDATE runs SET status = 'failed', session_id = $2, model_override_json = $3,
+        error_json = jsonb_build_object('error_code', 'verification_failed', 'error_text', 'tests failed'),
+        output_json = COALESCE(output_json, '{}'::jsonb) || jsonb_build_object('summary', $4::text) WHERE id = $1`,
+      [RUN_A, session.id, metadata, reply]);
+    const turn = () => loadRunTurn(db.pool, { spaceId: SPACE, runId: RUN_A, viewerUserId: OWNER }, () => false);
+    // A client told `failed` now would go and read a reply that is not there yet.
+    expect((await turn())?.state).toBe("working");
+    const runs = new PgRunRepository(db.pool, config);
+    const completion = await finalizeChatTurn(config, runs, (await runs.getRun(SPACE, RUN_A))!, {
+      sessions, continuity: { async finalizeChatTurn() { return {} as never; } },
+    });
+    const refA = outputRef(LAUNCH_A);
+    expect(completion).toMatchObject({ ok: false, error_code: "verification_failed", assistant_message: { output_ref: refA } });
+    const settled = await turn();
+    expect(settled?.state).toBe("failed");
+    expect(settled?.parts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "text", text: expect.stringContaining(reply) }),
+      expect.objectContaining({ type: "diagnostic", level: "error", error_code: "verification_failed" }),
+    ]));
+    // What send and reconnect read back once the turn says failed: the saved reply with its launch.
+    const saved = await db.pool.query<{ output_ref: string; status: string }>(
+      `SELECT metadata_json->>'output_ref' AS output_ref, metadata_json->>'status' AS status FROM messages WHERE run_id = $1 AND role = 'assistant'`, [RUN_A]);
+    expect(saved.rows).toEqual([{ output_ref: refA, status: "failed" }]);
+
+    // Any other failure saves no direct-chat reply: failed at once, no wait on finalization.
+    await db.pool.query(`DELETE FROM run_events WHERE run_id = $1 AND event_type = 'chat_completed'`, [RUN_A]);
+    await db.pool.query(`UPDATE runs SET error_json = jsonb_build_object('error_code', 'provider_unavailable', 'error_text', 'down') WHERE id = $1`, [RUN_A]);
+    expect((await turn())?.state).toBe("failed");
   });
 });

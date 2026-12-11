@@ -34,6 +34,12 @@ export const hostThreadEvents = pgTable("host_thread_events", {
 	// its latest attempt, so an earlier attempt's unfinished tool calls are
 	// not shown as still running.
 	attemptNumber: integer("attempt_number"),
+	// The launch nonce (`run_attempts.launch_id`) of that attempt when the
+	// event was written. A parked attempt resumes under a new nonce, so one
+	// turn can hold several launches' text; a `/__run_output__/` link in it
+	// names a file of the launch that wrote it. Null on rows written before
+	// this was recorded, and for an attempt not yet bound to a launch.
+	launchId: varchar("launch_id", { length: 36 }),
 	eventIndex: integer("event_index").notNull(),
 	eventType: varchar("event_type", { length: 32 }).notNull(),
 	// assistant_text: the coalesced text segment. assistant_thought: the same,
@@ -64,7 +70,7 @@ export const hostThreadEvents = pgTable("host_thread_events", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_host_thread_events_thread_id").using("btree", table.hostTaskThreadId.asc().nullsLast()),
-	index("ix_host_thread_events_run_id").using("btree", table.runId.asc().nullsLast()),
+	index("ix_host_thread_events_run_event_index").on(table.runId, table.eventIndex),
 	index("ix_host_thread_events_project_id").using("btree", table.projectId.asc().nullsLast()),
 	unique("uq_host_thread_events_thread_event_index").on(table.hostTaskThreadId, table.eventIndex),
 	foreignKey({

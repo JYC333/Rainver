@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { useAppTranslation } from '../../i18n'
+import { formatDate, formatNumber } from '../../i18n/format'
 import { ExternalLink, FileCheck2, Lightbulb, RefreshCw, ShieldCheck } from 'lucide-react'
 import type { ProjectResearchCheckpoint, ProjectResearchCheckpointReview } from '../../types/api'
 import { Badge } from '../../components/ui/badge'
@@ -77,20 +79,6 @@ function formatConfidence(value: number | null | undefined): string | null {
   return `${Math.round(value * 100)}% confidence`
 }
 
-function formatDate(value: string | null | undefined): string | null {
-  if (!value) return null
-  const timestamp = Date.parse(value)
-  return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleDateString() : null
-}
-
-function formatTokens(value: number | null | undefined): string {
-  return value === null || value === undefined ? 'Not reported' : value.toLocaleString()
-}
-
-function formatCost(value: number | null | undefined): string {
-  return value === null || value === undefined ? 'Not reported' : `$${value.toFixed(4)}`
-}
-
 function SummaryMetric({ label, value, tone = 'default' }: { label: string; value: number | string; tone?: 'default' | 'success' | 'warning' | 'muted' }) {
   return (
     <div className="rounded border border-border bg-background px-3 py-2">
@@ -101,23 +89,30 @@ function SummaryMetric({ label, value, tone = 'default' }: { label: string; valu
 }
 
 function ReviewImpactSummary({ review }: { review: ProjectResearchCheckpointReview }) {
+  const { t } = useAppTranslation()
   const usage = review.usage
+  const notReported = t('research_checkpoint.not_reported')
+  const inputTokens = usage?.input_tokens == null ? notReported : formatNumber(usage.input_tokens)
+  const outputTokens = usage?.output_tokens == null ? notReported : formatNumber(usage.output_tokens)
+  const cost = usage?.estimated_cost_usd == null ? notReported : formatNumber(usage.estimated_cost_usd, {
+    style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4,
+  })
   return (
     <div className="grid gap-3 md:grid-cols-2">
       <div className="rounded border border-border bg-muted/20 p-3">
-        <p className="text-xs font-semibold">Processing usage</p>
+        <p className="text-xs font-semibold">{t('research_checkpoint.usage')}</p>
         <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-muted-foreground">
-          <span>Agent runs: {usage?.completed_agent_run_count ?? 0} completed / {usage?.agent_run_count ?? 0} total</span>
-          <span>Input tokens: {formatTokens(usage?.input_tokens)}</span>
-          <span>Output tokens: {formatTokens(usage?.output_tokens)}</span>
-          <span>Estimated cost: {formatCost(usage?.estimated_cost_usd)}</span>
+          <span>{t('research_checkpoint.runs', { completed: formatNumber(usage?.completed_agent_run_count ?? 0), total: formatNumber(usage?.agent_run_count ?? 0) })}</span>
+          <span>{t('research_checkpoint.input_tokens', { value: inputTokens })}</span>
+          <span>{t('research_checkpoint.output_tokens', { value: outputTokens })}</span>
+          <span>{t('research_checkpoint.cost', { value: cost })}</span>
         </div>
         {usage?.model_names && usage.model_names.length > 0 && (
-          <p className="mt-2 text-xs text-muted-foreground">Model: {usage.model_names.join(', ')}</p>
+          <p className="mt-2 text-xs text-muted-foreground">{t('research_checkpoint.model', { value: usage.model_names.join(', ') })}</p>
         )}
       </div>
       <div className="rounded border border-border bg-muted/20 p-3">
-        <p className="text-xs font-semibold">After approval</p>
+        <p className="text-xs font-semibold">{t('research_checkpoint.after_approval')}</p>
         <p className="mt-1 text-xs text-muted-foreground">{review.next_step?.description ?? review.decision_help}</p>
       </div>
     </div>
@@ -125,6 +120,7 @@ function ReviewImpactSummary({ review }: { review: ProjectResearchCheckpointRevi
 }
 
 function ScreeningReview({ review, onRefresh, refreshing }: { review: ProjectResearchCheckpointReview; onRefresh?: () => void; refreshing?: boolean }) {
+  useAppTranslation()
   const [showAll, setShowAll] = useState(false)
   const [showDetails, setShowDetails] = useState(false)
   const visibleItems = showAll ? review.items : review.items.slice(0, 8)
@@ -198,7 +194,7 @@ function ScreeningReview({ review, onRefresh, refreshing }: { review: ProjectRes
           {showDetails && <div className="space-y-2">
             <div className="text-right text-xs text-muted-foreground">Showing {visibleItems.length} of {review.item_count}</div>
             {visibleItems.map(item => {
-              const date = formatDate(item.occurred_at)
+              const date = formatDate(item.occurred_at, { fallback: '' })
               return (
                 <div key={item.source_item_id ?? `${item.title}-${item.external_id ?? ''}`} className="rounded border border-border bg-background p-3">
                   <div className="flex items-start justify-between gap-3">

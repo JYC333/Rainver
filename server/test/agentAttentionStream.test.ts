@@ -2,7 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { Writable } from 'node:stream';
 import type { ServerResponse } from 'node:http';
 import { writeAttentionFrame, attentionFrame, pumpAttention, ATTENTION_POLL_MS } from '../src/modules/streaming/agentAttentionStream.js';
-import type { AttentionSnapshot } from '../src/modules/agentAttention/snapshot.js';
+import { framePage, type AttentionSnapshot } from '../src/modules/agentAttention/snapshot.js';
+import { AgentAttentionRunSchema } from '@rainver/protocol';
 const snapshot = (version = 'v1', keys: string[] = []): AttentionSnapshot => ({ version, unread_count: keys.length,
   page: { items: [], next_cursor: null, counts: { needs_you: 0, recently_finished: 0, working: 1, waiting: 0, idle: 0 }, as_of: '2026-10-21T00:00:00Z' },
   signals: new Map(keys.map(key => [key, { notice: { key, work_key: 'work', kind: 'finished' }, mine: true }])) });
@@ -63,7 +64,26 @@ describe('Agent Attention stream', () => {
     const frame = attentionFrame(after,2,before);
     expect(frame.type).toBe('attention.invalidation'); expect(frame.page).toBeNull(); expect(frame.counts?.working).toBe(99);
     after.page.next_cursor = 'changed-window';
-    expect(attentionFrame(after,2,before).page).toBe(after.page);
+    expect(attentionFrame(after,2,before).page).toEqual(after.page);
+  });
+  it('omits Run status versions from frames, which clients released before them validate strictly', () => {
+    const run = { run_id: 'run-a', agent_id: 'agent', agent_name: null, runtime_key: null, started_at: null, status: 'running', status_version: 3,
+      turn_state: 'working', blocked_on: null, trigger_origin: 'manual', parent_run_id: null, root_run_id: null, cause_run_id: null, run_group_id: null,
+      delegation_id: null, session_id: null, room_id: null, task_role: null, task_run_role: null, run_role: 'execution', plan_id: null, plan_node_id: null,
+      workflow_execution_id: null, contract_source: null, automation_id: null, autonomy_tick_id: null, autonomy_candidate_id: null, owner_user_id: null,
+      instructed_by_user_id: null, ended_at: null, retry_of_run_id: null, retry_superseded: false } as const;
+    const current = snapshot('v1');
+    current.page.items = [{ work_key: 'work', runs: [run], read_states: [{ conversation_session_id: 'session' }] } as never];
+    const framed = attentionFrame(current, 1).page!.items[0]!.runs[0]!;
+    const released = AgentAttentionRunSchema.omit({ status_version: true }).strict();
+    expect(() => released.parse(run)).toThrow();
+    expect(released.parse(framed)).not.toHaveProperty('status_version');
+    // The snapshot itself (and so plain HTTP reads) keeps it.
+    expect(current.page.items[0]!.runs[0]!.status_version).toBe(3);
+    expect(framePage(current.page)).toEqual(attentionFrame(current, 1).page);
+    expect(framePage(current.page).items[0]!.read_states[0]).not.toHaveProperty('conversation_session_id');
+    expect(attentionFrame(current, 1, undefined, true).page!.items[0]!.read_states[0])
+      .toHaveProperty('conversation_session_id', 'session');
   });
 
 });

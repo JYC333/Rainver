@@ -18,8 +18,8 @@ export const SourceMaterialStartInputSchema=z.object({...itemTarget,investigatio
 export const SourceMaterialStartReceiptSchema=z.object({id,space_id:id,status:z.enum(['queued','needs_consent']),processing_id:id.optional(),run_id:id.optional(),source_id:id.optional(),source_name:z.string().max(2000).optional(),can_request_consent:z.boolean().optional()}).strict();
 export const SourceMaterialCancelInputSchema=z.object(itemTarget).strict();
 export const SourceMaterialCancelReceiptSchema=z.object({id,space_id:id,status:state,processing_id:id.optional(),run_id:id.optional(),cancel_requested:z.boolean().optional()}).strict();
-export const SourceMaterialStorageInputSchema=z.object(itemTarget).strict();
-export const SourceMaterialStorageReceiptSchema=z.object({id,space_id:id,allowed:z.literal(true).optional(),proposal_id:id.optional(),source_name:z.string().max(2000).optional()}).strict();
+export const SourceMaterialStorageInputSchema=z.object({...itemTarget,expected_source_id:id}).strict();
+export const SourceMaterialStorageReceiptSchema=z.object({id,space_id:id,source_id:id,allowed:z.literal(true).optional(),proposal_id:id.optional(),source_name:z.string().max(2000).optional()}).strict();
 export const SourceMaterialSyntaxInputSchema=z.object({...itemTarget,syntax:z.literal('markdown'),artifact_id:id,source_snapshot_id:id.nullable()}).strict();
 export const SourceMaterialSyntaxReceiptSchema=z.object({id,space_id:id,artifact_id:id}).strict();
 

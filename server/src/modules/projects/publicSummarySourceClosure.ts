@@ -1,5 +1,6 @@
 import type { Queryable } from "../routeUtils/common.js";
 import { HttpError } from "../routeUtils/common.js";
+import { lockActivePerson } from "../access/activePerson.js";
 import { lockActiveProjectForMutation } from "./access.js";
 import type { ContentAccessLevel } from "../access/contentAccessTypes.js";
 import {
@@ -9,6 +10,9 @@ import {
   researchClosureProjects,
   type ResearchArtifactClosure,
 } from "../projectResearch/researchArtifactClosure.js";
+import { lockSourceLineageRows } from "../retrieval/sourcePolicy.js";
+import { summaryVersionTable } from "../retrieval/objectSourceConnections.js";
+import type { PublicSummaryDraftLineage } from "./publicSummaryDraftLineage.js";
 import { sourceKey, type PublicSummarySourceRef } from "./publicSummaryPrompt.js";
 
 /**
@@ -59,9 +63,10 @@ async function discoverClosureProjects(
   spaceId: string,
   projectId: string,
   refs: readonly PublicSummarySourceRef[],
+  lineage?: PublicSummaryDraftLineage,
 ): Promise<string[]> {
-  const projects = new Set<string>([projectId]);
-  const artifacts = refIds(refs, "artifact");
+  const projects = new Set<string>([projectId, ...lineage?.projects ?? []]);
+  const artifacts = sortedIds([...refIds(refs, "artifact"), ...lineage?.artifacts ?? []]);
   const research = artifacts.length ? await discoverResearchArtifactClosure(db, spaceId, artifacts) : null;
   if (research) for (const id of researchClosureProjects(research)) projects.add(id);
   const folders = new Set<string>(research ? closureFolderIds(research) : []);
@@ -110,8 +115,9 @@ export async function lockPublicSummaryProjects(
   spaceId: string,
   projectId: string,
   refs: readonly PublicSummarySourceRef[],
+  lineage?: PublicSummaryDraftLineage,
 ): Promise<ReadonlySet<string>> {
-  const projects = await discoverClosureProjects(db, spaceId, projectId, refs);
+  const projects = await discoverClosureProjects(db, spaceId, projectId, refs, lineage);
   for (const id of projects) {
     if (id === projectId) await lockActiveProjectForMutation(db, spaceId, projectId);
     else await db.query(`SELECT id FROM projects WHERE space_id=$1 AND id=$2 FOR SHARE`, [spaceId, id]);
@@ -132,8 +138,8 @@ export async function lockPublicSummaryProjects(
  * `lockPublicSummaryProjects` in id order. Order follows the existing global
  * order: Projects → their audience (the viewer's memberships) → research Operations
  * → Source connections → channels → the viewer's subscriptions → windows →
- * Source items (Notebook admission's order) → research Threads → their
- * Project shares → content roots → content grants → Folder scope (the
+ * Source items (Notebook admission's order) → lineage snapshots and evidence → research Threads → their
+ * Project shares → content roots and lineage rows → content grants → Folder scope (the
  * sources', the Threads', the requesting Runs') → Run → the research Runs'
  * grants → session/group → Room → Room member. Every row comes before its grants, as
  * the policy writer takes them. Locks are taken before the re-check reads,
@@ -153,21 +159,21 @@ export async function lockPublicSummarySourceClosure(
   userId: string,
   refs: readonly PublicSummarySourceRef[],
   admittedProjects: ReadonlySet<string>,
+  lineage?: PublicSummaryDraftLineage,
 ): Promise<void> {
   const ids = (type: string) => refIds(refs, type);
   const admitted = (projects: Iterable<string>) => {
     for (const id of projects) if (!admittedProjects.has(id)) throw new HttpError(409, GREW);
   };
   if (!admittedProjects.has(projectId)) throw new HttpError(409, GREW);
-  await db.query(`SELECT id FROM spaces WHERE id=$1 FOR SHARE`, [spaceId]);
   await lockViewerInProjects(db, spaceId, sortedIds(admittedProjects), userId);
-  await db.query(`SELECT id FROM space_memberships WHERE space_id=$1 AND user_id=$2 ORDER BY id FOR SHARE`, [spaceId, userId]);
+  await lockActivePerson(db, spaceId, userId, { lockSpace: true });
   // A research-call output Artifact is readable only while its producing
   // Operations' Thread, requesting Run and every Source they read are fully
   // readable (`researchArtifactReadableSql`, inside the Artifact read gate).
   // Discover that closure unlocked, lock it with the rest, and discover it
   // again at the end: a different answer means it moved while we waited.
-  const artifacts = ids("artifact");
+  const artifacts = sortedIds([...ids("artifact"), ...lineage?.artifacts ?? []]);
   const research = artifacts.length ? await discoverResearchArtifactClosure(db, spaceId, artifacts) : null;
   if (research) admitted(researchClosureProjects(research));
   if (research) {
@@ -178,11 +184,20 @@ export async function lockPublicSummarySourceClosure(
       [spaceId, projectId, research.operations.map(operation => operation.id)],
     );
   }
-  if (research?.operations.length) {
-    await lockSourceReadClosure(db, spaceId, userId, research.connections.map(c => c.id), research.items.map(i => i.id));
-    const threadIds = research.threads.map(t => t.id);
-    await db.query(`SELECT id FROM space_objects WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE`,
-      [spaceId, threadIds]);
+  if (research?.operations.length || lineage?.connections.length || lineage?.sourceRows) {
+    await lockSourceReadClosure(db, spaceId, userId,
+      [...lineage?.connections ?? [], ...research?.connections.map(c => c.id) ?? []],
+      [...lineage?.sourceRows?.items ?? [], ...research?.items.map(i => i.id) ?? []]);
+    if (lineage?.sourceRows) await lockSourceLineageRows(db, spaceId, { ...lineage.sourceRows, items: [] });
+  }
+  const lineageObjects = sortedIds((lineage?.refs ?? []).filter(ref => ref.resource_type === "space_object").map(ref => ref.id));
+  const threadIds = research?.threads.map(thread => thread.id) ?? [];
+  const objects = sortedIds([...threadIds, ...lineageObjects]);
+  if (objects.length) {
+    await db.query("SELECT id FROM space_objects WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE",
+      [spaceId, objects]);
+  }
+  if (threadIds.length) {
     // A Thread's Project shares widen its scope half (`projectShareReadAccessSql`):
     // the object row first, then its shares, as the share revoker takes them.
     await db.query(`SELECT id FROM space_object_project_shares
@@ -191,18 +206,33 @@ export async function lockPublicSummarySourceClosure(
   }
   const folders = new Set<string>(), runs = new Set<string>(), grantKeys: Array<[string, string[]]> = [];
   for (const spec of TABLES) {
-    const wanted = ids(spec.type);
+    const lineageType = spec.type === "activity" ? "activity_record" : spec.type;
+    const wanted = sortedIds([...ids(spec.type), ...(lineage?.refs ?? [])
+      .filter(ref => ref.resource_type === lineageType).map(ref => ref.id)]);
     if (!wanted.length) continue;
     const rows = (await db.query<{ id: string; folder_id: string | null; run_id: string | null }>(
       `SELECT id, ${spec.folder ?? "NULL::varchar"} AS folder_id, ${spec.run ?? "NULL::varchar"} AS run_id
          FROM ${spec.table} WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE`,
       [spaceId, wanted],
     )).rows;
+    const roots = new Set(ids(spec.type));
     for (const row of rows) {
+      if (!roots.has(row.id)) continue;
       if (row.folder_id) folders.add(row.folder_id);
       if (row.run_id) runs.add(row.run_id);
     }
     grantKeys.push([spec.type, wanted]);
+  }
+  if (lineage) {
+    if (lineageObjects.length) await db.query(
+      "SELECT object_id FROM sources WHERE space_id=$1 AND object_id=ANY($2::varchar[]) ORDER BY object_id FOR SHARE",
+      [spaceId, lineageObjects]);
+    for (const storage of ["publication", "draft"] as const) {
+      const projects = sortedIds(lineage.versions.filter(version => version.storage === storage).map(version => version.projectId));
+      if (projects.length) await db.query(
+        `SELECT project_id FROM ${summaryVersionTable(storage)} WHERE space_id=$1 AND project_id=ANY($2::varchar[]) ORDER BY project_id FOR SHARE`,
+        [spaceId, projects]);
+    }
   }
   const researchRuns = research ? [...new Set(research.operations.flatMap(o => (o.run_id ? [o.run_id] : [])))].sort() : [];
   if (research?.operations.length) {

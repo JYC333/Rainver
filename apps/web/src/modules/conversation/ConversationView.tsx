@@ -1,8 +1,8 @@
-import { ComposerSuggestions } from './ComposerSuggestions'
+import { ConversationTextEditor } from './ConversationTextEditor'
+import { useVoiceContinuation, VoiceDestinationContext, type VoiceDestination } from './VoiceContinuation'
 import { ConversationFilePreview } from "./ConversationFilePreview"
-import { hasSkillReference, skillReferenceRanges, skillReferenceText, SkillMenuEmptyHint, useAvailableSkills, type SkillReferenceRange } from './conversationSkills'
-import { useAppTranslation } from '../../i18n'
-import { forwardRef, useEffect, useLayoutEffect, useState, useRef, type ReactNode } from 'react'
+import { MarkdownOutputScope } from '../../components/ai-elements/markdownFileContext'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import type { RunTurn,RoomMessage } from '../../types/api'
 import {WorkspaceIntegrationNotice,isWorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
@@ -10,14 +10,13 @@ import {
   Conversation, ConversationContent, ConversationScrollButton,
 } from '../../components/ai-elements/conversation'
 import { Message, MessageContent, MessageResponse } from '../../components/ai-elements/message'
-import { Textarea } from '../../components/ui/textarea'
 import { EmptyState } from '../../components/ui/empty-state'
 import { ConversationTurn } from './ConversationTurn'
 import { ConversationComposer } from './ConversationComposer'
 import { ConversationUserText } from './ConversationDraftEditor'
 import { KnowledgeRetrievalToggle } from './KnowledgeRetrievalToggle'
-import type { ConversationInputPart, ConversationInputSkillPart, RuntimePromptCapabilities } from '@rainver/protocol'
-import { ConversationInputPartsView, useConversationInputSendGuard, type ConversationInputFileSource } from './ConversationInputComposer'
+import type { ConversationInputPart, RuntimePromptCapabilities } from '@rainver/protocol'
+import { ConversationInputPartsView, type ConversationInputFileSource } from './ConversationInputComposer'
 
 /**
  * What a surface hands this view for one entry in the transcript.
@@ -33,6 +32,7 @@ interface ConversationEntry {
   content: string
   systemMessage?:RoomMessage
   runId?: string
+  outputRef?: string
   /** The live or replayed turn, when this surface has it. */
   turn?: RunTurn | null
   error?: boolean
@@ -54,6 +54,7 @@ interface ConversationEntry {
 export function ConversationView({
   entries,
   sending,
+  awaitingReceipt = sending,
   loadingHistory,
   input,
   onInputChange,
@@ -61,6 +62,7 @@ export function ConversationView({
   onPastedTextChange,
   onSend,
   onVoiceSend,
+  voiceDestination,
   placeholder,
   emptyTitle,
   emptyDescription,
@@ -83,6 +85,7 @@ export function ConversationView({
 }: {
   entries: ConversationEntry[]
   sending: boolean
+  awaitingReceipt?: boolean
   loadingHistory: boolean
   input: string
   pastedText?: string
@@ -90,6 +93,7 @@ export function ConversationView({
   onInputChange: (value: string) => void
   onSend: () => void
   onVoiceSend?: (text: string) => void
+  voiceDestination?: VoiceDestination
   placeholder: string
   emptyTitle: string
   emptyDescription: string
@@ -111,7 +115,22 @@ export function ConversationView({
   inputResetToken?: number
   inputCapabilities?: RuntimePromptCapabilities | null
 }) {
+  const continuation = useVoiceContinuation()
+  const appendVoice = useRef<(text: string) => boolean>(() => false)
+  appendVoice.current = text => {
+    const combined = [input, text].filter(Boolean).join('\n\n')
+    if (voiceDestination?.isDraftTextAllowed?.(combined) === false) return false
+    onInputChange(combined)
+    return true
+  }
+  const draftKey = voiceDestination?.draftKey
+  useLayoutEffect(() => {
+    if (draftKey && !composerDisabled) {
+      return continuation?.registerDraftEditor(draftKey, text => appendVoice.current(text))
+    }
+  }, [continuation, draftKey, composerDisabled])
   return (
+    <VoiceDestinationContext.Provider value={voiceDestination ?? null}>
     <div data-conversation-shortcut-scope className="flex h-full min-h-0 flex-col">
       {/*
         `Conversation` sticks to the bottom while new messages arrive and lets
@@ -120,7 +139,7 @@ export function ConversationView({
       */}
       <Conversation className="flex-1 rounded-lg border border-border bg-card">
         <ConversationContent className="p-4">
-        {loadingHistory ? (
+        {loadingHistory && entries.length === 0 ? (
           <div className="flex h-full min-h-[220px] items-center justify-center text-sm text-muted-foreground">
             <Loader2 className="mr-2 size-4 animate-spin" /> Loading conversation…
           </div>
@@ -157,164 +176,49 @@ export function ConversationView({
         <ConversationScrollButton />
       </Conversation>
 
-      <form className="mt-3" onSubmit={event => { event.preventDefault(); onSend() }}>
-        <ConversationComposer inputAttachmentsEnabled={inputAttachmentsEnabled} pastedText={pastedText} onPastedTextChange={onPastedTextChange}
-          editor={<ConversationTextEditor
-            input={input}
-            inputParts={inputParts} onInputPartsChange={onInputPartsChange}
-            sessionId={sessionId} projectId={projectId} agentId={skillAgentId}
-            onInputChange={onInputChange}
-            onSend={onSend}
-            placeholder={placeholder}
-            disabled={composerDisabled}
-          />}
-          controls={sessionId !== undefined ? (
-            <>
-              <KnowledgeRetrievalToggle scopeId={sessionId} disabled={sending} />
-              {composerControls}
-            </>
-          ) : composerControls}
-          note={composerNote}
-          sending={sending}
-          inputDisabled={inputDisabled}
-          voiceSendDisabled={composerDisabled || sending || loadingHistory}
-          sendDisabled={composerDisabled || sending || loadingHistory || (!input.trim() && !pastedText?.trim() && inputParts.length === 0)}
+      <ConversationComposer submitForm inputAttachmentsEnabled={inputAttachmentsEnabled} pastedText={pastedText} onPastedTextChange={onPastedTextChange}
+        editor={<ConversationTextEditor
+          input={input}
+          inputParts={inputParts} onInputPartsChange={onInputPartsChange}
+          sessionId={sessionId} projectId={projectId} agentId={skillAgentId}
+          onInputChange={onInputChange}
           onSend={onSend}
-          inputParts={inputParts}
-          onInputPartsChange={onInputPartsChange}
-          projectId={projectId}
-          projectFolderId={projectFolderId}
-          fileSources={inputFileSources}
-          sessionId={sessionId}
-          inputResetToken={inputResetToken}
-          onVoiceSend={onVoiceSend}
-          onTranscript={composerDisabled ? undefined : text => onInputChange(input ? input + '\n\n' + text : text)}
-          inputCapabilities={inputCapabilities}
-        />
-      </form>
+          placeholder={placeholder}
+          disabled={composerDisabled}
+        />}
+        controls={sessionId !== undefined ? (
+          <>
+            <KnowledgeRetrievalToggle scopeId={sessionId} disabled={sending} />
+            {composerControls}
+          </>
+        ) : composerControls}
+        note={composerNote}
+        sending={awaitingReceipt}
+        inputDisabled={inputDisabled}
+        voiceDestination={draftKey}
+        voiceSendDisabled={composerDisabled || sending || loadingHistory}
+        sendDisabled={composerDisabled || sending || loadingHistory || (!input.trim() && !pastedText?.trim() && inputParts.length === 0)}
+        onSend={onSend}
+        inputParts={inputParts}
+        onInputPartsChange={onInputPartsChange}
+        projectId={projectId}
+        projectFolderId={projectFolderId}
+        fileSources={inputFileSources}
+        sessionId={sessionId}
+        inputResetToken={inputResetToken}
+        onVoiceSend={onVoiceSend}
+        onTranscript={composerDisabled ? undefined : text => onInputChange(input ? input + '\n\n' + text : text)}
+        inputCapabilities={inputCapabilities}
+      />
     </div>
+    </VoiceDestinationContext.Provider>
   )
 }
-
-function ConversationTextEditor({ input, onInputChange, onSend, placeholder, disabled, inputParts, onInputPartsChange, sessionId, projectId, agentId }: {
-  input: string; onInputChange: (value: string) => void; onSend: () => void; placeholder: string; disabled: boolean
-  inputParts: ConversationInputPart[]; onInputPartsChange?: (parts: ConversationInputPart[]) => void
-  sessionId?: string | null; projectId?: string | null; agentId?: string | null
-}) {
-  const { t } = useAppTranslation()
-  const canSend = useConversationInputSendGuard()
-  const textarea = useRef<HTMLTextAreaElement>(null)
-  const suggestionAnchor = useRef<HTMLDivElement>(null)
-  const pendingCaret = useRef<number | null>(null)
-  const backdrop = useRef<HTMLDivElement>(null)
-  const [range, setRange] = useState<{ from: number; to: number; query: string } | null>(null)
-  const [index, setIndex] = useState(0)
-  const { skills, loading, loaded, error } = useAvailableSkills({ sessionId, projectId, agentId, enabled: !!range && !!onInputPartsChange })
-  const suggestions = skills.filter(skill => skill.display_name.toLowerCase().includes(range?.query.toLowerCase() ?? '')
-    && !inputParts.some(part => part.kind === 'skill' && part.skill_package_id === skill.skill_package_id)).slice(0, 12)
-  // Older drafts stored selections separately from their text. Keep them visible
-  // when restored, while newly selected references are inserted at the caret.
-  useEffect(() => {
-    const missing = inputParts.filter((part): part is ConversationInputSkillPart => part.kind === 'skill' && !hasSkillReference(input, part))
-    if (missing.length) onInputChange([input, ...missing.map(skillReferenceText)].filter(Boolean).join(' '))
-  }, [input, inputParts, onInputChange])
-  useLayoutEffect(() => {
-    if (pendingCaret.current === null) return
-    textarea.current?.focus()
-    textarea.current?.setSelectionRange(pendingCaret.current, pendingCaret.current)
-    pendingCaret.current = null
-  }, [input])
-  function updateRange(value: string, caret: number) {
-    const match = /(?:^|\s)[/@]([^\s/@]*)$/.exec(value.slice(0, caret))
-    setRange(match && onInputPartsChange ? { from: caret - match[1]!.length - 1, to: caret, query: match[1]! } : null)
-    setIndex(0)
-  }
-  const selectedSkills = inputParts.filter((part): part is ConversationInputSkillPart => part.kind === 'skill')
-  const references = skillReferenceRanges(input, selectedSkills)
-  function changeText(text: string, caret: number) {
-    const nextParts = inputParts.filter(part => part.kind !== 'skill' || hasSkillReference(text, part))
-    if (nextParts.length !== inputParts.length) onInputPartsChange?.(nextParts)
-    onInputChange(text)
-    updateRange(text, caret)
-  }
-  // A reference is one token, like an @mention: Backspace or Delete next to it
-  // removes the whole reference and its selection instead of breaking it.
-  function deleteReference(key: string, target: HTMLTextAreaElement): boolean {
-    if (target.selectionStart !== target.selectionEnd) return false
-    const caret = target.selectionStart
-    const hit = references.find(reference => key === 'Backspace' ? caret > reference.from && caret <= reference.to : caret >= reference.from && caret < reference.to)
-    if (!hit) return false
-    pendingCaret.current = hit.from
-    changeText(input.slice(0, hit.from) + input.slice(hit.to), hit.from)
-    return true
-  }
-  function choose(selected: number) {
-    const skill = suggestions[selected]
-    if (!skill || !range || disabled || !onInputPartsChange || inputParts.filter(part => part.kind === 'skill').length >= 4) return
-    onInputPartsChange([...inputParts, skill])
-    const reference = skillReferenceText(skill) + (/^\s/u.test(input.slice(range.to)) ? '' : ' ')
-    pendingCaret.current = range.from + reference.length
-    onInputChange(input.slice(0, range.from) + reference + input.slice(range.to))
-    setRange(null)
-    textarea.current?.focus()
-  }
-  return <div ref={suggestionAnchor} className="relative">
-    {range && onInputPartsChange && <ComposerSuggestions anchorRef={suggestionAnchor} onDismiss={() => setRange(null)}>
-      <div className="min-h-0 max-h-64 overflow-auto p-1" role="listbox" aria-label={t('skill_packages.invoke')}>
-      {suggestions.map((skill, itemIndex) => <button key={skill.skill_package_id} type="button" role="option" aria-selected={itemIndex === index}
-        onMouseDown={event => event.preventDefault()} onClick={() => choose(itemIndex)} className={`block w-full rounded p-2 text-left text-sm ${itemIndex === index ? 'bg-accent' : ''}`}>
-        /{skill.display_name} <span className="text-xs text-muted-foreground">{skill.package_hash.slice(0, 8)}</span>
-      </button>)}
-      {(!suggestions.length || error || inputParts.filter(part => part.kind === 'skill').length >= 4) && <p className="p-2 text-xs">{error || (loading ? t('management_ui.skills.loading_detail') : inputParts.filter(part => part.kind === 'skill').length >= 4 ? t('skill_packages.limit') : loaded && !skills.length ? <SkillMenuEmptyHint /> : t('skill_packages.no_matches'))}</p>}
-    </div></ComposerSuggestions>}
-    {references.length > 0 && <SkillReferenceBackdrop ref={backdrop} text={input} references={references} />}
-    <Textarea ref={textarea} value={input}
-      onChange={event => changeText(event.target.value, event.target.selectionStart)}
-      onScroll={event => { if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop }}
-      onClick={event => updateRange(event.currentTarget.value, event.currentTarget.selectionStart)}
-      onKeyDown={event => {
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return
-        if ((event.key === 'Backspace' || event.key === 'Delete') && !disabled && deleteReference(event.key, event.currentTarget)) { event.preventDefault(); return }
-        if (range) {
-          if (event.key === 'Escape') { event.preventDefault(); setRange(null); return }
-          if (suggestions.length && !event.shiftKey && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(event.key)) {
-            event.preventDefault()
-            if (event.key === 'Enter' || event.key === 'Tab') choose(Math.min(index, suggestions.length - 1))
-            else setIndex(value => (value + (event.key === 'ArrowDown' ? 1 : -1) + suggestions.length) % suggestions.length)
-            return
-          }
-        }
-        if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (canSend()) onSend() }
-      }} placeholder={placeholder} disabled={disabled} rows={2}
-      className="relative min-h-[84px] max-h-[min(30dvh,10rem)] resize-none border-0 bg-transparent shadow-none [scrollbar-gutter:stable] focus-visible:ring-0" />
-  </div>
-}
-
-/**
- * Highlights Skill references behind a plain textarea. It repeats the
- * textarea's text box (padding, font, wrapping, scrollbar gutter) with
- * transparent text, so each mark sits exactly under its reference.
- */
-const SkillReferenceBackdrop = forwardRef<HTMLDivElement, { text: string; references: SkillReferenceRange[] }>(function SkillReferenceBackdrop({ text, references }, ref) {
-  const pieces: ReactNode[] = []
-  let at = 0
-  for (const reference of references) {
-    if (reference.from < at) continue
-    pieces.push(text.slice(at, reference.from))
-    pieces.push(<mark key={reference.from} data-skill-reference="true" className="rounded bg-primary/15 text-transparent">{text.slice(reference.from, reference.to)}</mark>)
-    at = reference.to
-  }
-  pieces.push(text.slice(at))
-  return <div ref={ref} aria-hidden="true" data-conversation-draft-backdrop
-    className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-2 text-sm text-transparent [scrollbar-gutter:stable]">
-    {pieces}
-  </div>
-})
 
 function ConversationEntryView({ entry, runHref }: { entry: ConversationEntry; runHref?: string }) {
   if (entry.role === 'assistant' && entry.turn) {
     return (
-      <div className="min-w-0">
+      <div className="min-w-0" data-message-id={entry.id}>
         <ConversationTurn turn={entry.turn} runHref={runHref} />
         {entry.extra}
         {entry.runControls && <div className="w-fit min-w-0 max-w-[95%]">{entry.runControls}</div>}
@@ -323,7 +227,7 @@ function ConversationEntryView({ entry, runHref }: { entry: ConversationEntry; r
   }
 
   return (
-    <div className="min-w-0">
+    <div className="min-w-0" data-message-id={entry.id}>
       <Message from={entry.role}>
         <MessageContent>
           {entry.error && (
@@ -334,7 +238,7 @@ function ConversationEntryView({ entry, runHref }: { entry: ConversationEntry; r
           <ConversationInputPartsView parts={entry.inputParts} text={entry.content} />
           {entry.role === 'user' ? <ConversationUserText text={entry.content} />
             : entry.systemMessage && isWorkspaceIntegrationNotice(entry.systemMessage) ? <WorkspaceIntegrationNotice message={entry.systemMessage} />
-            : entry.content && (entry.runId ? <ConversationFilePreview key={entry.runId} runId={entry.runId}><MessageResponse>{entry.content}</MessageResponse></ConversationFilePreview> : <MessageResponse>{entry.content}</MessageResponse>)}
+            : entry.content && (entry.runId ? <ConversationFilePreview key={entry.runId} runId={entry.runId}><MarkdownOutputScope outputRef={entry.outputRef}><MessageResponse>{entry.content}</MessageResponse></MarkdownOutputScope></ConversationFilePreview> : <MessageResponse>{entry.content}</MessageResponse>)}
           {entry.extra}
         </MessageContent>
       </Message>

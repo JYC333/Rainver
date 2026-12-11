@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import RetrievalSettingsPage from './RetrievalSettingsPage'
 import { artifactsApi, providersApi, spacesApi } from '../../api/client'
@@ -116,6 +116,81 @@ describe('RetrievalSettingsPage Space switch', () => {
     vi.mocked(providersApi.vendors).mockResolvedValue([])
     vi.mocked(providersApi.taskPolicies).mockResolvedValue([])
     vi.mocked(artifactsApi.list).mockResolvedValue({ items: [] } as never)
+  })
+
+  it('requires an explicit eval delta before saving', async () => {
+    vi.mocked(spacesApi.getRetrievalSettings).mockResolvedValue(settings)
+    render(<RetrievalSettingsPage />)
+    fireEvent.change(await screen.findByLabelText('Minimum eval delta'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save retrieval settings' }))
+    expect(spacesApi.updateRetrievalSettings).not.toHaveBeenCalled()
+  })
+
+  it('preserves intermediate decimal input and saves the final eval delta', async () => {
+    vi.mocked(spacesApi.getRetrievalSettings).mockResolvedValue(settings)
+    vi.mocked(spacesApi.updateRetrievalSettings).mockResolvedValue(settings)
+    render(<RetrievalSettingsPage />)
+    const delta = await screen.findByLabelText('Minimum eval delta')
+    fireEvent.change(delta, { target: { value: '0.0' } })
+    expect(delta).toHaveDisplayValue('0.0')
+    fireEvent.change(delta, { target: { value: '0.02' } })
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save retrieval settings' })))
+
+    expect(spacesApi.updateRetrievalSettings).toHaveBeenCalledWith('space-1', expect.objectContaining({
+      ranking_config: expect.objectContaining({
+        eval_gate: expect.objectContaining({ min_primary_metric_delta: 0.02 }),
+      }),
+    }))
+  })
+
+  it.each(['switch space', 'leave page'])('waits for a pending save on return after %s', async navigation => {
+    let finishSave!: () => void
+    let saved: Awaited<ReturnType<typeof spacesApi.getRetrievalSettings>> = settings
+    vi.mocked(spacesApi.getRetrievalSettings).mockImplementation(async spaceId => ({
+      ...saved, space_id: spaceId, embedding_dimensions: spaceId === 'space-1' ? saved.embedding_dimensions : 1024,
+    }))
+    vi.mocked(spacesApi.updateRetrievalSettings).mockImplementationOnce(() => new Promise(resolve => {
+      finishSave = () => {
+        saved = { ...settings, embedding_dimensions: 1536 }
+        resolve(saved)
+      }
+    }))
+    const view = render(<RetrievalSettingsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Save retrieval settings' }))
+    if (navigation === 'switch space') {
+      spaceState.activeSpaceId = 'space-2'
+      view.rerender(<RetrievalSettingsPage />)
+      await screen.findByDisplayValue('1024')
+      spaceState.activeSpaceId = 'space-1'
+      view.rerender(<RetrievalSettingsPage />)
+      expect(spacesApi.getRetrievalSettings).toHaveBeenCalledTimes(2)
+    } else {
+      view.unmount()
+      render(<RetrievalSettingsPage />)
+      expect(spacesApi.getRetrievalSettings).toHaveBeenCalledTimes(1)
+    }
+
+    await act(async () => finishSave())
+    expect(await screen.findByDisplayValue('1536')).toBeInTheDocument()
+  })
+
+  it('keeps the current Space settings when the previous Space save finishes late', async () => {
+    let finishSave!: (value: typeof settings) => void
+    vi.mocked(spacesApi.getRetrievalSettings).mockImplementation(async spaceId => ({
+      ...settings, space_id: spaceId, embedding_dimensions: spaceId === 'space-1' ? 2560 : 1024,
+    }))
+    vi.mocked(spacesApi.updateRetrievalSettings).mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve }))
+    const view = render(<RetrievalSettingsPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Save retrieval settings' }))
+
+    spaceState.activeSpaceId = 'space-2'
+    view.rerender(<RetrievalSettingsPage />)
+    expect(await screen.findByDisplayValue('1024')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save retrieval settings' })).toBeEnabled()
+
+    await act(async () => finishSave(settings))
+    expect(screen.getByDisplayValue('1024')).toBeInTheDocument()
+    expect(screen.queryByDisplayValue('2560')).not.toBeInTheDocument()
   })
 
   it('keeps the current Space\'s settings when the previous Space answers later', async () => {

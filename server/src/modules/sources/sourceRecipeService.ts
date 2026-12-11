@@ -3,7 +3,6 @@ import type { Pool, SpaceUserIdentity } from "../routeUtils/common.js";
 import { page } from "../routeUtils/common.js";
 import { assertSourceConnectionReadable } from "./sourceConnectionAccess.js";
 import { SourceRecipePipelineBridgeService } from "./sourceRecipes/pipelineBridgeService.js";
-import { listSourceRecipePrimitives } from "./sourceRecipes/primitiveRegistry.js";
 import { SourceRecipeCreateService } from "./sourceRecipes/recipeCreateService.js";
 import { SourceRecipeDryRunService } from "./sourceRecipes/recipeDryRunService.js";
 import {
@@ -22,10 +21,6 @@ export class SourceRecipeService {
     this.createService = new SourceRecipeCreateService(db, config);
     this.dryRunService = new SourceRecipeDryRunService(db, config);
     this.pipelineBridgeService = new SourceRecipePipelineBridgeService(db, config);
-  }
-
-  listPrimitives() {
-    return { primitives: listSourceRecipePrimitives() };
   }
 
   planSource(identity: SpaceUserIdentity, body: Record<string, unknown>) {

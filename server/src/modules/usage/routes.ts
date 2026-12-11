@@ -15,6 +15,17 @@ import { UsageService, type UsageQueryInput } from "./service.js";
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   const service = () => UsageService.fromConfig(context.config);
 
+  app.get("/api/v1/usage/dashboard", async (request, reply) => {
+    const identity = await resolveIdentity(context.config, request, reply);
+    if (!identity) return reply;
+    try {
+      const { custom_dimension_key, ...filters } = query(request);
+      return reply.send(await service().dashboard(identity, usageQueryInput(filters), custom_dimension_key));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+
   app.get("/api/v1/usage/summary", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;

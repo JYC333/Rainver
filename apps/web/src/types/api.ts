@@ -17,6 +17,7 @@ import type {
   CaptureResponse,
   ChatTurnAccepted,
   ChatTurnRequest,
+  AssistantMessage,
   ConversationInputPart,
   ContinueRoomAfterProposalRequest,
   DiagnosticTurnPart,
@@ -90,6 +91,7 @@ import type {
   ObjectSchemaSuggestionScanRequestInput,
   ObjectSchemaSuggestionScanResponse,
   ProjectBriefVersion,
+  ProjectBriefVersionWriteRequest,
   ProjectInstructionVersion,
   ProjectResearchQuestionAssessmentConfirmation,
   ProjectResearchQuestionAssessmentConfirmationResponse,
@@ -273,6 +275,7 @@ export type {
   ObjectSchemaSuggestionScanRequestInput,
   ObjectSchemaSuggestionScanResponse,
   ProjectBriefVersion,
+  ProjectBriefVersionWriteRequest,
   ProjectInstructionVersion,
   ProjectResearchQuestionAssessmentConfirmation,
   ProjectResearchQuestionAssessmentConfirmationResponse,
@@ -702,6 +705,8 @@ export interface Page<T> {
   total: number
   limit: number
   offset: number
+  /** Directory lists: digest of the whole list this page was cut from, same snapshot as `total` (null only for an empty list). */
+  list_version?: string | null
 }
 
 export interface SourceQueryPreview {
@@ -1499,7 +1504,10 @@ export interface NoteCollectionUpdateBody {
   is_hidden?: boolean
 }
 
+export type NoteTreeEntry = Pick<NoteSummary, 'id' | 'title' | 'status' | 'updated_at' | 'placements'>
+
 export interface NoteSummary {
+  can_read_content?: boolean
   id: string
   space_id: string
   title: string
@@ -1601,6 +1609,7 @@ export interface NoteJotBody {
    * on. `project_id` is then required.
    */
   target_id?: string
+  reader_excerpt?: { item_id: string; artifact_id: string }
   text: string
   /** Appends to this note when given; otherwise a new note is created. */
   note_id?: string
@@ -1666,6 +1675,8 @@ export type EntityLinkType = LinkType
 export type EntityLinkStatus = (typeof LINK_STATUS_VALUES)[number]
 
 export interface EntityLink {
+  source_title?: string | null
+  target_title?: string | null
   id: string
   space_id: string
   source_type: EntityType
@@ -1677,6 +1688,13 @@ export interface EntityLink {
   status: EntityLinkStatus
   created_by_user_id: string | null
   created_at: string
+}
+
+export interface NoteBlockBacklink {
+  note_id: string
+  title: string
+  block_id: string
+  excerpt: string
 }
 
 export interface NoteLinkCreateBody {
@@ -1741,6 +1759,8 @@ export interface Session {
   status: SessionStatus
   project_folder_id: string | null
   project_id:string|null
+  /** Direct-conversation list only: the Agent that conversation is held with, if any. */
+  agent_id?: string | null
   created_at: string
   updated_at: string
 }
@@ -1771,17 +1791,7 @@ export interface ChatTurnOut {
   error?: string | null
   error_code?: string | null
   action_previews?: ChatActionPreview[]
-  assistant_message?: {
-    schema_version: 'assistant_message.v1'
-    gmail_result?: true
-    id: string
-    session_id: string
-    run_id: string
-    content: string
-    artifact_refs: string[]
-    tool_call_refs: string[]
-    created_at: string
-  } | null
+  assistant_message?: AssistantMessage | null
 }
 
 export interface ChatActionPreview {
@@ -1833,6 +1843,7 @@ export interface Task {
   source_proposal_id: string | null
   source_artifact_id: string | null
   due_at: string | null
+  due_date_only?: boolean
   start_after: string | null
   completed_at: string | null
   cancelled_at: string | null
@@ -2257,7 +2268,7 @@ export interface TaskArtifact {
   run_id: string | null
   role: string
   created_at: string
-  artifact: ArtifactSummary & { preview?: boolean }
+  artifact: ArtifactSummary & { preview?: boolean; exportable?: boolean }
 }
 
 export interface TaskProposal {
@@ -3314,6 +3325,7 @@ export interface ExperimentRun {
   id: string
   version_id: string
   run_id: string | null
+  manual_completion_allowed?: boolean
   is_baseline: boolean
   hypothesis: string | null
   patch_summary: string | null
@@ -3988,6 +4000,15 @@ export interface SourcePostProcessingRule {
   updated_at: string
 }
 
+export type SourcePostProcessingListedRule = SourcePostProcessingRule | (
+  Omit<SourcePostProcessingRule, 'trigger_config_json' | 'input_config_json' | 'actions_json' | 'cursor_json'> & {
+    trigger_config_json: null
+    input_config_json: null
+    actions_json: null
+    cursor_json: null
+  }
+)
+
 export interface SourcePostProcessingRun {
   id: string
   space_id: string
@@ -4245,6 +4266,7 @@ export interface ReaderDocumentRef {
 }
 
 export interface ReaderDocumentPayload {
+  can_capture_excerpt?: boolean
   version_captured_at?: string | null
   content_unavailable_reason?:import('@rainver/protocol').SourceMaterialContentUnavailableReason|null
   reading_info?:import('@rainver/protocol').SourceMaterialReadingInfo|null
@@ -4484,6 +4506,7 @@ export type {
 
 export interface ProjectPublicSummaryUpsertBody {
   summary_text: string
+  expected_draft_version?: number
   topics?: string[]
   highlights?: string[]
 }

@@ -126,6 +126,7 @@ describe("cross-project note sharing (real Postgres)", () => {
     });
     expect((listed as { items: Array<{ id: string }> }).items).toEqual([]);
     expect((listed as { total: number }).total).toBe(0);
+    expect(await repository.listNoteTreeEntries(beta, null, null, noteId)).toEqual({ items: [], next_cursor: null });
   });
 
   it("refuses a cross-project placement until the share is confirmed, and names the case", async () => {
@@ -152,6 +153,12 @@ describe("cross-project note sharing (real Postgres)", () => {
     expect(await repository.listNoteProjectShares(alpha, noteId)).toEqual([
       expect.objectContaining({ project_id: projectB, project_name: "Project B", shared_by_user_id: ALPHA }),
     ]);
+    const entries = await repository.listNoteTreeEntries(beta, [folderB], null, noteId);
+    expect(entries.items).toHaveLength(1);
+    expect(entries.items[0].placements.map(p => p.collection_id)).toEqual([folderB]);
+    expect(Object.keys(entries.items[0]).sort()).toEqual(["id", "placements", "status", "title", "updated_at"]);
+    expect((await repository.listNoteTreeEntries(beta, [folderA], null, noteId)).items).toEqual([]);
+    expect((await repository.listNoteTreeEntries(beta, [folderB], noteId, null)).items).toEqual([]);
     // Governance ownership does not move.
     const owner = await db.pool.query<{ primary_project_id: string }>(
       `SELECT primary_project_id FROM space_objects WHERE id = $1`, [noteId],

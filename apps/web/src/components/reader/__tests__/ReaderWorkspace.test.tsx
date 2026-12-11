@@ -69,7 +69,7 @@ describe('ReaderWorkspace comment threads', () => {
     listThreads.mockImplementation((annotationId: string) => annotationId === 'ann-a'
       ? new Promise(resolve => { answerAlpha = resolve })
       : Promise.resolve({ items: [thread('t-b', 'ann-b', 'From Beta')] }))
-    render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.click(screen.getByRole('button', { name: 'comment: Beta' }))
@@ -87,7 +87,7 @@ describe('ReaderWorkspace comment threads', () => {
     }))
     let answerComment: (value: { thread: ReaderCommentThread }) => void = () => {}
     createComment.mockImplementation(() => new Promise(resolve => { answerComment = resolve }))
-    render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
 
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     expect(await screen.findByText('No comments yet.')).toBeInTheDocument()
@@ -109,7 +109,7 @@ describe('ReaderWorkspace comment drafts', () => {
   const field = () => screen.getByPlaceholderText('Add a comment…') as HTMLTextAreaElement
 
   it('keeps each annotation’s draft, also across closing and reopening the inspector', async () => {
-    render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}}
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}}
       header={({ togglePanel }) => <button onClick={togglePanel}>toggle</button>} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.change(await waitFor(field), { target: { value: 'Draft for Alpha' } })
@@ -127,7 +127,7 @@ describe('ReaderWorkspace comment drafts', () => {
     let answer: (value: { thread: ReaderCommentThread }) => void = () => {}
     createComment.mockImplementationOnce(() => new Promise(resolve => { answer = resolve }))
       .mockRejectedValueOnce(new Error('comment rejected'))
-    render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.change(await waitFor(field), { target: { value: 'Sent from Alpha' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comment' }))
@@ -152,12 +152,12 @@ describe('ReaderWorkspace comment drafts', () => {
   })
 
   it('keeps an unsent comment when the Reader unmounts by any route, restores it, and discards only on request', async () => {
-    const { unmount } = render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    const { unmount } = render(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.change(await waitFor(field), { target: { value: 'Not sent yet' } })
     unmount() // Shell link, browser history, programmatic navigation: the component just goes away.
 
-    render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     expect(screen.getByText('1 unsent comment is kept here')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     await waitFor(() => expect(field().value).toBe('Not sent yet'))
@@ -166,28 +166,28 @@ describe('ReaderWorkspace comment drafts', () => {
     expect(__commentDraftCountForTests()).toBe(0)
   })
 
-  it('keeps drafts per Space and document, and clears every draft on logout or a 401', async () => {
+  it.each(['Space', 'user'])('keeps drafts across visits for the same %s only, and clears on logout or a 401', async authority => {
     const otherSpace = { ...document, space_id: 'space-2' } as ReaderDocumentPayload
-    const { unmount } = render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    const { unmount } = render(<ReaderWorkspace userId="user-a" document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.change(await waitFor(field), { target: { value: 'Space one only' } })
     unmount()
 
-    const second = render(<ReaderWorkspace document={otherSpace} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    const second = render(<ReaderWorkspace userId={authority === 'user' ? 'user-b' : 'user-a'} document={authority === 'Space' ? otherSpace : document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     await waitFor(() => expect(field().value).toBe(''))
     second.unmount()
 
-    expect(readCommentDrafts({ spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' })).toEqual({ 'ann-a': 'Space one only' })
+    expect(readCommentDrafts({ userId: 'user-a', spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' })).toEqual({ 'ann-a': 'Space one only' })
     clearSessionResidue()
     expect(__commentDraftCountForTests()).toBe(0)
   })
 
   it('drops drafts of annotations that are no longer listed', async () => {
-    const { rerender } = render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    const { rerender } = render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Beta' }))
     fireEvent.change(await waitFor(field), { target: { value: 'Draft on Beta' } })
-    rerender(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    rerender(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     expect(screen.queryByText(/unsent comment/)).not.toBeInTheDocument()
   })
 })
@@ -201,7 +201,7 @@ describe('ReaderWorkspace comment threads ordering and status', () => {
     listThreads.mockImplementationOnce(() => first.promise)
       .mockImplementationOnce(() => Promise.resolve({ items: [thread('t-b', 'ann-b', 'From Beta')] }))
       .mockImplementationOnce(() => Promise.resolve({ items: [thread('t-a', 'ann-a', 'Newest Alpha')] }))
-    render(<ReaderWorkspace document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.click(screen.getByRole('button', { name: 'comment: Beta' }))
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
@@ -217,7 +217,7 @@ describe('ReaderWorkspace comment threads ordering and status', () => {
     listThreads.mockImplementationOnce(() => stale.promise)
       .mockImplementationOnce(() => Promise.resolve({ items: [thread('t-a', 'ann-a', 'Just saved')] }))
     createComment.mockResolvedValue({ thread: thread('t-a', 'ann-a', 'Just saved') })
-    render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     expect(screen.getByText('Loading comments…')).toBeInTheDocument()
     expect(screen.queryByText('No comments yet.')).not.toBeInTheDocument()
@@ -237,7 +237,7 @@ describe('ReaderWorkspace comment threads ordering and status', () => {
     listThreads.mockImplementationOnce(() => stale.promise).mockResolvedValueOnce({ items: [resolved] })
     createComment.mockResolvedValue({ thread: open })
     updateThread.mockResolvedValue(resolved)
-    render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     fireEvent.change(field(), { target: { value: 'Fresh comment' } })
     fireEvent.click(screen.getByRole('button', { name: 'Comment' }))
@@ -252,7 +252,7 @@ describe('ReaderWorkspace comment threads ordering and status', () => {
   it('shows a failed thread load as a failure with a retry, not as no comments', async () => {
     listThreads.mockRejectedValueOnce(Object.assign(new Error('threads unavailable'), { status: 503 }))
       .mockResolvedValueOnce({ items: [thread('t-a', 'ann-a', 'Recovered comment')] })
-    render(<ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     const alert = await screen.findByText('Comments could not be loaded. Nothing here means they are missing.')
     expect(screen.queryByText('No comments yet.')).not.toBeInTheDocument()
@@ -274,12 +274,12 @@ describe('ReaderWorkspace annotation creation ownership', () => {
       .mockImplementationOnce(() => new Promise(resolve => { answerNew = resolve }))
     const second = { ...document, document_id: 'item-2', source_item_id: 'item-2' } as ReaderDocumentPayload
     const onChange = vi.fn()
-    const { rerender } = render(<ReaderWorkspace document={document} annotations={[]} onAnnotationsChange={onChange} />)
+    const { rerender } = render(<ReaderWorkspace userId={null} document={document} annotations={[]} onAnnotationsChange={onChange} />)
     select()
     fireEvent.click(screen.getByRole('button', { name: 'Highlight' }))
     expect(screen.getByRole('button', { name: 'Highlight' })).toBeDisabled()
 
-    rerender(<ReaderWorkspace document={second} annotations={[]} onAnnotationsChange={onChange} />)
+    rerender(<ReaderWorkspace userId={null} document={second} annotations={[]} onAnnotationsChange={onChange} />)
     select()
     expect(screen.getByRole('button', { name: 'Highlight' })).toBeEnabled()
     fireEvent.click(screen.getByRole('button', { name: 'Highlight' }))
@@ -295,11 +295,11 @@ describe('ReaderWorkspace annotation creation ownership', () => {
 
 describe('ReaderWorkspace stage-one rereview fixes', () => {
   const field = () => screen.getByPlaceholderText('Add a comment…') as HTMLTextAreaElement
-  const scope = { spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }
+  const scope = { userId: null, spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }
   const deferred = <T,>() => { let resolve!: (value: T) => void; let reject!: (error: unknown) => void; const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej }); return { promise, resolve, reject } }
   const forbidden = () => Object.assign(new Error('forbidden'), { status: 403 })
   const workspace = (props: Partial<Parameters<typeof ReaderWorkspace>[0]> = {}) =>
-    <ReaderWorkspace document={document} annotations={[alpha]} onAnnotationsChange={() => {}} {...props} />
+    <ReaderWorkspace userId={null} document={document} annotations={[alpha]} onAnnotationsChange={() => {}} {...props} />
 
   async function openAlphaWithComment(text = 'Private old comment') {
     listThreads.mockResolvedValueOnce({ items: [thread('t-a', 'ann-a', text)] })
@@ -352,6 +352,25 @@ describe('ReaderWorkspace stage-one rereview fixes', () => {
     fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
     await waitFor(() => expect(screen.queryByRole('region', { name: 'Selected annotation' })).not.toBeInTheDocument())
     expect(readCommentDrafts(scope)).toEqual({})
+  })
+
+  it('does not merge an old send after a revoked annotation is selected again', async () => {
+    const post = deferred<{ thread: ReaderCommentThread }>()
+    listThreads.mockResolvedValue({ items: [] })
+    createComment.mockImplementationOnce(() => post.promise)
+    const view = render(workspace())
+    fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
+    fireEvent.change(await waitFor(field), { target: { value: 'Revoked send' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Comment' }))
+    await waitFor(() => expect(createComment).toHaveBeenCalledWith('ann-a', { body: 'Revoked send' }))
+    view.rerender(workspace({ annotations: [] }))
+    expect(screen.queryByRole('region', { name: 'Selected annotation' })).not.toBeInTheDocument()
+    view.rerender(workspace())
+    fireEvent.click(screen.getByRole('button', { name: 'comment: Alpha' }))
+    fireEvent.change(await waitFor(field), { target: { value: 'New draft' } })
+    await act(async () => { post.resolve({ thread: thread('t-a', 'ann-a', 'Late revoked comment') }) })
+    expect(screen.queryByText('Late revoked comment')).not.toBeInTheDocument()
+    expect(field().value).toBe('New draft')
   })
 
   // F2
@@ -455,7 +474,7 @@ describe('ReaderWorkspace annotations the current text cannot place', () => {
   it('passes the document versions to the reader and lists unlocated annotations with their quote and comments', async () => {
     listThreads.mockResolvedValue({ items: [thread('t-b', 'ann-b', 'Comment kept on Beta')] })
     const versioned = { ...document, content_hash: 'text-v2', structure_hash: 'tree-v2' } as ReaderDocumentPayload
-    render(<ReaderWorkspace document={versioned} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={versioned} annotations={[alpha, beta]} onAnnotationsChange={() => {}} />)
     expect(reader.props?.documentVersion).toEqual({ contentHash: 'text-v2', structureHash: 'tree-v2' })
     act(() => reader.onAnchorsResolved?.(new Map([['ann-a', { state: 'located', from: 1, to: 6, by: 'range' }], ['ann-b', { state: 'unlocated', reason: 'ambiguous' }]])))
     expect(screen.getByText('The text has changed: 1 annotation cannot be placed in it. Its quote and comments are kept below.')).toBeInTheDocument()

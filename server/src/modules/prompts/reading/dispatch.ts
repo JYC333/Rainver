@@ -38,11 +38,11 @@ export async function assertReadingRunDispatch(db:Queryable,run:RunRecord){
  await assertFrozenReadingMethod(db,frozen,await readingRunContext(db,identity,run,frozen.project_id,audience?.visibility==='private'&&audience.owner_user_id===identity.userId));
  if(frozen.project_id){const binding=deps.itemId?(await db.query('SELECT project_id FROM source_items WHERE id=$1 AND space_id=$2',[deps.itemId,run.space_id])).rows[0]:(await db.query('SELECT project_id FROM source_connections WHERE id=$1 AND space_id=$2',[deps.connectionId,run.space_id])).rows[0];if(binding?.project_id!==frozen.project_id)throw new EvolutionAssetRefusal(409,'Reading output Project scope changed');}
  await assertReadingAudience(db,identity,null,deps.itemId,deps.connectionId);
- await assertReadingRunEgress(db,run,deps.connectionId);
+ await assertReadingRunEgress(db,run,deps.connectionId,frozen.project_id);
 }
 export async function readingRunReadable(db:Queryable,run:RunRecord,viewerUserId?:string){
  if(viewerUserId && (trialContext(run)||readingMethodOf(run)||generationOf(run)||sourceCollectionContextOf(run)) && viewerUserId!==run.instructed_by_user_id)return false;
- try{if(sourceCollectionContextOf(run))await assertSourceCollectionContext(db,run);else if(deepReadOf(run))await assertDeepReadingAccess(db,run);else if(generationOf(run))await assertGenerationReadable(db,{spaceId:run.space_id,userId:viewerUserId??run.instructed_by_user_id!},run);else if(trialContext(run))await assertReadingTrialReadable(db,run);else if(readingMethodOf(run)){const deps=await readingRunDependencies(db,run);const identity={spaceId:run.space_id,userId:run.instructed_by_user_id!};await readingProjectContext(db,identity,deps!.projectId);await assertReadingAudience(db,identity,null,deps!.itemId,deps!.connectionId);await assertReadingRunEgress(db,run,deps!.connectionId);}return true;}
+ try{if(sourceCollectionContextOf(run))await assertSourceCollectionContext(db,run);else if(deepReadOf(run))await assertDeepReadingAccess(db,run);else if(generationOf(run))await assertGenerationReadable(db,{spaceId:run.space_id,userId:viewerUserId??run.instructed_by_user_id!},run);else if(trialContext(run))await assertReadingTrialReadable(db,run);else if(readingMethodOf(run)){const deps=await readingRunDependencies(db,run);const identity={spaceId:run.space_id,userId:run.instructed_by_user_id!};await readingProjectContext(db,identity,deps!.projectId);await assertReadingAudience(db,identity,null,deps!.itemId,deps!.connectionId);await assertReadingRunEgress(db,run,deps!.connectionId,deps!.projectId);}return true;}
  catch(e){if(e instanceof HttpError&&[403,404,409,422].includes(e.statusCode))return false;throw e;}
 }
 

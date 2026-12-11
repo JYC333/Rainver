@@ -27,6 +27,10 @@ import { canonicalRunOutput } from "../src/modules/runs/orchestrationResults.js"
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
 import type { SpaceUserIdentity } from "../src/modules/routeUtils/common.js";
 import { insertResearchWorkflowFixture } from "./support/researchWorkflow.js";
+import { evidenceMatrixVersion, ProjectResearchArtifactService, researchContentSha256 } from "../src/modules/projectResearch/artifactService.js";
+import { annotateRunModelInputs } from "../src/modules/runs/runModelClosure.js";
+import { RUN_MODEL_INPUTS } from "../src/modules/runs/runModelProjection.js";
+import { PgRunRepository } from "../src/modules/runs/repository.js";
 
 // Real-Postgres coverage for reconcileOperation's synthesis and comparison
 // stages. A stage Run is a bounded ProviderTask Run performed by the
@@ -519,12 +523,70 @@ describe("ProjectResearchOrchestrator.reconcileOperation synthesis stage (real P
       `SELECT id,contract_snapshot_json FROM runs WHERE contract_snapshot_json->'workflow_input_json'->'project_research'->>'stage_key'='synthesis_revision'`,
     );
     expect(revisionRuns.rows).toHaveLength(1);
+    // The queue freezes on the Run the version of the evidence matrix it is given (rewritten in place by a later queue).
+    const given = (revisionRuns.rows[0]!.contract_snapshot_json.workflow_input_json as { project_research: Record<string, unknown> }).project_research;
+    const version = await evidenceMatrixVersion(db.pool, SPACE, PROJECT, given.evidence_matrix_artifact_id as string);
+    expect(given).toMatchObject({ evidence_matrix_sha256: version.sha256, evidence_matrix_source_connection_ids: version.sourceConnectionIds });
     const operation = await db.pool.query<{ progress_json: Record<string, unknown> }>(`SELECT progress_json FROM project_operations WHERE id=$1`, [OPERATION]);
     expect(operation.rows[0]!.progress_json).toMatchObject({
       current_stage: "synthesis",
       synthesis_run_id: revisionRuns.rows[0]!.id,
       synthesis_critique: { revision_count: 1, status: "queued", run_id: revisionRuns.rows[0]!.id },
     });
+  });
+
+  it("freezes on the critique Run the Archive version it renders", async () => {
+    if (!db.available) return;
+    const seeded = await seedCritiqueScenario({ depth: "full", round: 0, revisionCount: 0, output: { verdict: "pass", issues: [] } });
+    await db.pool.query(`UPDATE project_operations SET progress_json=jsonb_set(progress_json,'{synthesis_critique,status}','"needs_queue"') WHERE id=$1`, [OPERATION]);
+    const coordinator = new ProjectResearchSynthesisCoordinator(db.pool, {} as ConstructorParameters<typeof ProjectResearchSynthesisCoordinator>[1]);
+    await coordinator.queueCritique({ spaceId: SPACE, userId: OWNER, projectId: PROJECT, operationId: OPERATION, workflowId: WORKFLOW });
+    const queued = (await operationState(OPERATION)).synthesis_critique as { run_id: string };
+    expect(queued.run_id).not.toBe(seeded.critiqueRunId);
+    const contract = (await db.pool.query(`SELECT contract_snapshot_json AS c FROM runs WHERE id=$1`, [queued.run_id])).rows[0].c;
+    const content = (await db.pool.query<{ content: string }>(`SELECT content FROM artifacts WHERE id=$1`, [seeded.archiveArtifactId])).rows[0]!.content;
+    expect(contract.workflow_input_json.project_research).toMatchObject({
+      stage_key: "synthesis_critique", report_run_id: seeded.candidateRunId,
+      archive_artifact_id: seeded.archiveArtifactId, archive_sha256: researchContentSha256(content),
+    });
+  });
+
+  it("records the limitations a passing critique's settlement appends to the Archive version it read, so the critique's text stays attributable to it", async () => {
+    if (!db.available) return;
+    const seeded = await seedCritiqueScenario({ depth: "full", round: 0, revisionCount: 0, output: { verdict: "pass", issues: [
+      { severity: "minor", kind: "overreach", detail: "One estimate is stated without its range.", affected_refs: ["ref-1"] },
+    ] } });
+    // The report Run over the matrix version the formal queue would have frozen, the critique over the Archive version.
+    const matrix = await new ProjectResearchArtifactService(db.pool).ensureEvidenceMatrix({ spaceId: SPACE, projectId: PROJECT, workflowId: WORKFLOW, operationId: OPERATION, ownerUserId: OWNER });
+    const version = await evidenceMatrixVersion(db.pool, SPACE, PROJECT, matrix);
+    const read = (await db.pool.query<{ content: string }>(`SELECT content FROM artifacts WHERE id=$1`, [seeded.archiveArtifactId])).rows[0]!.content;
+    const stage = (runId: string, input: Record<string, unknown>) => db.pool.query(
+      `UPDATE runs SET contract_snapshot_json=jsonb_set(contract_snapshot_json,'{workflow_input_json,project_research}',
+         (contract_snapshot_json->'workflow_input_json'->'project_research') || $2::jsonb) WHERE id=$1`, [runId, JSON.stringify(input)]);
+    await stage(seeded.candidateRunId, { evidence_matrix_artifact_id: matrix, evidence_matrix_sha256: version.sha256, evidence_matrix_source_connection_ids: version.sourceConnectionIds });
+    await stage(seeded.critiqueRunId, { report_run_id: seeded.candidateRunId, archive_artifact_id: seeded.archiveArtifactId, archive_sha256: researchContentSha256(read) });
+    const closure = async () => {
+      const row = (await new PgRunRepository(db.pool).getVisibleRun(SPACE, OWNER, seeded.critiqueRunId)) as unknown as Record<string, unknown>;
+      await annotateRunModelInputs(db.pool, identity, [row]);
+      return row[RUN_MODEL_INPUTS] as { pointers: Array<{ resource_type: string; id: string }> } | null;
+    };
+    expect((await closure())?.pointers).toContainEqual(expect.objectContaining({ resource_type: "artifact", id: seeded.archiveArtifactId }));
+
+    await new ProjectResearchOrchestrator(db.pool, CONFIG).reconcileOperation(SPACE, OPERATION);
+    const archive = (await db.pool.query<{ content: string; metadata_json: Record<string, unknown>; access_revision: number }>(
+      `SELECT content, metadata_json, access_revision FROM artifacts WHERE id=$1`, [seeded.archiveArtifactId])).rows[0]!;
+    expect(archive.content).not.toBe(read);
+    // With the revisions of the row it replaced and the one its write gave it, so a context released at the version
+    // the critique read continues past this append alone (`personalSourceRelease.ts`, `personalRunModelClosureDb`).
+    expect(archive.metadata_json.critique_limitations).toEqual({
+      run_id: seeded.critiqueRunId, from_sha256: researchContentSha256(read), to_sha256: researchContentSha256(archive.content),
+      from_revision: archive.access_revision - 1, to_revision: archive.access_revision,
+    });
+    // The Archive is the version read with this critique's own limitations appended: still attributable.
+    expect((await closure())?.pointers).toContainEqual(expect.objectContaining({ resource_type: "artifact", id: seeded.archiveArtifactId }));
+    // An append recorded for another Run, or a further rewrite, is not the version this critique read.
+    await db.pool.query(`UPDATE artifacts SET metadata_json=jsonb_set(metadata_json,'{critique_limitations,run_id}','"another-run"') WHERE id=$1`, [seeded.archiveArtifactId]);
+    expect(await closure()).toBeNull();
   });
 
   it("never publishes the superseded draft when the critique Run that asked for a revision is delivered again", async () => {

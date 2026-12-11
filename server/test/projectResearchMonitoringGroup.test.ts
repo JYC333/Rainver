@@ -92,6 +92,7 @@ describe("projectResearchMonitoringCoordinator", () => {
           backfillPlanForItems: vi.fn(),
           operationByIdempotency: vi.fn(),
           activeIncremental: vi.fn(),
+          activeResearchOperation: vi.fn(),
           createIncrementalOperation: vi.fn(),
           operation: vi.fn(),
           failOperation: vi.fn(),

@@ -8,6 +8,7 @@ import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { assertLinkTypeAllowed } from "../ontology/validation.js";
 import { randomUUID } from "node:crypto";
 import {
+  contentAuditFailure,
   HttpError,
   dateIso,
   optionalString,
@@ -189,7 +190,15 @@ export class DecisionCaseService {
     });
   }
 
-  async listCases(identity: SpaceUserIdentity, projectId: string, status?: string): Promise<Record<string, unknown>[]> {
+  /**
+   * The Cases of a Project the reader may read, newest first. `record: false` (a card showing a recorded read again)
+   * records no B11 read; `recorded` (a card's display) records none for the Cases named, already recorded for it. The
+   * body is the same.
+   */
+  async listCases(
+    identity: SpaceUserIdentity, projectId: string, status?: string,
+    { record = true, recorded }: { record?: boolean; recorded?: ReadonlySet<string> } = {},
+  ): Promise<Record<string, unknown>[]> {
     await assertProjectReadable(this.pool, identity.spaceId, projectId, identity.userId);
     const params: unknown[] = [identity.spaceId, projectId];
     let clause = "";
@@ -211,11 +220,15 @@ export class DecisionCaseService {
       params,
     );
     // The list serves each full-level Case's framing; those are the reads B11 records.
-    await auditCaseReads(this.pool, identity, rows.rows.filter((row) => !bodyWithheld(row.effective_access_level)).map((row) => row.id), "list_read");
+    if (record) {
+      const served = rows.rows.filter((row) => !bodyWithheld(row.effective_access_level) && !recorded?.has(row.id));
+      await auditCaseReads(this.pool, identity, served.map((row) => row.id), "list_read");
+    }
     return rows.rows.map(caseToOut);
   }
 
-  async getCase(identity: SpaceUserIdentity, projectId: string, caseId: string): Promise<Record<string, unknown>> {
+  /** One Case as the reader may read it; `record: false` records no B11 read (`listCases`). */
+  async getCase(identity: SpaceUserIdentity, projectId: string, caseId: string, { record = true }: { record?: boolean } = {}): Promise<Record<string, unknown>> {
     await assertProjectReadable(this.pool, identity.spaceId, projectId, identity.userId);
     const row = await this.requireCase(this.pool, identity.spaceId, projectId, caseId, identity.userId);
     const withheld = bodyWithheld(row.effective_access_level);
@@ -238,7 +251,7 @@ export class DecisionCaseService {
       withheld ? { rows: [] as ScoreRow[] } : this.pool.query<ScoreRow>(`SELECT * FROM decision_option_scores WHERE decision_case_id=$1 AND space_id=$2`, [caseId, identity.spaceId]),
       withheld ? { rows: [] as CommitmentRow[] } : this.pool.query<CommitmentRow>(`SELECT * FROM decision_commitments WHERE decision_case_id=$1 AND space_id=$2 ORDER BY created_at ASC`, [caseId, identity.spaceId]),
     ]);
-    if (!withheld) await auditCaseReads(this.pool, identity, [caseId], "detail_read");
+    if (!withheld && record) await auditCaseReads(this.pool, identity, [caseId], "detail_read");
     return {
       ...caseToOut(row),
       source_thread_ids: sources.rows.map((r) => r.thread_id),
@@ -247,6 +260,16 @@ export class DecisionCaseService {
       scores: scores.rows.map(scoreToOut),
       commitments: commitments.rows.map(commitmentToOut),
     };
+  }
+
+  /** The active `derived_from` relation tying a Case to each of these source Threads, by Thread id. */
+  async sourceRelations(spaceId: string, caseId: string, threadIds: readonly string[]): Promise<Map<string, string>> {
+    if (!threadIds.length) return new Map();
+    const rows = await this.pool.query<{ id: string; to_object_id: string }>(
+      `SELECT id, to_object_id FROM object_relations
+        WHERE space_id=$1 AND from_object_id=$2 AND to_object_id=ANY($3::varchar[]) AND link_type='derived_from' AND status='active'`,
+      [spaceId, caseId, [...threadIds]]);
+    return new Map(rows.rows.map((row) => [row.to_object_id, row.id]));
   }
 
   async addOption(identity: SpaceUserIdentity, projectId: string, caseId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -302,7 +325,8 @@ export class DecisionCaseService {
     const now = new Date().toISOString();
     return withQueryableTransaction(this.pool, async (db) => {
       await lockActiveProjectForMutation(db, identity.spaceId, projectId);
-      await this.requireWritableCase(db, identity, projectId, caseId);
+      const decisionCase = await this.requireWritableCase(db, identity, projectId, caseId, true);
+      if (decisionCase.status !== "open") throw new DecisionMutationError(409, "Options can only be scored in an open Decision Case");
       const option = await db.query(`SELECT id FROM decision_options WHERE id=$1 AND decision_case_id=$2 AND space_id=$3`, [optionId, caseId, identity.spaceId]);
       if (!option.rows[0]) throw new HttpError(404, "Option not found in this Decision Case");
       const criterion = await db.query(`SELECT id FROM decision_criteria WHERE id=$1 AND decision_case_id=$2 AND space_id=$3`, [criterionId, caseId, identity.spaceId]);
@@ -430,11 +454,13 @@ export class DecisionCaseService {
     projectId: string,
     caseId: string,
     viewerUserId: string,
+    lock = false,
   ): Promise<CaseRow> {
     const row = await db.query<CaseRow>(
       `SELECT ${CASE_COLUMNS}, ${caseLevelSql("$4")} FROM ${CASE_FROM}
         WHERE c.object_id=$1 AND c.space_id=$2 AND c.project_id=$3
-          AND ${contentReadSql("space_object", "so", "$4")}`,
+          AND ${contentReadSql("space_object", "so", "$4")}
+          ${lock ? "FOR UPDATE OF c" : ""}`,
       [caseId, spaceId, projectId, viewerUserId],
     );
     if (!row.rows[0]) throw new HttpError(404, "Decision Case not found");
@@ -448,8 +474,8 @@ export class DecisionCaseService {
    * access without oversight. A `selected_users` grantee, a summary-level
    * reader and an oversight admin read the Case; none of them change it.
    */
-  private async requireWritableCase(db: Queryable, identity: SpaceUserIdentity, projectId: string, caseId: string): Promise<CaseRow> {
-    const row = await this.requireCase(db, identity.spaceId, projectId, caseId, identity.userId);
+  private async requireWritableCase(db: Queryable, identity: SpaceUserIdentity, projectId: string, caseId: string, lock = false): Promise<CaseRow> {
+    const row = await this.requireCase(db, identity.spaceId, projectId, caseId, identity.userId, lock);
     await assertWritableSpaceObject(db, identity, caseId, "Decision Case not found");
     return { ...row, effective_access_level: "full" };
   }
@@ -464,7 +490,7 @@ async function auditCaseReads(db: Queryable, identity: SpaceUserIdentity, caseId
   if (caseIds.length === 0) return;
   try {
     await new ContentAccessAuditService(db).recordReads({ spaceId: identity.spaceId, resourceType: "space_object", resourceIds: caseIds, viewerUserId: identity.userId, accessType });
-  } catch {
-    throw new HttpError(503, "Content audit unavailable");
+  } catch (error) {
+    throw contentAuditFailure(error);
   }
 }

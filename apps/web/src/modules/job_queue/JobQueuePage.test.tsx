@@ -52,6 +52,38 @@ describe('Job queue', () => {
     expect(jobsApi.list).toHaveBeenLastCalledWith({ limit: '100', status: 'completed' })
   })
 
+  it('loads older jobs and resets to the first page when changing the status filter', async () => {
+    vi.mocked(jobsApi.list)
+      .mockResolvedValueOnce({ items: [], total: 101, limit: 100, offset: 0 })
+      .mockResolvedValueOnce({
+        items: [{ id: 'older', job_type: 'older_job', status: 'completed', created_at: '2026-07-25T08:00:00Z' } as Job],
+        total: 101, limit: 100, offset: 100,
+      })
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 100, offset: 0 })
+    render(<JobQueuePage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('older_job')).toBeInTheDocument()
+    expect(jobsApi.list).toHaveBeenLastCalledWith({ limit: '100', offset: '100' })
+    fireEvent.click(screen.getByRole('button', { name: 'Completed' }))
+    await screen.findByText(/Completed.*0/i)
+    expect(jobsApi.list).toHaveBeenLastCalledWith({ limit: '100', status: 'completed' })
+  })
+
+  it('hides stale jobs on a failed page change and retries the same offset', async () => {
+    const job = (name: string) => ({ id: name, job_type: name, status: 'completed', created_at: '2026-07-25T08:00:00Z' } as Job)
+    vi.mocked(jobsApi.list)
+      .mockResolvedValueOnce({ items: [job('first_page_job')], total: 101, limit: 100, offset: 0 })
+      .mockRejectedValueOnce(new Error('Job list unavailable'))
+      .mockResolvedValueOnce({ items: [job('second_page_job')], total: 101, limit: 100, offset: 100 })
+    render(<JobQueuePage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Job list unavailable')
+    expect(screen.queryByText('first_page_job')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('second_page_job')).toBeVisible()
+    expect(jobsApi.list).toHaveBeenLastCalledWith({ limit: '100', offset: '100' })
+  })
+
   it('lets a slow poll finish before starting another', async () => {
     vi.useFakeTimers()
     const running = { id: 'active', job_type: 'slow_job', status: 'running', created_at: '2026-07-25T08:00:00.000Z' } as Job
@@ -152,4 +184,84 @@ describe('Job queue', () => {
     render(<JobQueuePage/>);expect(await screen.findByRole('alert')).toHaveTextContent('external effects may have occurred');expect(screen.getByRole('alert')).toHaveTextContent('will not automatically run again');
   });
 
+})
+
+it('keeps a replacement read in the foreground when cancellation finishes during a page change', async () => {
+  let finishCancel!: () => void
+  let finishOldRead!: (page: Awaited<ReturnType<typeof jobsApi.list>>) => void
+  vi.mocked(jobsApi.cancel).mockImplementationOnce(() => new Promise(resolve => { finishCancel = () => resolve(undefined as never) }))
+  vi.mocked(jobsApi.list)
+    .mockResolvedValueOnce({
+      items: [{ id: 'pending', job_type: 'previous_page_job', status: 'pending', created_at: '2026-07-25T08:00:00Z' } as Job],
+      total: 101, limit: 100, offset: 0,
+    })
+    .mockImplementationOnce(() => new Promise(resolve => { finishOldRead = resolve }))
+    .mockRejectedValueOnce(new Error('Replacement read failed'))
+  render(<JobQueuePage />)
+  fireEvent.click(await screen.findByTitle('Cancel job'))
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+  await act(async () => finishCancel())
+  expect(await screen.findByRole('alert')).toHaveTextContent('Replacement read failed')
+  expect(jobsApi.list).toHaveBeenLastCalledWith({ limit: '100', offset: '100' })
+  await act(async () => finishOldRead({ items: [], total: 101, limit: 100, offset: 100 }))
+  expect(screen.queryByText('previous_page_job')).not.toBeInTheDocument()
+  expect(screen.getByRole('alert')).toBeVisible()
+})
+
+it('refreshes an expanded event panel after the job is cancelled', async () => {
+  const job = { id: 'job-1', job_type: 'extract_text', status: 'pending', created_at: '2026-07-25T08:00:00Z' } as Job
+  const page = { items: [job], total: 1, limit: 100, offset: 0 }
+  vi.mocked(jobsApi.list).mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, items: [{ ...job, status: 'cancelled' }] })
+  vi.mocked(jobsApi.cancel).mockResolvedValueOnce(undefined as never)
+  vi.mocked(jobsApi.events).mockClear().mockResolvedValueOnce([]).mockResolvedValueOnce([{
+    id: 'event-cancelled', job_id: job.id, event_type: 'log',
+    message: 'Job cancelled by user', data: null, created_at: job.created_at,
+  }])
+  render(<JobQueuePage />)
+  fireEvent.click(await screen.findByText('extract_text'))
+  await screen.findByText('No events yet.')
+  fireEvent.click(screen.getByTitle('Cancel job'))
+  expect(await screen.findByText('Job cancelled by user')).toBeInTheDocument()
+  expect(jobsApi.events).toHaveBeenCalledTimes(2)
+})
+
+it('keeps loaded events visible when a status refresh fails and supports retry', async () => {
+  const job = { id: 'job-1', job_type: 'extract_text', status: 'pending', created_at: '2026-07-25T08:00:00Z' } as Job
+  const page = { items: [job], total: 1, limit: 100, offset: 0 }
+  const first: JobEvent = {
+    id: 'event-first', job_id: job.id, event_type: 'log',
+    message: 'Job queued', data: null, created_at: job.created_at,
+  }
+  vi.mocked(jobsApi.list).mockResolvedValueOnce(page)
+    .mockResolvedValueOnce({ ...page, items: [{ ...job, status: 'cancelled' }] })
+  vi.mocked(jobsApi.cancel).mockResolvedValueOnce(undefined as never)
+  vi.mocked(jobsApi.events).mockResolvedValueOnce([first])
+    .mockRejectedValueOnce(new Error('Event refresh failed'))
+    .mockResolvedValueOnce([first, { ...first, id: 'event-final', message: 'Job cancelled by user' }])
+  render(<JobQueuePage />)
+  fireEvent.click(await screen.findByText('extract_text'))
+  await screen.findByText('Job queued')
+  fireEvent.click(screen.getByTitle('Cancel job'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Event refresh failed')
+  expect(screen.getByText('Job queued')).toBeVisible()
+  expect(screen.queryByText('No events yet.')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /try again|retry/i }))
+  expect(await screen.findByText('Job cancelled by user')).toBeVisible()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('reads late terminal events when manually refreshing an unchanged job', async () => {
+  const job = { id: 'job-1', job_type: 'extract_text', status: 'completed', created_at: '2026-07-25T08:00:00Z' } as Job
+  const page = { items: [job], total: 1, limit: 100, offset: 0 }
+  vi.mocked(jobsApi.list).mockResolvedValueOnce(page).mockResolvedValueOnce(page)
+  vi.mocked(jobsApi.events).mockResolvedValueOnce([]).mockResolvedValueOnce([{
+    id: 'event-final', job_id: job.id, event_type: 'log',
+    message: 'Job completed successfully', data: null, created_at: job.created_at,
+  }])
+  render(<JobQueuePage />)
+  fireEvent.click(await screen.findByText('extract_text'))
+  await screen.findByText('No events yet.')
+  fireEvent.click(screen.getByTitle('Refresh'))
+  expect(await screen.findByText('Job completed successfully')).toBeVisible()
 })

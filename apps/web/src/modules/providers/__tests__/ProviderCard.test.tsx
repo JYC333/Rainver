@@ -5,8 +5,13 @@ import i18n from '../../../i18n'
 import ProviderCard from '../components/ProviderCard'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock('../../../api/client', () => ({ providersApi: { patch: vi.fn(), grant: vi.fn(), models: vi.fn(async () => ({models: ['gpt-4o', 'gpt-4.1'], source: 'live'})) } }))
-vi.mock('../../network_profiles/NetworkProfileSelector', () => ({ default: () => null }))
+vi.mock('../../../api/client', () => ({
+  networkProfilesApi: { list: vi.fn(async () => [{ id: 'fixture-profile', name: 'Fixture profile', enabled: true }]) },
+  providersApi: {
+    patch: vi.fn(), grant: vi.fn(),
+    models: vi.fn(async () => ({ models: ['gpt-4o', 'gpt-4.1'], source: 'live' })),
+  },
+}))
 
 const vendors: ProviderVendorOut[] = [{
   id: 'openai', display_name: 'OpenAI', protocol: 'openai', supports_chat: true, supports_structured_output: true,
@@ -38,6 +43,32 @@ function renderCard() {
 afterEach(async () => { await i18n.changeLanguage('en') })
 
 describe('ProviderCard', () => {
+  it('preserves a binding outside the network profile list until Direct is chosen', async () => {
+    const config = { ...provider, network_profile_id: 'missing-profile' }
+    vi.mocked(providersApi.patch).mockResolvedValueOnce(config).mockResolvedValueOnce({ ...config, network_profile_id: null })
+    render(<ProviderCard config={config} vendors={vendors} spaces={[]} onDelete={vi.fn()} onTest={vi.fn()} onPatched={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const network = screen.getByRole('button', { name: 'Network' })
+    await waitFor(() => expect(network).toHaveTextContent('Network profile unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      const [id, body] = vi.mocked(providersApi.patch).mock.lastCall ?? []
+      expect(id).toBe(config.id)
+      expect(body).toMatchObject({ name: config.name })
+      expect(body).not.toHaveProperty('network_profile_id')
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const reopened = screen.getByRole('button', { name: 'Network' })
+    await waitFor(() => expect(reopened).toBeEnabled())
+    fireEvent.click(reopened)
+    fireEvent.click(await screen.findByRole('option', { name: 'Direct' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.patch).toHaveBeenLastCalledWith(
+      config.id, expect.objectContaining({ network_profile_id: null }),
+    ))
+  })
+
   it('labels the card, its capabilities and its edit form', () => {
     renderCard()
     expect(screen.getByText('Default')).toBeInTheDocument()
@@ -62,6 +93,50 @@ describe('ProviderCard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(providersApi.patch).toHaveBeenLastCalledWith(provider.id,
       expect.objectContaining({ default_model: choice === 'Default' ? null : choice })))
+  })
+
+  it('discards every cancelled field and reopens from the latest saved provider', async () => {
+    const props = {
+      vendors: [{ ...vendors[0], self_hostable: true }],
+      spaces: [], onDelete: vi.fn(), onTest: vi.fn(), onPatched: vi.fn(),
+    }
+    const card = render(<ProviderCard {...props} config={provider} initialEditing />)
+    const button = (name: string) => screen.getByRole('button', { name })
+    const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
+
+    fireEvent.click(button('Default chat model'))
+    fireEvent.click(await screen.findByRole('option', { name: 'gpt-4.1' }))
+    for (const field of ['Name', 'Base URL', 'Claude-compatible URL', 'OpenAI-compatible URL', 'Replace API key (optional)']) {
+      change(screen.getByPlaceholderText(field), 'discarded-fixture')
+    }
+    change(screen.getByLabelText('Deployment'), 'trusted_local')
+    const network = screen.getByRole('button', { name: 'Network' })
+    await waitFor(() => expect(network).toBeEnabled())
+    fireEvent.click(network)
+    fireEvent.click(await screen.findByRole('option', { name: 'Fixture profile' }))
+    expect(network).toHaveTextContent('Fixture profile')
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enabled' }))
+    fireEvent.click(button('Cancel'))
+
+    const saved = {
+      ...provider, name: 'Saved fixture', base_url: 'https://fixture.invalid/v1',
+      claude_compatible_base_url: 'https://fixture.invalid/claude',
+      openai_compatible_base_url: 'https://fixture.invalid/openai',
+    }
+    card.rerender(<ProviderCard {...props} config={saved} />)
+    fireEvent.click(button('Edit'))
+    expect(screen.getByPlaceholderText('Name')).toHaveValue(saved.name)
+    expect(screen.getByPlaceholderText('Replace API key (optional)')).toHaveValue('')
+    expect(button('Default chat model')).toHaveTextContent('gpt-4o')
+    change(screen.getByPlaceholderText('Name'), 'Renamed fixture')
+    vi.mocked(providersApi.patch).mockResolvedValueOnce(saved)
+    fireEvent.click(button('Save'))
+    await waitFor(() => expect(props.onPatched).toHaveBeenCalledWith(saved))
+    expect(providersApi.patch).toHaveBeenLastCalledWith(saved.id, {
+      name: 'Renamed fixture', base_url: saved.base_url, default_model: saved.default_model,
+      claude_compatible_base_url: saved.claude_compatible_base_url, openai_compatible_base_url: saved.openai_compatible_base_url,
+      deployment: 'cloud', enabled: false, api_key: undefined,
+    })
   })
 
   it('reads in Chinese, keeping the provider and model names as written', async () => {

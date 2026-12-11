@@ -15,8 +15,8 @@ export function useUnreadConversations(spaceId: string | undefined, projectId: s
     if (error) return ids
     for (const item of page?.items ?? []) {
       if (item.space_id !== spaceId || item.project_id !== projectId || !item.unread) continue
-      if (item.identity.kind === 'session') ids.add(item.identity.source_id)
-      for (const id of item.unread_session_ids ?? []) ids.add(id)
+      const sessions = item.unread_session_ids ?? (item.identity.kind === 'session' ? [item.identity.source_id] : [])
+      for (const id of sessions) ids.add(id)
     }
     return ids
   }, [page, error, spaceId, projectId])

@@ -154,7 +154,7 @@ function defaultModelForTask(kind: RetrievalTaskKind, provider: ModelProviderOut
   if (kind === 'embedding' && provider.provider_type === 'cohere') return 'embed-v4.0'
   if (kind === 'rerank' && provider.provider_type === 'zeroentropy') return 'zerank-2'
   if (kind === 'rerank' && provider.provider_type === 'cohere') return 'rerank-v4.0-pro'
-  return provider.default_model
+  return undefined
 }
 
 function canManageSpace(role: MemberRole | undefined): boolean {
@@ -283,6 +283,8 @@ function TaskPolicyEditor({
   )
 }
 
+const pendingSaves = new Map<string, Promise<SpaceRetrievalSettings>>()
+
 export default function RetrievalSettingsPage() {
   const { activeSpaceId, activeSpaceName, spaces } = useSpace()
   const activeSpace = spaces.find(s => s.id === activeSpaceId)
@@ -296,6 +298,7 @@ export default function RetrievalSettingsPage() {
   const [taskSelections, setTaskSelections] = useState<TaskSelections>({})
   const [taskSaving, setTaskSaving] = useState<Partial<Record<RetrievalTask, boolean>>>({})
   const [maxResults, setMaxResults] = useState('50')
+  const [minEvalDelta, setMinEvalDelta] = useState('0')
   const [embeddingDimensions, setEmbeddingDimensions] = useState('2560')
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -315,7 +318,11 @@ export default function RetrievalSettingsPage() {
     setLoading(true)
     try {
       const [next, nextVendors, policies, artifacts] = await Promise.all([
-        spacesApi.getRetrievalSettings(activeSpaceId),
+        (async () => {
+          const pending = pendingSaves.get(activeSpaceId)
+          if (pending) await pending.catch(() => undefined)
+          return spacesApi.getRetrievalSettings(activeSpaceId)
+        })(),
         providersApi.vendors().catch(error => {
           toast.error(errMsg(error))
           return []
@@ -339,7 +346,9 @@ export default function RetrievalSettingsPage() {
           return [task, entry ? { provider_id: entry.provider_id, model: entry.model ?? '' } : null]
         }),
       ) as TaskSelections
-      setSettings(withRankingConfigDefaults(next))
+      const loaded = withRankingConfigDefaults(next)
+      setSettings(loaded)
+      setMinEvalDelta(String(loaded.ranking_config.eval_gate.min_primary_metric_delta))
       setTaskPolicies(policyMap)
       setTaskSelections(selections)
       setMaxResults(String(next.max_results_default))
@@ -356,7 +365,11 @@ export default function RetrievalSettingsPage() {
     }
   }, [activeSpaceId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    setSaving(false)
+    void load()
+    return () => { ++settingsRequest.current }
+  }, [load])
 
   function patch<K extends keyof SpaceRetrievalSettings>(key: K, value: SpaceRetrievalSettings[K]) {
     setSettings(current => current ? { ...current, [key]: value } : current)
@@ -452,9 +465,14 @@ export default function RetrievalSettingsPage() {
   }
 
   async function save() {
-    if (!activeSpaceId || !settings || !manageable) return
+    if (!activeSpaceId || settings?.space_id !== activeSpaceId || !manageable || pendingSaves.has(activeSpaceId)) return
     const parsedMax = Number(maxResults)
     const parsedDimensions = Number(embeddingDimensions)
+    const parsedEvalDelta = Number(minEvalDelta)
+    if (!minEvalDelta.trim() || !Number.isFinite(parsedEvalDelta)) {
+      toast.error('Minimum eval delta must be a finite number')
+      return
+    }
     if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 50) {
       toast.error('Default results must be between 1 and 50')
       return
@@ -463,9 +481,10 @@ export default function RetrievalSettingsPage() {
       toast.error('Embedding dimensions must be between 64 and 4096')
       return
     }
+    const request = settingsRequest.current
     setSaving(true)
     try {
-      const updated = await spacesApi.updateRetrievalSettings(activeSpaceId, {
+      const pending = spacesApi.updateRetrievalSettings(activeSpaceId, {
         default_search_mode: settings.default_search_mode,
         rerank_enabled: settings.rerank_enabled,
         query_rewrite_enabled: settings.query_rewrite_enabled,
@@ -478,16 +497,25 @@ export default function RetrievalSettingsPage() {
         context_ops_scan_mode: settings.context_ops_scan_mode,
         embedding_dimensions: parsedDimensions,
         max_results_default: parsedMax,
-        ranking_config: settings.ranking_config,
+        ranking_config: {
+          ...settings.ranking_config,
+          eval_gate: { ...settings.ranking_config.eval_gate, min_primary_metric_delta: parsedEvalDelta },
+        },
       })
-      setSettings(updated)
+      pendingSaves.set(activeSpaceId, pending)
+      const updated = await pending
+      toast.success(request === settingsRequest.current ? 'Retrieval settings saved' : `Retrieval settings saved for ${title}`)
+      if (request !== settingsRequest.current) return
+      const saved = withRankingConfigDefaults(updated)
+      setSettings(saved)
+      setMinEvalDelta(String(saved.ranking_config.eval_gate.min_primary_metric_delta))
       setMaxResults(String(updated.max_results_default))
       setEmbeddingDimensions(String(updated.embedding_dimensions))
-      toast.success('Retrieval settings saved')
     } catch (error) {
-      toast.error(errMsg(error))
+      toast.error(request === settingsRequest.current ? errMsg(error) : `Could not save retrieval settings for ${title}: ${errMsg(error)}`)
     } finally {
-      setSaving(false)
+      pendingSaves.delete(activeSpaceId)
+      if (request === settingsRequest.current) setSaving(false)
     }
   }
 
@@ -603,13 +631,14 @@ export default function RetrievalSettingsPage() {
             </CardTitle>
             <div className="grid gap-3 md:grid-cols-[180px_180px]">
               <div className="space-y-1.5">
-                <Label>Minimum eval delta</Label>
+                <Label htmlFor="minimum-eval-delta">Minimum eval delta</Label>
                 <Input
                   type="number"
+                  id="minimum-eval-delta"
                   step="0.001"
-                  value={String(settings.ranking_config.eval_gate.min_primary_metric_delta)}
+                  value={minEvalDelta}
                   disabled={readOnly || saving}
-                  onChange={event => setRankingGate('min_primary_metric_delta', Number(event.target.value) || 0)}
+                  onChange={event => setMinEvalDelta(event.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
@@ -700,7 +729,7 @@ export default function RetrievalSettingsPage() {
                 checked={settings.external_egress_enabled}
                 disabled={readOnly || saving}
                 label="Allow external egress"
-                detail="Allows retrieval embeddings, query rewrite, rerank, and Context Brief synthesis to send visible content to configured providers."
+                detail="Allows retrieval embeddings, query rewrite, rerank and Context Brief synthesis to send visible content to configured providers, and each member's personal Assistant to give its model what that member can read in this Space."
                 onChange={value => patch('external_egress_enabled', value)}
               />
               <div className="rounded-md border border-border p-3">

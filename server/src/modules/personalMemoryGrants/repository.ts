@@ -1,6 +1,6 @@
 import {admitGrantOwner,admitGrantTarget} from './admission.js';
 import {randomUUID} from 'node:crypto';
-import {HttpError,dateIso,objectValue,optionalObject,optionalString,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
+import {isUniqueViolation,HttpError,dateIso,objectValue,optionalObject,optionalString,withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
 interface GrantRow {
   id: string;
   granting_user_id: string;
@@ -331,8 +331,4 @@ function maxItems(value: unknown): number | null {
   const parsed = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
   if (!Number.isFinite(parsed)) return null;
   return Math.max(1, Math.min(50, Math.trunc(parsed)));
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: string }).code === "23505";
 }

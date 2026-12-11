@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {afterEach, beforeAll, beforeEach, describe, expect, it} from 'vitest';
+import { pluginRolePointerId } from "../src/modules/agentRoles/rolePointer.js";
+import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
@@ -7,6 +8,8 @@ import {migrateOperationPlugin} from '../src/modules/plugins/operationMigrations
 import {pluginServiceFor} from '../src/modules/plugins/service.js';
 import {withTransaction} from '../src/db/tx.js';
 import {loadConfig} from '../src/config.js';
+import {readAccount} from '../src/modules/systemActions/moduleReads.js';
+import {agentRolePersonReads} from '../src/modules/agentRoles/personReads.js';
 import {useTestDatabase} from './support/testDatabase.js';
 import {seedSpaceMember, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
@@ -31,6 +34,14 @@ import {contentReadSql} from '../src/modules/access/contentAccessSql.js';
 import {RoomRosterService} from '../src/modules/rooms/rosterService.js';
 import {PgRoomRepository} from '../src/modules/rooms/repository.js';
 import {seedAgentWithVersion} from './support/domainSeeds.js';
+import {bindPluginProject} from '../src/modules/plugins/projectBindings.js';
+import {entryDelivery} from '../src/modules/agents/personalAccountDelivery.js';
+import {parseSourceDependencies, personalSourceRelease, serializeSourceDependencies, sourceDependenciesHeld, type SourceDependencyCollector} from '../src/modules/agents/personalSourceRelease.js';
+import {egressGroup, visibleEgressGroups, visibleNoticePointers, type EgressGroup} from '../src/modules/crossSpaceRetrieval/egressNotificationPointers.js';
+import {recordRunContentEgress} from '../src/modules/crossSpaceRetrieval/service.js';
+import {PERSONAL_ACCOUNT_READ_ACTION} from '@rainver/protocol';
+import {listSpecs} from '../src/modules/agentRoles/specs.js';
+import type {PersonalAccountReadResult} from '@rainver/protocol';
 
 /**
  * A plugin-scoped catalog Role is visible only while the plugin is enabled
@@ -58,6 +69,37 @@ beforeEach(async () => {
   __setAuthIdentityForTests({spaceId: space, userId: owner});
 });
 afterEach(async () => { __setAuthIdentityForTests(null); await app?.close(); });
+
+const bareRole = {resource_type: 'catalog_agent_role', id: roleId};
+
+/** The formal writers a personal Assistant read persists by (`personalAccountRead`): its receipt, then the Run's ledger
+ * record and the notices of a plugin Role named by its key alone, as written before plugin Roles carried their Project. */
+function noticeWriters(home: string) {
+  const receipt = async (run: string, read: {read: string; query?: Record<string, unknown>; params?: Record<string, unknown>; space_id?: string},
+    outcome: {count?: number; refused?: boolean} = {}) => {
+    const event = await new PgRunRepository(db.pool).appendRunEvent({run_id: run, space_id: home, event_type: 'action_completed', status: 'succeeded',
+      metadata_json: {action_id: PERSONAL_ACCOUNT_READ_ACTION, action_version: 1, ok: true,
+        account_read: {kind: 'entry', space_id: space, params: {}, query: {}, ...read},
+        model_delivery: outcome.refused ? {delivered: false, reason: 'unverifiable_source'} : {delivered: true, count: outcome.count ?? 1, withheld: 0}}});
+    expect(event).not.toBeNull();
+    return event!.id;
+  };
+  /** The Run's ledger record and notices; with `receiptEventId`, as the current writer names the receipt of its release. */
+  const record = (run: string, receiptEventId?: string) => recordRunContentEgress(db.pool, {sourceSpaceId: space, actorUserId: owner, personalSpaceId: home, runId: run,
+    sourcePointers: [bareRole], groups: [egressGroup([bareRole], 'catalog_agent_role')], notify: true, catalogRoot: config.catalogRoot, config,
+    ...(receiptEventId && {receiptEventId})});
+  /** The notices of the Run's ledger record to one member. */
+  const notices = async (run: string, user: string) => (await db.pool.query<{id: string}>(
+    `SELECT n.id FROM space_member_notifications n JOIN content_egress_records r ON r.id=n.pointer_metadata_json->>'egress_record_id'
+      WHERE n.space_id=$1 AND n.recipient_user_id=$2 AND r.target_run_id=$3 ORDER BY n.created_at,n.id`, [space, user, run])).rows.map(row => row.id);
+  const announced = async (run: string, user: string, receiptEventId?: string) => {
+    await record(run, receiptEventId);
+    const ids = await notices(run, user);
+    expect(ids).toHaveLength(1);
+    return ids[0]!;
+  };
+  return {receipt, record, notices, announced};
+}
 
 const listTool = 'plugin.phd_application.application.list';
 
@@ -96,6 +138,15 @@ describe('plugin-contributed Agent Roles', () => {
     expect(await ids('')).not.toContain(roleId);
     const detail = (await app.inject({method: 'GET', url: `/api/v1/agent-roles/${roleId}?project_id=${project}`})).json();
     expect(detail).toMatchObject({id: roleId, name: 'PhD Application Assistant', source_plugin_id: pid});
+    // The personal Assistant reads the same Role through the shared read: the same body, attributed to the role with
+    // the Project it was offered with, through that offer's own gate, and the Project by reference alone (never a
+    // content read); a plugin Role without that Project cannot be attributed.
+    const shared = await readAccount(db.pool, {userId: owner, config}, {kind: 'entry', read: 'agent_roles.get', space_id: space, params: {roleId}, query: {project_id: project}} as never) as {result: unknown};
+    expect(shared.result).toEqual(detail);
+    expect(agentRolePersonReads.get.pointers!(detail, {params: {roleId}, query: {project_id: project}})).toEqual([
+      {resource_type: 'catalog_agent_role', id: `${roleId}@${project}`, ownGate: true},
+      {resource_type: 'project', id: project, carriesContent: false, contentRead: false}]);
+    expect(agentRolePersonReads.get.pointers!(detail, {params: {roleId}, query: {}})).toContainEqual(null);
 
     // Created from the Role with the Project prefilled, as the plugin page does.
     const created = await app.inject({method: 'POST', url: `/api/v1/agent-roles/${roleId}/agents`, headers: {'idempotency-key': randomUUID()}, payload: {project_id: project}});
@@ -552,5 +603,352 @@ describe('plugin-contributed Agent Roles', () => {
       await restore();
       expect((await call()).httpStatus, `${at} restored`).toBe(200);
     }
+  });
+  it('pins a plugin Role read to the Project that offered it: its notice, release and continuation follow that offer through a formal unbind and rebind, another Project and a disable; a catalog Role and the global library are unaffected', async (ctx) => {
+    if (!db.available) return ctx.skip();
+    type Entry = Extract<PersonalAccountReadResult, {kind: 'entry'}>;
+    const colleague = randomUUID(), outsider = randomUUID(), other = randomUUID(), agent = randomUUID();
+    await seedSpaceMember(db.pool, {space, user: colleague});
+    await seedSpaceMember(db.pool, {space, user: outsider});
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, colleague]);
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,settings_json,created_at,updated_at) VALUES ($1,$2,$3,'Other','active','{}',now(),now())`, [other, space, owner]);
+    const actor = sessionActor({spaceId: space, userId: owner});
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, other));
+
+    const read = (request: Omit<Entry, 'kind' | 'space_id' | 'result'>) =>
+      readAccount(db.pool, {userId: owner, config}, {kind: 'entry', space_id: space, ...request} as never) as Promise<Entry>;
+    /** Released to the owner's model as the personal Assistant's release does: the rows' groups and what it pinned. */
+    const deliver = async (entry: Entry, pointersOf: (row: unknown) => Array<{resource_type: string; id: string} | null> | null) => {
+      const collected: SourceDependencyCollector = new Map();
+      const release = personalSourceRelease(db.pool, {agent_id: agent, space_id: space} as AgentRunRecord, owner, collected, async () => 'external_provider', config);
+      const delivery = await entryDelivery(db.pool, owner, entry, async spaces => new Map(spaces.map(id => [id, null])), release);
+      expect(delivery.delivered, JSON.stringify(delivery)).toBe(true);
+      const body = (entry as {result?: unknown}).result;
+      const rows: unknown[] = Array.isArray(body) ? body : [body];
+      const groups = rows.map(row => egressGroup((pointersOf(row) ?? []).filter(pointer => pointer !== null) as never, 'catalog_agent_role'));
+      return {collected, groups};
+    };
+    const held = (collected: SourceDependencyCollector, given: typeof config | undefined = config) => sourceDependenciesHeld(db.pool, space, collected.get(space)!,
+      {viewerUserId: owner, agentId: agent, destination: async () => 'external_provider', config: given});
+    const catalogs = {catalogRoot: config.catalogRoot, config};
+    const shown = async (user: string, groups: EgressGroup[], given = catalogs) => (await visibleEgressGroups(db.pool, space, user, groups, given)).length;
+    const roleFrom = async (projectId: string) => {
+      const query = {project_id: projectId};
+      const entry = await read({read: 'agent_roles.get', params: {roleId}, query});
+      return deliver(entry, row => agentRolePersonReads.get.pointers!(row, {params: {roleId}, query} as never));
+    };
+
+    // Offered through the bound Project: pinned to that offer, and announced only to a member it offers the Role to
+    // (the colleague reading the Project), never to a member outside it nor without the running configuration.
+    let given = await roleFrom(project);
+    const offer = {resource_type: 'catalog_agent_role', id: `${roleId}@${project}`, gate: 'role', level: 'full', generation: expect.any(String)};
+    expect(given.collected.get(space)!.roots).toContainEqual(offer);
+    expect(given.collected.get(space)!.roots).not.toContainEqual({resource_type: 'catalog_agent_role', id: roleId});
+    expect(await held(given.collected)).not.toBeNull();
+    expect([await shown(colleague, given.groups), await shown(outsider, given.groups)]).toEqual([1, 0]);
+    expect(await shown(colleague, given.groups, {catalogRoot: config.catalogRoot} as never)).toBe(0);
+
+    // The formal unbind: not offered there any more — no continuation, no notice, no read.
+    await withTransaction(db.pool, tx => unbindPluginProject(tx, config, actor, pid, project));
+    expect(await held(given.collected)).toBeNull();
+    expect(await shown(colleague, given.groups)).toBe(0);
+    expect((await app.inject({method: 'GET', url: `/api/v1/agent-roles/${roleId}?project_id=${project}`})).statusCode).toBe(404);
+    // Bound again by the same writer: offered and announced again, but the earlier delivery is not continued; a fresh
+    // read is.
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    expect(await shown(colleague, given.groups)).toBe(1);
+    expect(await held(given.collected)).toBeNull();
+    given = await roleFrom(project);
+    expect(await held(given.collected)).not.toBeNull();
+
+    // Through another bound Project the colleague does not read: its own offer, never announced to them.
+    const elsewhere = await roleFrom(other);
+    expect(elsewhere.collected.get(space)!.roots).toContainEqual({...offer, id: `${roleId}@${other}`});
+    expect([await shown(colleague, elsewhere.groups), await shown(outsider, elsewhere.groups)]).toEqual([0, 0]);
+    // The colleague reading the Project they do not read finds no Role at all.
+    __setAuthIdentityForTests({spaceId: space, userId: colleague});
+    expect((await app.inject({method: 'GET', url: `/api/v1/agent-roles/${roleId}?project_id=${other}`})).statusCode).toBe(404);
+    __setAuthIdentityForTests({spaceId: space, userId: owner});
+
+    // The plugin disabled: neither delivery continues and neither is announced.
+    await withTransaction(db.pool, tx => pluginServiceFor(config).disablePlugin(tx, pid, space, owner));
+    expect([await held(given.collected), await held(elsewhere.collected)]).toEqual([null, null]);
+    expect(await shown(colleague, given.groups)).toBe(0);
+
+    // A catalog Role, read from the global library or its own page: named by its key alone, judged by the catalog,
+    // continued and announced to every member as before.
+    const [catalogRole] = (await listSpecs(config, {db: db.pool, spaceId: space, userId: owner}))
+      .filter(role => !role.pluginId && role.visibility !== 'system_internal');
+    expect(catalogRole).toBeDefined();
+    const single = await deliver(await read({read: 'agent_roles.get', params: {roleId: catalogRole!.key}, query: {}}),
+      row => agentRolePersonReads.get.pointers!(row, {params: {roleId: catalogRole!.key}, query: {}} as never));
+    expect(single.collected.get(space)!.roots).toContainEqual({resource_type: 'catalog_agent_role', id: catalogRole!.key});
+    expect(await held(single.collected)).not.toBeNull();
+    expect([await shown(colleague, single.groups), await shown(outsider, single.groups)]).toEqual([1, 1]);
+    const library = await read({read: 'agent_roles.list', query: {}});
+    const listed = await deliver(library, row => agentRolePersonReads.list.pointers!(row, {params: {}, query: {}} as never));
+    expect(listed.collected.get(space)!.roots.every(root => root.resource_type !== 'catalog_agent_role' || !root.id.includes('@'))).toBe(true);
+    expect(await held(listed.collected)).not.toBeNull();
+
+    // A record from before plugin Roles were pinned to their whole supply (version 13) holding one is withdrawn; a
+    // catalog Role's key, or a plugin Role's as the catalog listing names it, is read at the current version.
+    const stored = serializeSourceDependencies(single.collected.get(space)!);
+    const bare = {...stored, roots: [{resource_type: 'catalog_agent_role', id: roleId}]};
+    expect(parseSourceDependencies({...bare, version: 11})).toBeNull();
+    expect(parseSourceDependencies({...bare, version: 13})).toBeNull();
+    expect(parseSourceDependencies({...bare, version: 14})).not.toBeNull();
+    expect(parseSourceDependencies({...stored, version: 13})).not.toBeNull();
+  });
+  it('continues a plugin Role delivery only at the supply it was released under: the running package, a disable and re-enable within one millisecond and an archived Project stop it; a renamed Project and another binding do not', async (ctx) => {
+    if (!db.available) return ctx.skip();
+    type Entry = Extract<PersonalAccountReadResult, {kind: 'entry'}>;
+    const agent = randomUUID(), other = randomUUID();
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,settings_json,created_at,updated_at) VALUES ($1,$2,$3,'Other','active','{}',now(),now())`, [other, space, owner]);
+    const actor = sessionActor({spaceId: space, userId: owner});
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    const given = async () => {
+      const query = {project_id: project};
+      const entry = await readAccount(db.pool, {userId: owner, config}, {kind: 'entry', space_id: space, read: 'agent_roles.get', params: {roleId}, query} as never) as Entry;
+      const collected: SourceDependencyCollector = new Map();
+      const release = personalSourceRelease(db.pool, {agent_id: agent, space_id: space} as AgentRunRecord, owner, collected, async () => 'external_provider', config);
+      expect((await entryDelivery(db.pool, owner, entry, async spaces => new Map(spaces.map(id => [id, null])), release)).delivered).toBe(true);
+      return collected;
+    };
+    const held = (collected: SourceDependencyCollector, given: typeof config = config) => sourceDependenciesHeld(db.pool, space, collected.get(space)!,
+      {viewerUserId: owner, agentId: agent, destination: async () => 'external_provider', config: given});
+
+    let collected = await given();
+    expect(await held(collected)).not.toBeNull();
+    // Unrelated changes: the Project renamed, the plugin bound to another Project.
+    await db.pool.query(`UPDATE projects SET name='Renamed', updated_at=now() WHERE id=$1`, [project]);
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, other));
+    expect(await held(collected)).not.toBeNull();
+    // A server that does not run this plugin's package (another composition): nothing to judge the offer by.
+    expect(await held(collected, loadConfig({SERVER_DATABASE_URL: db.connectionUri}))).toBeNull();
+    expect(await held(collected)).not.toBeNull();
+
+    // Disabled and enabled again by the formal writer within one millisecond: the row keeps its id and its stamp, but
+    // its revision moved, so the delivery is not continued; a fresh read is.
+    const enablement = async () => (await db.pool.query<{id: string; enabled: boolean; updated_at: Date; access_revision: number}>(
+      'SELECT id,enabled,updated_at,access_revision FROM official_plugin_enablements WHERE plugin_id=$1 AND (space_id=$2 OR user_id=$3)', [pid, space, owner])).rows;
+    const [before] = await enablement();
+    vi.useFakeTimers({toFake: ['Date'], now: before!.updated_at});
+    try {
+      await withTransaction(db.pool, tx => pluginServiceFor(config).disablePlugin(tx, pid, space, owner));
+      await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    } finally { vi.useRealTimers(); }
+    const [after] = await enablement();
+    expect({...after, access_revision: undefined}).toEqual({...before, access_revision: undefined});
+    expect(after!.access_revision).toBe(before!.access_revision + 2);
+    expect(await held(collected)).toBeNull();
+    collected = await given();
+    expect(await held(collected)).not.toBeNull();
+
+    // The Project archived: not offered, not continued. Restored: the Role (the server catalog's text, no Project
+    // content) is offered again and the delivery continues.
+    await db.pool.query(`UPDATE projects SET status='archived' WHERE id=$1`, [project]);
+    expect(await held(collected)).toBeNull();
+    await db.pool.query(`UPDATE projects SET status='active' WHERE id=$1`, [project]);
+    expect(await held(collected)).not.toBeNull();
+  });
+
+  it('shows a stored notice naming a plugin Role by its key alone only by the source its ledger record proves: an Agent role read through a Project the member still sees it offered in, or the server catalog', async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const colleague = randomUUID(), other = randomUUID(), home = randomUUID();
+    await seedSpaceMember(db.pool, {space, user: colleague});
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, colleague]);
+    await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,settings_json,created_at,updated_at) VALUES ($1,$2,$3,'Other','active','{}',now(),now())`, [other, space, owner]);
+    await db.pool.query(`INSERT INTO spaces (id,name,type,created_at,updated_at) VALUES ($1,'Home','personal',now(),now())`, [home]);
+    await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())`, [randomUUID(), home, owner]);
+    const actor = sessionActor({spaceId: space, userId: owner});
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, other));
+    const catalogs = {catalogRoot: config.catalogRoot, config};
+    const {receipt, announced} = noticeWriters(home);
+
+
+    /** A notice as one written before plugin Roles were named with their Project, persisted by the formal writers: each
+     * read's receipt (`appendRunEvent`), then the ledger record and its notice (`recordRunContentEgress`). */
+    const notice = async (reads: Array<{read: string; query?: Record<string, unknown>; space_id?: string}> | null) => {
+      const run = randomUUID();
+      await seedRun(db.pool, {id: run, space: home, owner, agent: randomUUID(), version: randomUUID()});
+      if (!reads) {
+        const id = randomUUID();
+        await db.pool.query(`INSERT INTO space_member_notifications (id,space_id,recipient_user_id,event_type,pointer_metadata_json,created_at)
+          VALUES ($1,$2,$3,'content_egress',$4::jsonb,now())`, [id, space, colleague, JSON.stringify({
+            actor_user_id: owner, destination: 'assistant_model', created_at: new Date().toISOString(),
+            source_pointer_groups: [egressGroup([bareRole], 'catalog_agent_role')],
+          })]);
+        return id;
+      }
+      const [read] = reads;
+      return announced(run, colleague, read && await receipt(run, read));
+    };
+    const listed = async (id: string) => {
+      const {rows: [row]} = await db.pool.query<{pointer_metadata_json: Record<string, unknown>}>('SELECT pointer_metadata_json FROM space_member_notifications WHERE id=$1', [id]);
+      return (await visibleNoticePointers(db.pool, space, colleague, row!.pointer_metadata_json, catalogs)).length;
+    };
+
+    const throughProject = await notice([{read: 'agent_roles.get', params: {roleId}, query: {project_id: project}} as never]);
+    const throughOther = await notice([{read: 'agent_roles.list', query: {project_id: ` ${other} `}}]);
+    const fromCatalog = await notice([{read: 'catalog.agent_roles'}]);
+    const roleWithoutProject = await notice([{read: 'agent_roles.list', query: {}}]);
+    const elsewhere = await notice([{read: 'agent_roles.get', query: {project_id: project}, space_id: home}]);
+    const noReceipts = await notice([]);
+    const noRecord = await notice(null);
+    // The Project the colleague reads still offers the Role; another Project they do not read does not; the catalog's
+    // listing is every member's; a Role read with no Project, receipts of another Space, none, or no record prove nothing.
+    expect(await Promise.all([throughProject, throughOther, fromCatalog, roleWithoutProject, elsewhere, noReceipts, noRecord].map(listed)))
+      .toEqual([1, 0, 1, 0, 0, 0, 0]);
+    // A notice is judged when it is written as before: a key alone there is the catalog's listing.
+    expect(await visibleEgressGroups(db.pool, space, colleague, [egressGroup([{resource_type: 'catalog_agent_role', id: roleId}], 'catalog_agent_role')], catalogs)).toHaveLength(1);
+
+    // The formal unbind withdraws the Project's notice; bound again, it is shown again.
+    await withTransaction(db.pool, tx => unbindPluginProject(tx, config, actor, pid, project));
+    expect(await listed(throughProject)).toBe(0);
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    expect(await listed(throughProject)).toBe(1);
+    // The colleague's access to the Project revoked: withdrawn; the catalog's notice stays.
+    await db.pool.query(`DELETE FROM project_members WHERE project_id=$1 AND user_id=$2`, [project, colleague]);
+    expect([await listed(throughProject), await listed(fromCatalog)]).toEqual([0, 1]);
+  });
+
+  it('attributes a stored notice naming a plugin Role by its key alone to the one delivery that wrote it: in a Run mixing catalog and Project reads, refusals and zero-row reads, no other read of the Run and no later one proves its source', async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const colleague = randomUUID(), stranger = randomUUID(), home = randomUUID();
+    for (const user of [colleague, stranger]) await seedSpaceMember(db.pool, {space, user});
+    // The colleague reads the Project; the stranger is a member of the Space only.
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, colleague]);
+    await db.pool.query(`INSERT INTO spaces (id,name,type,created_at,updated_at) VALUES ($1,'Home','personal',now(),now())`, [home]);
+    await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())`, [randomUUID(), home, owner]);
+    const actor = sessionActor({spaceId: space, userId: owner});
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    const catalogs = {catalogRoot: config.catalogRoot, config};
+    const {receipt, record, notices, announced} = noticeWriters(home);
+    const newRun = async () => {
+      const run = randomUUID();
+      await seedRun(db.pool, {id: run, space: home, owner, agent: randomUUID(), version: randomUUID()});
+      return run;
+    };
+    const shown = async (id: string) => {
+      const {rows: [row]} = await db.pool.query<{recipient_user_id: string; pointer_metadata_json: Record<string, unknown>}>(
+        'SELECT recipient_user_id, pointer_metadata_json FROM space_member_notifications WHERE id=$1', [id]);
+      return (await visibleNoticePointers(db.pool, space, row!.recipient_user_id, row!.pointer_metadata_json, catalogs)).length;
+    };
+    const fromProject = {read: 'agent_roles.list', query: {project_id: project}};
+    const fromCatalog = {read: 'catalog.agent_roles'};
+
+    // One Run: a Project read of no rows and a refused one, then the catalog's listing that delivered the Role and
+    // announced it, then a Project read that delivered it (each member already told: no new notice) and a refusal.
+    const mixed = await newRun();
+    await receipt(mixed, fromProject, {count: 0});
+    await receipt(mixed, fromProject, {refused: true});
+    const catalogReceipt = await receipt(mixed, fromCatalog);
+    const catalogNotices = [await announced(mixed, colleague, catalogReceipt), (await notices(mixed, stranger))[0]!];
+    await record(mixed, await receipt(mixed, fromProject));
+    await receipt(mixed, {read: 'agent_roles.get', params: {roleId}, query: {project_id: project}}, {refused: true});
+    expect([...await notices(mixed, colleague), ...await notices(mixed, stranger)]).toEqual(catalogNotices);
+    // Its notices came from the catalog's listing, every member's: shown to the Project's reader and to the member
+    // outside it alike, whatever the Run read before or after.
+    expect(await Promise.all(catalogNotices.map(shown))).toEqual([1, 1]);
+
+    // A Run whose catalog read came first and whose Project read delivered the Role and announced it: judged by that
+    // Project's offer — the colleague's, not the stranger's — and withdrawn by the formal unbind, while the catalog's
+    // notices stay.
+    const throughProject = await newRun();
+    await receipt(throughProject, fromCatalog);
+    const projectReceipt = await receipt(throughProject, fromProject);
+    const projectNotices = [await announced(throughProject, colleague, projectReceipt), (await notices(throughProject, stranger))[0]!];
+    expect(await Promise.all(projectNotices.map(shown))).toEqual([1, 0]);
+    await withTransaction(db.pool, tx => unbindPluginProject(tx, config, actor, pid, project));
+    expect(await Promise.all([...projectNotices, ...catalogNotices].map(shown))).toEqual([0, 0, 1, 1]);
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+
+    // A notice whose own delivery proves no source (a Role read with no Project), followed by a catalog listing in the
+    // same Run: the later read does not prove the earlier notice — hidden from both.
+    const unproven = await newRun();
+    const unprovenReceipt = await receipt(unproven, {read: 'agent_roles.list', query: {}});
+    const unprovenNotices = [await announced(unproven, colleague, unprovenReceipt), (await notices(unproven, stranger))[0]!];
+    await record(unproven, await receipt(unproven, fromCatalog));
+    expect(await Promise.all(unprovenNotices.map(shown))).toEqual([0, 0]);
+
+    // A single Role's read delivered only the Role it named: a notice of another key is not proven by it.
+    const otherKey = await newRun();
+    const otherReceipt = await receipt(otherKey, {read: 'agent_roles.get', params: {roleId: `${pid}.other`}, query: {project_id: project}});
+    expect(await shown(await announced(otherKey, colleague, otherReceipt))).toBe(0);
+  });
+
+  it('attributes a notice naming a plugin Role by its key alone to the receipt it names; hides a bare plugin Role without that link even when later timestamps line up', async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const colleague = randomUUID(), stranger = randomUUID(), home = randomUUID();
+    for (const user of [colleague, stranger]) await seedSpaceMember(db.pool, {space, user});
+    await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, project, colleague]);
+    await db.pool.query(`INSERT INTO spaces (id,name,type,created_at,updated_at) VALUES ($1,'Home','personal',now(),now())`, [home]);
+    await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())`, [randomUUID(), home, owner]);
+    const actor = sessionActor({spaceId: space, userId: owner});
+    await withTransaction(db.pool, tx => pluginServiceFor(config).enablePlugin(tx, pid, space, owner, {}));
+    await withTransaction(db.pool, tx => bindPluginProject(tx, config, actor, pid, project));
+    const catalogs = {catalogRoot: config.catalogRoot, config};
+    const {receipt, notices, announced} = noticeWriters(home);
+    const newRun = async () => {
+      const run = randomUUID();
+      await seedRun(db.pool, {id: run, space: home, owner, agent: randomUUID(), version: randomUUID()});
+      return run;
+    };
+    const metadataOf = async (id: string) => (await db.pool.query<{pointer_metadata_json: Record<string, unknown>}>(
+      'SELECT pointer_metadata_json FROM space_member_notifications WHERE id=$1', [id])).rows[0]!.pointer_metadata_json;
+    const shown = async (id: string) => {
+      const {rows: [row]} = await db.pool.query<{recipient_user_id: string}>('SELECT recipient_user_id FROM space_member_notifications WHERE id=$1', [id]);
+      return (await visibleNoticePointers(db.pool, space, row!.recipient_user_id, await metadataOf(id), catalogs)).length;
+    };
+    const both = async (run: string, receiptEventId?: string) => [await announced(run, colleague, receiptEventId), (await notices(run, stranger))[0]!];
+    /** Moves a receipt's time to `at` (the app clock that wrote it, as it may read). */
+    const stamp = (event: string, at: string) => db.pool.query('UPDATE run_events SET created_at=$2::timestamptz WHERE id=$1', [event, at]);
+    const fromProject = {read: 'agent_roles.list', query: {project_id: project}};
+    const fromCatalog = {read: 'catalog.agent_roles'};
+
+    const legacy = await newRun();
+    const written = await receipt(legacy, fromProject);
+    const legacyNotices = await both(legacy);
+    const noticeTime = Date.parse(String((await metadataOf(legacyNotices[0]!)).created_at));
+    await stamp(written, new Date(noticeTime - 10).toISOString());
+    expect(await Promise.all(legacyNotices.map(shown))).toEqual([0, 0]);
+    // The next receipt's time falls between the previous receipt and its notice, with event times still increasing.
+    // Timestamp order alone would incorrectly attribute the Project's Role to a later catalog read.
+    const later = await receipt(legacy, fromCatalog);
+    await stamp(later, new Date(noticeTime - 5).toISOString());
+    expect(await Promise.all(legacyNotices.map(shown))).toEqual([0, 0]);
+
+    // A catalog receipt with plausible timing also proves nothing without a link to the notice.
+    const catalogRun = await newRun();
+    await receipt(catalogRun, fromCatalog);
+    expect(await Promise.all((await both(catalogRun)).map(shown))).toEqual([0, 0]);
+
+    // Explicit Project offers and unrelated pointers on an older grouped notice keep their own gates.
+    const scoped = {resource_type: 'catalog_agent_role', id: pluginRolePointerId(roleId, project)};
+    const catalog = {resource_type: 'server_catalog', id: 'summary'};
+    const older = {...await metadataOf(legacyNotices[0]!), source_pointer_groups: [
+      egressGroup([bareRole], 'catalog_agent_role'), egressGroup([scoped], 'catalog_agent_role'), egressGroup([catalog], 'server_catalog'),
+    ]};
+    expect(await visibleNoticePointers(db.pool, space, colleague, older, catalogs)).toEqual([scoped, catalog]);
+    expect(await visibleNoticePointers(db.pool, space, stranger, older, catalogs)).toEqual([catalog]);
+
+    // The current writer names its receipt: a catalog notice stays every member's even with a later Project read
+    // stamped in its very millisecond, and a Project notice stays the Project reader's alone.
+    const named = await newRun();
+    const catalogReceipt = await receipt(named, fromCatalog);
+    const namedNotices = await both(named, catalogReceipt);
+    expect((await metadataOf(namedNotices[0]!)).receipt_event_id).toBe(catalogReceipt);
+    const after = await receipt(named, fromProject);
+    await stamp(after, String((await metadataOf(namedNotices[0]!)).created_at));
+    expect(await Promise.all(namedNotices.map(shown))).toEqual([1, 1]);
+    const namedProject = await newRun();
+    const projectReceipt = await receipt(namedProject, fromProject);
+    expect(await Promise.all((await both(namedProject, projectReceipt)).map(shown))).toEqual([1, 0]);
   });
 });

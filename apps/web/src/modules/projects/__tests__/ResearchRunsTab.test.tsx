@@ -7,6 +7,7 @@ import { inquiryApi, projectResearchApi, projectsApi } from '../../../api/client
 import { clearTabResidue } from '../../../lib/sessionResidue'
 import { REVIEW_ATTENTION_CHANGED_EVENT } from '../../../core/reviewAttention'
 import { toast } from 'sonner'
+import i18n from '../../../i18n'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user-1' }) }))
@@ -73,6 +74,43 @@ describe('Research Runs tab', () => {
     id: 'operation-1', kind: 'research', title: 'Evidence search', status: 'waiting_review',
     progress_json: { workflow_id: 'workflow-1' }, created_at: '', updated_at: '', steps: [], links: [],
   }
+
+  it('reads checkpoints only for the selected workflow', async () => {
+    vi.mocked(projectsApi.operations).mockResolvedValue([
+      operation,
+      { ...operation, id: 'operation-2', progress_json: { workflow_id: 'workflow-2' } },
+    ] as never)
+    renderTab(path + '&workflow_id=workflow-1')
+    expect(await screen.findByText('Does batching improve throughput?')).toBeVisible()
+    expect(projectsApi.operations).toHaveBeenCalledExactlyOnceWith('project-1', 'research')
+    expect(projectResearchApi.checkpoints).toHaveBeenCalledExactlyOnceWith('project-1', 'workflow-1')
+  })
+
+  it('localizes checkpoint usage in the research run', async () => {
+    vi.mocked(projectsApi.operations).mockResolvedValue([operation] as never)
+    vi.mocked(projectResearchApi.checkpoints).mockResolvedValue([{
+      ...checkpoint,
+      review: {
+        type: 'screening', title: 'Screening results', description: '', decision_scope: 'batch',
+        decision_help: '', summary: {}, items: [], item_count: 0, displayed_item_count: 0, truncated: false,
+        usage: {
+          agent_run_count: 2, completed_agent_run_count: 1, input_tokens: 1234, output_tokens: null,
+          total_tokens: null, estimated_cost_usd: 0.0123, cost_known: true, model_names: ['test-model'],
+        },
+      },
+    }] as never)
+    await i18n.changeLanguage('zh-CN')
+    try {
+      const view = renderTab()
+      expect(await screen.findByText('处理用量')).toBeVisible()
+      expect(screen.getByText('输入词元：1,234')).toBeVisible()
+      expect(screen.getByText('输出词元：未上报')).toBeVisible()
+      expect(screen.getByText('预计费用：US$0.0123')).toBeVisible()
+      view.unmount()
+    } finally {
+      await i18n.changeLanguage('en')
+    }
+  })
 
   it('shows loading and read failure before retrying the batch', async () => {
     vi.mocked(projectsApi.operations)

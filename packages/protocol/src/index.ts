@@ -57,6 +57,7 @@ export * from "./runtimeAuthority.js";
 
 // Ambient CLI session import contracts
 export * from "./ambientSessions.js";
+export * from "./ambientImages.js";
 
 // Identity introspection contract
 export * from "./auth.js";
@@ -94,6 +95,7 @@ export * from "./policy.js";
 
 // Registry-driven System Action contracts
 export * from "./systemActions.js";
+export { objectActionIdsForType } from "./objectActions.js";
 
 // Registry-driven native Automation target contracts
 export * from "./automationTargets.js";
@@ -200,6 +202,7 @@ export * from './runtimeFailures.js';
 export * from './taskLifecycle.js';
 export * from './taskSpacePlacement.js';
 export * from './taskBoardPlanJob.js';
+export { TaskScheduleDateSchema } from './taskCreateInput.js';
 export * from './sourceBackfillOperations.js';
 
 export * from "./evolutionBundle.js";
@@ -243,6 +246,7 @@ export * from './roomOperations.js';
 export * from './projectAgents.js';
 export * from './agentGroupOperations.js';
 export * from './runOperations.js';
+export * from './browserPage.js';
 export * from './sessionOperations.js';
 
 export * from './projectExecutionOperations.js';
@@ -313,3 +317,6 @@ export * from './pluginProjectBindings.js';
 export * from './accountWorkspaceOperations.js';
 
 export * from "./notifications.js";
+export * from "./noteBlockReferences.js";
+
+export * from "./noteQueries.js";

@@ -92,12 +92,15 @@ logged into is what it uses (B67 — a *backend* override still comes only from
 control-plane injection, and the daemon's `filterAmbientEnv` allowlist is what
 enforces it).
 
-For a network-enabled Claude subscription Run with a read-only login mount,
-the daemon checks the installation's expiry and lets the native CLI renew
-before launch if needed. Concurrent launches share preparation of that store.
+For a network-enabled Claude subscription Run on Linux, the daemon checks the
+installation's file-backed expiry and lets the native CLI renew before
+launch if needed. Concurrent launches share preparation of that store.
+Claude's background capability probe defers when that store needs renewal.
 Only readiness crosses the Host boundary. A rejected login uses the existing
 interactive sign-in path, and an unavailable renewal uses the Run's retry
 guidance. See the [Host login lifecycle](hosts.md#login-state-one-per-host--installation).
+Claude's login status uses the same local expiry and token presence check, so
+a native credential file that retains only metadata reports signed out.
 
 ## Subscription quota
 
@@ -160,6 +163,14 @@ failed re-read of the list keeps the cards already shown unless access was
 refused. Other pools are unaffected. Per-pool refresh uses the existing
 Host-owner / built-in-instance-admin endpoint; the server joins concurrent
 probes of the same copy.
+The Claude Code quota probe uses the existing access token. If access is
+missing or expired and a usable refresh token remains, the probe waits for
+native renewal. The server keeps the previous quota, account and measurement
+time and displays the renewal message. An unreadable credential file is also
+temporary. A confirmed missing login, expired grant or account change ends the
+reading. [Host OAuth logs](hosts.md#login-state-one-per-host--installation)
+record which condition applied.
+
 Private Host names/readings are filtered before account grouping; the built-in
 quota remains instance-admin readable under the existing quota gate. Historical
 Token accounting and Room admission rules are unchanged. API-key plan collectors now have an owner-only, in-process path in

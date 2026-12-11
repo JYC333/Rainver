@@ -1,5 +1,5 @@
 import { RevokedResumeResourceError } from "../runtimeContext/resumedResources.js";
-import {admitDelegatedExecutionWorkspace} from '../projectFolders/workspaceAdmission.js';
+import {admitExecutionWorkspaces,type ExecutionWorkspaceScopes} from '../projectFolders/workspaceAdmission.js';
 import {checkpointWorkspaceRun} from "../hosts/workspaceCheckpoints.js";
 import {ExecutionWorkspaceRefSchema} from "@rainver/protocol";
 import { pendingAutomaticSummaryId } from "../agentGroups/autoHandoff.js";
@@ -416,6 +416,7 @@ export interface RunExecutionInput extends RunExecuteRequest {
   workspace_reply_sink?:(finish:(gate:{allowed:boolean;reason?:string;deadline_signal?:AbortSignal})=>Promise<RunAdapterResultEnvelope>,release?:()=>void)=>void;
   /** Canonical server-resolved attachment mounts for a server Host launch. */
   workspace_mounts?: Array<{ workspace_location_id: string; access_mode: "read" | "write"; path: string }>;
+  workspace_scopes?: ExecutionWorkspaceScopes;
   /** Set by `executeRun` from `preparedRuntime.execution_port`. `invokeAdapterUnbounded` reads it to send a `local_cli` run to `executeRemoteHostCliAdapter`. Do not add a server-process CLI executor for that run. */
   execution_port?: HostExecutionPort | null;
 }
@@ -922,7 +923,9 @@ export class RunOrchestrationService {
       // state advance. Never roll an already-started Run back to queued.
       const executionPort = await this.resolveExecutionPort(routedRun);
       const resolved = await this.enforceRuntimePolicy(routedRun, input, executionPort.hostKind);
-      if(this.config.databaseUrl)await admitDelegatedExecutionWorkspace(getDbPool(this.config.databaseUrl),routedRun,executionPort,this.config,this.adapters.hostCli?.connectionRegistry);
+      const workspaceScopes = this.config.databaseUrl && dispatchesToHostDaemon(resolved.runtime_key)
+        ? await admitExecutionWorkspaces(getDbPool(this.config.databaseUrl), routedRun, executionPort, this.config, this.adapters.hostCli?.connectionRegistry)
+        : undefined;
       const claim = await this.repository.claimRunExecution({
         run_id: run.id,
         space_id: run.space_id,
@@ -1020,6 +1023,7 @@ export class RunOrchestrationService {
       );
       const effectiveInput: RunExecutionInput = {
         ...input,
+        workspace_scopes: workspaceScopes,
         adapter_config: resolved.adapter_config,
         risk_level: resolved.risk_level,
         ...(executionPort.workspaceMounts && executionPort.workspaceMounts.length > 0
@@ -2583,6 +2587,7 @@ export class RunOrchestrationService {
           process_registry: this.adapters.processRegistry,
           workspace: input.execution_port.workspace,
           workspace_access: input.execution_port.workspaceAccess,
+          workspace_scopes: input.workspace_scopes,
           // Only the built-in host is capped: bubblewrap has no cgroups, so
           // the container's own limits and this count are all there is. A
           // paired machine is its owner's to size.

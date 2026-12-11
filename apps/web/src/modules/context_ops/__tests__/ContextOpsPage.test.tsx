@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import type { ContextOpsArtifactSummary, ContextOpsDrilldown, ContextOpsSummary } from '@rainver/protocol'
@@ -9,11 +9,12 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }))
 
+let activeSpaceId = 'space-1'
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({
-    activeSpaceId: 'space-1',
+    activeSpaceId,
     activeSpaceName: 'Space One',
-    spaces: [{ id: 'space-1', name: 'Space One', role: 'owner' }],
+    spaces: [{ id: activeSpaceId, name: 'Test Space', role: 'owner' }],
   }),
 }))
 
@@ -107,8 +108,72 @@ function drilldown(artifacts: ContextOpsArtifactSummary[]): ContextOpsDrilldown 
 
 describe('ContextOpsPage drill-down', () => {
   beforeEach(() => {
+    activeSpaceId = 'space-1'
     vi.clearAllMocks()
     vi.mocked(contextOpsApi.summary).mockResolvedValue(summary)
+  })
+
+  it('ignores a late summary from the previous space', async () => {
+    let resolveOld!: (value: ContextOpsSummary) => void
+    vi.mocked(contextOpsApi.summary).mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+    const { rerender } = render(<ContextOpsPage />)
+
+    activeSpaceId = 'space-2'
+    vi.mocked(contextOpsApi.summary).mockResolvedValue({ ...summary, space_id: activeSpaceId })
+    rerender(<ContextOpsPage />)
+    expect(await screen.findByText('stale projections')).toBeVisible()
+    await act(async () => {
+      resolveOld({
+        ...summary,
+        index_freshness: { ...summary.index_freshness, stale_projection_count: 12345 },
+      })
+    })
+    expect(screen.queryByText('12345')).not.toBeInTheDocument()
+  })
+
+  it('uses a valid result count for fractional input in presets and comparisons', async () => {
+    const storageKey = 'context_ops.explain_presets.space-1'
+    vi.mocked(knowledgeApi.explain).mockResolvedValue({ artifact_id: null } as never)
+    render(<ContextOpsPage />)
+    fireEvent.change(await screen.findByPlaceholderText('query'), { target: { value: 'test query' } })
+    fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '0.5' } })
+    const [targetA, targetB] = screen.getAllByPlaceholderText('Paste an internal identifier')
+    fireEvent.change(targetA!, { target: { value: 'target-a' } })
+    fireEvent.change(targetB!, { target: { value: 'target-b' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save preset' }))
+    const presets = JSON.parse(localStorage.getItem(storageKey) ?? '[]')
+    localStorage.removeItem(storageKey)
+    expect(presets).toEqual([expect.objectContaining({ maxResults: 1 })])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    await waitFor(() => expect(knowledgeApi.explain).toHaveBeenCalledTimes(2))
+    expect(knowledgeApi.explain).toHaveBeenNthCalledWith(1, expect.objectContaining({ max_results: 1 }))
+    expect(knowledgeApi.explain).toHaveBeenNthCalledWith(2, expect.objectContaining({ max_results: 1 }))
+  })
+
+  it('refreshes the expanded report list after saving an Explain comparison', async () => {
+    const reports: ContextOpsArtifactSummary[] = []
+    vi.mocked(contextOpsApi.drilldown).mockImplementation(async () => ({
+      ...drilldown([...reports]), section: 'explain_reports',
+    }))
+    vi.mocked(knowledgeApi.explain).mockImplementation(async () => {
+      const id = String(reports.length + 1)
+      reports.push({ ...report(id, `Explain result ${id}`), artifact_type: 'retrieval_explain_report' })
+      return { artifact_id: id } as never
+    })
+    render(<ContextOpsPage />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'View saved explain reports' }))
+    await waitFor(() => expect(contextOpsApi.drilldown).toHaveBeenCalledTimes(1))
+    fireEvent.change(screen.getByPlaceholderText('query'), { target: { value: 'test query' } })
+    const [targetA, targetB] = screen.getAllByPlaceholderText('Paste an internal identifier')
+    fireEvent.change(targetA!, { target: { value: 'target-a' } })
+    fireEvent.change(targetB!, { target: { value: 'target-b' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+
+    expect(await screen.findByText('Explain result 1')).toBeVisible()
+    expect(screen.getByText('Explain result 2')).toBeVisible()
+    expect(contextOpsApi.drilldown).toHaveBeenCalledTimes(2)
   })
 
   it('lists the report a scan just created in an already expanded drill-down', async () => {

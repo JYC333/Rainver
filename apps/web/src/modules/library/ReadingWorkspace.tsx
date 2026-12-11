@@ -3,7 +3,7 @@ import {ReadingMethodEntry} from '../prompts/ReadingMethodEntry'
 import { toast } from 'sonner'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { ReadingItemPreview } from './ReadingItemPreview'
-import {ReadingItemCard} from './ReadingItemCard'
+import {ReadingItemCard,nextReadingStatus} from './ReadingItemCard'
 import {useReadingDensity,ReadingDensityControls} from './readingDensity'
 import {topicTitle} from '../sources/topics/topicTitle'
 import {ReadingGoals,useScopeTopics} from './ReadingGoals'
@@ -16,7 +16,7 @@ import { readingHref, readingHrefReturning } from './readingLinks'
 import { ReadingStart } from './ReadingStart'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { clearReadingReturn, readingReturnFor, saveReadingReturn, saveReadingSequence, sequenceEntry } from './readingSequence'
+import { clearReadingReturn, isReadingReturnFresh, readingReturnFor, saveReadingReturn, saveReadingSequence, sequenceEntry } from './readingSequence'
 import { scrollBehavior } from '../../lib/motion'
 import type { ReadingItem } from '@rainver/protocol'
 import { useSpace } from '../../contexts/SpaceContext'
@@ -34,14 +34,13 @@ import { PersonalBriefingPanel } from './briefing/PersonalBriefingPanel'
 const RETURN_WINDOW_MAX = 150
 
 export default function ReadingWorkspace({ projectId }: { projectId?: string }) {
-  const { activeSpaceId } = useSpace()
+  const { activeSpaceId, userId } = useSpace()
   const { t } = useAppTranslation()
   if (!activeSpaceId) return <p>{t('reading.chooseSpace')}</p>
-  return <ScopedReading key={`${activeSpaceId}:${projectId ?? ''}`} spaceId={activeSpaceId} projectId={projectId} />
+  return <ScopedReading key={JSON.stringify([userId, activeSpaceId, projectId])} userId={userId} spaceId={activeSpaceId} projectId={projectId} />
 }
 
-function ScopedReading({ spaceId, projectId }: { spaceId: string; projectId?: string }) {
-  const {userId}=useSpace()
+function ScopedReading({ userId, spaceId, projectId }: { userId: string; spaceId: string; projectId?: string }) {
   const { t } = useAppTranslation()
   const [params, setParams] = useSearchParams()
   const requested = params.get('view')
@@ -60,7 +59,7 @@ function ScopedReading({ spaceId, projectId }: { spaceId: string; projectId?: st
   const previewItem = !feed.loading && !feed.error ? feed.page?.items.find(item => item.key === previewKey) ?? null : null
   const [density, chooseDensity] = useReadingDensity()
   const listRef = useRef<HTMLDivElement>(null)
-  const [returnNotice, setReturnNotice] = useState(false)
+  const [returnNotice, setReturnNotice] = useState<'returnItemGone' | 'returnWindowLimit' | null>(null)
   const [preferencesOpen, setPreferencesOpen] = useState(params.get('settings') === 'reading')
   const base = projectId ? `/projects/${projectId}/sources` : '/library/reading'
   const changeParams = (name: string, value: string) => {
@@ -84,32 +83,52 @@ function ScopedReading({ spaceId, projectId }: { spaceId: string; projectId?: st
     currentView.current.live = true
     return () => { currentView.current.live = false; currentView.current.version++ }
   }, [])
+  const latestUndo = useRef(new Map<string, { toastId?: ReturnType<typeof toast.success> }>())
+  useEffect(() => {
+    const actions = latestUndo.current
+    return () => {
+      for (const { toastId } of actions.values()) {
+        if (toastId != null) toast.dismiss(toastId)
+      }
+      actions.clear()
+    }
+  }, [returnTo])
   const changePersonalState = async (item: ReadingItem, field: 'read_status' | 'dismissed') => {
     const previous = item[field]
-    const next = field === 'dismissed' ? !item.dismissed : item.read_status === 'read' || item.read_status === 'discussed' ? 'unread' : 'read'
+    const next = field === 'dismissed' ? !item.dismissed : nextReadingStatus(item.read_status)
     const body = item.topic_change ? { topic_change_id: item.topic_change.id } : {}
     const epoch = sessionEpoch()
     const origin = returnTo
     const version = currentView.current.version
     const active = () => currentView.current.live && currentView.current.key === origin && currentView.current.version === version && sessionEpoch() === epoch
-    if (!await feed.change(item.source_item_id, { ...body, [field]: next })) return
+    if (await feed.change(item.source_item_id, { ...body, [field]: next }) !== 'applied') return
     if (!active()) return
+    const undoKey = JSON.stringify([item.key, field])
+    const previousUndo = latestUndo.current.get(undoKey)
+    if (previousUndo?.toastId != null) toast.dismiss(previousUndo.toastId)
+    const undo: { toastId?: ReturnType<typeof toast.success> } = {}
+    latestUndo.current.set(undoKey, undo)
     let used = false
-    const toastId = toast.success(t(field === 'dismissed' ? next ? 'reading.setAside' : 'reading.restoreQueue' : next === 'read' ? 'reading.markedRead' : 'reading.restoredUnread'), { duration: Infinity, closeButton: true, action: {
+    undo.toastId = toast.success(t(field === 'dismissed' ? next ? 'reading.setAside' : 'reading.restoreQueue' : next === 'read' ? 'reading.markedRead' : 'reading.restoredUnread'), { duration: Infinity, closeButton: true, action: {
       label: t('reading.undo'), onClick: async (event) => {
         event?.preventDefault()
-        if (used || !active()) return
+        if (used || !active() || latestUndo.current.get(undoKey) !== undo) return
         used = true
-        if (await feed.change(item.source_item_id, { ...body, [field]: previous })) toast.dismiss(toastId)
-        else used = false
+        const outcome = await feed.change(item.source_item_id, { ...body, [field]: previous })
+        if (outcome !== 'retry') {
+          if (latestUndo.current.get(undoKey) === undo) {
+            latestUndo.current.delete(undoKey)
+            toast.dismiss(undo.toastId)
+          }
+        } else used = false
       },
     } })
   }
   // Opening an item keeps this list (for the Reader's previous/next) and where the person was in it.
   const remember = (item: ReadingItem) => {
     if (!feed.page) return
-    saveReadingSequence({ spaceId, projectId: projectId ?? null, returnTo, query: { view, q: q || undefined, topic: topic || undefined, topic_selection: topic ? topicSelection : undefined, sort }, entries: feed.page.items.map(sequenceEntry), next_cursor: feed.page.next_cursor })
-    saveReadingReturn({ spaceId, returnTo, key: item.key, loaded: feed.page.items.length })
+    saveReadingSequence({ userId, spaceId, projectId: projectId ?? null, returnTo, query: { view, q: q || undefined, topic: topic || undefined, topic_selection: topic ? topicSelection : undefined, sort }, entries: feed.page.items.map(sequenceEntry), next_cursor: feed.page.next_cursor }, item.key)
+    saveReadingReturn({ userId, spaceId, returnTo, key: item.key, loaded: feed.page.items.length })
   }
   const rows = () => [...(listRef.current?.querySelectorAll<HTMLElement>('[data-reading-row]') ?? [])]
   const focusRow = (row: HTMLElement | undefined) => { if (!row) return; row.focus(); row.scrollIntoView?.({ block: 'nearest', behavior: scrollBehavior() }) }
@@ -129,20 +148,58 @@ function ScopedReading({ spaceId, projectId }: { spaceId: string; projectId?: st
     }
   }
   // Back from the Reader: reload as many rows as were open and return to the item, or say it is gone.
-  const returnState = useRef(readingReturnFor(spaceId, returnTo))
+  const returnState = useRef(readingReturnFor(userId, spaceId, returnTo))
   const restoring = useRef(false)
   useEffect(() => {
+    setReturnNotice(null)
+    setPreviewKey(null)
+  }, [returnTo])
+  useEffect(() => {
     const state = returnState.current
-    if (!state || !feed.page || feed.loading) return
+    if (!state) return
+    if (state.returnTo !== returnTo) {
+      restoring.current = false
+      return
+    }
+    if (!isReadingReturnFresh(state)) {
+      setReturnNotice(null)
+      return
+    }
+    if (!feed.page || feed.loading) return
     if (!restoring.current && state.loaded > feed.page.items.length && feed.page.next_cursor) {
       restoring.current = true
       void feed.loadWindow(Math.min(RETURN_WINDOW_MAX, state.loaded))
       return
     }
-    returnState.current = null; clearReadingReturn()
     const row = rows().find(element => element.dataset.key === state.key)
-    if (row) { row.focus({ preventScroll: true }); row.scrollIntoView?.({ block: 'center' }) } else setReturnNotice(true)
-  }, [feed.page, feed.loading])
+    if (!row && feed.page.next_cursor) {
+      setReturnNotice('returnWindowLimit')
+      return
+    }
+    returnState.current = null
+    clearReadingReturn()
+    setReturnNotice(row ? null : 'returnItemGone')
+    if (row) {
+      row.focus({ preventScroll: true })
+      row.scrollIntoView?.({ block: 'center' })
+    }
+  }, [feed.page, feed.loading, returnTo])
+  function dismissReturnNotice() {
+    if (returnState.current?.returnTo === returnTo) {
+      returnState.current = null
+      clearReadingReturn()
+    }
+    setReturnNotice(null)
+  }
+  function retryReading() {
+    const state = returnState.current
+    if (restoring.current && state?.returnTo === returnTo && !isReadingReturnFresh(state)) {
+      returnState.current = null
+      void feed.reload()
+      return
+    }
+    void feed.retry()
+  }
   return <section className="reading-touch reading-with-preview space-y-6" aria-label={t('reading.list')}>
     <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
       <div className="flex min-w-0 items-center gap-4"><div className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-primary/35 bg-primary/12"><BookOpen className="size-5 text-accent-foreground" /></div><div className="space-y-1"><h1 className="text-xl font-semibold tracking-tight">{t(projectId ? 'reading.project' : 'reading.mine')}</h1><p className="max-w-2xl text-xs text-muted-foreground">{t(projectId ? 'reading.projectHint' : 'reading.pendingHint')}</p></div></div>
@@ -170,15 +227,15 @@ function ScopedReading({ spaceId, projectId }: { spaceId: string; projectId?: st
       <div className="relative min-w-0 flex-1"><Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" /><Input className="pl-8" aria-label={t('reading.search')} placeholder={t('reading.search')} value={draftQuery} maxLength={500} onChange={event => setDraftQuery(event.target.value)} /></div>
       <Button type="submit" variant="outline">{t('reading.searchSubmit')}</Button>
     </form>
-    {feed.error != null && <ReadingError error={feed.error} retry={() => void feed.reload()} />}
+    {feed.error != null && <ReadingError error={feed.error} retry={retryReading} />}
     {feed.loading && <div role="status" className="space-y-3"><span className="sr-only">{t('reading.loading')}</span>{!feed.page && <><Skeleton className="h-32 w-full" /><Skeleton className="h-32 w-full" /></>}</div>}
-    {returnNotice && <p role="status" className="rounded-md border border-border bg-card px-3 py-2 text-xs">{t('reading.returnItemGone')} <button type="button" className="underline" onClick={() => setReturnNotice(false)}>{t('reading.dismissNotice')}</button></p>}
+    {returnNotice && <p role="status" className="rounded-md border border-border bg-card px-3 py-2 text-xs">{t(`reading.${returnNotice}`)} <button type="button" className="underline" onClick={dismissReturnNotice}>{t('reading.dismissNotice')}</button></p>}
     {feed.page && <>
       <div className="flex flex-wrap gap-x-3 text-xs text-muted-foreground"><p>{t('reading.total', { count: feed.page.total })}</p><p className="hidden md:block">{t('reading.listKeysHint')}</p></div>
       {feed.page.items.length === 0 ? (!q && !topic && view !== 'read' ? <ReadingStart key={`${spaceId}:${projectId ?? ''}:${view}`} spaceId={spaceId} projectId={projectId} view={view} onChanged={() => void feed.refresh()} /> : <EmptyState title={t(topic && !q ? (topicSelection === 'important' ? 'topics.empty.importantNone' : 'topics.empty.none') : q ? 'reading.noMatches' : 'reading.noRead')} description={topic && !q ? undefined : t(q ? 'reading.searchHint' : 'reading.emptyHint')} />) : <div className="reading-preview-layout"><div ref={listRef} role="list" aria-label={t('reading.list')} onKeyDown={onListKey} className={`grid min-w-0 ${density === 'compact' ? 'gap-1.5' : 'gap-3'}`}>{feed.page.items.map((item, index) => <div key={item.key} role="listitem" data-reading-row data-key={item.key}
         tabIndex={index === 0 ? 0 : -1} aria-label={item.title} onFocus={() => setPreviewKey(item.key)} data-preview-selected={previewKey === item.key || undefined}
         className="rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"><ReadingItemCard item={item} href={itemHref(item)} compact={density==='compact'} topicId={topic||undefined} busy={feed.busy||feed.loading} onOpen={()=>remember(item)} onPreview={()=>setPreviewKey(item.key)} onStateChange={field=>void changePersonalState(item,field)} extraDetails={topic&&topics.goals?.some(g=>g.id===topic&&g.owner_user_id===userId)&&<TopicMaterialFeedback key={`${spaceId}:${userId}:${topic}:${item.key}`} spaceId={spaceId} goalId={topic} item={item} onSaved={async()=>{await feed.refresh();topics.retry()}}/>}/></div>)}</div><ReadingItemPreview item={previewItem} href={previewItem ? itemHref(previewItem) : ''} onOpen={() => { if (previewItem) remember(previewItem) }} /></div>}
-      {feed.page.next_cursor && <Button variant="outline" disabled={feed.loading || feed.busy} onClick={() => void feed.more()}>{t('reading.more')}</Button>}
+      {feed.page.next_cursor && <Button variant="outline" disabled={feed.loading} onClick={() => void feed.more()}>{t('reading.more')}</Button>}
     </>}
   </section>
 }
@@ -190,5 +247,5 @@ export function ReadingPreview() {
 function ScopedPreview({ spaceId }: { spaceId: string }) {
   const { t } = useAppTranslation()
   const feed = useReading(spaceId, undefined, 'pending', '', 3)
-  return <Card className="space-y-3 p-4"><div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">{t('reading.mine')}</h2><SpaceLink to="/library/reading" className="text-sm underline">{t('reading.openAll')}</SpaceLink></div><p className="text-xs text-muted-foreground">{t('reading.previewHint')}</p>{feed.loading && <p role="status">{t('reading.loading')}</p>}{feed.error != null && <ReadingError error={feed.error} retry={() => void feed.reload()} />}{feed.page?.items.map(item => <div key={item.key}>{item.access_level === 'full' ? <SpaceLink to={readingHref(item)} className="break-words text-sm hover:underline">{item.title}</SpaceLink> : <span className="break-words text-sm">{item.title}</span>}</div>)}{feed.page?.total === 0 && <p className="text-sm text-muted-foreground">{t('reading.noPending')}</p>}</Card>
+  return <Card className="space-y-3 p-4"><div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">{t('reading.mine')}</h2><SpaceLink to="/library/reading" className="text-sm underline">{t('reading.openAll')}</SpaceLink></div><p className="text-xs text-muted-foreground">{t('reading.previewHint')}</p>{feed.loading && <p role="status">{t('reading.loading')}</p>}{feed.error != null && <ReadingError error={feed.error} retry={() => void feed.retry()} />}{feed.page?.items.map(item => <div key={item.key}>{item.access_level === 'full' ? <SpaceLink to={readingHref(item)} className="break-words text-sm hover:underline">{item.title}</SpaceLink> : <span className="break-words text-sm">{item.title}</span>}</div>)}{feed.page?.total === 0 && <p className="text-sm text-muted-foreground">{t('reading.noPending')}</p>}</Card>
 }

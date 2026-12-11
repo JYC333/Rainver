@@ -91,7 +91,6 @@ export const deploymentJobEvents = pgTable("deployment_job_events", {
 	/** Bounded when written; a stage's output is a diagnostic, not a log store. */
 	logTail: text("log_tail"),
 }, (table): PgTableExtraConfigValue[] => [
-	index("ix_deployment_job_events_job").using("btree", table.jobId.asc().nullsLast(), table.seq.asc().nullsLast()),
 	unique("uq_deployment_job_events_seq").on(table.jobId, table.seq),
 	unique("uq_deployment_job_events_event_id").on(table.jobId, table.eventId),
 	foreignKey({

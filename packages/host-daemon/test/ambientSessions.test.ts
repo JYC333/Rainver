@@ -23,6 +23,21 @@ describe("ambient record building", () => {
     expect(records[1]).toMatchObject({ kind: "agent_message", text: "Reading the diff now." });
   });
 
+  it("keeps raster message attachments separately and marks unsupported ones unavailable", () => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN8sAAAAASUVORK5CYII=";
+    const { records } = buildAmbientRecords([
+      chunk("user_message_chunk", "legacy", `See the chart ![Chart](data:image/png;base64,${png})`),
+      { sessionUpdate: "agent_message_chunk", messageId: "raster", content: { type: "image", mimeType: "image/png", data: png } },
+      { sessionUpdate: "user_message_chunk", messageId: "unsupported", content: { type: "image", mimeType: "image/svg+xml", data: png } },
+    ]);
+    expect(records).toMatchObject([
+      { text: "See the chart ", images: [{ mime_type: "image/png", data: png }] },
+      { text: null, images: [{ mime_type: "image/png", data: png }] },
+      { text: null, images_omitted: true },
+    ]);
+    expect(records[2]).not.toHaveProperty("images");
+  });
+
   it("folds a tool call and its updates into one record and keeps only a label of the result", () => {
     const { records } = buildAmbientRecords([
       { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Bash", status: "pending", rawInput: { command: "pnpm test" } },
@@ -228,3 +243,47 @@ describe("enumeration versus selection", () => {
     expect(enumeration.conclusive).toBe(false)
   })
 })
+
+it("browses older ACP pages and imports only checked sessions beyond the recent scan budget", async () => {
+  const { browseAmbientSessions, importAmbientSessions } = await import("../src/ambientSessions.js");
+  const cwd = process.cwd();
+  const target = { runtime_key: "codex_cli", installation: "own", argv: [process.execPath] };
+  const launch = () => ({
+    command: process.execPath,
+    env: { NODE_OPTIONS: "" },
+    args: ["--input-type=commonjs", "-e", `
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line);
+        const page = Number(params.cursor || 0);
+        const row = (sessionId, cwd = params.cwd) => ({ sessionId, cwd, title: sessionId, updatedAt: "2024-01-01T00:00:00Z" });
+        let result;
+        if (method === 'initialize') result = { agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
+        if (method === 'session/list') result = {
+          sessions: page === 0
+            ? [...Array.from({ length: 51 }, (_, i) => row('first-' + i)), row('foreign', '/another-folder')]
+            : [row('page-' + page)],
+          nextCursor: page < 21 ? String(page + 1) : null,
+        };
+        if (method === 'session/load') result = {};
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + '\\n');
+      });
+    `],
+  });
+  const first = await browseAmbientSessions(target, cwd, null, launch);
+  expect(first.sessions).toHaveLength(50);
+  expect(first.next_cursor).toEqual({ vendor_cursor: null, offset: 50 });
+  const second = await browseAmbientSessions(target, cwd, first.next_cursor, launch);
+  expect(second.sessions).toEqual([{ session_id: "first-50", title: "first-50", updated_at: "2024-01-01T00:00:00Z" }]);
+  expect(second.next_cursor).toEqual({ vendor_cursor: "1", offset: 0 });
+  const last = await browseAmbientSessions(target, cwd, { vendor_cursor: "21", offset: 0 }, launch);
+  expect(last).toMatchObject({ sessions: [{ session_id: "page-21" }], next_cursor: null });
+
+  const result = await importAmbientSessions({
+    cwd, target, session_ids: ["first-50", "page-21", "foreign"], retry_session_ids: [],
+    unchanged: new Map([["first-50", "2024-01-01T00:00:00Z"]]), window_days: 30, max_sessions: 50, limits: DEFAULT_LIMITS,
+  }, launch, () => {});
+  expect(result.sessions.map(replay => [replay.session.session_id, replay.load_state])).toEqual([
+    ["first-50", "complete"], ["page-21", "complete"],
+  ]);
+  expect(result.enumeration.held).toEqual(["first-50", "page-21"]);
+});

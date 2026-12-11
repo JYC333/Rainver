@@ -1,4 +1,4 @@
-import type { Queryable } from "../routeUtils/common.js";
+import { independentPoolOrNull, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { bodyWithheld, type ContentAccessLevel } from "../access/contentAccessTypes.js";
@@ -14,7 +14,9 @@ import {
 // Runtime imports name their own files, not the retrieval barrel: registries register this adapter at
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
-import { loadSourceConnectionIdsForTargets, sourceConnectionIdsFromMetadata } from "../retrieval/sourcePolicy.js";
+import { noteCaptureReadableTargets, sourceConnectionIdsFromMetadata, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
+import { lineageConnectionsById } from "../retrieval/objectSourceConnections.js";
+import { objectSourceConnections, objectSourceLineage } from "../retrieval/objectSourceConnections.js";
 import { KNOWLEDGE_RETRIEVAL_OBJECT_TYPES } from "./retrievalObjectTypes.js";
 
 const SPACE_OBJECT_ACCESS = () => {
@@ -162,11 +164,6 @@ interface ObjectRelationProjectionRow {
   source_claim_id: string | null;
 }
 
-interface ClaimSourceConnectionRow {
-  source_connection_id: string | null;
-  source_metadata_json: unknown;
-}
-
 interface ItemSourceProjectionRow {
   knowledge_item_id: string;
   source_id: string;
@@ -267,7 +264,59 @@ export const knowledgeRetrievalAdapter: RetrievalDomainAdapter = {
 export const knowledgeRetrievalRegistry = new RetrievalRegistry();
 knowledgeRetrievalRegistry.register(knowledgeRetrievalAdapter);
 
+/**
+ * Revalidates Knowledge objects and resolves each one's Source lineage live
+ * (`objectSourceLineage`, the rule every reader attributes it by), so search,
+ * reranking and delivery judge the lineage as it is now rather than as the
+ * projection recorded it. An object whose lineage cannot be verified, or
+ * that carries a Note the viewer may not read (its captured Reader document),
+ * is dropped; the connections themselves are judged for the viewer and Agent
+ * by the search's Source read policy.
+ *
+ * Text and lineage are read from one committed snapshot, so an edit that
+ * replaces a claim's text and its evidence together is seen whole or not at
+ * all: old text is never paired with the new evidence's connections. A caller
+ * that already holds a transaction supplies that guarantee itself (Delivery
+ * holds the object `FOR SHARE` before reading, and every writer of a claim's
+ * evidence updates the claim row first).
+ */
 async function revalidateKnowledgeMany(
+  db: Queryable,
+  spaceId: string,
+  objectType: RetrievalObjectType,
+  objectIds: readonly string[],
+  viewerUserId: string,
+): Promise<Map<string, RevalidatedObject>> {
+  const pool = independentPoolOrNull(db);
+  if (!pool) return revalidateKnowledgeSnapshot(db, spaceId, objectType, objectIds, viewerUserId);
+  return withQueryableTransaction(pool, async (tx) => {
+    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    return revalidateKnowledgeSnapshot(tx, spaceId, objectType, objectIds, viewerUserId);
+  });
+}
+
+async function revalidateKnowledgeSnapshot(
+  db: Queryable,
+  spaceId: string,
+  objectType: RetrievalObjectType,
+  objectIds: readonly string[],
+  viewerUserId: string,
+): Promise<Map<string, RevalidatedObject>> {
+  const rows = await revalidateKnowledgeRows(db, spaceId, objectType, objectIds, viewerUserId);
+  if (!rows.size) return rows;
+  const lineage = await objectSourceLineage(db, spaceId, [...rows.keys()].map(id => ({ resource_type: "space_object", id })));
+  const notes = [...new Set([...lineage.values()].flatMap(found => found?.notes ?? []))];
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
+  const live = new Map<string, RevalidatedObject>();
+  for (const [id, row] of rows) {
+    const found = lineage.get(`space_object:${id}`);
+    if (!found || !found.notes.every(note => readableNotes.has(note))) continue;
+    live.set(id, { ...row, sourceConnectionIds: found.connections });
+  }
+  return live;
+}
+
+async function revalidateKnowledgeRows(
   db: Queryable,
   spaceId: string,
   objectType: RetrievalObjectType,
@@ -315,8 +364,12 @@ async function revalidateKnowledgeMany(
           AND ${contentReadSql("space_object", "so", "$3")}`,
       [spaceId, ids, viewerUserId],
     );
+    const readable = await sourceLineageReadableTargets(
+      db, spaceId, "note", result.rows.map(row => row.id), { viewerUserId },
+    );
     const rows = new Map<string, RevalidatedObject>();
     for (const row of result.rows) {
+      if (!readable.has(row.id)) continue;
       rows.set(row.id, {
         title: row.title,
         text: summaryOnlyText(row, row.plain_text, row.excerpt),
@@ -388,7 +441,8 @@ async function loadKnowledgeItem(db: Queryable, spaceId: string, objectId: strin
   const row = result.rows[0];
   if (!row || row.status !== "active") return null;
   const text = joinText([row.title, row.slug, row.plain_text, row.excerpt, row.content]);
-  const sourceConnectionIds = await sourceConnectionIdsForTarget(db, spaceId, "knowledge", row.id);
+  const sourceConnectionIds = await sourceConnectionIdsForTarget(db, spaceId, row.id);
+  if (!sourceConnectionIds) return null;
   return {
     objectType: "knowledge_item",
     objectId: row.id,
@@ -419,7 +473,8 @@ async function loadNote(db: Queryable, spaceId: string, objectId: string): Promi
   );
   const row = result.rows[0];
   if (!row || row.status !== "active") return null;
-  const sourceConnectionIds = await sourceConnectionIdsForTarget(db, spaceId, "note", row.id);
+  const sourceConnectionIds = await sourceConnectionIdsForTarget(db, spaceId, row.id);
+  if (!sourceConnectionIds) return null;
   return {
     objectType: "note",
     objectId: row.id,
@@ -487,7 +542,10 @@ async function loadClaim(db: Queryable, spaceId: string, objectId: string): Prom
   );
   const row = result.rows[0];
   if (!row || row.status !== "active") return null;
-  const sourceConnectionIds = await sourceConnectionIdsForClaim(db, spaceId, row.id);
+  // The same lineage every reader attributes a claim by: its evidence connections, cited objects and typed references.
+  const sourceConnectionIds = (await objectSourceConnections(db, spaceId, [{ resource_type: "space_object", id: row.id }])).get(`space_object:${row.id}`);
+  // A claim whose lineage cannot be verified is not projected, so retrieval never releases it.
+  if (!sourceConnectionIds) return null;
   return {
     objectType: "claim",
     objectId: row.id,
@@ -505,31 +563,18 @@ async function loadClaim(db: Queryable, spaceId: string, objectId: string): Prom
   };
 }
 
+/**
+ * The connections of an object's whole Source lineage (`objectSourceLineage`:
+ * through every Note, Artifact or Memory entry it was drawn from), or `null`
+ * when that lineage cannot be verified — the object is then not projected,
+ * delivered or embedded, never treated as Source-free.
+ */
 async function sourceConnectionIdsForTarget(
   db: Queryable,
   spaceId: string,
-  targetType: string,
   targetId: string,
-): Promise<string[]> {
-  return (await loadSourceConnectionIdsForTargets(db, spaceId, targetType, [targetId])).get(targetId) ?? [];
-}
-
-async function sourceConnectionIdsForClaim(db: Queryable, spaceId: string, claimId: string): Promise<string[]> {
-  const rows = await db.query<ClaimSourceConnectionRow>(
-    `SELECT cs.source_connection_id, s.metadata_json AS source_metadata_json
-       FROM claim_sources cs
-       LEFT JOIN sources s
-         ON s.object_id = cs.source_object_id
-        AND s.space_id = cs.space_id
-      WHERE cs.space_id = $1 AND cs.claim_id = $2`,
-    [spaceId, claimId],
-  );
-  const ids = new Set<string>();
-  for (const row of rows.rows) {
-    if (row.source_connection_id) ids.add(row.source_connection_id);
-    for (const id of sourceConnectionIdsFromMetadata(row.source_metadata_json)) ids.add(id);
-  }
-  return [...ids];
+): Promise<string[] | null> {
+  return (await lineageConnectionsById(db, spaceId, "space_object", [targetId])).get(targetId) ?? null;
 }
 
 async function itemSourceEdges(db: Queryable, spaceId: string, object: CanonicalObject): Promise<RetrievalEdge[]> {

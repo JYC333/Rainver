@@ -46,7 +46,7 @@ export class RunRecoveryService {
     const steps: Array<[string, () => Promise<void>]> = [
       ["cancellation_intent", async () => {
         const limit = 100;
-        const pending = await this.runs.listCancellingAgentRuns(limit, this.cancellationCursor);
+        const pending = await this.runs.listCancellingRunsWithoutCanceller(limit, this.cancellationCursor);
         this.cancellationCursor = nextRecoveryCursor(pending, limit);
         for (const run of pending) {
           await isolated(log, `cancellation of Run ${run.id}`, () => jobs.ensureRunCancellationJob(run.space_id, run.id));

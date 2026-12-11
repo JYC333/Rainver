@@ -4,7 +4,7 @@ import {SourceGoalConversation} from './conversation.js';
 import {findLegacyGoal} from './compatibility.js';
 import type {FastifyInstance} from 'fastify';
 import type {ModuleContext} from '../../../gateway/routeRegistry.js';
-import {dbPool,params,resolveIdentity,sendRouteError,HttpError} from '../../routeUtils/common.js';
+import {dbPool,params,query,resolveIdentity,sendRouteError,HttpError} from '../../routeUtils/common.js';
 import {registerOperationAdapters} from '../../systemActions/operations/routeAdapter.js';
 import {SourceGoalService} from './service.js';
 import {SourceGoalExecutor} from './execution.js';
@@ -13,7 +13,10 @@ export function registerSourceGoalRoutes(app:FastifyInstance,context:ModuleConte
  app.get('/api/v1/sources/goal-setup/agent-search/:profileId',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;return reply.send(await nativeSearchAvailability(db(),identity,String(params(req).profileId)));});
  app.get('/api/v1/sources/goal-setup/begin/:creationKey',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{const query=(req.query??{}) as {project_id?:unknown};const key=String(params(req).creationKey);if(!key||key.length>128)throw new HttpError(422,'Invalid creation key');return reply.send(await new SourceGoalConversation(db(),context.config).findCreation(identity,key,typeof query.project_id==='string'&&query.project_id?query.project_id:null));}catch(error){return sendRouteError(reply,error);}});
  app.get('/api/v1/sources/goal-setup/legacy/:channelId',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{return reply.send(await findLegacyGoal(db(),context.config,identity,String(params(req).channelId)));}catch(error){return sendRouteError(reply,error);}});
- app.get('/api/v1/sources/goals',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{return reply.send(await service().list(identity));}catch(error){return sendRouteError(reply,error);}});
+ app.get('/api/v1/sources/goals',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{
+  const {scope,project_id}=query(req);
+  if((scope!==undefined&&scope!=='personal')||(project_id!==undefined&&(typeof project_id!=='string'||!project_id||project_id.length>64||scope!==undefined)))throw new HttpError(422,'Invalid goal scope');
+  return reply.send(await service().list(identity,scope==='personal'?null:project_id));}catch(error){return sendRouteError(reply,error);}});
  app.get('/api/v1/sources/goals/:goalId',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{return reply.send(await service().read(identity,String(params(req).goalId)));}catch(error){return sendRouteError(reply,error);}});
  // A binding stopped because its Source changed: what changed, and the owner's exact confirmation (reconfirm.ts).
  app.get('/api/v1/sources/goals/:goalId/bindings/:bindingId/source-confirmation',async(req,reply)=>{const identity=await resolveIdentity(context.config,req,reply);if(!identity)return reply;try{return reply.send(await readBindingReconfirmation(db(),context.config,identity,String(params(req).goalId),String(params(req).bindingId)));}catch(error){return sendRouteError(reply,error);}});

@@ -6,7 +6,7 @@ import { contentReadSql } from "../access/contentAccessSql.js";
 import { lockProjectAudience } from "../projects/access.js";
 import { conversationAgentParticipatesSql, lockRoomExecutionAuthority, roomAgentUseSql } from "../rooms/agentUsageSql.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
-import { readRunContextTaint } from "../runs/contextTaint.js";
+import { holdsRestrictedOrdinarySource, readRunContextTaint } from "../runs/contextTaint.js";
 import { currentRuntimeContextInputRef } from "../runs/orchestrationService.js";
 import type { RunRecord } from "../runs/repository.js";
 import { loadAuthorizedCurrentContextMessage } from "../runtimeContext/productionAcquisition.js";
@@ -134,7 +134,7 @@ export function calendarRegistrations(definitions: ReadonlyMap<string, Registere
         // Core calls authorize before both execution and replay while the Run is pinned.
         if (scope === "household") {
           const taint = await readRunContextTaint(db, actor.space_id, runId, { forShare: true });
-          if (taint?.personal_memory_grant_ids.length || taint?.non_instructing_owner_user_ids.length) throw hidden();
+          if (holdsRestrictedOrdinarySource(taint, actor.on_behalf_of_user_id ?? null)) throw hidden();
         }
       }
       await new CalendarService(db).authorizeWrite(person(actor, id), eventId, scope);

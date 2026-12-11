@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rainver Browser Tab</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <main>
+    <h1 id="title">Share browser tab</h1>
+    <p id="site"></p>
+    <p id="description">Share the selected tab with the Rainver Browser connector.</p>
+    <form id="pair">
+      <label for="code" id="label">Rainver pairing code</label>
+      <input id="code" type="password" required autocomplete="off" spellcheck="false">
+      <button id="connect" type="submit">Connect</button>
+    </form>
+    <button id="share" type="button" hidden>Share this tab</button>
+    <button id="pair-again" type="button" hidden>Use a new pairing code</button>
+    <button id="interaction" type="button" hidden></button>
+    <button id="disconnect" type="button" hidden>Stop sharing</button>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

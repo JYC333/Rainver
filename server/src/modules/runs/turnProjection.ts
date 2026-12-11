@@ -10,7 +10,9 @@ import type {
 import { SubagentObservationSchema, ToolCallDetailsSchema } from "@rainver/protocol";
 import { stripVTControlCharacters } from "node:util";
 
+import { MAX_RESOLVED_READ_CALLS } from "../runtimeAdapters/acpReadRecovery.js";
 import { ACP_SUBAGENT_STATUS } from "../hosts/acpSubagentObservations.js";
+import { outputRef } from "../hosts/runOutputDelivery.js";
 import { RUN_QUIET_STATUS } from "./stallTimeout.js";
 
 /**
@@ -28,6 +30,17 @@ import { RUN_QUIET_STATUS } from "./stallTimeout.js";
  * for what each backend can and cannot say.
  */
 
+/**
+ * Stored tool details of a host thread event: the public details plus an
+ * internal marker never copied into a `TurnPart`. `presentation_reset` says
+ * the row replaces its call's presentation — input, output and details —
+ * rather than patching it; the normalizer sets it on a reduced private call
+ * update (privateToolCalls.ts) so a summary shown before the call was
+ * recognised does not stay on its card. Ordinary updates keep fields they
+ * omit.
+ */
+export type HostToolCallDetails = ToolCallDetails & { presentation_reset?: true; retry_resolves?: string[] };
+
 /** A `host_thread_events` row, in the shape the projection needs. */
 export interface HostThreadEventRow {
   event_index: number;
@@ -40,11 +53,14 @@ export interface HostThreadEventRow {
   tool_result_summary: string | null;
   tool_details_json?: unknown;
   status: string | null;
+  /** The launch that wrote the row (`host_thread_events.launch_id`); null on older rows. */
+  launch_id?: string | null;
 }
 
 /** A `run_events` row, in the shape the projection needs. */
 export interface RunEventRow {
   event_index: number;
+  attempt_number?: number | null;
   event_type: string;
   status: string;
   summary: string | null;
@@ -86,11 +102,18 @@ interface TurnProjection {
  * upserts that entry and every `tool_call_update` patches it in place, so
  * pending, in-progress and terminal states never become separate rows.
  */
-export function projectHostThreadTurn(rows: readonly HostThreadEventRow[], input: { replyText?: string | null } = {}): TurnProjection {
+export function projectHostThreadTurn(rows: readonly HostThreadEventRow[], input: { replyText?: string | null; replyOutputRef?: string } = {}): TurnProjection {
+  const projection = createHostTurnProjector();
+  projection.append(rows);
+  return projection.snapshot(input.replyText, input.replyOutputRef);
+}
+
+export function createHostTurnProjector() {
   const parts: TurnPart[] = [];
   const toolIndexByCallId = new Map<string, number>();
+  const failedTools = new Set<number>();
   const subagentIndexes = new Map<string, number>();
-  let openText: { kind: "text" | "reasoning"; index: number } | null = null;
+  let openText: { kind: "text" | "reasoning"; index: number; ref: string | undefined } | null = null;
   let state: TurnState = "working";
   let cursor = 0;
 
@@ -100,63 +123,51 @@ export function projectHostThreadTurn(rows: readonly HostThreadEventRow[], input
     return index;
   };
 
-  for (const row of rows) {
-    const toolDetails = row.tool_details_json == null ? null : ToolCallDetailsSchema.safeParse(row.tool_details_json);
-    const details: ToolCallDetails | undefined = toolDetails?.success ? toolDetails.data : undefined;
-    cursor = Math.max(cursor, row.event_index);
-    switch (row.event_type) {
-      case "assistant_text":
-      case "assistant_thought": {
-        if (!row.text) break;
-        const kind: "text" | "reasoning" =
-          row.event_type === "assistant_text" ? "text" : "reasoning";
-        if (openText !== null && openText.kind === kind) {
-          const existing = parts[openText.index] as { text: string };
-          existing.text += row.text;
-        } else {
-          const index: number = kind === "text"
-            ? append({ type: "text", text: row.text })
-            : append({ type: "reasoning", text: row.text });
-          openText = { kind, index };
-        }
-        break;
+  function appendRows(rows: readonly HostThreadEventRow[]): void {
+    for (const row of rows) {
+      const { presentation_reset: resetMarker, retry_resolves, ...storedDetails } = recordValue(row.tool_details_json);
+      const resetsPresentation = resetMarker === true;
+      const toolDetails = Object.keys(storedDetails).length ? ToolCallDetailsSchema.safeParse(storedDetails) : null;
+      const details: ToolCallDetails | undefined = toolDetails?.success ? toolDetails.data : undefined;
+      const callKey = row.tool_call_id ? JSON.stringify([row.launch_id ?? null, row.tool_call_id]) : null;
+      cursor = Math.max(cursor, row.event_index);
+      if (row.launch_id && callKey && toolStatus(row.status, "pending") === "succeeded") {
+        recoverPriorReads(parts, toolIndexByCallId, row.launch_id, retry_resolves);
       }
-      case "tool_activity_started": {
-        const existingIndex = row.tool_call_id
-          ? toolIndexByCallId.get(row.tool_call_id)
-          : undefined;
-        if (existingIndex !== undefined) {
-          const existing = parts[existingIndex] as Extract<TurnPart, { type: "tool_call" }>;
-          if (row.tool_name) existing.name = row.tool_name;
-          if (row.tool_kind) existing.kind = row.tool_kind;
-          if (row.tool_input_summary) existing.input = row.tool_input_summary;
-          existing.status = toolStatus(row.status, existing.status);
-          existing.output = row.tool_result_summary ?? existing.output;
-          if (details) existing.details = { ...existing.details, ...details };
+      switch (row.event_type) {
+        case "assistant_text":
+        case "assistant_thought": {
+          if (!row.text) break;
+          const kind: "text" | "reasoning" =
+            row.event_type === "assistant_text" ? "text" : "reasoning";
+          // Another launch's text is its own part: its output links name its own files.
+          const ref = row.launch_id ? outputRef(row.launch_id) : undefined;
+          if (openText !== null && openText.kind === kind && openText.ref === ref) {
+            const existing = parts[openText.index] as Extract<TurnPart, { type: "text" | "reasoning" }>;
+            parts[openText.index] = { ...existing, text: existing.text + row.text };
+          } else {
+            const index: number = kind === "text"
+              ? append({ type: "text", text: row.text, ...(ref ? { output_ref: ref } : {}) })
+              : append({ type: "reasoning", text: row.text });
+            openText = { kind, index, ref };
+          }
           break;
         }
-        if (!details?.subagent_key) openText = null;
-        const index = append({
-          type: "tool_call",
-          call_id: row.tool_call_id,
-          name: toolLabel(row.tool_name, row.tool_kind),
-          kind: row.tool_kind,
-          status: toolStatus(row.status, "running"),
-          input: row.tool_input_summary,
-          output: row.tool_result_summary,
-          ...(details ? { details } : {}),
-        });
-        if (row.tool_call_id) toolIndexByCallId.set(row.tool_call_id, index);
-        break;
-      }
-      case "tool_activity_finished": {
-        const index = findToolPart(parts, toolIndexByCallId, row.tool_call_id, row.tool_name);
-        if (index === undefined) {
-          // A finish with no matching start stays the recorded terminal update.
-          // Do not turn incomplete trace metadata into a user-facing tool
-          // failure. New rows carry a start and an id.
+        case "tool_activity_started": {
+          const existingIndex = callKey
+            ? toolIndexByCallId.get(callKey)
+            : undefined;
+          if (existingIndex !== undefined) {
+            const existing = { ...(parts[existingIndex] as Extract<TurnPart, { type: "tool_call" }>) };
+            parts[existingIndex] = existing;
+            if (row.tool_name) existing.name = row.tool_name;
+            if (row.tool_kind) existing.kind = row.tool_kind;
+            if (row.tool_input_summary) existing.input = row.tool_input_summary;
+            updateHostTool(existing, existingIndex, failedTools, row, details, resetsPresentation);
+            break;
+          }
           if (!details?.subagent_key) openText = null;
-          const missingIndex = append({
+          const index = append({
             type: "tool_call",
             call_id: row.tool_call_id,
             name: toolLabel(row.tool_name, row.tool_kind),
@@ -166,117 +177,140 @@ export function projectHostThreadTurn(rows: readonly HostThreadEventRow[], input
             output: row.tool_result_summary,
             ...(details ? { details } : {}),
           });
-          if (row.tool_call_id) toolIndexByCallId.set(row.tool_call_id, missingIndex);
+          if (callKey) toolIndexByCallId.set(callKey, index);
           break;
         }
-        const existing = parts[index] as Extract<TurnPart, { type: "tool_call" }>;
-        if (row.tool_name) existing.name = row.tool_name;
-        if (row.tool_kind) existing.kind = row.tool_kind;
-        if (row.tool_input_summary) existing.input = row.tool_input_summary;
-        existing.status = toolStatus(row.status, existing.status);
-        existing.output = row.tool_result_summary ?? existing.output;
-        if (details) existing.details = { ...existing.details, ...details };
-        break;
-      }
-      case "diagnostic": {
-        if (!row.text) break;
-        openText = null;
-        const text = stripVTControlCharacters(row.text);
-        const previous = parts.at(-1);
-        // Stderr is technical evidence; the Run read model supplies actual failures.
-        if (previous?.type === "diagnostic" && previous.visibility === "debug" && previous.text.length + text.length < 16_000) {
-          if (!previous.text.split("\n").includes(text)) previous.text += `\n${text}`;
-        } else append({ type: "diagnostic", level: "info", text, error_code: null, visibility: "debug" });
-        break;
-      }
-      case "plan_updated": {
-        openText = null;
-        const entries = parsePlanEntries(row.text);
-        if (!entries) break;
-        // Snapshots, not deltas: the newest replaces the last rather than
-        // adding a second checklist to the turn.
-        const existingPlan = parts.findIndex((part) => part.type === "plan");
-        if (existingPlan >= 0) (parts[existingPlan] as PlanTurnPart).entries = entries;
-        else {
-          openText = null;
-          append({ type: "plan", entries });
-        }
-        break;
-      }
-      case "status": {
-        if (row.status === ACP_SUBAGENT_STATUS && row.text) {
-          try {
-            const parsed = SubagentObservationSchema.safeParse(JSON.parse(row.text));
-            if (parsed.success) {
-              const observation = parsed.data;
-              const index = subagentIndexes.get(observation.key);
-              if (index === undefined) {
-                subagentIndexes.set(observation.key, append({ type: "subagent", ...observation, state: observation.state ?? "unknown" }));
-              } else {
-                Object.assign(parts[index], observation);
-              }
-            }
-          } catch { /* A malformed observation does not discard the turn. */ }
+        case "tool_activity_finished": {
+          const index = findToolPart(parts, toolIndexByCallId, callKey, row.tool_name);
+          if (index === undefined) {
+            // A finish with no matching start stays the recorded terminal update.
+            // Do not turn incomplete trace metadata into a user-facing tool
+            // failure. New rows carry a start and an id.
+            if (!details?.subagent_key) openText = null;
+            const missingIndex = append({
+              type: "tool_call",
+              call_id: row.tool_call_id,
+              name: toolLabel(row.tool_name, row.tool_kind),
+              kind: row.tool_kind,
+              status: toolStatus(row.status, "running"),
+              input: row.tool_input_summary,
+              output: row.tool_result_summary,
+              ...(details ? { details } : {}),
+            });
+            if (callKey) toolIndexByCallId.set(callKey, missingIndex);
+            break;
+          }
+          const existing = { ...(parts[index] as Extract<TurnPart, { type: "tool_call" }>) };
+          parts[index] = existing;
+          if (row.tool_name) existing.name = row.tool_name;
+          if (row.tool_kind) existing.kind = row.tool_kind;
+          if (row.tool_input_summary) existing.input = row.tool_input_summary;
+          updateHostTool(existing, index, failedTools, row, details, resetsPresentation);
           break;
         }
-        if (row.status === "runtime_notice" && row.text) {
-          try {
-            const notice = JSON.parse(row.text);
-            if (typeof notice.title === "string") {
-              const level = notice.severity === "error" ? "error" : notice.severity === "warning" ? "warning" : "info";
-              const text = [notice.title, notice.description].filter(value => typeof value === "string").join("\n");
-              if (!parts.some(part => part.type === "diagnostic" && part.error_code === "runtime_notice" && part.text === text)) {
-                append({ type: "diagnostic", level, text, error_code: "runtime_notice" });
-              }
+        case "diagnostic": {
+          if (!row.text) break;
+          openText = null;
+          const text = stripVTControlCharacters(row.text);
+          const previous = parts.at(-1);
+          // Stderr is technical evidence; the Run read model supplies actual failures.
+          if (previous?.type === "diagnostic" && previous.visibility === "debug" && previous.text.length + text.length < 16_000) {
+            if (!previous.text.split("\n").includes(text)) {
+              parts[previous.index] = { ...previous, text: `${previous.text}\n${text}` };
             }
-          } catch { /* An invalid optional notice does not discard the turn. */ }
+          } else append({ type: "diagnostic", level: "info", text, error_code: null, visibility: "debug" });
+          break;
         }
-        if (row.status && /^runtime_(?:auth_(?:none|available)|compact(?:ing|ed|ion_failed|ion_cancelled)|retry_(?:waiting|finished)|subagent_(?:running|waiting|done))$/.test(row.status)) {
+        case "plan_updated": {
           openText = null;
-          append({ type: "diagnostic", level: "info", text: row.text ?? "", error_code: row.status });
+          const entries = parsePlanEntries(row.text);
+          if (!entries) break;
+          // Snapshots, not deltas: the newest replaces the last rather than
+          // adding a second checklist to the turn.
+          const existingPlan = parts.findIndex((part) => part.type === "plan");
+          if (existingPlan >= 0) parts[existingPlan] = { type: "plan", index: existingPlan, entries };
+          else {
+            openText = null;
+            append({ type: "plan", entries });
+          }
+          break;
         }
-        // Only ever downgrades to failed, for the same reason
-        // `state_transition` does on the managed side: the host writes this
-        // from inside the adapter, before it returns, which is several steps
-        // before the reply is written. The turn is finished by
-        // `chat_completed`, or by the Run's own status for work that is not
-        // a conversation.
-        if (runStatusToTurnState(row.status) === "failed") state = "failed";
-        // The runtime has been quiet for a while; it is still running. A
-        // code, not prose: the reader's client words it in their language.
-        if (row.status === RUN_QUIET_STATUS) {
-          openText = null;
-          append({
-            type: "diagnostic",
-            level: "info",
-            text: "No new output yet; the Run is still working. Keep waiting or stop it.",
-            error_code: RUN_QUIET_STATUS,
-          });
+        case "status": {
+          if (row.status === ACP_SUBAGENT_STATUS && row.text) {
+            try {
+              const parsed = SubagentObservationSchema.safeParse(JSON.parse(row.text));
+              if (parsed.success) {
+                const observation = parsed.data;
+                const index = subagentIndexes.get(observation.key);
+                if (index === undefined) {
+                  subagentIndexes.set(observation.key, append({ type: "subagent", ...observation, state: observation.state ?? "unknown" }));
+                } else {
+                  parts[index] = { ...(parts[index] as Extract<TurnPart, { type: "subagent" }>), ...observation };
+                }
+              }
+            } catch { /* A malformed observation does not discard the turn. */ }
+            break;
+          }
+          if (row.status === "runtime_notice" && row.text) {
+            try {
+              const notice = JSON.parse(row.text);
+              if (typeof notice.title === "string") {
+                const level = notice.severity === "error" ? "error" : notice.severity === "warning" ? "warning" : "info";
+                const text = [notice.title, notice.description].filter(value => typeof value === "string").join("\n");
+                if (!parts.some(part => part.type === "diagnostic" && part.error_code === "runtime_notice" && part.text === text)) {
+                  append({ type: "diagnostic", level, text, error_code: "runtime_notice" });
+                }
+              }
+            } catch { /* An invalid optional notice does not discard the turn. */ }
+          }
+          if (row.status && /^runtime_(?:auth_(?:none|available)|compact(?:ing|ed|ion_failed|ion_cancelled)|retry_(?:waiting|finished)|subagent_(?:running|waiting|done))$/.test(row.status)) {
+            openText = null;
+            append({ type: "diagnostic", level: "info", text: row.text ?? "", error_code: row.status });
+          }
+          // Only ever downgrades to failed, for the same reason
+          // `state_transition` does on the managed side: the host writes this
+          // from inside the adapter, before it returns, which is several steps
+          // before the reply is written. The turn is finished by
+          // `chat_completed`, or by the Run's own status for work that is not
+          // a conversation.
+          if (runStatusToTurnState(row.status) === "failed") state = "failed";
+          // The runtime has been quiet for a while; it is still running. A
+          // code, not prose: the reader's client words it in their language.
+          if (row.status === RUN_QUIET_STATUS) {
+            openText = null;
+            append({
+              type: "diagnostic",
+              level: "info",
+              text: "No new output yet; the Run is still working. Keep waiting or stop it.",
+              error_code: RUN_QUIET_STATUS,
+            });
+          }
+          break;
         }
-        break;
+        default:
+          break;
       }
-      default:
-        break;
     }
   }
 
-  // A completed reply is authoritative. Keep earlier prose as work, even
-  // when buffered ACP chunks were written together after tool events.
-  if (input.replyText?.trim()) {
-    let lastText = parts.length - 1;
-    while (lastText >= 0 && parts[lastText].type !== "text") lastText--;
-    const last = parts[lastText];
-    if (last?.type === "text" && last.text.endsWith(input.replyText)) {
-      const progress = last.text.slice(0, -input.replyText.length);
+  function snapshot(replyText?: string | null, replyRef?: string): TurnProjection {
+    if (!replyText?.trim()) return { parts: [...parts], state, source: "host_thread_events", cursor };
+    // Complete replies may split an existing progress part. Keep the accumulator independent of this view.
+    const result = [...parts];
+    let lastText = result.length - 1;
+    while (lastText >= 0 && result[lastText].type !== "text") lastText--;
+    const last = result[lastText];
+    const reply = { type: "text" as const, text: replyText, ...(replyRef ? { output_ref: replyRef } : {}) };
+    if (last?.type === "text" && last.text.endsWith(replyText)) {
+      const progress = last.text.slice(0, -replyText.length);
       if (progress.trim()) {
-        last.text = progress;
-        append({ type: "text", text: input.replyText });
-      }
-    } else {
-      append({ type: "text", text: input.replyText });
-    }
+        result[lastText] = { ...last, text: progress };
+        result.push({ ...reply, index: result.length });
+      } else result[lastText] = { ...reply, index: last.index };
+    } else result.push({ ...reply, index: result.length });
+    return { parts: result, state, source: "host_thread_events", cursor };
   }
-  return { parts, state, source: "host_thread_events", cursor };
+  return { append: appendRows, snapshot };
 }
 
 /**
@@ -292,8 +326,15 @@ export function projectRunEventTurn(
   rows: readonly RunEventRow[],
   input: { replyText?: string | null } = {},
 ): TurnProjection {
+  const projection = createRunTurnProjector();
+  projection.append(rows);
+  return projection.snapshot(input.replyText);
+}
+
+export function createRunTurnProjector() {
   const parts: TurnPart[] = [];
   const toolIndexByCallId = new Map<string, number>();
+  const failedTools = new Set<number>();
   let state: TurnState = "working";
   let cursor = 0;
 
@@ -319,125 +360,133 @@ export function projectRunEventTurn(
     append({ type: "diagnostic", level: "error", text, error_code: row.error_code });
   };
 
-  for (const row of rows) {
-    cursor = Math.max(cursor, row.event_index);
-    const metadata = recordValue(row.metadata_json);
-    const callId = stringValue(metadata.call_id);
-    switch (row.event_type) {
-      case "tool_call_started": {
-        const existingIndex = callId ? toolIndexByCallId.get(callId) : undefined;
-        if (existingIndex !== undefined) {
-          const existing = parts[existingIndex] as Extract<TurnPart, { type: "tool_call" }>;
-          existing.name = stringValue(metadata.tool_name) ?? existing.name;
-          existing.status = "running";
-          break;
-        }
-        const index = append({
-          type: "tool_call",
-          call_id: callId,
-          name: toolLabel(stringValue(metadata.tool_name), null),
-          kind: null,
-          status: "running",
-          input: null,
-          output: null,
-        });
-        if (callId) toolIndexByCallId.set(callId, index);
-        break;
-      }
-      case "tool_call_completed":
-      case "tool_call_failed": {
-        const status: ToolCallStatus = row.event_type === "tool_call_failed" ? "failed" : "succeeded";
-        const toolName = stringValue(metadata.tool_name);
-        const index = findToolPart(parts, toolIndexByCallId, callId, toolName);
-        if (index === undefined) {
-          // A completion with no matching start is reconstructed from the
-          // terminal event. Degraded trace fidelity is not a failed tool
-          // invocation. Do not require a start the row does not have.
-          const missingIndex = append({
+  function appendRows(rows: readonly RunEventRow[]): void {
+    for (const row of rows) {
+      cursor = Math.max(cursor, row.event_index);
+      const metadata = recordValue(row.metadata_json);
+      const callId = stringValue(metadata.call_id);
+      const callKey = callId ? JSON.stringify([row.attempt_number ?? null, callId]) : null;
+      switch (row.event_type) {
+        case "tool_call_started": {
+          const existingIndex = callKey ? toolIndexByCallId.get(callKey) : undefined;
+          if (existingIndex !== undefined) {
+            const existing = { ...(parts[existingIndex] as Extract<TurnPart, { type: "tool_call" }>) };
+            parts[existingIndex] = existing;
+            existing.name = stringValue(metadata.tool_name) ?? existing.name;
+            updateToolStatus(existing, "running", existingIndex, failedTools, row.attempt_number != null);
+            break;
+          }
+          const index = append({
             type: "tool_call",
             call_id: callId,
-            name: toolLabel(toolName, null),
+            name: toolLabel(stringValue(metadata.tool_name), null),
             kind: null,
-            status,
+            status: "running",
             input: null,
             output: null,
           });
-          if (callId) toolIndexByCallId.set(callId, missingIndex);
+          if (callKey) toolIndexByCallId.set(callKey, index);
           break;
         }
-        (parts[index] as { status: ToolCallStatus }).status = status;
-        break;
-      }
-      case "warning": {
-        if (!row.summary) break;
-        append({ type: "diagnostic", level: "warning", text: row.summary, error_code: row.error_code });
-        break;
-      }
-      case "error": {
-        appendFailure(row);
-        if (!row.error_message && !row.summary) {
-          append({
-            type: "diagnostic", level: "error",
-            text: "The runtime reported an error.", error_code: row.error_code,
-          });
+        case "tool_call_completed":
+        case "tool_call_failed": {
+          const status: ToolCallStatus = row.event_type === "tool_call_failed" ? "failed" : "succeeded";
+          if (status === "succeeded" && callKey && row.attempt_number != null) {
+            recoverPriorReads(parts, toolIndexByCallId, row.attempt_number, metadata.retry_resolves);
+          }
+          const toolName = stringValue(metadata.tool_name);
+          const index = findToolPart(parts, toolIndexByCallId, callKey, toolName);
+          if (index === undefined) {
+            // A completion with no matching start is reconstructed from the
+            // terminal event. Degraded trace fidelity is not a failed tool
+            // invocation. Do not require a start the row does not have.
+            const missingIndex = append({
+              type: "tool_call",
+              call_id: callId,
+              name: toolLabel(toolName, null),
+              kind: null,
+              status,
+              input: null,
+              output: null,
+            });
+            if (callKey) toolIndexByCallId.set(callKey, missingIndex);
+            break;
+          }
+          const existing = { ...(parts[index] as ToolPart) };
+          updateToolStatus(existing, status, index, failedTools, row.attempt_number != null);
+          parts[index] = existing;
+          break;
         }
-        state = "failed";
-        break;
-      }
-      case "state_transition": {
-        // Only ever downgrades to failed. `succeeded` here means the adapter
-        // returned, which is several steps before the turn is finished — see
-        // `chat_completed`.
-        if (runStatusToTurnState(stringValue(recordValue(row.metadata_json).state)) === "failed") {
-          state = "failed";
+        case "warning": {
+          if (!row.summary) break;
+          append({ type: "diagnostic", level: "warning", text: row.summary, error_code: row.error_code });
+          break;
         }
-        break;
-      }
-      case "chat_completed": {
-        // Appended after the assistant message, so this is the one event that
-        // says the reply exists. `loadRunTurn` treats it as the terminal for
-        // a chat turn on either backend — it is folded in here too so the
-        // pure projection is right on its own.
-        state = row.status === "failed" ? "failed" : "done";
-        // It also carries why the turn failed, which for most failures is the
-        // only place that says. A preparation error — no credential, denied
-        // by policy, workspace unavailable — never reaches the runtime, so
-        // there is no runtime `error` event to describe it.
-        if (row.status === "failed") appendFailure(row);
-        break;
-      }
-      case "adapter_completed": {
-        // The terminal for a Run that failed before or during preparation;
-        // there is no `chat_completed` on that path when the Run is not a
-        // conversation, and no runtime event either.
-        if (row.status === "failed") {
+        case "error": {
           appendFailure(row);
+          if (!row.error_message && !row.summary) {
+            append({
+              type: "diagnostic", level: "error",
+              text: "The runtime reported an error.", error_code: row.error_code,
+            });
+          }
           state = "failed";
+          break;
         }
-        break;
-      }
-      case "run_finalized": {
-        // The turn is over for work that is not a conversation; a chat turn's
-        // reply is still being written at this point, and `chat_completed`
-        // above is what reports it.
-        if (row.status === "failed") {
-          appendFailure(row);
-          state = "failed";
+        case "state_transition": {
+          // Only ever downgrades to failed. `succeeded` here means the adapter
+          // returned, which is several steps before the turn is finished — see
+          // `chat_completed`.
+          if (runStatusToTurnState(stringValue(recordValue(row.metadata_json).state)) === "failed") {
+            state = "failed";
+          }
+          break;
         }
-        break;
+        case "chat_completed": {
+          // Appended after the assistant message, so this is the one event that
+          // says the reply exists. `loadRunTurn` treats it as the terminal for
+          // a chat turn on either backend — it is folded in here too so the
+          // pure projection is right on its own.
+          state = row.status === "failed" ? "failed" : "done";
+          // It also carries why the turn failed, which for most failures is the
+          // only place that says. A preparation error — no credential, denied
+          // by policy, workspace unavailable — never reaches the runtime, so
+          // there is no runtime `error` event to describe it.
+          if (row.status === "failed") appendFailure(row);
+          break;
+        }
+        case "adapter_completed": {
+          // The terminal for a Run that failed before or during preparation;
+          // there is no `chat_completed` on that path when the Run is not a
+          // conversation, and no runtime event either.
+          if (row.status === "failed") {
+            appendFailure(row);
+            state = "failed";
+          }
+          break;
+        }
+        case "run_finalized": {
+          // The turn is over for work that is not a conversation; a chat turn's
+          // reply is still being written at this point, and `chat_completed`
+          // above is what reports it.
+          if (row.status === "failed") {
+            appendFailure(row);
+            state = "failed";
+          }
+          break;
+        }
+        default:
+          break;
       }
-      default:
-        break;
     }
   }
 
-  // The reply comes last, after the steps that produced it. The work folds
-  // up above, and the answer is the bubble.
-  if (input.replyText) {
-    parts.push({ type: "text", index: parts.length, text: input.replyText });
+  function snapshot(replyText?: string | null): TurnProjection {
+    const result = [...parts];
+    if (replyText) result.push({ type: "text", index: result.length, text: replyText });
+    return { parts: result, state, source: "run_events", cursor };
   }
-
-  return { parts, state, source: "run_events", cursor };
+  return { append: appendRows, snapshot };
 }
 
 /**
@@ -463,6 +512,69 @@ function toolStatus(status: string | null, fallback: ToolCallStatus): ToolCallSt
   if (status === "in_progress") return "running";
   if (status === "completed" || status === "succeeded") return "succeeded";
   return fallback;
+}
+
+type ToolPart = Extract<TurnPart, { type: "tool_call" }>;
+
+/** A later, independently recorded read resolved earlier failed calls in the same execution. */
+function recoverPriorReads(parts: TurnPart[], toolIndexes: Map<string, number>, execution: string | number, ids: unknown): void {
+  if (!Array.isArray(ids)) return;
+  for (const id of ids.slice(0, MAX_RESOLVED_READ_CALLS)) {
+    if (typeof id !== "string") continue;
+    const index = toolIndexes.get(JSON.stringify([execution, id]));
+    const part = index === undefined ? undefined : parts[index];
+    if (part?.type === "tool_call" && part.status === "failed" && !part.recovered && !part.details?.cancelled) {
+      parts[part.index] = { ...part, recovered: true };
+    }
+  }
+}
+
+/** Only a positively identified call can acquire recovery evidence. */
+function updateToolStatus(part: ToolPart, status: ToolCallStatus, index: number, failed: Set<number>, hasExecutionIdentity: boolean): void {
+  if (hasExecutionIdentity && part.call_id && !part.call_id.startsWith("rainver:acp:anonymous:")
+      && part.status === "failed" && !part.details?.cancelled) failed.add(index);
+  if (status === "succeeded") {
+    if (failed.delete(index)) part.recovered = true;
+  } else if (status !== "failed" || part.status !== "failed") {
+    delete part.recovered;
+  }
+  part.status = status;
+}
+
+function updateHostTool(part: ToolPart, index: number, failed: Set<number>, row: HostThreadEventRow,
+  details: ToolCallDetails | undefined, resetsPresentation: boolean): void {
+  const status = toolStatus(row.status, part.status);
+  const replacesFailedAttempt = part.status === "failed" && status !== "failed";
+  updateToolStatus(part, status, index, failed, row.launch_id != null);
+  if (resetsPresentation) {
+    replacePresentation(part, row, details);
+    return;
+  }
+  if (replacesFailedAttempt) {
+    part.output = null;
+    if (part.details) {
+      const {error: _error, exit_code: _exitCode, signal: _signal,
+        cancelled: _cancelled, output_truncated: _truncated, ...remaining} = part.details;
+      part.details = remaining;
+    }
+  }
+  part.output = row.tool_result_summary ?? part.output;
+  if (details) part.details = { ...part.details, ...details };
+}
+
+/** A reduced private call update: the card shows only what the row carries, keeping its earlier kind and subagent. */
+function replacePresentation(
+  part: Extract<TurnPart, { type: "tool_call" }>,
+  row: HostThreadEventRow,
+  details: ToolCallDetails | undefined,
+): void {
+  part.name = toolLabel(row.tool_name, part.kind);
+  part.input = row.tool_input_summary;
+  part.output = row.tool_result_summary;
+  const subagentKey = details?.subagent_key ?? part.details?.subagent_key;
+  const replaced = { ...details, ...(subagentKey ? { subagent_key: subagentKey } : {}) };
+  if (Object.keys(replaced).length) part.details = replaced;
+  else delete part.details;
 }
 
 function toolLabel(name: string | null, kind: string | null): string {

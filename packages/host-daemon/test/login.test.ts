@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { LOGIN_INPUT_BURST_CHARS, LOGIN_INPUT_SESSION_MAX_CHARS, __setAgentAuthDetachedGraceMsForTests, createLoginInputGovernor, openLoginSession, resolveLoginCommand } from "../src/login.js";
+import { LOGIN_INPUT_BURST_CHARS, LOGIN_INPUT_SESSION_MAX_CHARS, __setAgentAuthDetachedGraceMsForTests, closeTerminalLoginSessions, createLoginInputGovernor, openLoginSession, resolveLoginCommand } from "../src/login.js";
 import { LOGIN_INPUT_MAX_CHARS } from "@rainver/protocol";
 import { managedToolHome, toolsDir } from "../src/tools.js";
 import { withRuntimeKeyDrained } from "../src/execution.js";
@@ -75,6 +75,32 @@ exit 1
     }
     await expect(withRuntimeKeyDrained("claude_code", 0, async () => "released")).resolves.toBe("released");
   });
+  it.skipIf(!hasScript)("closes terminal logins and releases their runtime on disconnect cleanup", async () => {
+    const frames: Record<string, unknown>[] = [];
+    const dir = join(toolsDir(), "claude_code", "disconnect");
+    const home = managedToolHome("claude_code");
+    await mkdir(dir, { recursive: true });
+    await mkdir(home, { recursive: true });
+    const command = join(dir, "fake-claude");
+    await writeFile(command, "#!/bin/sh\necho login-ready\nexec sleep 60\n", { mode: 0o755 });
+    const login = { ...LOGIN, managed_command: ["{tree}/fake-claude"] };
+    await writeFile(join(dir, "manifest.json"), JSON.stringify({
+      runtime_key: "claude_code", version: "disconnect", command, args: [], env: {}, home,
+      login_command: [command], login, installed_at: "",
+    }));
+    openLoginSession({
+      session_id: "disconnect", runtime_key: "claude_code", installation: "managed:disconnect", login,
+    }, frame => frames.push(frame), () => {});
+    try {
+      await waitFor(() => frames.some(frame => frame.type === "login_output" && String(frame.data).includes("login-ready")));
+      await expect(withRuntimeKeyDrained("claude_code", 0, async () => "released")).rejects.toThrow(/still using claude_code/);
+    } finally {
+      closeTerminalLoginSessions();
+    }
+    await waitFor(() => frames.some(frame => frame.type === "login_exit"));
+    await expect(withRuntimeKeyDrained("claude_code", 0, async () => "released")).resolves.toBe("released");
+  });
+
   it("logs the machine's own copy in as the machine, and a managed copy inside its own HOME", async () => {
     const own = resolveLoginCommand({ session_id: "s", runtime_key: "acp_goose", installation: "own", login: LOGIN });
     expect(own.command).toEqual(["goose", "login"]);
@@ -337,6 +363,30 @@ exit 1
     const output = frames.filter((frame) => frame.type === "login_output").map((frame) => frame.data).join("");
     expect(output).toContain("done:abc");
     expect(frames.find((frame) => frame.type === "login_exit")).toMatchObject({ session_id: "s1", exit_code: 0, logged_in: true });
+  });
+
+  it.skipIf(!hasScript)("reports a Claude terminal that leaves only revoked metadata as signed out", async () => {
+    const frames: Record<string, unknown>[] = [];
+    const fakeHome = join(configDir, "home");
+    const storage = join(fakeHome, ".claude");
+    await mkdir(storage, { recursive: true });
+    await writeFile(join(storage, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { refreshTokenExpiresAt: Date.now() + 60_000 },
+    }));
+    const previousHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      openLoginSession({
+        session_id: "claude-no-grant", runtime_key: "claude_code", installation: "own",
+        login: { command: ["sh", "-c", "exit 0"] },
+        state: { env: { CLAUDE_CONFIG_DIR: ".claude" }, home_subdir: ".claude", credential_file: ".credentials.json" },
+      }, frame => frames.push(frame), () => {});
+      await waitFor(() => frames.some(frame => frame.type === "login_exit"));
+      expect(frames.find(frame => frame.type === "login_exit")).toMatchObject({ exit_code: 0, logged_in: false });
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
   });
 });
 

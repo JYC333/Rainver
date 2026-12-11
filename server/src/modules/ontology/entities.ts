@@ -18,13 +18,15 @@
  * adapters genuinely differ per subtype. Inheritance walks `rootEntity`.
  */
 
+import { BROWSER_PAGE_READ } from "@rainver/protocol";
+
 /**
  * Owner-only rows (see `ownerOnlyPredicate`). Literal identifiers only: the
  * registry composes them into SQL. A Gmail monitor draft, its match reminder
  * and the Run that drafted it name what one person waits for in their own
  * mailbox, so no Space-shared visibility, grant or oversight role may read them.
  */
-export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "gmail_private_read", "gmail_private_check"]);
+export const OWNER_ONLY_PROPOSAL_TYPES: readonly string[] = Object.freeze(["gmail_monitor_create", "gmail_digest_create", "gmail_setup", "gmail_read_delegation", "project_member_mailbox_approval", "gmail_private_read", "gmail_private_check"]);
 export const OWNER_ONLY_ALERT_KINDS: readonly string[] = Object.freeze(["gmail_monitor_matches", "phd_opportunity_update", "phd_application_reminder", "project_daily_digest"]);
 /** Agent tools whose pin makes a Run owner-only: they hand the owner's mail to the model (ADR 0032). */
 /**
@@ -456,6 +458,9 @@ function registerCoreEntities(): void {
           WHERE owner_only_draft.space_id = ${alias}.space_id AND owner_only_draft.created_by_run_id = ${alias}.id
             AND owner_only_draft.proposal_type IN (${OWNER_ONLY_PROPOSAL_TYPES.map((type) => `'${type}'`).join(",")}))
           OR (${alias}.visibility = 'private' AND COALESCE(${alias}.permission_snapshot_json->'plugin_tool_pins' ?| ARRAY[${OWNER_ONLY_RUN_TOOLS.map((tool) => `'${tool}'`).join(",")}]::text[], false))
+          OR (COALESCE(${alias}.context_taint_json->'plugin_reads' @> '[{"plugin_id":"${BROWSER_PAGE_READ}"}]'::jsonb, false)
+            AND NOT EXISTS (SELECT 1 FROM sessions browser_session WHERE browser_session.id=${alias}.session_id
+              AND browser_session.space_id=${alias}.space_id AND browser_session.room_id IS NOT NULL))
           OR COALESCE(jsonb_typeof(${alias}.permission_snapshot_json) = 'object' AND ${alias}.permission_snapshot_json ? 'sensitive_conversation', false))`,
         publishable: false,
       },

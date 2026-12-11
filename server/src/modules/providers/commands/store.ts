@@ -1,3 +1,4 @@
+import { providerNetworkProfileSql } from "../../networkProfiles/repository.js";
 import type { Queryable } from "../../routeUtils/common.js";
 /**
  * Provider command persistence, credential pools, and credential resolution.
@@ -30,7 +31,7 @@ import {
 import { mapProviderRowToDto, providersDbPortIn, resolveProvidersDbPort } from "../dbReader.js";
 import { providerVendor, type VendorDescriptor } from "../vendors.js";
 import { resolveManagedSubscriptionCredential } from "../subscriptionOAuth.js";
-import { networkProfileRepositoryIn, resolveNetworkProfileRepository } from "../../networkProfiles/index.js";
+import { lockNetworkProfileAttach, networkProfileRepositoryIn, resolveNetworkProfileRepository } from "../../networkProfiles/index.js";
 import { isSpaceOwnerOrAdmin } from "../../access/roles.js";
 import { providerDeployment } from "../deployment.js";
 import {
@@ -69,14 +70,17 @@ import {
   ProviderCommandForbiddenError,
   ProviderCommandNotFoundError,
   ProviderCommandValidationError,
+  ProviderSendBindingChangedError,
   type InvocationTarget,
   type ModelProviderCreateInput,
   type ModelProviderUpdateInput,
   type PoolKeyCandidate,
   type PoolOutcome,
   type ProviderCommandStore,
+  type ProviderInfo,
   type ProviderPoolConfigUpdateInput,
   type ProviderPoolCredentialAddInput,
+  type ProviderSendAdmission,
   type ProviderSpaceGrantInput,
   type ProviderTaskChainEntry,
   type ProviderTaskAttemptRefs,
@@ -87,6 +91,7 @@ export {
   ProviderCommandForbiddenError,
   ProviderCommandNotFoundError,
   ProviderCommandValidationError,
+  ProviderSendBindingChangedError,
   type InvocationTarget,
   type ModelProviderCreateInput,
   type ModelProviderUpdateInput,
@@ -189,6 +194,56 @@ export async function readProviderTaskChain(db: Queryable, spaceId: string, task
   return entries.length > 0 ? entries : null;
 }
 
+/** The enabled Provider granted to `spaceId`, as `getInvocationTarget` resolves it. */
+async function grantedProviderRow(
+  db: Queryable, spaceId: string, providerId: string, options: { lock?: boolean } = {},
+): Promise<ProviderRow | null> {
+  const result = await db.query<ProviderRow>(
+    `SELECT p.id,
+              g.space_id AS space_id,
+              p.space_id AS home_space_id,
+              p.owner_user_id,
+              p.name,
+              p.provider_type,
+              p.base_url,
+              p.default_model,
+              ${providerNetworkProfileSql} AS network_profile_id,
+              p.enabled,
+              p.credential_id,
+              p.capabilities_json,
+              p.config_json,
+              g.is_default AS grant_is_default,
+              p.created_at,
+              p.updated_at
+         FROM model_provider_space_grants g
+         JOIN model_providers p ON p.id = g.provider_id
+        WHERE g.space_id = $1
+          AND g.provider_id = $2
+          AND g.enabled = true
+          AND p.enabled = true
+        LIMIT 1${options.lock ? "\n        FOR SHARE OF g, p" : ""}`,
+    [spaceId, providerId],
+  );
+  return result.rows[0] ?? null;
+}
+
+/**
+ * The Provider `getInvocationTarget` would resolve for `spaceId` now, with its grant and row held
+ * `FOR SHARE` to the caller's commit: a send gate compares it with the target a call already holds,
+ * so a same-id configuration change either commits first (and is seen) or waits. No credential.
+ */
+export async function lockGrantedProviderInfo(db: Queryable, spaceId: string, providerId: string): Promise<ProviderInfo | null> {
+  const row = await lockGrantedProviderRow(db, spaceId, providerId);
+  return row ? providerInfoFromRow(row) : null;
+}
+
+async function lockGrantedProviderRow(db: Queryable, spaceId: string, providerId: string): Promise<ProviderRow | null> {
+  // The Provider row before its grant: the formal writers (update, delete) write the Provider and
+  // then its grants in one transaction, so taking them in the other order could wait on each other.
+  await db.query("SELECT id FROM model_providers WHERE id = $1 FOR SHARE", [providerId]);
+  return grantedProviderRow(db, spaceId, providerId, { lock: true });
+}
+
 class PgProviderCommandStore implements ProviderCommandStore {
   /** The shared pool; absent when bound to a transaction, whose port is all it may use. */
   private readonly sharedPool: Pool | null;
@@ -222,33 +277,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
   }
 
   private async providerById(spaceId: string, providerId: string): Promise<ProviderRow | null> {
-    const result = await this.db.query<ProviderRow>(
-      `SELECT p.id,
-              g.space_id AS space_id,
-              p.space_id AS home_space_id,
-              p.owner_user_id,
-              p.name,
-              p.provider_type,
-              p.base_url,
-              p.default_model,
-              COALESCE(g.network_profile_id, p.network_profile_id) AS network_profile_id,
-              p.enabled,
-              p.credential_id,
-              p.capabilities_json,
-              p.config_json,
-              g.is_default AS grant_is_default,
-              p.created_at,
-              p.updated_at
-         FROM model_provider_space_grants g
-         JOIN model_providers p ON p.id = g.provider_id
-        WHERE g.space_id = $1
-          AND g.provider_id = $2
-          AND g.enabled = true
-          AND p.enabled = true
-        LIMIT 1`,
-      [spaceId, providerId],
-    );
-    return result.rows[0] ?? null;
+    return grantedProviderRow(this.db, spaceId, providerId);
   }
 
   private async defaultProvider(spaceId: string): Promise<ProviderRow | null> {
@@ -261,7 +290,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
               p.provider_type,
               p.base_url,
               p.default_model,
-              COALESCE(g.network_profile_id, p.network_profile_id) AS network_profile_id,
+              ${providerNetworkProfileSql} AS network_profile_id,
               p.enabled,
               p.credential_id,
               p.capabilities_json,
@@ -334,16 +363,25 @@ class PgProviderCommandStore implements ProviderCommandStore {
     }
   }
 
+  /**
+   * Clears the Space's default before another grant becomes it. Every default switch of one Space — a create, an
+   * update or a grant set making a Provider the default — is serialized on that Space (`model-provider-default:`,
+   * held to the caller's commit) before it writes any grant row, and this is each path's first grant write: two
+   * switches to different Providers of the same Space then never hold one grant each while clearing the other's.
+   * Only the grants still marked default are written.
+   */
   private async clearDefault(
     spaceId: string,
     exceptId?: string,
     db: Queryable = this.db,
   ): Promise<void> {
+    await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`model-provider-default:${spaceId}`]);
     await db.query(
       `UPDATE model_provider_space_grants
           SET is_default = false,
               updated_at = $2
         WHERE space_id = $1
+          AND is_default = true
           AND ($3::text IS NULL OR provider_id <> $3)`,
       [spaceId, new Date(), exceptId ?? null],
     );
@@ -490,6 +528,9 @@ class PgProviderCommandStore implements ProviderCommandStore {
     // The new default replaces the old one only together with the provider,
     // grant, and key writes, so a failed create leaves the Space default intact.
     await withQueryableTransaction(this.db, async (client) => {
+      if (networkProfileId && !(await lockNetworkProfileAttach(client, spaceId, networkProfileId))) {
+        throw new ProviderCommandValidationError(`NetworkProfile '${networkProfileId}' not found`);
+      }
       if (isDefault) await this.clearDefault(spaceId, undefined, client);
       await client.query(
         `INSERT INTO model_providers
@@ -546,7 +587,25 @@ class PgProviderCommandStore implements ProviderCommandStore {
     fallback: ProviderRow,
   ): Promise<ReturnType<typeof mapProviderRowToDto>> {
     const listed = await (this.bound() ? providersDbPortIn(this.db) : resolveProvidersDbPort(this.config))?.getProvider(spaceId, userId, providerId);
-    return listed ? listed as ReturnType<typeof mapProviderRowToDto> : mapProviderRowToDto(fallback);
+    if (listed) return listed as ReturnType<typeof mapProviderRowToDto>;
+    const { rows } = await this.db.query<{
+      credential_type: string;
+      credential_metadata_json: unknown;
+    }>(
+      `SELECT credential_type, metadata_json AS credential_metadata_json
+         FROM credentials WHERE id=$1 AND space_id=$2 AND owner_user_id=$3`,
+      [fallback.credential_id, fallback.home_space_id ?? fallback.space_id, userId],
+    );
+    return mapProviderRowToDto({
+      ...fallback,
+      ...rows[0],
+      owner_user_id: userId,
+      grant_id: null,
+      enabled: false,
+      grant_enabled: false,
+      grant_is_default: false,
+      network_profile_id: null,
+    });
   }
 
   async updateProvider(
@@ -662,7 +721,7 @@ class PgProviderCommandStore implements ProviderCommandStore {
         defaultModel,
         input.enabled ?? current.enabled,
         credentialId,
-        null,
+        spaceId === current.space_id && input.network_profile_id !== undefined ? null : current.network_profile_id,
         json({ models: modelList(defaultModel, available) }),
         json(configJson),
         new Date(),
@@ -675,9 +734,13 @@ class PgProviderCommandStore implements ProviderCommandStore {
         is_default: input.is_default,
       });
     }
-    const row = await this.providerById(spaceId, providerId);
-    if (!row) return mapProviderRowToDto(updated.rows[0]);
-    return this.providerResponse(spaceId, userId, providerId, { ...row, manageable: true });
+    return this.providerResponse(spaceId, userId, providerId, {
+      ...updated.rows[0],
+      space_id: spaceId,
+      home_space_id: current.space_id,
+      network_profile_id: spaceId === current.space_id ? updated.rows[0].network_profile_id : null,
+      manageable: true,
+    });
   }
 
   async deleteProvider(spaceId: string, userId: string, providerId: string): Promise<void> {
@@ -765,49 +828,55 @@ class PgProviderCommandStore implements ProviderCommandStore {
       input.is_default === undefined
         ? Boolean(existingGrant.rows[0]?.is_default)
         : Boolean(input.is_default);
-    if (isDefault) await this.clearDefault(targetSpaceId, providerId);
-    const now = new Date();
-    const result = await this.db.query<{
-      id: string;
-      provider_id: string;
-      space_id: string;
-      owner_user_id: string | null;
-      granted_by_user_id: string | null;
-      enabled: boolean;
-      is_default: boolean;
-      network_profile_id: string | null;
-      created_at: Date;
-      updated_at: Date;
-    }>(
-      `INSERT INTO model_provider_space_grants
-        (id, provider_id, space_id, owner_user_id, granted_by_user_id, enabled,
-         is_default, network_profile_id, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
-       ON CONFLICT ON CONSTRAINT uq_model_provider_space_grants_provider_space
-       DO UPDATE SET enabled = EXCLUDED.enabled,
-                     is_default = EXCLUDED.is_default,
-                     network_profile_id = CASE
-                       WHEN $10::boolean THEN EXCLUDED.network_profile_id
-                       ELSE model_provider_space_grants.network_profile_id
-                     END,
-                     granted_by_user_id = EXCLUDED.granted_by_user_id,
-                     owner_user_id = EXCLUDED.owner_user_id,
-                     updated_at = EXCLUDED.updated_at
-       RETURNING id, provider_id, space_id, owner_user_id, granted_by_user_id,
-                 enabled, is_default, network_profile_id, created_at, updated_at`,
-      [
-        randomUUID(),
-        providerId,
-        targetSpaceId,
-        provider.owner_user_id ?? userId,
-        userId,
-        input.enabled ?? true,
-        isDefault,
-        networkProfileId ?? null,
-        now,
-        input.network_profile_id !== undefined,
-      ],
-    );
+    // The default switch and the grant commit together; attaching a profile holds it against its delete.
+    const result = await withQueryableTransaction(this.db, async (client) => {
+      if (networkProfileId && !(await lockNetworkProfileAttach(client, targetSpaceId, networkProfileId))) {
+        throw new ProviderCommandValidationError(`NetworkProfile '${networkProfileId}' not found`);
+      }
+      if (isDefault) await this.clearDefault(targetSpaceId, providerId, client);
+      const now = new Date();
+      return client.query<{
+        id: string;
+        provider_id: string;
+        space_id: string;
+        owner_user_id: string | null;
+        granted_by_user_id: string | null;
+        enabled: boolean;
+        is_default: boolean;
+        network_profile_id: string | null;
+        created_at: Date;
+        updated_at: Date;
+      }>(
+        `INSERT INTO model_provider_space_grants
+          (id, provider_id, space_id, owner_user_id, granted_by_user_id, enabled,
+           is_default, network_profile_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+         ON CONFLICT ON CONSTRAINT uq_model_provider_space_grants_provider_space
+         DO UPDATE SET enabled = EXCLUDED.enabled,
+                       is_default = EXCLUDED.is_default,
+                       network_profile_id = CASE
+                         WHEN $10::boolean THEN EXCLUDED.network_profile_id
+                         ELSE model_provider_space_grants.network_profile_id
+                       END,
+                       granted_by_user_id = EXCLUDED.granted_by_user_id,
+                       owner_user_id = EXCLUDED.owner_user_id,
+                       updated_at = EXCLUDED.updated_at
+         RETURNING id, provider_id, space_id, owner_user_id, granted_by_user_id,
+                   enabled, is_default, network_profile_id, created_at, updated_at`,
+        [
+          randomUUID(),
+          providerId,
+          targetSpaceId,
+          provider.owner_user_id ?? userId,
+          userId,
+          input.enabled ?? true,
+          isDefault,
+          networkProfileId ?? null,
+          now,
+          input.network_profile_id !== undefined,
+        ],
+      );
+    });
     return grantOut(result.rows[0]);
   }
 
@@ -1075,7 +1144,26 @@ class PgProviderCommandStore implements ProviderCommandStore {
     );
   }
 
-  async resolveProviderApiKey(spaceId: string, providerId: string): Promise<string> {
+  async resolveProviderApiKey(
+    spaceId: string, providerId: string, admission?: ProviderSendAdmission,
+  ): Promise<string> {
+    if (admission) {
+      // One short transaction, no network inside it: the Provider row and its grant held `FOR SHARE`
+      // (`lockGrantedProviderInfo`'s order), the caller's judgement of them (the Proxy's: still the target its
+      // lease was minted on), then the route it takes on the same transaction (the network profile the grant names,
+      // held after them), then the credential selected under those same holds — so an edit of the endpoint, the
+      // route or the key either committed before (and is judged) or waits until the key is chosen.
+      return withQueryableTransaction(this.pool, async (tx) => {
+        await admission.beforeProvider?.(tx);
+        const row = await lockGrantedProviderRow(tx, spaceId, providerId);
+        if (!row) throw new ProviderCommandNotFoundError(`ModelProvider '${providerId}' not found`);
+        if (!admission.holds(mapProviderRowToDto(row))) {
+          throw new ProviderSendBindingChangedError(`ModelProvider '${providerId}' no longer resolves to the target this send was admitted for`);
+        }
+        await admission.route(tx);
+        return new PgProviderCommandStore(this.config, tx).resolveProviderApiKey(spaceId, providerId);
+      });
+    }
     const target = await this.getInvocationTarget(spaceId, providerId);
     const candidate = target.candidates.find((c) => c.api_key);
     if (!candidate?.api_key || candidate.credential_kind === "subscription_oauth") {

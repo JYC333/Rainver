@@ -12,7 +12,7 @@ export type ScopeTopics={goals:Goal[]|null;error:boolean;retry:()=>void}
  * background preparation or collection is in flight. */
 export function useScopeTopics(spaceId:string,projectId?:string):ScopeTopics{
  const [goals,setGoals]=useState<Goal[]|null>(null);const [error,setError]=useState(false);const [attempt,setAttempt]=useState(0)
- useEffect(()=>{const c=new AbortController();setError(false);void sourceGoalsApi.list({spaceId,signal:c.signal}).then(data=>{if(!c.signal.aborted)setGoals(data.goals.filter(g=>g.status!=='deleted'&&g.project_id===(projectId??null)))}).catch(()=>{if(!c.signal.aborted)setError(true)});return()=>c.abort()},[spaceId,projectId,attempt])
+ useEffect(()=>{const c=new AbortController();setError(false);void sourceGoalsApi.list({projectId:projectId??null,spaceId,signal:c.signal}).then(data=>{if(!c.signal.aborted)setGoals(data.goals.filter(g=>g.status!=='deleted'&&g.project_id===(projectId??null)))}).catch(()=>{if(!c.signal.aborted)setError(true)});return()=>c.abort()},[spaceId,projectId,attempt])
  const hasActiveGoals=goals?.some(g=>['preparing','first_collection','checking'].includes(g.follow_state?.phase??'')||g.status==='exploring'||['queued','working','waiting_for_approval'].includes(g.execution?.phase??''))??false
  useEffect(()=>{if(!hasActiveGoals)return;const timer=setInterval(()=>setAttempt(n=>n+1),5000);return()=>clearInterval(timer)},[hasActiveGoals])
  return {goals,error,retry:()=>setAttempt(n=>n+1)}

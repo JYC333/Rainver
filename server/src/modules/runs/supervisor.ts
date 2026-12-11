@@ -78,12 +78,15 @@ export class PgRunSupervisor implements RunSupervisorPort {
       // supervised this failure already and requeued the Run, in which case
       // the latest attempt is the next one and has not failed at all: a
       // decision written against it now would swallow its real supervision.
-      const current = await db.query<{ status: string }>(
-        `SELECT status FROM runs WHERE space_id = $1 AND id = $2 FOR UPDATE`,
+      const current = await db.query<{ status: string; contract_snapshot_json: unknown }>(
+        `SELECT status, contract_snapshot_json FROM runs WHERE space_id = $1 AND id = $2 FOR UPDATE`,
         [input.run.space_id, input.run.id],
       );
       const currentStatus = current.rows[0]?.status;
       if (!currentStatus || !isSupervisableStatus(currentStatus)) return null;
+      // The integration Job owns recovery. A generic Run retry would reuse
+      // the finished Host thread after prepare moved the integration forward.
+      if (contractRecord(current.rows[0]?.contract_snapshot_json).workspace_merge_change_set_id) return null;
       const attempt = await ensureAttempt(db, input.run);
       // A newer attempt may already have failed as well. Status alone
       // cannot tie this evaluation to the physical execution it describes.

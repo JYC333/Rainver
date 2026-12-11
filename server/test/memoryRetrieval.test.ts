@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
 import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
+import {
+  RetrievalFeedbackService,
+  type RetrievalFeedbackBoostInput,
+} from "../src/modules/retrieval/feedback.js";
+import type { ScoredCandidate } from "../src/modules/retrieval/types.js";
 import { normalizeAlias } from "../src/modules/retrieval/normalize.js";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
 import {
@@ -14,6 +19,7 @@ const USER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const USER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const MEM_A = "33333333-3333-4333-8333-333333333333";
 const MEM_B = "44444444-4444-4444-8444-444444444444";
+const MEM_C = "55555555-5555-4555-8555-555555555555";
 
 interface MemRow {
   id: string;
@@ -69,7 +75,8 @@ class MemorySearchFakeDb implements Queryable {
   readonly memories: MemRow[] = [];
   readonly aliases: AliasRow[] = [];
   spaceType = "household";
-  memoryEntryReadQueries = 0;
+  /** The ids of each gated content read, in order. */
+  readonly memoryEntryReads: string[][] = [];
   readonly projects = new Map<string, { owner_user_id: string | null }>();
   readonly members = new Set<string>(); // `${projectId}:${userId}`
 
@@ -109,7 +116,14 @@ class MemorySearchFakeDb implements Queryable {
       throw new Error("forbidden canonical memory write");
     }
     if (norm.includes("FROM retrieval_aliases ra")) {
-      const [spaceId, objectTypes, normalized] = params as [string, string[], string[]];
+      // `LIMIT $5 OFFSET $8`: serve the window the arm actually requested, so a
+      // recall window shrunk to the page size is visible to the tests.
+      const [spaceId, objectTypes, normalized, , limit, , , offset] = params as [
+        string, string[], string[], unknown, number, unknown, unknown, number,
+      ];
+      if (!Number.isInteger(limit) || !Number.isInteger(offset)) {
+        throw new Error(`exact recall without LIMIT/OFFSET parameters: ${JSON.stringify([limit, offset])}`);
+      }
       const rows = this.aliases
         .filter(
           (a) =>
@@ -128,7 +142,8 @@ class MemorySearchFakeDb implements Queryable {
             matched_field: a.alias_kind,
             rank: index + 1,
           };
-        });
+        })
+        .slice(offset, offset + limit);
       return result(rows as Row[]);
     }
     if (norm.includes("FROM retrieval_chunks rc")) {
@@ -139,10 +154,11 @@ class MemorySearchFakeDb implements Queryable {
       return result([] as Row[]);
     }
     if (norm.includes("FROM memory_entries")) {
-      this.memoryEntryReadQueries += 1;
+      // The gated content read; the lineage's batched existence lookup (`SELECT id …`) is not one.
       const batch = Array.isArray(params[1]);
       const spaceId = batch ? params[0] as string : params[1] as string;
       const ids = batch ? params[1] as string[] : [params[0] as string];
+      if (norm.includes("me.content")) this.memoryEntryReads.push([...ids].sort());
       const viewerUserId = batch && typeof params[2] === "string" ? params[2] as string : null;
       const rows = this.memories.filter(
         (m) => ids.includes(m.id) && m.space_id === spaceId && m.status === "active" && m.deleted_at === null,
@@ -160,6 +176,8 @@ class MemorySearchFakeDb implements Queryable {
       }).map((m) => ({ ...m, effective_access_level: m.owner_user_id === viewerUserId ? "full" : m.access_level }));
       return result(rows as Row[]);
     }
+    // The live Source lineage (`objectSourceLineage`): these memories carry no provenance.
+    if (norm.includes("FROM provenance_links")) return result([] as Row[]);
     if (norm.includes("FROM spaces WHERE id")) {
       return result([{ type: this.spaceType }] as Row[]);
     }
@@ -304,24 +322,108 @@ describe("Memory retrieval project gating", () => {
 
 });
 
-describe("Memory retrieval batch revalidation", () => {
-  it("batch revalidates exact candidates once and reuses the seed gate", async () => {
-    const db = new MemorySearchFakeDb();
-    db.addMemory(memRow({ id: MEM_A, title: "Coffee preferences", content: "First preference." }));
-    db.addMemory(memRow({ id: MEM_B, title: "Coffee preferences", content: "Second preference." }));
-    db.addAlias(MEM_A, "Coffee preferences", "title");
-    db.addAlias(MEM_B, "Coffee preferences", "title");
+/**
+ * A ranking-stage hook that never keys off read or query counts: the search runs
+ * the injected feedback boost after the ranking gate and before it selects and
+ * rechecks the returned page. The hook observes the ranked candidates, may pin
+ * their final order, and runs its side effect at that moment.
+ */
+class RankingStageHook extends RetrievalFeedbackService {
+  rankedIn: string[] = [];
+  rankedOut: string[] = [];
 
-    const out = await service(db).search({
+  constructor(
+    private readonly rank: (candidates: ScoredCandidate[]) => ScoredCandidate[],
+    private readonly atRanking: (rankedOut: string[]) => void = () => {},
+  ) {
+    super(new MemorySearchFakeDb());
+  }
+
+  override async applyBoosts({ candidates }: RetrievalFeedbackBoostInput): Promise<ScoredCandidate[]> {
+    this.rankedIn = candidates.map((candidate) => candidate.objectId);
+    const ranked = this.rank(candidates);
+    this.rankedOut = ranked.map((candidate) => candidate.objectId);
+    this.atRanking(this.rankedOut);
+    return ranked;
+  }
+}
+
+describe("Memory retrieval batch revalidation", () => {
+  // Three readable matches for a two-item page: the page is a strict subset
+  // of the candidates the ranking gate read.
+  const PAGE = 2;
+  const ALL = [MEM_A, MEM_B, MEM_C];
+
+  function dbWithMatches(): MemorySearchFakeDb {
+    const db = new MemorySearchFakeDb();
+    ALL.forEach((id, index) => {
+      db.addMemory(memRow({ id, title: "Coffee preferences", content: `Preference ${index + 1}.` }));
+      db.addAlias(id, "Coffee preferences", "title");
+    });
+    return db;
+  }
+
+  async function search(db: MemorySearchFakeDb, hook: RankingStageHook) {
+    return new RetrievalSearchService(db, memoryRetrievalRegistry, { feedbackService: hook }).search({
       spaceId: SPACE_A,
       viewerUserId: USER_A,
       objectTypes: ["memory_entry"],
       query: "Coffee preferences",
-      maxResults: 10,
+      maxResults: PAGE,
+      feedbackSurface: "memory_retrieval_search",
+    });
+  }
+
+  // The ranking stage pins the reverse of the fused order, so the returned
+  // page differs from the page the fused order alone would select.
+  const reverse = (candidates: ScoredCandidate[]) => [...candidates].reverse();
+  const ids = (out: { items: { object_id: string }[] }) => out.items.map((item) => item.object_id);
+  const sorted = (values: readonly string[]) => [...values].sort();
+
+  it("batch reads every candidate once before ranking, then rechecks only the ranked page", async () => {
+    const db = dbWithMatches();
+    let readsAtRanking = -1;
+    const hook = new RankingStageHook(reverse, () => {
+      readsAtRanking = db.memoryEntryReads.length;
     });
 
-    expect(out.items.map((item) => item.object_id).sort()).toEqual([MEM_A, MEM_B].sort());
-    expect(db.memoryEntryReadQueries).toBe(1);
+    const out = await search(db, hook);
+
+    expect(sorted(hook.rankedIn)).toEqual(sorted(ALL));
+    const page = hook.rankedOut.slice(0, PAGE);
+    expect(sorted(page)).not.toEqual(sorted(hook.rankedIn.slice(0, PAGE)));
+    expect(ids(out)).toEqual(page);
+    // One batched gate read before ranking serves the exact arm, graph seeding
+    // and fusion; the only later read is the ranked page's batched live recheck.
+    expect(readsAtRanking).toBe(1);
+    expect(db.memoryEntryReads).toEqual([sorted(ALL), sorted(page)]);
+  });
+
+  it("withholds a page memory revoked at the ranking stage and rechecks its backfill", async () => {
+    const db = dbWithMatches();
+    let revoked = "";
+    let readsAtRanking = -1;
+    const hook = new RankingStageHook(reverse, (rankedOut) => {
+      readsAtRanking = db.memoryEntryReads.length;
+      revoked = rankedOut[0]!;
+      const row = db.memories.find((m) => m.id === revoked)!;
+      row.visibility = "private";
+      row.owner_user_id = USER_B;
+    });
+
+    const out = await search(db, hook);
+
+    const [, second, third] = hook.rankedOut;
+    expect(readsAtRanking).toBe(1);
+    expect(ids(out)).toEqual([second, third]);
+    expect(ids(out)).not.toContain(revoked);
+    // The first recheck reads the ranked page that still holds the revoked
+    // memory; the backfilled page is then rechecked as a whole.
+    expect(db.memoryEntryReads).toEqual([
+      sorted(ALL),
+      sorted([revoked, second!]),
+      sorted([second!, third!]),
+    ]);
   });
 });
 
@@ -384,6 +486,13 @@ class MemoryProjectionFakeDb implements Queryable {
       ] as Row[]);
     }
     if (norm.startsWith("SELECT pl.target_id,")) {
+      return result([] as Row[]);
+    }
+    // The whole-lineage read (`objectSourceLineage`): the entry exists and carries no provenance.
+    if (norm.startsWith("SELECT id FROM memory_entries WHERE space_id=$1 AND id=ANY")) {
+      return result((params[1] as string[]).map((id) => ({ id })) as Row[]);
+    }
+    if (norm.startsWith("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) {
       return result([] as Row[]);
     }
     if (norm.startsWith("INSERT INTO retrieval_objects")) {

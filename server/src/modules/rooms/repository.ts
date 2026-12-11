@@ -1,3 +1,4 @@
+import { probeConversationList } from "./conversationListCache.js";
 import { effectiveRoomAgentGrantSql, roomAgentUseSql } from "./agentUsageSql.js";
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
@@ -9,12 +10,12 @@ import { restorableFromTrashSql, TRASH_RETENTION_INTERVAL_SQL } from "./conversa
 import { roomAudienceMemberSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 
 /** Any unfinished Agent keeps the conversation in its executing presentation. */
-export function conversationHasUnfinishedAgentsSql(session: string): string {
+export function conversationHasUnfinishedAgentsSql(session: string, includeReview = true): string {
   return `EXISTS (SELECT 1 FROM runs r WHERE r.space_id = ${session}.space_id
     AND (r.session_id = ${session}.id OR r.run_group_id IN (
       SELECT g.id FROM agent_run_groups g WHERE g.space_id = ${session}.space_id AND g.session_id = ${session}.id))
     AND r.execution_kind = 'agent'
-    AND r.status NOT IN (${RUN_TERMINAL_STATUS_VALUES.map(status => `'${status}'`).join(', ')}))`;
+    AND r.status NOT IN (${RUN_TERMINAL_STATUS_VALUES.map(status => `'${status}'`).join(', ')}${includeReview ? '' : ", 'waiting_for_review'"}))`;
 }
 
 /** General Room metadata never exposes private runtime/profile choices. */
@@ -113,16 +114,19 @@ const ROOM_PROJECT_READABLE = `
  */
 export const ROOM_AUDIENCE_SQL = `
   SELECT
-    COALESCE((
-      SELECT array_agg(u.display_name ORDER BY u.display_name)
-        FROM users u
-       WHERE u.id <> $2 AND ${roomAudienceMemberSql("room", "u")}
-    ), ARRAY[]::varchar[]) AS other_member_names,
+    COALESCE(audience.names, ARRAY[]::varchar[]) AS other_member_names,
+    COALESCE(audience.ids, ARRAY[]::varchar[]) AS other_member_ids,
     (
       SELECT count(*) FROM room_agent_members ram
        WHERE ram.space_id = room.space_id AND ram.room_id = room.id
          AND ram.status = 'active'
-    ) AS agent_count`;
+    ) AS agent_count
+    FROM (
+      SELECT array_agg(u.display_name ORDER BY u.display_name, u.id) AS names,
+             array_agg(u.id ORDER BY u.display_name, u.id) AS ids
+        FROM users u
+       WHERE u.id <> $2 AND ${roomAudienceMemberSql("room", "u")}
+    ) audience`;
 
 /**
  * One conversation's actual audience for the viewer named by `viewerParam`:
@@ -146,6 +150,28 @@ export function conversationAudienceColumnsSql(session: string, viewerParam: str
     ), ARRAY[]::varchar[]) AS audience_other_member_names`;
 }
 
+/**
+ * The ids of the people `conversationAudienceColumnsSql` names, in the order of their names: what a conversation row
+ * given to the personal Assistant's model attributes those names to (`rooms.conversations`). Never part of the
+ * browser's conversation list.
+ */
+export function conversationAudienceIdsSql(session: string, viewerParam: string): string {
+  return `COALESCE((
+      SELECT array_agg(audience_user.id ORDER BY audience_user.display_name, audience_user.id)
+        FROM rooms audience_room
+        JOIN users audience_user ON ${roomAudienceMemberSql("audience_room", "audience_user")}
+       WHERE audience_room.space_id = ${session}.space_id AND audience_room.id = ${session}.room_id
+         AND audience_user.id <> ${viewerParam}
+         AND ${roomConversationAudienceSql(`${session}.space_id`, `${session}.id`, "audience_user.id")}
+    ), ARRAY[]::varchar[]) AS audience_other_member_ids`;
+}
+
+/** A conversation's own record as the personal Assistant's model reads it (`PgRoomRepository.listConversationRecords`). */
+export type RoomConversationRecord = {
+  id: string; space_id: string; room_id: string; project_id: string; created_at: string;
+  audience: ReturnType<typeof audienceOut>; audience_other_member_ids: string[];
+};
+
 export function audienceOut(row: { audience_restricted?: boolean | null; audience_other_member_names?: string[] | null }) {
   return { restricted: row.audience_restricted === true, other_member_names: row.audience_other_member_names ?? [] };
 }
@@ -162,16 +188,20 @@ export class PgRoomRepository {
     spaceId: string,
     roomId: string,
     viewerUserId: string,
-  ): Promise<{ other_member_names: string[]; agent_count: number }> {
-    const result = await this.db.query<{ other_member_names: string[] | null; agent_count: string }>(
-      `SELECT roster.other_member_names, roster.agent_count
+  ): Promise<{ other_member_names: string[]; other_member_ids: string[]; agent_count: number }> {
+    const result = await this.db.query<{ other_member_names: string[] | null; other_member_ids: string[] | null; agent_count: string }>(
+      `SELECT roster.other_member_names, roster.other_member_ids, roster.agent_count
          FROM rooms room
          LEFT JOIN LATERAL (${ROOM_AUDIENCE_SQL}) roster ON true
         WHERE room.space_id = $1 AND room.id = $3`,
       [spaceId, viewerUserId, roomId],
     );
     const row = result.rows[0];
-    return { other_member_names: row?.other_member_names ?? [], agent_count: Number(row?.agent_count ?? 0) };
+    return {
+      other_member_names: row?.other_member_names ?? [],
+      other_member_ids: row?.other_member_ids ?? [],
+      agent_count: Number(row?.agent_count ?? 0),
+    };
   }
 
   async createRoom(input: {
@@ -579,12 +609,24 @@ export class PgRoomRepository {
         ORDER BY member.role DESC, member.created_at ASC, member.id ASC`,
       [spaceId, roomId],
     );
+    // Exactly `RoomAgentMember`: the Host's raw status, heartbeat and owner stay here, read only as the two flags.
     return result.rows.map((row) => ({
-      ...row,
+      id: row.id,
+      space_id: row.space_id,
+      room_id: row.room_id,
+      agent_id: row.agent_id,
+      agent_name: row.agent_name,
+      agent_kind: row.agent_kind,
+      role: row.role,
+      status: row.status,
+      trigger_policy: row.trigger_policy,
       host_name: row.host_name ?? null,
       workspace_mode: row.workspace_mode ?? null,
       host_online: row.host_status === "online" && !isStale(row.last_heartbeat_at),
       host_owner_is_me: row.host_owner_user_id !== null && row.host_owner_user_id === viewerUserId,
+      private_shared_user_ids: row.private_shared_user_ids,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
     }));
   }
 
@@ -701,7 +743,8 @@ export class PgRoomRepository {
     limit: number;
     offset: number;
     status?: RoomConversationListStatus;
-  }): Promise<{ items: Array<SessionOut & RoomConversationListExtras>; total: number }> {
+    knownRevision?: string;
+  }, snapshotPool?: Queryable): Promise<{ items: Array<SessionOut & RoomConversationListExtras>; total: number; revision?: string; unchanged?: true }> {
     const status = input.status ?? "active";
     // The recycle bin lists only conversations the bin itself put there and
     // can still restore: a legacy `deleted` row (no deleted_at) and one past
@@ -709,14 +752,27 @@ export class PgRoomRepository {
     const listed = (param: string) => status === "deleted"
       ? `s.status = ${param} AND ${restorableFromTrashSql("s")}`
       : `s.status = ${param}`;
-    const total = await this.db.query<{ total: string }>(
-      `SELECT count(*)::text AS total
+    const args = [input.space_id, input.room_id, status, input.viewer_user_id];
+    const projection = `SELECT s.id, s.space_id, s.room_id, s.project_id, s.title, s.status, s.created_at, s.updated_at,
+              last.created_at AS last_message_at,
+              ${conversationAudienceColumnsSql("s", "$4")},
+              s.deleted_at,
+              s.deleted_at + ${TRASH_RETENTION_INTERVAL_SQL} AS purge_after,
+              (s.status = 'active' AND ${roomConversationEmptySql()}) AS can_delete_empty,
+              ${conversationHasUnfinishedAgentsSql('s')} AS is_running
          FROM sessions s
+         LEFT JOIN LATERAL (
+           SELECT m.created_at FROM messages m
+            WHERE m.space_id = s.space_id AND m.session_id = s.id
+              AND m.role IN ('user', 'assistant')
+              AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "s.space_id", sessionParam: "s.id" })}
+            ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+         ) last ON true
         WHERE s.space_id = $1 AND s.room_id = $2 AND ${listed("$3")}
-          AND ${roomConversationAudienceSql("s.space_id", "s.id", "$4")}`,
-      [input.space_id, input.room_id, status, input.viewer_user_id],
-    );
-    const rows = await this.db.query<{
+          AND ${roomConversationAudienceSql("s.space_id", "s.id", "$4")}`;
+    // A changed database dependency may affect only a hidden thread. Recompute
+    // the public revision from visible ordering, Run state and audience labels.
+    type ListRow = {
       id: string;
       space_id: string;
       room_id: string;
@@ -732,31 +788,59 @@ export class PgRoomRepository {
       purge_after: string | null;
       audience_restricted: boolean;
       audience_other_member_names: string[] | null;
-    }>(
-      `SELECT s.id, s.space_id, s.room_id, s.project_id, s.title, s.status, s.created_at, s.updated_at,
-              last.created_at AS last_message_at,
-              ${conversationAudienceColumnsSql("s", "$6")},
-              s.deleted_at,
-              s.deleted_at + ${TRASH_RETENTION_INTERVAL_SQL} AS purge_after,
-              (s.status = 'active' AND ${roomConversationEmptySql()}) AS can_delete_empty,
-              ${conversationHasUnfinishedAgentsSql('s')} AS is_running
-         FROM sessions s
-         LEFT JOIN LATERAL (
-           SELECT m.created_at FROM messages m
-            WHERE m.space_id = s.space_id AND m.session_id = s.id
-              AND m.role IN ('user', 'assistant')
-              AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "s.space_id", sessionParam: "s.id" })}
-            ORDER BY m.created_at DESC, m.id DESC LIMIT 1
-         ) last ON true
-        WHERE s.space_id = $1 AND s.room_id = $2 AND ${listed("$5")}
-          AND ${roomConversationAudienceSql("s.space_id", "s.id", "$6")}
-        ORDER BY ${status === "deleted" ? "s.deleted_at DESC," : ""} COALESCE(last.created_at, s.created_at) DESC, s.id DESC
-        LIMIT $3 OFFSET $4`,
-      [input.space_id, input.room_id, input.limit, input.offset, status, input.viewer_user_id],
-    );
+    };
+    const order = `${status === "deleted" ? "deleted_at DESC," : ""} COALESCE(last_message_at, created_at) DESC, id DESC`;
+    let revision: string | undefined;
+    let total: number;
+    let rows: ListRow[];
+    const cache = input.knownRevision !== undefined && snapshotPool
+      ? await probeConversationList(this.db, snapshotPool, input.space_id, input.room_id, input.viewer_user_id, status, input.limit)
+      : undefined;
+    if (cache?.current) {
+      total = cache.current.total;
+      revision = cache.current.revision;
+      if (input.offset === 0 && revision === input.knownRevision) return { items: [], total, revision, unchanged: true };
+      rows = (await this.db.query<ListRow>(
+        `SELECT * FROM (${projection}) visible ORDER BY ${order} LIMIT $5 OFFSET $6`,
+        [...args, input.limit, input.offset],
+      )).rows;
+    } else if (input.knownRevision !== undefined) {
+      // The page and its stamp share the same statement snapshot. The aggregate
+      // always returns a row even for an empty Room or an unchanged page.
+      const result = await this.db.query<{ revision: string; total: number; expires_at: string | null; items: ListRow[] }>(
+        `WITH visible AS MATERIALIZED (${projection}),
+              stamp AS (
+                SELECT md5(jsonb_build_array($1::text,$2::text,$3::text,$4::text,$5::bigint,
+                       COALESCE(string_agg(md5(to_jsonb(visible)::text), '' ORDER BY id), ''))::text) AS revision,
+                       count(*)::int AS total, ${status === "deleted" ? "min(purge_after)::text" : "NULL::text"} AS expires_at FROM visible
+              )
+         SELECT revision, total, expires_at, COALESCE((
+           SELECT json_agg(page ORDER BY ${order}) FROM (
+             SELECT * FROM visible WHERE $6::bigint > 0 OR stamp.revision <> $7 ORDER BY ${order} LIMIT $5 OFFSET $6
+           ) page
+         ), '[]'::json) AS items FROM stamp`,
+        [...args, input.limit, input.offset, input.knownRevision],
+      );
+      ({ revision, total, items: rows } = result.rows[0]);
+      await cache?.remember(revision, total, result.rows[0].expires_at);
+      if (input.offset === 0 && revision === input.knownRevision) return { items: [], total, revision, unchanged: true };
+    } else {
+      const result = await this.db.query<{ total: string }>(
+        `SELECT count(*)::text AS total FROM sessions s
+          WHERE s.space_id = $1 AND s.room_id = $2 AND ${listed("$3")}
+            AND ${roomConversationAudienceSql("s.space_id", "s.id", "$4")}`, args,
+      );
+      total = Number(result.rows[0]?.total ?? 0);
+      rows = (await this.db.query<ListRow>(
+        `SELECT * FROM (${projection}) visible ORDER BY ${order} LIMIT $5 OFFSET $6`,
+        [...args, input.limit, input.offset],
+      )).rows;
+    }
     return {
-      items: rows.rows.map(({ deleted_at, purge_after, audience_restricted, audience_other_member_names, ...row }) => ({
+      items: rows.map(({ deleted_at, purge_after, audience_restricted, audience_other_member_names, ...row }) => ({
         ...row,
+        created_at: new Date(row.created_at).toISOString(),
+        updated_at: new Date(row.updated_at).toISOString(),
         audience: audienceOut({ audience_restricted, audience_other_member_names }),
         ...(status === "deleted" && deleted_at && purge_after
           ? { deleted_at: new Date(deleted_at).toISOString(), purge_after: new Date(purge_after).toISOString() }
@@ -765,8 +849,40 @@ export class PgRoomRepository {
         user_id: null,
         project_folder_id: null,
       })),
-      total: Number(total.rows[0]?.total ?? 0),
+      total,
+      ...(revision ? { revision } : {}),
     };
+  }
+
+  /**
+   * One page of a Room's active conversations as their own records, for the personal Assistant's model
+   * (`rooms.conversations`): each one's id, Space, Room, Project and creation time, and who besides the viewer reads it
+   * (names, and the ids they are attributed to). The same rows as the browser's active list — the conversations whose
+   * audience admits the viewer — but ordered and paged by what the row itself gives (`created_at`, then `id`, newest
+   * first), so nothing the model is not given moves a conversation between pages: no message, title or Run is read,
+   * nothing is counted and no revision is computed. `updated_at` is not given: a message or a new title moves it.
+   */
+  async listConversationRecords(input: {
+    space_id: string; room_id: string; viewer_user_id: string; limit: number; offset: number;
+  }): Promise<RoomConversationRecord[]> {
+    const rows = (await this.db.query<{
+      id: string; space_id: string; room_id: string; project_id: string; created_at: string;
+      audience_restricted: boolean; audience_other_member_names: string[] | null; audience_other_member_ids: string[];
+    }>(
+      `SELECT s.id, s.space_id, s.room_id, s.project_id, s.created_at,
+              ${conversationAudienceColumnsSql("s", "$3")},
+              ${conversationAudienceIdsSql("s", "$3")}
+         FROM sessions s
+        WHERE s.space_id = $1 AND s.room_id = $2 AND s.status = 'active'
+          AND ${roomConversationAudienceSql("s.space_id", "s.id", "$3")}
+        ORDER BY s.created_at DESC, s.id DESC
+        LIMIT $4 OFFSET $5`,
+      [input.space_id, input.room_id, input.viewer_user_id, input.limit, input.offset],
+    )).rows;
+    return rows.map(({ audience_restricted, audience_other_member_names, created_at, ...row }) => ({
+      ...row, created_at: new Date(created_at).toISOString(),
+      audience: audienceOut({ audience_restricted, audience_other_member_names }),
+    }));
   }
 
   async listConversationTaskGroupIds(

@@ -1,5 +1,5 @@
 import {AsyncLocalStorage} from 'node:async_hooks';
-import {performJobEffect} from '../../jobs/effectAuthority.js';
+import {JobEffectLeaseLost,performJobEffect} from '../../jobs/effectAuthority.js';
 /**
  * Resilient provider invocation for the provider API-key channel.
  *
@@ -38,18 +38,20 @@ import type {
 import type { ProviderTaskAttemptRefs, ProviderTaskRunLifecycle } from "../commands/types.js";
 import type { CredentialSpendBasis } from "../../policy/credentialSpend.js";
 import type { UsageAttribution, UsageObservation } from "../../usage/index.js";
-import { Agent as UndiciAgent, fetch as undiciFetch } from "undici";
 import { classifyProviderFailure, type ProviderResilienceDecision } from "./resilience.js";
-import { fetchWithNetworkProfile, type ResolvedNetworkProfile } from "../../networkProfiles/index.js";
+import { directFetch, fetchWithNetworkProfile, networkProfileDigest, networkProfileRoute, type ResolvedNetworkProfile } from "../../networkProfiles/index.js";
 import {
   retrievalEgressAllowed,
-  providerEgressDestination,
+  providerRouteDestination,
+  SourceProviderEgressDenied,
+  SpaceExternalEgressDenied,
+  type ProviderSendTarget,
   type RetrievalEgressPolicy,
 } from "../../retrieval/egress/egressPolicy.js";
 import { normalizeGatewayShapes, normalizeNullableNearMisses, validateStructuredOutput } from "../../runs/structuredOutputValidation.js";
 import { providerSupportsStructuredOutput } from "../structuredOutputCapabilities.js";
 import { providerVendor } from "../vendors.js";
-import { completePiAiChat } from "./piAiChat.js";
+import { completePiAiChat, resolveModelName } from "./piAiChat.js";
 
 export interface ChatMessage {
   role: string;
@@ -138,6 +140,55 @@ export class ProviderInvocationError extends Error {
   }
 }
 
+/**
+ * A guarded send that did not go: its send fence (`RetrievalEgressPolicy.authorizeSend`) refused it
+ * (`provider_send_refused`, carrying the fence's own error as `refusal`), or the endpoint it was
+ * admitted to answered with a redirect, which a guarded send never follows
+ * (`provider_redirect_refused`). Stable across Provider SDKs, which wrap a failed fetch as a generic
+ * stream error: the invocation rethrows this instead. It is permanent for the invocation — no
+ * same-key retry, no next key, no structured correction, no fallback Provider — and it is not a
+ * credential failure, so no pool key is marked.
+ */
+/**
+ * A send its fence did not admit; nothing was sent to it. `provider_send_refused` is the fence's
+ * verdict (`isSendFenceVerdict`) and `provider_redirect_refused` a guarded send answered with a
+ * redirect: both permanent. `provider_send_admission_failed` is a fence that could not decide (a
+ * database or other error, kept as `refusal`): transient, so the owner's retry may admit it later.
+ * None rotates the key, retries the network or falls back to another provider.
+ */
+export class ProviderSendRefusedError extends ProviderInvocationError {
+  constructor(
+    code: "provider_send_refused" | "provider_redirect_refused" | "provider_send_admission_failed",
+    message: string,
+    /** What the fence threw; a domain reads its own refusal (for example a lost Job claim) here. */
+    readonly refusal?: unknown,
+  ) {
+    super(
+      code === "provider_redirect_refused" ? 502 : code === "provider_send_admission_failed" ? 503 : refusalStatus(refusal),
+      message,
+      { failure_class: code === "provider_send_admission_failed" ? "transient" : "permanent", actions: ["fail"] },
+      code,
+    );
+    this.name = "ProviderSendRefusedError";
+  }
+}
+
+/**
+ * Whether what an authorization gate threw is its verdict: a lost Job claim, or a refusal carrying a
+ * 4xx `statusCode` (an `HttpError` of the gate, a Run no longer sendable). Anything else — a database
+ * error, a lost connection, a defect — decided nothing and must not be recorded as a refusal.
+ */
+export function isSendFenceVerdict(error: unknown): boolean {
+  if (error instanceof JobEffectLeaseLost) return true;
+  const status = error && typeof error === "object" ? (error as { statusCode?: unknown }).statusCode : undefined;
+  return typeof status === "number" && status >= 400 && status < 500;
+}
+
+function refusalStatus(refusal: unknown): number {
+  const status = refusal && typeof refusal === "object" ? (refusal as { statusCode?: unknown }).statusCode : undefined;
+  return typeof status === "number" && status >= 400 && status < 500 ? status : 403;
+}
+
 export interface ProviderHttpClient {
   fetch(url: string, init?: RequestInit): Promise<Response>;
 }
@@ -148,28 +199,11 @@ export function __setProviderHttpClientForTests(client: ProviderHttpClient | nul
   httpClientOverride = client;
 }
 
-// undici's default connector already turns on TCP keepalive, but with a 60s
-// initial delay before the first probe (see undici/lib/core/connect.js).
-// Some providers sit behind a NAT/idle-connection timeout shorter than that
-// (observed with MiniMax: connections held open past ~60s while the model is
-// still generating get an ECONNRESET before the first probe ever goes out).
-// A shorter initial delay lets the OS refresh the NAT mapping in time.
-const PROVIDER_KEEPALIVE_INITIAL_DELAY_MS = 15_000;
-
-let defaultDispatcher: UndiciAgent | null = null;
-
-function defaultProviderDispatcher(): UndiciAgent {
-  defaultDispatcher ??= new UndiciAgent({
-    connect: { keepAlive: true, keepAliveInitialDelay: PROVIDER_KEEPALIVE_INITIAL_DELAY_MS },
-  });
-  return defaultDispatcher;
-}
-
+// A send with no network profile goes directly (`directFetch`: an explicit connection with a short TCP
+// keepalive initial delay, so a NAT/idle-connection timeout in front of a provider does not drop a long
+// generation), never through a proxy the process environment may set.
 function defaultProviderFetch(url: string, init?: RequestInit): Promise<Response> {
-  return undiciFetch(url, {
-    ...(init ?? {}),
-    dispatcher: defaultProviderDispatcher(),
-  } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
+  return directFetch(url, init);
 }
 
 function httpClient(profile?: ResolvedNetworkProfile | null): ProviderHttpClient {
@@ -177,18 +211,71 @@ function httpClient(profile?: ResolvedNetworkProfile | null): ProviderHttpClient
   return httpClientOverride ?? { fetch: defaultProviderFetch };
 }
 
+/** What one physical fetch reaches: its URL and, for a chat, the model its request carries. */
+interface PhysicalSend { url: string; model?: string | null }
+
 // The invocation target is frozen before SDK preparation; the callback runs
 // at each physical fetch, after that preparation and immediately before I/O.
-const sendFence = new AsyncLocalStorage<(() => Promise<void>) | undefined>();
+// It judges the send on the same `InvocationTarget` the fetch uses — its
+// resolved endpoint, deployment, network profile and the model the request
+// actually carries — never on a Provider row re-read by id.
+const sendFence = new AsyncLocalStorage<((send: PhysicalSend) => Promise<void>) | undefined>();
 function withSendFence<T>(target: InvocationTarget, spaceId: string, policy: RetrievalEgressPolicy | null | undefined, model: string | null | undefined, work: () => Promise<T>): Promise<T> {
   const guard = policy?.authorizeSend;
-  const destination = providerEgressDestination({ ...target.provider, space_id: target.provider.home_space_id, model }, spaceId);
-  return sendFence.run(guard ? () => guard(destination) : undefined, work);
+  return sendFence.run(guard ? (send) => {
+    const sendTarget = providerSendTarget(target, send.url, send.model ?? model ?? target.provider.default_model ?? null);
+    const destination = providerRouteDestination({
+      ...target.provider, space_id: target.provider.home_space_id, base_url: sendTarget.endpoint, model: sendTarget.model,
+    }, spaceId, sendTarget.route);
+    return guard(destination, sendTarget);
+  } : undefined, work);
 }
-async function providerEffect<T>(effect: () => Promise<T>): Promise<T> {
+function providerSendTarget(target: InvocationTarget, url: string, model: string | null): ProviderSendTarget {
+  const provider = target.provider;
+  return {
+    provider_id: provider.id, home_space_id: provider.home_space_id, provider_type: provider.provider_type,
+    base_url: provider.base_url, deployment: provider.deployment, network_profile_id: provider.network_profile_id,
+    network_profile_digest: networkProfileDigest(target.network_profile), model, endpoint: safeUrlForError(url),
+    route: networkProfileRoute(target.network_profile, url),
+  };
+}
+function requestUrl(input: string | URL | Request): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+/**
+ * One physical provider fetch. Without a send fence it is the Job's effect (`performJobEffect`).
+ * With one, the fence is the send's final admission: a refusal becomes `ProviderSendRefusedError`
+ * and nothing is fetched. Once the fence resolved — its admission transaction committed — the fetch
+ * starts in the same continuation, with no asynchronous preparation in between; from then on the
+ * outcome is unknown and a later revocation or cancellation refuses only the next send. A guarded
+ * request never follows a redirect (`redirect: "manual"`, in every transport: the default
+ * dispatcher, a network profile's proxy and its bypass, and the SDK's own fetch options, which this
+ * overrides): only the endpoint just admitted receives the body, and a 3xx answer is refused.
+ */
+async function providerSend(
+  send: PhysicalSend,
+  init: RequestInit | undefined,
+  fetchWith: (init: RequestInit | undefined) => Promise<Response>,
+): Promise<Response> {
   const guard = sendFence.getStore();
-  if (guard) { await guard(); return effect(); }
-  return performJobEffect(effect);
+  if (!guard) return performJobEffect(() => fetchWith(init));
+  try {
+    await guard(send);
+  } catch (refusal) {
+    const detail = refusal instanceof Error ? refusal.message : String(refusal);
+    throw isSendFenceVerdict(refusal)
+      ? new ProviderSendRefusedError("provider_send_refused", `Provider send refused by its authorization (${safeUrlForError(send.url)}): ${detail}`, refusal)
+      : new ProviderSendRefusedError("provider_send_admission_failed", `Provider send admission could not be decided (${safeUrlForError(send.url)}): ${detail}`, refusal);
+  }
+  const response = await fetchWith({ ...(init ?? {}), redirect: "manual" });
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    void response.body?.cancel().catch(() => {});
+    throw new ProviderSendRefusedError(
+      "provider_redirect_refused",
+      `Provider answered a guarded send with a redirect (${response.status} from ${safeUrlForError(send.url)}); it is not followed`,
+    );
+  }
+  return response;
 }
 
 async function fetchProviderResponse(
@@ -202,10 +289,8 @@ async function fetchProviderResponse(
     // identity representation avoids Brotli/gzip decompression failures from
     // provider or proxy content-encoding mismatches.
     headers.set("accept-encoding", "identity");
-    return await providerEffect(()=>httpClient(profile).fetch(url, {
-      ...init,
-      headers: Object.fromEntries(headers.entries()),
-    }));
+    return await providerSend({ url }, { ...init, headers: Object.fromEntries(headers.entries()) },
+      (sent) => httpClient(profile).fetch(url, sent));
   } catch (error) {
     if (error instanceof ProviderInvocationError) throw error;
     throw new ProviderInvocationError(
@@ -593,7 +678,7 @@ function invalidStructuredOutputError(
 // Single-attempt provider calls (one key, one request)
 // ---------------------------------------------------------------------------
 
-function attemptOnce(
+async function attemptOnce(
   target: InvocationTarget,
   apiKey: string | null,
   body: ProviderChatRequestBody,
@@ -602,12 +687,26 @@ function attemptOnce(
   if (body.output_format && !providerSupportsStructuredOutput(provider.provider_type)) {
     throw structuredOutputUnsupportedError(provider.provider_type);
   }
-  return completePiAiChat(
-    provider,
-    ((url,init)=>providerEffect(()=>httpClient(target.network_profile).fetch(url as string,init))) as typeof globalThis.fetch,
-    apiKey,
-    body,
-  );
+  // A Provider SDK turns a failed fetch into a generic stream error. A refused send is kept here
+  // and rethrown as itself, so its stable code — not a network failure — decides what follows.
+  const fence: { refused?: ProviderSendRefusedError } = {};
+  // The request carries `resolveModelName(provider, body.model)`; the fence judges that model.
+  const send = (async (url: string | URL | Request, init?: RequestInit) => {
+    try {
+      return await providerSend({ url: requestUrl(url), model: resolveModelName(provider, body.model) }, init,
+        (sent) => httpClient(target.network_profile).fetch(url as string, sent));
+    } catch (error) {
+      if (error instanceof ProviderSendRefusedError) fence.refused ??= error;
+      throw error;
+    }
+  }) as typeof globalThis.fetch;
+  try {
+    const result = await completePiAiChat(provider, send, apiKey, body);
+    if (fence.refused) throw fence.refused;
+    return result;
+  } catch (error) {
+    throw fence.refused ?? error;
+  }
 }
 
 function structuredOutputUnsupportedError(providerType: string): ProviderInvocationError {
@@ -636,8 +735,9 @@ function providerTargetEgressAllowed(
     },
     {
       ...policy,
-      // Local only where it was declared: the Provider's home Space.
-      destination: providerEgressDestination({ ...target.provider, space_id: target.provider.home_space_id, model }, spaceId),
+      // Local only where it was declared, the Provider's home Space, and only over a direct route.
+      destination: providerRouteDestination({ ...target.provider, space_id: target.provider.home_space_id, model }, spaceId,
+        networkProfileRoute(target.network_profile, target.provider.base_url ?? "")),
     },
   );
 }
@@ -1012,7 +1112,7 @@ const MAX_NETWORK_ERROR_RETRIES = 3;
 // Base delay before a network-error retry, doubling per attempt (500ms,
 // 1s, 1.5s for the 3 retries). Retrying a connection reset instantly
 // guarantees hitting the same narrow failure window again if it recurs
-// (see PROVIDER_KEEPALIVE_INITIAL_DELAY_MS above) — a short, increasing gap
+// (see the keepalive delay of `directFetch`) — a short, increasing gap
 // gives whatever caused it (a brief network blip, or the provider still
 // working through a load spike) a real chance to clear before the next try.
 const NETWORK_ERROR_RETRY_DELAY_MS = 500;
@@ -1118,6 +1218,8 @@ async function invokeProviderWithPool(
           error,
         });
         lastError = error;
+        // A refused send is an authorization verdict, not a key or network failure.
+        if (error instanceof ProviderSendRefusedError) throw error;
         if (!(error instanceof ProviderInvocationError) || !error.resilience) {
           // Permanent request-shaped errors (and non-taxonomy errors) do not
           // rotate: another key would fail the same way.
@@ -1177,6 +1279,24 @@ async function invokeProviderWithPool(
  * then its configured `fallback_provider_ids` in order. Stateless per
  * request — a later request always restarts on the primary.
  */
+/** Resolve credentials and network configuration only for the provider being tried. */
+async function* providerTargets(
+  store: ProviderCommandStore, spaceId: string, primary: InvocationTarget,
+  subjectUserId: string | null | undefined, allowFallback: boolean,
+): AsyncGenerator<{ target: InvocationTarget; primary: boolean }> {
+  yield { target: primary, primary: true };
+  if (!allowFallback) return;
+  for (const id of primary.fallback_provider_ids) {
+    let target: InvocationTarget;
+    try {
+      target = await store.getInvocationTarget(spaceId, id, subjectUserId);
+    } catch {
+      continue; // Missing or disabled fallback.
+    }
+    yield { target, primary: false };
+  }
+}
+
 export async function completeProviderChat(
   store: ProviderCommandStore,
   spaceId: string,
@@ -1207,26 +1327,14 @@ async function completeAuthorizedProviderChat(
   if (body.output_format && !providerSupportsStructuredOutput(primary.provider.provider_type)) {
     throw structuredOutputUnsupportedError(primary.provider.provider_type);
   }
-  const chain: InvocationTarget[] = [primary];
-  for (const fallbackId of (body.single_attempt || body.allow_provider_fallback === false) ? [] : primary.fallback_provider_ids) {
-    try {
-      chain.push(await store.getInvocationTarget(
-        spaceId,
-        fallbackId,
-        body.metering.subject_user_id,
-      ));
-    } catch {
-      // A missing/disabled fallback provider is skipped, not fatal.
-    }
-  }
-
   let lastError: unknown = null;
-  for (const [index, target] of chain.entries()) {
-    // Fallback providers serve THEIR OWN default model: an explicit model
-    // name from the request only binds to the provider it was meant for.
-    const effectiveBody = index === 0 ? body : { ...body, model: null };
-    if (!providerTargetEgressAllowed(target, spaceId, body.egressPolicy, effectiveBody.model ?? null)) {
-      lastError = providerEgressDeniedError(target);
+  let egressDenial: ProviderInvocationError | undefined;
+  for await (const { target, primary: first } of providerTargets(store, spaceId, primary, body.metering.subject_user_id,
+    !body.single_attempt && body.allow_provider_fallback !== false)) {
+    const effectiveBody = first ? body : { ...body, model: null };
+    // Judged on the model the request will carry, the transport's default included.
+    if (!providerTargetEgressAllowed(target, spaceId, body.egressPolicy, resolveModelName(target.provider, effectiveBody.model))) {
+      egressDenial = providerEgressDeniedError(target);
       continue;
     }
     try {
@@ -1244,6 +1352,9 @@ async function completeAuthorizedProviderChat(
       }
     } catch (error) {
       if (isUsageMeteringFailure(error)) throw error;
+      // An egress-ineligible fallback cannot replace the previous provider failure.
+      if (!first && lastError instanceof Error && error instanceof ProviderSendRefusedError
+        && (error.refusal instanceof SpaceExternalEgressDenied || error.refusal instanceof SourceProviderEgressDenied)) continue;
       lastError = error;
       if (
         error instanceof ProviderInvocationError &&
@@ -1255,7 +1366,7 @@ async function completeAuthorizedProviderChat(
   }
   throw lastError instanceof Error
     ? lastError
-    : new ProviderInvocationError(502, "Provider invocation failed");
+    : egressDenial ?? new ProviderInvocationError(502, "Provider invocation failed");
 }
 
 function structuredOutputCorrectionBody(
@@ -1390,7 +1501,7 @@ export async function completeProviderMessages(
   // Auxiliary task policies may intentionally reroute generic work, but they
   // must not silently replace a Research execution contract.
   await store.authorizeCredentialSpend(spaceId, input.provider_id || null, input.spend);
-  const taskChain = input.single_attempt || input.output_format || !input.task || input.allow_provider_fallback === false
+  const taskChain = input.output_format || !input.task || input.allow_provider_fallback === false
     ? null
     : await store.getTaskChain(spaceId, input.task);
   let lastError: unknown = null;
@@ -1408,7 +1519,7 @@ export async function completeProviderMessages(
           finish_reason: result.finish_reason,
         };
       } catch (error) {
-        if (isUsageMeteringFailure(error)) throw error;
+        if (input.single_attempt || isUsageMeteringFailure(error)) throw error;
         lastError = error;
         if (
           error instanceof ProviderInvocationError &&
@@ -1569,26 +1680,17 @@ async function completeProviderEmbeddingWithFallback(
   singleAttempt?: true,
 ): Promise<ProviderEmbeddingResult> {
   const target = await store.getInvocationTarget(spaceId, providerId, metering?.subject_user_id);
-  const chain: InvocationTarget[] = [target];
-  for (const fallbackId of singleAttempt ? [] : target.fallback_provider_ids) {
-    try {
-      chain.push(await store.getInvocationTarget(spaceId, fallbackId, metering?.subject_user_id));
-    } catch {
-      // A missing/disabled fallback provider is skipped, matching chat behavior.
-    }
-  }
-
   let lastError: unknown = null;
-  for (const [index, candidate] of chain.entries()) {
+  for await (const { target: candidate, primary } of providerTargets(store, spaceId, target, metering?.subject_user_id, !singleAttempt)) {
     if (!providerTargetEgressAllowed(candidate, spaceId, egressPolicy)) {
       lastError = providerEgressDeniedError(candidate);
       continue;
     }
     try {
-      return await withSendFence(candidate, spaceId, egressPolicy, index === 0 ? model : null, () => invokeEmbeddingProviderWithPool(
+      return await withSendFence(candidate, spaceId, egressPolicy, primary ? model : null, () => invokeEmbeddingProviderWithPool(
         store,
         candidate,
-        index === 0 ? model : null,
+        primary ? model : null,
         inputs,
         dimensions,
         inputType,
@@ -1665,6 +1767,8 @@ async function invokeEmbeddingProviderWithPool(
           error,
         });
         lastError = error;
+        // A refused send is an authorization verdict, not a key or network failure.
+        if (error instanceof ProviderSendRefusedError) throw error;
         if (singleAttempt) throw error;
         if (!(error instanceof ProviderInvocationError) || !error.resilience) {
           throw error;
@@ -1927,26 +2031,17 @@ async function completeProviderRerankWithFallback(
   singleAttempt?: true,
 ): Promise<ProviderRerankResult> {
   const target = await store.getInvocationTarget(spaceId, providerId, metering?.subject_user_id);
-  const chain: InvocationTarget[] = [target];
-  for (const fallbackId of singleAttempt ? [] : target.fallback_provider_ids) {
-    try {
-      chain.push(await store.getInvocationTarget(spaceId, fallbackId, metering?.subject_user_id));
-    } catch {
-      // A missing/disabled fallback provider is skipped, matching chat behavior.
-    }
-  }
-
   let lastError: unknown = null;
-  for (const [index, candidate] of chain.entries()) {
+  for await (const { target: candidate, primary } of providerTargets(store, spaceId, target, metering?.subject_user_id, !singleAttempt)) {
     if (!providerTargetEgressAllowed(candidate, spaceId, egressPolicy)) {
       lastError = providerEgressDeniedError(candidate);
       continue;
     }
     try {
-      return await withSendFence(candidate, spaceId, egressPolicy, index === 0 ? model : null, () => invokeRerankProviderWithPool(
+      return await withSendFence(candidate, spaceId, egressPolicy, primary ? model : null, () => invokeRerankProviderWithPool(
         store,
         candidate,
-        index === 0 ? model : null,
+        primary ? model : null,
         query,
         documents,
         topN,
@@ -2023,6 +2118,8 @@ async function invokeRerankProviderWithPool(
           error,
         });
         lastError = error;
+        // A refused send is an authorization verdict, not a key or network failure.
+        if (error instanceof ProviderSendRefusedError) throw error;
         if (singleAttempt) throw error;
         if (!(error instanceof ProviderInvocationError) || !error.resilience) {
           throw error;

@@ -20,6 +20,13 @@ export function unlaunchedCheckpointSql(binding:string,run:string){
   AND NOT EXISTS(SELECT 1 FROM run_execution_locks unlaunched_lock WHERE unlaunched_lock.run_id=${run}.id))`;
 }
 
+/** A dispatch nonce alone can precede checkout. Every dispatched attempt must
+ * have a typed Host refusal before an absent tree can prove no work started. */
+export function noMaterializedLaunchSql(run:string){
+ return `NOT EXISTS(SELECT 1 FROM run_attempts a WHERE a.run_id=${run}.id AND a.space_id=${run}.space_id
+  AND a.launch_id IS NOT NULL AND a.error_code IS DISTINCT FROM 'workspace_checkout_symlink_unsupported')`;
+}
+
 /** Preserve the existing read contract without storing a second authority. */
 export function checkpointRecoverySummarySql(changeAlias:string){
  return `(SELECT recovery.checkpoint_recovery_json||jsonb_build_object('run_id',recovery.run_id)

@@ -53,7 +53,22 @@ A caller unable to read an active call's inherited Thread/Run gets a generic
 content: full content denial returns 409 and does not enqueue new work or return
 `already_starting`. A legitimately replayed receipt grants no result or restart
 rights. The alias receipt remains stable after completion. A fresh key after completion
-starts a new call. Direct daily/incremental monitoring retains its existing path and
+starts a new call. Scan-first incremental monitoring waits for outstanding ordinary channel scans
+before concluding that there is no new material. If a Workflow is still waiting for its ordinary scans, the post-processing run
+stays pending before applying any Workflow results. The background reconciler
+retries after scanning settles. Empty scans also wait for successful runs in the
+same project and monitored channels that have items pending Research reconciliation.
+Eligible items for a Workflow whose current Operation cannot accept them are
+queued in that Workflow’s pending incremental items. Background reconciliation
+starts a bounded incremental update when the Workflow is idle and ready to monitor.
+An incremental update without a new scan watermark carries forward the Workflow’s
+existing publication watermark. Completing an earlier-history extension preserves
+the live monitoring watermark and channel scan cursors. Research completion
+respects existing channel status and scan cadence. Channels configured for
+manual scans retain that frequency when the first baseline completes. Research
+completion keeps an existing scan due time and last-run time.
+Direct daily/incremental
+monitoring retains its existing path and
 does not manufacture problem Steps merely because its Workflow has a Thread.
 
 Caller options `problem_call` on initial intake accept a gap, up to 20 typed
@@ -174,7 +189,7 @@ not expose Source names, call payloads, cached progress or diagnostics, and have
 no Workflow identity to attach a cached research question. Stop independently
 requires write permission. Results and model egress retain full gates.
 
-Lists use id-keyset pages of at most 100 rows (`limit`, `after_id`); a full page
+Lists use id-keyset pages of at most 100 rows (`limit`, `after_id`), optionally filtered by `kind`; a full page
 returns `X-Next-Cursor`. The web client exhausts pages before sorting by recency,
 so authorized older/active calls are not silently dropped. Metadata eligibility
 runs in one SQL query; per-row full projections reuse existing permission and
@@ -278,8 +293,12 @@ unchanged. Source withdrawal can withhold complete synthesized results; the
 metadata/status/Stop path remains, and content needs renewed authorization or
 an explicitly requested new study. No partial synthesis is reconstructed.
 
+The Runs tab and Focus Research workbench request only research operations. With a workflow selected, the Runs tab
+requests checkpoints only for that workflow.
+
 The records Reports tab uses `GET /research/report-page` (50 rows, explicit
-cursor), not the exhaustive list. Bound report metadata and detail now
+cursor), not the exhaustive list. The optional workflow filter also scopes the
+cursor and is applied before selecting a page. Bound report metadata and detail
 reuse the same P3 call content gate; Area metadata also uses this repository,
 so it cannot bypass withdrawal with a cached report title. Only classified
 content dependency loss omits a report row; Thread/Run metadata gates are
@@ -534,17 +553,31 @@ execution engine, schema or Memory writer is introduced. Focused real-PG coverag
 is in `researchStrategyOperationsDb.test.ts`; protocol and typed-client tests
 cover both strict keyed entry points.
 
-### Private query-evaluation Job owner (not routed)
+### Query-evaluation Job owner
 
-`research/evaluationJob.ts` now implements a shared evaluate/provider-retry Job
-handler and caller-transaction `requestRunJob` / `auditRunJob` admission helpers.
-It is deliberately not registered by `workerRuntime` or the operation registry:
-the two retained REST entries still execute synchronously and are not counted as
-migrated. Formal operation admission must first create/reuse a planning strategy
-under the complete context/Project/Source closure, bind intent deduplication
-across fresh evaluation requests, and connect receipt reauthorization, result
-reads and all typed/synchronous consumers. Askthink and Context Ops remain
-separate outstanding entries.
+`research/evaluationJob.ts` owns the shared evaluate/provider-retry Job handler
+and the caller-transaction `requestRunJob` / `auditRunJob` admission helpers.
+`workerRuntime` registers the handler with the canonical jobs worker, and the
+operation runtime registers `research.strategy.evaluate` / `.retry`
+(`evaluationOperations.ts`). Their retained REST entries
+(`POST /api/v1/research/query-strategies/evaluate` and
+`.../:strategyId/providers/:providerKey/retry`) use keyed OperationExecutor
+admission with domain authorization first and answer `202` with a content-free
+`ResearchQueryEvaluationAcceptedJobSchema` receipt (`job_id`, nullable `run_id`,
+`strategy_id`, `queued`/`running`/`succeeded`). Evaluate first reuses a matching
+active or completed business intent for the same context version, otherwise
+creates a planning strategy in the same transaction; receipt replay reruns
+current strategy admission. No provider I/O happens at admission.
+
+`GET /api/v1/research/query-evaluations/:jobId` (`readEvaluationResult`, `private,
+no-store`) is the authorized result read. Only the Job's own requesting person in
+its Space can read it; the read re-admits the strategy under current
+context/Project/Source authority, records the execution audit and rechecks the
+intent hash. Status is `queued`, `running`, `succeeded`, `failed` or
+`cancelled`; the typed strategy result is released only for a completed Job.
+Refused or foreign reads answer 404. A read that raced the worker's final commit
+answers the narrow settling 409 described below. Askthink and Context Ops remain separate
+outstanding entries.
 
 The private owner reuses Jobs, `lockCurrentJobClaim`, `withJobEffectAuthority`,
 `withRunTerminalOwner`, bounded ProviderTasks and `admitStrategy`; it adds no
@@ -553,22 +586,131 @@ request-local `evaluationWrites` journal delegates computation to the existing
 adaptive orchestrator and applies ordered writes through `ResearchQueryRepository`
 only in the final transaction. Reserved attempt UUIDs preserve the exact selected
 attempt references; no attempt/selection is published before that commit.
+Single-attempt mode turns every provider preview error and a failed
+additional preview check of the chosen query into a Job failure, raised only once
+every concurrently evaluated provider settles, so a failed Job
+flushes nothing, including a retry's plan reset: the earlier committed status
+and selection stay.
 Current context/version, Project/Source authority and the trusted worker claim
 are checked at admission, each physical send and settlement. Strategy writes,
 execution audit, model Run terminal (when present) and exact Job result commit
-together. Only a current owned failure with no admitted send records a safe
-replacement marker; a started unknown send never authorizes a replacement.
+together. The handler records a safe replacement marker only for a current owned
+failure with no admitted send; a started unknown send never authorizes a replacement.
 Pure heuristic planning/Source preview creates no fabricated model Run. Actual
 model planning binds the admitted Run to the bounded task's canonical attempt,
-Delivery and snapshot; the owner refuses a changed attempt.
+Delivery and snapshot; the owner refuses a changed attempt. That Job type is
+Run-backed in the queue: public `job.cancel` of a pending/claimed Job, queue
+cancel, final queue failure and exhausted reclaim end its Run in the Job's
+transaction; an owned handler failure fails its bounded Run with the Job. Worker
+gates and failure settlement lock the Run row before the Job claim, the
+canceller's order, so a canceller holding the Run never deadlocks with a waiting
+worker.
 
-`ResearchQueryEvaluationAcceptedJobSchema` describes this private accepted Job
-receipt, including a nullable Run for work that uses no model. It does not change
-the synchronous REST contract. The orchestrator's explicit `singleAttempt`
+`admitStrategy` first tries (never waits for) the person's Source
+monitor-creation advisory key. Admission that creates nothing — the result
+GET (still at write-level ACL and audit), strategy list/attempt GETs and the
+worker gate — takes it shared. That only stops the key itself from refusing a
+read or a worker of the same person; it neither serializes them nor makes them
+mutually exclusive. They still wait on the same admission row locks (no
+transaction holds them across a send), and admission discovers its closure
+before those locks and rechecks it after. Operation admission and Source
+monitor creators keep the key exclusive, and a creator holding it still
+refuses both readers and the worker gate before any send. In the other
+direction, while a shared holder's transaction is open, exclusive tries
+(Operation admission, composed creators) answer 409 at once, and only a root
+creator that waits for the key queues behind that holder until it ends.
+
+A read can therefore discover the old attempts/selections, wait on the Project
+or plan rows held by the worker's final transaction, and recheck after that
+settlement committed. Any closure difference stays a conflict: nothing is
+released. Shape alone does not attribute a difference to the formal Job:
+monitoring adaptation and other writers can append completed attempts, including
+failures carrying `error_class`, and reselect one. The difference must first
+have the shape a successful Job flush writes (a failed Job flushes none) —
+attempts added and none removed, every added attempt carrying its `completed_at`
+completion marker and its plan selected onto an added attempt, no selection
+removed or newly pointing at an earlier attempt, every other closure set
+identical — and the full Project, Thread, Workflow, Source ACL and Source policy
+must still admit the person on those unchanged authority rows. The result GET
+then attributes it to its own Job through the persisted receipt that the
+worker commits in the flush transaction: that Job was not `completed` when the
+read began, is `completed` now with the same intent, and its stored strategy
+result newly holds exactly the added attempts, every receipt attempt is
+present, and every changed selection is the receipt's and still stands. Only
+then does it answer 409 with `code: "research_evaluation_settling"`. Any write
+outside that receipt, a Job completed before the read, or another Job's
+settlement keeps the generic `operation_conflict`, as do all other callers. The Web `waitEvaluation`
+poll rereads the same Job's result GET on that code only, at most three times
+within its deadline; other conflicts, refusals and lost reads end the wait,
+and it never resends the evaluation POST. Strategy list and attempt GETs still
+answer the generic conflict in that window.
+
+Recovery after cancellation follows the daily-report rule in
+[activity](../modules/activity.md): a cancelled Job that never started dispatch
+may be replaced. The handler's first write records `source_dispatch` only while
+`result_json` is null, under its claim, before any send can be admitted, so the
+queue's status-guarded `cancelJob` statement adds `research_evaluation_retry_safe`
+only to a `research_query_evaluation` Job whose `result_json` is still null. The
+exhausted-reclaim terminal update (`reclaimStuckJobs`, under the same Run-then-Job
+locks) does the same: a worker that died after claiming its one attempt but before
+that first write leaves a `failed` Job with the marker and its Run
+`run_abandoned`; the old worker, having lost its claim, sends and writes nothing.
+A `cancelled` Job with SQL-null `result_json` is also replaceable: only a
+cancellation committed before `cancelJob` wrote the marker leaves that shape, and
+every handler version records dispatch first and no writer clears it. The
+predicate is evaluated in SQL (`result_json IS NULL`), because the driver returns
+SQL NULL and a JSONB `null` alike as JavaScript `null`; a JSONB `null` result is
+not that proof and stays unknown. A `failed`
+Job left null by that era's reclaim or by a worker failure outside the handler is
+not inferred and stays refused. A fresh key for the same context and input then
+admits one new Job (and Run when model-planned); the original key replays its
+original receipt, and an active replacement is reused. A Job cancelled or reclaimed
+after dispatch was recorded, or with an admitted send (`effect_started`), gets no
+marker: its outcome is unknown and a fresh key within its scope is refused with 409.
+
+A replaced predecessor's model Run does not outlive it. Before the queue ended
+this Job type's Run with it, `cancelJob` wrote only the Job, so a legacy
+cancellation can pair a `cancelled` SQL-null Job with a model Run still
+`queued`. Admitting the replacement (`endReplacedRun`, in the same transaction)
+locks that Run row, then rechecks the predecessor Job row under lock — the
+queue canceller's and worker gate's Run-then-Job order — and ends the Run
+`cancelled` (`run_cancelled`) through `withRunTerminalOwner` and
+`markRunTerminal`, as the queue cancel now does. Only the Run in the
+predecessor's `run_id` is touched, and only when it is provably that Job's (same
+owner, Project, ProviderTask and the `research` route hint naming its strategy)
+and unstarted (`queued`, no start time or ledger reference). A Run already
+`cancelled` or `failed` needs nothing. Any other Run — started, `cancelling`,
+completed, missing or foreign — is not proof that no work ran: it is left
+untouched and the fresh key is refused with 409. A rollback of the admission
+restores the queued Run; the original key's replay, reuse of an active
+replacement and the intent's busy refusal for a concurrent fresh key are
+unchanged, so the Run is ended at most once and nothing is resent.
+
+That scope is the predecessor lookup in `requestRunJob`, for the same person and
+context version: Jobs of the same kind and provider in any status, every active
+Job, and every `failed`/`cancelled` Job with `effect_started`. An unknown Job
+without `effect_started` therefore refuses only the same kind and provider; a
+different input of that kind and provider meets the full input comparison. A
+`completed` Job in the scope refuses a fresh key for its own strategy (already
+completed; do not resend, or 409 for another input), so a strategy's provider is
+retried successfully at most once per person and context version. A `completed`
+Job of another strategy is that strategy's finished work and does not refuse: a
+different strategy's retry or evaluation is an independent request. Active and
+unknown Jobs in the scope are considered first, then a `completed` Job of the
+requested strategy, then any replaceable or other-strategy completed one;
+`created_at` orders only within each of those three groups. It is written from
+the application clock, so a safe old Job stamped after its replacement still cannot
+hide an active replacement (reused, or 409 for another strategy or input), one
+that started a send (409) or a completed one of the same strategy (409); nor can
+another strategy's later completion hide the requested strategy's own (409).
+
+`ResearchQueryEvaluationAcceptedJobSchema` is the accepted Job receipt above,
+including a nullable Run for work that uses no model. The orchestrator's explicit `singleAttempt`
 option passes through PreviewGateway and model invocation: it forbids implicit
 preview retry, key rotation, provider/task fallback and structured-output
 correction sends. Provider failures propagate instead of selecting an earlier
-fallback; already-started parallel previews drain before the Job credential
-closes. Other callers retain their existing retry/adaptation behavior. These
-semantics have real-PG owner and scripted HTTP coverage; production entry
-qualification remains outstanding.
+fallback; the first failure in provider plan order propagates, closing the Job credential, only after
+every provider's evaluation settles, and the other providers are not cancelled,
+so they may still send their remaining previews and additional preview check. Other callers retain their existing retry/adaptation behavior. These
+semantics have real-PG owner, formal-route and scripted HTTP coverage in
+`researchEvaluationJobDb.test.ts`.

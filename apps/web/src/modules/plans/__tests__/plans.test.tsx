@@ -1,18 +1,20 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 const { plansApiMock } = vi.hoisted(() => ({ plansApiMock: { list: vi.fn() } }))
 
 vi.mock('../../../api/client', () => ({ plansApi: plansApiMock }))
-vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Test Space' }) }))
+let activeSpaceId = 'space-1'
+vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId, activeSpaceName: activeSpaceId }) }))
 vi.mock('../../../core/spaceNav', () => ({ SpaceLink: ({ to, children, ...props }: { to: string; children: React.ReactNode }) => <a href={to} {...props}>{children}</a> }))
 
 import PlansPage from '../PlansPage'
 
 describe('PlansPage', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
+    activeSpaceId = 'space-1'
     plansApiMock.list.mockResolvedValue([{
       id: 'plan-1', space_id: 'space-1', project_folder_id: null, project_id: null, source_task_id: 'task-1', root_run_id: null,
       name: 'Plan Alpha', description: 'Agent generated', status: 'active', created_by_user_id: 'user-1', created_by_agent_id: 'agent-1',
@@ -25,7 +27,49 @@ describe('PlansPage', () => {
     render(<MemoryRouter><PlansPage /></MemoryRouter>)
     expect(await screen.findByText('Plan Alpha')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Source task/ })).toHaveAttribute('href', '/tasks/task-1')
-    expect(plansApiMock.list).toHaveBeenCalledWith({ limit: 100 })
+    expect(plansApiMock.list).toHaveBeenCalledWith({ limit: 101, offset: 0 })
     expect(screen.queryByRole('button', { name: /New plan/i })).not.toBeInTheDocument()
   })
+
+  it('ignores a late response from the previous Space', async () => {
+    let finishOld!: (plans: unknown[]) => void
+    plansApiMock.list.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce([{ id: 'new', name: 'New Space plan', source_task_id: 'task-2' }])
+    const page = () => <MemoryRouter><PlansPage /></MemoryRouter>
+    const view = render(page())
+    activeSpaceId = 'space-2'
+    view.rerender(page())
+    expect(await screen.findByText('New Space plan')).toBeVisible()
+    await act(async () => finishOld([{ id: 'old', name: 'Previous Space plan', source_task_id: 'task-1' }]))
+    expect(screen.queryByText('Previous Space plan')).not.toBeInTheDocument()
+    expect(screen.getByText('New Space plan')).toBeVisible()
+  })
+
+  it('distinguishes a failed list request from an empty list and retries', async () => {
+    plansApiMock.list.mockRejectedValueOnce(new Error('Network unavailable'))
+    render(<MemoryRouter><PlansPage /></MemoryRouter>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network unavailable')
+    expect(screen.queryByText('No Agent plans yet')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Plan Alpha')).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps loaded plans when the next page fails and appends the retry without duplicates', async () => {
+    const plans = Array.from({ length: 101 }, (_, i) => ({ id: String(i), name: `Plan ${i}`, source_task_id: 'task-1' }))
+    plansApiMock.list.mockResolvedValueOnce(plans).mockRejectedValueOnce(new Error('Network unavailable'))
+      .mockResolvedValueOnce([plans[99], plans[100]])
+    render(<MemoryRouter><PlansPage /></MemoryRouter>)
+    const more = await screen.findByRole('button', { name: 'Load more plans' })
+    expect(screen.queryByText('Plan 100')).not.toBeInTheDocument()
+    fireEvent.click(more)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network unavailable')
+    expect(screen.getByText('Plan 0')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry loading more plans' }))
+    expect(await screen.findByText('Plan 100')).toBeVisible()
+    expect(screen.getAllByText('Plan 99')).toHaveLength(1)
+    expect(plansApiMock.list).toHaveBeenLastCalledWith({ limit: 101, offset: 100 })
+    expect(screen.queryByRole('button', { name: 'Load more plans' })).not.toBeInTheDocument()
+  })
+
 })

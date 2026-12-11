@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { formatDateTime } from '../../i18n/format'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { holdReferences } from '../agent_groups/pendingReferences'
 import { useParams } from 'react-router-dom'
 import { deriveAmbientActivity } from '@rainver/protocol'
-import { AlertTriangle, ArrowLeft, MessageSquarePlus, ChevronDown, Quote, X } from 'lucide-react'
+import { ArrowLeft, MessageSquarePlus, ListTree, Quote, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { ambientSessionsApi, projectsApi, roomsApi } from '../../api/client'
 import { errMsg } from '../../lib/utils'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
 import type { ImportedSession, ImportedSessionRecord } from '../../types/api'
 import { Card } from '../../components/ui/card'
-import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { useAppTranslation } from '../../i18n'
-import { ImportedSessionReadNotice, isImportedSessionBusy } from './ImportedSessionReadNotice'
+import { ImportedSessionBadges } from './ImportedSessionBadges'
+import { ImportedSessionReadNotice } from './ImportedSessionReadNotice'
 import { ImportedSessionTranscript } from './ImportedSessionTranscript'
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../components/ui/collapsible'
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { Skeleton } from '../../components/ui/skeleton'
 
 /**
@@ -38,13 +40,18 @@ function isFullyShared(session: Pick<ImportedSession, 'visibility' | 'access_lev
  * from it means starting a Rainver conversation seeded from what was
  * extracted, never resuming the vendor's own session.
  *
- * Above the transcript is a derived view — files touched, commands run — that
+ * The header offers an optional derived view — files touched, commands run — that
  * is computed from the records rather than written by a model, so it is
  * available the moment an import lands and costs nothing.
  */
 export default function ImportedSessionView() {
+  const { spaceId, projectId = '', sessionId = '' } = useParams()
+  return <ScopedImportedSessionView key={JSON.stringify([spaceId, projectId, sessionId])} {...{ projectId, sessionId }} />
+}
+
+function ScopedImportedSessionView({ projectId, sessionId }: { projectId: string; sessionId: string }) {
   const { t } = useAppTranslation()
-  const { projectId = '', sessionId = '' } = useParams()
+  const inScope = useMountedSession()
   const navigate = useSpaceNavigate()
   const [continuing, setContinuing] = useState(false)
   /** Records chosen to be carried, rather than the whole session's summary. */
@@ -61,10 +68,14 @@ export default function ImportedSessionView() {
   const [truncated, setTruncated] = useState(false)
   const [loading, setLoading] = useState(true)
 
+  const loadVersion = useRef(0)
   const load = useCallback(async () => {
+    const version = ++loadVersion.current
+    const current = () => inScope() && version === loadVersion.current
     setLoading(true)
     try {
       const result = await ambientSessionsApi.records(sessionId)
+      if (!current()) return
       // Only where continuing opens a personal Room, which needs write
       // authority. `mainlineRoom` is not a free read — it enrols the viewer in
       // the mainline and bumps its roster revision — so a fully shared
@@ -74,20 +85,25 @@ export default function ImportedSessionView() {
       // probe `private` alone. A narrowly-shared session would leave `canWrite`
       // at its optimistic default and offer a button that 403s on the press.
       if (!isFullyShared(result.session)) {
-        setCanWrite(await projectsApi.mainlineRoom(projectId).then(
+        const writable = await projectsApi.mainlineRoom(projectId).then(
           page => page.viewer_can_write,
           () => true,
-        ))
+        )
+        if (!current()) return
+        setCanWrite(writable)
       }
       setSession(result.session)
       setRecords(result.records)
       setTruncated(result.truncated)
     } catch (error) {
+      if (!current()) return
+      setSession(null)
+      setRecords([])
       toast.error(errMsg(error))
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
-  }, [projectId, sessionId])
+  }, [inScope, projectId, sessionId])
 
   useEffect(() => { void load() }, [load])
 
@@ -132,6 +148,7 @@ export default function ImportedSessionView() {
             title: 'Just me',
             personal: true,
           })).room.id
+      if (!inScope()) return
       // Held for the composer, which sends it with the first message so the
       // reference and the conversation are written together. No conversation
       // is created here — sending is what creates one (ADR 0018 decision 5) —
@@ -143,9 +160,9 @@ export default function ImportedSessionView() {
             : { kind: 'imported_session', id: session.id }])
       navigate(`/projects/${projectId}/rooms?room=${roomId}&new=1&reference=1`)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (inScope()) toast.error(errMsg(error))
     } finally {
-      setContinuing(false)
+      if (inScope()) setContinuing(false)
     }
   }
 
@@ -156,14 +173,14 @@ export default function ImportedSessionView() {
     <div className="space-y-4 p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <Link to={`/projects/${projectId}/conversations`} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
+          <Link to={`/projects/${projectId}/conversations?tab=imported`} className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:underline">
             <ArrowLeft className="size-3" />Conversations
           </Link>
           <h1 className="mt-1 truncate text-xl font-semibold tracking-tight">{session.title ?? 'Imported session'}</h1>
           <p className="text-sm text-muted-foreground">
             Imported from {session.runtime_key}
             {session.cwd && ` · ${session.cwd}`}
-            {session.last_record_at && ` · ${new Date(session.last_record_at).toLocaleString()}`}
+            {session.last_record_at && <> · <time dateTime={session.last_record_at}>{formatDateTime(session.last_record_at, { timeStyle: 'medium' })}</time></>}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -184,54 +201,44 @@ export default function ImportedSessionView() {
               {fullyShared ? 'Continue in Rainver' : 'Continue privately'}
             </Button>
           )}
-          <Badge variant="outline">Read-only</Badge>
-          {session.visibility === 'private' && <Badge variant="outline">Only you</Badge>}
-          {session.load_state === 'partial' && <Badge variant="outline">{isImportedSessionBusy(session) ? t('conversation_ui.imported.session_busy') : 'Partial replay'}</Badge>}
-          {session.source_state === 'gone' && (
-            <Badge variant="outline" className="flex items-center gap-1">
-              <AlertTriangle className="size-3" />No longer on the host
-            </Badge>
+          {(derived.files.length > 0 || derived.commands.length > 0) && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button size="sm" variant="ghost">
+                  <ListTree className="size-4" />
+                  {t('conversation_ui.imported.session_activity')}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="space-y-3">
+                {derived.files.length > 0 && (
+                  <div>
+                    <h3 className="text-xs font-medium text-muted-foreground">{t('conversation_ui.imported.files_touched')}</h3>
+                    <ul className="mt-1 space-y-0.5">
+                      {derived.files.slice(0, 20).map(file => <li key={file} className="break-all font-mono text-xs">{file}</li>)}
+                    </ul>
+                  </div>
+                )}
+                {derived.commands.length > 0 && (
+                  <div>
+                    <h3 className="text-xs font-medium text-muted-foreground">{t('conversation_ui.imported.commands_run')}</h3>
+                    <ul className="mt-1 space-y-0.5">
+                      {derived.commands.slice(0, 20).map((command, index) => (
+                        <li key={`${command.tool}-${index}`} className="break-all font-mono text-xs">
+                          {command.tool}
+                          {command.status && <span className="text-muted-foreground"> · {command.status}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </PopoverContent>
+            </Popover>
           )}
+          <ImportedSessionBadges session={session} readOnly />
         </div>
       </div>
 
       <ImportedSessionReadNotice session={session} />
-
-      {(derived.files.length > 0 || derived.commands.length > 0) && (
-        <Collapsible asChild>
-          <Card className="mb-0 p-2">
-            <CollapsibleTrigger asChild>
-              <Button size="sm" variant="ghost" className="group h-auto w-full justify-between whitespace-normal text-left">
-                {t('conversation_ui.imported.session_activity')}
-                <ChevronDown className="size-3.5 shrink-0 transition-transform group-data-[state=open]:rotate-180" />
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="space-y-3 p-2">
-            {derived.files.length > 0 && (
-              <div>
-                <h3 className="text-xs uppercase tracking-wide text-muted-foreground">Files touched</h3>
-                <ul className="mt-1 space-y-0.5 text-sm">
-                  {derived.files.slice(0, 20).map(file => <li key={file} className="truncate font-mono text-xs">{file}</li>)}
-                </ul>
-              </div>
-            )}
-            {derived.commands.length > 0 && (
-              <div>
-                <h3 className="text-xs uppercase tracking-wide text-muted-foreground">Commands run</h3>
-                <ul className="mt-1 space-y-0.5 text-sm">
-                  {derived.commands.slice(0, 20).map((command, index) => (
-                    <li key={`${command.tool}-${index}`} className="truncate font-mono text-xs">
-                      {command.tool}
-                      {command.status && <span className="text-muted-foreground"> · {command.status}</span>}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            </CollapsibleContent>
-          </Card>
-        </Collapsible>
-      )}
 
       {/* The same guard as the header button, not a second judgement. A
           personal-Room destination needs Project write, and offering the

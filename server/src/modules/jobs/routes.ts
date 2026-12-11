@@ -1,7 +1,8 @@
-import { AUTOMATION_FIRE_JOB, SKILL_IO_JOB, SOURCE_RETRIEVAL_JOB, CONTENT_RETRIEVAL_JOB, READER_WRITE_JOB, DEVELOPMENT_VERIFICATION_JOB } from "@rainver/protocol";
+import { AUTOMATION_FIRE_JOB, SKILL_IO_JOB, SOURCE_RETRIEVAL_JOB, CONTENT_RETRIEVAL_JOB, PROJECT_SUMMARY_BRIEF_JOB, READER_WRITE_JOB, DEVELOPMENT_VERIFICATION_JOB } from "@rainver/protocol";
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
+  dbPool,
   optionalString,
   parsePage,
   params,
@@ -11,7 +12,8 @@ import {
 } from "../routeUtils/common.js";
 import { PgJobQueueRepository } from "./repository.js";
 import type { JobEventRecord, JobRecord } from "./repository.js";
-import { buildJobHandlerRegistry } from "./workerRuntime.js";
+import { jobHandlersPersonRead } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 
 interface JobOut {
@@ -77,11 +79,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/jobs/handlers", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    return reply.send(buildJobHandlerRegistry(context.config).registeredJobTypes());
-  });
+  // Shared with the personal Assistant (`jobs.handlers`): the same function, body and refusals.
+  registerPersonReadRoute(app, jobHandlersPersonRead, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => context.config);
 
   app.get("/api/v1/jobs/:jobId", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -91,7 +91,15 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       if (!job || jobNotFoundForSpace(job, identity.spaceId, identity.userId)) {
         return reply.code(404).send({ detail: "Job not found" });
       }
-      return reply.send(jobToOut(job));
+      const out = jobToOut(job);
+      if (job.job_type === PROJECT_SUMMARY_BRIEF_JOB && job.status === "completed") {
+        const { releaseProjectSummaryBrief } = await import("../projects/summaryBriefOperation.js");
+        const result = await releaseProjectSummaryBrief(dbPool(context.config), identity, job.result_json);
+        if (!result) return reply.code(404).send({ detail: "Context Brief is no longer available; search again" });
+        out.result = result;
+        reply.header("cache-control", "private, no-store");
+      }
+      return reply.send(out);
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -140,8 +148,8 @@ export function jobToOut(job: JobRecord): JobOut {
     status: job.status,
     priority: job.priority,
     payload: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.payload_json ?? null,
-    // Source retrieval results are Source content: only their own reader releases them, under current access.
-    result: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,SOURCE_RETRIEVAL_JOB,CONTENT_RETRIEVAL_JOB,READER_WRITE_JOB,'activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type) ? null : job.result_json ?? null,
+    // Retrieval results need a current access check at their reader.
+    result: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,SOURCE_RETRIEVAL_JOB,CONTENT_RETRIEVAL_JOB,PROJECT_SUMMARY_BRIEF_JOB,READER_WRITE_JOB,'activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type) ? null : job.result_json ?? null,
     error: [DEVELOPMENT_VERIFICATION_JOB,AUTOMATION_FIRE_JOB,SKILL_IO_JOB,'information_digest_backfill','activity_upload','activity_summary','daily_capture_report','research_query_evaluation'].includes(job.job_type)?null:job.error,
     attempts: job.attempts,
     max_attempts: job.max_attempts,

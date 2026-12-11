@@ -96,6 +96,20 @@ describe('ViewReporter', () => {
     failing.close()
   })
 
+  it('automatically retries a transient failure with the displayed result revision while the view stays open', async () => {
+    const send = vi.fn<Send>().mockRejectedValueOnce(new TypeError('Network unavailable')).mockResolvedValue(none)
+    const views = new ViewReporter(send, () => true)
+    const result = { run_id: 'run', attempt_id: 'attempt', revision: 'failed:version' }
+    views.displayed({}, 'space', 'session', [], undefined, [result])
+    await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS + 1_000)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(send.mock.calls.map(([body]) => body)).toEqual(Array(2).fill({
+      space_id: 'space', session_id: 'session', message_ids: [], run_results: [result],
+    }))
+    expect(send.mock.calls[0]![2]).toBe(send.mock.calls[1]![2])
+    views.close()
+  })
+
   it('sends only newly displayed ids, one batch at a time, and everything again when the tab returns', async () => {
     const first = deferred<AgentAttentionViewResult>()
     const send = vi.fn<Send>().mockReturnValueOnce(first.promise).mockResolvedValue(none)
@@ -113,7 +127,7 @@ describe('ViewReporter', () => {
     expect(send).toHaveBeenCalledTimes(6)
     views.displayed(surface, 'space', 'session', [...ids, 'm1000', 'm1001'])
     await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)
-    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ message_ids: ['m1001'] }), expect.any(AbortSignal))
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ message_ids: ['m1001'] }), expect.any(AbortSignal), expect.any(String))
     expect(send).toHaveBeenCalledTimes(7)
     views.resume()
     await vi.advanceTimersByTimeAsync(VIEW_REPORT_DELAY_MS)

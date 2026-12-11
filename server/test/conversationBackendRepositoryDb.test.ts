@@ -187,6 +187,17 @@ describe("PgConversationBackendRepository (real Postgres)", () => {
   it("persists saved options without a message and isolates session and Space reads", async (ctx) => {
     if (!db.available || !repository) return ctx.skip();
     await repository.resolveBinding({ space_id: "space-1", user_id: "user-1", session_id: "session-1", agent_id: "agent-1" });
+    const fast = { id: "fast", type: "boolean", category: "model_config", value: true };
+    await new PgRunRepository(db.pool).createQueuedRun({
+      execution_kind: "agent", agent_id: "agent-1", space_id: "space-1", user_id: "user-1",
+      mode: "live", run_type: "agent", trigger_origin: "manual", runtime_profile_id: "runtime-cli",
+      runtime_profile_selection_source: "explicit", session_id: "session-1", prompt: "previous turn",
+      model_override_json: {
+        acp_session_config_source: "saved",
+        acp_session_config: [{ id: "model", type: "select", category: "model", value: "old-default" }, fast],
+      },
+    });
+    expect(await repository.sessionConfig("space-1", "session-1", "agent-1")).toEqual([fast]);
     const saved = [{ id: "model", type: "select" as const, category: "model", value: "ops" }];
     await repository.saveSessionConfig("space-1", "session-1", "agent-1", saved);
     expect(await new PgConversationBackendRepository(db.pool).sessionConfig("space-1", "session-1", "agent-1")).toEqual(saved);
@@ -259,9 +270,11 @@ describe("PgConversationBackendRepository (real Postgres)", () => {
     );
     const options = await repository.listOptions("space-1", "user-1", "agent-1");
     expect(options[0]).toMatchObject({
-      runtime_key: "opencode", usable: true,
+      runtime_key: "opencode", runtime_name: "OpenCode", is_default: true, usable: true,
+      host_name: "Server", runtime_installation: "managed:1.0.0", workspace_name: null,
       session_config_options: [expect.objectContaining({
-        category: "model", current_value: "vendor/free",
+        category: "model", current_value: "default",
+        options: [expect.objectContaining({ value: "default" }), expect.objectContaining({ value: "vendor/free" })],
       })],
     });
   });

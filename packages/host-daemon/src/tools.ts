@@ -10,6 +10,7 @@ import { probeAcpHealth } from "./acpProbe.js";
 import { downloadRuntimeArtifact, type RuntimeArtifactDownloadDependencies } from "./toolDownload.js";
 import { extractZip } from "./zipExtract.js";
 import { prepareClaudeAcp } from "./acpAdapterCompatibility.js";
+import { claudeLoginStatus, claudeLoginStorage } from "./claudeLogin.js";
 
 /**
  * Agents from the ACP registry that the control plane asked this daemon to
@@ -173,9 +174,11 @@ export function managedNativeCommand(manifest: ToolManifest, command: string[] |
   return executable && command?.length ? [executable, ...command.slice(1)] : null;
 }
 
-/** Whether a login has been completed for this HOME, by the runtime's own credential file. */
-export function loggedIn(home: string, state: ToolStateBoundary | null | undefined): boolean | null {
+/** Passive login status for the selected runtime's credential store. */
+export async function loggedIn(runtimeKey: string, home: string, state: ToolStateBoundary | null | undefined): Promise<boolean | null> {
   if (!state) return null;
+  const claudeStorage = runtimeKey === "claude_code" ? claudeLoginStorage(home, state) : null;
+  if (claudeStorage) return claudeLoginStatus(claudeStorage);
   return existsSync(join(home, state.home_subdir, state.credential_file));
 }
 

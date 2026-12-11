@@ -1,4 +1,4 @@
-import {PROJECT_NOTE_AGENT_ACTIONS} from '@rainver/protocol';
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION, PROJECT_NOTE_AGENT_ACTIONS } from "@rainver/protocol";
 import type { PluginOperationId, SystemActionId } from "@rainver/protocol";
 
 /** A scenario allowance entry: a core action, or a plugin operation named one by one. */
@@ -346,8 +346,10 @@ export function conversationToolGrantInput(scope: {
   room_id?: string | null;
   project_id?: string | null;
   has_input_resources?: boolean;
+  direct_chat?: boolean;
   delegated?: boolean;
   phdCompanion?: boolean;
+  personalAssistant?: boolean;
 }): {
   capabilities_json: ScenarioToolId[];
   scenario_tool_allowance: readonly ScenarioToolId[];
@@ -359,12 +361,13 @@ export function conversationToolGrantInput(scope: {
     ? ROOM_CONVERSATION_TOOL_ALLOWANCE
     : CONVERSATION_TOOL_ALLOWANCE;
   const allowed = scope.room_id || scope.delegated ? baseAllowance : [...baseAllowance, "host.subscription_quota.read" as const];
-  const scopedAllowance = scope.delegated
+  const browserConnector = scope.direct_chat || scope.room_id;
+  const scopedAllowance: readonly ScenarioToolId[] = scope.delegated
     ? allowed.filter(id => ![
       "room.defaults.save", "conversation.execution.initialize", "conversation.session_config.save", "calendar.event.create",
       "workspace.development_verification.request", "workspace.development_verification.get",
     ].includes(id))
-    : allowed;
+    : browserConnector ? [...allowed, BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION] : allowed;
   // Project-bound package tools only where the Run has a Project to reach them in.
   const projectAllowance: readonly ScenarioToolId[] = scope.project_id
     ? [...scopedAllowance, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE]
@@ -372,8 +375,11 @@ export function conversationToolGrantInput(scope: {
   const roomAllowance: readonly ScenarioToolId[] = scope.project_id && scope.room_id && !scope.delegated && scope.phdCompanion
     ? [...projectAllowance, "project.reading.read_public"]
     : projectAllowance;
-  const allowance = scope.has_input_resources
-    ? [...roomAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]
+  const retrievalAllowance: readonly ScenarioToolId[] = scope.personalAssistant
+    ? [...roomAllowance, "personal.account.read", "retrieval.search", "memory.retrieval.search", "project.summary.search", "source.retrieval.search"]
     : roomAllowance;
+  const allowance = scope.has_input_resources
+    ? [...retrievalAllowance, ...INPUT_RESOURCE_TOOL_ALLOWANCE]
+    : retrievalAllowance;
   return { capabilities_json: [...allowance], scenario_tool_allowance: allowance };
 }

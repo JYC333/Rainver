@@ -405,7 +405,7 @@ describe("parsePostProcessingResult screening requirement", () => {
     const actions = normalizeActions({ batch_digest: true, mark_items: true });
     const inputConfig = normalizeInputConfig({});
     const output = resultJson([
-      { source_item_id: "item-1", relevance: "relevant", matched_context_refs: [{ ref: "knowledge:claim:known" }] },
+      { source_item_id: "item-1", relevance: "relevant", matched_context_refs: [{ ref: "  knowledge:claim:known  " }] },
       { source_item_id: "item-2", relevance: "not_relevant", matched_context_refs: [] },
     ]);
     const parsed = parsePostProcessingResult(output, actions, inputConfig, itemIds, ["knowledge:claim:known"]);

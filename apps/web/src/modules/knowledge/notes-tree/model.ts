@@ -1,4 +1,4 @@
-import type { NoteCollection, NoteSummary } from '../../../types/api'
+import type { NoteCollection, NoteTreeEntry } from '../../../types/api'
 
 export interface CollectionNode extends NoteCollection {
   children: CollectionNode[]
@@ -31,7 +31,7 @@ export function buildCollectionTree(collections: NoteCollection[]): CollectionNo
  * has to say which one it means.
  */
 export interface PlacedNote {
-  note: NoteSummary
+  note: NoteTreeEntry
   collectionId: string
   sortOrder: number
   /** Stable identity of the row. A note id alone is not unique in this tree. */
@@ -42,7 +42,7 @@ export function placementKey(collectionId: string, noteId: string) {
   return `${collectionId}:${noteId}`
 }
 
-export function groupNotesByCollection(notes: NoteSummary[]) {
+export function groupNotesByCollection(notes: NoteTreeEntry[]) {
   const map = new Map<string, PlacedNote[]>()
 
   for (const note of notes) {
@@ -65,7 +65,7 @@ export function groupNotesByCollection(notes: NoteSummary[]) {
     // insertNotePlacement). Notes that still tie at the same value fall
     // back to newest-updated-first.
     bucket.sort((a, b) => a.sortOrder - b.sortOrder
-      || (b.note.updated_at ?? '').localeCompare(a.note.updated_at ?? ''))
+      || (b.note.updated_at ?? '').localeCompare(a.note.updated_at ?? '') || b.note.id.localeCompare(a.note.id))
   }
 
   return map
@@ -280,7 +280,7 @@ export function owningProjectOf(
  *
  * Applied per *placement*: an update moves the row it names and leaves the
  * note's other placements exactly where they are. */
-export function applyNoteMoves(notes: NoteSummary[], updates: NoteMove[]): NoteSummary[] {
+export function applyNoteMoves(notes: NoteTreeEntry[], updates: NoteMove[]): NoteTreeEntry[] {
   const byNote = new Map<string, NoteMove[]>()
   updates.forEach(update => {
     const bucket = byNote.get(update.noteId)
@@ -327,7 +327,7 @@ export function planCollectionMove(
   allCollections: NoteCollection[],
 ): CollectionMove[] {
   const dragged = allCollections.find(collection => collection.id === draggedId)
-  if (!dragged) return []
+  if (!dragged || (targetParentId && hoistedCollectionIds(allCollections, draggedId)?.has(targetParentId))) return []
   const known = new Set(allCollections.map(collection => collection.id))
   // The layer a folder is drawn in (buildCollectionTree): under its parent,
   // or at the root when that parent is not in the list — a hidden parent's
@@ -372,7 +372,7 @@ export function planNoteMove(
   sourceCollectionId: string,
   targetCollectionId: string,
   beforeId: string | null,
-  allNotes: NoteSummary[],
+  allNotes: NoteTreeEntry[],
 ): NoteMove[] {
   const placementsByCollection = groupNotesByCollection(allNotes)
   const dragged = (placementsByCollection.get(sourceCollectionId) ?? [])
@@ -411,7 +411,7 @@ export function resolveTreeDrop(
   target: DropTargetData,
   collectionTree: CollectionNode[],
   allCollections: NoteCollection[],
-  allNotes: NoteSummary[],
+  allNotes: NoteTreeEntry[],
   /** An additive drop: the note gains a folder instead of changing folders. */
   additive = false,
 ): ResolvedTreeDrop | null {

@@ -21,6 +21,13 @@ export function formatOperationForAgent(result:OperationResponse,tool:string):Sy
   if('error' in body && body.error.code==='operation_conflict' && body.error.domain==='workspaces' && Object.keys(body.error.metadata).length===0){
     body={...body,error:{...body.error,message:'The visible workspace state does not allow this request. Read workspace.change.get for current revision, progress and action applicability. Wait for pending work; preserve files and do not automatically replay a write.',metadata:{recovery_action:'workspace.change.get'}}};
   }
+  if ('error' in body && tool === 'plugin.phd_application.application.record_submission'
+    && body.error.code === 'operation_conflict' && body.error.message === 'status_decided') {
+    body = {...body, error: {...body.error,
+      message: 'The application has moved beyond submission. Read its current status and preserve it when reporting the receipt.',
+      metadata: {...body.error.metadata, code: 'status_decided'},
+    }};
+  }
   if('error' in body && body.error.code==='operation_not_granted'){
     body={...body,error:{...body.error,message:'This action is not available to this Run. Read rainver list; do not guess another action or replay a write.'}};
   }

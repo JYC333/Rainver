@@ -2,6 +2,7 @@ import type {
   RuntimeSemanticEvent,
 } from "@rainver/protocol";
 import { isAcpRuntimeAdapter } from "../runtimeAdapters/specs.js";
+import { createAcpReadRecovery } from "../runtimeAdapters/acpReadRecovery.js";
 import { createAcpToolCallLifecycle } from "../runtimeAdapters/acpToolCallLifecycle.js";
 import { normalizeToolName } from "../runtimeAdapters/toolName.js";
 import { createPrivateToolCallFilter } from "../runtimeAdapters/privateToolCalls.js";
@@ -26,6 +27,7 @@ export function createVendorEventNormalizer(runtimeKey: string): {
   push(event: Record<string, unknown>, occurredAt: string): RuntimeSemanticEvent[];
 } {
   const toolCalls = createAcpToolCallLifecycle();
+  const trackReadRecovery = createAcpReadRecovery();
   const startedCalls = new Set<string>();
   const terminalStates = new Map<string, string>();
   const compacted = new Set<string>();
@@ -37,10 +39,10 @@ export function createVendorEventNormalizer(runtimeKey: string): {
     return [toolStartedEvent(runtimeKey, at, callId, toolName)];
   }
 
-  function terminalEvents(at: string, callId: string, toolName: string | null, status: "completed" | "failed"): RuntimeSemanticEvent[] {
+  function terminalEvents(at: string, callId: string, toolName: string | null, status: "completed" | "failed", resolved: string[]): RuntimeSemanticEvent[] {
     if (terminalStates.get(callId) === status) return [];
     terminalStates.set(callId, status);
-    return [toolTerminalEvent(runtimeKey, at, callId, toolName, status)];
+    return [toolTerminalEvent(runtimeKey, at, callId, toolName, status, resolved)];
   }
 
   const push = (received: Record<string, unknown>, occurredAt: string): RuntimeSemanticEvent[] => {
@@ -73,10 +75,11 @@ export function createVendorEventNormalizer(runtimeKey: string): {
         name: toolName,
         status,
       });
+      const resolved = trackReadRecovery(received, lifecycle.callId);
       return [
         ...startEvents(occurredAt, lifecycle.callId, toolName),
         ...((status === "completed" || status === "failed")
-          ? terminalEvents(occurredAt, lifecycle.callId, toolName, status)
+          ? terminalEvents(occurredAt, lifecycle.callId, toolName, status, resolved)
           : []),
       ];
     }
@@ -86,8 +89,9 @@ export function createVendorEventNormalizer(runtimeKey: string): {
       const inferredStart = lifecycle.missingStart
         ? startEvents(occurredAt, lifecycle.callId, toolName)
         : [];
+      const resolved = trackReadRecovery(received, lifecycle.callId);
       if (status !== "completed" && status !== "failed") return inferredStart;
-      return [...inferredStart, ...terminalEvents(occurredAt, lifecycle.callId, toolName, status)];
+      return [...inferredStart, ...terminalEvents(occurredAt, lifecycle.callId, toolName, status, resolved)];
     }
     return [];
   };
@@ -113,13 +117,14 @@ function toolTerminalEvent(
   callId: string,
   toolName: string | null,
   status: "completed" | "failed",
+  resolved: string[],
 ): RuntimeSemanticEvent {
   return runtimeEvent(
     status === "failed" ? "tool_call_failed" : "tool_call_completed",
     occurredAt,
     callId,
     status === "failed" ? "Tool call failed." : "Tool call completed.",
-    { runtime_key: runtimeKey, tool_name: toolName },
+    { runtime_key: runtimeKey, tool_name: toolName, ...(resolved.length ? { retry_resolves: resolved } : {}) },
   );
 }
 

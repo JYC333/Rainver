@@ -17,8 +17,9 @@ import { useSpace } from '../../contexts/SpaceContext'
 import { useAppTranslation } from '../../i18n'
 import type { SpaceMember, SpaceWithMembership } from '../../types/api'
 import { CalendarEditor, type EditorTarget } from './CalendarEditor'
-import { calendarEventInput, defaultEventTime, localDay, newSchedule } from './calendarDates'
+import { addCalendarDays, calendarEventInput, defaultEventTime, localDay, newTimedSchedule } from './calendarDates'
 import { HouseholdDayContext, householdDayPlugin } from './HouseholdDay'
+import { timeGridInputs, visibleFold } from './timeGridFold'
 import './calendar.css'
 
 const plugins = [timeGridPlugin, interactionPlugin, householdDayPlugin]
@@ -163,14 +164,18 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
     if (!target && !loading) calendar.current?.getApi().unselect()
   }, [loading, target])
 
-  const onDatesSet = useCallback(({ start, end, view: currentView }: DatesSetArg) => {
-    const next = { start_date: localDay(start), end_date: localDay(end) }
+  const onDatesSet = useCallback(({ startStr, endStr, view: currentView }: DatesSetArg) => {
+    // A local Date normalizes a skipped civil day to the following day.
+    const next = { start_date: startStr.slice(0, 10), end_date: endStr.slice(0, 10) }
     setRange(previous => previous?.start_date === next.start_date && previous.end_date === next.end_date ? previous : next)
-    setDay(localDay(currentView.calendar.getDate()))
+    setView(currentView.type as View)
+    // A week has several possible selected days. Keep the civil date supplied
+    // by the URL or picker while it belongs to the displayed week.
+    setDay(selected => currentView.type === 'timeGridWeek' && selected >= next.start_date && selected < next.end_date
+      ? selected : next.start_date)
   }, [])
 
   function chooseView(next: View) {
-    setView(next)
     calendar.current?.getApi().changeView(next, day)
   }
 
@@ -191,7 +196,11 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
   }
 
   const eventById = useMemo(() => new Map(events.map(event => [event.id, event])), [events])
-  const inputs = useMemo(() => events.map(calendarEventInput), [events])
+  const inputs = useMemo(() => {
+    if (byCreator || !range) return events.map(calendarEventInput)
+    const fold = visibleFold(range.start_date, range.end_date)
+    return events.flatMap(event => timeGridInputs(event, fold))
+  }, [byCreator, events, range, locale])
   const household = current?.members ? {
     events: eventById, members: current.members,
     openEvent: (event: CalendarEvent) => openEditor({ event, schedule: event.schedule }),
@@ -239,7 +248,7 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
           </p>
         </div>
         {canWrite && (
-          <Button className="max-sm:min-h-[44px]" onClick={() => openEditor({ schedule: newSchedule(defaultEventTime(day), false) })}>
+          <Button className="max-sm:min-h-[44px]" onClick={() => openEditor({ schedule: newTimedSchedule(defaultEventTime(day)) })}>
             <Plus aria-hidden="true" />{t('calendar_ui.new')}
           </Button>
         )}
@@ -309,18 +318,25 @@ function SpaceCalendar({ space, userId }: { space: SpaceWithMembership; userId: 
             slotLabelFormat={{ hour: '2-digit', minute: '2-digit', hour12: false }}
             eventTimeFormat={{ hour: '2-digit', minute: '2-digit', hour12: false }}
             navLinks={view === 'timeGridWeek'}
-            navLinkDayClick={date => {
-              setView('timeGridDay')
-              calendar.current?.getApi().changeView('timeGridDay', localDay(date))
+            navLinkDayClick="timeGridDay"
+            eventContent={({ event, isStart, isEnd }) => {
+              const { foldLabel, foldRange, endpoint } = event.extendedProps
+              if (!foldLabel || (endpoint === 'start' && !isEnd) || (endpoint === 'end' && !isStart)) return true
+              const prefix = endpoint === 'start' ? t('calendar_ui.start') : endpoint === 'end' ? t('calendar_ui.end') : ''
+              return <span className="calendar-fold-label" title={`${event.title} · ${foldRange}`}>
+                {prefix && prefix + ' '}{foldLabel} · {event.title}
+              </span>
             }}
             eventClick={({ event, el }) => {
-              const selected = eventById.get(event.id)
+              const selected = eventById.get(event.extendedProps.sourceId ?? event.id)
               if (!selected) return
               openEditor({ event: selected, schedule: selected.schedule })
               opener.current = el
             }}
-            dateClick={({ date, allDay }) => {
-              if (canWrite) openEditor({ schedule: newSchedule(date, allDay) }, true)
+            dateClick={({ date, dateStr, allDay }) => {
+              if (canWrite) openEditor({ schedule: allDay
+                ? { kind: 'all_day', start_date: dateStr, end_date: addCalendarDays(dateStr, 1) }
+                : newTimedSchedule(date) }, true)
             }}
           />
         </HouseholdDayContext.Provider>

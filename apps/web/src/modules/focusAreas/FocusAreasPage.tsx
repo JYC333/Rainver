@@ -1,3 +1,4 @@
+import { FOCUS_AREA_NAME_MAX_LENGTH, isFocusAreaNameTooLong } from '@rainver/protocol'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -22,25 +23,37 @@ export default function FocusAreaList() {
   const { t } = useAppTranslation()
   const [areas, setAreas] = useState<FocusArea[]>([])
   const [name, setName] = useState('')
+  const nameTooLong = isFocusAreaNameTooLong(name)
   const [creating, setCreating] = useState(false)
+  const createPending = useRef(false)
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+
+  const listRequest = useRef(0)
 
   const load = useCallback(async () => {
+    const request = ++listRequest.current
     setLoading(true)
+    setLoadFailed(false)
     try {
-      setAreas(await focusAreasApi.list())
-    } catch (e) {
-      toast.error(errMsg(e))
+      const rows = await focusAreasApi.list()
+      if (request === listRequest.current) setAreas(rows)
+    } catch {
+      if (request === listRequest.current) setLoadFailed(true)
     } finally {
-      setLoading(false)
+      if (request === listRequest.current) setLoading(false)
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { listRequest.current++ }
+  }, [load])
 
   const create = async () => {
     const trimmed = name.trim()
-    if (!trimmed) return
+    if (!trimmed || nameTooLong || createPending.current) return
+    createPending.current = true
     setCreating(true)
     try {
       await focusAreasApi.create({ name: trimmed })
@@ -49,6 +62,7 @@ export default function FocusAreaList() {
     } catch (e) {
       toast.error(errMsg(e))
     } finally {
+      createPending.current = false
       setCreating(false)
     }
   }
@@ -63,17 +77,29 @@ export default function FocusAreaList() {
           <Input
             id="focus-area-name"
             value={name}
+            aria-invalid={nameTooLong || undefined}
+            aria-describedby={nameTooLong ? 'focus-area-name-error' : undefined}
             placeholder={t('core_ui.focus_areas.name_placeholder')}
             onChange={(event) => setName(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Enter') void create() }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.repeat) void create()
+            }}
           />
+          {nameTooLong && <p id="focus-area-name-error" className="text-xs text-destructive">
+            {t('core_ui.focus_areas.name_too_long', { max: FOCUS_AREA_NAME_MAX_LENGTH })}
+          </p>}
         </div>
-        <Button onClick={() => void create()} disabled={creating || !name.trim()}>
+        <Button onClick={() => void create()} disabled={creating || !name.trim() || nameTooLong}>
           {creating ? t('core_ui.focus_areas.creating') : t('core_ui.focus_areas.create')}
         </Button>
       </Card>
 
-      {loading ? null : areas.length === 0 ? (
+      {loading ? null : loadFailed ? (
+        <Card className="flex flex-wrap items-center gap-3 p-4">
+          <p role="alert" className="text-sm text-destructive">{t('core_ui.focus_areas.list_load_failed')}</p>
+          <Button size="sm" variant="outline" onClick={() => void load()}>{t('pagination.retry')}</Button>
+        </Card>
+      ) : areas.length === 0 ? (
         <EmptyState title={t('core_ui.focus_areas.empty_title')} description={t('core_ui.focus_areas.empty_description')} />
       ) : (
         <div className="grid gap-2">
@@ -124,8 +150,12 @@ function appendChoices<T>(
 }
 
 export function FocusAreaDetail() {
-  const { t } = useAppTranslation()
   const { focusAreaId: id = '' } = useParams()
+  return <DomainDetail key={id} id={id} />
+}
+
+function DomainDetail({ id }: { id: string }) {
+  const { t } = useAppTranslation()
   const [area, setArea] = useState<FocusArea | null>(null)
   const [contents, setContents] = useState<FocusAreaContents | null>(null)
   const [projectChoices, setProjectChoices] = useState<ChoiceList>(NO_CHOICES)
@@ -134,6 +164,9 @@ export function FocusAreaDetail() {
   const [loadingContents, setLoadingContents] = useState<ContentsList | null>(null)
   const [loadingChoices, setLoadingChoices] = useState<'project' | 'object' | null>(null)
   const [failed, setFailed] = useState(false)
+  const [choicesFailed, setChoicesFailed] = useState(false)
+  const [choicesAttempt, setChoicesAttempt] = useState(0)
+  const choicesToLoad = useRef({ projects: true, notes: true, items: true })
   // A response for an earlier load, or for another Domain, must not land here.
   const generation = useRef(0)
 
@@ -141,39 +174,53 @@ export function FocusAreaDetail() {
     { id: p.id, label: p.name, focusAreaId: p.focus_area_id ?? null }
   ), [])
   const noteChoice = useCallback((n: { id: string; title: string | null; focus_area_id?: string | null }): Choice => (
-    { id: n.id, label: n.title || t('core_ui.focus_areas.untitled_note'), focusAreaId: n.focus_area_id ?? null }
-  ), [t])
+    { id: n.id, label: n.title ?? '', focusAreaId: n.focus_area_id ?? null }
+  ), [])
   const itemChoice = useCallback((k: { id: string; title: string | null; focus_area_id?: string | null }): Choice => (
-    { id: k.id, label: k.title || t('core_ui.focus_areas.untitled_item'), focusAreaId: k.focus_area_id ?? null }
-  ), [t])
+    { id: k.id, label: k.title ?? '', focusAreaId: k.focus_area_id ?? null }
+  ), [])
 
   const load = useCallback(async () => {
     const current = ++generation.current
+    setFailed(false)
     try {
-      // Notes and Knowledge items are `space_objects` subtypes keyed on the
-      // object id, so their list ids are exactly what the classification
-      // endpoint expects.
-      const [a, c, projects, notes, items] = await Promise.all([
-        focusAreasApi.get(id),
-        focusAreasApi.contents(id),
-        projectsApi.list({ status: 'active', limit: PROJECT_CHOICE_PAGE, offset: 0 }),
-        notesApi.list({ limit: OBJECT_CHOICE_PAGE, offset: 0 }),
-        knowledgeApi.list({ limit: OBJECT_CHOICE_PAGE, offset: 0 }),
-      ])
+      const [a, c] = await Promise.all([focusAreasApi.get(id), focusAreasApi.contents(id)])
       if (current !== generation.current) return
       setArea(a)
       setContents(c)
-      setProjectChoices(appendChoices(NO_CHOICES, projects, 0, projectChoice))
-      setNoteChoices(appendChoices(NO_CHOICES, notes, 0, noteChoice))
-      setItemChoices(appendChoices(NO_CHOICES, items, 0, itemChoice))
-    } catch (e) {
-      if (current !== generation.current) return
-      setFailed(true)
-      toast.error(errMsg(e))
+    } catch {
+      if (current === generation.current) setFailed(true)
     }
-  }, [id, projectChoice, noteChoice, itemChoice])
+  }, [id])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { generation.current++ }
+  }, [load])
+
+  useEffect(() => {
+    let current = true
+    // Note and Knowledge item ids are also the classification endpoint's object ids.
+    const pending = choicesToLoad.current
+    void Promise.allSettled([
+      pending.projects ? projectsApi.list({ status: 'active', limit: PROJECT_CHOICE_PAGE, offset: 0 }) : null,
+      pending.notes ? notesApi.list({ limit: OBJECT_CHOICE_PAGE, offset: 0 }) : null,
+      pending.items ? knowledgeApi.list({ limit: OBJECT_CHOICE_PAGE, offset: 0 }) : null,
+    ]).then(([projects, notes, items]) => {
+      if (!current) return
+      if (projects.status === 'fulfilled' && projects.value) setProjectChoices(appendChoices(NO_CHOICES, projects.value, 0, projectChoice))
+      if (notes.status === 'fulfilled' && notes.value) setNoteChoices(appendChoices(NO_CHOICES, notes.value, 0, noteChoice))
+      if (items.status === 'fulfilled' && items.value) setItemChoices(appendChoices(NO_CHOICES, items.value, 0, itemChoice))
+      const failed = {
+        projects: projects.status === 'rejected',
+        notes: notes.status === 'rejected',
+        items: items.status === 'rejected',
+      }
+      choicesToLoad.current = failed
+      setChoicesFailed(failed.projects || failed.notes || failed.items)
+    })
+    return () => { current = false }
+  }, [choicesAttempt, projectChoice, noteChoice, itemChoice])
 
   const loadMoreContents = async (list: ContentsList) => {
     const cursor = list === 'projects' ? contents?.projects_next_cursor : contents?.objects_next_cursor
@@ -252,7 +299,10 @@ export function FocusAreaDetail() {
   if (failed) {
     return (
       <div className="p-4">
-        <EmptyState title={t('core_ui.focus_areas.load_failed_title')} description={t('core_ui.focus_areas.load_failed_description')} />
+        <Card className="flex flex-wrap items-center gap-3 p-4">
+          <p role="alert" className="text-sm text-destructive">{t('core_ui.focus_areas.load_failed_title')}</p>
+          <Button size="sm" variant="outline" onClick={() => void load()}>{t('pagination.retry')}</Button>
+        </Card>
       </div>
     )
   }
@@ -269,7 +319,10 @@ export function FocusAreaDetail() {
     onLoadMore: () => loadMoreChoices('project'),
   }
   const objectPicker = {
-    options: [...noteChoices.choices, ...itemChoices.choices].filter(unfiled),
+    options: [
+      ...noteChoices.choices.map(choice => ({ ...choice, label: choice.label || t('core_ui.focus_areas.untitled_note') })),
+      ...itemChoices.choices.map(choice => ({ ...choice, label: choice.label || t('core_ui.focus_areas.untitled_item') })),
+    ].filter(unfiled),
     hasMore: noteChoices.next !== null || itemChoices.next !== null,
     loadingMore: loadingChoices === 'object',
     moreLabel: t('core_ui.focus_areas.more_object_choices'),
@@ -289,6 +342,16 @@ export function FocusAreaDetail() {
           <p className="text-sm text-muted-foreground mt-1">{area.description}</p>
         ) : null}
       </div>
+
+      {choicesFailed && (
+        <Card className="flex flex-wrap items-center gap-3 p-4">
+          <p role="alert" className="text-sm text-destructive">{t('core_ui.focus_areas.choices_load_failed')}</p>
+          <Button size="sm" variant="outline" onClick={() => {
+            setChoicesFailed(false)
+            setChoicesAttempt(attempt => attempt + 1)
+          }}>{t('pagination.retry')}</Button>
+        </Card>
+      )}
 
       {empty ? (
         <Card className="p-4 space-y-3">

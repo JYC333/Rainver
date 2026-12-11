@@ -8,6 +8,7 @@ logic is exercised without a real release, tag push, or CI run.
 from __future__ import annotations
 
 import os
+import hashlib
 import re
 import shutil
 import stat
@@ -70,6 +71,18 @@ class Sandbox:
             #!/bin/bash
             [[ -n "${{GH_TOKEN:-}}" ]] || {{ echo "gh: no GH_TOKEN" >&2; exit 4; }}
             echo "gh $*" >> {self.log}
+            if [[ -n "${{FIXTURE_ASSETS:-}}" ]]; then
+              if [[ "$1" == api ]]; then echo "$FIXTURE_TAG_SHA"; exit 0; fi
+              if [[ "$1 $2" == "release download" ]]; then
+                shift 3
+                while [[ $# -gt 0 ]]; do
+                  [[ "$1" == --pattern ]] || exit 2
+                  if [[ -f "$FIXTURE_ASSETS/$2" ]]; then cp "$FIXTURE_ASSETS/$2" .; fi
+                  shift 2
+                done
+                exit 0
+              fi
+            fi
             if [[ "$1 $2" == "release view" ]]; then
               for known in {existing}; do [[ "$3" == "$known" ]] && exit 0; done
               exit 1
@@ -159,6 +172,41 @@ class HostReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("pnpm --filter @rainver/host-daemon test", step(verify, "Typecheck and test daemon packages")["run"])
         self.assertIn("build", self.jobs["publish"]["needs"])
 
+    def test_reuse_requires_the_pinned_commit_installer_and_all_manifest_assets(self) -> None:
+        repo = self.sandbox.repo
+        installer = repo / "ops/scripts/host/install-host.sh"
+        installer.parent.mkdir(parents=True)
+        installer.write_text("fixture installer")
+        assets = self.sandbox.dir / "assets"
+        assets.mkdir()
+        (assets / "BUILD_ID").write_text(self.sandbox.sha + "\n")
+        shutil.copy(installer, assets)
+        for prefix in ["", "adapters-", "node-"]:
+            for arch in ["x64", "arm64"]:
+                (assets / f"rainver-host-{prefix}linux-{arch}.tar.gz").write_bytes(arch.encode())
+        manifest = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in assets.iterdir())
+        (assets / "SHA256SUMS").write_text(manifest)
+        script = step(self.jobs["resolve"], "reuse")["run"]
+        output = self.sandbox.dir / "out"
+        def verify(tag_sha: str, ready: bool) -> None:
+            shutil.rmtree(repo / "reuse", ignore_errors=True)
+            output.write_text("")
+            env = {"GH_TOKEN": "synthetic", "GITHUB_OUTPUT": str(output), "FIXTURE_ASSETS": str(assets),
+                   "GITHUB_REPOSITORY": "test/test", "PINNED_SHA": self.sandbox.sha, "FIXTURE_TAG_SHA": tag_sha}
+            result = self.sandbox.run(script, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().strip(), "ready=true" if ready else "")
+        verify(self.sandbox.sha, True)
+        verify("0" * 40, False)
+        installer.write_text("different installer")
+        verify(self.sandbox.sha, False)
+        shutil.copy(assets / "install-host.sh", installer)
+        archive = assets / "rainver-host-node-linux-x64.tar.gz"
+        archive.write_text("bad")
+        verify(self.sandbox.sha, False)
+        archive.unlink()
+        verify(self.sandbox.sha, False)
+
     def publish_script(self) -> tuple[str, dict[str, str]]:
         publish = step(self.jobs["publish"], "Publish the build and move the rolling channel")
         return substitute(publish["run"], {}), {"GH_TOKEN": "synthetic"}
@@ -182,7 +230,7 @@ class HostReleaseWorkflowTest(unittest.TestCase):
     def test_publish_replaces_existing_releases_without_recreating(self) -> None:
         self.sandbox.existing_releases = {f"host-build-{self.sandbox.sha}", "host-stable"}
         script, env = self.publish_script()
-        result = self.sandbox.run(script, {**env, "RELEASE_CHANNEL": "stable", "RELEASE_REF": self.sandbox.sha})
+        result = self.sandbox.run(script, {**env, "RELEASE_CHANNEL": "stable", "RELEASE_REF": self.sandbox.sha, "REUSED_IMMUTABLE": "true"})
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.sandbox.calls()
         self.assertEqual([c for c in calls if c.startswith("gh release create")], [])
@@ -195,6 +243,14 @@ class HostReleaseWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.sandbox.calls(), [])
         self.assertIsNone(self.sandbox.remote_tag("host-edge"))
+
+    def test_a_rebuild_cannot_promote_an_unverified_existing_immutable_release(self) -> None:
+        self.sandbox.existing_releases = {f"host-build-{self.sandbox.sha}"}
+        script, env = self.publish_script()
+        result = self.sandbox.run(script, {**env, "RELEASE_CHANNEL": "edge", "RELEASE_REF": self.sandbox.sha})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIsNone(self.sandbox.remote_tag("host-edge"))
+        self.assertFalse(any(call.startswith("gh release upload") for call in self.sandbox.calls()))
 
     def test_installer_tag_moves_only_in_the_stable_installer_step(self) -> None:
         installer = step(self.jobs["publish"], "Publish unified installer")

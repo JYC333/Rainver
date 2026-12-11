@@ -6,6 +6,7 @@ import { getDbPool, type Pool } from "../../db/pool.js";
 import { createBetterAuth } from "./betterAuth.js";
 import { hashOpaqueToken } from "./securityPolicy.js";
 import { activeBrowserSession, refreshCookiesForBrowser } from "./browserAccounts.js";
+import type { Queryable } from "../routeUtils/common.js";
 
 const API_KEYS_NOT_IMPLEMENTED = "API key storage is not in the canonical schema (ApiKey is deferred).";
 
@@ -131,7 +132,7 @@ type ValidatedSession = { row: SessionRow; setCookies: readonly string[] };
 type QueryClient = { query<T = unknown>(text: string, values?: readonly unknown[]): Promise<{ rows: T[] }> };
 
 export class PgAuthRepository implements AuthRepository {
-  constructor(private readonly pool: Pool, private readonly instanceAdminEmail: string | null = null, private readonly auth?: BetterAuthInstance) {}
+  constructor(private readonly pool: Queryable, private readonly instanceAdminEmail: string | null = null, private readonly auth?: BetterAuthInstance) {}
   async resolveIdentity(input: { authorization?: string; sessionToken?: string; requestedSpaceId?: string }): Promise<IntrospectionResult> {
     if (input.authorization?.startsWith("Bearer ")) return { ok: false, reason: "denied", statusCode: 501, body: authFailureBody(API_KEYS_NOT_IMPLEMENTED) };
     const validated = await this.validateSession(input.sessionToken);

@@ -108,6 +108,27 @@ it('keeps Personal ownership, rejects cross-Space reads and stale/version-forged
  await expect(service.writeVersion(identity,{goal_id:goalId,expected_revision:0,plan:plan()},randomUUID())).rejects.toMatchObject({statusCode:403});
  await version();await expect(version()).rejects.toMatchObject({statusCode:409});
 });
+it('scopes Reading before its 50-goal window and batches the display facts', async ctx => {
+ if (!db.available) return ctx.skip();
+ const project=randomUUID();
+ await db.pool.query("INSERT INTO projects(id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES($1,$2,$3,'Other Reading','active',now(),now())",[project,identity.spaceId,identity.userId]);
+ await db.pool.query(`INSERT INTO source_goals(id,space_id,owner_user_id,project_id,agent_id,runtime_profile_id,intent_json,budget_json,created_at)
+   SELECT gen_random_uuid(),g.space_id,g.owner_user_id,$2,g.agent_id,g.runtime_profile_id,g.intent_json,g.budget_json,g.created_at+interval '1 day'
+   FROM source_goals g CROSS JOIN generate_series(1,50) WHERE g.id=$1`,[goalId,project]);
+ expect((await service.list(identity,null)).goals.map(g=>g.id)).toEqual([goalId]);
+ const counts:Array<()=>number>=[];
+ const monitor=(client:import('../src/db/pool.js').PoolClient)=>{
+  const query=vi.spyOn(client,'query');
+  counts.push(()=>query.mock.calls.length);
+ };
+ db.pool.on('acquire',monitor);
+ const scoped=await service.list(identity,project).finally(()=>db.pool.off('acquire',monitor));
+ expect(scoped.goals).toHaveLength(50);
+ expect(scoped.goals.every(g=>g.project_id===project)).toBe(true);
+ expect(counts).toHaveLength(1);
+ expect(counts[0]()).toBeGreaterThan(0);
+ expect(counts[0]()).toBeLessThan(10);
+});
 it('projects the planning Agent short title into goals and Reading without changing collection intent',async ctx=>{
  if(!db.available)return ctx.skip();
  await service.writeVersion(identity,{goal_id:goalId,expected_revision:0,plan:{...plan(),title:'Robotics'}},runId);
@@ -681,8 +702,36 @@ it('native resume ignores removed sources but refuses a changed current Profile'
 it('native preview excluded origins yield insufficient coverage',async ctx=>{
  if(!db.available)return ctx.skip();const {real,v}=await nativePlan();await db.pool.query('UPDATE source_goal_versions SET plan_json=plan_json||$2::jsonb WHERE id=$1',[v.id,{filters:{includes:[],excludes:[],excluded_origins:['https://evidence.test']}}]);await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));let d=await recoverNativeThenRead(real,identity,goalId);await finishNative(d.native_runs[0].id);d=await recoverNativeThenRead(real,identity,goalId);expect(d.previews[0].result_json.contributions[0]).toMatchObject({status:'insufficient',selection:{selected_count:0,filtered_count:1}});
 });
+it('archives native drafts only when their Goal is deleted',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const {real}=await nativePlan();
+ const draft=(await recoverNativeThenRead(real,identity,goalId)).versions[0].plan_json.sources[0];
+ const readDraft=async()=>(await db.pool.query(
+  `SELECT sc.status AS connection_status,ch.status AS channel_status FROM source_connections sc
+    JOIN source_channels ch ON ch.source_connection_id=sc.id AND ch.space_id=sc.space_id
+   WHERE ch.query_json->>'goal_id'=$1 AND sc.config_json @> '{"native_draft":true}'::jsonb`,[goalId],
+ )).rows;
+ await real.stop(identity,goalId);
+ expect(await readDraft()).toEqual([{connection_status:'paused',channel_status:'paused'}]);
+ await real.stop(identity,goalId,true);
+ expect(await readDraft()).toEqual([{connection_status:'archived',channel_status:'archived'}]);
+ const {SourceChannelService}=await import('../src/modules/sources/channels/sourceChannelService.js');
+ const channels=new SourceChannelService(db.pool,config);
+ await expect(channels.update(identity,String(draft.source_channel_id),{status:'active'})).rejects.toMatchObject({statusCode:409});
+ await expect(channels.scan(identity,String(draft.source_channel_id))).rejects.toMatchObject({statusCode:409});
+
+});
 it('native draft stays paused without subscriptions; archived metadata is recreated',async ctx=>{
  if(!db.available)return ctx.skip();const {real}=await nativePlan();const c=(await recoverNativeThenRead(real,identity,goalId)).versions[0].plan_json.sources[0];expect((await db.pool.query('SELECT status FROM source_connections WHERE id=$1',[c.source_connection_id])).rows[0].status).toBe('paused');expect((await db.pool.query('SELECT 1 FROM source_channel_user_subscriptions WHERE source_channel_id=$1',[c.source_channel_id])).rows).toHaveLength(0);await db.pool.query("UPDATE source_connections SET status='archived' WHERE id=$1",[c.source_connection_id]);const {bindNativeSource}=await import('../src/modules/sources/goals/nativeSearch.js');const fresh=await bindNativeSource(db.pool,config,identity,await requireGoal(db.pool,identity,goalId,true),{reason:'Fresh draft',implementation:{kind:'agent_search',query:'robotics research'},supports_history:false});expect(fresh.source_connection_id).not.toBe(c.source_connection_id);
+ const {SourceChannelService}=await import('../src/modules/sources/channels/sourceChannelService.js');
+ const channels=new SourceChannelService(db.pool,config);
+ expect((await channels.list(identity,{})).map(channel=>channel.id)).not.toContain(fresh.source_channel_id);
+ expect((await channels.list(identity,{connectionId:String(fresh.source_connection_id)})).map(channel=>channel.id)).toEqual([fresh.source_channel_id]);
+ expect(await channels.get(identity,String(fresh.source_channel_id))).toMatchObject({id:fresh.source_channel_id,status:'paused',goal_id:goalId});
+ await expect(channels.update(identity,String(fresh.source_channel_id),{status:'active'})).rejects.toMatchObject({statusCode:409});
+ await expect(channels.scan(identity,String(fresh.source_channel_id))).rejects.toMatchObject({statusCode:409});
+
+
 });
 it('materialization recovery preserves the actual Profile refusal instead of stale result',async ctx=>{
  if(!db.available)return ctx.skip();const {real}=await readyNative();const run=await nativeTick(real);await finishNative(run);await db.pool.query("ALTER TABLE source_items ADD CONSTRAINT native_fixture_recovery_failure CHECK(title<>'Robotics actual search result')");try{await expect(recoverNativeThenRead(real,identity,goalId)).rejects.toThrow();}finally{await db.pool.query('ALTER TABLE source_items DROP CONSTRAINT native_fixture_recovery_failure');}await db.pool.query('UPDATE agent_runtime_profiles SET runtime_config_json=$2 WHERE id=$1',[profile,{changed:true}]);await recoverNativeThenRead(real,identity,goalId);expect((await db.pool.query("SELECT result_json->>'error' error FROM source_goal_runs WHERE result_json->>'native_run_id'=$1",[run])).rows[0].error).toBe('source_native_route_changed');expect((await db.pool.query('SELECT count(*)::int n FROM source_items')).rows[0].n).toBe(0);
@@ -731,7 +780,12 @@ it('accepted corrected fields survive only validation degradation, not permissio
  if(!db.available)return ctx.skip();const {real,v}=await nativePlan();await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));const d=await recoverNativeThenRead(real,identity,goalId);await finishNative(d.native_runs[0].id);const id=d.native_runs[0].id;await new PgRunRepository(db.pool).appendRunEvent({run_id:id,space_id:identity.spaceId,event_type:'action_completed',status:'failed',error_code:'source_material_submission_invalid',metadata_json:{action_id:'source.material.submit'}});await db.pool.query("UPDATE runs SET status='degraded' WHERE id=$1",[id]);expect((await recoverNativeThenRead(real,identity,goalId)).previews[0].status).toBe('ready');
 });
 it.for(['opencode','codex_cli','claude_code'])('Agent submission remains runtime-neutral and preserves explicit %s routing',async(runtime,ctx)=>{
- if(!db.available)return ctx.skip();const {real}=await nativePlan();await db.pool.query("UPDATE agent_runtime_profiles SET runtime_key=$2 WHERE id=$1",[profile,runtime]);await db.pool.query("UPDATE hosts SET capabilities_json=$2 WHERE id=(SELECT execution_host_id FROM agent_runtime_profiles WHERE id=$1)",[profile,{runtimes:[runtime],versions:{[runtime]:'fixture'},installations:{[runtime]:[{id:'own',version:'fixture',logged_in:true,options:{session_available:true,config_options:[]},health_check_protocol:'acp'}]}}]);const v=await real.writeVersion(identity,{goal_id:goalId,expected_revision:1,plan:{title:'Robotics',summary:'New selected runtime plan',sources:[{reason:'Selected runtime',implementation:{kind:'agent_search',query:'robotics research'},supports_history:false}],limitations:[]}},runId);await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));const s=await submitted((await recoverNativeThenRead(real,identity,goalId)).native_runs[0].id);expect(s.run.requested_runtime_profile_id).toBe(profile);expect(s.run.runtime_key).toBe(runtime);const {submitMaterialResults}=await import('../src/modules/sources/materialProcessing/submission.js');expect(await submitMaterialResults(config,s.run,s.input)).toMatchObject({recorded:true,verification:'agent_provided_unverified'});
+ if(!db.available)return ctx.skip();const {real}=await nativePlan();const draftIds=await db.pool.query("SELECT id FROM source_channels ORDER BY id");await db.pool.query("UPDATE agent_runtime_profiles SET runtime_key=$2 WHERE id=$1",[profile,runtime]);await db.pool.query("UPDATE hosts SET capabilities_json=$2 WHERE id=(SELECT execution_host_id FROM agent_runtime_profiles WHERE id=$1)",[profile,{runtimes:[runtime],versions:{[runtime]:'fixture'},installations:{[runtime]:[{id:'own',version:'fixture',logged_in:true,options:{session_available:true,config_options:[]},health_check_protocol:'acp'}]}}]);const v=await real.writeVersion(identity,{goal_id:goalId,expected_revision:1,plan:{title:'Robotics',summary:'New selected runtime plan',sources:[{reason:'Selected runtime',implementation:{kind:'agent_search',query:'robotics research'},supports_history:false}],limitations:[]}},runId);expect((await db.pool.query("SELECT id FROM source_channels ORDER BY id")).rows).toEqual(draftIds.rows);
+ const renamed = await db.pool.query(
+  "SELECT channel.name, source.name AS source_name FROM source_channels channel JOIN source_connections source ON source.id=channel.source_connection_id WHERE source.config_json->>'native_draft'='true'",
+ );
+ expect(renamed.rows).toEqual([{ name: "Selected runtime", source_name: "Selected runtime · Agent search" }]);
+ await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));const s=await submitted((await recoverNativeThenRead(real,identity,goalId)).native_runs[0].id);expect(s.run.requested_runtime_profile_id).toBe(profile);expect(s.run.runtime_key).toBe(runtime);const {submitMaterialResults}=await import('../src/modules/sources/materialProcessing/submission.js');expect(await submitMaterialResults(config,s.run,s.input)).toMatchObject({recorded:true,verification:'agent_provided_unverified'});
 });
 it('rejects a degraded collection with an unrelated permission refusal even after submission',async ctx=>{
  if(!db.available)return ctx.skip();const {real,v}=await nativePlan();await previewNow(real,identity,goalId,v.id,AbortSignal.timeout(10000));const id=(await recoverNativeThenRead(real,identity,goalId)).native_runs[0].id;await finishNative(id);await new PgRunRepository(db.pool).appendRunEvent({run_id:id,space_id:identity.spaceId,event_type:'action_completed',status:'failed',error_code:'system_action_not_granted',metadata_json:{action_id:'task.create'}});await db.pool.query("UPDATE runs SET status='degraded' WHERE id=$1",[id]);expect((await recoverNativeThenRead(real,identity,goalId)).previews[0].status).toBe('partial');
@@ -835,7 +889,7 @@ it('existing links use the same granted material submission and writer without a
 });
 it('legacy link retention uses one Source-owner proposal and never auto-widens permission',async ctx=>{
  if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();await db.pool.query("UPDATE source_connections SET capture_policy='reference_only',policy_json=jsonb_set(policy_json,'{retention_policy}','\"metadata_only\"') WHERE id=$1",[item.connection_id]);const {MaterialItemProcessingService}=await import('../src/modules/sources/materialProcessing/items.js');const service=new MaterialItemProcessingService(db.pool,config);const before=(await db.pool.query('SELECT count(*)::int n FROM runs')).rows[0].n;expect(await service.start(identity,item.id)).toMatchObject({status:'needs_consent',source_id:item.connection_id});expect((await db.pool.query('SELECT count(*)::int n FROM runs')).rows[0].n).toBe(before);
- const {proposeMaterialStorage}=await import('../src/modules/sources/materialProcessing/consent.js');const proposal=await proposeMaterialStorage(db.pool,identity,item.id);expect(proposal.proposal_id).toBeTruthy();expect(await service.start(identity,item.id)).toMatchObject({status:'needs_consent'});const {PgProposalApplyService}=await import('../src/modules/proposals/applyService.js');await PgProposalApplyService.fromConfig(config).accept(String(proposal.proposal_id),identity);expect(await service.start(identity,item.id)).toMatchObject({status:'queued'});
+ const {proposeMaterialStorage}=await import('../src/modules/sources/materialProcessing/consent.js');const proposal=await proposeMaterialStorage(db.pool,identity,item.id,item.connection_id!);expect(proposal.proposal_id).toBeTruthy();expect(await service.start(identity,item.id)).toMatchObject({status:'needs_consent'});const {PgProposalApplyService}=await import('../src/modules/proposals/applyService.js');await PgProposalApplyService.fromConfig(config).accept(String(proposal.proposal_id),identity);expect(await service.start(identity,item.id)).toMatchObject({status:'queued'});
 });
 it.for(['source','item','cancelled'] as const)('existing material refuses %s drift without saving submitted text',async(mode,ctx)=>{
  if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();const {MaterialItemProcessingService}=await import('../src/modules/sources/materialProcessing/items.js');const service=new MaterialItemProcessingService(db.pool,config);const queued=await service.start(identity,item.id);const run=await runningMaterial(queued.run_id!);const {submitMaterialResults}=await import('../src/modules/sources/materialProcessing/submission.js');await submitMaterialResults(config,run,{processing_id:queued.processing_id,status:'succeeded',items:[{url:item.source_uri,title:item.title,summary:null,observed_at:new Date().toISOString(),content:{kind:'article',format:'source_text',syntax:'plain',text:'Must not be saved after drift',sources:[item.source_uri]}}],failure:null,coverage:{truncated:false,exhaustive:false,limitations:[]}});
@@ -851,7 +905,7 @@ it('material processing accepts a truthful failed read without requiring fabrica
  if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();const {MaterialItemProcessingService}=await import('../src/modules/sources/materialProcessing/items.js');const service=new MaterialItemProcessingService(db.pool,config);const queued=await service.start(identity,item.id);const run=await runningMaterial(queued.run_id!);const {submitMaterialResults}=await import('../src/modules/sources/materialProcessing/submission.js');expect(await submitMaterialResults(config,run,{processing_id:queued.processing_id,status:'failed',items:[],failure:{code:'permission_denied',message:'The resource denied access'},coverage:{truncated:false,exhaustive:false,limitations:[]}})).toMatchObject({recorded:true});await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1",[run.id]);await service.reconcileTerminal(run.id);expect(await service.read(identity,item.id)).toMatchObject({status:'failed',error:'source_material_permission_denied'});expect((await db.pool.query('SELECT count(*)::int n FROM source_snapshots WHERE source_item_id=$1',[item.id])).rows[0].n).toBe(0);
 });
 it('a stale Source storage decision cannot overwrite newer owner policy',async ctx=>{
- if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();await db.pool.query("UPDATE source_connections SET capture_policy='reference_only',policy_json=jsonb_set(policy_json,'{retention_policy}','\"metadata_only\"') WHERE id=$1",[item.connection_id]);const {proposeMaterialStorage}=await import('../src/modules/sources/materialProcessing/consent.js');const proposal=await proposeMaterialStorage(db.pool,identity,item.id);await db.pool.query("UPDATE source_connections SET policy_json=policy_json||'{\"policy_revision\":2}'::jsonb WHERE id=$1",[item.connection_id]);const {PgProposalApplyService}=await import('../src/modules/proposals/applyService.js');await expect(PgProposalApplyService.fromConfig(config).accept(String(proposal.proposal_id),identity)).rejects.toThrow('policy changed');expect((await db.pool.query('SELECT policy_json FROM source_connections WHERE id=$1',[item.connection_id])).rows[0].policy_json.retention_policy).toBe('metadata_only');
+ if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();await db.pool.query("UPDATE source_connections SET capture_policy='reference_only',policy_json=jsonb_set(policy_json,'{retention_policy}','\"metadata_only\"') WHERE id=$1",[item.connection_id]);const {proposeMaterialStorage}=await import('../src/modules/sources/materialProcessing/consent.js');const proposal=await proposeMaterialStorage(db.pool,identity,item.id,item.connection_id!);await db.pool.query("UPDATE source_connections SET policy_json=policy_json||'{\"policy_revision\":2}'::jsonb WHERE id=$1",[item.connection_id]);const {PgProposalApplyService}=await import('../src/modules/proposals/applyService.js');await expect(PgProposalApplyService.fromConfig(config).accept(String(proposal.proposal_id),identity)).rejects.toThrow('policy changed');expect((await db.pool.query('SELECT policy_json FROM source_connections WHERE id=$1',[item.connection_id])).rows[0].policy_json.retention_policy).toBe('metadata_only');
 });
 it('cancelling a queued material operation preserves the original item and prevents late submission',async ctx=>{
  if(!db.available)return ctx.skip();const item=await savedMaterialForProcessing();const {MaterialItemProcessingService}=await import('../src/modules/sources/materialProcessing/items.js');const service=new MaterialItemProcessingService(db.pool,config);const queued=await service.start(identity,item.id);expect(await withDbTransaction(db.pool,tx=>MaterialItemProcessingService.cancelIn(tx,identity,item.id))).toMatchObject({status:'cancelled'});const run=(await new PgRunRepository(db.pool).getRun(identity.spaceId,queued.run_id!))!;const {submitMaterialResults}=await import('../src/modules/sources/materialProcessing/submission.js');await expect(submitMaterialResults(config,run,{})).rejects.toThrow();expect((await db.pool.query('SELECT content_state FROM source_items WHERE id=$1',[item.id])).rows[0].content_state).toBe('metadata_only');
@@ -1529,7 +1583,7 @@ async function topicWithChangedSource(){
  // The owner allows saved text for one of its materials: the real proposal, accepted.
  const item=(await db.pool.query('SELECT id FROM source_items WHERE connection_id=$1 ORDER BY created_at LIMIT 1',[b.source_connection_id])).rows[0];
  const {proposeMaterialStorage}=await import('../src/modules/sources/materialProcessing/consent.js');
- const proposal=await proposeMaterialStorage(db.pool,identity,item.id);
+ const proposal=await proposeMaterialStorage(db.pool,identity,item.id,b.source_connection_id);
  const {PgProposalApplyService}=await import('../src/modules/proposals/applyService.js');
  await PgProposalApplyService.fromConfig(config).accept(String(proposal.proposal_id),identity);
  // The next scheduled collection refuses under the changed Source and pauses the binding.

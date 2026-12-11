@@ -29,6 +29,7 @@ export default function DeepResearchAreaPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [reportPage,setReportPage]=useState<{items:ProjectResearchReport[];next_cursor:string|null}>({items:[],next_cursor:null})
   const tab = searchParams.get('tab') ?? 'runs'
+  const reportWorkflowId = tab === 'reports' ? searchParams.get('workflow_id') || undefined : undefined
   const setTab = (next: string) => {
     const params = new URLSearchParams(searchParams)
     params.set('tab', next)
@@ -39,7 +40,7 @@ export default function DeepResearchAreaPage() {
 
   const [revision, setRevision] = useState(0)
   const documentVersion = useRef(0)
-  const documentKey = JSON.stringify([projectId, tab, revision])
+  const documentKey = JSON.stringify([projectId, tab, revision, reportWorkflowId])
   const refresh = () => {
     documentVersion.current += 1
     setRevision(current => current + 1)
@@ -51,7 +52,7 @@ export default function DeepResearchAreaPage() {
     const version = documentVersion.current
     const epoch = sessionEpoch()
     try {
-      const page = await projectResearchApi.reportPage(projectId, cursor)
+      const page = await projectResearchApi.reportPage(projectId, cursor, reportWorkflowId)
       if (version !== documentVersion.current || epoch !== sessionEpoch()) return
       setReportPage(current => current.next_cursor === cursor ? { ...page, items: [...current.items, ...page.items] } : current)
     } catch (error) {
@@ -90,7 +91,7 @@ export default function DeepResearchAreaPage() {
     void Promise.all([
       tab==='checklist'?projectResearchApi.area(projectId).catch(error=>{if(error instanceof ApiRequestError&&error.status===404)return null;throw error}):Promise.resolve(null),
       tab==='reading'?projectResearchApi.readingList(projectId).catch(error=>{if(error instanceof ApiRequestError&&error.status===404)return null;throw error}):Promise.resolve(null),
-      tab==='reports'?projectResearchApi.reportPage(projectId):Promise.resolve({items:[],next_cursor:null}),
+      tab==='reports'?projectResearchApi.reportPage(projectId, undefined, reportWorkflowId):Promise.resolve({items:[],next_cursor:null}),
     ]).then(([nextArea, nextReading,nextReports]) => {
       if (!isCurrent()) return
       setReportPage(nextReports)
@@ -104,7 +105,7 @@ export default function DeepResearchAreaPage() {
       toast.error(message)
     })
     return () => { documentVersion.current += 1 }
-  }, [projectId, tab, documentKey])
+  }, [projectId, tab, documentKey, reportWorkflowId])
 
   async function generateReport() {
     setGeneratingReport(true)
@@ -143,7 +144,7 @@ export default function DeepResearchAreaPage() {
         </Link>
         <Button size="sm" variant="ghost" onClick={refresh}><RefreshCw className="size-3.5" />Refresh</Button>
       </header>
-      {searchParams.get('workflow_id')&&<Button variant="outline" onClick={()=>{const p=new URLSearchParams(searchParams);p.delete('workflow_id');setSearchParams(p)}}>{text('Show all workflows','显示全部研究')}</Button>}
+      {(tab === 'runs' || tab === 'reports') && searchParams.get('workflow_id')&&<Button variant="outline" onClick={()=>{const p=new URLSearchParams(searchParams);p.delete('workflow_id');setSearchParams(p)}}>{text('Show all workflows','显示全部研究')}</Button>}
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex h-auto flex-wrap">
           <TabsTrigger value="reading">{text('Reading List','阅读')}</TabsTrigger>
@@ -172,7 +173,7 @@ export default function DeepResearchAreaPage() {
                 <RefreshCw className="size-3.5" />{generatingReport ? 'Queueing…' : 'Generate new snapshot'}
               </Button>
             </div>
-            {reportPage.items.length ? reportPage.items.filter(r=>!searchParams.get('workflow_id')||r.workflow_id===searchParams.get('workflow_id')).map((report) => (
+            {reportPage.items.length ? reportPage.items.map((report) => (
               <Link key={report.id} to={`/projects/${projectId}/research/reports/${report.id}?${searchParams}`}>
                 <Card className="mb-3 flex items-center justify-between p-4">
                   <div><p className="font-medium">{report.research_question}</p><p className="text-xs text-muted-foreground">Version {report.research_question_version} · {new Date(report.created_at).toLocaleString()}</p></div>

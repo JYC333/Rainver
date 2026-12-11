@@ -14,7 +14,9 @@ import { readServerSentEvents } from './streams'
 import type { RequestOptions } from './transport'
 import { accountFetch, accountHeaders, ApiRequestError, BASE, get, streamRefusal } from './transport'
 import type {
+  AgentAttentionConversation,
   AgentAttentionPage,
+  AgentAttentionResultPage,
   AgentAttentionQueryInput,
   AgentAttentionReadRequest,
   AgentAttentionReadState,
@@ -29,13 +31,14 @@ import {
   AgentAttentionReadRequestSchema,
   AgentAttentionStreamFrameSchema,
   AgentAttentionViewRequestSchema,
+  ATTENTION_READING_RECEIPTS_HEADER,
 } from '@rainver/protocol'
 
 /** User-level aggregate: active Space never supplies authority or filters. */
 export const agentAttentionApi = {
-  snapshot: (options: RequestOptions = {}) => get<import('@rainver/protocol').AgentAttentionStreamFrame>('/me/agent-attention/snapshot', { ...options, includeSpaceContext: false }),
+  snapshot: (options: RequestOptions = {}) => get<import('@rainver/protocol').AgentAttentionStreamFrame>('/me/agent-attention/snapshot?reading_receipts=1', { ...options, includeSpaceContext: false }),
   stream: async (onFrame: (frame: import('@rainver/protocol').AgentAttentionStreamFrame) => void, options: RequestOptions = {}) => {
-    const headers: Record<string, string> = { Accept: 'text/event-stream', ...accountHeaders() }
+    const headers: Record<string, string> = { Accept: 'text/event-stream', [ATTENTION_READING_RECEIPTS_HEADER]: '1', ...accountHeaders() }
     const startedIn = sessionEpoch()
     const response = await accountFetch(`${BASE}/me/agent-attention/stream`, { headers, signal: options.signal })
     if (options.signal?.aborted) { await response.body?.cancel().catch(() => {}); return }
@@ -57,11 +60,25 @@ export const agentAttentionApi = {
     const params = new URLSearchParams(Object.entries(identity).filter((entry): entry is [string, string] => entry[1] !== undefined))
     return get<AgentWorkItem>(`/me/agent-attention/item?${params}`, { ...options, includeSpaceContext: false })
   },
+  /** A work's current results, newest first; `cursor` continues the server's keyset page. */
+  itemResults(identity: AgentWorkIdentity & { space_id: string }, page: { cursor?: string | null; limit?: number } = {}, options: RequestOptions = {}) {
+    const params = new URLSearchParams({ space_id: identity.space_id, kind: identity.kind, source_id: identity.source_id })
+    if (page.cursor) params.set('cursor', page.cursor)
+    if (page.limit) params.set('limit', String(page.limit))
+    return get<AgentAttentionResultPage>(`/me/agent-attention/item/results?${params}`, { ...options, includeSpaceContext: false })
+  },
+  /** One conversation's own reasons and current Runs, whichever works they belong to, under the Session's read gate. */
+  conversation(target: { space_id: string; session_id: string }, page: { cursor?: string | null; limit?: number } = {}, options: RequestOptions = {}) {
+    const params = new URLSearchParams(target)
+    if (page.cursor) params.set('cursor', page.cursor)
+    if (page.limit) params.set('limit', String(page.limit))
+    return get<AgentAttentionConversation>(`/me/agent-attention/conversation?${params}`, { ...options, includeSpaceContext: false })
+  },
   async setReadState(body: AgentAttentionReadRequest, options: RequestOptions = {}):Promise<AgentAttentionReadState> {
     const receipt=await operationAt<OperationOutput<'attention.read_state.change'>>('PATCH','/me/agent-attention/read-state',AgentAttentionReadRequestSchema.parse(body),options.idempotencyKey??crypto.randomUUID(),{...options,includeSpaceContext:false})
     return receipt.state
   },
-  /** A conversation surface displayed these messages; the server decides what that reads. */
+  /** A conversation surface displayed these messages or finished results. */
   recordViews(body: AgentAttentionViewRequest, options: RequestOptions = {}) {
     return operationAt<OperationOutput<'attention.views.record'>>('POST','/me/agent-attention/views',AgentAttentionViewRequestSchema.parse(body),options.idempotencyKey??crypto.randomUUID(),{...options,includeSpaceContext:false}).then(({read_count,read_states}):AgentAttentionViewResult=>({read_count,read_states}))
   },

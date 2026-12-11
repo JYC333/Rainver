@@ -29,7 +29,6 @@
  * (Google does not rotate web-client refresh tokens, so the token stays usable).
  */
 import { randomUUID } from "node:crypto";
-import { endGmailAgentReadGrants } from "./gmailAgentReadGrants.js";
 import type { ServerConfig } from "../../../config.js";
 import type { Pool } from "../../../db/pool.js";
 import { runTransaction, type TransactionRunner } from "../../../db/tx.js";
@@ -37,7 +36,7 @@ import { lockActivePerson } from "../../access/activePerson.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { loadOrCreateModelProviderApiKeyMasterKey, secretFingerprint } from "../../providers/secretRefCrypto.js";
 import { encryptGmailOAuthSecret, type GmailOAuthSecretV1 } from "./gmailCredentialCrypto.js";
-import { GMAIL_CREDENTIAL_TYPE, lockGmailOwnerSpace, readGmailCredentialIn, type GmailConnectionRow } from "./gmailConnections.js";
+import { changeGmailMailboxStatus, GMAIL_CREDENTIAL_TYPE, lockGmailOwner, readGmailCredentialIn, type GmailConnectionRow } from "./gmailConnections.js";
 import { refreshGmailAccessToken } from "./gmailOAuthTransport.js";
 import { evaluateGrantedGmailScopes } from "./gmailReadContract.js";
 
@@ -79,7 +78,7 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function lockSnapshot(db: Queryable, config: ServerConfig, snapshot: GmailReadSnapshot) {
   try { await lockActivePerson(db, snapshot.spaceId, snapshot.ownerUserId); } catch { throw new GmailTokenError("gmail_authority_revoked"); }
-  await lockGmailOwnerSpace(db, { spaceId: snapshot.spaceId, userId: snapshot.ownerUserId });
+  await lockGmailOwner(db, { spaceId: snapshot.spaceId, userId: snapshot.ownerUserId });
   const row = (await db.query<GmailConnectionRow>(
     `SELECT * FROM gmail_connections WHERE id=$1 AND owner_user_id=$2 AND space_id=$3 FOR UPDATE`,
     [snapshot.connectionId, snapshot.ownerUserId, snapshot.spaceId],
@@ -87,7 +86,7 @@ async function lockSnapshot(db: Queryable, config: ServerConfig, snapshot: Gmail
   if (!row || row.status !== "active" || row.generation !== snapshot.generation) throw new GmailTokenError("gmail_connection_changed");
   const credential = await readGmailCredentialIn(db, config, row, true);
   if (!credential) throw new GmailTokenError("gmail_connection_changed");
-  return { row, credentialId: credential.credentialId, secret: credential.secret, state: (credential.refreshState ?? null) as RefreshState | null };
+  return { row, credentialId: credential.credentialId, bindingId: credential.bindingId, secret: credential.secret, state: (credential.refreshState ?? null) as RefreshState | null };
 }
 
 async function writeState(db: Queryable, credentialId: string, state: RefreshState | null, secretRef?: string): Promise<void> {
@@ -164,18 +163,12 @@ async function settle(config: ServerConfig, pool: Pool | TransactionRunner, snap
     if (current.credentialId !== credentialId) return { kind: "error" as const, code: "gmail_connection_changed" as const };
     if (current.state?.attempt_id !== attempt.attempt_id || current.state.state !== "in_flight") return { kind: "superseded" as const };
     const reauth = async (errorClass: "invalid_grant" | "scope") => {
-      await tx.query(
-        `UPDATE gmail_connections SET status='reauth_required',credential_id=NULL,generation=generation+1,last_error_class=$2,updated_at=now() WHERE id=$1`,
-        [snapshot.connectionId, errorClass],
-      );
-      await tx.query(`DELETE FROM credentials WHERE id=$1 AND credential_type=$2`, [credentialId, GMAIL_CREDENTIAL_TYPE]);
-      // Re-authorization starts a new generation; its Project consents end (ADR 0033).
-      await endGmailAgentReadGrants(tx, { spaceId: snapshot.spaceId, ownerUserId: snapshot.ownerUserId, connectionId: snapshot.connectionId });
+      await changeGmailMailboxStatus(tx, current.row, { status: "reauth_required", error: errorClass });
       return { kind: "error" as const, code: "gmail_reauth_required" as const };
     };
     const retryLater = async (state: "transient" | "uncertain", retryAfterMs: number) => {
       await writeState(tx, credentialId, { ...attempt, state, lease_until: undefined, retry_after: at(retryAfterMs) });
-      await tx.query(`UPDATE gmail_connections SET last_error_class=$2,updated_at=now() WHERE id=$1`, [snapshot.connectionId, state]);
+      await tx.query(`UPDATE gmail_connections SET last_error_class=$2,updated_at=now() WHERE credential_id=$1`, [credentialId, state]);
       return { kind: "error" as const, code: "gmail_refresh_unavailable" as const };
     };
     if (outcome.kind === "ok") {
@@ -185,8 +178,8 @@ async function settle(config: ServerConfig, pool: Pool | TransactionRunner, snap
         access_token: outcome.value.access_token,
         access_token_expires_at: clock() + outcome.value.expires_in * 1000,
       };
-      await writeState(tx, credentialId, null, encryptGmailOAuthSecret(next, masterKey, { credentialId, connectionId: snapshot.connectionId }));
-      await tx.query(`UPDATE gmail_connections SET last_error_class=NULL,updated_at=now() WHERE id=$1`, [snapshot.connectionId]);
+      await writeState(tx, credentialId, null, encryptGmailOAuthSecret(next, masterKey, { credentialId, connectionId: current.bindingId }));
+      await tx.query(`UPDATE gmail_connections SET last_error_class=NULL,updated_at=now() WHERE credential_id=$1`, [credentialId]);
       return { kind: "token" as const, token: next.access_token };
     }
     if (outcome.kind === "refused" && outcome.error === "invalid_grant") return reauth("invalid_grant");

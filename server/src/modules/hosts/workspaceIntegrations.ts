@@ -5,7 +5,7 @@ import {deferIfSourceReleasePending} from './workspaceSourceFence.js';
 import {verifyBasicWorkspaceCandidate} from './workspaceBasicVerification.js';
 import {workspaceVerificationFolder} from '../projectFolders/workspaceVerificationFolder.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
-import {runOutputResult} from '../runs/orchestrationResults.js';
+import {runOutputResult, HARD_TERMINAL_RUN_STATUSES} from '../runs/orchestrationResults.js';
 import {LaunchWorkspaceSchema,HostLaunchWorkspaceAccessSchema,type HostLaunchWorkspaceAccess} from '@rainver/protocol';
 import {executionWorkspaceMountRef} from './workspaceScopes.js';
 import {tryWithDedicatedSessionAdvisoryLock} from '../../db/advisoryLock.js';
@@ -30,6 +30,7 @@ import {completedWorkspaceRun,type ExecutionWorkspaceRow} from '../projectFolder
 import {dispatchWorkspaceRepair,requestedWorkspaceRepairOrigin} from '../projectFolders/workspaceRepair.js';
 import {workspacePublicationNeedsReview} from '../projectFolders/workspacePublication.js';
 import {hostLocationGit} from '../projectFolders/workspaceCommitSubmission.js';
+import {advanceBackgroundWorkspaceMerge,backgroundMergeOwnsAttempt} from '../projectFolders/workspaceBackgroundMerge.js';
 
 export interface WorkspaceIntegrationRow {
  id:string;space_id:string;workspace_id:string;change_set_id:string;workspace_location_id:string;
@@ -75,8 +76,17 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
   locked=(await client.query<{ok:boolean}>('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS ok',[key])).rows[0]?.ok===true;
   if(!locked)throw new JobDeferredError('integration_already_advancing',5000);
   const m=(await client.query<WorkspaceIntegrationRow>('SELECT * FROM task_merges WHERE id=$1 AND space_id=$2 AND workspace_id IS NOT NULL',[id,spaceId])).rows[0];
-  if(!m||m.detail_json.native_integration===true)return {skipped:true};
+  if(!m)return {skipped:true};
+  if(backgroundMergeOwnsAttempt(m))return await advanceBackgroundWorkspaceMerge(pool,config,m,deps.repair);
+  if(m.detail_json.native_integration===true)return {skipped:true};
   if(['merged','no_changes','superseded','failed','verification_failed','conflict'].includes(m.status)){
+   const continuationId=m.status==='failed'||m.status==='conflict'?m.detail_json.native_target_retry_run_id:null;
+   if(typeof continuationId==='string'){
+    const continuation=await new PgRunRepository(client).getRun(spaceId,continuationId);
+    if(continuation&&!HARD_TERMINAL_RUN_STATUSES.some(status=>status===continuation.status)){
+     throw new JobDeferredError('integration_native_retry_running',60000);
+    }
+   }
    if(m.status!=='superseded')await postWorkspaceIntegrationNotice(client,m.id,m.attempt_id,m.status==='merged'?'integrated':m.status as 'no_changes'|'failed'|'verification_failed'|'conflict');
    return {skipped:true};
   }
@@ -119,13 +129,24 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
   async function block(status:'failed'|'conflict'|'verification_failed',detail:Record<string,unknown>,preserve=true){
    // Freeze failed resolution/verification output before any future cleanup.
    const evidence=preserve?await request('preserve'):null;
-   await transaction(async()=>{
+   const retryNative=handoff&&detail.error==='native_publication_fast_forward_target_moved'
+     &&frozenPublicationPlan(m.detail_json)?.strategy==='rebase'
+     &&!m.detail_json.native_target_retry_used;
+   const continuation=await transaction(async()=>{
     const progress=handoffProgress('failed',detail.error??null);
     await save(status,{...detail,...progress,...(evidence?{evidence_commit:evidence.candidate_commit,evidence_error:evidence.error}:{})});
     await client.query("UPDATE workspace_change_sets SET state='blocked',revision=revision+1,verification_json=verification_json||$2::jsonb,updated_at=now() WHERE id=$1 AND state<>'abandoned'",[m.change_set_id,JSON.stringify(progress)]);
     if(evidence)await enqueueCandidateCleanup(evidence.ok?evidence.candidate_commit:null,true);
-    await postWorkspaceIntegrationNotice(client,m.id,m.attempt_id,status);
+    const continuation=retryNative&&origin
+      ?await (deps.repair??dispatchWorkspaceRepair)(client,pool,config,m,w,origin,[],true)
+      :null;
+    if(continuation){
+     await client.query("UPDATE task_merges SET detail_json=detail_json||jsonb_build_object('native_target_retry_used',true,'native_target_retry_run_id',$2::text) WHERE id=$1",[m.id,continuation]);
+    }
+    await postWorkspaceIntegrationNotice(client,m.id,m.attempt_id,continuation?'repair_started':status);
+    return continuation;
    });
+   if(continuation)throw new JobDeferredError('integration_native_retry_running',60000);
    await notifyParent();return {status};
   }
   async function notifyParent(){
@@ -162,8 +183,8 @@ export async function advanceWorkspaceIntegration(pool:Pool,config:ServerConfig,
    });
    await notifyParent();return {status:state};
   }
-  async function transaction(fn:()=>Promise<void>){
-   await client.query('BEGIN');try{await fn();await client.query('COMMIT');}catch(error){await client.query('ROLLBACK');throw error;}
+  async function transaction<T>(fn:()=>Promise<T>):Promise<T>{
+   await client.query('BEGIN');try{const result=await fn();await client.query('COMMIT');return result;}catch(error){await client.query('ROLLBACK');throw error;}
   }
   let repairOrigin:RunRecord|null=null;
   async function assertPublicationAuthority(){

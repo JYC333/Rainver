@@ -8,6 +8,7 @@ import { errMsg } from '../../lib/utils'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { StatusBadge, Badge } from '../../components/ui/badge'
+import { Pagination } from '../../components/ui/pagination'
 import { Skeleton } from '../../components/ui/skeleton'
 import type { Job, JobEvent, JobStatus } from '../../types/api'
 import i18n, { useAppTranslation } from '../../i18n'
@@ -21,6 +22,7 @@ function elapsed(start: string | null, end: string | null): string {
   return i18n.t('management_ui.job_queue.elapsed_minutes', { minutes: Math.floor(ms / 60_000), seconds: Math.floor((ms % 60_000) / 1000) })
 }
 
+const PAGE_SIZE = 100
 const ACTIVE: Set<JobStatus> = new Set(['pending', 'claimed', 'running'])
 
 const EVENT_COLOR: Record<string, string> = {
@@ -42,37 +44,47 @@ function statusFilterLabel(value: string): string {
 function JobRow({
   job,
   onCancel,
+  eventRefresh,
 }: {
   job: Job
+  eventRefresh: number
   onCancel: (id: string) => void
 }) {
   const { t } = useAppTranslation()
   const [expanded, setExpanded] = useState(false)
-  const [events, setEvents]     = useState<JobEvent[] | null>(null)
-  const [loadingEvts, setLoadingEvts] = useState(false)
+  const eventVersion = JSON.stringify([eventRefresh, job.status, job.attempts, job.started_at, job.completed_at])
+  const [eventRead, setEventRead] = useState<{ version: string; events: JobEvent[] } | null>(null)
+  const pendingRead = useRef<{ version: string } | null>(null)
+  const [eventError, setEventError] = useState<{ version: string; message: string } | null>(null)
+  const [eventRetry, setEventRetry] = useState(0)
+  const events = eventRead?.events ?? []
+  const hasCurrentEvents = eventRead?.version === eventVersion
+  const currentEventError = eventError?.version === eventVersion ? eventError.message : null
   const mounted = useRef(false)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
 
-  async function toggleExpand() {
-    if (expanded) { setExpanded(false); return }
-    setExpanded(true)
-    if (events === null && !loadingEvts) {
-      const session = sessionEpoch()
-      const isCurrent = () => mounted.current && session === sessionEpoch()
-      setLoadingEvts(true)
-      try {
-        const next = await jobsApi.events(job.id)
-        if (isCurrent()) setEvents(next)
-      } catch (e) {
-        if (isCurrent()) toast.error(errMsg(e))
-      } finally {
-        if (isCurrent()) setLoadingEvts(false)
+  useEffect(() => {
+    if (!expanded || hasCurrentEvents || pendingRead.current?.version === eventVersion) return
+    const request = { version: eventVersion }
+    pendingRead.current = request
+    const session = sessionEpoch()
+    const isCurrent = () => mounted.current && pendingRead.current === request && session === sessionEpoch()
+    setEventError(null)
+    void jobsApi.events(job.id).then(next => {
+      if (isCurrent()) setEventRead({ version: eventVersion, events: next })
+    }).catch(error => {
+      if (isCurrent()) {
+        const message = errMsg(error)
+        setEventError({ version: eventVersion, message })
+        toast.error(message)
       }
-    }
-  }
+    }).finally(() => {
+      if (pendingRead.current === request) pendingRead.current = null
+    })
+  }, [expanded, eventVersion, hasCurrentEvents, eventRetry, job.id])
 
   const canCancel = job.status === 'pending' || job.status === 'claimed'
   const ChevronIcon = expanded ? ChevronDown : ChevronRight
@@ -83,7 +95,7 @@ function JobRow({
       {/* Main row */}
       <div
         className="flex items-center gap-3 py-3 cursor-pointer hover:bg-muted/30 px-1 rounded transition-colors"
-        onClick={toggleExpand}
+        onClick={() => setExpanded(current => !current)}
       >
         <ChevronIcon className="size-3.5 text-muted-foreground shrink-0" />
 
@@ -126,12 +138,21 @@ function JobRow({
       {/* Events panel */}
       {expanded && (
         <div className="ml-6 mb-3 rounded-md border border-border bg-muted/20 overflow-hidden">
-          {loadingEvts ? (
+          {currentEventError !== null && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-2 text-xs">
+              <p>{currentEventError}</p>
+              <Button size="sm" variant="outline" onClick={() => setEventRetry(current => current + 1)}>
+                {t('pagination.retry')}
+              </Button>
+            </div>
+          )}
+          {events.length === 0 && !hasCurrentEvents && currentEventError === null ? (
             <div className="p-3 space-y-1.5">
               <Skeleton className="h-4 w-full" />
               <Skeleton className="h-4 w-3/4" />
             </div>
-          ) : !events || events.length === 0 ? (
+          ) : events.length === 0 ? (
+            hasCurrentEvents &&
             <p className="text-xs text-muted-foreground px-3 py-2">{t('management_ui.job_queue.no_events')}</p>
           ) : (
             <div className="divide-y divide-border/60">
@@ -180,15 +201,19 @@ function JobQueueContent() {
   const [jobs, setJobs]               = useState<Job[]>([])
   const [total, setTotal]             = useState(0)
   const [loading, setLoading]         = useState(true)
+  const [eventRefresh, setEventRefresh] = useState(0)
   const [refreshing, setRefreshing]   = useState(false)
+  const [listError, setListError] = useState<string | null>(null)
+  const [offset, setOffset] = useState(0)
   const [statusFilter, setStatusFilter] = useState('')
   const mounted = useRef(false)
   const readSeq = useRef(0)
   const readPending = useRef(false)
+  const pageReady = useRef(false)
 
   const hasActive = jobs.some(j => ACTIVE.has(j.status))
 
-  const load = useCallback(async (quiet = false) => {
+  const load = useCallback(async (background = false) => {
     if (!mounted.current) return
     const seq = ++readSeq.current
     const session = sessionEpoch()
@@ -200,18 +225,32 @@ function JobQueueContent() {
       setRefreshing(false)
       return
     }
+    const quiet = background && pageReady.current
     readPending.current = true
-    if (!quiet) setLoading(true)
+    if (!quiet) {
+      pageReady.current = false
+      setLoading(true)
+      setListError(null)
+    }
     else setRefreshing(true)
     try {
-      const params: Record<string, string> = { limit: '100' }
+      const params: Record<string, string> = { limit: String(PAGE_SIZE) }
+      if (offset) params.offset = String(offset)
       if (statusFilter) params.status = statusFilter
       const page = await jobsApi.list(params)
       if (!isCurrent()) return
+      pageReady.current = true
+      setListError(null)
       setJobs(page.items)
       setTotal(page.total)
     } catch (e) {
-      if (isCurrent()) toast.error(errMsg(e))
+      if (!isCurrent()) return
+      if (quiet) toast.error(errMsg(e))
+      else {
+        setJobs([])
+        setTotal(0)
+        setListError(errMsg(e))
+      }
     } finally {
       if (seq === readSeq.current) readPending.current = false
       if (isCurrent()) {
@@ -219,7 +258,7 @@ function JobQueueContent() {
         setRefreshing(false)
       }
     }
-  }, [statusFilter, activeSpaceId])
+  }, [statusFilter, activeSpaceId, offset])
 
   const latestLoad = useRef(load)
   useEffect(() => {
@@ -233,7 +272,7 @@ function JobQueueContent() {
     }
   }, [load])
 
-  // Auto-refresh every 3 s while any job is active
+  // Auto-refresh every 3 s while the current page contains an active job
   useEffect(() => {
     if (!hasActive) return
     const id = setInterval(() => {
@@ -285,7 +324,7 @@ function JobQueueContent() {
         <Button
           variant="ghost"
           size="icon"
-          onClick={() => load(true)}
+          onClick={() => { setEventRefresh(current => current + 1); void load(!loading && listError === null) }}
           disabled={!activeSpaceId}
           aria-busy={refreshing}
           title={t('management_ui.job_queue.refresh')}
@@ -299,7 +338,10 @@ function JobQueueContent() {
         {STATUS_FILTERS.map(value => (
           <button
             key={value}
-            onClick={() => setStatusFilter(value)}
+            onClick={() => {
+              setStatusFilter(value)
+              setOffset(0)
+            }}
             className={`px-3 py-1 rounded-full text-xs font-medium transition-colors
               ${statusFilter === value
                 ? 'bg-primary text-primary-foreground'
@@ -314,7 +356,7 @@ function JobQueueContent() {
       {/* Jobs list */}
       <Card>
         <CardTitle>
-          {statusFilter ? t('management_ui.job_queue.jobs_with_status', { status: statusFilterLabel(statusFilter) }) : t('management_ui.job_queue.all_jobs')} · {formatNumber(total)}
+          {statusFilter ? t('management_ui.job_queue.jobs_with_status', { status: statusFilterLabel(statusFilter) }) : t('management_ui.job_queue.all_jobs')}{listError === null && ` · ${formatNumber(total)}`}
         </CardTitle>
 
         {loading ? (
@@ -322,6 +364,11 @@ function JobQueueContent() {
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-5/6" />
+          </div>
+        ) : listError !== null ? (
+          <div role="alert" className="mt-2 space-y-2 text-sm text-destructive">
+            <p>{listError}</p>
+            <Button size="sm" variant="outline" onClick={() => void load()}>{t('pagination.retry')}</Button>
           </div>
         ) : jobs.length === 0 ? (
           <p className="text-sm text-muted-foreground text-center py-10">
@@ -332,10 +379,11 @@ function JobQueueContent() {
         ) : (
           <div className="mt-1">
             {jobs.map(job => (
-              <JobRow key={job.id} job={job} onCancel={cancel} />
+              <JobRow key={job.id} job={job} onCancel={cancel} eventRefresh={eventRefresh} />
             ))}
           </div>
         )}
+        {!loading && listError === null && <Pagination total={total} limit={PAGE_SIZE} offset={offset} onChange={setOffset} />}
       </Card>
     </div>
   )

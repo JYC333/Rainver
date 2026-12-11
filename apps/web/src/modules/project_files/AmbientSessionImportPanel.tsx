@@ -1,8 +1,12 @@
-import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, Download, History, RefreshCw, Trash2 } from 'lucide-react'
+import { IMPORTED_SESSION_DELETE_LIMIT } from '@rainver/protocol'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Download, History, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAppTranslation } from '../../i18n'
-import { ImportedSessionReadNotice, isImportedSessionBusy } from '../projects/ImportedSessionReadNotice'
+import { formatDate } from '../../i18n/format'
+import { ConfirmDialog } from '../../components/ui/dialog'
+import { ImportedSessionBadges } from '../projects/ImportedSessionBadges'
+import { ImportedSessionReadNotice } from '../projects/ImportedSessionReadNotice'
 import { ambientSessionsApi } from '../../api/client'
 import { errMsg } from '../../lib/utils'
 import type {
@@ -15,6 +19,7 @@ import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
 import { Select } from '../../components/ui/select'
+import { AmbientSessionPicker } from './AmbientSessionPicker'
 
 /**
  * Consent and state for importing one folder's ambient CLI history from one
@@ -32,37 +37,38 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  /**
-   * The one consent gate this feature has, keyed per runtime copy because the
-   * setting is: one panel-wide choice would republish a runtime the person
-   * had deliberately kept private the moment they touched a different one.
-   * It states the consequence at the point of choice, because there is
-   * deliberately no second confirmation later.
-   */
-  const [visibility, setVisibility] = useState<Record<string, 'private' | 'space_shared'>>({})
+  const [pendingDelete, setPendingDelete] = useState<string[]>([])
+  const deleteButton = useRef<HTMLButtonElement>(null)
+  const panelHeading = useRef<HTMLDivElement>(null)
+  const confirmedDelete = useRef(false)
+  const returnToDelete = useRef(false)
+  const loadVersion = useRef(0)
+  const deleteLimitReached = selected.size >= IMPORTED_SESSION_DELETE_LIMIT
 
+  useEffect(() => {
+    if (busy === null && returnToDelete.current) {
+      returnToDelete.current = false
+      deleteButton.current?.focus()
+    }
+  }, [busy])
   const load = useCallback(async () => {
+    const version = ++loadVersion.current
     setLoading(true)
     try {
       const [offer, listed] = await Promise.all([
         ambientSessionsApi.offer(location.id),
         ambientSessionsApi.list(location.id),
       ])
+      if (version !== loadVersion.current) return
       setPolicy(offer.policy)
       setCounts(offer.counts)
       setSessions(listed.sessions)
-      // The stored default is the one a background sync reads, so it wins
-      // over a choice this panel still holds.
-      setVisibility(current => ({
-        ...current,
-        ...Object.fromEntries(
-          offer.policy.entries.map(entry => [`${entry.runtime_key}:${entry.installation}`, entry.default_visibility]),
-        ),
-      }))
+      const visible = new Set(listed.sessions.map(session => session.id))
+      setSelected(current => new Set([...current].filter(id => visible.has(id))))
     } catch (error) {
-      toast.error(errMsg(error))
+      if (version === loadVersion.current) toast.error(errMsg(error))
     } finally {
-      setLoading(false)
+      if (version === loadVersion.current) setLoading(false)
     }
   }, [location.id])
 
@@ -77,85 +83,42 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
   if (!remote) return null
 
   const runtimes = countedRuntimes(counts, policy)
-  const visibilityFor = (runtimeKey: string, installation: string): 'private' | 'space_shared' =>
-    visibility[`${runtimeKey}:${installation}`] ?? 'space_shared'
-  const autoExtractFor = (runtimeKey: string, installation: string): boolean =>
-    (policy?.entries ?? []).some(entry =>
-      entry.runtime_key === runtimeKey && entry.installation === installation && entry.auto_extract)
+  const visibilityFor = (runtimeKey: string, installation: string) =>
+    policy?.entries.find(entry =>
+      entry.runtime_key === runtimeKey && entry.installation === installation)?.default_visibility ?? 'space_shared'
+  const autoExtractFor = (runtimeKey: string, installation: string) =>
+    policy?.entries.some(entry => entry.runtime_key === runtimeKey &&
+      entry.installation === installation && entry.auto_extract) ?? false
 
-  /**
-   * Records the choice, not just the control's state.
-   *
-   * The picker is the one consent gate this feature has, and a background sync
-   * reads the *stored* default — so a choice held only in this component would
-   * be honoured by the import the person is watching and then quietly reversed
-   * by the next one they are not.
-   */
-  async function chooseVisibility(
-    runtimeKey: string,
-    installation: string,
-    next: 'private' | 'space_shared',
-    sync: boolean,
+  async function savePolicy(
+    patch: Parameters<typeof ambientSessionsApi.setPolicy>[1],
+    successMessage?: string,
   ) {
-    const key = `${runtimeKey}:${installation}`
-    const previous = visibilityFor(runtimeKey, installation)
-    setVisibility(current => ({ ...current, [key]: next }))
-    setBusy(key)
+    if (!policy || busy !== null) return
+    loadVersion.current += 1
+    setLoading(false)
+    setBusy(`${patch.runtime_key}:${patch.installation}`)
     try {
-      setPolicy(await ambientSessionsApi.setPolicy(location.id, {
-        runtime_key: runtimeKey,
-        installation,
-        sync,
-        default_visibility: next,
-        auto_extract: autoExtractFor(runtimeKey, installation),
-      }))
+      setPolicy(await ambientSessionsApi.setPolicy(location.id, patch))
+      if (successMessage) toast.success(successMessage)
     } catch (error) {
-      // Not recorded, so not chosen: the control goes back to what is stored,
-      // or "Import now" would import under a visibility the next sync ignores.
-      setVisibility(current => ({ ...current, [key]: previous }))
+      // A lost response can hide a saved change. Use only the policy read back
+      // from the server, and keep importing disabled if that read also fails.
+      setPolicy(null)
       toast.error(errMsg(error))
+      await load()
     } finally {
       setBusy(null)
     }
   }
 
-  async function toggleAutoExtract(runtimeKey: string, installation: string, autoExtract: boolean) {
-    setBusy(`${runtimeKey}:${installation}`)
-    try {
-      setPolicy(await ambientSessionsApi.setPolicy(location.id, {
-        runtime_key: runtimeKey,
-        installation,
-        sync: runtimes.some(runtime =>
-          runtime.runtime_key === runtimeKey && runtime.installation === installation && runtime.sync),
-        default_visibility: visibilityFor(runtimeKey, installation),
-        auto_extract: autoExtract,
-      }))
-    } catch (error) {
-      toast.error(errMsg(error))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function toggleSync(runtimeKey: string, installation: string, sync: boolean) {
-    setBusy(`${runtimeKey}:${installation}`)
-    try {
-      setPolicy(await ambientSessionsApi.setPolicy(location.id, {
-        runtime_key: runtimeKey, installation, sync, default_visibility: visibilityFor(runtimeKey, installation),
-      }))
-      toast.success(sync ? 'New conversations in this folder will be imported' : 'Syncing stopped; nothing was deleted')
-    } catch (error) {
-      toast.error(errMsg(error))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function runSync(runtimeKey: string, installation: string) {
+  async function runSync(runtimeKey: string, installation: string, sessionIds?: string[]) {
+    if (!policy || busy !== null) return false
     setBusy(`${runtimeKey}:${installation}`)
     try {
       const report = await ambientSessionsApi.sync(location.id, {
-        runtime_key: runtimeKey, installation, visibility: visibilityFor(runtimeKey, installation),
+        ...(sessionIds ? { session_ids: sessionIds } : {}),
+        runtime_key: runtimeKey, installation, expected_visibility: visibilityFor(runtimeKey, installation),
       })
       const rejected = report.malformed_sessions + report.failed_sessions
       const summary = `${report.sessions_written} session${report.sessions_written === 1 ? '' : 's'}, `
@@ -169,34 +132,35 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
       // Said rather than swallowed: a short total for a reason must not read
       // as a short total because nothing happened.
       else if (rejected > 0) toast.warning(`${summary} — ${rejected} session${rejected === 1 ? '' : 's'} could not be read`)
+      else if (sessionIds && report.sessions_written === 0) toast.info(t('conversation_ui.imported.choose_up_to_date'))
       else toast.success(summary)
       await load()
+      return !report.error && rejected === 0
     } catch (error) {
+      setPolicy(null)
       toast.error(errMsg(error))
+      await load()
+      return false
     } finally {
       setBusy(null)
     }
   }
 
-  async function removeSelected() {
-    const ids = [...selected]
-    if (ids.length === 0) return
-    // Stated before the action, not after: the host's own copy may already be
-    // gone, and anything already extracted keeps its text while its citations
-    // stop resolving.
-    const confirmed = window.confirm(
-      `Delete ${ids.length} imported session${ids.length === 1 ? '' : 's'}?\n\n`
-      + 'This machine may no longer have them, so this can be the only copy that exists. '
-      + 'Anything already extracted into the Brief keeps its text, but its citations will stop resolving.',
-    )
-    if (!confirmed) return
+  async function removeSelected(ids: string[]) {
+    if (ids.length === 0 || ids.length > IMPORTED_SESSION_DELETE_LIMIT || busy !== null) return
+    loadVersion.current += 1
+    setLoading(false)
     setBusy('delete')
     try {
       const { deleted } = await ambientSessionsApi.remove(ids)
-      toast.success(`Deleted ${deleted} session${deleted === 1 ? '' : 's'}`)
-      setSelected(new Set())
+      toast.success(t('conversation_ui.imported.delete_done', { count: deleted }))
+      const removed = new Set(ids)
+      setSessions(current => current.filter(session => !removed.has(session.id)))
+      setSelected(current => new Set([...current].filter(id => !removed.has(id))))
       await load()
     } catch (error) {
+      confirmedDelete.current = false
+      returnToDelete.current = true
       toast.error(errMsg(error))
     } finally {
       setBusy(null)
@@ -206,7 +170,7 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
   return (
     <Card className="space-y-4 p-4" data-testid="ambient-import-panel">
       <div className="flex items-start justify-between gap-3">
-        <div>
+        <div ref={panelHeading} tabIndex={-1}>
           <CardTitle className="flex items-center gap-2 text-base">
             <History className="size-4" />Imported CLI history
           </CardTitle>
@@ -215,7 +179,7 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
             never continued in place.
           </p>
         </div>
-        <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>
+        <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading || busy !== null}>
           <RefreshCw className="size-4" />Refresh
         </Button>
       </div>
@@ -223,6 +187,8 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
       {policy && <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3">
         <p className="min-w-0 flex-1 text-sm text-muted-foreground">{t(policy.reminder?.enabled === false ? 'conversation_ui.imported.reminders_off' : 'conversation_ui.imported.reminders_on')}</p>
         <Button size="sm" variant="outline" disabled={busy !== null} onClick={async () => {
+          loadVersion.current += 1
+          setLoading(false)
           setBusy('reminder')
           try { setPolicy(await ambientSessionsApi.setReminder(location.id, policy.reminder?.enabled === false ? 'enable' : 'never')) }
           catch (error) { toast.error(errMsg(error)) }
@@ -247,60 +213,80 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
                   {runtime.error
                     ? `Could not be asked: ${runtime.error}`
                     : `${runtime.session_count} session${runtime.session_count === 1 ? '' : 's'} in the last 30 days`}
-                  {runtime.newest_updated_at && ` · newest ${new Date(runtime.newest_updated_at).toLocaleDateString()}`}
+                  {runtime.newest_updated_at && ` · newest ${formatDate(runtime.newest_updated_at)}`}
                 </p>
               </div>
               <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
                 <div className="flex w-full min-w-0 flex-col gap-1 text-xs text-muted-foreground">
-                  <span>Who can read it</span>
+                  <span>{t('conversation_ui.imported.visibility_label')}</span>
                   <Select
-                    ariaLabel={`Who can read it \u2014 ${runtime.runtime_key} ${runtime.installation}`}
+                    ariaLabel={`${t('conversation_ui.imported.visibility_label')} — ${runtime.runtime_key} ${runtime.installation}`}
                     size="sm"
+                    wrapLabels
                     className="w-full min-w-0"
                     value={visibilityFor(runtime.runtime_key, runtime.installation)}
-                    disabled={busy !== null}
-                    onChange={value => void chooseVisibility(
-                      runtime.runtime_key,
-                      runtime.installation,
-                      value as 'private' | 'space_shared',
-                      runtime.sync,
-                    )}
+                    disabled={!policy || busy !== null}
+                    onChange={value => void savePolicy({
+                      runtime_key: runtime.runtime_key,
+                      installation: runtime.installation,
+                      default_visibility: value as 'private' | 'space_shared',
+                    })}
                     options={[
-                      { value: 'space_shared', label: 'Project shared — members can read it, and it feeds the Brief' },
-                      { value: 'private', label: 'Only me — a read-only archive, never used for extraction' },
+                      { value: 'space_shared', label: t('conversation_ui.imported.visibility_shared') },
+                      { value: 'private', label: t('conversation_ui.imported.visibility_private') },
                     ]}
                   />
+                  <p aria-hidden="true" className="break-words">
+                    {t(visibilityFor(runtime.runtime_key, runtime.installation) === 'private'
+                      ? 'conversation_ui.imported.visibility_private'
+                      : 'conversation_ui.imported.visibility_shared')}
+                  </p>
                 </div>
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
                   <input
                     type="checkbox"
                     checked={runtime.sync}
-                    disabled={busy !== null}
-                    onChange={event => void toggleSync(runtime.runtime_key, runtime.installation, event.target.checked)}
+                    disabled={!policy || busy !== null}
+                    onChange={event => {
+                      const sync = event.target.checked
+                      void savePolicy({ runtime_key: runtime.runtime_key, installation: runtime.installation, sync },
+                        t(sync ? 'conversation_ui.imported.sync_started' : 'conversation_ui.imported.sync_stopped'))
+                    }}
                   />
-                  Keep syncing
+                  {t('conversation_ui.imported.keep_syncing')}
                 </label>
                 <label
                   className="flex items-center gap-2 text-xs text-muted-foreground"
-                  title="Off by default: extraction spends model budget, and a background spend nobody asked for is not a small thing."
+                  title={t('conversation_ui.imported.extract_help')}
                 >
                   <input
                     type="checkbox"
                     checked={autoExtractFor(runtime.runtime_key, runtime.installation)}
-                    disabled={busy !== null}
-                    onChange={event => void toggleAutoExtract(runtime.runtime_key, runtime.installation, event.target.checked)}
+                    disabled={!policy || busy !== null}
+                    onChange={event => void savePolicy({
+                      runtime_key: runtime.runtime_key, installation: runtime.installation, auto_extract: event.target.checked,
+                    })}
                   />
-                  Extract automatically
+                  {t('conversation_ui.imported.extract_automatically')}
                 </label>
+              </div>
+              <AmbientSessionPicker
+                locationId={location.id}
+                runtimeKey={runtime.runtime_key}
+                installation={runtime.installation}
+                visibility={visibilityFor(runtime.runtime_key, runtime.installation)}
+                disabled={!policy || busy !== null}
+                onImport={sessionIds => runSync(runtime.runtime_key, runtime.installation, sessionIds)}
+              >
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy !== null || runtime.error !== null}
+                  disabled={!policy || busy !== null || runtime.error !== null}
                   onClick={() => void runSync(runtime.runtime_key, runtime.installation)}
                 >
-                  <Download className="size-4" />Import now
+                  <Download className="size-4" />{t('conversation_ui.imported.import_recent')}
                 </Button>
-              </div>
+              </AmbientSessionPicker>
               {runtime.runtime_key === 'codex_cli' && (
                 <p className="w-full text-xs text-muted-foreground">{t('conversation_ui.imported.codex_import_hint')}</p>
               )}
@@ -314,17 +300,24 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
           <div className="flex items-center justify-between">
             <h3 className="text-sm font-medium">{sessions.length} imported session{sessions.length === 1 ? '' : 's'}</h3>
             {selected.size > 0 && (
-              <Button size="sm" variant="destructive" disabled={busy !== null} onClick={() => void removeSelected()}>
-                <Trash2 className="size-4" />Delete {selected.size}
+              <Button ref={deleteButton} size="sm" variant="destructive" disabled={busy !== null || loading} onClick={() => {
+                confirmedDelete.current = false
+                setPendingDelete([...selected])
+              }}>
+                <Trash2 className="size-4" />{t('conversation_ui.imported.delete_selected', { count: selected.size })}
               </Button>
             )}
           </div>
+          {deleteLimitReached && <p className="text-xs text-muted-foreground" role="status">
+            {t('conversation_ui.imported.delete_limit', { count: IMPORTED_SESSION_DELETE_LIMIT })}
+          </p>}
           <div className="space-y-1">
             {sessions.map(session => (
               <div key={session.id} className="flex flex-wrap items-start gap-3 rounded-md border border-border p-2 text-sm">
                 <input
                   type="checkbox"
                   aria-label={`Select ${session.title ?? session.vendor_session_id}`}
+                  disabled={busy === 'delete' || (deleteLimitReached && !selected.has(session.id))}
                   checked={selected.has(session.id)}
                   onChange={event => {
                     const next = new Set(selected)
@@ -337,24 +330,32 @@ export function AmbientSessionImportPanel({ location }: { location: WorkspaceLoc
                   <div className="truncate font-medium">{session.title ?? session.vendor_session_id}</div>
                   <div className="text-xs text-muted-foreground">
                     {session.runtime_key} · {session.record_count} record{session.record_count === 1 ? '' : 's'}
-                    {session.last_record_at && ` · ${new Date(session.last_record_at).toLocaleDateString()}`}
+                    {session.last_record_at && ` · ${formatDate(session.last_record_at)}`}
                   </div>
                 </div>
-                {session.visibility === 'private' && <Badge variant="outline" className="text-[11px]">Only you</Badge>}
-                {session.load_state === 'partial' && (
-                  <Badge variant="outline" className="text-[11px]" title={isImportedSessionBusy(session) ? undefined : session.last_error ?? undefined}>{isImportedSessionBusy(session) ? t('conversation_ui.imported.session_busy') : 'Partial'}</Badge>
-                )}
-                {isImportedSessionBusy(session) && <div className="w-full"><ImportedSessionReadNotice session={session} /></div>}
-                {session.source_state === 'gone' && (
-                  <Badge variant="outline" className="flex items-center gap-1 text-[11px]">
-                    <AlertTriangle className="size-3" />No longer on host
-                  </Badge>
-                )}
+                <ImportedSessionBadges session={session} compact />
+                <ImportedSessionReadNotice session={session} />
               </div>
             ))}
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={pendingDelete.length > 0}
+        onOpenChange={open => { if (!open) setPendingDelete([]) }}
+        title={t('conversation_ui.imported.delete_title', { count: pendingDelete.length })}
+        description={t('conversation_ui.imported.delete_warning')}
+        confirmLabel={t('conversation_ui.imported.delete_confirm')}
+        onConfirm={() => {
+          confirmedDelete.current = true
+          void removeSelected(pendingDelete)
+        }}
+        onCloseAutoFocus={event => {
+          event.preventDefault()
+          const target = confirmedDelete.current ? panelHeading.current : deleteButton.current ?? panelHeading.current
+          target?.focus()
+        }}
+      />
     </Card>
   )
 }

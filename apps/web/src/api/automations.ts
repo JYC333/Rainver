@@ -26,7 +26,8 @@ export const automationsApi = {
     return get<AutomationOut[]>(`/spaces/${_spaceId}/automations${suffix ? `?${suffix}` : ''}`)
   },
   get:    (id: string)                        => get<AutomationOut>(`/spaces/${_spaceId}/automations/${id}`),
-  create: (data: AutomationCreateBody, key:string = crypto.randomUUID())        => operationAt<AutomationOut>('POST', `/spaces/${_spaceId}/automations`, data, key),
+  create: (data: AutomationCreateBody, key: string = crypto.randomUUID(), options: RequestOptions = {}) =>
+    operationAt<AutomationOut>('POST', `/spaces/${options.spaceId ?? _spaceId}/automations`, data, key, options),
   update: (id: string, data: AutomationUpdateBody, key:string = crypto.randomUUID()) => operationAt<AutomationOut>('PATCH', `/spaces/${_spaceId}/automations/${id}`, data, key),
   requestFire: (id:string, body:import('@rainver/protocol').AutomationFireBody={}, key:string=crypto.randomUUID(), options: RequestOptions = {}) => {
     const spaceId = options.spaceId ?? _spaceId

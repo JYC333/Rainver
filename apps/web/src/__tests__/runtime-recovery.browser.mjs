@@ -838,20 +838,21 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
 }
 
 for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for (const width of [390, 1280]) {
-  test(`saved quota switch setting: ${locale}/${theme}/${width}`, async () => {
+  test(`saved quota settings: ${locale}/${theme}/${width}`, async () => {
     const context = await browser.newContext({ viewport: { width, height: 1000 }, serviceWorkers: 'block' })
     await context.addInitScript(({ locale, theme }) => {
       localStorage.setItem('rainver:locale', locale); localStorage.setItem('rainver:theme', theme)
     }, { locale, theme })
     const page = await context.newPage()
     page.setDefaultTimeout(10000)
-    let enabled = false, saves = 0
+    let enabled = false, saves = 0, autoContinue = false, continuationSaves = 0
+    let dispatchLocked = true
     const selections = [{ id: 'model', category: 'model', type: 'select', value: 'opus' }]
     try {
       await fixtures(page, { writes: 0, logins: 0 })
       await page.route('**/agents/*/conversation-backends*', route => route.fulfill({ json: {
         binding: { runtime_profile_id: 'profile-recovery', runtime_key: 'claude_code' },
-        session_config: selections, allow_quota_model_switch: enabled,
+        session_config: selections, allow_quota_model_switch: enabled, allow_quota_auto_continue: autoContinue,
         options: [{ runtime_profile_id: 'profile-recovery', runtime_key: 'claude_code', name: 'Claude Code', usable: true,
           host_bound: true, host_id: 'desk', host_online: true, host_owner_is_me: true,
           session_config_options: [{ id: 'model', category: 'model', name: 'Model', description: null, type: 'select', current_value: 'opus',
@@ -860,15 +861,22 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       // One keyed core command saves the setting; the catalog read then shows the persisted choice.
       await page.route('**/api/v1/actions/conversation.session_config.save', async route => {
         const body = route.request().postDataJSON()
-        assert.equal(body.runtime_profile_id, 'profile-recovery')
-        enabled = body.allow_quota_model_switch; saves++
+        if (body.allow_quota_auto_continue !== undefined) {
+          assert.deepEqual(Object.keys(body).sort(), ['agent_id', 'allow_quota_auto_continue', 'session_id'])
+          assert.equal(body.session_id, session.id)
+          autoContinue = body.allow_quota_auto_continue
+          continuationSaves++
+        } else {
+          assert.equal(body.runtime_profile_id, 'profile-recovery')
+          enabled = body.allow_quota_model_switch; saves++
+        }
         await route.fulfill({ json: { status: 'succeeded', data: { id: body.session_id, space_id: space, agent_id: body.agent_id, session_id: body.session_id } } })
       })
       // An initialized conversation reports its participants; this Agent's runtime is pinned on the Host it last ran on.
       const pin = { agent_id: agent.id, runtime_profile_id: 'profile-recovery', runtime_key: 'claude_code', runtime_installation: 'managed:0.101.0' }
       await page.route(`**/api/v1/sessions/${session.id}/execution-context`, route => route.fulfill({ json: {
         summary: { session_id: session.id, state: 'initialized', participant_agent_ids: [agent.id], host: null, runtime: pin, runtimes: [pin], primary: null,
-          attachments: [], dispatch_locked: false, queue_paused_at: null, can_send: true, blocked_reason: null },
+          attachments: [], dispatch_locked: dispatchLocked, queue_paused_at: null, can_send: true, blocked_reason: null },
         available_hosts: [], available_runtime_profiles: [], available_primary_locations: [],
       } }))
       const url = `${baseUrl}/spaces/${space}/projects/${project.id}/rooms?room=${room.id}&conversation=${session.id}`
@@ -882,9 +890,22 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
         return dialog
       }
       const quota = dialog => dialog.getByRole('checkbox', { name: locale === 'en' ? /Automatically switch models when quota runs out/ : /模型额度耗尽时自动切换其他模型/ })
+      const continueName = locale === 'en' ? 'Automatically continue after quota resets' : '额度恢复后自动继续'
       const save = dialog => dialog.getByRole('button', { name: locale === 'en' ? 'Save' : '保存', exact: true })
       await page.goto(url)
-      let dialog = await openSettings(), checkbox = quota(dialog)
+      let dialog = await openSettings()
+      const addAgent = dialog.getByRole('button', { name: locale === 'en' ? 'Add Agent from Room' : '从Room添加Agent', exact: true })
+      await addAgent.waitFor()
+      assert.equal(await addAgent.isDisabled(), true)
+      await dialog.getByRole('checkbox', { name: continueName, checked: false }).click()
+      await dialog.getByRole('checkbox', { name: continueName, checked: true }).waitFor()
+      assert.equal(continuationSaves, 1)
+      await capture(page, `saved-quota-during-run-${locale}-${theme}-${width}`)
+      dispatchLocked = false
+      await page.reload()
+      dialog = await openSettings()
+      await dialog.getByRole('checkbox', { name: continueName, checked: true }).waitFor()
+      let checkbox = quota(dialog)
       await checkbox.waitFor()
       assert.equal(await checkbox.isChecked(), false)
       await checkbox.check()
@@ -898,6 +919,7 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.equal(enabled, true)
       await page.reload()
       dialog = await openSettings(); checkbox = quota(dialog)
+      await dialog.getByRole('checkbox', { name: continueName, checked: true }).waitFor()
       await checkbox.waitFor()
       assert.equal(await checkbox.isChecked(), true)
       await checkbox.scrollIntoViewIfNeeded()
@@ -908,6 +930,10 @@ for (const locale of ['en', 'zh-CN']) for (const theme of ['dark', 'light']) for
       assert.equal(await dialog.getByRole('alert').count(), 0)
       assert.equal(enabled, false)
       assert.equal(saves, 2)
+      await dialog.getByRole('checkbox', { name: continueName, checked: true }).click()
+      await dialog.getByRole('checkbox', { name: continueName, checked: false }).waitFor()
+      assert.equal(autoContinue, false)
+      assert.equal(continuationSaves, 2)
     } finally { await context.close() }
   })
 }

@@ -1,6 +1,6 @@
 import type { ProviderVendorOut } from '../api/client'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { toast } from 'sonner'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
@@ -26,7 +26,7 @@ vi.mock('../api/client', () => ({
   authApi: { mySpaces: vi.fn().mockResolvedValue([{ id: 'personal-1', name: 'My Personal', type: 'personal', role: 'owner' }]) },
   acpAgentsApi: { registry: vi.fn().mockResolvedValue({ items: [] }), list: vi.fn().mockResolvedValue({ items: [] }) },
   hostsApi: { list: vi.fn().mockResolvedValue({ items: [] }), listRuntimeDefinitions: vi.fn().mockResolvedValue({ items: [] }) },
-  providersApi: { list: listMock, presets: presetsMock, vendors: vendorsMock, create: createMock, createFromPreset: createFromPresetMock, delete: vi.fn(), test: vi.fn(), patch: vi.fn(), grant: vi.fn(), subscriptionQuotaPolicy: quotaPolicyMock, updateSubscriptionQuotaPolicy: updateQuotaPolicyMock },
+  providersApi: { list: listMock, presets: presetsMock, vendors: vendorsMock, create: createMock, createFromPreset: createFromPresetMock, delete: vi.fn(), test: vi.fn(), patch: vi.fn(), grant: vi.fn(), models: vi.fn().mockResolvedValue({ models: [], source: 'configured' }), subscriptionQuotaPolicy: quotaPolicyMock, updateSubscriptionQuotaPolicy: updateQuotaPolicyMock },
 }))
 
 vi.mock('../contexts/SpaceContext', () => ({
@@ -141,6 +141,27 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(await screen.findByText(EMPTY)).toBeInTheDocument()
   })
 
+  it('ignores a Provider save from the previous Space even when the new Space lists the same ID', async () => {
+    listMock.mockResolvedValueOnce([provider])
+    let finishSave!: (value: typeof provider) => void
+    vi.mocked(providersApi.patch).mockImplementationOnce(() => new Promise(resolve => {
+      finishSave = resolve as typeof finishSave
+    }))
+    const page = render(<ModelProvidersPage />)
+    await screen.findByRole('heading', { name: 'My OpenAI' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(finishSave).toBeDefined())
+
+    listMock.mockResolvedValueOnce([{ ...provider, name: 'Team OpenAI', space_id: 'team-2' }])
+    activeSpace.id = 'team-2'
+    page.rerender(<ModelProvidersPage />)
+    await screen.findByRole('heading', { name: 'Team OpenAI' })
+    await act(async () => finishSave({ ...provider, name: 'Late Home save' }))
+    expect(screen.getByRole('heading', { name: 'Team OpenAI' })).toBeVisible()
+    expect(screen.queryByText('Late Home save')).not.toBeInTheDocument()
+  })
+
   it('saves an explicit OpenCode default for future Agent Profiles', async () => {
     listMock.mockResolvedValue([provider])
     setRuntimeDefaultMock.mockResolvedValue({
@@ -243,20 +264,53 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(alert).toHaveTextContent('runtime default unavailable')
     expect(screen.getByRole('button', { name: 'Save default for future Agents' })).toBeDisabled()
 
-    getRuntimeDefaultMock.mockResolvedValue({
-      space_id: 'personal-1',
-      runtime_key: 'opencode',
-      backend_mode: 'model_provider',
-      model_provider_id: provider.id,
-      model_name: provider.default_model,
-      state: 'ready',
-      state_reason: null,
-    })
+    let finishRead!: (value: unknown) => void
+    getRuntimeDefaultMock.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    const save = screen.getByRole('button', { name: 'Save default for future Agents' })
+    expect(save).toBeDisabled()
+    fireEvent.click(save)
+    expect(setRuntimeDefaultMock).not.toHaveBeenCalled()
 
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(screen.getByRole('button', { name: 'OpenCode backend mode' })).toBeDisabled()
+
+    const saved = {
+      space_id: 'personal-1', runtime_key: 'opencode', backend_mode: 'model_provider',
+      model_provider_id: provider.id, model_name: 'fixture-saved-model', state: 'ready', state_reason: null,
+    }
+    await act(async () => { finishRead(saved) })
     expect(screen.getByRole('button', { name: 'OpenCode backend mode' })).toHaveTextContent(provider.name)
-    expect(screen.getByRole('button', { name: 'Save default for future Agents' })).toBeEnabled()
+    expect(screen.getByLabelText('OpenCode default model')).toHaveValue(saved.model_name)
+    expect(save).toBeEnabled()
+    setRuntimeDefaultMock.mockResolvedValueOnce(saved)
+    fireEvent.click(save)
+    await waitFor(() => expect(setRuntimeDefaultMock).toHaveBeenCalledWith({
+      runtime_key: 'opencode', backend_mode: 'model_provider', model_provider_id: provider.id, model_name: saved.model_name,
+    }))
+  })
+
+  it.each(['success', 'failure'])('ignores a late retry %s after leaving and returning to the Space', async outcome => {
+    listMock.mockResolvedValue([provider])
+    let finishRetry!: () => void
+    getRuntimeDefaultMock.mockRejectedValueOnce(new Error('unavailable'))
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finishRetry = () => outcome === 'failure' ? reject(new Error('stale error')) : resolve({
+          backend_mode: 'model_provider', model_provider_id: provider.id, model_name: 'stale-model',
+        })
+      }))
+    const view = render(<ModelProvidersPage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+    activeSpace.id = 'team-2'
+    view.rerender(<ModelProvidersPage />)
+    await screen.findByText(/Only Space owners.admins can change it/)
+    activeSpace.id = 'personal-1'
+    view.rerender(<ModelProvidersPage />)
+    const save = await screen.findByRole('button', { name: 'Save default for future Agents' })
+    await act(async () => { finishRetry() })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'OpenCode backend mode' })).toHaveTextContent(/native account/)
+    expect(save).toBeEnabled()
+    expect(setRuntimeDefaultMock).not.toHaveBeenCalled()
   })
 
   it('uses the MiniMax preset without requiring model overrides', async () => {
@@ -271,12 +325,14 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(screen.getAllByDisplayValue('MiniMax').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByDisplayValue('https://api.minimaxi.com/anthropic')).toHaveLength(2)
     expect(screen.getByDisplayValue('https://api.minimaxi.com/v1')).toBeInTheDocument()
-    expect(screen.getByText(/MiniMax models are loaded when selecting a model/)).toBeVisible()
+    expect(screen.getByText('Add the provider to load its model choices.')).toBeVisible()
     fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'minimax-fixture-key' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add provider' }))
     await waitFor(() => expect(createFromPresetMock).toHaveBeenCalledWith(expect.objectContaining({
-      preset_id: 'minimax', default_model: undefined, available_models: undefined,
+      preset_id: 'minimax', api_key: 'minimax-fixture-key',
     })))
+    expect(createFromPresetMock.mock.lastCall?.[0]).not.toHaveProperty('default_model')
+    expect(createFromPresetMock.mock.lastCall?.[0]).not.toHaveProperty('available_models')
   })
 
   it('opens embedding provider setup with the Cohere preset', async () => {
@@ -290,7 +346,8 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(screen.getByDisplayValue('1536')).toBeInTheDocument()
     expect(screen.getAllByDisplayValue('Cohere Embeddings').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByDisplayValue('https://api.cohere.com')).toBeInTheDocument()
-    expect(screen.getAllByDisplayValue('embed-v4.0').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Add the provider to load its model choices.')).toBeVisible()
+    expect(screen.queryByDisplayValue('embed-v4.0')).toBeNull()
     expect(screen.queryByText(/api protocol/i)).toBeNull()
     expect(screen.queryByText(/claude-compatible url/i)).toBeNull()
     expect(screen.queryByText(/openai-compatible url/i)).toBeNull()
@@ -307,14 +364,15 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     expect(screen.getAllByRole('combobox')[0]).toHaveValue('cohere_rerank')
     expect(screen.getAllByDisplayValue('Cohere Rerank').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByDisplayValue('https://api.cohere.com')).toBeInTheDocument()
-    expect(screen.getAllByDisplayValue('rerank-v4.0-pro').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Add the provider to load its model choices.')).toBeVisible()
+    expect(screen.queryByDisplayValue('rerank-v4.0-pro')).toBeNull()
     expect(screen.queryByText(/api protocol/i)).toBeNull()
     expect(screen.queryByText(/embedding dimensions/i)).toBeNull()
     expect(screen.queryByText(/claude-compatible url/i)).toBeNull()
     expect(screen.queryByText(/openai-compatible url/i)).toBeNull()
   })
 
-  it('creates an embedding provider and configures dimensions plus task policy', async () => {
+  it('creates an embedding provider with dimensions and opens its model settings', async () => {
     listMock.mockResolvedValue([])
     createFromPresetMock.mockResolvedValue({ provider: {
       ...provider,
@@ -336,13 +394,14 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
       preset_id: 'cohere_embedding',
       name: 'Cohere Embeddings',
       api_key: 'co-key',
-      default_model: 'embed-v4.0',
-      available_models: ['embed-v4.0'],
       embedding_dimensions: 1536,
       network_profile_id: null,
     }))
+    expect(createFromPresetMock.mock.calls[0]![0]).not.toHaveProperty('default_model')
+    expect(createFromPresetMock.mock.calls[0]![0]).not.toHaveProperty('available_models')
     expect(createMock).not.toHaveBeenCalled()
-    expect(await screen.findByText('Cohere Embeddings')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('Cohere Embeddings')).toBeInTheDocument()
+    await waitFor(() => expect(providersApi.models).toHaveBeenCalledWith('co-embed', true))
     expect(listMock).toHaveBeenCalledTimes(1)
   })
 
@@ -386,6 +445,29 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     })))
   })
 
+  it('keeps custom chat available and retries only the preset catalog', async () => {
+    listMock.mockResolvedValue([provider])
+    presetsMock.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(providerPresets.filter(preset => preset.mode === 'embedding'))
+    render(<ModelProvidersPage />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Provider presets could not be loaded: offline')
+    expect(screen.getByRole('button', { name: /add embedding provider/i })).toBeDisabled()
+    expect(screen.getByRole('button', { name: /add rerank provider/i })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: /add chat provider/i }))
+    fireEvent.change(screen.getByPlaceholderText('My OpenAI'), { target: { value: 'Custom draft' } })
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry presets' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(screen.getByDisplayValue('Custom draft')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /add embedding provider/i })).toBeEnabled())
+    expect(screen.getByRole('button', { name: /add rerank provider/i })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: /add embedding provider/i }))
+    expect(screen.getAllByRole('combobox')[0]).toHaveValue('cohere_embedding')
+    expect(listMock).toHaveBeenCalledTimes(1)
+    expect(vendorsMock).toHaveBeenCalledTimes(1)
+  })
+
   it('refuses to configure a provider when the vendor registry did not load', async () => {
     // Without the registry the form cannot say which vendors exist or which
     // need a key, so an empty picker would silently drop the key requirement.
@@ -424,8 +506,8 @@ describe('ModelProvidersPage — open add form takes over the view', () => {
     render(<ModelProvidersPage />)
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
-    // The default-model field comes before the available-models field.
-    fireEvent.change(screen.getAllByDisplayValue('gpt-4o')[0]!, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Default chat model' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Default' }))
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(providersApi.patch).toHaveBeenCalledWith('p1', expect.objectContaining({ default_model: null })))

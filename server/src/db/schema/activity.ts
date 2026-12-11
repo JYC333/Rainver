@@ -1,4 +1,4 @@
-import { pgTable, index, uniqueIndex, check, foreignKey, varchar, text, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { integer, pgTable, index, uniqueIndex, check, foreignKey, varchar, text, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { agents } from "./agents.js";
 import { users } from "./auth.js";
@@ -39,6 +39,13 @@ export const activityRecords = pgTable("activity_records", {
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
 	projectId: varchar("project_id", { length: 36 }),
 	aggregateKey: varchar("aggregate_key", { length: 128 }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `activity_records_access_revision` trigger (migration 0044; 0043 adds a move into or out of `archived`/`failed`) on any change of its Space, owner, visibility, access level, Project, Folder, type, producing Run, discard, content or withdrawn status, by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_activity_records_activity_type").using("btree", table.activityType.asc().nullsLast()),
 	index("ix_activity_records_agent_id").using("btree", table.agentId.asc().nullsLast()),

@@ -273,16 +273,20 @@ export class ProjectSourceBindingRepository {
       consecutive_failures: string;
     }>(
       `WITH last_success AS (
-         SELECT DISTINCT ON (space_id, connection_id) space_id, connection_id, completed_at
+         SELECT DISTINCT ON (space_id, connection_id, metadata_json->>'source_channel_id')
+                space_id, connection_id, metadata_json->>'source_channel_id' AS source_channel_id, completed_at
            FROM extraction_jobs
-          WHERE space_id = $1 AND connection_id IS NOT NULL AND status = 'succeeded'
-          ORDER BY space_id, connection_id, completed_at DESC NULLS LAST, created_at DESC
+          WHERE space_id = $1 AND connection_id IS NOT NULL
+            AND metadata_json->>'source_channel_id' IS NOT NULL AND status = 'succeeded'
+          ORDER BY space_id, connection_id, metadata_json->>'source_channel_id', completed_at DESC NULLS LAST, created_at DESC
        ),
        last_failure AS (
-         SELECT DISTINCT ON (space_id, connection_id) space_id, connection_id, completed_at, error_message
+         SELECT DISTINCT ON (space_id, connection_id, metadata_json->>'source_channel_id')
+                space_id, connection_id, metadata_json->>'source_channel_id' AS source_channel_id, completed_at, error_message
            FROM extraction_jobs
-          WHERE space_id = $1 AND connection_id IS NOT NULL AND status = 'failed'
-          ORDER BY space_id, connection_id, completed_at DESC NULLS LAST, created_at DESC
+          WHERE space_id = $1 AND connection_id IS NOT NULL
+            AND metadata_json->>'source_channel_id' IS NOT NULL AND status = 'failed'
+          ORDER BY space_id, connection_id, metadata_json->>'source_channel_id', completed_at DESC NULLS LAST, created_at DESC
        )
        SELECT psb.id AS binding_id,
               psb.project_id,
@@ -322,9 +326,11 @@ export class ProjectSourceBindingRepository {
          LEFT JOIN last_success ls
            ON ls.space_id = psb.space_id
           AND ls.connection_id = sc.id
+          AND ls.source_channel_id = psb.source_channel_id
          LEFT JOIN last_failure lf
            ON lf.space_id = psb.space_id
           AND lf.connection_id = sc.id
+          AND lf.source_channel_id = psb.source_channel_id
         WHERE psb.space_id = $1
           AND psb.project_id = $2
           AND psb.status <> 'archived'

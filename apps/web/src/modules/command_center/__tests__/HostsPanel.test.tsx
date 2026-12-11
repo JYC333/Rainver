@@ -180,14 +180,17 @@ describe('HostsPanel', () => {
     expect(command.textContent).toContain('--code abc-123')
   })
 
-  it('revokes a host and refreshes the list', async () => {
+  it('keeps a host revoked when the list refresh fails', async () => {
     vi.mocked(hostsApi.revoke).mockResolvedValue(null)
     renderPanel('?host=host-1')
     await screen.findByTestId('host-agent-host-1-claude_code')
     const callsBeforeRevoke = vi.mocked(hostsApi.list).mock.calls.length
+    vi.mocked(hostsApi.list).mockRejectedValueOnce(new Error('Refresh unavailable'))
     await userEvent.click(await screen.findByRole('button', { name: 'Revoke' }))
     await waitFor(() => expect(hostsApi.revoke).toHaveBeenCalledWith('host-1'))
     await waitFor(() => expect(vi.mocked(hostsApi.list).mock.calls.length).toBeGreaterThan(callsBeforeRevoke))
+    expect(await screen.findByText(/This Host was revoked/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument()
   })
 
   it('skips a slow poll but refreshes after an action and ignores the old result', async () => {

@@ -5,6 +5,7 @@ import type {
   Project,
   ProjectBoard,
   ProjectBriefVersion,
+  ProjectBriefVersionWriteRequest,
   ProjectConversationsResponse,
   ProjectCorpusBackfillResult,
   ProjectCorpusItem,
@@ -38,6 +39,8 @@ import { _spaceId, accountFetch, accountHeaders, ApiRequestError, BASE, get, pag
 import type {
   OperationInput,
   ProjectAgent,
+  ProjectAgentConversationDefault,
+  ProjectAgentConversationDefaultResponse,
   ProjectAgentCandidatesResponse,
   ProjectAgentListResponse,
   ProjectMember,
@@ -67,6 +70,7 @@ export const projectsApi = {
   members: (id: string) => get<ProjectMember[]>(`/projects/${encodeURIComponent(id)}/members`),
   addMember: async (id: string, body: ProjectMemberInput,key:string=crypto.randomUUID()) => {
     const receipt=await projectManagementCall('project.member.add',{...body,project_id:id},key);
+    if (receipt.pending_mailbox_approval) return {pending_mailbox_approval: true as const};
     const members=await get<ProjectMember[]>(`/projects/${encodeURIComponent(id)}/members`,{spaceId:receipt.space_id});
     const row=members.find(member=>member.id===receipt.id);if(!row)throw new Error('Project member no longer available');return row;
   },
@@ -109,11 +113,13 @@ export const projectsApi = {
   getOverview: (id: string) => get<ProjectOverview>(`/projects/${id}/overview`),
   hostExecutionTargets: (id: string) =>
     get<HostExecutionTargetsResponse>(`/projects/${encodeURIComponent(id)}/host-execution-targets`),
+  getMovingCards: (id: string) => get<{ cards: Pick<ProjectBoard['cards'][number], 'id' | 'title' | 'responsible' | 'active_run_count'>[] }>(`/projects/${id}/board?view=pulse`),
   getBoard: (id: string, options: RequestOptions = {}) => get<ProjectBoard>(`/projects/${id}/board`, options),
-  configureBoard: async (id: string, body: Omit<OperationInput<'board.configure'>,'project_id'>, key: string) => {
-    const result=await callOperation('board.configure',{...body,project_id:id},key);
-    if(!('status' in result)||result.status!=='succeeded')throw new Error('Board command did not complete');
-    return get<ProjectBoard>(`/projects/${id}/board`);
+  configureBoardCommand: (id: string, body: Omit<OperationInput<'board.configure'>,'project_id'>, key: string) =>
+    commandReceipt('board.configure', { ...body, project_id: id }, key),
+  configureBoard: async (id: string, body: Omit<OperationInput<'board.configure'>,'project_id'>, key: string): Promise<ProjectBoard> => {
+    await projectsApi.configureBoardCommand(id, body, key)
+    return projectsApi.getBoard(id)
   },
   mainlineRoom: (id: string, options: RequestOptions = {}) => get<ProjectMainlineRoomResponse>(`/projects/${id}/mainline-room`, options),
   /**
@@ -133,6 +139,10 @@ export const projectsApi = {
   /** One Agent on the Project's list for the viewer; a 404 means it is not on it (or not readable by them). */
   agent: (id: string, agentId: string, options: RequestOptions = {}) =>
     get<ProjectAgent>(`/projects/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}`, options),
+  agentDefaultModel: (id: string, agentId: string, options: RequestOptions = {}) =>
+    get<ProjectAgentConversationDefaultResponse>(`/projects/${encodeURIComponent(id)}/agents/${encodeURIComponent(agentId)}/default-model`, options),
+  saveAgentDefaultModel: (id: string, agentId: string, value: ProjectAgentConversationDefault | null) =>
+    commandReceipt('project.agent.default_model.save', { project_id: id, agent_id: agentId, conversation_default: value }, crypto.randomUUID()),
   /** Agents from the viewer's library they may add to this Project. */
   agentCandidates: (id: string, params: { q?: string; limit?: number; offset?: number } = {}, options: RequestOptions = {}) =>
     get<ProjectAgentCandidatesResponse>(`/projects/${encodeURIComponent(id)}/agent-candidates?${pageQuery(params)}`, options),
@@ -142,18 +152,24 @@ export const projectsApi = {
   // Leaves every Room roster as it is.
   removeAgent: (id: string, agentId: string, key: string = crypto.randomUUID()) =>
     commandReceipt('project.agent.remove', { project_id: id, agent_id: agentId }, key),
-  conversations: (id: string, params: { limit?: number; offset?: number } = {}) =>
+  conversations: (id: string, params: { limit?: number; offset?: number; enrol?: boolean } = {}, options?: RequestOptions) =>
     get<ProjectConversationsResponse>(`/projects/${id}/conversations?` + new URLSearchParams(
       Object.fromEntries(Object.entries(params).map(([key, value]) => [key, String(value)])),
-    )),
-  updates: (id: string, params: { cursor?: string; limit?: number } = {}) =>
-    get<ProjectWorkUpdatesResponse>(`/projects/${id}/updates?` + new URLSearchParams(
-      Object.fromEntries(Object.entries(params).map(([key, value]) => [key, String(value)])),
-    )),
+    ), options),
+  updates: (id: string, params: { cursor?: string; limit?: number } = {}, options?: RequestOptions) =>
+    get<ProjectWorkUpdatesResponse>(`/projects/${id}/updates?${pageQuery(params)}`, options),
   postUpdate: (id:string,body:{summary:string},key:string=crypto.randomUUID()) => projectManagementCall('project.update.report',{project_id:id,...body},key),
-  operations: async (id: string) => {
+  operations: async (id: string, kind?: ProjectOperation['kind']) => {
     const all:ProjectOperation[]=[];let after:string|undefined;
-    for(;;){const page=await get<ProjectOperation[]>(`/projects/${id}/operations?limit=100${after?`&after_id=${encodeURIComponent(after)}`:''}`);all.push(...page);if(page.length<100)break;after=page[page.length-1]!.id;}
+    for (;;) {
+      const params = new URLSearchParams({ limit: '100' })
+      if (kind) params.set('kind', kind)
+      if (after) params.set('after_id', after)
+      const page = await get<ProjectOperation[]>(`/projects/${id}/operations?${params}`)
+      all.push(...page)
+      if (page.length < 100) break
+      after = page[page.length - 1]!.id
+    }
     return all.map(operation => ({ operation, updatedAt: Date.parse(operation.updated_at) }))
       .sort((left, right) => right.updatedAt - left.updatedAt)
       .map(({ operation }) => operation);
@@ -244,10 +260,7 @@ export const projectsApi = {
   },
   getActiveBriefVersion: (id: string) => get<ProjectBriefVersion | null>(`/projects/${id}/brief-versions/active`),
   listBriefVersions: (id: string) => get<ProjectBriefVersion[]>(`/projects/${id}/brief-versions`),
-  createBriefVersion: async (id: string, data: Partial<Pick<ProjectBriefVersion,
-    'goal' | 'scope_included' | 'scope_excluded' | 'success_definition' | 'constraints' | 'assumptions' |
-    'confirmed_decisions' | 'workspace_identity' | 'workspace_boundary' | 'source_refs'
-  >>,key:string=crypto.randomUUID()) => currentProjectVersion<ProjectBriefVersion>('brief',(await projectManagementCall('project.brief.create',{...data,project_id:id},key))),
+  createBriefVersion: async (id: string, data: ProjectBriefVersionWriteRequest,key:string=crypto.randomUUID()) => currentProjectVersion<ProjectBriefVersion>('brief',(await projectManagementCall('project.brief.create',{...data,project_id:id},key))),
   submitBriefForReview: async (id:string,versionId:string,key:string=crypto.randomUUID()) => currentProjectVersion<ProjectBriefVersion>('brief',(await projectManagementCall('project.brief.submit_review',{project_id:id,version_id:versionId},key))),
   publishBrief: async (id:string,versionId:string,key:string=crypto.randomUUID()) => currentProjectVersion<ProjectBriefVersion>('brief',(await projectManagementCall('project.brief.publish',{project_id:id,version_id:versionId},key))),
   getActiveInstructionVersion: (id: string) => get<ProjectInstructionVersion | null>(`/projects/${id}/instruction-versions/active`),

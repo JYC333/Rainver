@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import type {PoolClient} from 'pg';
-import type {AskSpaceDomain,RetrievalBriefResponse,RetrievalObjectType} from '@rainver/protocol';
+import {PROJECT_SUMMARY_BRIEF_JOB,type AskSpaceDomain,type RetrievalBriefResponse,type RetrievalObjectType} from '@rainver/protocol';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
@@ -10,6 +10,8 @@ import {buildModuleServer} from './support/moduleServer.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {artifactsModule} from '../src/modules/artifacts/index.js';
 import {projectsModule} from '../src/modules/projects/index.js';
+import {jobsModule} from '../src/modules/jobs/index.js';
+import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {loadConfig} from '../src/config.js';
@@ -23,6 +25,11 @@ import {ContentAccessService} from '../src/modules/contentAccess/service.js';
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
 import {assertArtifactReadable} from '../src/modules/reader/repository.js';
 import {AskSpaceService} from '../src/modules/askSpace/service.js';
+import {releaseAskResult} from '../src/modules/askSpace/requestResult.js';
+import {projectRetrievalRegistry} from '../src/modules/projects/retrievalAdapter.js';
+import {PgProjectRepository} from '../src/modules/projects/repository.js';
+import {RetrievalSearchService} from '../src/modules/retrieval/searchService.js';
+import {objectSourceConnections} from '../src/modules/retrieval/objectSourceConnections.js';
 import {insertArtifactRow} from '../src/modules/artifacts/reviewArtifactWriter.js';
 import {PgKnowledgeRepository} from '../src/modules/knowledge/repository.js';
 import {InquiryIterationService} from '../src/modules/inquiry/iterationService.js';
@@ -31,7 +38,9 @@ import {ProposalApplierRegistry} from '../src/modules/proposals/applierRegistry.
 import {registerKnowledgeProposalAppliers} from '../src/modules/knowledge/proposalApplier.js';
 import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import {withheldReleaseRefs,type ReleaseGroup} from '../src/modules/retrieval/releaseClosure.js';
+import {pinReportReleaseBatch} from '../src/modules/retrieval/reportReleaseBatch.js';
 import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
+import {seedCapturedReaderNote} from './support/capturedReaderNote.js';
 
 const db=useTestDatabase(import.meta.filename,{max:8});
 let space:string,owner:string,viewer:string,project:string,thread:string,item:string,app:ReturnType<typeof buildModuleServer>;
@@ -51,7 +60,7 @@ beforeEach(async()=>{
  await new RetrievalProjectionService(db.pool,inquiryRetrievalRegistry).reindexAll(space);
  await insertKnowledgeItem(db.pool,{id:item,spaceId:space,title:'Lattice note',content:'Viewer lattice body',ownerUserId:viewer,createdByUserId:viewer,projectId:project});
  await new RetrievalProjectionService(db.pool,knowledgeRetrievalRegistry).reindexAll(space);
- app=buildModuleServer(config(),[artifactsModule,projectsModule,systemActionsModule]);as(viewer);
+ app=buildModuleServer(config(),[artifactsModule,projectsModule,jobsModule,systemActionsModule]);as(viewer);
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
 
@@ -82,10 +91,18 @@ async function interleave<T>(write:(holder:PoolClient)=>Promise<unknown>,racing:
  }finally{await h.release();}
 }
 const expectWithheld=(settled:PromiseSettledResult<unknown>)=>{expect(settled.status).toBe('rejected');expect((settled as PromiseRejectedResult).reason).toBeInstanceOf(RetrievalArtifactWithheld);};
-async function publishSummary(){
+async function publishSummary(summary='PRIVATE public summary',draftVersion=1){
  as(owner);
- expect((await call('project.public_summary.save',{project_id:project,summary_text:'PRIVATE public summary',topics:['lattice'],highlights:['drift']})).statusCode).toBe(200);
- const r=await call('project.public_summary.publish',{project_id:project,draft_version:1});expect(r.statusCode,r.body).toBe(200);
+ expect((await call('project.public_summary.save',{project_id:project,summary_text:summary,expected_draft_version:draftVersion-1,topics:['lattice'],highlights:['drift']})).statusCode).toBe(200);
+ const r=await call('project.public_summary.publish',{project_id:project,draft_version:draftVersion});expect(r.statusCode,r.body).toBe(200);
+}
+async function projectBriefInput(user=owner){
+ const input=briefInput(user,'project_public_summary',project);
+ const response=await new RetrievalSearchService(db.pool,projectRetrievalRegistry).buildBrief({
+  spaceId:space,viewerUserId:user,query:input.query,mode:input.mode,maxResults:input.maxResults,
+ });
+ expect(response.items).toHaveLength(1);
+ return {...input,response};
 }
 
 describe('Inquiry-derived Artifacts need the Thread content in full',()=>{
@@ -195,10 +212,141 @@ describe('the shared release closure takes every real domain writer\'s lock orde
 });
 
 describe('Project-summary-derived Artifacts lock the publication, its Project and its Source lineage',()=>{
+ it.each(['Brief settlement','sealed report plan'] as const)('refuses an incomplete closure if a cited Project becomes active after rediscovery (%s)',async path=>{
+  const identity={spaceId:space,userId:owner};
+  const repo=new PgProjectRepository(db.pool);
+  const cited=String((await repo.create(identity,{name:'Cited summary Project'})).id);
+  await repo.upsertPublicSummary(identity,cited,{summary_text:'Cited summary'});
+  await repo.publishPublicSummary(identity,cited,1);
+  await repo.upsertPublicSummary(identity,project,{summary_text:'Lattice current summary',topics:['lattice'],
+   source_refs:[{source_type:'project_public_summary',source_id:cited}]});
+  await repo.publishPublicSummary(identity,project,1);
+  const input=await projectBriefInput();
+  const refs=[{object_type:'project_public_summary' as const,object_id:project}];
+  const groups=[{registry:projectRetrievalRegistry,refs}];
+  await repo.archive(identity,cited);
+
+  let reads=0;
+  const rejected=await withQueryableTransaction(db.pool,async tx=>{
+   const query=tx.query.bind(tx);
+   const observed=vi.spyOn(tx,'query').mockImplementation(async (sql,params)=>{
+    const result=await query(sql,params);
+    if(sql.includes("p.status='active' AND p.deleted_at IS NULL AS active")&&++reads===2){
+     // The unlocked discovery and the locked rediscovery both saw archived.
+     // Commit the reactivation on a second connection before the adapter reads.
+     expect(result.rows).toEqual([expect.objectContaining({project_id:cited,active:false})]);
+     await repo.update(identity,cited,{status:'active'});
+    }
+    return result;
+   });
+   try{
+    if(path==='Brief settlement')return await persistRetrievalBriefArtifact(tx,input);
+    const threadRefs=[{object_type:'inquiry_thread' as const,object_id:thread}];
+    await pinReportReleaseBatch(tx,identity,[refs,threadRefs],true);
+    await expect(withheldReleaseRefs(tx,identity,[{registry:inquiryRetrievalRegistry,refs:threadRefs}],null)).resolves.toBe(0);
+    return await withheldReleaseRefs(tx,identity,groups,null);
+   }finally{observed.mockRestore();}
+  }).then(value=>({status:'fulfilled',value} as const),reason=>({status:'rejected',reason} as const));
+
+  expect(reads).toBeGreaterThanOrEqual(2);
+  if(path==='Brief settlement')expectWithheld(rejected);
+  else expect(rejected).toEqual({status:'fulfilled',value:1});
+  expect(await count('retrieval_brief')).toBe(0);
+  // A new transaction discovers and pins the now-active dependency.
+  if(path==='Brief settlement')await expect(persistRetrievalBriefArtifact(db.pool,input)).resolves.toEqual(expect.any(String));
+  else await withQueryableTransaction(db.pool,async tx=>{
+   await pinReportReleaseBatch(tx,identity,[refs],true);
+   await expect(withheldReleaseRefs(tx,identity,groups,null)).resolves.toBe(0);
+  });
+ });
+
+ it.each(['revoke','archive'] as const)('waits on a transitively cited publication (%s) before settling the dependent Brief',async change=>{
+  const identity={spaceId:space,userId:owner};
+  const repo=new PgProjectRepository(db.pool);
+  const leaf=randomUUID(),middle=randomUUID();
+  for(const [id,title] of [[leaf,'Leaf report'],[middle,'Intermediate report']] as const){
+   await db.pool.query("INSERT INTO projects(id,space_id,owner_user_id,name,status,created_at,updated_at) VALUES($1,$2,$3,$4,'active',now(),now())",
+    [id,space,owner,title]);
+   const refs=id===leaf?[]:[{source_type:'project_public_summary',source_id:leaf}];
+   await repo.upsertPublicSummary(identity,id,{summary_text:title,source_refs:refs});
+   await repo.publishPublicSummary(identity,id,1);
+  }
+  await repo.upsertPublicSummary(identity,project,{summary_text:'Lattice current summary',topics:['lattice'],
+   source_refs:[{source_type:'project_public_summary',source_id:middle}]});
+  await repo.publishPublicSummary(identity,project,1);
+  const input=await projectBriefInput();
+  expect(input.response.items[0]?.object_id).toBe(project);
+  const old=await persistRetrievalBriefArtifact(db.pool,input);
+  as(owner);
+  expect((await detail(old)).json().metadata_json).not.toBeNull();
+  expectWithheld(await interleave(async h=>{
+   const writer=new PgProjectRepository(h);
+   if(change==='revoke')await writer.revokePublicSummary(identity,leaf);
+   else await writer.archive(identity,leaf);
+  },()=>persistRetrievalBriefArtifact(db.pool,input)));
+  expect(await count('retrieval_brief')).toBe(1);
+  expect((await detail(old)).json()).toMatchObject({content:null,metadata_json:null});
+ });
+
+ it.each(['artifact','source_item'] as const)('holds the captured Note %s until its current access is known before settling a Brief',async resource=>{
+  const {seedRelevantCorpusItem}=await import('./support/researchSeeds.js');
+  const {sourceItemId}=await seedRelevantCorpusItem(db.pool,{space,project,owner});
+  const reader=await insertArtifactRow(db.pool,{spaceId:space,ownerUserId:owner,artifactType:'source_article',
+   title:'Reader article',content:'Captured lattice excerpt',metadata:{},canonicalFormat:'text',visibility:'space_shared'});
+  const note=await new PgKnowledgeRepository(db.pool).createNote({spaceId:space,userId:owner},{title:'Captured lattice excerpt',primary_project_id:project}) as {id:string};
+  await db.pool.query(`INSERT INTO provenance_links(id,space_id,target_type,target_id,source_type,source_id,evidence_json,created_at)
+   VALUES ($1,$2,'note',$3,'source_item',$4,$5::jsonb,now())`,[randomUUID(),space,note.id,sourceItemId,JSON.stringify({reader_artifact_id:reader})]);
+  await publishSummary();
+  await db.pool.query('UPDATE project_public_summary_publications SET source_refs_json=$3::jsonb WHERE space_id=$1 AND project_id=$2',
+   [space,project,JSON.stringify([{source_type:'note',source_id:note.id}])]);
+  const input=await projectBriefInput(viewer);
+  const old=await persistRetrievalBriefArtifact(db.pool,input);
+  as(viewer);
+  expect((await detail(old)).json().metadata_json).not.toBeNull();
+  const id=resource==='artifact'?reader:sourceItemId;
+  const table=resource==='artifact'?'artifacts':'source_items';
+  const fence=await hold(h=>h.query(`SELECT id FROM ${table} WHERE space_id=$1 AND id=$2 FOR UPDATE`,[space,id]));
+  let done=false;
+  const result=Promise.allSettled([persistRetrievalBriefArtifact(db.pool,input).finally(()=>{done=true;})]);
+  try{
+   await waitForBlockedBy(db.pool,fence.pid,{settled:()=>done});
+   await new ContentAccessService(fence.client).updatePolicy({spaceId:space,userId:owner},resource,id,
+    {visibility:'space_shared',access_level:'summary',project_id:null,grants:[]});
+   await fence.commit();
+   expectWithheld((await result)[0]!);
+  }finally{await fence.release();await result;}
+  expect(await count('retrieval_brief')).toBe(1);
+  expect((await detail(old)).json()).toMatchObject({content:null,metadata_json:null});
+ });
+
+ it.each(['brief','report'] as const)('pins the original Reader snapshot reached through a captured Note in a %s',async path=>{
+  const {note,snapshotId}=await seedCapturedReaderNote(db.pool,{space,owner,project});
+  await new RetrievalProjectionService(db.pool,knowledgeRetrievalRegistry).reindex(space,'note',note);
+  const identity={spaceId:space,userId:owner};
+  const refs=[ref('note',note)],groups=[{registry:knowledgeRetrievalRegistry,refs}];
+  const explicitReader=path==='report'?await seedCapturedReaderNote(db.pool,{space,owner,project}):null;
+  const release=()=>path==='brief'
+   ? persistRetrievalBriefArtifact(db.pool,briefInput(owner,'note',note))
+   : withQueryableTransaction(db.pool,async tx=>{
+    await pinReportReleaseBatch(tx,identity,[refs,{artifact_id:explicitReader!.artifactId}],true);
+    return withheldReleaseRefs(tx,identity,groups,null);
+   });
+  const result=await interleave<string|number>(
+   tx=>tx.query('SELECT id FROM source_snapshots WHERE space_id=$1 AND id=$2 FOR UPDATE',[space,snapshotId]),release,
+  );
+  expect(result).toEqual({status:'fulfilled',value:path==='brief'?expect.any(String):0});
+  if(explicitReader){
+   expect(await interleave<string|number>(
+    tx=>tx.query('SELECT id FROM source_snapshots WHERE space_id=$1 AND id=$2 FOR UPDATE',[space,explicitReader.snapshotId]),release,
+   )).toEqual({status:'fulfilled',value:0});
+  }
+ });
+
  it('settles nothing when the publication is revoked while the Brief settles, and withholds an old Brief after revoke',async()=>{
   await publishSummary();
-  const old=await persistRetrievalBriefArtifact(db.pool,briefInput(owner,'project_public_summary',project));
-  expectWithheld(await interleave(async h=>{await h.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR UPDATE',[project,space]);await h.query('DELETE FROM project_public_summary_publications WHERE space_id=$1 AND project_id=$2',[space,project]);},()=>persistRetrievalBriefArtifact(db.pool,briefInput(owner,'project_public_summary',project))));
+  const input=await projectBriefInput();
+  const old=await persistRetrievalBriefArtifact(db.pool,input);
+  expectWithheld(await interleave(async h=>{await h.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR UPDATE',[project,space]);await h.query('DELETE FROM project_public_summary_publications WHERE space_id=$1 AND project_id=$2',[space,project]);},()=>persistRetrievalBriefArtifact(db.pool,input)));
   expect(await count()).toBe(1);
   expect((await detail(old)).json()).toMatchObject({content:null,metadata_json:null});
  });
@@ -207,10 +355,65 @@ describe('Project-summary-derived Artifacts lock the publication, its Project an
   const {seedArxivSourceChain}=await import('./support/researchSeeds.js');const connection=randomUUID();
   await seedArxivSourceChain(db.pool,{connector:randomUUID(),connection,channel:randomUUID(),space,owner,now:new Date().toISOString()});
   await db.pool.query('UPDATE project_public_summary_publications SET source_refs_json=$3::jsonb WHERE space_id=$1 AND project_id=$2',[space,project,JSON.stringify([{source_type:'source_connection',source_id:connection}])]);
-  const old=await persistRetrievalBriefArtifact(db.pool,briefInput(owner,'project_public_summary',project));
-  expectWithheld(await interleave(h=>h.query("UPDATE source_connections SET status='archived' WHERE id=$1",[connection]),()=>persistRetrievalBriefArtifact(db.pool,briefInput(owner,'project_public_summary',project))));
+  const input=await projectBriefInput();
+  const old=await persistRetrievalBriefArtifact(db.pool,input);
+  expectWithheld(await interleave(h=>h.query("UPDATE source_connections SET status='archived' WHERE id=$1",[connection]),()=>persistRetrievalBriefArtifact(db.pool,input)));
   expect(await count()).toBe(1);
   expect((await detail(old)).json()).toMatchObject({content:null,metadata_json:null});
+ });
+ it('keeps the original publication at settle and read across Brief, Job and Ask Space',async()=>{
+  await publishSummary();
+  const input=await projectBriefInput();
+  const versionOne=input.response.items[0]!;
+  expect(versionOne).toMatchObject({publication_id:expect.any(String),source_draft_version:1});
+  const old=await persistRetrievalBriefArtifact(db.pool,input);
+  const legacyInput=briefInput(owner,'project_public_summary',project);
+  const legacy=await insertArtifactRow(db.pool,{spaceId:space,ownerUserId:owner,artifactType:'retrieval_brief',title:'Legacy brief',
+   content:'Old unbound answer',metadata:{item_refs:legacyInput.response.items},canonicalFormat:'retrieval_brief.v1',visibility:'private'});
+  const think=await new AskSpaceService(db.pool,config(),{
+   runDomainBrief:async()=>input.response,canRunActions:async()=>false,
+  }).think({spaceId:space,userId:owner,query:input.query,domains:['project'],persist:true});
+  const session=think.session_artifact_id!;
+  const askRead=(value:unknown)=>withQueryableTransaction(db.pool,tx=>releaseAskResult(tx,{spaceId:space,userId:owner},value));
+  const lineage=async()=>objectSourceConnections(db.pool,space,[{resource_type:'artifact',id:old},{resource_type:'artifact',id:legacy}]);
+  const queued=await call('project.summary.brief.request',{query:input.query});
+  expect(queued.statusCode,queued.body).toBe(202);
+  const jobId=queued.json().data.job_id;
+  const jobs=new PgJobQueueRepository(db.pool);
+  expect((await jobs.claimNext('fixture-worker',[PROJECT_SUMMARY_BRIEF_JOB]))?.id).toBe(jobId);
+  expect(await jobs.completeJob(jobId,input.response,'fixture-worker')).toBe(true);
+  const jobRead=()=>app.inject({method:'GET',url:'/api/v1/jobs/'+jobId});
+  expect((await jobRead()).json().result.items[0]).toMatchObject(versionOne);
+  const jobList=await app.inject({method:'GET',url:'/api/v1/jobs'});
+  expect(jobList.json().items).toEqual(expect.arrayContaining([expect.objectContaining({id:jobId,result:null})]));
+  expect((await detail(old)).json().metadata_json.item_refs[0]).toMatchObject({publication_id:versionOne.publication_id,source_draft_version:1});
+  expect((await detail(legacy)).json()).toMatchObject({content:null,metadata_json:null});
+  expect(session).toBeTruthy();
+  expect((await detail(session)).json().metadata_json.contributions[0].refs[0]).toMatchObject({publication_id:versionOne.publication_id,source_draft_version:1});
+  expect((await askRead(think)).withheld).toBe(0);
+  const unboundThink={...think,domains:think.domains.map(section=>({...section,items:section.items.map(item=>{
+   const {publication_id:_,source_draft_version:__,...unbound}=item;
+   return unbound;
+  })}))};
+  expect(await askRead(unboundThink)).toMatchObject({result:null,withheld:1});
+  expect((await lineage()).get('artifact:'+old)).toEqual([]);
+  expect((await lineage()).get('artifact:'+legacy)).toBeNull();
+
+  await publishSummary('New public summary',2);
+  const fresh=await projectBriefInput();
+  expect(fresh.response.items[0]).toMatchObject({publication_id:versionOne.publication_id,source_draft_version:2});
+  await expect(persistRetrievalBriefArtifact(db.pool,input)).rejects.toBeInstanceOf(RetrievalArtifactWithheld);
+  const newArtifact=await persistRetrievalBriefArtifact(db.pool,fresh);
+  expect((await detail(newArtifact)).json().metadata_json.item_refs[0].source_draft_version).toBe(2);
+  for(const id of [old,legacy,session])expect((await detail(id)).json()).toMatchObject({content:null,metadata_json:null});
+  expect((await lineage()).get('artifact:'+old)).toBeNull();
+  expect((await jobRead()).statusCode).toBe(404);
+  expect(await askRead(think)).toMatchObject({result:null,withheld:1});
+  const freshContribution={object_type:'project_public_summary',object_id:project,publication_id:versionOne.publication_id,source_draft_version:2};
+  await db.pool.query("UPDATE artifacts SET metadata_json=jsonb_set(metadata_json,'{contributions}',$2::jsonb) WHERE id=$1",[
+   session,JSON.stringify([{domain:'project',refs:[freshContribution]}]),
+  ]);
+  expect((await detail(session)).json()).toMatchObject({content:null,metadata_json:null});
  });
 });
 

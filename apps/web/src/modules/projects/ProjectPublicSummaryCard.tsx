@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Globe, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiRequestError, projectsApi } from '../../api/client'
+import { refusalCode } from '../../api/transport'
 import { errMsg } from '../../lib/utils'
 import type { ProjectPublicSummaryDraft, ProjectPublicSummaryEditorState } from '../../types/api'
 import { Card } from '../../components/ui/card'
@@ -61,6 +62,7 @@ export default function ProjectPublicSummaryCard({ projectId }: { projectId: str
     setBusy('save')
     try {
       const draft = await projectsApi.savePublicSummaryDraft(projectId, {
+        expected_draft_version: state?.draft?.draft_version ?? 0,
         summary_text: summaryText.trim(),
         topics: lines(topics),
         highlights: lines(highlights),
@@ -69,7 +71,12 @@ export default function ProjectPublicSummaryCard({ projectId }: { projectId: str
       applyDraft(draft)
       toast.success(t('management_ui.public_summary.saved'))
     } catch (e) {
-      toast.error(errMsg(e))
+      if (refusalCode(e) === 'project_public_summary_draft_changed') {
+        toast.error(t('management_ui.public_summary.draft_changed'))
+        await load()
+      } else {
+        toast.error(errMsg(e))
+      }
     } finally {
       setBusy(null)
     }
@@ -100,7 +107,7 @@ export default function ProjectPublicSummaryCard({ projectId }: { projectId: str
     } catch (e) {
       // The draft moved on while it was being reviewed: show the current one
       // rather than publishing what was approved against a stale read.
-      if (e instanceof ApiRequestError && e.code === 'project_public_summary_draft_changed') {
+      if (refusalCode(e) === 'project_public_summary_draft_changed') {
         toast.error(t('management_ui.public_summary.draft_changed'))
         await load()
       } else {
@@ -204,7 +211,9 @@ export default function ProjectPublicSummaryCard({ projectId }: { projectId: str
           </div>
           {published ? (
             <div className="space-y-2">
-              <p className="text-sm whitespace-pre-wrap">{published.summary_text}</p>
+              {published.content_withheld
+                ? <p className="text-sm text-muted-foreground">{t('management_ui.public_summary.content_withheld')}</p>
+                : <p className="text-sm whitespace-pre-wrap">{published.summary_text}</p>}
               {published.topics.length > 0 && (
                 <p className="text-xs text-muted-foreground">{t('management_ui.public_summary.topics_list', { topics: published.topics.join(', ') })}</p>
               )}

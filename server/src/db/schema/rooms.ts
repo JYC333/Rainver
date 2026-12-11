@@ -10,6 +10,8 @@ import {
   unique,
   uniqueIndex,
   varchar,
+  integer,
+  primaryKey,
   type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
@@ -18,6 +20,13 @@ import { users } from "./auth.js";
 import { projects } from "./projects.js";
 import { projectFolders } from "./projectFolders.js";
 import { spaces } from "./spaces.js";
+
+/** Transactional invalidation for Room conversation list projections. Keys are internal. */
+export const roomConversationListEpochs = pgTable("room_conversation_list_epochs", {
+  scopeKey: varchar("scope_key", { length: 80 }).notNull(),
+  backendSlot: integer("backend_slot").notNull(),
+  revision: varchar({ length: 32 }).notNull(),
+}, table => [primaryKey({ columns: [table.scopeKey, table.backendSlot] })]);
 
 export const rooms = pgTable("rooms", {
   id: varchar({ length: 36 }).primaryKey().notNull(),

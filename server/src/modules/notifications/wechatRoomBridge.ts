@@ -16,16 +16,15 @@ import { WECHAT_MODEL_UNAVAILABLE } from "../runs/wechatReplyStatus.js";
 import { ILinkClient, MAX_OUTBOUND_TEXT_BYTES, type WechatInboundText } from "./ilink.js";
 import { WechatConnector, wechatDeliveryLock, type WechatRoute } from "./wechatConnector.js";
 import { canDeliverWechatProjects, canDeliverWechatSpaces, describeWechatRoute, refreshWechatTaskProgress, resolveWechatNavigation, wechatChoiceNumber, type Navigation, type WechatRoomChoices, type WechatTaskProgress } from "./wechatNavigation.js";
-import { queuePersonalWechatText, type StoredWechatReplyModel, wechatPersonalSpace } from "./wechatPersonalChat.js";
+import { queuePersonalAssistantText, personalAssistantSpace, PersonalAssistantWebOnlyError } from "../agents/personalAssistant.js";
 import { readWechatPersonalReply } from "./wechatPersonalReply.js";
 import {
-  auditWechatLookupRelease, confirmWechatLookup, createWechatLookup, prepareWechatLookupRelease,
+  auditWechatLookupRelease, confirmWechatLookup, createPersonalLookupPointers, prepareWechatLookupRelease,
   wechatLookupDisclosure, wechatLookupIntent, wechatLookupInternalOnly, wechatResultLink, WECHAT_LOOKUP_CONFIRMATION,
   type WechatLookup,
 } from "./wechatLookup.js";
 import { wechatHelp, wechatPersonalCommand, WECHAT_QUERY_MAX_LENGTH, WECHAT_QUERY_TOO_LONG } from "./wechatCommands.js";
 import { listWechatNotificationDeliveries, renderWechatNotificationFollowup, wechatNotificationQuestion } from "./wechatNotificationFollowup.js";
-import { parseWechatIntent } from "./wechatIntent.js";
 
 interface SystemReply {
   text: string;
@@ -45,7 +44,7 @@ async function canDeliverNavigation(db: Queryable, userId: string, system: Syste
 }
 
 async function resolvePersonalLookup(tx: Queryable, userId: string, original: string,
-  intent: Parameters<typeof createWechatLookup>[2]): Promise<
+  intent: Parameters<typeof createPersonalLookupPointers>[2]): Promise<
     { lookup: WechatLookup; reply?: never } | { lookup?: never; reply: SystemReply }
   > {
   if (intent.query.length > WECHAT_QUERY_MAX_LENGTH) return { reply: { text: WECHAT_QUERY_TOO_LONG } };
@@ -53,7 +52,7 @@ async function resolvePersonalLookup(tx: Queryable, userId: string, original: st
 
   await tx.query("SAVEPOINT wechat_lookup");
   try {
-    const lookup = await createWechatLookup(tx, userId, intent);
+    const lookup = await createPersonalLookupPointers(tx, userId, intent);
     await tx.query("RELEASE SAVEPOINT wechat_lookup");
     return { lookup };
   } catch (error) {
@@ -172,7 +171,7 @@ export class WechatRoomBridge {
         if (message.text === "/help") reply = { text: wechatHelp(selected !== null) };
         else {
           const focused = !selected && focusProject
-            ? await resolveWechatNavigation(tx, userId, "/where", null, true, undefined, false, focusProject) : null;
+            ? await resolveWechatNavigation(tx, userId, "/where", null, true, undefined, focusProject) : null;
           reply = focused ? { text: focused.reply, projects: focused.projects } : await describeWechatRoute(tx, userId, selected);
           if (focused?.focusProject === null) {
             focusProject = undefined;
@@ -200,7 +199,7 @@ export class WechatRoomBridge {
             notificationQuestion === "implicit" ? id : undefined)).map(row => row.id) : [];
         const followup = notificationChoice || (notificationQuestion && (notificationQuestion !== "implicit" || notificationIds.length));
         const command = !followup && !confirmation && !lookupIntent && !(taskOffer && number) && (!slash || navigation)
-          ? await resolveWechatNavigation(tx, userId, message.text, taskOffer ? null : choices, selected === null, navigation, false, focusProject) : null;
+          ? await resolveWechatNavigation(tx, userId, message.text, taskOffer ? null : choices, selected === null, navigation, focusProject) : null;
         const hadChoices = choices !== null;
         choices = null;
         if (followup) {
@@ -302,13 +301,14 @@ export class WechatRoomBridge {
           [inputId, userId],
         )).rows[0];
         if (!input) return null;
-        const binding = (await tx.query<{ secret_ref: string; home_reply_model: StoredWechatReplyModel }>(
-          `SELECT c.secret_ref,c.home_reply_model FROM personal_notification_connectors c
+        const binding = (await tx.query<{ secret_ref: string }>(
+          `SELECT c.secret_ref FROM personal_notification_connectors c
              JOIN users u ON u.id=c.user_id AND u.status='active'
             WHERE c.user_id=$1 AND c.channel='wechat' AND c.ready AND c.generation=$2`,
           [input.user_id, input.generation],
         )).rows[0];
         let sourceSession: string | null = null;
+        let roomUnavailable = false;
         let authorizedNavigation: SystemReply | null = null;
         let personalSourceText: string | null = null;
         let opensPersonalResult = false;
@@ -374,50 +374,15 @@ export class WechatRoomBridge {
                   reply = { status: "ready", text: `Rainver\n\n请在 Rainver 查看完整回复。\n${url.href}` };
                 }
               }
-            } else if (target) {
-              reply = { status: "ready", text: "Rainver\n\n这段对话的内容只能在 Rainver 查看。" };
+            } else if (source) {
+              roomUnavailable = true;
+              reply = { status: "ready", text: "Rainver\n\n该对话已无法在微信继续，请回 Rainver 查看。" };
             }
           } else if (input.personal_run_id) {
-            const spaceId = await wechatPersonalSpace(tx, input.user_id);
+            const spaceId = await personalAssistantSpace(tx, input.user_id);
             if (spaceId) {
               const personal = await readWechatPersonalReply(tx, spaceId, input.user_id, input.personal_run_id);
               reply = personal;
-              if (personal.status === "ready" && "content" in personal && personal.content && input.inbound_text_ref) {
-                const original = await this.connector.openInboundText(userId, input.id, input.inbound_text_ref);
-                const intent = parseWechatIntent(personal.content, original);
-                if (intent !== undefined) {
-                  personalSourceText = personal.text;
-                  const current = intent && (await tx.query(
-                    `SELECT 1 FROM personal_notification_connectors c
-                      WHERE c.user_id=$1 AND c.channel='wechat' AND c.generation=$2 AND c.room_session_id IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM wechat_room_inputs newer
-                          JOIN wechat_room_inputs source ON source.id=$3
-                          WHERE newer.user_id=c.user_id AND newer.generation=c.generation
-                            AND (newer.created_at,newer.id)>(source.created_at,source.id))`,
-                    [userId, input.generation, input.id],
-                  )).rowCount;
-                  if (intent?.kind === "materials" || intent?.kind === "history") {
-                    const result = current ? await resolvePersonalLookup(tx, userId, original, intent)
-                      : { reply: { text: "查找请求已失效，请重新查询。" } };
-                    if (result.lookup) {
-                      await tx.query(
-                        "UPDATE wechat_room_inputs SET lookup_pointers=$2,inbound_text_ref=NULL WHERE id=$1",
-                        [input.id, JSON.stringify(result.lookup)],
-                      );
-                      return null;
-                    }
-                    reply = { status: "ready", text: `Rainver\n\n${result.reply.text}` };
-                  } else {
-                    const command = current && intent ? await resolveWechatNavigation(tx, userId, original, null, true, intent, true) : null;
-                    if (command) {
-                      ({ reply: authorizedNavigation } = await this.navigationReply(tx, userId, input.generation, input.id, null, command, original));
-                      reply = { status: "ready", text: `Rainver\n\n${authorizedNavigation.text}` };
-                    } else {
-                      reply = { status: "ready", text: "Rainver\n\n未能识别可用的个人导航请求。请重新发送，或使用明确的导航短句。" };
-                    }
-                  }
-                }
-              }
               if (reply === personal && personal.status === "ready" && "content" in personal
                 && Buffer.byteLength(personal.text) > MAX_OUTBOUND_TEXT_BYTES) {
                 personalSourceText = personal.text;
@@ -429,7 +394,7 @@ export class WechatRoomBridge {
             const message = await this.connector.openInboundText(input.user_id, input.id, input.inbound_text_ref);
             await tx.query("SAVEPOINT wechat_personal_turn");
             try {
-              const run = await queuePersonalWechatText(tx, this.config, input.user_id, message, binding.home_reply_model);
+              const run = await queuePersonalAssistantText(tx, this.config, input.user_id, message, { wechat: true });
               if (run) {
                 await tx.query("UPDATE wechat_room_inputs SET personal_run_id=$2 WHERE id=$1", [input.id, run.run_id]);
                 reply = { status: "waiting" };
@@ -438,7 +403,9 @@ export class WechatRoomBridge {
             } catch (error) {
               await tx.query("ROLLBACK TO SAVEPOINT wechat_personal_turn");
               await tx.query("RELEASE SAVEPOINT wechat_personal_turn");
-              if (error instanceof ConversationTurnInProgressError) reply = { status: "waiting" };
+              if (error instanceof PersonalAssistantWebOnlyError) {
+                reply = { status: "ready", text: "Rainver\n\n这段个人助理对话包含网页检索内容，请在 Rainver 网页继续对话。" };
+              } else if (error instanceof ConversationTurnInProgressError) reply = { status: "waiting" };
               else if (!(error instanceof HttpError || error instanceof ChatTurnError || error instanceof ConversationBackendError
                 || error instanceof ConversationSessionConfigError || error instanceof ConversationInputError
                 || error instanceof RunCreateValidationError)) throw error;
@@ -461,7 +428,7 @@ export class WechatRoomBridge {
             opensPersonalResult ? JSON.stringify({ kind: "personal_reply" }) : lookupPlan?.needsConfirmation
               ? JSON.stringify({ ...lookupPlan.lookup, release: { state: "offered", digest: lookupPlan.digest } }) : null],
         );
-        if (claimed.rowCount && input.expired && input.queued_message_id) {
+        if (claimed.rowCount && (input.expired || roomUnavailable) && input.queued_message_id) {
           await withdrawQueuedExternalInputs(tx, input.user_id, [input.queued_message_id]);
         }
         return claimed.rowCount && binding && reply.status === "ready" ? {
@@ -508,7 +475,7 @@ export class WechatRoomBridge {
                 }
               }
               if (input.personal_run_id && !input.lookup_pointers) {
-                const spaceId = await wechatPersonalSpace(tx, userId);
+                const spaceId = await personalAssistantSpace(tx, userId);
                 const current = spaceId && await readWechatPersonalReply(tx, spaceId, userId, input.personal_run_id);
                 if (!current || current.status !== "ready" || current.text !== (delivery.personalSourceText ?? delivery.text)) {
                   throw new Error("WeChat personal reply authority changed");

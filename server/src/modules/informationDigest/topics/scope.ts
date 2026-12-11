@@ -41,8 +41,8 @@ export function topicScope(spaceId:string,projectId:string,goalId:string,frozenV
    const purpose=JSON.stringify({intent:v?.plan_json?.intent_snapshot?.intent??g.intent_json.intent,analysis_brief:v?.plan_json?.analysis_brief??null});
    return [...await base.context(db),{kind:'following_purpose' as const,label:'Confirmed Following purpose',text:purpose,source:{type:'goal_version' as const,id:g.active_version_id,revision:sha256(v?.plan_json)}},{kind:'following_method' as const,label:'Approved theme synthesis strategy',text:method.text,source:{type:'prompt_version' as const,id:method.frozen.version_id,revision:method.frozen.content_hash!,provenance:{...method.frozen}}}];
   },
-  async contextState(db,sources){
-   const ordinary=sources.filter(s=>!['goal_version','prompt_version'].includes(s.type));const state=await base.contextState(db,ordinary),g=await goal(db);
+  async contextState(db,sources,options={}){
+   const ordinary=sources.filter(s=>!['goal_version','prompt_version'].includes(s.type));const state=await base.contextState(db,ordinary,options),g=await goal(db);
    for(const s of sources){if(s.type==='goal_version'){
     const v=(await db.query<{plan_json:SourceGoalPlan}>('SELECT plan_json FROM source_goal_versions WHERE space_id=$1 AND goal_id=$2 AND id=$3',[spaceId,goalId,s.id])).rows[0];
     if(g&&v&&sha256(v.plan_json)===s.revision)state.allowed.add(contextSourceKey(s));if(g?.active_version_id!==s.id)state.outdated=true;

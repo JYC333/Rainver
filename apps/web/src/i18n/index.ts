@@ -9,9 +9,8 @@ import { coreUiZhCN } from './coreUi.zh-CN'
 
 // The boot chunk and the worker's offline shell carry only what renders before
 // sign-in: the public auth pages, the error and update panels, the language
-// switch and the viewport probe. `./authenticated` (loaded with the signed-in
-// app) adds the full set from `./resources`; the same top-level groups keep
-// their values there, which `i18nBootResources.test.ts` checks.
+// switch and the viewport probe. Signed-in routes load their active dictionary
+// before rendering. Both dictionaries retain these same public groups.
 export const BOOT_TRANSLATIONS = {
   en: { ...en, ...publicAuthEn, ...coreUiEn },
   'zh-CN': { ...zhCN, ...publicAuthZhCN, ...coreUiZhCN },
@@ -53,14 +52,45 @@ function reflectLocale(locale: Locale): void {
 reflectLocale(initialLocale)
 i18n.on('languageChanged', language => reflectLocale(supportedLocale(language)))
 
-if (typeof window !== 'undefined') {
-  window.addEventListener('storage', event => {
-    if (event.key === LOCALE_STORAGE_KEY) void i18n.changeLanguage(supportedLocale(event.newValue))
-  })
+let authenticated = false
+let selectedLocale = initialLocale
+const installed = new Set<Locale>()
+const reads = new Map<Locale, Promise<void>>()
+
+export function installAuthenticatedLocale(locale: Locale, translation: object) {
+  i18n.addResourceBundle(locale, 'translation', translation, false, true)
+  installed.add(locale)
+}
+
+function loadLocale(locale: Locale): Promise<void> {
+  if (installed.has(locale)) return Promise.resolve()
+  let read = reads.get(locale)
+  if (!read) {
+    const dictionary = locale === 'en' ? import('./resources.en') : import('./resources.zh-CN')
+    read = dictionary.then(({ default: resource }) => installAuthenticatedLocale(locale, resource))
+      .finally(() => reads.delete(locale))
+    reads.set(locale, read)
+  }
+  return read
+}
+
+export async function prepareAuthenticatedTranslations() {
+  authenticated = true
+  do { await loadLocale(selectedLocale) } while (!installed.has(selectedLocale))
 }
 
 export function setLocale(locale: Locale): void {
-  void i18n.changeLanguage(locale)
+  selectedLocale = locale
+  if (!authenticated || installed.has(locale)) { void i18n.changeLanguage(locale); return }
+  void loadLocale(locale).then(() => {
+    if (selectedLocale === locale) void i18n.changeLanguage(locale)
+  }).catch(() => { /* Keep the current language available if the new dictionary is offline. */ })
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', event => {
+    if (event.key === LOCALE_STORAGE_KEY) setLocale(supportedLocale(event.newValue))
+  })
 }
 
 export function useAppTranslation() {

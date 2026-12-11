@@ -2,9 +2,8 @@ import { useRef, useState, useEffect, useId, useLayoutEffect, type CSSProperties
 import { createPortal } from 'react-dom'
 import { ChevronDown, Check, Loader2 } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { focusBeside } from './focus-order'
 import { Popover, PopoverAnchor, PopoverContent } from './popover'
-
-const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]'
 
 export interface SelectOption {
   value: string
@@ -165,21 +164,7 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
       // end of the document (portaled), both gone once the menu closes.
       event.preventDefault()
       close(true)
-      focusNextAfterTrigger(event.shiftKey ? -1 : 1)
-    }
-  }
-  function focusNextAfterTrigger(direction: 1 | -1) {
-    const trigger = buttonRef.current
-    if (!trigger) return
-    // Within a dialog, the dialog is the page.
-    const scope: ParentNode = trigger.closest('[role="dialog"]') ?? document
-    const candidates = Array.from(scope.querySelectorAll<HTMLElement>(TABBABLE))
-      .filter(element => element.tabIndex >= 0 && !menuRef.current?.contains(element))
-    const ordered = direction === 1 ? candidates.slice(candidates.indexOf(trigger) + 1) : candidates.slice(0, candidates.indexOf(trigger)).reverse()
-    // The first one that actually takes focus (hidden ones do not).
-    for (const element of ordered) {
-      element.focus()
-      if (document.activeElement === element) return
+      if (buttonRef.current) focusBeside(buttonRef.current, event.shiftKey ? -1 : 1, menuRef.current)
     }
   }
   function onTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
@@ -259,6 +244,7 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
         onClick={() => setOpen(o => !o)}
         onKeyDown={onTriggerKeyDown}
         aria-label={ariaLabel}
+        aria-description={ariaLabel ? selected?.label ?? (value || undefined) : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}
@@ -282,7 +268,7 @@ export function Select({ options, value, onChange, className, size = 'md', dropU
         event.preventDefault()
         const items = enabledOptions()
         const target = items.find(item => item.getAttribute('aria-selected') === 'true') ?? items[0]
-        target?.focus({ preventScroll: true })
+        target?.focus()
       }} onCloseAutoFocus={event => event.preventDefault()}
       className="z-[1000] w-max min-w-[var(--radix-popover-trigger-width)] p-0">
       {menu}

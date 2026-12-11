@@ -33,7 +33,7 @@ describe.runIf(process.platform !== "win32")("Claude native login preparation", 
     } }));
   }
 
-  async function installFixture(outcome: "rotate" | "reject" | "unavailable") {
+  async function installFixture(outcome: "rotate" | "reject" | "http_400" | "http_401" | "unavailable") {
     await writeFile(executable, `#!${process.execPath}
 const fs = require("node:fs");
 const path = require("node:path");
@@ -54,8 +54,9 @@ if (outcome === "rotate") {
   fs.writeFileSync(file + ".tmp", JSON.stringify(next));
   fs.renameSync(file + ".tmp", file);
 } else {
-  const status = outcome === "reject" ? 400 : 503;
-  fs.writeFileSync(args[3], "OAuth refresh failed (expected): Request failed with status code " + status);
+  const status = outcome === "http_401" ? 401 : outcome === "unavailable" ? 503 : 400;
+  const detail = outcome === "reject" ? " invalid_grant" : "";
+  fs.writeFileSync(args[3], "OAuth refresh failed (expected): Request failed with status code " + status + detail + " private-vendor-detail");
 }
 console.log(JSON.stringify({ loggedIn: true }));
 `, { mode: 0o700 });
@@ -94,11 +95,16 @@ console.log(JSON.stringify({ loggedIn: true }));
 
   it.each([
     ["reject", "login_required"],
+    ["http_400", "login_refresh_unavailable"],
+    ["http_401", "login_refresh_unavailable"],
     ["unavailable", "login_refresh_unavailable"],
   ] as const)("distinguishes %s from a successful renewal despite loggedIn=true", async (outcome, expected) => {
     await saveLogin(-1000);
     await installFixture(outcome);
-    await expect(prepareClaudeLogin(storage, executable)).resolves.toBe(expected);
+    const report = vi.fn();
+    await expect(prepareClaudeLogin(storage, executable, report)).resolves.toBe(expected);
+    expect(report).toHaveBeenCalled();
+    expect(JSON.stringify(report.mock.calls)).not.toMatch(/private-vendor-detail|fixture-(access|refresh)/);
     await expect(prepareClaudeLogin(storage, executable)).resolves.toBe(expected);
     expect(await readFile(invocations, "utf8")).toBe("auth status\n");
     await saveLogin(3_600_000);

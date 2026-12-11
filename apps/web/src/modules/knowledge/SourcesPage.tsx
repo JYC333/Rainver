@@ -5,10 +5,13 @@ import { errMsg } from '../../lib/utils'
 import type { KnowledgeSourceSummary } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Badge } from '../../components/ui/badge'
+import { Pagination } from '../../components/ui/pagination'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
 import KnowledgeSectionHeader from './KnowledgeSectionHeader'
 import { SafeExternalLink } from '../../components/SafeExternalLink'
+
+const PAGE_SIZE = 100
 
 function fmt(dt: string | null | undefined) {
   return dt ? new Date(dt).toLocaleString() : '—'
@@ -22,6 +25,9 @@ export default function SourcesPage() {
 function ScopedSources() {
   const { activeSpaceId } = useSpace()
   const [sources, setSources] = useState<KnowledgeSourceSummary[]>([])
+  const [offset, setOffset] = useState(0)
+  const [loadedOffset, setLoadedOffset] = useState(0)
+  const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -32,10 +38,15 @@ function ScopedSources() {
       setLoading(false)
       return
     }
+    setLoading(true)
+    setError(null)
     async function load() {
       try {
-        const page = await knowledgeSourcesApi.list({ limit: 100 })
-        if (active) setSources(page.items)
+        const page = await knowledgeSourcesApi.list({ limit: PAGE_SIZE, offset })
+        if (!active) return
+        setSources(page.items)
+        setLoadedOffset(offset)
+        setTotal(page.total)
       } catch (e) {
         if (!active) return
         setError(errMsg(e))
@@ -46,7 +57,7 @@ function ScopedSources() {
     }
     void load()
     return () => { active = false }
-  }, [activeSpaceId])
+  }, [activeSpaceId, offset])
 
   return (
     <div className="p-6 space-y-6">
@@ -55,7 +66,7 @@ function ScopedSources() {
         description="External materials, evidence, and references that can support Notes and Wiki items."
       />
 
-      {loading && <Skeleton className="h-32 w-full" />}
+      {loading && sources.length === 0 && <Skeleton className="h-32 w-full" />}
 
       {!loading && error && <Card role="alert">Sources unavailable: {error}</Card>}
 
@@ -72,8 +83,8 @@ function ScopedSources() {
         </Card>
       )}
 
-      {!loading && sources.length > 0 && (
-        <Card>
+      {sources.length > 0 && (
+        <Card aria-busy={loading}>
           <div className="divide-y divide-border">
             {sources.map(source => (
               <div key={source.id} className="py-4 first:pt-2">
@@ -100,6 +111,7 @@ function ScopedSources() {
           </div>
         </Card>
       )}
+      <Pagination total={total} limit={PAGE_SIZE} offset={loading ? loadedOffset : offset} onChange={setOffset} busy={loading} />
     </div>
   )
 }

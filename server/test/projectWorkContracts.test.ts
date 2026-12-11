@@ -145,6 +145,15 @@ describe("declared required outputs", () => {
     expect(declaredRequiredOutputs([{}, 7, ""])).toEqual([]);
   });
 
+  it("keeps explicit artifact types on legacy Run checks", () => {
+    expect(declaredRequiredOutputs([
+      "report", "file:report.md", "proposal:follow_up_task",
+      { type: "file_exists", path: "report.md" },
+      { verifier_type: "artifact_exists", artifact_type: "summary" },
+      { type: "diff" },
+    ])).toEqual(["report", "summary", "diff"]);
+  });
+
   it("pins the person-only statuses to the ones the Task table allows", () => {
     // If `waiting_for_review` were renamed in the CHECK constraint, the
     // responsibility chain's `NOT IN (...)` would match nothing, an Agent-held

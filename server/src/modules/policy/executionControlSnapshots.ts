@@ -7,7 +7,7 @@ import type {
 } from "@rainver/protocol";
 import type { RunRecord } from "../runs/repository.js";
 import { assembleRunInputEnvelope } from "../runs/runInputEnvelope.js";
-import { runtimeProviderEgressDestination } from "../retrieval/egress/egressPolicy.js";
+import { routedRuntimeProviderDestination } from "../runtimeContext/runDestination.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
 import { effectiveRunProviderModel } from "../runs/remoteProviderBinding.js";
@@ -52,7 +52,7 @@ export class ExecutionControlSnapshotRepository {
     // Host-dispatched CLI bound to that Provider reaches it only through the
     // server's provider proxy lease (ADR 0008 §4), whose binding resolves the
     // same Profile Provider (`resolveRemoteRunBinding`) and classifies it with
-    // the same `runtimeProviderEgressDestination` judged here. So the model
+    // the same route-held `routedRuntimeProviderDestination` judged here. So the model
     // destination and credential channel are that Provider's, wherever the
     // runtime executes. What the Host itself reaches is its trust mode and
     // egress profile, not this record. Only an unbound CLI is `local_cli`.
@@ -431,9 +431,14 @@ export class ExecutionControlSnapshotRepository {
     );
     const provider = result.rows[0];
     if (!provider) throw new Error("Execution preflight requires an enabled provider grant");
-    const destination = runtimeProviderEgressDestination(
+    // Admission judges the route the Run's sends will take (`routedRuntimeProviderDestination`): a Provider
+    // declared local but reached through its grant's proxy profile is an external egress, needing the Space's
+    // external egress like any other.
+    const destination = await routedRuntimeProviderDestination(
+      this.db,
       run.runtime_key ?? null,
       { ...provider, model: effectiveRunProviderModel(run, { ...provider, available_models: availableModels(provider.capabilities_json) }) },
+      { providerId, spaceId },
       spaceId,
     );
     if (destination === "local_provider") return { external: false, allowed: true };

@@ -1,3 +1,4 @@
+import { useMountedSession } from '../../../hooks/useMountedSession'
 import { useEffect, useState } from 'react'
 import ProviderDeploymentSelect from './ProviderDeploymentSelect'
 import { AlertCircle, CheckCircle, Loader2, Trash2 } from 'lucide-react'
@@ -37,6 +38,7 @@ export default function ProviderCard({
   vendors: readonly ProviderVendorOut[]
 }) {
   const { t } = useAppTranslation()
+  const inScope = useMountedSession()
   const [deleting, setDeleting] = useState(false)
   const [testing, setTesting] = useState(false)
   const [editing, setEditing] = useState(initialEditing)
@@ -73,9 +75,23 @@ export default function ProviderCard({
   }, [config.id, editing])
 
   const modelOptions = [...new Set([...(liveModels ?? config.available_models), config.default_model ?? '', editDefaultModel].filter(Boolean))]
+  const networkChanged = editNetworkProfileId !== (config.network_profile_id ?? null)
   const connectionChanged = editBaseUrl.trim() !== (config.base_url ?? '') ||
-    Boolean(editApiKey.trim()) || editNetworkProfileId !== (config.network_profile_id ?? null) ||
+    Boolean(editApiKey.trim()) || networkChanged ||
     editDeployment !== config.deployment
+
+  function openEditor() {
+    setEditName(config.name)
+    setEditDefaultModel(config.default_model ?? '')
+    setEditBaseUrl(config.base_url ?? '')
+    setEditClaudeCompatibleBaseUrl(config.claude_compatible_base_url ?? '')
+    setEditOpenAiCompatibleBaseUrl(config.openai_compatible_base_url ?? '')
+    setEditDeployment(config.deployment)
+    setEditNetworkProfileId(config.network_profile_id ?? null)
+    setEditEnabled(config.enabled)
+    setEditApiKey('')
+    setEditing(true)
+  }
 
   async function handleSave() {
     if (!editBaseUrl.trim()) {
@@ -89,20 +105,21 @@ export default function ProviderCard({
         default_model: connectionChanged ? undefined : editDefaultModel || null,
         base_url: editBaseUrl.trim(),
         deployment: editDeployment,
-        network_profile_id: editNetworkProfileId,
+        ...(networkChanged ? { network_profile_id: editNetworkProfileId } : {}),
         claude_compatible_base_url: showBridgeUrls ? editClaudeCompatibleBaseUrl.trim() || null : null,
         openai_compatible_base_url: showBridgeUrls ? editOpenAiCompatibleBaseUrl.trim() || null : null,
         api_key: editApiKey.trim() || undefined,
         enabled: editEnabled,
       })
+      if (!inScope()) return
       onPatched(updated)
       setEditing(false)
       setEditApiKey('')
       toast.success(t('workspace_ui.providers.card.updated'))
     } catch (error) {
-      toast.error(errMsg(error))
+      if (inScope()) toast.error(errMsg(error))
     } finally {
-      setSaving(false)
+      if (inScope()) setSaving(false)
     }
   }
 
@@ -135,7 +152,7 @@ export default function ProviderCard({
           <ProviderDeploymentSelect providerType={config.provider_type} vendors={vendors} value={editDeployment} onChange={setEditDeployment} />
           <div className="space-y-1.5">
             <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('workspace_ui.providers.card.network_label')}</label>
-            <NetworkProfileSelector value={editNetworkProfileId} onChange={setEditNetworkProfileId} />
+            <NetworkProfileSelector ariaLabel={t('workspace_ui.providers.card.network_label')} value={editNetworkProfileId} onChange={setEditNetworkProfileId} />
           </div>
           <Input type="password" value={editApiKey} onChange={event => setEditApiKey(event.target.value)} placeholder={t('workspace_ui.providers.card.api_key_placeholder')} className="font-mono text-sm" />
           <div className="space-y-1.5">
@@ -156,7 +173,7 @@ export default function ProviderCard({
           </label>
           <div className="flex gap-2">
             <Button size="sm" onClick={handleSave} disabled={saving}>{t('workspace_ui.providers.card.save')}</Button>
-            <Button size="sm" variant="outline" onClick={() => setEditing(false)}>{t('workspace_ui.providers.card.cancel')}</Button>
+            <Button size="sm" variant="outline" onClick={() => { setEditApiKey(''); setEditing(false) }}>{t('workspace_ui.providers.card.cancel')}</Button>
           </div>
         </div>
       </Card>
@@ -220,7 +237,7 @@ export default function ProviderCard({
         </Button>
         {config.manageable !== false && (
           <>
-            <Button size="sm" variant="outline" onClick={() => { setEditDefaultModel(config.default_model ?? ''); setEditing(true) }}>{t('workspace_ui.providers.card.edit')}</Button>
+            <Button size="sm" variant="outline" onClick={openEditor}>{t('workspace_ui.providers.card.edit')}</Button>
             <Button size="sm" variant="outline" onClick={async () => { setDeleting(true); try { await onDelete(config.id) } catch (error) { toast.error(errMsg(error)) } finally { setDeleting(false) } }} disabled={deleting} className="text-red-500" aria-label={t('workspace_ui.providers.card.delete')}>
               {deleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
             </Button>

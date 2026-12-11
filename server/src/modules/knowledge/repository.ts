@@ -1,4 +1,16 @@
-import {KnowledgeProfileValidationError} from './knowledgeObjectErrors.js';
+import { NOTE_RELATION_LIMIT, noteCitationPaths, noteRelationProjection, inquiryCitationPattern, roomCitationPattern, matchesCitationPath } from "./noteRelationGraph.js";
+import { escapeBacklinkRegex, findNoteBlockBacklinks } from "./noteBlockBacklinks.js";
+import { assertArtifactReadable, assertDocumentReadable, readableArtifactCitationTitles, readableSourceItemsForDocument, readerOriginalContainsSelection } from "../reader/repository.js";
+import { recordNoteSourceItemLineage } from "./noteSourceLineage.js";
+import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
+import { readableClaimSourceRows, readableKnowledgeSourceRefs } from "./claimEvidenceAccess.js";
+import { readableRelationRows } from "./relationAccess.js";
+import { readableObjectLineage } from "../retrieval/objectSourceConnections.js";
+import { NOTE_QUERY_RESULT_LIMIT, type NoteQueryRequest, type NoteQueryResult } from "@rainver/protocol";
+import type { GraphProjectionNode, NoteBlockReference, NoteBlockReferenceRead } from "@rainver/protocol";
+import { referencedBlock } from "./noteBlockReferences.js";
+import { AffiliationDateSchema, affiliationDatesInOrder } from "@rainver/protocol";
+import {AffiliationArchiveDateError, KnowledgeProfileValidationError} from './knowledgeObjectErrors.js';
 import {NoteObjectError} from './noteObjectErrors.js';
 import {assertProjectWriterForMutation,canWriteProject} from '../projects/access.js';
 import {NoteMutationConflict} from './noteControlErrors.js';
@@ -32,9 +44,11 @@ import {
 import { objectStatusScalarSql } from "../../db/objectStatusSql.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  contentAuditFailure,
   HttpError,
   countFromRow,
   dateIso,
+  escapeLikePattern,
   numberValue,
   optionalObject,
   optionalString,
@@ -42,15 +56,17 @@ import {
   requiredString,
   stringArray,
   withQueryableTransaction,
+  withReadSnapshot,
   type SpaceUserIdentity,
   type Queryable,
   confidence,
 } from "../routeUtils/common.js";
 import { assertWritableSpaceObject } from "./knowledgeWriteAccess.js";
-import { contentAccessLevelSql, contentReadSql, contentVisibilityParamFilterSql } from "../access/contentAccessSql.js";
+import { contentAccessLevelSql, contentReadSql, contentVisibilityParamFilterSql, roomSessionReadAccessSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { bodyWithheld, type WithAccessLevel } from "../access/contentAccessTypes.js";
 import { ContentAccessAuditService, recordDetailRead } from "../contentAccess/audit.js";
+import { runBodyReadableSql } from "../runs/runBodyReadSql.js";
 import { proposalToOut } from "../proposals/repository.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import type { ProposalOut } from "@rainver/protocol";
@@ -58,7 +74,6 @@ import {
   canMutateClaim,
   canMutateKnowledge,
   claimOut,
-  claimSourceOut,
   claimSummaryOut,
   knowledgeItemOut,
   knowledgeSummaryOut,
@@ -67,7 +82,7 @@ import {
   noteOut,
   noteSummaryOut,
   objectRelationOut,
-  sourceOut,
+  sourceRecordOut,
   sourceSummaryOut,
 } from "./knowledgeRepositoryMappers.js";
 import {
@@ -76,12 +91,12 @@ import {
   CLAIM_FROM,
   CLAIM_KINDS,
   CLAIM_RESOLUTION_STATES,
-  CLAIM_SOURCE_COLUMNS,
   CLAIM_SOURCE_REF_TYPES,
   CLAIM_SOURCE_TRUST_LEVELS,
   CLAIM_STATUSES,
   CONTENT_FORMATS,
   KNOWLEDGE_ITEM_FROM,
+  knowledgeItemReadableSql,
   KNOWLEDGE_KINDS,
   KNOWLEDGE_VISIBILITIES,
   NOTE_COLLECTION_COLUMNS,
@@ -100,21 +115,18 @@ import {
   noteColumnsWithAccess,
   sourceColumnsWithAccess,
   type ClaimRow,
-  type ClaimSourceRow,
   type KnowledgeItemRow,
   type NoteCollectionRow,
   type NoteRow,
+  type NoteSummaryRow,
   type ObjectRelationRow,
   type ProvenanceLinkRow,
   type SourceRow,
 } from "./knowledgeRepositoryRows.js";
 import {
   RetrievalProjectionService,
-  loadSourcePolicySnapshots,
-  loadViewerSpaceRole,
-  sourcePolicyAllowsRead,
 } from "../retrieval/index.js";
-import { SOURCE_LINEAGE_PROVENANCE_TYPES, sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
+import { sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
 import { knowledgeRetrievalRegistry } from "./retrievalAdapter.js";
 import { isKnowledgeRetrievalObjectType } from "./retrievalObjectTypes.js";
 import { markdownToPm } from "./noteDocument.js";
@@ -148,10 +160,13 @@ interface NoteListFilters {
   collectionId: string | null;
   collectionIds: string[] | null;
   includeProjectNotes?: boolean;
+  reviewSharedNotes?: boolean;
   q: string | null;
   limit: number;
   offset: number;
 }
+
+type NoteTreeRow = { id: string; title: string; status: string; updated_at: string; placements: { collection_id: string; sort_order: number }[] };
 
 interface SpaceObjectRow {
   id: string;
@@ -169,6 +184,8 @@ interface SpaceObjectRow {
 
 
 interface NoteLinkRow {
+  from_title?: string | null;
+  to_title?: string | null;
   id: string;
   space_id: string;
   from_object_id: string;
@@ -268,7 +285,13 @@ export class PgKnowledgeRepository {
     limit: number;
     offset: number;
   }): Promise<Record<string, unknown>> {
-    const built = this.buildItemWhere(identity, filters);
+    if (filters.q) return this.inReadSnapshot(repository => repository.readItemPage(identity, filters));
+    return this.readItemPage(identity, filters);
+  }
+
+  private async readItemPage(identity: SpaceUserIdentity, filters: Parameters<PgKnowledgeRepository["listItems"]>[1]): Promise<Record<string, unknown>> {
+    const built = await this.withLineageBodySearch(identity, this.buildItemWhere(identity, { ...filters, q: null }), filters.q,
+      KNOWLEDGE_ITEM_FROM, "ki.object_id", ["ki.content"]);
     const total = await this.db.query<{ total: string }>(
       `SELECT count(*)::text AS total FROM ${KNOWLEDGE_ITEM_FROM} ${built.where}`,
       built.params,
@@ -281,13 +304,15 @@ export class PgKnowledgeRepository {
         LIMIT $${built.params.length + 1} OFFSET $${built.params.length + 2}`,
       [...built.params, filters.limit, filters.offset],
     );
-    return page(rows.rows.map(knowledgeSummaryOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    return page((await this.withSourceLineage(identity, rows.rows)).map(knowledgeSummaryOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
   }
 
   async getItem(identity: SpaceUserIdentity, itemId: string): Promise<Record<string, unknown> | null> {
-    const row = await this.getVisibleItemRow(identity, itemId);
+    const [row] = await this.withSourceLineage(identity, [await this.getVisibleItemRow(identity, itemId)]);
     if (!row) return null;
-    return knowledgeItemOut(row, await this.listKnowledgeSourceRefs(identity, row.id));
+    return knowledgeItemOut(row, await readableKnowledgeSourceRefs(
+      this.db, identity, await this.listKnowledgeSourceRefs(identity, row.id), bodyWithheld(row.effective_access_level),
+    ));
   }
 
   async itemRelations(identity: SpaceUserIdentity, itemId: string): Promise<Record<string, unknown>[]> {
@@ -320,7 +345,7 @@ export class PgKnowledgeRepository {
         ORDER BY r.updated_at DESC, r.id DESC`,
       [identity.spaceId, identity.userId, itemId],
     );
-    return rows.rows.map(objectRelationAsKnowledgeRelationOut);
+    return (await readableRelationRows(this.db, identity, rows.rows)).map(objectRelationAsKnowledgeRelationOut);
   }
 
   async entityLinks(identity: SpaceUserIdentity, filters: Record<string, string | undefined>): Promise<Record<string, unknown>[]> {
@@ -365,7 +390,7 @@ export class PgKnowledgeRepository {
         ORDER BY r.created_at DESC, r.id DESC`,
       params,
     );
-    return rows.rows.map(objectRelationAsEntityLinkOut);
+    return (await readableRelationRows(this.db, identity, rows.rows)).map(objectRelationAsEntityLinkOut);
   }
 
   async listClaims(identity: SpaceUserIdentity, filters: {
@@ -376,7 +401,13 @@ export class PgKnowledgeRepository {
     limit: number;
     offset: number;
   }): Promise<Record<string, unknown>> {
-    const built = this.buildClaimWhere(identity, filters);
+    if (filters.q) return this.inReadSnapshot(repository => repository.readClaimPage(identity, filters));
+    return this.readClaimPage(identity, filters);
+  }
+
+  private async readClaimPage(identity: SpaceUserIdentity, filters: Parameters<PgKnowledgeRepository["listClaims"]>[1]): Promise<Record<string, unknown>> {
+    const built = await this.withLineageBodySearch(identity, this.buildClaimWhere(identity, { ...filters, q: null }), filters.q,
+      CLAIM_FROM, "c.object_id", ["c.claim_text", "c.subject_text"]);
     const total = await this.db.query<{ total: string }>(
       `SELECT count(*)::text AS total FROM ${CLAIM_FROM} ${built.where}`,
       built.params,
@@ -389,13 +420,16 @@ export class PgKnowledgeRepository {
         LIMIT $${built.params.length + 1} OFFSET $${built.params.length + 2}`,
       [...built.params, filters.limit, filters.offset],
     );
-    return page(rows.rows.map(claimSummaryOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    return page((await this.withSourceLineage(identity, rows.rows)).map(claimSummaryOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
   }
 
   async getClaim(identity: SpaceUserIdentity, claimId: string): Promise<Record<string, unknown> | null> {
-    const row = await this.getVisibleClaimRow(identity, claimId);
-    if (!row) return null;
-    return claimOut(row, await this.listClaimSourceRows(identity, claimId, bodyWithheld(row.effective_access_level)));
+    const visible = await this.getVisibleClaimRow(identity, claimId);
+    const [row] = await this.withSourceLineage(identity, [visible]);
+    if (!visible || !row) return null;
+    // An evidence row's quote is its own Source's text: it follows the claim's own level and its
+    // Sources (`readableClaimSourceRows`), not the lineage of the claim's other evidence.
+    return claimOut(row, await this.listClaimSourceRows(identity, claimId, bodyWithheld(visible.effective_access_level)));
   }
 
   async claimSources(identity: SpaceUserIdentity, claimId: string): Promise<Record<string, unknown>[]> {
@@ -434,7 +468,7 @@ export class PgKnowledgeRepository {
         ORDER BY r.updated_at DESC, r.id DESC`,
       [identity.spaceId, identity.userId, claimId],
     );
-    return rows.rows.map(objectRelationAsClaimRelationOut);
+    return (await readableRelationRows(this.db, identity, rows.rows)).map(objectRelationAsClaimRelationOut);
   }
 
   async objectRelations(identity: SpaceUserIdentity, filters: Record<string, string | undefined>): Promise<Record<string, unknown>[]> {
@@ -493,7 +527,7 @@ export class PgKnowledgeRepository {
         ORDER BY r.updated_at DESC, r.id DESC`,
       params,
     );
-    return rows.rows.map(objectRelationOut);
+    return (await readableRelationRows(this.db, identity, rows.rows)).map(objectRelationOut);
   }
 
   async proposeClaimCreate(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<ProposalOut> {
@@ -664,6 +698,17 @@ export class PgKnowledgeRepository {
     if (!relation) throw new HttpError(404, "Object relation not found");
     const fromObject = await this.requireVisibleSpaceObject(identity, relation.from_object_id, "Object relation not found");
     await this.requireVisibleSpaceObject(identity, relation.to_object_id, "Object relation not found");
+    if (relation.link_type === "affiliated_with" && Object.hasOwn(metadataPatch, "end_date")) {
+      const start = AffiliationDateSchema.nullish().safeParse(optionalObject(relation.metadata_json)?.start_date);
+      if (!start.success) {
+        throw new AffiliationArchiveDateError("Stored affiliation start date is invalid");
+      }
+      const end = AffiliationDateSchema.nullable().safeParse(metadataPatch.end_date);
+      if (!end.success) throw new AffiliationArchiveDateError("Invalid affiliation end date");
+      if (!affiliationDatesInOrder(start.data, end.data)) {
+        throw new AffiliationArchiveDateError("End date must not precede start date");
+      }
+    }
     return this.insertKnowledgeProposal(identity, {
       proposalType: "object_relation_delete",
       title: "Archive object relation",
@@ -764,22 +809,27 @@ export class PgKnowledgeRepository {
    * note lists the items: a user who promoted three passages sees the three
    * items without knowing their ids. Read from `provenance_links` rather than
    * `note_links`, because promotion records provenance, not navigation — and
-   * an item created from a note may never be linked to it.
+   * an item created from a note may never be linked to it. Each item's
+   * preview is its body, so it is withheld unless the reader reads the item's
+   * whole Source lineage (`withSourceLineage`), which may name more than this
+   * Note.
    */
   async knowledgeItemsPromotedFromNote(identity: SpaceUserIdentity, noteId: string): Promise<Record<string, unknown>[]> {
     if (!(await this.getNoteRow(identity, noteId))) throw new HttpError(404, "Note not found");
     const rows = await this.db.query<WithAccessLevel<KnowledgeItemRow>>(
       `SELECT ${knowledgeItemColumnsWithAccess("$2")}
          FROM ${KNOWLEDGE_ITEM_FROM}
-         JOIN provenance_links pl
-           ON pl.space_id = ki.space_id AND pl.target_type = 'knowledge' AND pl.target_id = ki.object_id
-        WHERE ki.space_id = $1 AND pl.source_type = 'note' AND pl.source_id = $3
+        WHERE ki.space_id = $1
+          -- An item promoted more than once from the Note (several provenance rows) is listed once.
+          AND EXISTS (SELECT 1 FROM provenance_links pl
+                       WHERE pl.space_id = ki.space_id AND pl.target_type = 'knowledge' AND pl.target_id = ki.object_id
+                         AND pl.source_type = 'note' AND pl.source_id = $3)
           AND so.deleted_at IS NULL
           AND ${contentReadSql("space_object", "so", "$2")}
-        ORDER BY so.created_at DESC`,
+        ORDER BY so.created_at DESC, ki.object_id DESC`,
       [identity.spaceId, identity.userId, noteId],
     );
-    return rows.rows.map(knowledgeSummaryOut);
+    return (await this.withSourceLineage(identity, rows.rows)).map(knowledgeSummaryOut);
   }
 
   async proposeUpdate(identity: SpaceUserIdentity, itemId: string, body: Record<string, unknown>): Promise<ProposalOut> {
@@ -849,7 +899,10 @@ export class PgKnowledgeRepository {
     };
     if (filters.sourceType) clauses.push(`s.source_type = ${add(filters.sourceType)}`);
     if (filters.status) clauses.push(`s.status = ${add(filters.status)}`);
-    if (filters.q) clauses.push(`(so.title ILIKE ${add(`%${filters.q}%`)} OR s.uri ILIKE $${params.length})`);
+    if (filters.q) {
+      const queryParam = add(`%${escapeLikePattern(filters.q)}%`);
+      clauses.push(`(so.title ILIKE ${queryParam} ESCAPE '\\' OR s.uri ILIKE ${queryParam} ESCAPE '\\')`);
+    }
     const where = `WHERE ${clauses.join(" AND ")}`;
     const total = await this.db.query<{ total: string }>(
       `SELECT count(*)::text AS total FROM ${SOURCE_FROM} ${where}`,
@@ -866,13 +919,23 @@ export class PgKnowledgeRepository {
     return page(rows.rows.map(sourceSummaryOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
   }
 
-  async getSource(identity: SpaceUserIdentity, sourceId: string): Promise<Record<string, unknown> | null> {
-    const row = await this.getSourceRow(identity, sourceId);
-    if (row) {
+  async getSource(identity: SpaceUserIdentity, sourceId: string, options: { logRead?: boolean } = {}): Promise<Record<string, unknown> | null> {
+    const row = await this.readSourceRecord(identity, sourceId);
+    // A record whose connection the reader may not read was not read in detail.
+    if (row && !row.lineage_withheld && (options.logRead ?? true)) {
       try { await recordDetailRead(this.db,{spaceId:identity.spaceId,viewerUserId:identity.userId,resourceType:"space_object",resourceId:sourceId}); }
-      catch { throw new HttpError(503,"Content audit unavailable"); }
+      catch (error) { throw contentAuditFailure(error); }
     }
-    return row ? sourceOut(row) : null;
+    return row ? sourceRecordOut(row) : null;
+  }
+
+  /**
+   * A Source record and the lineage judged on it, from one snapshot: an update
+   * replaces the body and the metadata naming its connections together, so a
+   * body is never released by another version's connections.
+   */
+  private async readSourceRecord(identity: SpaceUserIdentity, sourceId: string) {
+    return this.inReadSnapshot(async repository => repository.withSourceRecordLineage(identity, await repository.getSourceRow(identity, sourceId)));
   }
 
   async createSource(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -927,9 +990,9 @@ export class PgKnowledgeRepository {
     // The INSERTs above are data-modifying CTEs, and a statement's own SELECT
     // cannot see what its CTEs wrote — so the row is read back afterwards,
     // through the gate, which also gives it the creator's access level.
-    const created = await this.getSourceRow(identity, objectId);
+    const created = await this.readSourceRecord(identity, objectId);
     if (!created) throw new HttpError(404, "Source not found");
-    return sourceOut(created);
+    return sourceRecordOut(created);
   }
 
   async updateSource(identity: SpaceUserIdentity, sourceId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -983,9 +1046,9 @@ export class PgKnowledgeRepository {
     await this.safeReindex((p) => p.reindex(identity.spaceId, "source", row.id));
     // Re-read through the gate so the response carries this viewer's level:
     // being able to update a source is not the same as reading its body.
-    const updated = await this.getSourceRow(identity, row.id);
+    const updated = await this.readSourceRecord(identity, row.id);
     if (!updated) throw new HttpError(404, "Source not found");
-    return sourceOut(updated);
+    return sourceRecordOut(updated);
   }
 
   async archiveSource(identity: SpaceUserIdentity, sourceId: string): Promise<Record<string, unknown>> {
@@ -993,16 +1056,16 @@ export class PgKnowledgeRepository {
     return row;
   }
 
-  async listItemSources(identity: SpaceUserIdentity, itemId: string): Promise<Record<string, unknown>[]> {
+  async listItemSources(identity: SpaceUserIdentity, itemId: string, options: { logRead?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const item = await this.getVisibleItemRow(identity, itemId);
     if (!item) throw new HttpError(404, "Knowledge item not found");
-    return this.listKnowledgeItemSourceLinks("knowledge_item_id", itemId, identity);
+    return this.listKnowledgeItemSourceLinks("knowledge_item_id", itemId, identity, options.logRead ?? true);
   }
 
-  async listSourceItems(identity: SpaceUserIdentity, sourceId: string): Promise<Record<string, unknown>[]> {
+  async listSourceItems(identity: SpaceUserIdentity, sourceId: string, options: { logRead?: boolean } = {}): Promise<Record<string, unknown>[]> {
     const source = await this.getSourceRow(identity, sourceId);
     if (!source) throw new HttpError(404, "Source not found");
-    return this.listKnowledgeItemSourceLinks("source_id", sourceId, identity);
+    return this.listKnowledgeItemSourceLinks("source_id", sourceId, identity, options.logRead ?? true);
   }
 
   async createItemSource(identity: SpaceUserIdentity, itemId: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1067,58 +1130,207 @@ export class PgKnowledgeRepository {
     });
   }
 
+  async listNoteTreeEntries(identity: SpaceUserIdentity, collectionIds: string[] | null, after: string | null, noteId: string | null, limit = 1000) {
+    const scan = this.noteTreeScan(identity, collectionIds, noteId, limit + 1);
+    // A Note whose Source lineage the reader cannot read is not in the tree, as its
+    // detail is not found. The scan continues past it, so a page holds `limit` readable
+    // Notes when there are that many, and the cursor is always the last Note returned:
+    // it never names a hidden Note, and it is offered only when a readable Note follows.
+    const items: NoteTreeRow[] = [];
+    let from = after, more = false;
+    scanning: for (;;) {
+      const rows = (await scan(from)).rows;
+      const readable = await sourceLineageReadableTargets(this.db, identity.spaceId, "note", rows.map(row => row.id), { viewerUserId: identity.userId });
+      for (const row of rows) {
+        if (!readable.has(row.id)) continue;
+        if (items.length === limit) { more = true; break scanning; }
+        items.push(row);
+      }
+      if (rows.length <= limit) break;
+      from = rows[rows.length - 1]!.id;
+    }
+    return { items, next_cursor: more ? items[items.length - 1]!.id : null };
+  }
+
+  /**
+   * One bounded batch of the tree for the Web personal Assistant's model (`notesModelPage`): the tree's own scope and
+   * order, at most `size` Notes read from after `after` — one statement, never a scan on past Notes whose Source lineage
+   * the reader cannot read. Those are left out of `items` as the tree leaves them out, judged on this batch alone;
+   * `scanned` counts every Note read, them included, and `last` is the last one read (where a next batch starts), so the
+   * caller's budget bounds the rows read and judged, however densely the tree holds unreadable Notes. "Read" means
+   * returned to the server: the statement's plan may examine more rows than `size` before it returns them.
+   */
+  async noteTreeModelBatch(identity: SpaceUserIdentity, collectionIds: string[] | null, after: string | null, noteId: string | null, size: number) {
+    const rows = (await this.noteTreeScan(identity, collectionIds, noteId, size)(after)).rows;
+    const readable = await sourceLineageReadableTargets(this.db, identity.spaceId, "note", rows.map(row => row.id), { viewerUserId: identity.userId });
+    return { items: rows.filter(row => readable.has(row.id)), scanned: rows.length, last: rows.at(-1)?.id ?? null };
+  }
+
+  /** The tree's statement: at most `rows` readable-folder Notes in id order after a cursor, with their placements. */
+  private noteTreeScan(identity: SpaceUserIdentity, collectionIds: string[] | null, noteId: string | null, rows: number) {
+    const { where, params } = buildNoteScope(identity, {
+      collectionId: null, collectionIds: null, projectId: null, status: "active", q: null, limit: rows, offset: 0,
+    });
+    const target = noteId ? ` AND n.object_id = $${params.push(noteId)}` : "";
+    const scope = collectionIds?.length ? `AND EXISTS (
+      SELECT 1 FROM note_collection_items ns JOIN readable_folders f ON f.id = ns.collection_id
+       WHERE ns.space_id = n.space_id AND ns.note_id = n.object_id AND ns.collection_id = ANY($${params.push(collectionIds)}::varchar[]))` : "";
+    const cursorSlot = params.push(null), limitSlot = params.push(rows);
+    // Only metadata shown in the tree. Authorize each folder once per page, including
+    // other placements of a multi-filed note. No excerpt, hash or body is projected.
+    return (from: string | null) => this.db.query<NoteTreeRow>(
+      `WITH readable_folders AS MATERIALIZED (
+         SELECT folder.id FROM note_collections folder WHERE folder.space_id = $1 AND ${noteCollectionReadableSql("folder.id", "folder.space_id", "$2")}
+       ), selected AS (
+         SELECT n.object_id AS id, n.space_id, so.title, n.status, so.updated_at FROM ${NOTE_FROM}
+         ${where} AND ($${cursorSlot}::varchar IS NULL OR n.object_id > $${cursorSlot}::varchar)${target} ${scope}
+         ORDER BY n.object_id LIMIT $${limitSlot}
+       )
+       SELECT s.id, s.title, s.status, s.updated_at, COALESCE((
+         SELECT json_agg(json_build_object('collection_id', p.collection_id, 'sort_order', p.sort_order)
+                  ORDER BY p.created_at, p.collection_id)
+           FROM note_collection_items p JOIN readable_folders f ON f.id = p.collection_id
+          WHERE p.space_id = s.space_id AND p.note_id = s.id
+       ), '[]'::json) AS placements FROM selected s ORDER BY s.id`, params.map((value, index) => index === cursorSlot - 1 ? from : value),
+    );
+  }
+
+  async evaluateNoteQuery(identity: SpaceUserIdentity, definition: NoteQueryRequest): Promise<NoteQueryResult> {
+    return withQueryableTransaction(this.db, async (tx) => {
+      await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+      await tx.query("SET LOCAL statement_timeout = '4s'");
+      if ('host_note_id' in definition) {
+        const resource = contentResourceDefinition("space_object")!;
+        const host = await tx.query(
+          `SELECT 1 FROM ${NOTE_FROM}
+            WHERE n.object_id = $1 AND n.space_id = $2 AND n.status <> 'deleted' AND so.deleted_at IS NULL
+              AND ${contentReadSql("space_object", "so", "$3")}
+              AND ${contentAccessLevelSql({ definition: resource, alias: "so", userExpr: "$3" })} = 'full'`,
+          [definition.host_note_id, identity.spaceId, identity.userId],
+        );
+        if (!host.rows.length || !(await sourceLineageReadable(
+          tx, identity.spaceId, "note", [definition.host_note_id], { viewerUserId: identity.userId },
+        ))) throw new HttpError(404, "Note query unavailable");
+      }
+      if (definition.project_id && !(await accessibleProjectIds(
+        tx, identity.spaceId, identity.userId, [definition.project_id],
+      )).has(definition.project_id)) return { items: [], has_more: false };
+
+      const { rows } = await this.readNoteRows<NoteQueryResult["items"][number]>(tx, identity, {
+        status: definition.status,
+        projectId: definition.project_id,
+        collectionId: definition.collection_id,
+        collectionIds: null,
+        reviewSharedNotes: !('host_note_id' in definition),
+        q: definition.q,
+        limit: NOTE_QUERY_RESULT_LIMIT + 1,
+        offset: 0,
+      }, "summary");
+      const visibleRows = rows.slice(0, NOTE_QUERY_RESULT_LIMIT);
+      const lineage = await sourceLineageReadableTargets(tx, identity.spaceId, "note", visibleRows.map(row => row.id), {
+        viewerUserId: identity.userId,
+      });
+      return {
+        items: visibleRows.map(row => ({
+          id: row.id, title: row.title, excerpt: lineage.has(row.id) ? row.excerpt : null, status: row.status,
+        })),
+        has_more: rows.length > NOTE_QUERY_RESULT_LIMIT,
+      };
+    });
+  }
+
   private async readNotePage(db: Queryable, identity: SpaceUserIdentity, filters: NoteListFilters): Promise<Record<string, unknown>> {
+    const { rows, total } = await this.readNoteRows<WithAccessLevel<NoteSummaryRow>>(db, identity, filters, "page");
+    const bodyReadable = await sourceLineageReadableTargets(db, identity.spaceId, "note", rows.map((row) => row.id), { viewerUserId: identity.userId });
+    // A Note whose lineage is hidden keeps its title only: its excerpt is derived text, as in a Note query.
+    return page(rows.map((row) => noteSummaryOut(bodyReadable.has(row.id) ? row : { ...row, effective_access_level: "summary", excerpt: null })), total, filters.limit, filters.offset);
+  }
+
+  /**
+   * One bounded batch of the browser's Note list for the Web personal Assistant's model (`notesModelPage`): the list's
+   * own scope, filters and order, at most `limit` candidate Notes from `offset`, in one statement and with no count of
+   * the matches. A text query matches in that statement by title or body; a body-only match whose Source lineage the
+   * reader cannot read is left out of `items` as the browser's list leaves it out, judged on this batch's rows alone,
+   * never on every match. `scanned` counts every candidate read, those included, so the caller's budget bounds the rows
+   * read and judged. Rows are the list's own (`noteSummaryOut`, a hidden lineage's excerpt withheld). The bound is on
+   * the candidates returned and judged here; the statement's plan may examine more rows than `limit` to find them.
+   */
+  async noteListModelBatch(identity: SpaceUserIdentity, filters: NoteListFilters): Promise<{ items: Record<string, unknown>[]; scanned: number }> {
     const { where: scope, params } = buildNoteScope(identity, filters);
-    // The membership join exists only to answer "is this note in *that* folder,
-    // and where in its order" — a single collection, so it contributes at most
-    // one row. Do not join it unconditionally. Every note would be multiplied
-    // by its placements, and the page rows and the DISTINCT count would
-    // disagree for any note filed in two folders.
-    const membershipJoin = filters.collectionId
-      ? `LEFT JOIN note_collection_items nci_filter
-           ON nci_filter.note_id = n.object_id
-          AND nci_filter.space_id = n.space_id`
-      : "";
+    let where = scope, matched = "";
+    if (filters.q) {
+      const slot = `$${params.push(`%${escapeLikePattern(filters.q)}%`)}`;
+      const titleMatch = `so.title ILIKE ${slot} ESCAPE '\\'`;
+      where = `${scope} AND (${titleMatch} OR ${bodyMatchSql("n.plain_text", slot, "$2")})`;
+      // What `readNoteRows` judges a body-only match by: matched by its title, or carrying any provenance edge.
+      matched = `, (${titleMatch}) IS TRUE AS model_title_match, EXISTS (
+          SELECT 1 FROM provenance_links pl
+           WHERE pl.space_id = n.space_id AND pl.target_type = 'note' AND pl.target_id = n.object_id
+        ) AS model_lineaged`;
+    }
+    type Row = WithAccessLevel<NoteSummaryRow> & { model_title_match?: boolean; model_lineaged?: boolean };
+    const { rows } = await this.db.query<Row>(
+      `SELECT ${noteColumnsWithAccess("$2", false)}${matched}
+         FROM ${NOTE_FROM}
+         ${notePlacementsJoin("$2")}
+         ${noteMembershipJoin(filters)}
+        ${where}
+        ORDER BY ${noteListOrder(filters)}
+        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, filters.limit, filters.offset],
+    );
+    const readable = await sourceLineageReadableTargets(this.db, identity.spaceId, "note", rows.map(row => row.id), { viewerUserId: identity.userId });
+    const items = rows
+      .filter(row => !filters.q || row.model_title_match || !row.model_lineaged || readable.has(row.id))
+      .map(({ model_title_match: _title, model_lineaged: _lineaged, ...row }) =>
+        noteSummaryOut(readable.has(row.id) ? row : { ...row, effective_access_level: "summary", excerpt: null }));
+    return { items, scanned: rows.length };
+  }
+
+  private async readNoteRows<Row extends { id: string }>(db: Queryable, identity: SpaceUserIdentity, filters: NoteListFilters, projection: "page" | "summary") {
+    const { where: scope, params } = buildNoteScope(identity, filters);
+    const membershipJoin = noteMembershipJoin(filters);
     let where = scope;
     if (filters.q) {
-      const slot = `$${params.push(`%${filters.q}%`)}`;
+      const slot = `$${params.push(`%${escapeLikePattern(filters.q)}%`)}`;
+      const titleMatch = `so.title ILIKE ${slot} ESCAPE '\\'`;
       const bodyMatch = bodyMatchSql("n.plain_text", slot, "$2");
       const candidates = await db.query<{ id: string }>(
         `SELECT n.object_id AS id
            FROM ${NOTE_FROM} ${membershipJoin}
-          ${scope} AND ${bodyMatch}
+          ${scope} AND (${titleMatch}) IS NOT TRUE AND ${bodyMatch}
+            -- Any provenance edge: a Note derived from a Note, Artifact or Memory entry carries that record's lineage.
             AND EXISTS (
               SELECT 1 FROM provenance_links pl
-               WHERE pl.space_id = n.space_id AND pl.target_type = 'note'
-                 AND pl.target_id = n.object_id AND pl.source_type = ANY($${params.length + 1}::varchar[])
+               WHERE pl.space_id = n.space_id AND pl.target_type = 'note' AND pl.target_id = n.object_id
             )`,
-        [...params, [...SOURCE_LINEAGE_PROVENANCE_TYPES]],
+        params,
       );
       const ids = candidates.rows.map((row) => row.id);
       const readable = await sourceLineageReadableTargets(db, identity.spaceId, "note", ids, { viewerUserId: identity.userId });
       const denied = ids.filter((id) => !readable.has(id));
       const lineage = denied.length ? ` AND n.object_id <> ALL($${params.push(denied)}::varchar[])` : "";
-      where = `${scope} AND (so.title ILIKE ${slot} OR (${bodyMatch}${lineage}))`;
+      where = `${scope} AND (${titleMatch} OR (${bodyMatch}${lineage}))`;
     }
-    const total = await db.query<{ total: string }>(
+    const total = projection === "page" ? await db.query<{ total: string }>(
       `SELECT count(DISTINCT n.object_id)::text AS total
          FROM ${NOTE_FROM}
          ${membershipJoin}
         ${where}`,
       params,
-    );
-    const rows = await db.query<WithAccessLevel<NoteRow>>(
-      `SELECT ${noteColumnsWithAccess("$2")}
+    ) : null;
+    const columns = projection === "page" ? noteColumnsWithAccess("$2", false) : "n.object_id AS id, so.title, so.summary AS excerpt, n.status";
+    const rows = await db.query<Row>(
+      `SELECT ${columns}
          FROM ${NOTE_FROM}
-         ${notePlacementsJoin("$2")}
+         ${projection === "page" ? notePlacementsJoin("$2") : ""}
          ${membershipJoin}
         ${where}
-        ORDER BY ${filters.collectionId ? "nci_filter.sort_order ASC," : ""} so.updated_at DESC, n.object_id DESC
+        ORDER BY ${noteListOrder(filters)}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, filters.limit, filters.offset],
     );
-    const bodyReadable = await sourceLineageReadableTargets(db, identity.spaceId, "note", rows.rows.map((row) => row.id), { viewerUserId: identity.userId });
-    return page(rows.rows.map((row) => noteSummaryOut(bodyReadable.has(row.id) ? row : { ...row, effective_access_level: "summary" })), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    return { rows: rows.rows, total: countFromRow(total?.rows[0]) };
   }
 
   async listNoteCollections(identity: SpaceUserIdentity): Promise<Record<string, unknown>[]> {
@@ -1370,10 +1582,11 @@ export class PgKnowledgeRepository {
     await assertNoteEntryInvariant(this.db, identity.spaceId, lockedNotes);
   }
 
-  async getNote(identity: SpaceUserIdentity, noteId: string): Promise<Record<string, unknown> | null> {
+  /** `logRead: false` for a redisplay of a Note already read: its detail read is not logged again (B11). */
+  async getNote(identity: SpaceUserIdentity, noteId: string, options: { logRead?: boolean } = {}): Promise<Record<string, unknown> | null> {
     const row = await this.getNoteRow(identity, noteId);
     if (!row) return null;
-    await recordDetailRead(this.db, {
+    if (options.logRead !== false) await recordDetailRead(this.db, {
       spaceId: identity.spaceId,
       viewerUserId: identity.userId,
       resourceType: "space_object",
@@ -1728,15 +1941,31 @@ export class PgKnowledgeRepository {
     return (await this.getNote(identity, noteId))!;
   }
 
-  async listNoteRevisions(identity: SpaceUserIdentity, noteId: string, limit?: number): Promise<Array<Record<string, unknown>>> {
+  /**
+   * A Note's revisions, newest first. Each names the Run that wrote it
+   * (`created_by_run_id`) only when the reader may read that Run's body, as a
+   * Memory version does. `logRead: false` for a redisplay of revisions
+   * already read: the detail read is not logged again (B11).
+   */
+  async listNoteRevisions(
+    identity: SpaceUserIdentity, noteId: string, limit?: number, options: { logRead?: boolean } = {},
+  ): Promise<Array<Record<string, unknown>>> {
     const note = await this.getNoteRow(identity, noteId);
     // Every revision is a whole body, so a summary-level reader gets the
     // note's summary and not its history.
     if (!note || bodyWithheld(note.effective_access_level)) throw new HttpError(404, "Note not found");
     // Revisions release whole bodies just like the detail reader. Audit the
     // registered root before releasing any historical content (B11).
-    await recordDetailRead(this.db,{spaceId:identity.spaceId,viewerUserId:identity.userId,resourceType:'space_object',resourceId:noteId});
-    return listNoteRevisionRows(this.db, { spaceId: identity.spaceId, noteId, limit });
+    if (options.logRead !== false) {
+      await recordDetailRead(this.db,{spaceId:identity.spaceId,viewerUserId:identity.userId,resourceType:'space_object',resourceId:noteId});
+    }
+    const rows = await listNoteRevisionRows(this.db, { spaceId: identity.spaceId, noteId, limit });
+    const runIds = [...new Set(rows.map(row => row.created_by_run_id).filter((id): id is string => typeof id === "string" && id !== ""))];
+    const readableRuns = runIds.length ? new Set((await this.db.query<{ id: string }>(
+      `SELECT r.id FROM runs r WHERE r.space_id=$1 AND r.id=ANY($2::varchar[]) AND ${runBodyReadableSql("r", "$3")}`,
+      [identity.spaceId, runIds, identity.userId],
+    )).rows.map(row => row.id)) : new Set<string>();
+    return rows.map(row => typeof row.created_by_run_id === "string" && readableRuns.has(row.created_by_run_id) ? row : { ...row, created_by_run_id: null });
   }
 
   /** History/trash control admission: Project authority precedes the note lock.
@@ -1814,6 +2043,54 @@ export class PgKnowledgeRepository {
    * The inbox is found by its `project_role`, never by title. Do not resolve
    * it by title.
    */
+  async captureReaderExcerpt(
+    identity: SpaceUserIdentity, projectId: string, source: { item_id: string; artifact_id: string }, text: string,
+  ): Promise<string> {
+    return withNoteWrites(this.db, async scope => {
+      const item = (await scope.db.query<{ connection_id: string | null; content: string | null }>(
+        `SELECT i.connection_id, a.content FROM source_items i
+           JOIN artifacts a ON a.space_id=i.space_id AND a.id=i.extracted_artifact_id
+          WHERE i.space_id=$1 AND i.id=$2 AND a.id=$3 AND i.deleted_at IS NULL
+            AND a.artifact_type='source_reader_document'
+            AND a.metadata_json->>'reading_role' IS DISTINCT FROM 'analysis'
+            AND a.metadata_json->>'extraction_method' IN ('structured_html_v1','markdown_v1','plain_text_v1','pdf_text_v1')
+          FOR SHARE OF i`,
+        [identity.spaceId, source.item_id, source.artifact_id],
+      )).rows[0];
+      if (!item) throw new HttpError(404, "Reader original not found");
+      const access = await assertDocumentReadable(scope.db, identity, "source_item", source.item_id);
+      if (access.projectId && access.projectId !== projectId) throw new HttpError(404, "Reader original not found");
+      await assertArtifactReadable(scope.db, identity, source.artifact_id, "Reader original not found");
+      if (!item.content || !readerOriginalContainsSelection(item.content, text)) {
+        throw new NoteLinkRefusal(409, "The selection no longer matches the Reader original");
+      }
+      const href = `/spaces/${encodeURIComponent(identity.spaceId)}/library/items/${encodeURIComponent(source.item_id)}?projectId=${encodeURIComponent(projectId)}`;
+      const created = await scope.create({
+        spaceId: identity.spaceId,
+        actor: { userId: identity.userId },
+        title: "Reader excerpt",
+        summary: "",
+        visibility: "private",
+        primaryProjectId: projectId,
+        doc: { type: "doc", content: [{ type: "paragraph", content: [
+          { type: "text", text },
+          { type: "hardBreak" },
+          { type: "text", text: "Source", marks: [{ type: "link", attrs: { href } }] },
+        ] }] },
+        contentFormat: "prosemirror_json",
+      });
+      await recordNoteSourceItemLineage(scope.db, {
+        spaceId: identity.spaceId,
+        noteId: created.id,
+        pins: new Map([[source.item_id, item.connection_id ? [item.connection_id] : []]]),
+        readerArtifactId: source.artifact_id,
+      });
+      const repo = new PgKnowledgeRepository(scope.db);
+      if (!await repo.getNoteRow(identity, created.id)) throw new HttpError(404, "Reader original not found");
+      return created.id;
+    });
+  }
+
   async jotNoteForObject(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const targetId = optionalString(body.target_id);
     const text = requiredString(body.text, "text");
@@ -2054,6 +2331,7 @@ export class PgKnowledgeRepository {
       `SELECT nl.id, nl.space_id,
               nl.from_object_id, from_so.object_type AS from_object_type,
               nl.to_object_id, to_so.object_type AS to_object_type,
+              from_so.title AS from_title, to_so.title AS to_title,
               nl.link_type AS link_type, nl.status, nl.confidence,
               nl.metadata_json, nl.created_by_user_id,
               nl.created_at, nl.updated_at
@@ -2069,15 +2347,270 @@ export class PgKnowledgeRepository {
         ORDER BY nl.created_at DESC, nl.id DESC`,
       [identity.spaceId, identity.userId, objectId],
     );
-    return rows.rows.map(noteLinkAsEntityLinkOut);
+    return (await this.lineageReadableLinks(identity, rows.rows)).map(noteLinkAsEntityLinkOut);
+  }
+
+  /** Called inside one read snapshot so ACL, lineage and revision agree. */
+  async readNoteBlockReference(
+    identity: SpaceUserIdentity,
+    pointer: NoteBlockReference,
+    { validator, logRead = true }: { validator?: string; logRead?: boolean } = {},
+  ):
+    Promise<{ etag: string; body: NoteBlockReferenceRead | null }> {
+    const unavailable = () => new HttpError(404, "Note block unavailable");
+    const note = await this.getNoteRow(identity, pointer.noteId);
+    if (note?.effective_access_level !== "full" || note.status !== "active" || note.deleted_at || note.archived_at) throw unavailable();
+
+    const doc = pointer.version === null ? note.content_json : (await this.db.query<{ content_json: unknown }>(
+      `SELECT content_json FROM note_revisions WHERE space_id=$1 AND note_id=$2 AND version=$3`,
+      [identity.spaceId, pointer.noteId, pointer.version],
+    )).rows[0]?.content_json;
+    const block = referencedBlock(doc, pointer.sourceBlockId);
+    if (!block) throw unavailable();
+
+    const body: NoteBlockReferenceRead = {
+      version: pointer.version ?? (numberValue(note.version) ?? 1),
+      content_json: { type: "doc", content: [block] },
+    };
+    const etag = '"' + createHash("sha256").update(JSON.stringify([
+      identity.spaceId, identity.userId, note.owner_user_id, pointer, body,
+    ])).digest("hex") + '"';
+    // The validator can only elide an unchanged body, never the current access check.
+    if (validator === etag) return { etag, body: null };
+
+    if (logRead) await recordDetailRead(this.db, {
+      spaceId: identity.spaceId,
+      viewerUserId: identity.userId,
+      resourceType: "space_object",
+      resourceId: pointer.noteId,
+    });
+    return { etag, body };
+  }
+
+  /** {@link noteBlockBacklinks} in one read-only snapshot: the target's gate, the lineage preflight and the blocks. */
+  async readNoteBlockBacklinks(identity: SpaceUserIdentity, noteId: string, frontendOrigin?: string) {
+    return this.inReadSnapshot(repository => repository.noteBlockBacklinks(identity, noteId, frontendOrigin));
+  }
+
+  async noteBlockBacklinks(identity: SpaceUserIdentity, noteId: string, frontendOrigin?: string) {
+    const target = await this.getNoteRow(identity, noteId);
+    if (target?.effective_access_level !== "full") throw new HttpError(404, "Note not found");
+    return this.findNoteTargetBacklinks(identity, noteId, frontendOrigin);
+  }
+
+  private findNoteTargetBacklinks(identity: SpaceUserIdentity, noteId: string, frontendOrigin?: string) {
+    const note = escapeBacklinkRegex(encodeURIComponent(noteId));
+    return findNoteBlockBacklinks(this.db, identity, noteId,
+      `(knowledge|projects/[^/?#]+)/notes/${note}([?#].*)?`, frontendOrigin);
+  }
+
+  private async readableCitationTasks(identity: SpaceUserIdentity, ids: string[]) {
+    if (!ids.length) return [];
+    const definition = contentResourceDefinition("task")!;
+    return (await this.db.query<{ id: string; project_id: string | null; title: string }>(
+      `SELECT t.id, t.project_id, t.title FROM tasks t
+        WHERE t.space_id=$1 AND t.id=ANY($2::varchar[]) AND t.deleted_at IS NULL
+          AND ${contentReadSql("task", "t", "$3")}
+          AND ${contentAccessLevelSql({ definition, alias: "t", userExpr: "$3" })} = 'full'`,
+      [identity.spaceId, ids, identity.userId],
+    )).rows;
+  }
+
+  async taskBlockBacklinks(identity: SpaceUserIdentity, taskId: string, frontendOrigin?: string) {
+    const [task] = await this.readableCitationTasks(identity, [taskId]);
+    if (!task) throw new HttpError(404, "Task not found");
+    const project = task.project_id && escapeBacklinkRegex(encodeURIComponent(task.project_id));
+    const id = escapeBacklinkRegex(encodeURIComponent(taskId));
+    return findNoteBlockBacklinks(this.db, identity, taskId,
+      `${project ? `(projects/${project}/)?` : ""}tasks/${id}([?#].*)?`, frontendOrigin);
+  }
+
+  async projectFileBlockBacklinks(
+    identity: SpaceUserIdentity, projectId: string, folderId: string, filePath: string, frontendOrigin?: string,
+  ) {
+    const project = escapeBacklinkRegex(encodeURIComponent(projectId));
+    const folder = escapeBacklinkRegex(new URLSearchParams({ folder: folderId }).toString());
+    const path = escapeBacklinkRegex(new URLSearchParams({ path: filePath }).toString());
+    // Other query parameters are allowed, but the first folder/path values
+    // must be the values the Project Files page actually uses.
+    const other = "((?!(folder|path)(=|&|#|$))[^&#]+&)*";
+    const search = `${other}(${folder}&${other}${path}|${path}&${other}${folder})`;
+    return findNoteBlockBacklinks(this.db, identity, null, `projects/${project}/files\\?${search}([&#].*)?`, frontendOrigin);
+  }
+
+  async artifactBlockBacklinks(identity: SpaceUserIdentity, artifactId: string, frontendOrigin?: string) {
+    await assertArtifactReadable(this.db, identity, artifactId, "File not found", null);
+    const id = escapeBacklinkRegex(encodeURIComponent(artifactId));
+    return findNoteBlockBacklinks(this.db, identity, artifactId, `artifacts/${id}([?#].*)?`, frontendOrigin);
+  }
+
+  private async readableCitationConversations(identity: SpaceUserIdentity, ids: string[]) {
+    if (!ids.length) return [];
+    return (await this.db.query<{ id: string; project_id: string; room_id: string; title: string | null }>(
+      `SELECT s.id, s.project_id, s.room_id, s.title FROM sessions s
+        WHERE s.space_id=$1 AND s.id=ANY($2::varchar[]) AND s.status='active'
+          AND ${roomSessionReadAccessSql("s.space_id", "s.room_id", "s.id", "$3")}`,
+      [identity.spaceId, ids, identity.userId],
+    )).rows;
+  }
+
+  async conversationBlockBacklinks(identity: SpaceUserIdentity, sessionId: string, frontendOrigin?: string) {
+    const [session] = await this.readableCitationConversations(identity, [sessionId]);
+    if (!session) throw new HttpError(404, "Conversation not found");
+    return findNoteBlockBacklinks(this.db, identity, sessionId,
+      roomCitationPattern(session.project_id, session.room_id, sessionId), frontendOrigin);
+  }
+
+  async objectBlockBacklinks(identity: SpaceUserIdentity, objectId: string, frontendOrigin?: string) {
+    const target = await this.requireVisibleSpaceObject(identity, objectId, "Object not found");
+    if (await contentDecisionFromDb(this.db, identity, "space_object", objectId) !== "full") {
+      throw new HttpError(404, "Object not found");
+    }
+    const id = escapeBacklinkRegex(encodeURIComponent(objectId));
+    switch (target.object_type) {
+      case "knowledge_item":
+        return findNoteBlockBacklinks(this.db, identity, objectId, `knowledge/wiki/${id}([?#].*)?`, frontendOrigin);
+      case "inquiry_thread":
+        if (target.primary_project_id) return findNoteBlockBacklinks(this.db, identity, objectId,
+          inquiryCitationPattern(target.primary_project_id, objectId), frontendOrigin);
+        break;
+    }
+    throw new HttpError(404, "Object not found");
+  }
+
+  async sourceItemBlockBacklinks(identity: SpaceUserIdentity, itemId: string, frontendOrigin?: string) {
+    await assertDocumentReadable(this.db, identity, "source_item", itemId);
+    const item = escapeBacklinkRegex(encodeURIComponent(itemId));
+    return findNoteBlockBacklinks(this.db, identity, itemId,
+      `library/items/${item}(\\?projectId=[^?&#/]+)?`, frontendOrigin);
+  }
+
+  /** One read snapshot for root, both directions, and every endpoint policy check. */
+  async noteRelationGraph(identity: SpaceUserIdentity, noteId: string, frontendOrigin?: string) {
+    const note = await this.getNoteRow(identity, noteId);
+    if (note?.effective_access_level !== "full" || note.status !== "active" || note.deleted_at) {
+      throw new HttpError(404, "Note not found");
+    }
+    const relations: { node: GraphProjectionNode; incoming: boolean; kind: string }[] = [];
+    const notePath = (id: string) => `/knowledge/notes/${encodeURIComponent(id)}`;
+    const incomingBlocks = await this.findNoteTargetBacklinks(identity, noteId, frontendOrigin);
+    for (const block of incomingBlocks) {
+      relations.push({
+        node: {
+          id: JSON.stringify(["block", block.note_id, block.block_id]),
+          kind: "note", label: block.title, subtitle: block.excerpt,
+          metadata: { path: `${notePath(block.note_id)}#note-block-${encodeURIComponent(block.block_id)}` },
+        },
+        incoming: true, kind: "references",
+      });
+    }
+
+    const citations = noteCitationPaths(note.content_json, identity.spaceId, frontendOrigin);
+    const outgoingLinks = await this.readNoteLinks(identity, noteId, false);
+    const incomingLinks = await this.readNoteLinks(identity, noteId, true);
+    const objectIds = new Set([...outgoingLinks.map(link => link.to_object_id), ...incomingLinks.map(link => link.from_object_id)]);
+    const idsFor = (kind: string) => [...new Set(citations.filter(citation => citation.kind === kind).map(citation => citation.id))];
+    for (const kind of ["note", "knowledge_item", "inquiry_thread"]) {
+      for (const id of idsFor(kind)) objectIds.add(id);
+    }
+    objectIds.delete(noteId);
+    const objects = await this.readableGraphObjects(identity, [...objectIds]);
+    const tasks = new Map((await this.readableCitationTasks(identity, idsFor("task"))).map(row => [row.id, row]));
+    const sessions = new Map((await this.readableCitationConversations(identity, idsFor("conversation"))).map(row => [row.id, row]));
+    const items = new Map((await readableSourceItemsForDocument(this.db, identity, idsFor("source_item"))).map(row => [row.id, row]));
+    const artifacts = await readableArtifactCitationTitles(this.db, identity, idsFor("artifact"));
+
+    const outgoingReferences = new Set<string>();
+    for (const { kind, id, path, rawPath, url, project } of citations) {
+      if (outgoingReferences.size > NOTE_RELATION_LIMIT) break;
+      let node: GraphProjectionNode | undefined;
+      if (kind === "conversation") {
+        const session = sessions.get(id);
+        if (session && matchesCitationPath(rawPath, roomCitationPattern(session.project_id, session.room_id, id))) {
+          const search = new URLSearchParams({ room: session.room_id, conversation: id });
+          node = { id: JSON.stringify([kind, id]), kind, label: session.title ?? id, metadata: { path: `${path}?${search}` } };
+        }
+      } else if (kind === "task") {
+        const task = tasks.get(id);
+        if (task && (!project || project === encodeURIComponent(task.project_id ?? ""))) {
+          node = { id: JSON.stringify([kind, id]), kind, label: task.title, metadata: { path } };
+        }
+      } else if (kind === "source_item") {
+        const item = items.get(id);
+        if (item && (!url.search || url.searchParams.get("projectId") === item.project_id)) {
+          node = { id: JSON.stringify([kind, id]), kind, label: item.title, metadata: { path: path + url.search } };
+        }
+      } else if (kind === "artifact") {
+        const label = await artifacts.get(id)?.();
+        if (label !== undefined) node = { id: JSON.stringify([kind, id]), kind, label, metadata: { path } };
+      } else {
+        const endpoint = objects.get(id);
+        if (!endpoint) continue;
+        const { node: target, projectId } = endpoint;
+        if (target.kind !== kind || !target.metadata?.path) continue;
+        if (kind === "inquiry_thread" &&
+            (!projectId || !matchesCitationPath(rawPath, inquiryCitationPattern(projectId, id)))) continue;
+        node = kind === "note" && /^#note-(?:block|version)-/.test(url.hash) ? {
+          ...target, id: JSON.stringify(["citation", id, url.hash]),
+          metadata: { path: target.metadata.path + url.hash },
+        } : target;
+      }
+      if (node) {
+        outgoingReferences.add(node.id);
+        relations.push({ node, incoming: false, kind: "references" });
+      }
+    }
+
+    for (const [incoming, links] of [[false, outgoingLinks], [true, incomingLinks]] as const) {
+      for (const link of links) {
+        const target = objects.get(incoming ? link.from_object_id : link.to_object_id);
+        if (target) relations.push({ node: target.node, incoming, kind: link.link_type });
+      }
+    }
+    return noteRelationProjection({ id: noteId, kind: "note", label: note.title ?? "" }, relations);
+  }
+
+  private async readableGraphObjects(identity: SpaceUserIdentity, ids: string[]) {
+    const nodes = new Map<string, { node: GraphProjectionNode; projectId: string | null }>();
+    if (!ids.length) return nodes;
+    const definition = contentResourceDefinition("space_object")!;
+    const { rows } = await this.db.query<Pick<SpaceObjectRow, "id" | "object_type" | "title" | "primary_project_id">>(
+      `SELECT so.id, so.object_type, so.title, so.primary_project_id
+         FROM space_objects so
+         LEFT JOIN notes n ON n.space_id=so.space_id AND n.object_id=so.id
+        WHERE so.space_id=$1 AND so.id=ANY($2::varchar[]) AND so.deleted_at IS NULL
+          AND (so.object_type IN ('knowledge_item', 'inquiry_thread', 'claim', 'source')
+               OR (so.object_type='note' AND n.status='active'))
+          AND ${contentReadSql("space_object", "so", "$3")}
+          AND ${contentAccessLevelSql({ definition, alias: "so", userExpr: "$3" })} = 'full'`,
+      [identity.spaceId, ids, identity.userId],
+    );
+    const notes = await sourceLineageReadableTargets(this.db, identity.spaceId, "note",
+      rows.filter(row => row.object_type === "note").map(row => row.id), { viewerUserId: identity.userId });
+    for (const { id, object_type: kind, title, primary_project_id: projectId } of rows) {
+      if (kind === "note" && !notes.has(id)) continue;
+      if (kind === "inquiry_thread" && !projectId) continue;
+      const encoded = encodeURIComponent(id);
+      const path = kind === "note" ? `/knowledge/notes/${encoded}`
+        : kind === "knowledge_item" ? `/knowledge/wiki/${encoded}`
+          : kind === "inquiry_thread" && projectId ? `/projects/${encodeURIComponent(projectId)}/inquiry?thread=${encoded}`
+            : undefined;
+      nodes.set(id, { projectId, node: { id, kind, label: title ?? "", metadata: path ? { path } : undefined } });
+    }
+    return nodes;
   }
 
   async noteLinks(identity: SpaceUserIdentity, noteId: string, backlinks = false): Promise<Record<string, unknown>[]> {
     if (!(await this.getNoteRow(identity, noteId))) throw new HttpError(404, "Note not found");
+    return (await this.readNoteLinks(identity, noteId, backlinks)).map(noteLinkAsEntityLinkOut);
+  }
+
+  private async readNoteLinks(identity: SpaceUserIdentity, noteId: string, backlinks: boolean) {
     const rows = await this.db.query<NoteLinkRow>(
       `SELECT nl.id, nl.space_id,
               nl.from_object_id, from_so.object_type AS from_object_type,
               nl.to_object_id, to_so.object_type AS to_object_type,
+              from_so.title AS from_title, to_so.title AS to_title,
               nl.link_type AS link_type, nl.status, nl.confidence,
               nl.metadata_json, nl.created_by_user_id,
               nl.created_at, nl.updated_at
@@ -2098,7 +2631,22 @@ export class PgKnowledgeRepository {
         ORDER BY nl.created_at DESC, nl.id DESC`,
       [identity.spaceId, identity.userId, noteId],
     );
-    return rows.rows.map(noteLinkAsEntityLinkOut);
+    return this.lineageReadableLinks(identity, rows.rows);
+  }
+
+  /**
+   * The links whose Note ends the reader may read through their Source lineage
+   * too. A Note whose lineage is not readable is hidden here as in its detail
+   * read and the graph (`getNoteRow`, `readableGraphObjects`): no title or link
+   * of it shows.
+   */
+  private async lineageReadableLinks(identity: SpaceUserIdentity, rows: NoteLinkRow[]): Promise<NoteLinkRow[]> {
+    const notes = [...new Set(rows.flatMap(row => [
+      ...(row.from_object_type === "note" ? [row.from_object_id] : []), ...(row.to_object_type === "note" ? [row.to_object_id] : []),
+    ]))];
+    const readable = await sourceLineageReadableTargets(this.db, identity.spaceId, "note", notes, { viewerUserId: identity.userId });
+    return rows.filter(row => (row.from_object_type !== "note" || readable.has(row.from_object_id))
+      && (row.to_object_type !== "note" || readable.has(row.to_object_id)));
   }
 
   /**
@@ -2261,7 +2809,7 @@ export class PgKnowledgeRepository {
     const params: unknown[] = [identity.spaceId, identity.userId];
     const clauses = [
       "ki.space_id = $1",
-      this.readableSpaceObjectClause("so"),
+      knowledgeItemReadableSql("so", "$2"),
     ];
     const add = (value: unknown): string => {
       params.push(value);
@@ -2275,8 +2823,8 @@ export class PgKnowledgeRepository {
     if (filters.projectId) clauses.push(`so.primary_project_id = ${add(filters.projectId)}`);
     if (filters.projectFolderId) clauses.push(`so.project_folder_id = ${add(filters.projectFolderId)}`);
     if (filters.q) {
-      const slot = add(`%${filters.q}%`);
-      clauses.push(`(so.title ILIKE ${slot} OR ${bodyMatchSql("ki.content", slot, "$2")})`);
+      const slot = add(`%${escapeLikePattern(filters.q)}%`);
+      clauses.push(`(so.title ILIKE ${slot} ESCAPE '\\' OR ${bodyMatchSql("ki.content", slot, "$2")})`);
     }
     return { where: `WHERE ${clauses.join(" AND ")}`, params };
   }
@@ -2303,9 +2851,9 @@ export class PgKnowledgeRepository {
     if (filters.status) clauses.push(`c.status = ${add(filters.status)}`);
     if (filters.subjectObjectId) clauses.push(`c.subject_object_id = ${add(filters.subjectObjectId)}`);
     if (filters.q) {
-      const slot = add(`%${filters.q}%`);
+      const slot = add(`%${escapeLikePattern(filters.q)}%`);
       clauses.push(
-        `(so.title ILIKE ${slot}`
+        `(so.title ILIKE ${slot} ESCAPE '\\'`
         + ` OR ${bodyMatchSql("c.claim_text", slot, "$2")}`
         + ` OR ${bodyMatchSql("c.subject_text", slot, "$2")})`,
       );
@@ -2313,8 +2861,65 @@ export class PgKnowledgeRepository {
     return { where: `WHERE ${clauses.join(" AND ")}`, params };
   }
 
+  /**
+   * Runs a body-searched list in one committed snapshot when this repository
+   * owns its connection (as `listNotes` does): the body candidates, their
+   * lineage, the denied set, `total` and the page all read the same rows, so
+   * an edit committed between them cannot make a body the reader may not
+   * read move the count or the page. An existing transaction supplies its own
+   * isolation.
+   */
+  private async inReadSnapshot<T>(read: (repository: PgKnowledgeRepository) => Promise<T>): Promise<T> {
+    return withReadSnapshot(this.db, async (db) => read(db === this.db ? this : new PgKnowledgeRepository(db)));
+  }
+
+  /**
+   * Adds a text query to a Knowledge item or claim list: a row matches by its
+   * title, or by its body only while the reader reads the row's whole Source
+   * lineage (`readableObjectLineage`, as `withSourceLineage` withholds that
+   * body). Rows that match by body alone are checked first, so a body the
+   * reader may not read never decides a match, the page or `total` — as a
+   * Note query does (`readNoteRows`).
+   */
+  private async withLineageBodySearch(
+    identity: SpaceUserIdentity, base: { where: string; params: unknown[] }, q: string | null,
+    from: string, idColumn: string, bodyColumns: readonly string[],
+  ): Promise<{ where: string; params: unknown[] }> {
+    if (!q) return base;
+    const params = [...base.params];
+    const slot = `$${params.push(`%${escapeLikePattern(q)}%`)}`;
+    const titleMatch = `so.title ILIKE ${slot} ESCAPE '\\'`;
+    const bodyMatch = `(${bodyColumns.map(column => bodyMatchSql(column, slot, "$2")).join(" OR ")})`;
+    const candidates = await this.db.query<{ id: string }>(
+      `SELECT ${idColumn} AS id FROM ${from} ${base.where} AND (${titleMatch}) IS NOT TRUE AND ${bodyMatch}`,
+      params,
+    );
+    const ids = candidates.rows.map(row => row.id);
+    const readable = await readableObjectLineage(this.db, identity, ids.map(id => ({ resource_type: "space_object", id })));
+    const denied = ids.filter(id => !readable.has(`space_object:${id}`));
+    const lineage = denied.length ? ` AND ${idColumn} <> ALL($${params.push(denied)}::varchar[])` : "";
+    return { where: `${base.where} AND (${titleMatch} OR (${bodyMatch}${lineage}))`, params };
+  }
+
   private readableSpaceObjectClause(alias: string, userParam = "$2"): string {
     return contentReadSql("space_object", alias, userParam);
+  }
+
+  /**
+   * A Knowledge item's or claim's text is derived from its Sources, so the
+   * reader gets it only while they read its whole Source lineage
+   * (`readableObjectLineage`: an item's provenance; a claim's evidence
+   * connections, cited objects — a Note's captured text, a cited claim's own
+   * evidence — and typed references, whether or not the reader sees those
+   * evidence rows). Otherwise the row is read at summary level, as a Note list
+   * row whose lineage is hidden, and its excerpt is withheld with the body.
+   */
+  private async withSourceLineage<Row extends { id: string; effective_access_level: string; excerpt: string | null }>(
+    identity: SpaceUserIdentity, rows: ReadonlyArray<Row | null>,
+  ): Promise<Row[]> {
+    const present = rows.filter((row): row is Row => !!row);
+    const readable = await readableObjectLineage(this.db, identity, present.map(row => ({ resource_type: "space_object", id: row.id })));
+    return present.map(row => readable.has(`space_object:${row.id}`) ? row : { ...row, effective_access_level: "summary", excerpt: null });
   }
 
   private async getVisibleItemRow(identity: SpaceUserIdentity, itemId: string): Promise<WithAccessLevel<KnowledgeItemRow> | null> {
@@ -2461,49 +3066,35 @@ export class PgKnowledgeRepository {
 
 
 
-  private async listClaimSourceRows(
+  /** The claim's evidence the reader may see now (`readableClaimSourceRows`). */
+  private listClaimSourceRows(
     identity: SpaceUserIdentity,
     claimId: string,
     withheld: boolean,
   ): Promise<Record<string, unknown>[]> {
-    const rows = await this.db.query<ClaimSourceRow>(
-      `SELECT ${CLAIM_SOURCE_COLUMNS}
-         FROM claim_sources
-        WHERE claim_id = $1 AND space_id = $2
-        ORDER BY created_at ASC, id ASC`,
-      [claimId, identity.spaceId],
-    );
-    // Source-policy gate: a visible claim can carry evidence sourced from a
-    // connection that restricts this viewer (allowed readers / agents /
-    // `allow_space_admins = false`). Those evidence rows — including their
-    // quote/locator — must not render. Fail-closed: a named connection without a
-    // readable snapshot drops the row. Mirrors retrieval's `enforceSourceReadPolicy`.
-    const allowed = await this.filterClaimSourceRowsByPolicy(identity, rows.rows);
-    return allowed.map((row) => claimSourceOut(row, withheld));
-  }
-
-  private async filterClaimSourceRowsByPolicy(
-    identity: SpaceUserIdentity,
-    rows: readonly ClaimSourceRow[],
-  ): Promise<ClaimSourceRow[]> {
-    const sourceIds = [
-      ...new Set(rows.map((row) => row.source_connection_id).filter((id): id is string => Boolean(id))),
-    ];
-    if (sourceIds.length === 0) return [...rows];
-    const [snapshots, viewerSpaceRole] = await Promise.all([
-      loadSourcePolicySnapshots(this.db, identity.spaceId, sourceIds),
-      loadViewerSpaceRole(this.db, identity.spaceId, identity.userId),
-    ]);
-    return rows.filter((row) => {
-      if (!row.source_connection_id) return true;
-      const snapshot = snapshots.get(row.source_connection_id);
-      return snapshot
-        ? sourcePolicyAllowsRead(snapshot, { viewerUserId: identity.userId, viewerSpaceRole })
-        : false;
-    });
+    return readableClaimSourceRows(this.db, identity, claimId, withheld);
   }
 
   /** Gated for the same reason as {@link getNoteRow}: it backs reads and writes. */
+  /**
+   * A Source record's body (`raw_text`, `content_ref`, its summary and
+   * metadata) is copied from the connections its metadata names, so the reader
+   * gets it only while they read that whole lineage (`readableObjectLineage`,
+   * the same rule the model channel and the links citing it answer to; a
+   * malformed connection field cannot be verified). Otherwise the record is
+   * read at summary level, its summary withheld with the body, as a Knowledge
+   * item's excerpt is (`withSourceLineage`).
+   */
+  private async withSourceRecordLineage(
+    identity: SpaceUserIdentity, row: WithAccessLevel<SourceRow> | null,
+  ): Promise<(WithAccessLevel<SourceRow> & { lineage_withheld: boolean }) | null> {
+    if (!row) return null;
+    const readable = await readableObjectLineage(this.db, identity, [{ resource_type: "space_object", id: row.id }]);
+    return readable.has(`space_object:${row.id}`)
+      ? { ...row, lineage_withheld: false }
+      : { ...row, effective_access_level: "summary", summary: null, lineage_withheld: true };
+  }
+
   private async getSourceRow(identity: SpaceUserIdentity, sourceId: string): Promise<WithAccessLevel<SourceRow> | null> {
     const result = await this.db.query<WithAccessLevel<SourceRow>>(
       `SELECT ${sourceColumnsWithAccess("$3")}
@@ -2631,7 +3222,26 @@ export class PgKnowledgeRepository {
     column: "knowledge_item_id" | "source_id",
     value: string,
     identity: SpaceUserIdentity,
+    logRead = true,
   ): Promise<Record<string, unknown>[]> {
+    // The links and the lineage of both ends from one snapshot, so a Source updated between them never lends
+    // its new connections to a quote of the version read; the audit is written after it.
+    const links = await this.inReadSnapshot(repository => repository.readKnowledgeItemSourceLinks(column, value, identity));
+    const full=links.filter(row=>row.effective_access_level==='full');
+    // A redisplay of a card whose read was already recorded records nothing.
+    if (logRead && full.length) try { await new ContentAccessAuditService(this.db).recordReads({spaceId:identity.spaceId,resourceType:'space_object',resourceIds:[...new Set(full.flatMap(row=>[String(row.knowledge_item_id),String(row.source_id)]))],viewerUserId:identity.userId,accessType:'detail'}); }
+    catch (error) { throw contentAuditFailure(error); }
+    // `content_withheld` says which rows were read (and recorded) in full, whatever their quote holds.
+    return links.map(({ effective_access_level, ...row }) => normalizeDates(
+      bodyWithheld(effective_access_level) ? { ...row, locator: null, quote: null, note: null, content_withheld: true } : { ...row, content_withheld: false },
+    ));
+  }
+
+  private async readKnowledgeItemSourceLinks(
+    column: "knowledge_item_id" | "source_id",
+    value: string,
+    identity: SpaceUserIdentity,
+  ): Promise<WithAccessLevel<Record<string, unknown>>[]> {
     const definition = contentResourceDefinition("space_object")!;
     const rows = await this.db.query<WithAccessLevel<Record<string, unknown>>>(
       `SELECT link.id, link.space_id, link.knowledge_item_id, link.source_id, link.relation_type,
@@ -2649,12 +3259,14 @@ export class PgKnowledgeRepository {
         ORDER BY link.created_at DESC, link.id DESC`,
       [value, identity.spaceId, identity.userId],
     );
-    const full=rows.rows.filter(row=>row.effective_access_level==='full');
-    try { await new ContentAccessAuditService(this.db).recordReads({spaceId:identity.spaceId,resourceType:'space_object',resourceIds:[...new Set(full.flatMap(row=>[String(row.knowledge_item_id),String(row.source_id)]))],viewerUserId:identity.userId,accessType:'detail'}); }
-    catch { throw new HttpError(503,'Content audit unavailable'); }
-    return rows.rows.map(({ effective_access_level, ...row }) => normalizeDates(
-      bodyWithheld(effective_access_level) ? { ...row, locator: null, quote: null, note: null } : row,
-    ));
+    // A link quotes its Source object, so it shows only while the reader reads that Source's
+    // whole lineage (its connection live and admitting them), as claim evidence does.
+    // Its quote, locator and note sit between the item and that Source, so they show in full only
+    // while the reader also reads the item's own lineage — both ends, as the model channel attributes it.
+    const readable = await readableObjectLineage(this.db, identity,
+      rows.rows.flatMap(row => [{ resource_type: "space_object", id: String(row.source_id) }, { resource_type: "space_object", id: String(row.knowledge_item_id) }]));
+    return rows.rows.filter(row => readable.has(`space_object:${String(row.source_id)}`)).map(row =>
+      readable.has(`space_object:${String(row.knowledge_item_id)}`) ? row : { ...row, effective_access_level: "summary" as const });
   }
 
   /**
@@ -2794,6 +3406,28 @@ export class PgKnowledgeRepository {
   }
 }
 
+/**
+ * The membership join exists only to answer "is this note in *that* folder,
+ * and where in its order" — a single collection, so it contributes at most
+ * one row. Do not join it unconditionally. Every note would be multiplied
+ * by its placements, and the page rows and the DISTINCT count would
+ * disagree for any note filed in two folders.
+ */
+function noteMembershipJoin(filters: NoteListFilters): string {
+  return filters.collectionId
+    ? `LEFT JOIN note_collection_items nci_filter
+         ON nci_filter.note_id = n.object_id
+        AND nci_filter.space_id = n.space_id`
+    : "";
+}
+
+/** The Note list's order: a folder's own order, shared review Notes first, then newest. */
+function noteListOrder(filters: NoteListFilters): string {
+  return `${filters.collectionId ? "nci_filter.sort_order ASC," : ""}
+          ${filters.reviewSharedNotes ? "(n.project_role IS NOT NULL AND n.role_project_id = so.primary_project_id) DESC NULLS LAST," : ""}
+          so.updated_at DESC, n.object_id DESC`;
+}
+
 function buildNoteScope(
   identity: SpaceUserIdentity,
   filters: NoteListFilters,
@@ -2811,6 +3445,7 @@ function buildNoteScope(
   const projectScope = filters.projectId ? `so.primary_project_id = ${add(filters.projectId)}` : null;
   const combineProjectAndPlacements = projectScope && filters.includeProjectNotes && filters.collectionIds?.length;
   if (projectScope && !combineProjectAndPlacements) clauses.push(projectScope);
+  if (filters.reviewSharedNotes) clauses.push("so.visibility = 'space_shared'");
   if (filters.collectionId) {
     clauses.push(`nci_filter.collection_id = ${add(filters.collectionId)}`);
     clauses.push(noteCollectionReadableSql("nci_filter.collection_id", "nci_filter.space_id", "$2"));
@@ -3018,6 +3653,9 @@ function objectRelationAsKnowledgeRelationOut(row: ObjectRelationRow): Record<st
     status: row.status,
     confidence: row.confidence,
     evidence_summary: row.evidence_summary,
+    // What the summary was drawn from, so every reader attributes it (`object_relation` lineage).
+    source_claim_id: row.source_claim_id,
+    source_object_id: row.source_object_id,
     source_proposal_id: row.source_proposal_id,
     created_by_user_id: row.created_by_user_id,
     created_by_agent_id: row.created_by_agent_id,
@@ -3037,6 +3675,8 @@ function objectRelationAsClaimRelationOut(row: ObjectRelationRow): Record<string
     status: row.status,
     confidence: row.confidence,
     evidence_summary: row.evidence_summary,
+    source_claim_id: row.source_claim_id,
+    source_object_id: row.source_object_id,
     source_proposal_id: row.source_proposal_id,
     created_by_user_id: row.created_by_user_id,
     created_by_agent_id: row.created_by_agent_id,
@@ -3069,6 +3709,8 @@ function noteLinkAsEntityLinkOut(row: NoteLinkRow): Record<string, unknown> {
     source_id: row.from_object_id,
     target_type: row.to_object_type,
     target_id: row.to_object_id,
+    source_title: row.from_title,
+    target_title: row.to_title,
     link_type: row.link_type,
     confidence: row.confidence,
     status: row.status,

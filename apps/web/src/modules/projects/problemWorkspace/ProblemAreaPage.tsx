@@ -1,3 +1,4 @@
+import { ObjectNoteReferences } from '../../knowledge/ObjectNoteReferences'
 import {ProjectResearchStandingPanel} from '../ProjectResearchStandingPanel';
 import { useEffect, useState,useCallback } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
@@ -102,6 +103,7 @@ export default function ProblemAreaPage() {
             <p role="alert">{problem.error}</p>
             <Button variant="outline" onClick={() => void problem.refresh()}>{text('Retry', '重试')}</Button>
             </Card>}{detail && <ProblemDefinition key={detail.id} project={projectId} detail={detail} editable={editable} refresh={refreshAll}/>}{detail && projection && <>{detail.blocked_reason && <p className="text-sm text-destructive">{text('Work is blocked: ', '工作受阻：')}{detail.blocked_reason}</p>}{!editable && <p className="text-sm text-muted-foreground">{text('Read only: this problem is closed or you do not have change access.', '只读：问题已结束或你没有更改权限。')}</p>}
+ <ObjectNoteReferences kind="object" id={detail.id} path={`/projects/${encodeURIComponent(projectId)}/inquiry?thread=${encodeURIComponent(detail.id)}`} />
  <nav className="flex flex-wrap gap-2" aria-label={text('Problem stages', '问题阶段')}>{stageOrder.map(s => { const fact = projection.stages.find(x => x.stage === s); return <Button key={s} variant={stage === s ? 'default' : 'outline'} aria-pressed={stage === s} onClick={() => navigate({ stage: s, section: 'work' })}>{text(...stageWords[s])}{fact?.running ? ' · ' + text('running', '执行中') : fact?.has_outputs ? ' · ' + text('outputs', '有产物') : fact?.worked ? ' · ' + text('worked', '有工作') : ''}</Button>; })}</nav>
  <nav className="flex flex-wrap gap-2" aria-label={text('Problem sections', '问题内容')}>{[['work', text('Work', '工作')], ['tasks', text('Linked tasks', '关联任务')], ['research', text('Research', '研究')], ['history', text('Rounds and history', '轮次与历史')]].map(([value, label]) => <Button key={value} variant={section === value ? 'secondary' : 'ghost'} aria-pressed={section === value} onClick={() => navigate({ section: value })}>{label}</Button>)}</nav>
  {section === 'tasks' ? <ProblemTasks key={thread} project={projectId} thread={thread} projection={projection} editable={editable} refresh={refreshAll}/> : section === 'research' ? <ProblemResearch key={thread} project={projectId} thread={thread} kind={detail.kind} projection={projection} editable={editable} refresh={refreshAll}/> : section === 'history' ? <ProblemHistory key={thread} project={projectId} thread={thread} projection={projection}/> : <>

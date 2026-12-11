@@ -2,18 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerConfig } from "../src/config.js";
 import { loadConfig } from "../src/config.js";
 import { __setAuthIdentityForTests, sessionCookieName } from "../src/modules/auth/identity.js";
 import { providersModule } from "../src/modules/providers/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { resolveProviderCommandStore } from "../src/modules/providers/commands/store.js";
-import { listApiPlanUsageProviders, refreshApiPlanUsage } from "../src/modules/providers/planUsage/service.js";
+import { __setPlanUsageFetchForTests, listApiPlanUsageProviders, refreshApiPlanUsage } from "../src/modules/providers/planUsage/service.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { keyed, refused, succeeded, systemCommandHarness } from "./support/systemCommandHarness.js";
 import { systemCommandsModule } from "../src/modules/systemCommands/index.js";
 import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
+
+const vendorFetch = vi.fn<typeof fetch>();
 
 const db = useTestDatabase(import.meta.filename);
 const space = randomUUID(), owner = randomUUID(), other = randomUUID(), otherSpace = randomUUID();
@@ -29,18 +31,19 @@ beforeAll(async () => {
   const provider = await resolveProviderCommandStore(config).createProvider(space, owner, { name: "MiniMax plan", provider_type: "minimax", base_url: "https://api.minimaxi.com/anthropic", api_key: "test-plan-secret" }) as { id: string };
   providerId = provider.id;
 });
-afterEach(() => { vi.unstubAllGlobals(); __setAuthIdentityForTests(null); });
+beforeEach(() => { __setPlanUsageFetchForTests(vendorFetch); });
+afterEach(() => { __setPlanUsageFetchForTests(null); vendorFetch.mockReset(); __setAuthIdentityForTests(null); });
 afterAll(async () => { if (home) await rm(home, { recursive: true, force: true }); });
 
 it("lists only the owner's active-space supported providers, without secrets or vendor calls", async () => {
-  const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
+  const fetcher = vi.fn(); vendorFetch.mockImplementation(fetcher);
   expect(await listApiPlanUsageProviders(config, space, owner)).toEqual([{ provider_id: providerId, name: "MiniMax plan", vendor: "minimax" }]);
   expect(await listApiPlanUsageProviders(config, space, other)).toEqual([]);
   expect(await listApiPlanUsageProviders(config, otherSpace, owner)).toEqual([]);
   expect(fetcher).not.toHaveBeenCalled();
 });
 it("refuses a shared-space member, wrong Space or missing provider before any request", async () => {
-  const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
+  const fetcher = vi.fn(); vendorFetch.mockImplementation(fetcher);
   await expect(refreshApiPlanUsage(config, space, other, providerId)).rejects.toMatchObject({ statusCode: 404 });
   await expect(refreshApiPlanUsage(config, otherSpace, owner, providerId)).rejects.toMatchObject({ statusCode: 404 });
   await expect(refreshApiPlanUsage(config, space, owner, randomUUID())).rejects.toMatchObject({ statusCode: 404 });
@@ -54,14 +57,14 @@ it("uses the primary encrypted credential and returns only normalized quota with
     expect((options?.headers as Record<string, string>).Authorization).toBe("Bearer test-plan-secret");
     return vendorResponse();
   });
-  vi.stubGlobal("fetch", fetcher);
+  vendorFetch.mockImplementation(fetcher);
   const snapshot = await refreshApiPlanUsage(config, space, owner, providerId);
   expect(snapshot).toMatchObject({ provider_id: providerId, windows: [{ used_pct: 25 }] });
   expect(JSON.stringify(snapshot)).not.toMatch(/secret|credential/);
   expect(await store.listPool(space, providerId)).toEqual(before);
 });
 it("does not return a result after its grant is revoked during the vendor request", async () => {
-  vi.stubGlobal("fetch", async () => {
+  vendorFetch.mockImplementation(async () => {
     await db.pool.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1 AND space_id=$2", [providerId, space]);
     return vendorResponse();
   });
@@ -72,7 +75,7 @@ it("does not return a result after the Space grant's network profile changes dur
   // A grant's profile is not part of the provider row, so provider_revision does not move with it.
   const profileId = randomUUID();
   await db.pool.query(`INSERT INTO network_profiles (id,space_id,name,mode,enabled,created_at,updated_at) VALUES ($1,$2,'Direct','direct',true,now(),now())`, [profileId, space]);
-  vi.stubGlobal("fetch", async () => {
+  vendorFetch.mockImplementation(async () => {
     await db.pool.query("UPDATE model_provider_space_grants SET network_profile_id=$3 WHERE provider_id=$1 AND space_id=$2", [providerId, space, profileId]);
     return vendorResponse();
   });
@@ -83,7 +86,7 @@ it("does not return a result after the Space grant's network profile changes dur
   }
 });
 it("does not label old-account quota as a replacement key's quota", async () => {
-  vi.stubGlobal("fetch", async () => {
+  vendorFetch.mockImplementation(async () => {
     await resolveProviderCommandStore(config).updateProvider(space, owner, providerId, { api_key: "replacement-secret" });
     return vendorResponse();
   });
@@ -93,7 +96,7 @@ it("does not label old-account quota as a replacement key's quota", async () => 
 it("joins concurrent queries for one owner, Space and key into one vendor request", async () => {
   let release!: () => void;
   const fetcher = vi.fn(async () => { await new Promise<void>(resolve => { release = resolve; }); return vendorResponse(); });
-  vi.stubGlobal("fetch", fetcher);
+  vendorFetch.mockImplementation(fetcher);
   const first = refreshApiPlanUsage(config, space, owner, providerId);
   const second = refreshApiPlanUsage(config, space, owner, providerId);
   await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -104,12 +107,12 @@ it("joins concurrent queries for one owner, Space and key into one vendor reques
   expect(a).toBe(b);
   expect(fetcher).toHaveBeenCalledTimes(1);
   // Settled: the next query asks the vendor again.
-  vi.stubGlobal("fetch", vi.fn(async () => vendorResponse()));
+  vendorFetch.mockImplementation(vi.fn(async () => vendorResponse()));
   await refreshApiPlanUsage(config, space, owner, providerId);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(vendorFetch).toHaveBeenCalledTimes(2);
 });
 it("returns a safe failure instead of a zero meter or vendor error body", async () => {
-  vi.stubGlobal("fetch", async () => new Response("test-plan-secret", { status: 401 }));
+  vendorFetch.mockImplementation(async () => new Response("test-plan-secret", { status: 401 }));
   await expect(refreshApiPlanUsage(config, space, owner, providerId)).rejects.toMatchObject({ statusCode: 502, message: expect.not.stringContaining("test-plan-secret") });
 });
 
@@ -117,7 +120,7 @@ it("serves owner-only public quota routes and keeps the list route distinct from
   const routeConfig = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home, SERVER_DEBUG: "true" });
   const app = buildModuleServer(routeConfig, [providersModule, systemCommandsModule]);
   const commands = systemCommandHarness(db.pool, routeConfig);
-  vi.stubGlobal("fetch", async () => vendorResponse());
+  vendorFetch.mockImplementation(async () => vendorResponse());
   try {
     __setAuthIdentityForTests({ spaceId: space, userId: owner });
     const listed = await app.inject({ method: "GET", url: "/api/v1/providers/plan-usage" });
@@ -150,7 +153,7 @@ it("does not return a result after the Space grant's network profile is changed 
       "UPDATE network_profiles SET enabled=false, updated_at=now() + interval '1 second' WHERE id=$1",
       "UPDATE network_profiles SET mode='http_proxy', proxy_url='http://proxy.invalid:8080', updated_at=now() + interval '2 seconds' WHERE id=$1",
     ]) {
-      vi.stubGlobal("fetch", async () => { await db.pool.query(change, [profileId]); return vendorResponse(); });
+      vendorFetch.mockImplementation(async () => { await db.pool.query(change, [profileId]); return vendorResponse(); });
       await expect(refreshApiPlanUsage(config, space, owner, providerId), change).rejects.toMatchObject({ statusCode: 409 });
     }
   } finally {
@@ -174,7 +177,7 @@ describe("the refresh command releases the quota only to a session that still ho
   function slowVendor() {
     let release!: () => void;
     const fetcher = vi.fn(async () => { await new Promise<void>(resolve => { release = resolve; }); return vendorResponse(); });
-    vi.stubGlobal("fetch", fetcher);
+    vendorFetch.mockImplementation(fetcher);
     return { fetcher, release: async () => { await vi.waitFor(() => expect(fetcher).toHaveBeenCalled()); release(); } };
   }
   const submit = (app: ReturnType<typeof buildModuleServer>, headers: Record<string, string>) =>
@@ -191,7 +194,7 @@ describe("the refresh command releases the quota only to a session that still ho
     const commands = systemCommandHarness(db.pool, routeConfig());
     try {
       const { headers } = await signIn();
-      vi.stubGlobal("fetch", async () => vendorResponse());
+      vendorFetch.mockImplementation(async () => vendorResponse());
       const receipt = succeeded<{ id: string }>(await submit(app, headers), 202);
       await commands.process();
       const read = await status(app, receipt.id, headers);

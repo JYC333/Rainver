@@ -2,10 +2,11 @@ import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
-import {seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
+import {seedRun,seedSpaceMember,seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {buildModuleServer} from './support/moduleServer.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
+import {PgSessionRepository} from '../src/modules/sessions/repository.js';
 import {sessionsModule} from '../src/modules/sessions/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 
@@ -28,6 +29,42 @@ beforeEach(async()=>{
 afterEach(async()=>{__setAuthIdentityForTests(null);await app.close();});
 
 describe('direct session commands (real PostgreSQL)',()=>{
+ it('polls only integration notices from the same visible transcript window',async()=>{
+  const created=await send('POST','/api/v1/sessions',{project_id:project,title:'Notice window'});
+  expect(created.statusCode, created.body).toBe(201);
+  const id=created.json().data.session_id;
+  const url=`/api/v1/sessions/${id}/messages`;
+  const repo=new PgSessionRepository(db.pool);
+  const notice=await repo.addExecutionSystemEvent(team,user,id,{event:'workspace_integration',eventKey:'1',content:'Integrated',details:{}});
+  expect(notice).not.toBeNull();
+  const body='A saved conversation paragraph. '.repeat(150);
+  for(let i=0;i<10;i++) expect((await send('POST',url,{content:body})).statusCode).toBe(201);
+  const full=await app.inject({url});
+  expect(full.json()).toHaveLength(11);
+  const filtered=await app.inject({url:url+'?view=workspace_integration'});
+  expect(filtered.json()).toEqual(full.json().filter((row:{id:string})=>row.id===notice!.id));
+  expect((await app.inject({url:url+'?limit=10&view=workspace_integration'})).json()).toEqual([]);
+  expect((await app.inject({url:url+'?view=unknown'})).statusCode).toBe(422);
+  __setAuthIdentityForTests({spaceId:team,userId:member});
+  expect((await app.inject({url:url+'?view=workspace_integration'})).statusCode).toBe(404);
+ });
+ it('reads the authorized assistant reply by Run even when newer messages fill the page',async()=>{
+  const repo=new PgSessionRepository(db.pool);
+  const session=await repo.createSession(team,user,{projectId:project});
+  const run=randomUUID();
+  await seedRun(db.pool,{id:run,space:team,owner:user,agent:randomUUID(),version:randomUUID()});
+  const reply=await repo.addAssistantMessageForRun(team,user,session.id,run,{content:'Saved reply'});
+  expect(reply).not.toBeNull();
+  await repo.addMessage(team,user,session.id,{role:'user',content:'Newer instruction'});
+  const url=`/api/v1/sessions/${session.id}/messages?limit=1`;
+  expect((await app.inject({url})).json()[0].content).toBe('Newer instruction');
+  const exact=url+'&reply_to_run='+run;
+  expect((await app.inject({url:exact})).json()).toMatchObject([{id:reply!.id,run_id:run,role:'assistant'}]);
+  expect((await app.inject({url:url+'&reply_to_run='+randomUUID()})).json()).toEqual([]);
+  expect((await app.inject({url:exact+'&view=workspace_integration'})).statusCode).toBe(422);
+  __setAuthIdentityForTests({spaceId:team,userId:member});
+  expect((await app.inject({url:exact})).statusCode).toBe(404);
+ });
  it('refuses the reserved WeChat session marker as invalid input',async()=>{
   const response=await send('POST','/api/v1/actions/session.create',{title:'Notes',metadata:{wechat_personal:true}});
   expect(response.statusCode,response.body).toBe(422);

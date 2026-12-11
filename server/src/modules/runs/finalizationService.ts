@@ -13,6 +13,7 @@ import {
 import type { VerificationResultRecord } from "./verification/index.js";
 import type { RunSupervisorPort } from "./supervisor.js";
 import { EXECUTION_CONTROLLER_LOST, TASK_DRY_RUN_UNSUPPORTED } from "./retryPolicy.js";
+import { RUN_EXECUTION_ERROR_CODES } from "@rainver/protocol";
 
 const RUN_FINALIZER_VERSION = "post_run_finalization.v1";
 
@@ -41,6 +42,12 @@ const EXACT_ERROR_CODE_MAP: Record<string, { layer: string; reason: string }> = 
     reason: "file_access_adapter_requires_worktree_policy",
   },
   credentials_missing: { layer: "policy", reason: "credentials_missing" },
+  // A bounded ProviderTask's send or attempt its authorization refused, or a redirect a guarded
+  // send would have followed (`ProviderSendRefusedError`): nothing more was sent.
+  provider_send_refused: { layer: "policy", reason: "provider_send_refused" },
+  provider_redirect_refused: { layer: "policy", reason: "provider_redirect_refused" },
+  // A send whose fence could not decide (a database or other error): nothing was sent; not a refusal.
+  provider_send_admission_failed: { layer: "orchestration", reason: "provider_send_admission_failed" },
   adapter_runtime_error: { layer: "runtime", reason: "adapter_runtime_error" },
   runtime_auth_required: { layer: "runtime", reason: "runtime_auth_required" },
   subscription_quota_exhausted: { layer: "runtime", reason: "subscription_quota_exhausted" },
@@ -91,6 +98,18 @@ const EXACT_ERROR_CODE_MAP: Record<string, { layer: string; reason: string }> = 
     reason: "output_activity_materialization_error",
   },
 };
+
+/**
+ * The failure reason codes this service writes from its own vocabulary: the exact map, the
+ * verification outcomes and the Run execution codes the protocol enumerates. Anything else in
+ * `failure_reason_code` is a diagnostic an adapter or runtime reported (`error_code` is any
+ * non-empty string) and is not a stable code.
+ */
+export const STABLE_RUN_FAILURE_REASON_CODES: ReadonlySet<string> = new Set([
+  ...Object.values(EXACT_ERROR_CODE_MAP).map((entry) => entry.reason),
+  "verification_missing", "verification_failed", "verification_incomplete",
+  ...RUN_EXECUTION_ERROR_CODES,
+]);
 
 class RunNotFoundError extends Error {}
 export class NonTerminalRunError extends Error {}

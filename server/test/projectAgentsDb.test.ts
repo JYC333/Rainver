@@ -40,13 +40,14 @@ async function seedPrivateAgent(agentOwner:string,name:string){
 }
 
 /** The eligible managed Host backend the direct-chat operation test uses, for `agentId`. */
-async function managedHostBackend(agentId:string,{personal=false}:{personal?:boolean}={}){
+async function managedHostBackend(agentId:string,{personal=false,models=[]}:{personal?:boolean;models?:string[]}={}){
  // A non-Project direct chat is placed in the person's own Space: this one, for the tests that need one.
  if(personal)await db.pool.query("UPDATE spaces SET type='personal' WHERE id=$1",[space]);
  const hostId=randomUUID();
  await db.pool.query("INSERT INTO machines(id,owner_user_id,display_name,device_kind,created_at,updated_at) VALUES($1,$2,'Desk','desktop',now(),now())",[hostId,owner]);
+ const config_options=models.length ? [{id:'model',name:'Model',category:'model',type:'select',current_value:models[0],options:models.map(value=>({value}))}] : [];
  await db.pool.query(`INSERT INTO hosts(id,owner_user_id,machine_id,name,kind,environment_kind,status,capabilities_json,last_heartbeat_at,created_at,updated_at)
-  VALUES($1,$2,$1,'Desk','remote','linux_native','online',$3::jsonb,now(),now(),now())`,[hostId,owner,JSON.stringify({execution_workspaces:{version:2},runtimes:[],versions:{},installations:{opencode:[{id:'managed:1.0.0',version:'1.0.0',logged_in:true,health_check_protocol:'acp',options:{config_options:[],prompt_capabilities:{image:true,embedded_context:false,resource_link:true}}}]}})]);
+  VALUES($1,$2,$1,'Desk','remote','linux_native','online',$3::jsonb,now(),now(),now())`,[hostId,owner,JSON.stringify({execution_workspaces:{version:2},runtimes:[],versions:{},installations:{opencode:[{id:'managed:1.0.0',version:'1.0.0',logged_in:true,health_check_protocol:'acp',options:{config_options,prompt_capabilities:{image:true,embedded_context:false,resource_link:true}}}]}})]);
  await db.pool.query('DELETE FROM agent_runtime_profiles WHERE agent_id=$1',[agentId]);
  await ensureDefaultRuntimeProfile(db.pool,{agent:agentId,space,runtimeKey:'opencode',executionHostId:hostId,runtimeInstallation:'managed:1.0.0',workspaceMode:'managed'});
  return hostId;
@@ -370,6 +371,68 @@ describe('Project Agents (real PostgreSQL)',()=>{
   as(writer);
   const theirs=await app.inject({method:'POST',url:'/api/v1/actions/project.agent.remove',payload:{project_id:project,agent_id:shared},headers:{'idempotency-key':key}});
   expect(theirs.statusCode).not.toBe(200);
+ });
+
+ it('prefills and snapshots the Project model for new direct conversations',async()=>{
+  await managedHostBackend(shared,{models:['alpha','beta']});
+  const agentsUrl=`/api/v1/projects/${project}/agents`;
+  const settingsUrl=`${agentsUrl}/${shared}/default-model`;
+  expect((await call('POST',agentsUrl,{agent_id:shared})).statusCode).toBe(201);
+  const settings=(await call('GET',settingsUrl)).json();
+  const profile=settings.options[0].runtime_profile_id;
+  const config=(value:string)=>[{id:'model',type:'select',category:'model',value}];
+  const save=(value:string|null)=>call('POST','/api/v1/actions/project.agent.default_model.save',{
+   project_id:project,agent_id:shared,conversation_default:value&&{runtime_profile_id:profile,session_config:config(value)},
+  });
+  expect((await save('unknown')).statusCode).toBe(422);
+  as(reader);
+  expect((await call('GET',settingsUrl)).statusCode).toBe(403);
+  expect((await save('alpha')).statusCode).not.toBe(200);
+  as(owner);
+  const saved=await save('alpha');
+  expect(saved.statusCode,saved.body).toBe(200);
+  expect((await call('GET',settingsUrl)).json().conversation_default).toEqual({runtime_profile_id:profile,session_config:config('alpha')});
+  const catalogUrl=`/api/v1/agents/${shared}/conversation-backends?project_id=${project}`;
+  expect((await call('GET',catalogUrl)).json()).toMatchObject({binding:null,session_config:config('alpha')});
+  const otherProject=await secondProject();
+  expect((await call('POST',`/api/v1/projects/${otherProject}/agents`,{agent_id:shared})).statusCode).toBe(201);
+  expect((await call('GET',`/api/v1/agents/${shared}/conversation-backends?project_id=${otherProject}`)).json().session_config).toEqual([]);
+  const first=await accepted(await chat({project_id:project}));
+  expect((await call('GET',`${catalogUrl}&session_id=${first.session_id}`)).json()).toMatchObject({
+   binding:{runtime_profile_id:profile},session_config:config('alpha'),
+  });
+  expect((await save('beta')).statusCode).toBe(200);
+  expect((await call('GET',catalogUrl)).json().session_config).toEqual(config('beta'));
+  expect((await call('GET',`${catalogUrl}&session_id=${first.session_id}`)).json().session_config).toEqual(config('alpha'));
+
+  const empty=await call('POST','/api/v1/sessions',{project_id:project,title:'Ready for the first turn'});
+  expect(empty.statusCode,empty.body).toBe(201);
+  const draftId=empty.json().data.session_id;
+  expect((await call('GET',`${catalogUrl}&session_id=${draftId}`)).json()).toMatchObject({project_draft:true,session_config:config('beta')});
+  await accepted(await chat({project_id:project,session_id:draftId,session_config:config('alpha')}));
+  const initialized=(await call('GET',`${catalogUrl}&session_id=${draftId}`)).json();
+  expect(initialized.session_config).toEqual(config('alpha'));
+  expect(initialized).not.toHaveProperty('project_draft');
+  expect((await save(null)).statusCode).toBe(200);
+  expect((await call('GET',catalogUrl)).json().session_config).toEqual([]);
+  expect((await call('GET',settingsUrl)).json()).not.toHaveProperty('last_used_selection');
+  await db.pool.query(`UPDATE runs r
+    SET status = 'succeeded', started_at = now(), ended_at = now(),
+        runtime_profile_id = p.id, runtime_profile_selection_source = 'explicit',
+        runtime_key = p.runtime_key,
+        runtime_profile_snapshot_json = jsonb_build_object(
+          'execution_host_id', p.execution_host_id,
+          'runtime_installation', p.runtime_installation,
+          'runtime_key', p.runtime_key
+        ),
+        model_override_json = r.model_override_json || '{"runtime_reported_model":"alpha"}'::jsonb
+    FROM agent_runtime_profiles p
+    WHERE r.id = $1 AND p.id = $2 AND p.space_id = r.space_id`, [first.run_id, profile]);
+  expect((await call('GET',settingsUrl)).json().last_used_selection).toEqual({
+    runtime_profile_id: profile, session_config: config('alpha'),
+  });
+  expect((await call('GET',`/api/v1/projects/${otherProject}/agents/${shared}/default-model`)).json())
+    .not.toHaveProperty('last_used_selection');
  });
 
  it('completes a missing Project link when an active Room member is added again, without a roster change',async()=>{

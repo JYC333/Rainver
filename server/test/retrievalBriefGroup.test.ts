@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import { knowledgeRetrievalRegistry } from "../src/modules/knowledge/retrievalAdapter.js";
 import { type BriefCandidate, type SynthesisResult, type Synthesizer } from "../src/modules/retrieval/synthesis.js";
 import { buildRetrievalBriefArtifactSpec, persistRetrievalBriefArtifact } from "../src/modules/retrieval/artifacts/brief.js";
@@ -7,9 +8,11 @@ import { RetrievalSearchService } from "../src/modules/retrieval/searchService.j
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
 
 describe("retrievalBriefArtifacts", () => {
   describe("retrieval brief artifacts", () => {
+    const database = useTestDatabase(`${import.meta.filename}#artifactPersistence`);
     it("builds structured retrieval_brief artifact content and metadata", () => {
       const spec = buildRetrievalBriefArtifactSpec({
         spaceId: "space-1",
@@ -117,17 +120,13 @@ describe("retrievalBriefArtifacts", () => {
     });
 
     it("persists retrieval_brief artifacts into the existing artifacts table shape", async () => {
-      const calls: unknown[][] = [];
-      const db = {
-        async query(_sql: string, params?: readonly unknown[]) {
-          calls.push([_sql, params]);
-          return { rows: [], rowCount: 1 };
-        },
-      };
-
-      const id = await persistRetrievalBriefArtifact(db, {
-        spaceId: "space-1",
-        ownerUserId: "user-1",
+      if (!database.available) return;
+      const spaceId = randomUUID();
+      const ownerUserId = randomUUID();
+      await seedSpaceOwnerProject(database.pool, { space: spaceId, owner: ownerUserId, project: randomUUID() });
+      const id = await persistRetrievalBriefArtifact(database.pool, {
+        spaceId,
+        ownerUserId,
         runId: null,
         projectId: null,
         query: "alpha",
@@ -155,18 +154,17 @@ describe("retrievalBriefArtifacts", () => {
         },
       });
 
-      expect(id).toEqual(expect.any(String));
-      const params = calls[0]?.[1] as unknown[];
-      expect(params[1]).toBe("space-1");
-      expect(params[2]).toBeNull();
-      expect(params[4]).toBe("retrieval_brief");
-      expect(params[5]).toBe("Context Brief: alpha");
-      expect(params[14]).toBe("private");
-      expect(params[15]).toBe("user-1");
-      expect(JSON.parse(String(params[13]))).toMatchObject({
-        query: "alpha",
+      const row = (await database.pool.query(
+        "SELECT space_id,run_id,artifact_type,title,visibility,owner_user_id,metadata_json FROM artifacts WHERE id=$1", [id],
+      )).rows[0];
+      expect(row).toMatchObject({
+        space_id: spaceId,
+        run_id: null,
+        artifact_type: "retrieval_brief",
+        title: "Context Brief: alpha",
         visibility: "private",
-        egress_policy_snapshot: { external_egress_enabled: true },
+        owner_user_id: ownerUserId,
+        metadata_json: { query: "alpha", visibility: "private", egress_policy_snapshot: { external_egress_enabled: true } },
       });
     });
 

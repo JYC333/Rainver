@@ -3,10 +3,11 @@ import { recordReviewObservation } from "../projectFolders/delegatedWorkspaceRev
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { isUniqueViolation, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { applyRunArtifactDeclarations } from "../projectWork/artifactDeclarations.js";
+import { HOST_RUN_OUTPUT_ROW, attemptAcceptsOutputs, attemptEndedSql, recordOutputDelivery } from "./runOutputDelivery.js";
 import { PgMachineRepository } from "./machineRepository.js";
-import type { AmbientSessionCount, HostRunDiffUpload, HostRunGitAfter, HostRunOutputsUpload, ManagedWorkspaceHeartbeat } from "@rainver/protocol";
+import type { AmbientSessionCount, HostRunDiffReceipt, HostRunDiffUpload, HostRunOutputsReceipt, HostRunGitAfter, HostRunOutputsUpload, ManagedWorkspaceHeartbeat } from "@rainver/protocol";
 import { PgWorkspaceLocationRepository, type WorkspaceLocationHeartbeat } from "../projectFolders/workspaceLocations.js";
 import { isStale } from "./liveness.js";
 import { wakeTaskMergesForLocations } from "./taskMerges.js";
@@ -306,9 +307,16 @@ export class PgHostRepository {
     return result.rows[0] ?? null;
   }
 
+  async recordLiveness(hostId: string): Promise<boolean> {
+    const row = await this.pool.query(
+      "UPDATE hosts SET status='online', last_heartbeat_at=now() WHERE id=$1 AND status<>'revoked'", [hostId],
+    );
+    return (row.rowCount ?? 0) > 0;
+  }
+
   /** False when the row is revoked: the connection that sent this frame must be cut off. */
   async recordHeartbeat(hostId: string, info: DaemonHelloInfo): Promise<boolean> {
-    const live = await withQueryableTransaction(this.pool, async db => {
+    const report = await withQueryableTransaction(this.pool, async db => {
       const updated = await db.query(
         `UPDATE hosts
             SET status = 'online', last_heartbeat_at = now(),
@@ -327,21 +335,21 @@ export class PgHostRepository {
           info.managed_workspaces ? JSON.stringify(info.managed_workspaces) : null,
         ],
       );
-      if ((updated.rowCount ?? 0) > 0 && info.capabilities_json) {
+      if (!updated.rowCount) return null;
+      if (info.capabilities_json) {
         await syncManagedRuntimeBindings(db, hostId, info.capabilities_json);
       }
-      return (updated.rowCount ?? 0) > 0;
-    });
-    if (!live) return false;
-    if (info.workspace_reports || info.ambient_sessions) {
-      const locations = new PgWorkspaceLocationRepository(this.pool);
-      if (info.workspace_reports) {
-        const { changed, headMoved } = await locations.recordDaemonHeartbeat(hostId, info.workspace_reports);
-        if (changed.length > 0) await wakeTaskMergesForLocations(this.pool, changed, headMoved).catch(() => undefined);
-      }
+      // The locked Host serializes complete reports, including omissions.
+      const locations = new PgWorkspaceLocationRepository(db);
+      const movement = info.workspace_reports ? await locations.recordDaemonHeartbeat(hostId, info.workspace_reports) : undefined;
       if (info.ambient_sessions) await locations.recordAmbientSessionCounts(hostId, info.ambient_sessions);
+      return { movement };
+    });
+    if (!report) return false;
+    if (report.movement?.changed.length) {
+      await wakeTaskMergesForLocations(this.pool, report.movement.changed, report.movement.headMoved).catch(() => undefined);
     }
-    return live;
+    return true;
   }
 
   async markOffline(hostId: string): Promise<void> {
@@ -423,6 +431,11 @@ export class PgHostRepository {
    * the closed attempt and is refused. The launch nonce ties the upload to
    * the one attempt whose frame carried it; a retry's uploads name a different
    * nonce and can never be mistaken for this attempt's.
+   *
+   * Lock order: the `runs` row, then its `run_attempts` row — the order
+   * finalization, the dependency park, a resume and a supervisor hold take
+   * them in (`PgRunRepository`). Taking the attempt first and then updating
+   * `runs.output_json` would deadlock against any of those.
    */
   private async lockUploadAttempt(
     tx: Queryable,
@@ -442,15 +455,17 @@ export class PgHostRepository {
         WHERE r.id = $1
           AND (wl.execution_host_id = $2 OR arp.execution_host_id = $2
                OR r.runtime_profile_snapshot_json->>'execution_host_id' = $2)
-        LIMIT 1`,
+        LIMIT 1
+        FOR NO KEY UPDATE OF r`,
       [runId, hostId],
     );
     const row = run.rows[0];
     if (!row) return { ok: false, reason: "run_not_on_host" };
-    const attempt = await tx.query<{ status: string; is_current: boolean }>(
+    const attempt = await tx.query<{ status: string; is_current: boolean; ended: boolean }>(
       `SELECT a.status,
               a.attempt_number = (SELECT max(c.attempt_number) FROM run_attempts c
-                                   WHERE c.space_id = a.space_id AND c.run_id = a.run_id) AS is_current
+                                   WHERE c.space_id = a.space_id AND c.run_id = a.run_id) AS is_current,
+              ${attemptEndedSql("a")} AS ended
          FROM run_attempts a
         WHERE a.space_id = $1 AND a.run_id = $2 AND a.launch_id = $3
         FOR UPDATE`,
@@ -458,7 +473,7 @@ export class PgHostRepository {
     );
     const current = attempt.rows[0];
     if (!current || !current.is_current) return { ok: false, reason: "attempt_superseded" };
-    if (!OPEN_ATTEMPT_STATUSES.has(current.status)) return { ok: false, reason: "attempt_ended" };
+    if (!attemptAcceptsOutputs(current.status, current.ended)) return { ok: false, reason: "attempt_ended" };
     return { ok: true, run: row };
   }
 
@@ -482,18 +497,24 @@ export class PgHostRepository {
     hostOwnerUserId: string | null,
     runId: string,
     input: HostRunDiffUpload,
-  ): Promise<HostUploadOutcome<{ artifact_id: string | null }>> {
+  ): Promise<HostUploadOutcome<HostRunDiffReceipt>> {
     return withQueryableTransaction(this.pool, async (tx) => {
       const locked = await this.lockUploadAttempt(tx, hostId, runId, input.launch_id);
       if (!locked.ok) return locked;
       const run = locked.run;
-      const existing = await tx.query<{ id: string }>(
-        `SELECT id FROM artifacts
+      // The digest is of what the row holds, so a replay whose text differs
+      // from the first delivery's is told what was kept, not that it was.
+      const existing = await tx.query<{ id: string; truncated: boolean; sha256: string | null }>(
+        `SELECT id, COALESCE((metadata_json->>'truncated')::boolean, false) AS truncated,
+                ${STORED_TEXT_SHA256} AS sha256 FROM artifacts
           WHERE run_id = $1 AND artifact_type = 'remote_diff' AND metadata_json->>'launch_id' = $2
-          LIMIT 1`,
+          ORDER BY created_at ASC, id ASC LIMIT 1`,
         [run.id, input.launch_id],
       );
-      if (existing.rows[0]) return { ok: true, result: { artifact_id: existing.rows[0].id } };
+      if (existing.rows[0]) {
+        const row = existing.rows[0];
+        return { ok: true, result: { artifact_id: row.id, diff_state: row.truncated ? "truncated" : "stored", diff_sha256: row.sha256 } };
+      }
       // Recorded first and on its own: a Run whose diff could not be captured
       // still left its checkout somewhere.
       if (input.git_after) await this.recordGitAfter(tx, run, input.git_after);
@@ -502,14 +523,14 @@ export class PgHostRepository {
       // change. What it records is the version it read.
       if (run.read_only) {
         await this.recordReviewBasis(tx, run, input);
-        return { ok: true, result: { artifact_id: null } };
+        return { ok: true, result: { artifact_id: null, diff_state: "review_basis", diff_sha256: null } };
       }
-      if (input.diff === null) return { ok: true, result: { artifact_id: null } };
+      if (input.diff === null) return { ok: true, result: { artifact_id: null, diff_state: "absent", diff_sha256: null } };
       const id = randomUUID();
       const now = new Date().toISOString();
       const diff = input.diff.length > MAX_DIFF_BYTES ? input.diff.slice(0, MAX_DIFF_BYTES) : input.diff;
       const truncated = input.truncated === true || input.diff.length > MAX_DIFF_BYTES;
-      await tx.query(
+      const inserted = await tx.query<{ sha256: string | null }>(
         `INSERT INTO artifacts (
            id, space_id, run_id, artifact_type, title, content, mime_type,
            exportable, export_formats_json, preview, created_at, updated_at,
@@ -518,7 +539,7 @@ export class PgHostRepository {
            $1, $2, $3, 'remote_diff', $4, $5, 'text/x-diff',
            true, $6::jsonb, false, $7, $7,
            $8::jsonb, 'space_shared', $9, 'unknown', $10, $11
-         )`,
+         ) RETURNING ${STORED_TEXT_SHA256} AS sha256`,
         [
           id,
           run.space_id,
@@ -533,7 +554,7 @@ export class PgHostRepository {
           run.project_folder_id,
         ],
       );
-      return { ok: true, result: { artifact_id: id } };
+      return { ok: true, result: { artifact_id: id, diff_state: truncated ? "truncated" : "stored", diff_sha256: inserted.rows[0]?.sha256 ?? null } };
     });
   }
 
@@ -608,15 +629,17 @@ export class PgHostRepository {
     hostOwnerUserId: string | null,
     runId: string,
     input: HostRunOutputsUpload,
-  ): Promise<HostUploadOutcome<{ artifact_ids: string[]; skipped: string[] }>> {
+  ): Promise<HostUploadOutcome<HostRunOutputsReceipt>> {
     return withQueryableTransaction(this.pool, async (tx) => {
       const locked = await this.lockUploadAttempt(tx, hostId, runId, input.launch_id);
       if (!locked.ok) return locked;
       const run = locked.run;
-      const existing = await tx.query<{ id: string }>(
-        `SELECT id FROM artifacts
-          WHERE run_id = $1 AND artifact_type = 'remote_output' AND metadata_json->>'launch_id' = $2
-          ORDER BY title ASC, id ASC`,
+      // By the uploader's own record, not `artifact_type`: a declaration
+      // retypes a delivered file, and a replay must still find it.
+      const existing = await tx.query<{ id: string; name: string }>(
+        `SELECT id, metadata_json->>'source_filename' AS name FROM artifacts
+          WHERE run_id = $1 AND ${HOST_RUN_OUTPUT_ROW} AND metadata_json->>'launch_id' = $2
+          ORDER BY metadata_json->>'source_filename' COLLATE "C" ASC, id ASC`,
         [run.id, input.launch_id],
       );
       const skipped: string[] = [];
@@ -636,7 +659,8 @@ export class PgHostRepository {
       accepted.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       if (input.files.length > MAX_OUTPUT_FILES) skipped.push(...input.files.slice(MAX_OUTPUT_FILES).map((f) => f.name));
       if (existing.rows.length > 0) {
-        return { ok: true, result: { artifact_ids: existing.rows.map((row) => row.id), skipped } };
+        return { ok: true, result: { artifact_ids: existing.rows.map((row) => row.id), skipped, persisted: existing.rows.map((row) => row.name),
+          persisted_files: await persistedOutputDigests(tx, run.id, input.launch_id) } };
       }
       const artifactIds: string[] = [];
       const uploaded: Array<{ artifact_id: string; name: string }> = [];
@@ -678,7 +702,9 @@ export class PgHostRepository {
       // same transaction as the files and the attempt check: a half-applied
       // batch is worse than an unapplied one.
       await applyRunArtifactDeclarations(tx, run, uploaded);
-      return { ok: true, result: { artifact_ids: artifactIds, skipped } };
+      await recordOutputDelivery(tx, run, input.launch_id, accepted.map((file) => file.name), skipped);
+      return { ok: true, result: { artifact_ids: artifactIds, skipped, persisted: accepted.map((file) => file.name),
+        persisted_files: await persistedOutputDigests(tx, run.id, input.launch_id) } };
     });
   }
 }
@@ -686,9 +712,6 @@ export class PgHostRepository {
 /** Why an upload was not accepted, each a different thing for the daemon's log to say. */
 export type HostUploadRefusal = "run_not_on_host" | "attempt_superseded" | "attempt_ended";
 export type HostUploadOutcome<T> = { ok: true; result: T } | { ok: false; reason: HostUploadRefusal };
-
-/** An attempt still able to produce outputs: running, or asked to stop but not yet reported. */
-const OPEN_ATTEMPT_STATUSES = new Set(["queued", "running", "cancelling"]);
 
 interface RunForUpload {
   id: string;
@@ -702,13 +725,30 @@ interface RunForUpload {
   read_only?: boolean;
 }
 
+/**
+ * SHA-256 (hex) of the bytes an artifact row actually holds: base64 content
+ * decoded, text as its UTF-8 bytes. A Host compares it with the bytes it still
+ * has before dropping its own copy, so it is computed from the stored row,
+ * never from the request.
+ */
+const STORED_TEXT_SHA256 = "encode(sha256(convert_to(content, 'UTF8')), 'hex')";
+const STORED_BYTES_SHA256 = `encode(sha256(CASE WHEN metadata_json->>'encoding' = 'base64'
+  THEN decode(content, 'base64') ELSE convert_to(content, 'UTF8') END), 'hex')`;
+
+/** Each file kept for a launch, by its exact source name, with the digest of its stored bytes. */
+async function persistedOutputDigests(tx: Queryable, runId: string, launchId: string): Promise<Array<{ name: string; sha256: string }>> {
+  const rows = await tx.query<{ name: string; sha256: string | null }>(
+    `SELECT metadata_json->>'source_filename' AS name, ${STORED_BYTES_SHA256} AS sha256 FROM artifacts
+      WHERE run_id = $1 AND ${HOST_RUN_OUTPUT_ROW} AND metadata_json->>'launch_id' = $2
+      ORDER BY metadata_json->>'source_filename' COLLATE "C" ASC, id ASC`,
+    [runId, launchId],
+  );
+  return rows.rows.flatMap((row) => row.sha256 ? [{ name: row.name, sha256: row.sha256 }] : []);
+}
+
 const MAX_DIFF_BYTES = 1_048_576;
 const MAX_OUTPUT_FILE_BYTES = 2_097_152;
 const MAX_OUTPUT_FILES = 20;
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && (error as { code?: string }).code === "23505");
-}
 
 let repositoryOverride: PgHostRepository | null = null;
 

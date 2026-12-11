@@ -26,6 +26,8 @@ export interface ProjectAttentionItem {
   reason: string | null;
   due_at: string | null;
   blocking_refs: string[];
+  /** Objects whose content the item carries besides its source (a merge's Task, a candidate's Thread). */
+  subject_refs?: Array<{ resource_type: string; id: string }>;
   action_descriptors: Array<{ label: string; href: string }>;
   href: string;
 }

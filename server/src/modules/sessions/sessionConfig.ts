@@ -3,29 +3,24 @@ import type {
   RuntimeSessionConfigOption,
   RuntimeSessionConfigSelection,
 } from "@rainver/protocol";
+import { retainedModelHandoffRequired } from "../runtimeAdapters/acpFailure.js";
+import type { RunRecord } from "../runs/runRepositoryTypes.js";
 
 export class ConversationSessionConfigError extends Error {
   constructor(message: string, readonly statusCode: number) { super(message); }
 }
 
-// Rainver's native Claude conversation default. The Host's reported current
-// value may come from another application using the same Claude installation.
-export const CLAUDE_CONVERSATION_DEFAULT_MODEL = "opus";
-
+/** Present a runtime-default choice even when the CLI only exposes concrete models. */
 export function conversationConfigOptions(
-  runtimeKey: string,
   options: RuntimeSessionConfigOption[],
 ): RuntimeSessionConfigOption[] {
-  if (runtimeKey !== "claude_code") return options;
   return options.map(option => {
     if (option.category !== "model" || option.type !== "select") return option;
-    const preferred = option.options.find(choice => choice.value === CLAUDE_CONVERSATION_DEFAULT_MODEL);
-    if (!preferred) return option;
     return {
       ...option,
-      current_value: preferred.value,
-      options: option.options.map(choice => choice.value === "default"
-        ? { ...choice, description: preferred.name } : choice),
+      current_value: "default",
+      options: option.options.some(choice => choice.value === "default") ? option.options
+        : [{ value: "default", name: null, description: null, group: null }, ...option.options],
     };
   });
 }
@@ -56,8 +51,8 @@ export function validateSessionConfig(
  * saved; failing every later turn and delegation on that would hold the
  * conversation hostage to a setting the person did not touch. The stale entry
  * is dropped instead — the runtime keeps its own default for it — and named in
- * `dropped`, which the Run records so the conversation can say so. Native
- * Claude conversation model choices are instead preserved for live validation.
+ * `dropped`, which the Run records so the conversation can say so. Saved
+ * conversation model choices are preserved for live validation.
  */
 export function reconcileSavedSessionConfig(
   saved: unknown,
@@ -72,9 +67,9 @@ export function reconcileSavedSessionConfig(
     if (!selection || seen.has(selection.id)) continue;
     seen.add(selection.id);
     const problem = selectionProblem(selection, advertised);
-    // Let the live Claude session confirm a saved model, including an
+    // Let the live conversation session confirm a saved model, including an
     // already-current model missing from the Host's cached picker.
-    if (problem && !(runtimeKey === "claude_code" && selection.category === "model")) {
+    if (problem && !(runtimeKey !== undefined && selection.category === "model")) {
       dropped.push({ id: selection.id, category: selection.category, value: selection.value, reason: problem.reason });
     } else {
       selections.push(selection);
@@ -91,6 +86,18 @@ export interface ResolvedSessionConfig {
 }
 
 export const NO_SESSION_CONFIG: ResolvedSessionConfig = { selections: [], dropped: [], source: "saved" };
+
+/** A pre-prompt model-switch refusal can be retried with the person's current model. */
+export async function retryConversationSessionConfig(
+  run: Pick<RunRecord, "trigger_origin" | "error_json" | "error_message">,
+  original: RuntimeSessionConfigSelection[],
+  saved: () => Promise<RuntimeSessionConfigSelection[]>,
+): Promise<RuntimeSessionConfigSelection[]> {
+  const error = run.error_json as { error_code?: unknown; error_text?: unknown } | null;
+  if (run.trigger_origin !== "manual" || !retainedModelHandoffRequired(error?.error_code, run.error_message ?? error?.error_text)) return original;
+  const current = await saved();
+  return [...original.filter(selection => selection.category !== "model"), ...current.filter(selection => selection.category === "model")];
+}
 
 /**
  * An explicit selection in the request is strict; without one the saved or

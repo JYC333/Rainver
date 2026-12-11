@@ -53,9 +53,9 @@ import { invalidateOwnCopy } from "../ownCopies.js";
 import { updateOwnAntigravity, updateOwnTool } from "../ownToolUpdate.js";
 import { handleOrdinaryToolAction } from "../ordinaryTools.js";
 import { closeAllOrdinaryAccountSessions, closeOrdinaryAccountSession, handleOrdinaryAccountRequest, openOrdinaryAccountSession } from "../ordinaryToolAccounts.js";
-import { loginSession, openLoginSession } from "../login.js";
+import { closeTerminalLoginSessions, loginSession, openLoginSession } from "../login.js";
 import { refreshAmbientSessionCounts } from "../ambientCounts.js";
-import { importAmbientSessions, sanitizeFailure, type AmbientImportRequest } from "../ambientSessions.js";
+import { browseAmbientSessions, countAmbientSessions, importAmbientSessions, sanitizeFailure, type AmbientImportRequest } from "../ambientSessions.js";
 import { FolderReadFrameError, performFolderRead, resolveFolderReadRequest } from "../folderRead.js";
 import { FolderWriteFrameError, performFolderWrite, resolveFolderWriteRequest } from "../folderWrite.js";
 import { forgetWorkspace, listDirectories, registerWorkspace } from "../remoteWorkspaceOps.js";
@@ -64,6 +64,7 @@ import { executeManagedWorkspaceOperation } from "../managedWorkspaceOperations.
 import { admitLegacyArchive, drainLegacyArchives } from "../legacyArchiveDrain.js";
 import { journaledFrames, runJournaledHostCommand } from "../hostCommandJournal.js";
 import { clearFailedRuntimeOptionsCache, clearRuntimeOptionsCache } from "../capabilities.js";
+import { retryDeliveryRecoveryOnce } from "../deliveryRecovery.js";
 import { disableInstalledService } from "../service.js";
 import { augmentProcessPath } from "../userPath.js";
 import { UPDATE_RESTART_POLL_MS, waitForReconnectOrUpdate } from "../updateRestart.js";
@@ -414,19 +415,29 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
     // Carried across reconnects so a reconnecting daemon's first hello
     // already names its runtimes rather than only git for one heartbeat.
     let runtimeProbes: RuntimeProbe[] | undefined = lastRuntimeProbes;
-    const sendHeartbeat = () => {
-      // A config read that throws (a half-written file) or a probe that cannot
-      // start costs this one heartbeat; unheard, it would end the daemon.
-      void currentWorkspaces()
+    let sampling = false;
+    let refreshAgain = false;
+    let lastSample = 0;
+    const sendHeartbeat = (periodic = false) => {
+      if (sampling) {
+        if (!periodic) refreshAgain = true;
+        return;
+      }
+      sampling = true;
+      lastSample = Date.now();
+      const snapshot = currentWorkspaces();
+      void snapshot
         .then((ws) => helloInfo(ws, runtimeProbes, log))
         .then((info) => sendOnThisConnection({ type: "heartbeat", ...info }))
-        .catch((error) => log(`heartbeat failed: ${errorMessage(error)}`));
-      // Fire-and-forget, and deliberately after the heartbeat is already on
-      // its way: counting starts an agent process per runtime, so it must
-      // never be something a heartbeat waits for. Whatever it measures is
-      // reported by the next heartbeat.
-      void currentWorkspaces()
-        .then((ws) => refreshAmbientSessionCounts(ws, runtimeProbes ?? [], resolveAcpLaunch))
+        .catch((error) => log(`heartbeat failed: ${errorMessage(error)}`))
+        .finally(() => {
+          sampling = false;
+          if (refreshAgain && socket.readyState === WebSocket.OPEN) {
+            refreshAgain = false;
+            sendHeartbeat();
+          }
+        });
+      void snapshot.then((ws) => refreshAmbientSessionCounts(ws, runtimeProbes ?? [], resolveAcpLaunch))
         .catch(() => undefined);
     };
 
@@ -526,8 +537,17 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           // but retry failures at this fresh connection boundary.
           clearFailedRuntimeOptionsCache();
           sendHeartbeat();
-          heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+          heartbeatTimer = setInterval(() => {
+            if (frame.host_liveness) {
+              sendOnThisConnection({ type: "host_liveness" });
+              if (Date.now() - lastSample < HEARTBEAT_INTERVAL_MS * 2) return;
+            }
+            sendHeartbeat(true);
+          }, HEARTBEAT_INTERVAL_MS);
           sweepWorktrees();
+          // Undelivered Run outputs kept on this Host: deliver them now that
+          // the control plane is reachable, or record that it refuses them.
+          retryDeliveryRecoveryOnce(serverUrl, token, log);
           taskWorktreeSweepTimer = setInterval(sweepWorktrees, TASK_WORKTREE_SWEEP_INTERVAL_MS);
           taskWorktreeSweepTimer.unref?.();
           archiveSweepTimer = setInterval(() => {
@@ -825,12 +845,17 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
                 throw new Error(`${frame.runtime_key} is being upgraded on this host; retry in a moment.`);
               }
               const quota = await withRuntimeKeyHeld(frame.runtime_key, () => probeUsage({
+                force: frame.force,
                 runtime_key: frame.runtime_key,
                 installation: frame.installation,
                 login: frame.login,
                 state: frame.state ?? null,
                 timeout_seconds: frame.timeout_seconds,
-              }));
+              }, check => log(`claude_oauth_usage ${JSON.stringify({
+                installation: frame.installation,
+                request_id: frame.request_id,
+                ...check,
+              })}`)));
               sink.send({ type: "usage_probe_result", request_id: frame.request_id, quota });
             } catch (error) {
               const message = sanitizeFailure(error);
@@ -1005,6 +1030,24 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
           void (async () => {
             try {
               const request = toAmbientImportRequest(frame, runtimeProbes ?? [], await currentWorkspaces());
+              if (frame.preview && frame.preview_cursor !== undefined) {
+                const page = await browseAmbientSessions(request.target, request.cwd, frame.preview_cursor, resolveAcpLaunch);
+                sink.send({
+                  type: "ambient_import_result", request_id: frame.request_id, ok: true, error: null,
+                  session_count: 0, listed_session_ids: null, candidates: page.sessions, next_cursor: page.next_cursor,
+                });
+                return;
+              }
+              if (frame.preview) {
+                const preview = await countAmbientSessions(request.target, request.cwd, request.window_days, request.max_sessions, resolveAcpLaunch);
+                if (!preview) throw new Error("This runtime does not support listing and loading sessions");
+                const candidates = preview.sessions.map(({ session_id, title, updated_at }) => ({ session_id, title, updated_at }));
+                sink.send({
+                  type: "ambient_import_result", request_id: frame.request_id, ok: true, error: null,
+                  session_count: 0, listed_session_ids: null, candidates,
+                });
+                return;
+              }
               log(`ambient import ${request.target.runtime_key} in ${request.cwd}`);
               const { sessions, enumeration } = await importAmbientSessions(request, resolveAcpLaunch, log);
               for (const session of sessions) {
@@ -1098,6 +1141,7 @@ function connectOnce(serverUrl: string, token: string, log: (line: string) => vo
       folderReadControllers.clear();
       // A device-flow login nobody can see any more must not stay pending.
       closeAllOrdinaryAccountSessions();
+      closeTerminalLoginSessions();
       sink.unbindIfCurrent(sendOnThisConnection);
       if (isRevocationClose(event.code, event.reason)) {
         resolve("revoked");

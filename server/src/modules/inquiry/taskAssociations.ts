@@ -14,6 +14,10 @@ import { type ThreadEventProvenance } from './threadWorkEvents.js';
 import { InquiryProblemEngineService } from './problemEngineService.js';
 
 /** Long-lived Task links reuse task_entity_links, not a second progress model. */
+/** The largest page of a Task's linked Threads, and its default. */
+export const TASK_THREAD_PAGE=50;
+/** The linked Artifacts a Task result lists. */
+export const TASK_RESULT_ARTIFACTS=50;
 export class InquiryTaskAssociationService {
  constructor(private readonly pool:Queryable){}
  private async assertRun(db:Queryable,identity:SpaceUserIdentity,project:string,source?:ThreadEventProvenance){
@@ -62,21 +66,26 @@ export class InquiryTaskAssociationService {
    await saveProblemCommand(db,identity,project,thread,key,input,result);return result;
   });
  }
- async tasks(identity:SpaceUserIdentity,project:string,thread:string,after?:string){
+ /** One page of the Tasks a Thread is linked to, by Task id after `after`: `limit` rows (1–50, 50 by default). */
+ async tasks(identity:SpaceUserIdentity,project:string,thread:string,after?:string,limit=TASK_THREAD_PAGE){
+  if(!Number.isInteger(limit)||limit<1||limit>TASK_THREAD_PAGE)throw new HttpError(422,`limit must be 1..${TASK_THREAD_PAGE}`);
   await assertProjectReadable(this.pool,identity.spaceId,project,identity.userId);await assertThreadReadable(this.pool,identity,project,thread,'read_content');
-  const rows=await this.pool.query(`SELECT t.id,t.title,t.status,array_agg(l.role ORDER BY l.role) AS roles FROM task_entity_links l JOIN tasks t ON t.id=l.task_id AND t.space_id=l.space_id WHERE l.space_id=$1 AND l.entity_type='inquiry_thread' AND l.entity_id=$2 AND t.project_id=$3 AND t.deleted_at IS NULL AND ($5::varchar IS NULL OR t.id>$5) AND ${referenceReadableSql("jsonb_build_object('type','task','id',t.id)",'$4','t.space_id','t.project_id')} GROUP BY t.id ORDER BY t.id LIMIT 51`,[identity.spaceId,thread,project,identity.userId,after??null]);
-  return {items:rows.rows.slice(0,50),next_cursor:rows.rows.length>50?String(rows.rows[49]!.id):null};
+  const rows=await this.pool.query(`SELECT t.id,t.title,t.status,array_agg(l.role ORDER BY l.role) AS roles FROM task_entity_links l JOIN tasks t ON t.id=l.task_id AND t.space_id=l.space_id WHERE l.space_id=$1 AND l.entity_type='inquiry_thread' AND l.entity_id=$2 AND t.project_id=$3 AND t.deleted_at IS NULL AND ($5::varchar IS NULL OR t.id>$5) AND ${referenceReadableSql("jsonb_build_object('type','task','id',t.id)",'$4','t.space_id','t.project_id')} GROUP BY t.id ORDER BY t.id LIMIT $6`,[identity.spaceId,thread,project,identity.userId,after??null,limit+1]);
+  return {items:rows.rows.slice(0,limit),next_cursor:rows.rows.length>limit?String(rows.rows[limit-1]!.id):null};
  }
- async threads(identity:SpaceUserIdentity,task:string,after?:string){
+ /** One page of the Threads a Task is linked to, by Thread id after `after`: `limit` rows (1–50, 50 by default). */
+ async threads(identity:SpaceUserIdentity,task:string,after?:string,limit=TASK_THREAD_PAGE){
+  if(!Number.isInteger(limit)||limit<1||limit>TASK_THREAD_PAGE)throw new HttpError(422,`limit must be 1..${TASK_THREAD_PAGE}`);
   const t=await new PgTaskRepository(this.pool).findReadableTask(identity,task);if(!t?.project_id)throw new HttpError(404,'Project Task not found');
   await assertProjectReadable(this.pool,identity.spaceId,t.project_id,identity.userId);await this.assertTask(this.pool,identity,t.project_id,task);
-  const rows=await this.pool.query(`SELECT so.id,left(q.statement,500) AS statement,q.lifecycle_status,array_agg(l.role ORDER BY l.role) AS roles FROM task_entity_links l JOIN inquiry_threads q ON q.object_id=l.entity_id AND q.space_id=l.space_id JOIN space_objects so ON so.id=q.object_id AND so.space_id=q.space_id WHERE l.space_id=$1 AND l.task_id=$2 AND l.entity_type='inquiry_thread' AND q.project_id=$3 AND ($5::varchar IS NULL OR so.id>$5) AND ${threadReadableSql('so','$4','read_content')} GROUP BY so.id,q.statement,q.lifecycle_status ORDER BY so.id LIMIT 51`,[identity.spaceId,task,t.project_id,identity.userId,after??null]);
-  return {items:rows.rows.slice(0,50),next_cursor:rows.rows.length>50?String(rows.rows[49]!.id):null};
+  const rows=await this.pool.query(`SELECT so.id,left(q.statement,500) AS statement,q.lifecycle_status,array_agg(l.role ORDER BY l.role) AS roles FROM task_entity_links l JOIN inquiry_threads q ON q.object_id=l.entity_id AND q.space_id=l.space_id JOIN space_objects so ON so.id=q.object_id AND so.space_id=q.space_id WHERE l.space_id=$1 AND l.task_id=$2 AND l.entity_type='inquiry_thread' AND q.project_id=$3 AND ($5::varchar IS NULL OR so.id>$5) AND ${threadReadableSql('so','$4','read_content')} GROUP BY so.id,q.statement,q.lifecycle_status ORDER BY so.id LIMIT $6`,[identity.spaceId,task,t.project_id,identity.userId,after??null,limit+1]);
+  return {items:rows.rows.slice(0,limit),next_cursor:rows.rows.length>limit?String(rows.rows[limit-1]!.id):null};
  }
+ /** A linked Task's result: its status and the first 50 linked Artifacts the reader may read, by id and role. */
  async result(identity:SpaceUserIdentity,project:string,thread:string,task:string){
   const row=await this.assertLink(this.pool,identity,project,thread,task);
-  const artifacts=await this.pool.query(`SELECT a.id,ta.role FROM task_artifacts ta JOIN artifacts a ON a.id=ta.artifact_id AND a.space_id=ta.space_id WHERE ta.space_id=$1 AND ta.task_id=$2 AND ${referenceReadableSql("jsonb_build_object('type','artifact','id',a.id)",'$4','a.space_id','$3::varchar')} ORDER BY a.id LIMIT 51`,[identity.spaceId,task,project,identity.userId]);
-  return {task_id:row.id,status:row.status,task_work_path:`/tasks/${row.id}`,artifacts:artifacts.rows.slice(0,50),artifacts_truncated:artifacts.rows.length>50};
+  const artifacts=await this.pool.query<{id:string;role:string}>(`SELECT a.id,ta.role FROM task_artifacts ta JOIN artifacts a ON a.id=ta.artifact_id AND a.space_id=ta.space_id WHERE ta.space_id=$1 AND ta.task_id=$2 AND ${referenceReadableSql("jsonb_build_object('type','artifact','id',a.id)",'$4','a.space_id','$3::varchar')} ORDER BY a.id LIMIT ${TASK_RESULT_ARTIFACTS+1}`,[identity.spaceId,task,project,identity.userId]);
+  return {task_id:row.id,status:row.status,task_work_path:`/tasks/${row.id}`,artifacts:artifacts.rows.slice(0,TASK_RESULT_ARTIFACTS),artifacts_truncated:artifacts.rows.length>TASK_RESULT_ARTIFACTS};
  }
  async referenceResult(identity:SpaceUserIdentity,project:string,thread:string,task:string,body:unknown,provenance?:ThreadEventProvenance,trustedCall?:string){
   const parsed=ProblemWorkRequestSchema.safeParse(body);if(!parsed.success)throw new InquiryMutationError(422,parsed.error.message);const input=parsed.data;

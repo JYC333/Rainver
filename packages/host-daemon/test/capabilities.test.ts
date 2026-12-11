@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { HostCapabilitiesSchema } from "@rainver/protocol";
 import {
   clearFailedRuntimeOptionsCache,
   clearRuntimeOptionsCache,
@@ -11,6 +12,8 @@ import {
   type RuntimeLookup,
 } from "../src/capabilities.js";
 import { toolsDir } from "../src/tools.js";
+import { helloInfo } from "../src/api.js";
+import * as acpProbe from "../src/acpProbe.js";
 
 /** What the server names in `hello_ack`; the daemon looks for nothing else but git. */
 const VENDORS: RuntimeLookup[] = [
@@ -132,6 +135,74 @@ describe("what a runtime says it can be set to", () => {
     await detectCapabilities(ask, lookup);
     expect(asks).toBe(asksAfterFirst);
     expect(asksAfterFirst).toBe(Object.values(first.installations).flat().length);
+  });
+
+  it("joins an in-flight option query and retains those options when the next probe is deferred", async () => {
+    const lookup: RuntimeLookup[] = [{ runtime_key: "pending_catalog", runtime: "git", login: null }];
+    const options = { config_options: [], session_available: true };
+    let finish!: (result: typeof options) => void;
+    const gate = new Promise<typeof options>(resolve => { finish = resolve; });
+    const ask = vi.fn(() => gate);
+    const first = detectCapabilities(ask, lookup);
+    const second = detectCapabilities(ask, lookup);
+    try {
+      await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    } finally {
+      finish(options);
+    }
+    for (const report of await Promise.all([first, second])) {
+      expect(own(report, "pending_catalog")?.options).toEqual(options);
+    }
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      const deferred = vi.fn(async () => undefined);
+      const report = await detectCapabilities(deferred, lookup);
+      expect(deferred).toHaveBeenCalledOnce();
+      expect(own(report, "pending_catalog")?.options).toEqual(options);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.runIf(process.platform === "linux")("leaves a near-expiry Claude login to Run preparation and probes only a fresh store", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rainver-claude-heartbeat-"));
+    vi.stubEnv("RAINVER_HOST_CONFIG_DIR", root);
+    const ask = vi.spyOn(acpProbe, "probeAcpOptions").mockResolvedValue({ config_options: [] });
+    try {
+      const home = join(root, "managed-state", "claude_code", "home");
+      const storage = join(home, ".claude");
+      const tree = join(toolsDir(), "claude_code", "1.0.0");
+      await mkdir(storage, { recursive: true });
+      await mkdir(tree, { recursive: true });
+      await writeFile(join(tree, "manifest.json"), JSON.stringify({
+        runtime_key: "claude_code", version: "1.0.0", command: "/bin/true", args: [], home,
+        env: { CLAUDE_CODE_EXECUTABLE: "/bin/true" }, login_command: null, login: null, installed_at: "",
+      }));
+      const probes = [{
+        runtime_key: "claude_code", runtime: null, argv: ["claude-agent-acp"], login: null,
+        distribution: null, version: null, remote_host_only: false,
+        state: { env: { CLAUDE_CONFIG_DIR: ".claude" }, home_subdir: ".claude", credential_file: ".credentials.json" },
+      }];
+      const save = (duration: number) => writeFile(join(storage, ".credentials.json"), JSON.stringify({
+        claudeAiOauth: { accessToken: "fixture", refreshToken: "fixture", expiresAt: Date.now() + duration },
+      }));
+      await save(9 * 60_000);
+      const waiting = await helloInfo({}, probes);
+      expect(HostCapabilitiesSchema.parse(waiting.capabilities_json).installations.claude_code?.[0])
+        .toMatchObject({ logged_in: true, options: null });
+      expect(ask).not.toHaveBeenCalled();
+      await save(11 * 60_000);
+      await helloInfo({}, probes);
+      expect(ask).toHaveBeenCalledExactlyOnceWith(
+        expect.any(String), expect.any(Array),
+        expect.objectContaining({ CLAUDE_SECURESTORAGE_CONFIG_DIR: storage }),
+        expect.any(String), undefined, expect.any(Function), "claude_code", { authenticate: false },
+      );
+    } finally {
+      ask.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("reports generic ACP authentication state and refreshes it after login", async () => {

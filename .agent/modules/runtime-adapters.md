@@ -16,6 +16,17 @@ capability gap, never a derived failed status. Technical stderr stays in the
 diagnostic disclosure, while authoritative Run failures and typed warning/error
 notices remain visible. See [Conversation](../architecture/CONVERSATION.md).
 
+The Host and managed event normalizers recognize a successful reissue of a
+failed read when they observe matching complete input in the same native
+session and the earlier call was already terminal. The comparison supports
+native read, search and fetch events and direct `$RAINVER_CLI call` invocations
+of registered queries with inline JSON, using the action registry to exclude
+writes. The normalizers compare bounded, keyed input fingerprints in memory
+before private-tool redaction. They persist only the call IDs resolved by a
+successful retry, never fingerprints, commands, queries or page tokens as
+retry evidence. Shell composition, file/stdin arguments and overlapping calls
+do not establish a retry.
+
 ## Runtime identity and registry
 
 `AgentRuntimeProfile.runtime_key` is the Agent deployment choice. It resolves
@@ -159,8 +170,12 @@ value before prompting. A picker value alone does not prove the alias was
 honoured — an adapter that ignores an unknown alias echoes its unchanged
 default. For a strict selection, the response must name the alias (the
 choice’s display name, or a dash-separated word of its canonical id such as
-`fable` in `claude-fable-5-1`). Host-native Claude conversations use strict
-model selection for saved choices and for Rainver’s Opus default. Selections
+`fable` in `claude-fable-5-1`). Host-native conversations require acknowledgement of named model choices
+before sending the prompt. Without a named selection, the CLI or ACP session
+owns the model. Rainver sends the symbolic `default` choice only when the
+live adapter advertises it, and uses the concrete value returned by the
+adapter for attribution. An adapter without a default option keeps its
+current model, including when resuming a session. Selections
 that allow fallback can also accept a changed value as acknowledgement and
 otherwise keep the runtime default with a dropped-selection notice. Usage attribution uses that returned value. Rainver
 does not keep its own alias map. Explicit picker selections still require an
@@ -517,7 +532,12 @@ delegates to `loadSelectedSkills`; acquisition and both Gateway authorization
 passes preserve Run scope and revalidate bindings and exact bytes (locking on
 the final pass). Hosts materialize accepted Delivery files with their original
 hashes and source/planned-item references. There are no normalized Skill
-renderers. The Work Skill remains a separate required code contract.
+renderers. The Work Skill remains a separate required code contract. When an authenticated
+Web personal Assistant has the account-read action, both its Work Skill and
+each launch's prompt pointer explain how to look up a Project by name or
+description and read its overview, board, and discussions in the personal
+conversation. The tools still enforce the person's current access and the
+source Space's model-read setting.
 
 Antigravity CLI reports uncached input and cached reads as separate ACP buckets.
 The shared measurement parser preserves those counts with strict nonnegative
@@ -568,3 +588,8 @@ inherit consent. Without an alternative, recovery retains its waiting controls.
 Reuse / Dependency Check: extends the existing settings command, session metadata,
 quota model selection and recovery scheduler; no new dependency, migration or
 retry mechanism.
+
+
+For remote ACP runs, the stdio controller consumes protocol stdout as it arrives. Only a
+launch without that controller collects stdout as its fallback reply. The normalized host
+event log remains the source of a remote turn's visible text and tool activity.

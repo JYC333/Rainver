@@ -44,8 +44,20 @@ export default function SpaceSettingsPage() {
   const [inviteLink, setInviteLink] = useState<{ email: string; link: string } | null>(null)
   const [inviteRole, setInviteRole] = useState<MemberRole>('member')
   const [inviting, setInviting] = useState(false)
-  const [members, setMembers] = useState<SpaceMember[]>([])
-  const [loadingMembers, setLoadingMembers] = useState(false)
+  const currentUserId = currentUser?.id
+  const [memberResult, setMemberResult] = useState<{
+    spaceId: string
+    userId: string
+    members: SpaceMember[]
+    error: string | null
+  } | null>(null)
+  const [membersRetry, setMembersRetry] = useState(0)
+  const canLoadMembers = Boolean(currentUserId && activeSpaceId && manageable)
+  const currentMembers = canLoadMembers && memberResult?.spaceId === activeSpaceId
+    && memberResult?.userId === currentUserId ? memberResult : null
+  const members = currentMembers?.members ?? []
+  const membersError = currentMembers?.error ?? null
+  const loadingMembers = canLoadMembers && !currentMembers
   const [snapshotDefaultDays, setSnapshotDefaultDays] = useState('')
   const [snapshotDefaultCount, setSnapshotDefaultCount] = useState('')
   const [savingSnapshotDefaults, setSavingSnapshotDefaults] = useState(false)
@@ -55,16 +67,15 @@ export default function SpaceSettingsPage() {
   const [savingEgressNotifications, setSavingEgressNotifications] = useState(false)
 
   useEffect(() => {
-    if (!currentUser || !activeSpaceId || !manageable) {
-      setMembers([])
-      return
-    }
-    setLoadingMembers(true)
-    spacesApi.members(activeSpaceId)
-      .then(setMembers)
-      .catch(() => setMembers([]))
-      .finally(() => setLoadingMembers(false))
-  }, [activeSpaceId, currentUser, manageable])
+    setMemberResult(null)
+    if (!currentUserId || !activeSpaceId || !manageable) return
+    let current = true
+    const scope = { spaceId: activeSpaceId, userId: currentUserId }
+    void spacesApi.members(activeSpaceId)
+      .then(members => { if (current) setMemberResult({ ...scope, members, error: null }) })
+      .catch(error => { if (current) setMemberResult({ ...scope, members: [], error: errMsg(error) }) })
+    return () => { current = false }
+  }, [activeSpaceId, currentUserId, manageable, membersRetry])
 
   useEffect(() => {
     if (!activeSpaceId || !manageable) return
@@ -85,10 +96,10 @@ export default function SpaceSettingsPage() {
 
   async function handleSaveSnapshotDefaults() {
     if (!activeSpaceId) return
-    const days = snapshotDefaultDays.trim() ? parseInt(snapshotDefaultDays, 10) : null
-    const count = snapshotDefaultCount.trim() ? parseInt(snapshotDefaultCount, 10) : null
-    if (days !== null && (isNaN(days) || days < 1)) { toast.error('Retention days must be a positive integer'); return }
-    if (count !== null && (isNaN(count) || count < 1)) { toast.error('Max count must be a positive integer'); return }
+    const days = snapshotDefaultDays.trim() ? Number(snapshotDefaultDays) : null
+    const count = snapshotDefaultCount.trim() ? Number(snapshotDefaultCount) : null
+    if (days !== null && (!Number.isSafeInteger(days) || days < 1)) { toast.error('Retention days must be a positive integer'); return }
+    if (count !== null && (!Number.isSafeInteger(count) || count < 1)) { toast.error('Max count must be a positive integer'); return }
     setSavingSnapshotDefaults(true)
     try {
       await spacesApi.updateSnapshotDefaults(activeSpaceId, {
@@ -195,9 +206,11 @@ export default function SpaceSettingsPage() {
               <BellRing className="size-3.5" /> Cross-Space egress notifications
             </CardTitle>
             <p className="text-sm text-muted-foreground mb-3">
-              When a member explicitly stores a conclusion that combines this Space with another,
-              notify current members using source pointers only. The conclusion text is never included.
-              Changes apply to future storage actions and are broadcast to every current member.
+              Notify current members, using source pointers only, when this Space's content leaves it:
+              a member explicitly stores a conclusion that combines this Space with another, or a member's
+              personal Assistant gives its model or a WeChat reply what that member reads here, such as
+              Notes, Tasks or a Household calendar. The content itself is never included. Changes apply
+              to later releases and are broadcast to every current member.
             </p>
             <div className="flex items-center gap-3">
               <Badge variant={activeSpace?.egress_notifications_enabled ? 'success' : 'outline'}>
@@ -326,6 +339,11 @@ export default function SpaceSettingsPage() {
 
             {loadingMembers ? (
               <p className="text-sm text-muted-foreground">Loading…</p>
+            ) : membersError !== null ? (
+              <div className="space-y-2 text-sm">
+                <p role="alert">Could not load members. {membersError}</p>
+                <Button size="sm" variant="outline" onClick={() => setMembersRetry(attempt => attempt + 1)}>Try again</Button>
+              </div>
             ) : members.length === 0 ? (
               <p className="text-sm text-muted-foreground">No members found.</p>
             ) : (

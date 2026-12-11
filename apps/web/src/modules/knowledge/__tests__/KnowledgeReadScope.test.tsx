@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import KnowledgeDetailPage from '../KnowledgeDetailPage'
+import KnowledgePage from '../KnowledgePage'
 import SourcesPage from '../SourcesPage'
 import { knowledgeApi, knowledgeSourcesApi } from '../../../api/client'
-import type { KnowledgeItem, KnowledgeRelation, KnowledgeSourceSummary, Page } from '../../../types/api'
+import type { KnowledgeItem, KnowledgeItemSummary, KnowledgeRelation, KnowledgeSourceSummary, Page } from '../../../types/api'
 
 const scope = vi.hoisted(() => ({ activeSpaceId: 'space-a', activeSpaceName: 'Space A', userId: 'owner' }))
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => scope }))
@@ -14,7 +15,7 @@ vi.mock('../../../core/spaceNav', () => ({
   SpaceLink: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
 }))
 vi.mock('../../../api/client', () => ({
-  knowledgeApi: { get: vi.fn(), relations: vi.fn(), proposeArchive: vi.fn() },
+  knowledgeApi: { list: vi.fn(), search: vi.fn(), get: vi.fn(), relations: vi.fn(), proposeArchive: vi.fn() },
   knowledgeSourcesApi: { list: vi.fn() },
 }))
 vi.mock('../../focusAreas/FocusAreaField', () => ({ FocusAreaField: () => null }))
@@ -23,6 +24,7 @@ vi.mock('../KnowledgeDetailHeader', () => ({ default: ({ item, onArchive }: { it
 vi.mock('../KnowledgeProposalNotice', () => ({ default: () => null }))
 vi.mock('../KnowledgeUpdateProposalForm', () => ({ default: () => null }))
 vi.mock('../KnowledgeRelationProposalForm', () => ({ default: () => null }))
+vi.mock('../KnowledgeCreateProposalForm', () => ({ default: () => null }))
 vi.mock('../KnowledgeSectionHeader', () => ({ default: () => <h1>Sources</h1> }))
 
 function pending<T>() {
@@ -32,6 +34,9 @@ function pending<T>() {
 }
 function item(id: string, title: string): KnowledgeItem {
   return { id, title, content: `${title} body`, owner_user_id: 'owner', focus_area_id: null } as KnowledgeItem
+}
+function wikiItem(id: string, title: string): KnowledgeItemSummary {
+  return { ...item(id, title), tags: [] }
 }
 function mountDetail() {
   const router = createMemoryRouter([{ path: '/:itemId', element: <KnowledgeDetailPage /> }], { initialEntries: ['/first'] })
@@ -46,6 +51,121 @@ beforeEach(() => {
 })
 
 describe('Knowledge read scope', () => {
+  it('refreshes results when the same search is submitted again', async () => {
+    vi.mocked(knowledgeApi.list).mockResolvedValue({ items: [], total: 0, limit: 80, offset: 0 })
+    vi.mocked(knowledgeApi.search).mockResolvedValue({ items: [], total: 0 } as never)
+    render(<KnowledgePage />)
+    const input = screen.getByPlaceholderText('Search title or content...')
+    const search = screen.getByRole('button', { name: 'Search' })
+    fireEvent.change(input, { target: { value: 'deploy' } })
+    fireEvent.click(search)
+    await waitFor(() => expect(knowledgeApi.search).toHaveBeenCalledTimes(1))
+
+    fireEvent.change(input, { target: { value: 'deploy  ' } })
+    fireEvent.click(search)
+    await waitFor(() => expect(knowledgeApi.search).toHaveBeenCalledTimes(2))
+    expect(knowledgeApi.search).toHaveBeenLastCalledWith({ query: 'deploy', object_types: ['knowledge_item'] })
+    await screen.findByText('Showing 0 of 0 total.')
+  })
+
+  it('browses all statuses and retries page two with the same filters and offset', async () => {
+    const rows = Array.from({ length: 82 }, (_, i) => ({
+      ...wikiItem(String(i + 1), `Wiki entry ${i + 1}`),
+      status: i % 2 ? 'archived' as const : 'active' as const,
+    }))
+    let failNextPage = true
+    vi.mocked(knowledgeApi.list).mockImplementation(async ({ status, limit = 80, offset = 0 } = {}) => {
+      const matches = rows.filter(row => status === 'all' || row.status === status)
+      if (offset === 80 && failNextPage) {
+        failNextPage = false
+        throw new Error('Page unavailable')
+      }
+      return { items: matches.slice(offset, offset + limit), total: matches.length, limit, offset }
+    })
+    render(<KnowledgePage />)
+    await screen.findByText('Wiki entry 1')
+    fireEvent.click(screen.getByRole('button', { name: 'status' }))
+    fireEvent.click(screen.getByRole('option', { name: 'All statuses' }))
+    await screen.findByText('Wiki entry 2')
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Page unavailable')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await screen.findByText('Wiki entry 81')
+    expect(screen.getByText('Wiki entry 82')).toBeInTheDocument()
+    expect(screen.queryByText('Wiki entry 1')).not.toBeInTheDocument()
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'all', offset: 80, limit: 80 }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reset' }))
+    await screen.findByText('Wiki entry 1')
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'active', offset: 0 }))
+  })
+
+  it('resets paging when a filter changes and ignores the earlier pending page', async () => {
+    const oldPage = pending<Page<KnowledgeItemSummary>>()
+    vi.mocked(knowledgeApi.list)
+      .mockResolvedValueOnce({ items: [wikiItem('1', 'Active entry')], total: 81, limit: 80, offset: 0 })
+      .mockReturnValueOnce(oldPage.promise)
+      .mockResolvedValueOnce({ items: [wikiItem('a', 'Archived entry')], total: 1, limit: 80, offset: 0 })
+    render(<KnowledgePage />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    await waitFor(() => expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 80 })))
+    fireEvent.click(screen.getByRole('button', { name: 'status' }))
+    fireEvent.click(screen.getByRole('option', { name: 'archived' }))
+    await screen.findByText('Archived entry')
+    expect(knowledgeApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'archived', offset: 0 }))
+    await act(async () => oldPage.resolve({ items: [wikiItem('81', 'Earlier entry')], total: 81, limit: 80, offset: 80 }))
+    expect(screen.getByText('Archived entry')).toBeInTheDocument()
+    expect(screen.queryByText('Earlier entry')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Next page' })).not.toBeInTheDocument()
+  })
+
+  it('shows a Wiki load failure and retries the same list', async () => {
+    vi.mocked(knowledgeApi.list).mockRejectedValueOnce(new Error('Service unavailable'))
+      .mockResolvedValueOnce({ items: [wikiItem('new', 'Recovered Wiki entry')], total: 1, limit: 80, offset: 0 })
+    render(<KnowledgePage />)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Service unavailable')
+    expect(screen.queryByText('No active knowledge items yet.')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Recovered Wiki entry')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps the current Wiki list when an earlier Space response arrives late', async () => {
+    const earlier = pending<Awaited<ReturnType<typeof knowledgeApi.list>>>()
+    vi.mocked(knowledgeApi.list).mockReturnValueOnce(earlier.promise)
+      .mockResolvedValueOnce({ items: [wikiItem('new', 'Current Wiki entry')], total: 1, limit: 80, offset: 0 })
+    const view = render(<KnowledgePage />)
+    scope.activeSpaceId = 'space-b'
+    view.rerender(<KnowledgePage />)
+    expect(await screen.findByText('Current Wiki entry')).toBeInTheDocument()
+
+    await act(async () => earlier.resolve({ items: [wikiItem('old', 'Earlier Wiki entry')], total: 1, limit: 80, offset: 0 }))
+    expect(screen.getByText('Current Wiki entry')).toBeInTheDocument()
+  })
+
+  it('retries relations without reloading the Wiki item', async () => {
+    vi.mocked(knowledgeApi.get).mockResolvedValue(item('first', 'Wiki item'))
+    vi.mocked(knowledgeApi.relations).mockRejectedValueOnce(new Error('Service unavailable'))
+    mountDetail()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Relations unavailable')
+    expect(screen.getByText('Wiki item body')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('No visible relations.')).toBeInTheDocument()
+    expect(knowledgeApi.get).toHaveBeenCalledTimes(1)
+    expect(knowledgeApi.relations).toHaveBeenNthCalledWith(2, 'first')
+  })
+
+  it('retries the same Wiki item after a temporary failure', async () => {
+    vi.mocked(knowledgeApi.get).mockRejectedValueOnce(new Error('Service unavailable'))
+      .mockResolvedValueOnce(item('first', 'Recovered Wiki item'))
+    mountDetail()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Service unavailable')
+    expect(screen.queryByText('Knowledge item not found or not authorized.')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Recovered Wiki item')).toBeInTheDocument()
+    expect(knowledgeApi.get).toHaveBeenNthCalledWith(2, 'first')
+  })
+
   it('does not restore a previous item after the current item is denied', async () => {
     const previous = pending<KnowledgeItem>()
     vi.mocked(knowledgeApi.get).mockImplementation(id => id === 'first'
@@ -97,6 +217,29 @@ describe('Knowledge read scope', () => {
     await act(async () => { previous.resolve({ items: [{ id: 'private-source', title: 'Previous private source' } as KnowledgeSourceSummary],
       total: 1, limit: 100, offset: 0 }) })
     expect(screen.queryByText('Previous private source')).not.toBeInTheDocument()
+  })
+
+  it('opens the next page of Knowledge Sources', async () => {
+    const nextPage = pending<Page<KnowledgeSourceSummary>>()
+    vi.mocked(knowledgeSourcesApi.list)
+      .mockResolvedValueOnce({ items: [{ id: 'new', title: 'Recent source' } as KnowledgeSourceSummary], total: 101, limit: 100, offset: 0 })
+      .mockReturnValueOnce(nextPage.promise)
+    render(<SourcesPage />)
+    expect(await screen.findByText('Recent source')).toBeInTheDocument()
+    const next = screen.getByRole('button', { name: 'Next page' })
+    next.focus()
+    fireEvent.click(next)
+    expect(next).toHaveFocus()
+    expect(next).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByText('1 / 2')).toBeInTheDocument()
+    expect(screen.getByText('Recent source')).toBeInTheDocument()
+    await act(async () => nextPage.resolve({
+      items: [{ id: 'old', title: 'Older source' } as KnowledgeSourceSummary], total: 101, limit: 100, offset: 100,
+    }))
+    expect(await screen.findByText('Older source')).toBeInTheDocument()
+    expect(screen.getByText('2 / 2')).toBeInTheDocument()
+    expect(next).toHaveFocus()
+    expect(knowledgeSourcesApi.list).toHaveBeenLastCalledWith({ limit: 100, offset: 100 })
   })
 
   it('distinguishes an unavailable source list from an empty one', async () => {

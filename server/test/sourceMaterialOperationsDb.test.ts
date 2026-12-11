@@ -37,15 +37,74 @@ it('asks for Source consent, submits one Source-wide storage proposal per policy
   expect(needs.json().data).toMatchObject({id:item,space_id:SPACE,status:'needs_consent',source_id:CONNECTION,can_request_consent:true});
   expect(await rows("SELECT id FROM runs")).toEqual([]);
   const key=randomUUID();
-  const first=await post('processing/request_storage',{},key);expect(first.statusCode,first.body).toBe(200);
+  const first=await post('processing/request_storage',{expected_source_id:CONNECTION},key);expect(first.statusCode,first.body).toBe(200);
   const proposal=first.json().data.proposal_id;expect(proposal).toBeTruthy();
-  expect((await post('processing/request_storage',{},key)).json().data.proposal_id).toBe(proposal);
+  expect((await post('processing/request_storage',{expected_source_id:CONNECTION},key)).json().data.proposal_id).toBe(proposal);
   // A new request for the same Source policy reuses the pending proposal instead of adding one.
-  expect((await post('processing/request_storage',{})).json().data.proposal_id).toBe(proposal);
+  expect((await post('processing/request_storage',{expected_source_id:CONNECTION})).json().data.proposal_id).toBe(proposal);
   expect(await rows("SELECT id,status FROM proposals WHERE proposal_type='source_material_retention'")).toEqual([{id:proposal,status:'pending'}]);
   // Allowed content needs no proposal; nothing is written.
   await allowContent();
-  expect((await post('processing/request_storage',{})).json().data).toEqual({id:item,space_id:SPACE,allowed:true});
+  expect((await post('processing/request_storage',{expected_source_id:CONNECTION})).json().data).toEqual({id:item,space_id:SPACE,source_id:CONNECTION,allowed:true});
+});
+
+it('requires a fresh Source confirmation after a material changes its binding',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const preview=await post('processing/start',{});
+  expect(preview.json().data).toMatchObject({status:'needs_consent',source_id:CONNECTION});
+  expect((await post('processing/request_storage',{})).statusCode).toBe(422);
+
+  const newSource=randomUUID();
+  await w.addSource(newSource,randomUUID(),'Another owned Source',{});
+  const confirmed={expected_source_id:CONNECTION};
+  const key=randomUUID();
+  const first=await post('processing/request_storage',confirmed,key);
+  expect(first.statusCode,first.body).toBe(200);
+  expect(first.json().data).toMatchObject({source_id:CONNECTION,proposal_id:expect.any(String)});
+
+  await db.pool.query('UPDATE source_items SET connection_id=$1 WHERE id=$2',[newSource,item]);
+  expect((await post('processing/request_storage',confirmed,key)).statusCode).toBe(409);
+  const stale=await post('processing/request_storage',confirmed);
+  expect(stale.statusCode,stale.body).toBe(409);
+  expect(stale.json().error.metadata).toMatchObject({code:'source_material_source_changed'});
+  expect(await rows("SELECT payload_json->>'source_connection_id' AS source FROM proposals WHERE proposal_type='source_material_retention'")).toEqual([{source:CONNECTION}]);
+
+  const refreshed=await post('processing/start',{});
+  expect(refreshed.json().data).toMatchObject({status:'needs_consent',source_id:newSource});
+  const next=await post('processing/request_storage',{expected_source_id:newSource});
+  expect(next.json().data).toMatchObject({source_id:newSource,proposal_id:expect.any(String)});
+});
+
+it('shares the retrieval reader’s row locks while serializing proposal creation across items',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const other=await w.material('Second item at the same Source');
+  const reader=await db.pool.connect();
+  const pending: ReturnType<typeof post>[]=[];
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await reader.query('BEGIN');
+    await reader.query('SELECT id FROM source_connections WHERE id=$1 FOR SHARE',[CONNECTION]);
+    await reader.query('SELECT id FROM source_items WHERE id=$1 FOR SHARE',[item]);
+    // Keep both of the retrieval reader’s locks while the storage commands pin their bindings.
+    const expected={expected_source_id:CONNECTION};
+    pending.push(post('processing/request_storage',expected),app.inject({
+      method:'POST',url:`/api/v1/sources/items/${other}/processing/request_storage`,
+      payload:expected,headers:{'idempotency-key':randomUUID()},
+    }));
+    const replies=await Promise.race([
+      Promise.all(pending),
+      new Promise<never>((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Storage requests blocked on shared retrieval locks')),3000);}),
+    ]);
+    for(const reply of replies)expect(reply.statusCode,reply.body).toBe(200);
+    const proposal=replies[0].json().data.proposal_id;
+    expect(replies[1].json().data.proposal_id).toBe(proposal);
+    expect(await rows("SELECT id FROM proposals WHERE proposal_type='source_material_retention'")).toEqual([{id:proposal}]);
+  } finally {
+    clearTimeout(timeout);
+    await reader.query('ROLLBACK');
+    reader.release();
+    await Promise.allSettled(pending);
+  }
 });
 
 it('queues one Run + operation + Job intent, reuses the active one, caches a refusal, and cancels with an intent',async ctx=>{

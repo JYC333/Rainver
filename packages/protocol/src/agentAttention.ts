@@ -1,7 +1,8 @@
 import { z } from "zod";
+import { WorkspaceIntegrationStatusSchema } from "./executionWorkspaces.js";
 import { ContentAccessLevelSchema, IdSchema, ISODateTimeSchema, RunTriggerOriginSchema } from "./common.js";
 import { RunContractSourceKindSchema, RunStatusSchema } from "./runOrchestration.js";
-import { RunResourceWaitCodeSchema, RunTurnSchema } from "./turnParts.js";
+import { RunResourceWaitCodeSchema, RunTurnSchema, TurnResultVersionSchema } from "./turnParts.js";
 import { ResponsibleActorSchema, TASK_STATUSES, TaskMergeBlockedOutcomeSchema, TaskWorkViewResponseSchema } from "./projectWork.js";
 import { AgentRunGroupMemberRoleSchema } from "./agentGroupRuns.js";
 import { RunDTOSchema } from "./schemas.js";
@@ -130,6 +131,8 @@ export const AgentAttentionReadStateSchema = z.object({
   manual_unread: z.boolean(),
   read_at: ISODateTimeSchema.nullable(),
   state_version: z.number().int().nonnegative(),
+  /** Readable transcript that owns this message or non-delegated result. */
+  conversation_session_id: IdSchema.optional(),
 }).strict();
 
 export const AgentAttentionRunSchema = z.object({
@@ -140,6 +143,13 @@ export const AgentAttentionRunSchema = z.object({
   runtime_key: z.string().max(64).nullable().optional(),
   started_at: ISODateTimeSchema.nullable().optional(),
   status: RunStatusSchema,
+  /**
+   * Database-owned counter bumped on every status change of this Run, so a
+   * client can order two reads of it (a failed Run requeued under the same id,
+   * a review hold resumed) by server state. HTTP reads carry it; stream frames
+   * omit it, because older clients validate frames strictly.
+   */
+  status_version: z.number().int().nonnegative().optional(),
   /** Copied from the owning Turn reader; not derived from status here. */
   turn_state: RunTurnSchema.shape.state.nullable(),
   blocked_on: RunTurnSchema.shape.blocked_on,
@@ -217,6 +227,7 @@ export const AgentAttentionOperationSchema = z.discriminatedUnion("kind", [
   }).strict(),
 ]);
 export const AgentWorkItemSchema = z.object({
+  workspace_integration_status: WorkspaceIntegrationStatusSchema.optional(),
   identity: AgentWorkIdentitySchema,
   /** Opaque locator issued by the server, never permission to execute. */
   work_key: z.string().min(1).max(512),
@@ -303,22 +314,67 @@ export const AgentAttentionReadRequestSchema = z.object({
   state_version: z.number().int().nonnegative(),
   action: z.enum(["read", "unread"]),
 }).strict();
-/** A conversation surface saying which messages it displayed; the server decides what that reads. */
+/** A conversation surface saying which messages and exact Run results it displayed. */
 export const AgentAttentionViewRequestSchema = z.object({
   space_id: IdSchema,
   session_id: IdSchema,
-  message_ids: z.array(IdSchema).min(1).max(200),
-}).strict();
+  message_ids: z.array(IdSchema).max(200),
+  run_results: z.array(TurnResultVersionSchema.extend({ run_id: IdSchema })).max(200).optional(),
+}).strict().refine(input => {
+  const count = input.message_ids.length + (input.run_results?.length ?? 0);
+  return count > 0 && count <= 200;
+}, "Report 1 to 200 displayed subjects");
 export const AgentAttentionViewResultSchema = z.object({
   read_count: z.number().int().nonnegative(),
-  /** Only the exact revisions/versions this report successfully wrote. */
+  /** Confirmed displayed subjects and conversation subjects read through them. */
   read_states: z.array(AgentAttentionReadStateSchema).max(200),
 }).strict();
+/** Keyset paging of current execution results, newest first by immutable creation time then Run id. */
+export const AgentAttentionResultsQuerySchema = z.object({
+  space_id: IdSchema,
+  cursor: z.string().min(1).max(2048).optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+}).strict();
+export const AgentAttentionItemResultsQuerySchema = AgentAttentionResultsQuerySchema.extend({
+  kind: z.enum(["task", "session", "agent_group", "run"]),
+  source_id: IdSchema,
+}).strict();
+export const AgentAttentionConversationQuerySchema = AgentAttentionResultsQuerySchema.extend({
+  session_id: IdSchema,
+}).strict();
+export const AgentAttentionResultPageSchema = z.object({
+  /** Superseded retries are excluded; they stay in the conversation and Run history. */
+  runs: z.array(AgentAttentionRunSchema).max(50),
+  next_cursor: z.string().max(2048).nullable(),
+}).strict();
+/**
+ * One conversation as the person may act on it, whichever works (its own,
+ * a Task's) its Runs belong to: only reasons owned by Runs speaking in this
+ * conversation, and its current Runs. Nothing from another conversation or
+ * from a Task's Runs elsewhere; Task-level reasons stay with the Task.
+ */
+export const AgentAttentionConversationSchema = AgentAttentionResultPageSchema.extend({
+  space_id: IdSchema,
+  session_id: IdSchema,
+  reasons: z.array(AgentAttentionReasonSchema).max(200),
+  /** Tasks whose Runs speak here; navigation only, never a command. */
+  task_ids: z.array(IdSchema).max(100),
+}).strict();
+export type AgentAttentionResultsQueryInput = z.input<typeof AgentAttentionResultsQuerySchema>;
+export type AgentAttentionResultPage = z.infer<typeof AgentAttentionResultPageSchema>;
+export type AgentAttentionConversation = z.infer<typeof AgentAttentionConversationSchema>;
 export type AgentAttentionPage = z.infer<typeof AgentAttentionPageSchema>;
 export type AgentAttentionReadRequest = z.infer<typeof AgentAttentionReadRequestSchema>;
 export type AgentAttentionViewRequest = z.infer<typeof AgentAttentionViewRequestSchema>;
 export type AgentAttentionViewResult = z.infer<typeof AgentAttentionViewResultSchema>;
 export type AgentAttentionReadState = z.infer<typeof AgentAttentionReadStateSchema>;
+export const ATTENTION_READING_RECEIPTS_HEADER = "x-rainver-reading-receipts";
+
+/** A pending decision has its own indicator. It does not also count as an unread result. */
+export function attentionUnreadBadge(item: Pick<AgentWorkItem, "unread" | "group" | "runs_next_cursor" | "read_states">): boolean {
+  return item.unread && (item.group !== "needs_you" || Boolean(item.runs_next_cursor)
+    || item.read_states.some(read => read.unread && (read.subject.kind === "message" || read.subject.kind === "run_result")));
+}
 export type AgentAttentionRevision = z.infer<typeof AgentAttentionRevisionSchema>;
 export type AgentAttentionOperation = z.infer<typeof AgentAttentionOperationSchema>;
 

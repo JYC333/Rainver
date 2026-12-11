@@ -13,6 +13,7 @@ interface KnowledgeRelationsPanelProps {
   relations: KnowledgeRelation[]
   loading: boolean
   error: string | null
+  onRetry: () => void
   onProposalCreated: (proposal: Proposal) => void
 }
 
@@ -21,6 +22,7 @@ export default function KnowledgeRelationsPanel({
   relations,
   loading,
   error,
+  onRetry,
   onProposalCreated,
 }: KnowledgeRelationsPanelProps) {
   async function proposeArchive(relationId: string) {
@@ -35,10 +37,13 @@ export default function KnowledgeRelationsPanel({
 
   return (
     <Card>
-      <CardTitle>Relations ({relations.length})</CardTitle>
+      <CardTitle>{loading || error ? 'Relations' : `Relations (${relations.length})`}</CardTitle>
       {loading && <p className="text-sm text-muted-foreground py-6 text-center">Loading relations...</p>}
       {!loading && error && (
-        <p className="text-sm text-muted-foreground py-6 text-center">Relations unavailable: {error}</p>
+        <div className="space-y-2 py-6 text-center text-sm">
+          <p role="alert">Relations unavailable: {error}</p>
+          <Button size="sm" variant="outline" onClick={onRetry}>Try again</Button>
+        </div>
       )}
       {!loading && !error && relations.length === 0 && (
         <p className="text-sm text-muted-foreground py-6 text-center">No visible relations.</p>

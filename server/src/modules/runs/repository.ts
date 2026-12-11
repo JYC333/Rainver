@@ -69,9 +69,9 @@ import {
   type RunContractSnapshotInput,
 } from "./contractSnapshot.js";
 import { assertBudgetSourcesAvailable, checkRunBudget } from "./budgetEnforcement.js";
-import { withQueryableTransaction } from "../routeUtils/common.js";
+import { independentPoolOrNull, withQueryableTransaction } from "../routeUtils/common.js";
 import { gmailDigestRunAdmits, gmailDigestRunContext, gmailDigestRunTools } from "../sources/gmail/gmailDigests.js";
-import { inheritedReads, persistRunContextTaint, sensitiveConversationReads } from "./contextTaint.js";
+import { conversationInheritance, NO_CONVERSATION_INHERITANCE, persistConversationInheritance } from "./contextTaint.js";
 import { isolatingSensitiveReads } from "./sensitiveRuntimeProfile.js";
 import type { VerificationResultRecord } from "./verification/types.js";
 import { PgUsageRepository } from "../usage/repository.js";
@@ -81,12 +81,31 @@ import { lockPluginRoleAgentAdmission, pluginOfAgentRole, pluginRoleAgentRefusal
 import { isHardTerminalRunStatus } from "./orchestrationResults.js";
 import { agentHostResetGenerationSql, agentHostResetLockKey, launchRecordResetSql } from "../hosts/agentHostResetGeneration.js";
 
+/** How many transactions a launch's bind judges in before an unsettled judgement is answered (`LaunchResumeGuard.unsettled`). */
+export const BIND_JUDGEMENTS = 3;
+
 /** What a launch frame stated about its isolation; recorded with the launch nonce (ADR 0030). */
-/** A resume judged under the thread's lock together with the launch bind (`bindAttemptLaunchAfterResumeCheck`): null
- * when the session may be resumed, otherwise the reason to refuse. */
+/** What a launch bind judges and records in its own transaction (`bindAttemptLaunchAfterResumeCheck`). */
 export interface LaunchResumeGuard<R> {
-  thread_id: string;
-  refusal(db: Queryable): Promise<R | null>;
+  /** Taken first, before the thread row: a lock that precedes it in its caller's order (`lockPersonalAssistant`). */
+  prelock?(db: Queryable): Promise<void>;
+  /** The thread row share-locked before the judgement. */
+  thread_id: string | null;
+  /** For a resume: null when the session may be resumed, otherwise the reason to refuse. */
+  refusal?(db: Queryable): Promise<R | null>;
+  /**
+   * Whether `error`, thrown by `refusal`, means only that its judgement could not settle in this transaction (a route
+   * row it judged changed before it was held, `ProviderRouteChangedError`): the bind rolls back and judges again in a
+   * new transaction, a bounded number of times. The refusal to answer once none settled; undefined for any other error.
+   */
+  unsettled?(error: unknown): R | undefined;
+  /** After the attempt was bound, in the same transaction: what the bound launch (`launchId`) records about itself. */
+  bound?(db: Queryable, launchId: string): Promise<void>;
+  /**
+   * An in-process stop (cancellation or time limit) of the launch. Seen before the bind, or after it and its record
+   * but before the commit, nothing is committed: no launch nonce a stop would wait on the Host for, and no record.
+   */
+  stopped?(): boolean;
 }
 
 export interface LaunchIsolationRecord {
@@ -363,14 +382,21 @@ export class PgRunRepository {
     return result.rows;
   }
 
-  /** Persisted cancellation intent survives loss of its request/worker process. */
-  async listCancellingAgentRuns(
+  /**
+   * Persisted cancellation intent survives loss of its request/worker process
+   * and of its reconcile Job (exhausted): `cancelling` Runs without an active
+   * canceller. Agent Runs, and ProviderTask Runs that never started — no provider
+   * reference, so no send to confirm or repeat. A started ProviderTask stop is not swept.
+   */
+  async listCancellingRunsWithoutCanceller(
     limit = 100,
     after: RecoveryCursor | null = null,
   ): Promise<Array<RecoveryCursor & { space_id: string }>> {
     const result = await this.db.query<RecoveryCursor & { space_id: string }>(
       `SELECT r.id, r.space_id, r.created_at::text AS created_at
-         FROM runs r WHERE r.execution_kind = 'agent' AND r.status = 'cancelling'
+         FROM runs r WHERE r.status = 'cancelling'
+          AND (r.execution_kind = 'agent' OR (r.execution_kind = 'provider_task'
+            AND r.started_at IS NULL AND r.provider_task_delivery_id IS NULL))
           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.space_id = r.space_id
             AND j.job_type = '${RUN_CANCELLATION_RECONCILE_JOB}' AND j.payload_json->>'run_id' = r.id
             AND j.status IN ('pending', 'claimed', 'running'))
@@ -379,6 +405,24 @@ export class PgRunRepository {
       [Math.max(1, Math.min(500, Math.trunc(limit))), after?.created_at ?? null, after?.id ?? null],
     );
     return result.rows;
+  }
+
+  /**
+   * A committed stop owns this Run's terminal state: it is `cancelling` and its
+   * durable canceller (the reconcile Job `run.stop`, Project cancellation and the
+   * sweep above ensure) is still active and settles it as `cancelled`. A worker
+   * or Job failure then leaves the Run alone. Read under the caller's Run row
+   * lock; without such an owner a failure still ends the Run, so it never strands.
+   */
+  async cancellationOwnsRun(spaceId: string, runId: string): Promise<boolean> {
+    const result = await this.db.query(
+      `SELECT 1 FROM runs r WHERE r.space_id = $1 AND r.id = $2 AND r.status = 'cancelling'
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.space_id = r.space_id
+            AND j.job_type = '${RUN_CANCELLATION_RECONCILE_JOB}' AND j.payload_json->>'run_id' = r.id
+            AND j.status IN ('pending', 'claimed', 'running'))`,
+      [spaceId, runId],
+    );
+    return result.rows.length > 0;
   }
 
   async listTerminalChatRunsAwaitingCompletion(
@@ -924,9 +968,10 @@ export class PgRunRepository {
     // materialized, no Memory), but it is not carried as `sensitive_conversation`: that conversation
     // keeps its own selected runtime, whatever Host it runs on.
     // Each read keeps its real owner (never this Run's instructing person); a conversation whose reads cannot
-    // all be determined is inherited with an unknown-owner Gmail read, so outward writes stay refused.
-    const inheritedSensitiveReads = input.session_id ? inheritedReads(await sensitiveConversationReads(this.db, input.space_id, input.session_id)) : [];
-    const isolatingReads = isolatingSensitiveReads(inheritedSensitiveReads);
+    // all be determined is inherited with an unknown-owner Gmail read, so outward writes stay refused. The
+    // owners of other private content earlier Runs held are inherited beside the reads, never as reads.
+    const inherited = input.session_id ? await conversationInheritance(this.db, input.space_id, input.session_id) : NO_CONVERSATION_INHERITANCE;
+    const isolatingReads = isolatingSensitiveReads(inherited.reads);
     const permissionSnapshotJson = JSON.stringify({
       tool_grants: toolGrants,
       ...(Object.keys(pluginPins).length ? { plugin_tool_pins: pluginPins } : {}),
@@ -1031,18 +1076,9 @@ export class PgRunRepository {
     );
     const row = result.rows[0];
     if (!row) throw new Error("Run insert returned no row");
-    if (inheritedSensitiveReads.length) {
-      await persistRunContextTaint(this.db, {
-        runId: row.id, spaceId: row.space_id, instructingUserId: input.user_id, runVisibility: runVisibility,
-        items: [...new Set(inheritedSensitiveReads.map((read) => read.ownerUserId))].map((ownerUserId) => ({ ownerUserId, visibility: "private" as const })),
-        pluginReads: inheritedSensitiveReads.map((read) => ({
-          plugin_id: read.pluginId,
-          data_class: "sensitive" as const,
-          owner_user_id: read.ownerUserId,
-          ...(read.gmailScope ? { gmail_scope: read.gmailScope } : {}),
-        })),
-      });
-    }
+    await persistConversationInheritance(this.db, {
+      runId: row.id, spaceId: row.space_id, instructingUserId: input.user_id, runVisibility, inherited,
+    });
     recordPreparedRunCreation(this.db,row.space_id,row.id);
     if (input.visibility === "selected_users") {
       const granteeUserIds = [...new Set(input.grantee_user_ids ?? [])];
@@ -1293,6 +1329,37 @@ export class PgRunRepository {
   }
 
   /**
+   * What a conversation directory's `is_running` rests on, from one read: the
+   * unfinished agent Runs of each conversation that are not held for review
+   * (the predicate of `conversationHasUnfinishedAgentsSql(s, false)`), each
+   * with the database-owned `status_version` it had in this read. `runs` names
+   * them only when the viewer can read every one; otherwise it is null and only
+   * `running` is said, so no unreadable Run is named.
+   */
+  async conversationRunningRuns(spaceId: string, userId: string, sessionIds: readonly string[]): Promise<Map<string, { running: boolean; runs: Array<{ run_id: string; status_version: number }> | null }>> {
+    const out = new Map(sessionIds.map(id => [id, { running: false, runs: [] as Array<{ run_id: string; status_version: number }> | null }]));
+    if (!sessionIds.length) return out;
+    const result = await this.db.query<RunRecord & { conversation_id: string; sql_readable: boolean; status_version: number }>(
+      `SELECT s.id AS conversation_id, r.*, (${runReadSql("$3")}) AS sql_readable
+         FROM unnest($2::varchar[]) AS s(id)
+         JOIN runs r ON r.space_id = $1
+          AND (r.session_id = s.id OR r.run_group_id IN (
+            SELECT g.id FROM agent_run_groups g WHERE g.space_id = $1 AND g.session_id = s.id))
+        WHERE r.execution_kind = 'agent' AND r.status <> ALL($4::varchar[])
+        ORDER BY r.created_at, r.id`,
+      [spaceId, sessionIds, userId, [...RUN_TERMINAL_STATUS_VALUES, "waiting_for_review"]],
+    );
+    for (const { conversation_id: id, sql_readable: readable, ...run } of result.rows) {
+      const entry = out.get(id)!;
+      entry.running = true;
+      if (!entry.runs) continue;
+      if (readable && await domainRunReadable(this.db, run as RunRecord, userId)) entry.runs.push({ run_id: run.id, status_version: run.status_version });
+      else entry.runs = null;
+    }
+    return out;
+  }
+
+  /**
    * The body level a person holds on an already visible Run in their own
    * right: oversight is excluded, and a Run oversight alone reveals is
    * `deny`. A caller that copies or derives a Run's body into something it
@@ -1364,7 +1431,10 @@ export class PgRunRepository {
       params,
     );
     const readable:VisibleRunRecord[]=[];
-    for(const run of result.rows)if(await domainRunReadable(this.db,run,filters.user_id))readable.push({...run,effective_access_level:domainRunAccessLevel(run,run.effective_access_level)});
+    const at:number[]=[];
+    for(const [index,run] of result.rows.entries())if(await domainRunReadable(this.db,run,filters.user_id)){readable.push({...run,effective_access_level:domainRunAccessLevel(run,run.effective_access_level)});at.push(index);}
+    // The page read before the domain gate dropped any Run: a caller scanning past this page continues from there.
+    if(filters.scan){filters.scan.raw=result.rows.length;filters.scan.at=at;}
     return this.withRunsUsage(readable);
   }
 
@@ -1507,10 +1577,10 @@ export class PgRunRepository {
       [spaceId, runId, viewerUserId],
     );
     if (result.rows.length === 0) return [];
-    const { proposalReportWithheld, withheldProposalTitle } = await import("../retrieval/proposalReportRelease.js");
+    const { proposalDisplayWithheld, withheldProposalTitle } = await import("../retrieval/proposalReportRelease.js");
     const summaries: ProposalSummaryRecord[] = [];
     for (const { payload_json, ...summary } of result.rows) {
-      if (await proposalReportWithheld(this.db, { spaceId, userId: viewerUserId }, {
+      if (await proposalDisplayWithheld(this.db, { spaceId, userId: viewerUserId }, {
         proposal_type: summary.proposal_type, payload_json,
       })) summary.title = withheldProposalTitle(summary.proposal_type);
       summaries.push(summary);
@@ -2451,9 +2521,10 @@ export class PgRunRepository {
          UPDATE runs run_row
           SET status = $3,
               -- Where the host left the checkout, and the version a read-only
-              -- review read, arrive with the diff upload, before this; the
-              -- terminal output replaces everything else but keeps those
-              -- (hosts/repository recordGitAfter, recordReviewBasis).
+              -- review read, arrive with the diff upload, before this, and what
+              -- the output upload carried with it; the terminal output replaces
+              -- everything else but keeps those (hosts/repository
+              -- recordGitAfter, recordReviewBasis; hosts/runOutputDelivery).
               output_json = CASE
                 WHEN jsonb_typeof(run_row.output_json) = 'object'
                 THEN $4::jsonb
@@ -2463,8 +2534,17 @@ export class PgRunRepository {
                   || CASE WHEN run_row.output_json ? 'review_basis'
                        THEN jsonb_build_object('review_basis', run_row.output_json->'review_basis')
                        ELSE '{}'::jsonb END
+                  || CASE WHEN run_row.output_json ? 'output_delivery'
+                       THEN jsonb_build_object('output_delivery', run_row.output_json->'output_delivery')
+                       ELSE '{}'::jsonb END
                 ELSE $4::jsonb
-              END,
+              END
+              -- The attempt whose output this is, written with it, so a reply finalized from this
+              -- output names that attempt's launch even if a retry binds a newer one first.
+              || COALESCE((SELECT jsonb_build_object('producing_attempt', max(producing.attempt_number))
+                             FROM run_attempts producing
+                            WHERE producing.run_id = run_row.id AND producing.space_id = run_row.space_id
+                           HAVING max(producing.attempt_number) IS NOT NULL), '{}'::jsonb),
               error_json = $5::jsonb,
               exit_code = $6,
               ended_at = $7,
@@ -2561,6 +2641,10 @@ export class PgRunRepository {
               updated_at = now()
         WHERE a.space_id = $1 AND a.run_id = $2
           AND a.status IN ('queued', 'running')
+          -- A cancellation is read from the attempt and its Run, not only the attempt's status.
+          AND a.cancel_requested_at IS NULL
+          AND EXISTS (SELECT 1 FROM runs owner WHERE owner.id = a.run_id AND owner.space_id = a.space_id
+                        AND owner.status IN ('queued', 'running'))
           AND (a.launch_id IS NULL OR a.launch_id = $3 OR a.launch_id = $4::varchar)
           AND ($5::varchar IS NULL OR a.id = $5)
           AND a.attempt_number = (
@@ -2580,20 +2664,63 @@ export class PgRunRepository {
    * the CLI may still be resumed (ADR 0036 §14). The thread row is share-locked first, so the judgement and the
    * bind are serialized with every write to that row: a reset, retirement or archive that committed before this
    * lock is seen by the judgement and nothing is bound; one that comes later waits for this commit and applies to
-   * the launch already bound as to any launch in flight. Lock order: the `host_threads` row, then this Run's
-   * `run_attempts` row; no transaction takes an attempt row and then a thread row (thread settlement share-locks
-   * the `runs` row, never an attempt). Nothing here waits on a Host. `refusal` is the guard's answer when it refused.
+   * the launch already bound as to any launch in flight. Lock order: the guard's prelock (the personal Assistant's
+   * per-person lock), the `host_threads` row, what the judgement locks (a personal Assistant's Session row for
+   * update, then its source Spaces), then this Run's `run_attempts` row; no transaction takes an attempt row and
+   * then a thread row (thread settlement share-locks the `runs` row, never an attempt). Nothing here waits on a
+   * Host. `refusal` is the guard's answer when it refused; `bound` runs only when this transaction bound the launch.
+   *
+   * A judgement that could not settle (`guard.unsettled`: a route it judged changed while it was judged) rolls the
+   * whole transaction back — nothing bound, nothing recorded, no frame sent — and is judged again from the start in a
+   * new one, up to {@link BIND_JUDGEMENTS} times: what the new judgement finds (a refusal, a stop, a newer session, or
+   * a session that may still be resumed) is answered exactly as on a first judgement; a stop asked between two
+   * judgements is answered as a stop. When none settles, the guard's unsettled refusal is answered — a refusal that
+   * judged nothing stale, so it keeps the session and its retained context for the next attempt. A caller's open
+   * transaction cannot be rolled back here, so in it the first unsettled judgement is final.
    */
   async bindAttemptLaunchAfterResumeCheck<R>(
     input: Parameters<PgRunRepository["bindAttemptLaunch"]>[0],
     guard: LaunchResumeGuard<R>,
   ): Promise<{ bound: boolean; refusal: R | null }> {
-    return withQueryableTransaction(this.db, async (tx) => {
-      await tx.query("SELECT 1 FROM host_threads WHERE id = $1 FOR SHARE", [guard.thread_id]);
-      const refusal = await guard.refusal(tx);
-      if (refusal !== null) return { bound: false, refusal };
-      return { bound: await new PgRunRepository(tx, this.config).bindAttemptLaunch(input), refusal: null };
-    });
+    const stoppedInBind = Symbol("stopped");
+    const judgements = independentPoolOrNull(this.db) ? BIND_JUDGEMENTS : 1;
+    for (let judgement = 1; ; judgement++) {
+      try {
+        return await withQueryableTransaction(this.db, async (tx) => {
+          await guard.prelock?.(tx);
+          if (guard.thread_id) await tx.query("SELECT 1 FROM host_threads WHERE id = $1 FOR SHARE", [guard.thread_id]);
+          const refusal = guard.refusal ? await guard.refusal(tx) : null;
+          if (refusal !== null) return { bound: false, refusal };
+          if (guard.stopped?.()) return { bound: false, refusal: null };
+          const bound = await new PgRunRepository(tx, this.config).bindAttemptLaunch(input);
+          // Only a launch this transaction bound records anything: a stop or newer launch committed first refused the bind.
+          if (bound) await guard.bound?.(tx, input.launch_id);
+          // A stop seen now rolls the bind and its record back: the frame will not leave.
+          if (bound && guard.stopped?.()) throw stoppedInBind;
+          return { bound, refusal: null };
+        });
+      } catch (error) {
+        if (error === stoppedInBind) return { bound: false, refusal: null };
+        const unsettled = guard.unsettled?.(error);
+        if (unsettled === undefined) throw error;
+        // A stop asked meanwhile is answered as a stop, before another transaction is judged.
+        if (guard.stopped?.()) return { bound: false, refusal: null };
+        if (judgement >= judgements) return { bound: false, refusal: unsettled };
+      }
+    }
+  }
+
+  /**
+   * Gives back a bound launch whose frame never left (a stop seen after the bind committed, before dispatch): the
+   * attempt names no launch again, so a stop reads no Host launch to wait for. Only this exact nonce is cleared.
+   */
+  async releaseUnsentLaunch(input: { space_id: string; run_id: string; launch_id: string }): Promise<boolean> {
+    const result = await this.db.query(
+      `UPDATE run_attempts SET launch_id = NULL, launch_isolation_json = NULL, model_proof_json = NULL, updated_at = now()
+        WHERE space_id = $1 AND run_id = $2 AND launch_id = $3`,
+      [input.space_id, input.run_id, input.launch_id],
+    );
+    return result.rowCount === 1;
   }
 
   async getLatestRunAttempt(spaceId: string, runId: string): Promise<RunAttemptRecord | null> {
@@ -3753,6 +3880,30 @@ async function domainRunReadable(db:Queryable,run:RunRecord,userId:string):Promi
  // A plugin Note draft: its starter alone, while they still read its Project and every pinned input.
  if(Object.hasOwn(workflow,'plugin_note_draft')||run.capability_id==='plugin_note_draft')return (await import('../plugins/noteDraftPort.js')).draftRunReadable(db,run,userId);
  return true;
+}
+
+/**
+ * The ModelProviders a Run's domain gate judges its egress by (`domainRunReadable`: a reading method, generation, trial
+ * or deep read Run's `assertReadingRunEgress`): the Provider the Run is bound to and the API Provider its generation or
+ * trial froze. None for a Run without a domain gate. A caller that commits on that judgement holds them first
+ * (`holdProviderRoutes`).
+ */
+export function domainRunProviders(run: { contract_snapshot_json?: unknown; capability_id?: string | null; model_provider_id?: string | null }): string[] {
+  if (!isReadingMethodRun(run)) return [];
+  const input = recordValue(recordValue(run.contract_snapshot_json).workflow_input_json);
+  const frozen = [recordValue(input.reading_method_generation).provider, recordValue(input.reading_method_trial).provider]
+    .map(provider => recordValue(provider).id);
+  return [run.model_provider_id, ...frozen].filter((id): id is string => typeof id === "string" && !!id);
+}
+
+/**
+ * A Run's level for a reader past its domain: null when its domain's gate refuses it (`domainRunReadable`),
+ * otherwise `level` as its domain serves it (`domainRunAccessLevel`). The level its own read gate gives is the
+ * caller's (`getVisibleRun`'s decision, `contentAccessLevelSql`); the model channel judges a Run it pinned by this.
+ */
+export async function domainRunLevel(db: Queryable, run: RunRecord, userId: string, level: ContentAccessLevel): Promise<ContentAccessLevel | null> {
+  if (domainRunGated(run) && !await domainRunReadable(db, run, userId)) return null;
+  return domainRunAccessLevel(run, level);
 }
 
 /** The private Gmail check a Run was started for (ADR 0033 §6), from its frozen contract snapshot. */

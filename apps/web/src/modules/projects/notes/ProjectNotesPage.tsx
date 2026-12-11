@@ -70,6 +70,7 @@ export default function ProjectNotesPage() {
       ),
       renderAside: ({ noteTitleById, onNotesChanged }) => (
         <NotebookChatPanel
+          spaceId={activeSpaceId ?? undefined}
           projectId={projectId}
           providers={providers}
           noteTitleById={noteTitleById}

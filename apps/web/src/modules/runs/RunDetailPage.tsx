@@ -12,7 +12,7 @@ import { ArrowLeft, ExternalLink, FileCode2, FlaskConical, Loader2, Save, Shield
 import { toast } from 'sonner'
 import { agentsApi, artifactsApi, evolutionApi, projectFoldersApi, runsApi, type SaveWorkflowFromRunResult } from '../../api/client'
 import { SavedWorkflowNotice } from './SavedWorkflowNotice'
-import { errMsg } from '../../lib/utils'
+import { errMsg, isNotFoundError } from '../../lib/utils'
 import type { ActivityInboxRecord, Artifact, AuthorizationRequest, Proposal, Run, RunAttempt, RunEvaluation, RunFinalization, RunLogicalIO, RunSupervisorDecision, RunVerificationResult } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
@@ -47,10 +47,6 @@ async function loadOptionalRunResource<T>(loader: Promise<T>, fallback: T): Prom
   } catch (error) {
     return { value: fallback, error: errMsg(error) }
   }
-}
-
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
 }
 
 interface PromptRef {
@@ -157,6 +153,7 @@ function RunDetailPageContent() {
   // destination stays reachable after the dialog closes.
   const [savedWorkflow, setSavedWorkflow] = useState<{ scopeKey: string; result: SaveWorkflowFromRunResult } | null>(null)
   const loadGeneration = useRef(0)
+  const artifactRefreshGeneration = useRef(0)
   const workflowPreviewGeneration = useRef(0)
   const workflowPreviewStateRef = useRef({
     runId,
@@ -319,11 +316,23 @@ function RunDetailPageContent() {
   }, [runId, polled?.status, loadSubs])
 
   async function exportArt(id: string) {
+    const generation = loadGeneration.current
+    const isCurrent = () => !commandScope.signal?.aborted && loadGeneration.current === generation
     try {
       await artifactsApi.export(id, undefined, commandScope)
-      toast.success('Download started')
+      if (!commandScope.signal?.aborted) toast.success('Download started')
     } catch (e) {
+      if (commandScope.signal?.aborted) return
       toast.error(errMsg(e))
+      if (!isCurrent() || !isNotFoundError(e)) return
+
+      const refresh = ++artifactRefreshGeneration.current
+      try {
+        const result = await runsApi.artifacts(runId, { limit: '100' }, commandScope)
+        if (isCurrent() && refresh === artifactRefreshGeneration.current) setArtifacts(result.items)
+      } catch (readError) {
+        if (isCurrent() && refresh === artifactRefreshGeneration.current) toast.error(errMsg(readError))
+      }
     }
   }
 
@@ -485,7 +494,7 @@ function RunDetailPageContent() {
         </div>
         {r.mode === 'dry_run' && <DryRunBanner />}
         <p className="text-xs text-muted-foreground">
-          created {fmt(r.created_at)} · started {fmt(r.started_at)} · ended {fmt(r.ended_at)}
+          created {formatDateTime(r.created_at)} · started {formatDateTime(r.started_at)} · ended {formatDateTime(r.ended_at)}
         </p>
         <Card className="p-4 space-y-3">
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -589,7 +598,7 @@ function RunDetailPageContent() {
                   <StatusBadge status={request.status} />
                 </div>
                 <p className="text-sm">{request.reason}</p>
-                <p className="text-xs text-muted-foreground">Requested {fmt(request.requested_at)}</p>
+                <p className="text-xs text-muted-foreground">Requested {formatDateTime(request.requested_at)}</p>
 
               </div>
             ))}
@@ -702,7 +711,7 @@ function RunDetailPageContent() {
                   >
                     {act.title ?? act.source_type}
                   </Link>
-                  <span className="text-xs text-muted-foreground">{fmt(act.occurred_at)}</span>
+                  <span className="text-xs text-muted-foreground">{formatDateTime(act.occurred_at)}</span>
                 </div>
                 <Badge variant="outline" className="mt-2">{act.source_type}</Badge>
                 <ScopeBadge visibility={act.visibility} className="mt-2 ml-1" omitShared />
@@ -729,10 +738,10 @@ function RunDetailPageContent() {
                     <Badge variant="secondary">{a.artifact_type}</Badge>
                     <ScopeBadge visibility={a.visibility} omitShared />
                     {a.preview && <PreviewBadge />}
-                    <span className="text-xs text-muted-foreground">{fmt(a.created_at)}</span>
+                    <span className="text-xs text-muted-foreground">{formatDateTime(a.created_at)}</span>
                   </div>
                 </div>
-                <Button size="sm" variant="outline" onClick={() => exportArt(a.id)}>Export</Button>
+                <Button size="sm" variant="outline" disabled={a.exportable === false} onClick={() => exportArt(a.id)}>Export</Button>
               </Card>
             ))
           )}
@@ -764,7 +773,7 @@ function RunDetailPageContent() {
                   {p.expired && <Badge variant="destructive">EXPIRED</Badge>}
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  review_deadline {fmt(p.review_deadline)} · expires {fmt(p.expires_at)}
+                  review_deadline {formatDateTime(p.review_deadline)} · expires {formatDateTime(p.expires_at)}
                 </p>
                 {p.created_by_run_id && p.created_by_run_id !== runId && (
                   <Link to={`/runs/${p.created_by_run_id}`} className="text-xs text-accent-foreground hover:underline">
@@ -782,13 +791,13 @@ function RunDetailPageContent() {
 
         <TabsContent value="verification" className="mt-4 space-y-3">
           <Card className="p-4"><h2 className="text-sm font-semibold">Verification results</h2>{!resourcesReady ? <Skeleton className="mt-3 h-24 w-full" /> : subresourceErrors.verifications ? <EmptyState title="Verification results unavailable" description={subresourceErrors.verifications} /> : verifications.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No verification results recorded.</p> : <div className="mt-3 space-y-2">{verifications.map(result => <div key={result.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><StatusBadge status={result.status} /><Badge variant="outline">{result.verifier_type}</Badge><span className="text-xs text-muted-foreground">{result.verifier_version}</span></div><p className="mt-1 text-sm text-muted-foreground">{result.summary ?? '—'}</p></div>)}</div>}</Card>
-          <Card className="p-4"><h2 className="text-sm font-semibold">Post-run evaluations</h2>{!resourcesReady ? <Skeleton className="mt-3 h-24 w-full" /> : subresourceErrors.evaluations ? <EmptyState title="Evaluations unavailable" description={subresourceErrors.evaluations} /> : evaluations.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No evaluation records.</p> : <div className="mt-3 space-y-2">{evaluations.map(evaluation => <div key={evaluation.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><StatusBadge status={evaluation.outcome_status} /><Badge variant="outline">{evaluation.evaluator_type}</Badge><span className="text-xs text-muted-foreground">{fmt(evaluation.evaluated_at)}</span></div><p className="mt-1 text-xs text-muted-foreground">{evaluation.failure_reason_code ?? 'No failure reason'}</p></div>)}</div>}</Card>
+          <Card className="p-4"><h2 className="text-sm font-semibold">Post-run evaluations</h2>{!resourcesReady ? <Skeleton className="mt-3 h-24 w-full" /> : subresourceErrors.evaluations ? <EmptyState title="Evaluations unavailable" description={subresourceErrors.evaluations} /> : evaluations.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No evaluation records.</p> : <div className="mt-3 space-y-2">{evaluations.map(evaluation => <div key={evaluation.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><StatusBadge status={evaluation.outcome_status} /><Badge variant="outline">{evaluation.evaluator_type}</Badge><span className="text-xs text-muted-foreground">{formatDateTime(evaluation.evaluated_at)}</span></div><p className="mt-1 text-xs text-muted-foreground">{evaluation.failure_reason_code ?? 'No failure reason'}</p></div>)}</div>}</Card>
           <Card className="p-4"><h2 className="text-sm font-semibold">{t('management_ui.run_finalization.title')}</h2>{!resourcesReady ? <Skeleton className="mt-3 h-24 w-full" /> : subresourceErrors.finalizations ? <EmptyState title={t('management_ui.run_finalization.unavailable')} description={subresourceErrors.finalizations} /> : finalizations.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">{t('management_ui.run_finalization.empty')}</p> : <div className="mt-3 space-y-2">{finalizations.map(finalization => <div key={finalization.id} className="flex flex-wrap items-center gap-1.5 rounded-md border border-border p-3"><Badge variant="outline">{t('management_ui.run_finalization.attempt', { number: finalization.attempt_number })}</Badge><StatusBadge status={finalization.outcome_status} />{finalization.settlement.status === 'pending' && <Badge variant="warning" title={t('management_ui.run_finalization.settlement_pending_hint', { reason: finalization.settlement.reason_code ?? 'settlement_pending' })}>{t('management_ui.run_finalization.settlement_pending')}</Badge>}<span className="text-xs text-muted-foreground">{finalization.finalizer_version}</span></div>)}</div>}</Card>
         </TabsContent>
 
         <TabsContent value="route" className="mt-4"><Card className="p-4"><h2 className="mb-3 text-sm font-semibold">Route decision</h2>{!resourcesReady ? <Skeleton className="h-24 w-full" /> : routeDecisionError ? <EmptyState title="Route decision unavailable" description={routeDecisionError} /> : routeDecision ? <JsonBlock value={routeDecision} /> : <EmptyState title="No persisted route decision" description="This run did not produce a durable routing decision." />}</Card></TabsContent>
 
-        <TabsContent value="attempts" className="mt-4 space-y-3"><Card className="p-4"><h2 className="text-sm font-semibold">Execution attempts</h2>{!resourcesReady ? <Skeleton className="h-24 w-full" /> : subresourceErrors.attempts ? <EmptyState title="Attempts unavailable" description={subresourceErrors.attempts} /> : attempts.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No attempt records.</p> : <div className="mt-3 space-y-2">{attempts.map(attempt => <div key={attempt.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant="outline">attempt {attempt.attempt_number}</Badge><StatusBadge status={attempt.status} /><span className="text-xs text-muted-foreground">{fmt(attempt.started_at)} → {fmt(attempt.ended_at)}</span></div>{attempt.error_code && <p className="mt-1 text-xs text-destructive">{attempt.error_code}</p>}</div>)}</div>}</Card><Card className="p-4"><h2 className="text-sm font-semibold">Supervisor decisions</h2>{!resourcesReady ? <Skeleton className="h-24 w-full" /> : subresourceErrors.attempts ? <EmptyState title="Supervisor decisions unavailable" description={subresourceErrors.attempts} /> : supervisorDecisions.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No supervisor decisions.</p> : <div className="mt-3 space-y-2">{supervisorDecisions.map(decision => <div key={decision.id} className="flex flex-wrap items-center gap-1.5 rounded-md border border-border p-3"><Badge variant="secondary">{decision.decision}</Badge><Badge variant="outline">{decision.reason_code}</Badge><span className="text-xs text-muted-foreground">{fmt(decision.created_at)}</span></div>)}</div>}</Card></TabsContent>
+        <TabsContent value="attempts" className="mt-4 space-y-3"><Card className="p-4"><h2 className="text-sm font-semibold">Execution attempts</h2>{!resourcesReady ? <Skeleton className="h-24 w-full" /> : subresourceErrors.attempts ? <EmptyState title="Attempts unavailable" description={subresourceErrors.attempts} /> : attempts.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No attempt records.</p> : <div className="mt-3 space-y-2">{attempts.map(attempt => <div key={attempt.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant="outline">attempt {attempt.attempt_number}</Badge><StatusBadge status={attempt.status} /><span className="text-xs text-muted-foreground">{formatDateTime(attempt.started_at)} → {formatDateTime(attempt.ended_at)}</span></div>{attempt.error_code && <p className="mt-1 text-xs text-destructive">{attempt.error_code}</p>}</div>)}</div>}</Card><Card className="p-4"><h2 className="text-sm font-semibold">Supervisor decisions</h2>{!resourcesReady ? <Skeleton className="h-24 w-full" /> : subresourceErrors.attempts ? <EmptyState title="Supervisor decisions unavailable" description={subresourceErrors.attempts} /> : supervisorDecisions.length === 0 ? <p className="mt-3 text-sm text-muted-foreground">No supervisor decisions.</p> : <div className="mt-3 space-y-2">{supervisorDecisions.map(decision => <div key={decision.id} className="flex flex-wrap items-center gap-1.5 rounded-md border border-border p-3"><Badge variant="secondary">{decision.decision}</Badge><Badge variant="outline">{decision.reason_code}</Badge><span className="text-xs text-muted-foreground">{formatDateTime(decision.created_at)}</span></div>)}</div>}</Card></TabsContent>
       </Tabs>
     </div>
 

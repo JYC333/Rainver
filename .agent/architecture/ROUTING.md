@@ -180,6 +180,12 @@ no eligible candidate fails closed; no adapter is invoked. The public Run
 failure may be more general than the detailed `no_route` reason persisted in
 the route-decision row.
 
+`GET /api/v1/runs/:runId/route-decision` (`routing/personReads.ts`) serves the
+Run's latest decision behind the Run's own read gate (`getVisibleRun`); the
+personal Assistant shares the same read (`runs.route_decision`), its model
+receiving only the selected route, status, attempt and time — never the
+reason, hints, candidates, rejections or score traces.
+
 Provider id and model name are attributes of the selected Profile, not
 independent dimensions in the scoring function. A caller that requires a
 specific Provider/model must select the corresponding Profile explicitly.

@@ -80,6 +80,7 @@ export interface GraphViewport {
 
 export interface GraphViewProps {
   projection: GraphProjection | null
+  compact?: boolean
   viewState?: GraphViewState
   onViewStateChange?: (state: GraphViewState) => void
   renderer?: GraphRendererMode

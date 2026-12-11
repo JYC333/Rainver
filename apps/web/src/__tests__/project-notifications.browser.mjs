@@ -14,9 +14,8 @@ const project = {
 }
 const projectPath = `/projects/${project.id}`
 const connectorPath = '/me/connectors/wechat'
+const browserPath = '/me/connectors/browser'
 const room = { id: 'fixture-room', title: project.name, space_id: space.id, project_id: project.id, is_mainline: true, status: 'active' }
-const cliProfileId = '35664ff9-13ac-4ed9-97c4-889d94c84778'
-const providerProfileId = 'c06a69cc-b663-48c8-adb5-9b22ece7f089'
 let server, browser, baseUrl
 before(async () => {
   server = await preview({ configFile: false, preview: { host: '127.0.0.1', port: 0 } })
@@ -41,11 +40,10 @@ for (const [locale, width, theme, copy] of [
     }
     const N = copy.notifications
     let state = 'disconnected'
+    const origin = 'https://example.test'
+    let browserState = { paired: false, pairing: false, tab_origin: null }
+    const cursor = '1234a87d-c1de-486a-b356-6ac597a718a0'
     let wechat = false
-    let personalModel = { mode: 'automatic' }
-    let modelState = 'uninitialized'
-    let releaseModel
-    const firstModelResponse = new Promise(resolve => { releaseModel = resolve })
     let resultRevoked = false
     const resultId = '483fa83e-d46c-4fb2-8cda-4462ab221080'
     const replyText = 'Saved reply\n' + 'LongReply'.repeat(70)
@@ -73,6 +71,7 @@ for (const [locale, width, theme, copy] of [
         const path = url.pathname.slice('/api/v1'.length)
         if (path === '/me') return json({ id: 'current-user', name: 'Casey', default_space_id: space.id, is_instance_admin: width >= 768 })
         if (path === '/me/spaces') return json([space])
+        if (path === '/me/connectors/gmail') return json({ owner_user_id: 'current-user', configured: false, projects: [], mailboxes: [] })
         if (path === '/plugins/effective') return json({ plugins: {} })
         if (path === '/focus-areas') return json([])
         if (path.endsWith('/conversation-backends')) return json({ options: [], binding: null })
@@ -94,6 +93,24 @@ for (const [locale, width, theme, copy] of [
           }
           return json({ in_app: true, wechat })
         }
+        if (path.startsWith(browserPath)) {
+          assert.equal(route.request().headers()['x-rainver-space-id'], undefined)
+          if (path === browserPath + '/binding') {
+            browserState = { ...browserState, pairing: true }
+            return json({ token: 'a'.repeat(64), expires_at: '2099-01-01T00:00:00Z' })
+          }
+          if (path === browserPath + '/page') {
+            assert.equal(url.searchParams.get('share_id'), browserState.share_id)
+            const input = route.request().postDataJSON()
+            if (input.cursor) {
+              assert.deepEqual(input, { action: 'inspect', cursor })
+              return json({ status: 'page', page: { title: 'Current tab', text: 'Final section', links: [], truncated: true } })
+            }
+            assert.deepEqual(input, { action: 'inspect' })
+            return json({ status: 'page', page: { title: 'Current tab', text: 'Visible tab text', links: [], next_cursor: cursor } })
+          }
+          return json(browserState)
+        }
         if (path === connectorPath) {
           assert.equal(route.request().headers()['x-rainver-space-id'], undefined)
           if (route.request().method() === 'DELETE') state = 'disconnected'
@@ -103,22 +120,6 @@ for (const [locale, width, theme, copy] of [
           assert.equal(route.request().headers()['x-rainver-space-id'], undefined)
           if (resultRevoked) return route.fulfill({ status: 404, json: {} })
           return json({ items: [{ title: null, space: null, text: replyText }] })
-        }
-        if (path === connectorPath + '/model') {
-          assert.equal(route.request().headers()['x-rainver-space-id'], undefined)
-          if (route.request().method() === 'PUT') personalModel = route.request().postDataJSON()
-          await firstModelResponse
-          if (modelState === 'error') return route.fulfill({ status: 503, json: {} })
-          const last_reply = modelState === 'ready' ? { model: 'opencode/observed' }
-            : modelState === 'no-free' ? { model: null } : null
-          const availability = modelState === 'uninitialized' ? 'uninitialized' : 'ready'
-          return json({ selection: personalModel, availability, last_reply, options: modelState === 'ready' ? [{
-            mode: 'cli', id: cliProfileId, name: 'Server OpenCode',
-            models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }, { id: 'opencode/deepseek-v4-flash-free', name: 'DeepSeek Free' }],
-            free_model_ids: ['opencode/big-pickle', 'opencode/deepseek-v4-flash-free'],
-          }, { mode: 'cli', id: providerProfileId, name: 'Provider-backed OpenCode',
-            models: [{ id: 'provider-model', name: 'Provider Model' }], free_model_ids: [],
-          }] : [] })
         }
         if (path === connectorPath + '/binding') return json({ id: 'fixture', qr_content: 'https://weixin.qq.com/example', expires_at: '2099-01-01T00:00:00Z' })
         if (path === connectorPath + '/binding/poll') {
@@ -172,6 +173,22 @@ for (const [locale, width, theme, copy] of [
       await shot('connector-entry')
       await connectorEntry.click()
       await page.getByRole('heading', { name: N.wechat }).waitFor()
+      await page.getByRole('heading', { name: N.browser.title }).waitFor()
+      await page.getByRole('button', { name: N.browser.pair }).click()
+      assert.equal(await page.getByLabel(N.browser.code).inputValue(), `${baseUrl}/#${'a'.repeat(64)}`)
+      await shot('browser-pairing')
+      browserState = { paired: true, pairing: false, tab_origin: origin, share_id: 'first-tab' }
+      await page.getByRole('button', { name: N.browser.inspect }).click()
+      await page.getByText('Visible tab text').waitFor()
+      assert.equal(await page.getByLabel(N.browser.code).count(), 0)
+      await shot('browser-selected-tab')
+      await page.getByRole('button', { name: N.browser.continue }).click()
+      await page.getByText(N.browser.limit).waitFor()
+      assert.equal(await page.getByText('Final section').evaluate(el => document.activeElement === el), true)
+      await shot('browser-last-section')
+      browserState = { ...browserState, share_id: 'replacement-tab' }
+      await page.getByText('Final section').waitFor({ state: 'hidden' })
+      assert.equal(await page.getByText(N.browser.limit).count(), 0)
       await page.getByRole('button', { name: N.start }).click()
       await page.getByText(N.pollFailed).waitFor()
       assert.equal(await page.locator('canvas').count(), 1)
@@ -184,57 +201,8 @@ for (const [locale, width, theme, copy] of [
       await page.getByText(N.awaiting_message, { exact: true }).waitFor()
       await page.getByRole('button', { name: N.refresh }).click()
       await page.getByText(N.connected, { exact: true }).waitFor()
-      await page.getByText(N.replyLoading, { exact: true }).waitFor()
-      await shot('model-loading')
-      releaseModel()
-      const settings = page.getByRole('form', { name: N.replyModel })
-      await settings.getByText(N.replyUninitialized, { exact: true }).waitFor()
-      await settings.getByText(N.replyNoSuccessfulReply, { exact: true }).waitFor()
-      await shot('model-uninitialized')
-      modelState = 'no-free'
-      await page.getByRole('button', { name: N.refresh }).click()
-      await settings.getByText(N.replyAutomaticUnavailable, { exact: true }).waitFor()
-      await settings.getByText(N.replyLastModel.replace('{{model}}', N.replyUnknownModel), { exact: true }).waitFor()
-      await shot('model-no-free')
-      modelState = 'error'
-      await page.getByRole('button', { name: N.refresh }).click()
-      await page.getByText(N.replyLoadError, { exact: true }).waitFor()
-      await shot('model-error')
-      modelState = 'ready'
-      await page.getByRole('button', { name: N.retry, exact: true }).click()
-      await settings.getByText(N.replyHelp, { exact: true }).waitFor()
-      await settings.getByText(N.replyLastModel.replace('{{model}}', 'opencode/observed'), { exact: true }).waitFor()
-      const modelMode = settings.getByRole('button', { name: N.replyModel, exact: true })
-      await modelMode.focus()
-      await page.keyboard.press('Enter')
-      await page.getByRole('option', { name: N.replyCli, exact: true }).waitFor()
-      await page.keyboard.press('Escape')
-      assert.equal(await modelMode.evaluate(button => document.activeElement === button), true)
-      await modelMode.click()
-      assert.equal(await page.getByRole('option', { name: 'API provider', exact: false }).count(), 0)
-      await page.getByRole('option', { name: N.replyCli, exact: true }).click()
-      const modelPicker = settings.getByRole('button', { name: N.replyModelChoice, exact: true })
-      assert.equal(await modelPicker.isDisabled(), true)
-      await settings.getByRole('button', { name: N.replyCli, exact: true }).click()
-      await page.getByRole('option', { name: 'Server OpenCode', exact: true }).click()
-      await modelPicker.click()
-      await page.getByRole('option', { name: 'Big Pickle', exact: true }).click()
-      await settings.getByRole('checkbox', { name: N.replyFallback }).check()
-      await settings.getByRole('button', { name: N.replySave }).click()
-      await settings.getByRole('status').waitFor()
-      assert.deepEqual(personalModel, { mode: 'cli', runtime_profile_id: cliProfileId, model: 'opencode/big-pickle', fallback: true })
-      await shot('connector-model-saved')
-      await page.reload()
-      await settings.getByText('Big Pickle', { exact: true }).waitFor()
-      await settings.getByRole('button', { name: N.replyCli, exact: true }).click()
-      await page.getByRole('option', { name: 'Provider-backed OpenCode', exact: true }).click()
-      await modelPicker.click()
-      await page.getByRole('option', { name: 'Provider Model', exact: true }).click()
-      await settings.getByText(N.replyFallbackHelp, { exact: true }).waitFor()
-      await settings.getByRole('checkbox', { name: N.replyFallback }).check()
-      await settings.getByRole('button', { name: N.replySave }).click()
-      await settings.getByText(N.replySaved, { exact: true }).waitFor()
-      assert.deepEqual(personalModel, { mode: 'cli', runtime_profile_id: providerProfileId, model: 'provider-model', fallback: true })
+      const modelSettings = page.getByRole('link').and(page.locator('a[href="/settings#personal-assistant-model"]'))
+      await modelSettings.waitFor()
       sessionExpired = true
       await page.getByRole('button', { name: N.refresh }).click()
       await page.getByText(N.disconnected, { exact: true }).waitFor()
@@ -261,7 +229,6 @@ for (const [locale, width, theme, copy] of [
       await shot('failure')
       throw error
     } finally {
-      releaseModel()
       await page.close()
     }
   })

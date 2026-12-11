@@ -37,7 +37,7 @@ describe('conversation source Space transport', () => {
     await conversationInputApi.searchFiles('session', 'file', undefined, options)
     await projectFoldersApi.file('project', 'folder', 'file.ts', options)
     await runsApi.turn('run', options)
-    await runsApi.stop('run', options)
+    await runsApi.requestStop('run', options)
     await authorizationRequestsApi.approve('authorization', options)
     await proposalsApi.get('proposal', options)
     await proposalsApi.accept('proposal', options)
@@ -113,6 +113,7 @@ it('sends Task status and explicit deletion through core with caller-owned keys'
 
 it('saves standalone placement and contract metadata in one core command before refreshing the Task',async()=>{
  const changes={board_id:'board',title:'Renamed',max_runs:3};
+ vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({status:'succeeded',data:{task_id:'task'}}),{status:200,headers:{'Content-Type':'application/json'}}));
  await tasksApi.update('task',changes,'placement-key');
  const calls=vi.mocked(fetch).mock.calls;
  expect(String(calls[0]![0])).toBe('/api/v1/actions/task.place_in_space_board');

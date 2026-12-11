@@ -1,3 +1,4 @@
+import { BROWSER_INTERACTION_ACTION, BROWSER_PAGE_ACTION } from "@rainver/protocol";
 import { describe, expect, it } from "vitest";
 import { ROOM_CONVERSATION_TOOL_ALLOWANCE, conversationToolGrantInput } from "../src/modules/systemActions/scenarioToolAllowance.js";
 import {
@@ -180,6 +181,12 @@ class RunCreateSqlShapeDb implements Queryable {
     // A Run created in a conversation inherits that conversation's sensitive reads. This fake holds no
     // conversation history, so there are no records to read and the inherited taint write is accepted.
     if (sql.includes("FROM messages m") && sql.includes("sensitive_reads")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes("FROM messages m") && sql.includes("source_facts_version")) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes("SELECT user_id FROM space_memberships") && sql.includes("status='active'")) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes("UPDATE runs") && sql.includes("context_taint_json")) {
@@ -541,7 +548,7 @@ describe("PgRunRepository SQL shape", () => {
     });
     const runInsert = db.calls.find((call) => call.sql.includes("INSERT INTO runs"));
     const snapshot = JSON.parse(String(runInsert?.params[35])) as { tool_grants: Array<{ action_id: string }>; scenario_tool_allowance: string[] };
-    expect(snapshot.scenario_tool_allowance).toEqual([...ROOM_CONVERSATION_TOOL_ALLOWANCE]);
+    expect(snapshot.scenario_tool_allowance).toEqual([...ROOM_CONVERSATION_TOOL_ALLOWANCE, BROWSER_PAGE_ACTION, BROWSER_INTERACTION_ACTION]);
     expect(snapshot.tool_grants.map((grant) => grant.action_id)).toContain("project.propose_definition");
   });
 

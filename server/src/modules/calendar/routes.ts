@@ -1,10 +1,9 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import {
-  dbPool, params, parsePage, query, resolveIdentity, sendRouteError, type SpaceUserIdentity,
-} from "../routeUtils/common.js";
+import { dbPool, resolveIdentity } from "../routeUtils/common.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
-import { CalendarService } from "./service.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { calendarPersonReads } from "./personReads.js";
 
 const collection = "/api/v1/calendar/events";
 const item = `${collection}/:eventId`;
@@ -16,26 +15,7 @@ export function registerRoutes(app: FastifyInstance, { config }: ModuleContext):
     { method: "DELETE", url: item, operation: "calendar.event.delete", params: { eventId: "event_id" } },
   ]);
 
-  async function read(
-    request: FastifyRequest, reply: FastifyReply,
-    run: (service: CalendarService, identity: SpaceUserIdentity) => Promise<unknown>,
-  ) {
-    reply.header("cache-control", "private, no-store");
-    const identity = await resolveIdentity(config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await run(new CalendarService(dbPool(config)), identity));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
+  for (const entry of [calendarPersonReads.list, calendarPersonReads.get]) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(config, request, reply), () => entry.deps(dbPool(config)));
   }
-
-  app.get(collection, (request, reply) => read(request, reply, (service, identity) => {
-    const q = query(request);
-    return service.list(identity, {
-      start_date: q.start_date, end_date: q.end_date, time_zone: q.time_zone, ...parsePage(q),
-    });
-  }));
-  app.get(item, (request, reply) => read(request, reply, (service, identity) =>
-    service.get(identity, params(request).eventId ?? "")));
 }

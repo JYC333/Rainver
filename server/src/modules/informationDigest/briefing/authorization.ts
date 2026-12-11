@@ -117,10 +117,10 @@ export async function authorizeVersion(
       if (stale) changed.add(entry.key);
     }
   }
-  const context = await adapter.contextState(db, row.context_json.map((entry) => entry.source as never));
+  const context = await adapter.contextState(db, row.context_json.map((entry) => entry.source as never), { egress: options.egress });
   for (const entry of row.context_json) if (context.allowed.has(contextSourceKey(entry.source as never))) allowed.add(entry.key);
   // Comparison context is historical (a Task may be done since): only whether it is still shared counts.
-  const historical = closure.context.length ? await adapter.contextState(db, closure.context) : { allowed: new Set<string>() };
+  const historical = closure.context.length ? await adapter.contextState(db, closure.context, { egress: options.egress }) : { allowed: new Set<string>() };
   const comparisonStands = await stands(closure.deps) && closure.context.every((source) => historical.allowed.has(contextSourceKey(source)));
   return {
     allowed: comparisonStands ? allowed : new Set(),

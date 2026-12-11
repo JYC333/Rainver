@@ -245,6 +245,25 @@ describe("academic module (real Postgres)", () => {
     });
   });
 
+  it("matches literal title characters and pages identical titles by ID", async () => {
+    if (!db.available) return;
+    const identity = { spaceId: SPACE, userId: USER };
+    const academic = service();
+    await academic.createPaper(identity, { title: "Rates 100x confidence" });
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) {
+      const paper = await academic.createPaper(identity, { title: "Rates 100% confidence" });
+      ids.push(paper.object_id);
+    }
+
+    const expected = ids.toSorted();
+    for (const offset of [0, 2]) {
+      const page = await academic.listPapers(identity, { q: "100%", limit: 2, offset });
+      expect(page.total).toBe(3);
+      expect(page.items.map(paper => paper.object_id)).toEqual(expected.slice(offset, offset + 2));
+    }
+  });
+
   it("paginates listPapers honoring the requested limit and offset", async () => {
     if (!db.available) return;
     for (const title of ["Paper A", "Paper B", "Paper C"]) {

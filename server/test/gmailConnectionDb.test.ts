@@ -17,7 +17,7 @@ import { __setGmailProfileGuardForTests } from "../src/modules/sources/gmail/gma
 import { __setGmailRefreshClockForTests, resolveGmailAccessToken } from "../src/modules/sources/gmail/gmailTokenRefresh.js";
 import { gmailQuotaGroups } from "../src/modules/sources/gmail/gmailQuota.js";
 import { gmailConnectionRegistrations } from "../src/modules/sources/gmail/gmailOperations.js";
-import { lockGmailOwnerSpace } from "../src/modules/sources/gmail/gmailConnections.js";
+import { lockGmailOwner } from "../src/modules/sources/gmail/gmailConnections.js";
 import { loadSystemActionRegistry } from "../src/modules/systemActions/registry.js";
 import { lockActivePerson } from "../src/modules/access/activePerson.js";
 import type { OperationActor, RegisteredSystemActionDefinition } from "@rainver/protocol";
@@ -79,8 +79,9 @@ afterEach(async () => {
 });
 
 const as = (userId: string) => __setAuthIdentityForTests({ spaceId: space, userId });
-async function start(reconnect?: string) {
-  const res = await app.inject({ method: "POST", url: "/api/v1/sources/gmail/oauth/start", payload: reconnect ? { reconnect_connection_id: reconnect } : {} });
+async function start(reconnect?: string, account = false) {
+  const urlPath = account ? "/api/v1/me/connectors/gmail/oauth/start" : "/api/v1/sources/gmail/oauth/start";
+  const res = await app.inject({ method: "POST", url: urlPath, payload: reconnect ? { reconnect_connection_id: reconnect } : {} });
   expect(res.statusCode, res.body).toBe(200);
   expect(res.headers["cache-control"]).toMatch(/no-store.*private|private.*no-store/);
   const url = new URL(res.json().authorize_url as string);
@@ -91,11 +92,12 @@ async function callback(query: Record<string, string>) {
   expect(res.statusCode, res.body).toBe(303);
   const location = new URL(String(res.headers.location));
   expect([...location.searchParams.keys()]).toEqual(["gmail"]);
+  expect(location.pathname + location.hash).toBe("/connectors#gmail");
   return location.searchParams.get("gmail");
 }
 /** Starts and completes one OAuth attempt; `token` shapes Google's token response for the subject. */
-async function connect(sub: string, opts: { reconnect?: string; token?: (sub: string) => Response } = {}) {
-  const attempt = await start(opts.reconnect);
+async function connect(sub: string, opts: { reconnect?: string; account?: boolean; token?: (sub: string) => Response } = {}) {
+  const attempt = await start(opts.reconnect, opts.account);
   google.token = (form) => {
     expect(createHash("sha256").update(form.get("code_verifier")!).digest("base64url")).toBe(attempt.challenge);
     return (opts.token ?? ((s) => tokens(s)))(sub);
@@ -172,7 +174,7 @@ it("installs a private connection once per attempt; the callback cannot be repla
   expect(row).toMatchObject({ owner_user_id: owner, space_id: space, google_subject: "1001", mailbox_email: "owner@gmail.example", status: "active", generation: 1 });
   expect(row).not.toHaveProperty("revocation_status");
   const [credential] = await gmailCredentials();
-  expect(credential).toMatchObject({ id: row.credential_id, owner_user_id: owner, space_id: space, metadata_json: {} });
+  expect(credential).toMatchObject({ id: row.credential_id, owner_user_id: owner, space_id: null, metadata_json: {} });
   expect(credential.secret_ref).toMatch(/^gmail_oauth:v1:/);
   expect(credential.scopes_json).toEqual(["openid", READONLY].sort());
   // No code, token or state is stored anywhere in these tables.
@@ -450,22 +452,80 @@ it("the generic actions entry and the REST adapter run the same local disconnect
   expect(await connections()).toEqual([]);
 });
 
-it("disconnecting one Space's connection never touches another connection of the same Google account", async () => {
-  // The same Google account connected by the owner and by another member: one Google grant.
-  expect((await connect("1108")).result).toBe("connected");
+it("shares one owner's credential across Projects while keeping independent bindings to the same Gmail private", async () => {
+  const otherSpace = randomUUID(), otherOwner = randomUUID(), otherProject = randomUUID(), foreignProject = randomUUID();
+  await seedSpaceOwnerProject(db.pool, { space: otherSpace, owner: otherOwner, project: otherProject, spaceType: "team" });
+  await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at)
+    VALUES ($1,$2,$3,'member','active',now(),now())`, [randomUUID(), otherSpace, owner]);
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), otherSpace, otherProject, owner]);
+  await db.pool.query(`INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+    VALUES ($1,$2,$3,'Foreign project','active',now(),now())`, [foreignProject, otherSpace, otherOwner]);
+  const project = (await db.pool.query<{ id: string }>("SELECT id FROM projects WHERE space_id=$1", [space])).rows[0]!.id;
+  await db.pool.query(`INSERT INTO project_members (id,space_id,project_id,user_id,role,status,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,'member','active',now(),now())`, [randomUUID(), space, project, peer]);
+
+  expect((await connect("1108", { account: true })).result).toBe("connected");
+  const original = (await connections())[0]!;
+  const endpoint = "/api/v1/me/connectors/gmail";
+  const change = (allow: string[], revoke: string[], binding = original) => app.inject({
+    method: "PUT", url: endpoint + "/" + binding.id + "/projects",
+    payload: { connected_at: new Date(binding.connected_at).toISOString(), share_with_project_members: true, allow, revoke },
+  });
+  const exchangeCount = google.calls.length;
+  expect((await change([project, foreignProject], [])).statusCode).toBe(404);
+  expect((await app.inject(endpoint)).json().mailboxes[0].project_ids).toEqual([]);
+  expect((await change([project, otherProject], [])).statusCode).toBe(204);
+  expect((await change([project, otherProject], [])).statusCode).toBe(204);
+  const granted = (await app.inject(endpoint)).json();
+  expect(granted.mailboxes).toHaveLength(1);
+  expect(granted.mailboxes[0].project_ids.sort()).toEqual([project, otherProject].sort());
+  expect(granted.projects.map((item: { id: string }) => item.id)).not.toContain(foreignProject);
+  const alias = (await connections()).find(row => row.space_id === otherSpace)!;
+  expect(alias.credential_id).toBe(original.credential_id);
+  expect(await gmailCredentials()).toHaveLength(1);
+  const read = (row: typeof original) => resolveGmailAccessToken(config, db.pool, {
+    connectionId: row.id, ownerUserId: owner, spaceId: row.space_id, generation: row.generation,
+  });
+  expect(await read(alias)).toBe(await read(original));
+  expect(google.calls).toHaveLength(exchangeCount);
   as(peer);
+  expect((await app.inject(endpoint)).json()).toMatchObject({ owner_user_id: peer, mailboxes: [] });
   expect((await connect("1108")).result).toBe("connected");
-  as(owner);
   const mine = (await connections()).find((r) => r.owner_user_id === owner)!;
   const theirs = (await connections()).find((r) => r.owner_user_id === peer)!;
+  expect(theirs).toMatchObject({ google_subject: mine.google_subject, mailbox_email: mine.mailbox_email });
+  expect(theirs.credential_id).not.toBe(mine.credential_id);
+  expect((await app.inject(endpoint)).json()).toMatchObject({
+    owner_user_id: peer, mailboxes: [{ connection: { id: theirs.id }, project_ids: [] }],
+  });
+  expect((await change([project], [], theirs)).statusCode).toBe(204);
+  expect((await change([], [project], mine)).statusCode).toBe(404);
+  as(owner);
+  const mineState = (await app.inject(endpoint)).json();
+  expect(mineState).toMatchObject({ owner_user_id: owner, mailboxes: [{ connection: { id: mine.id } }] });
+  expect(mineState.mailboxes[0].project_ids.sort()).toEqual([project, otherProject].sort());
+  expect((await change([], [project], mine)).statusCode).toBe(204);
+  expect((await app.inject(endpoint)).json().mailboxes[0].project_ids).toEqual([otherProject]);
   google.calls = [];
-  expect((await op("POST", mine.id)).json().data).toMatchObject(DISCONNECTED);
+  const disconnect = (connectedAt: string) => app.inject({
+    method: "POST", url: endpoint + "/" + mine.id + "/disconnect", payload: { connected_at: connectedAt },
+  });
+  expect((await disconnect("2026-01-01T00:00:00.000Z")).statusCode).toBe(409);
+  const connectedAt = new Date(mine.connected_at).toISOString();
+  expect((await disconnect(connectedAt)).json()).toMatchObject(DISCONNECTED);
+  expect((await disconnect(connectedAt)).json()).toMatchObject(DISCONNECTED);
   expect(google.calls).toEqual([]);
-  // The other connection stays active with its credential and keeps refreshing.
+  expect((await connections()).find(row => row.id === alias.id)).toMatchObject({ status: "disconnected", credential_id: null });
+  // The other person keeps their own credential and can still refresh.
   expect((await connections()).find((r) => r.id === theirs.id)).toMatchObject({ status: "active", generation: 1 });
   __setGmailRefreshClockForTests(() => Date.now() + 2 * 3600_000);
   google.token = () => new Response(JSON.stringify({ access_token: "ya29.peer", expires_in: 3599, token_type: "Bearer" }), { status: 200 });
   expect(await resolveGmailAccessToken(config, db.pool, { connectionId: theirs.id, ownerUserId: peer, spaceId: space, generation: 1 })).toBe("ya29.peer");
+  as(peer);
+  expect((await app.inject(endpoint)).json()).toMatchObject({
+    owner_user_id: peer, mailboxes: [{ connection: { id: theirs.id, status: "active" }, project_ids: [project] }],
+  });
 });
 
 it("a person who is no longer active, or no longer a Space member, cannot spend an authorization code", async () => {
@@ -743,7 +803,7 @@ async function holdOwnerMutex() {
   const client: PoolClient = await db.pool.connect();
   const pid = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
   await client.query("BEGIN");
-  await lockGmailOwnerSpace(client, { spaceId: space, userId: owner });
+  await lockGmailOwner(client, { spaceId: space, userId: owner });
   let done = false;
   const end = async (sql: string) => { if (!done) { done = true; try { await client.query(sql); } finally { client.release(); } } };
   return {

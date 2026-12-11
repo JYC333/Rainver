@@ -47,8 +47,12 @@ describe("maintenance-only migrations", () => {
     // Consolidated 0020 rewrites stored task collaborations and Gmail grant constraints.
     // 0022 renames Agent Role provenance columns still used by the previous release.
     // 0023 retires the Prompt Registry assets used for creating Roles on the previous release.
+    // 0024 drops imported-history summaries used by earlier servers.
+    // Its former 0033 step rekeys Room scope revisions the previous app still writes with its own key.
+    // Its former 0034 step rekeys Host output uploads: the previous Server's upload writers must be stopped,
+    // and its daemons (below the 0.4.11 floor) must not replay delivery copies afterwards.
     expect(chain.filter((migration) => requiresMaintenance(migration.sql)).map((migration) => migration.version))
-      .toEqual(["0004", "0009", "0010", "0017", "0019", "0020", "0022", "0023"]);
+      .toEqual(["0004", "0009", "0010", "0017", "0019", "0020", "0022", "0023", "0024"]);
     expect(chain[0]!.sql).not.toContain("cli_credential_profiles");
     expect(chain[0]!.sql).toContain('CREATE TABLE "auth_accounts"');
     expect(chain[0]!.sql).toContain('CREATE TABLE "registration_intents"');

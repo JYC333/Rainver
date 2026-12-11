@@ -19,7 +19,7 @@ The routes below are relative to `/api/v1`. Select the Space with
 
 | Method and path | Input | Result |
 | --- | --- | --- |
-| GET `/calendar/events` | `start_date`, `end_date`, `time_zone`, optional `limit` and `offset` | `{ items, next_offset }`. Defaults to 50 items, up to 200 per page. |
+| GET `/calendar/events` | `start_date`, `end_date`, `time_zone`, optional `limit` and either `offset` or `cursor` | `{ items, next_offset }`. Cursor requests also return `next_cursor`. Defaults to 50 items, up to 200 per page. |
 | GET `/calendar/events/{eventId}` | Event ID | Event DTO |
 | POST `/calendar/events` | `title`, `schedule`, optional nullable `description` and optional `calendar_scope` | 201 with event and Space IDs in the operation envelope |
 | PATCH `/calendar/events/{eventId}` | One or more of `title`, `description`, `schedule` | 200 with event and Space IDs |
@@ -45,9 +45,18 @@ local midnights in the query zone. A repeated midnight uses its earliest
 occurrence at either boundary, so both occurrences belong to the date that
 begins there. A skipped midnight uses PostgreSQL's forward resolution. A
 range whose boundaries resolve to the same instant contains no timed events.
+The page reads civil dates directly from FullCalendar’s range strings, so a
+skipped local date can still display that date’s all-day events. The week view
+keeps the selected civil date in the URL while it is in range. Week headers,
+the date picker and all-day cell clicks also preserve that date. Today uses
+the browser’s local date, and timed slots use local instants.
 Events that span a boundary appear in each range they overlap. Results are
 ordered by start instant and then event ID, with PostgreSQL's local-midnight
-conversion providing the sort key for all-day starts.
+conversion providing the sort key for all-day starts. The web client sends
+`cursor=` on the first page and follows `next_cursor` until null. Each page
+resumes after the previous start key and event ID, so deleting an earlier
+event cannot skip later events. Requests without a cursor keep the offset
+response contract. The client follows offsets when reading from older servers.
 
 ## Agent creation
 
@@ -92,6 +101,58 @@ and access predicates, Run taint, and Operation Core output policy and receipts.
 The browser journey reuses the Run tool identity and dispatch boundary, shared
 PostgreSQL fixture and Playwright Chromium.
 
+## Personal Assistant reads
+
+`calendar.events.list` and `calendar.events.get` are shared person reads
+(`personReads.ts`). The Web personal Assistant calls them through
+`personal.account.read` (`kind: "entry"`) with an explicit Space, and the
+browser route's function runs as the owner. The list takes only query
+values: `start_date`, `end_date`, `time_zone`, `limit` and `cursor` or
+`offset`. The get takes only the `eventId` path parameter. Date, zone,
+half-open overlap, ordering and paging are the same as the browser's. Each
+event is one occurrence because the model has no repeating events.
+
+The owner's Personal Space calendar and the calendar of each Household they
+are an active member of reach the model, each under that Space's own model
+egress setting, judged live at each read (ADR 0013, 2026-12-06 amendment: no
+per-turn disclosure). Each row carries its `calendar_event` pointer. The
+owner's Agent read log records it, and the retained context depends on it by
+its Space. Closing that egress, or leaving the Household, withholds new reads
+(`model_egress_disabled`, `not_space_member`); it also stops the retained
+context and withholds the replies written from it. A Household release is
+recorded in the egress ledger under the Household with the event pointers
+alone, and, while the Household's member notices are on, each active member
+who reads that calendar (`calendar/releaseGate.ts`,
+`calendarEventReadableSql`: any known role in the Household) is told by a
+pointer-only notice; with notices off none is written. A notice read back
+shows the event only while the member still reads it — a member who left, or
+an event since deleted, shows nothing. A retained context holding an event
+deleted since is not continued (`readableCalendarEventIds` in
+`deliveredRootsUnreadable`).
+
+A Team Space has no calendar: `CalendarService` refuses it with 404 before any
+`calendar_events` row is queried. The model gets that 404 only when the
+request passes the request schema, the person is still an active member of
+the Team and the Team's model egress is open. Only a parameter error the
+request schema finds before the Team check is refused with 422 — a malformed
+range, zone, `limit` or `eventId`, or `cursor` combined with a non-zero
+`offset` — and that refusal passes the same Team gate. A `cursor` the schema
+accepts is decoded only after the Team check, so on a Team it gets the 404
+even when it cannot be decoded (on the Personal Space an undecodable `cursor`
+is a 422). Otherwise the read is withheld with the gate's reason
+(`not_space_member`, `model_egress_disabled`). No Team events reach the model
+either way, and no egress record or member notice is written for them.
+
+The model reads a bounded page of `limit` events (1–200, default 50). An
+empty `cursor` asks for the first keyset page, and the model continues only
+with the `next_cursor` that page returned. Without `cursor`, the browser's
+`offset` paging still applies and returns `next_offset`. A request cannot
+combine `cursor` with a non-zero `offset`. Oversized results are withheld
+under the usual size rule. The card re-reads the range as the owner sees it
+now, beside the receipt's counts. Coverage is in
+`server/test/personReadsDb.test.ts` ("the person's calendar for the personal
+Assistant").
+
 ## Implementation
 
 - Contracts and operation schemas live in `packages/protocol/src/calendar.ts`.
@@ -106,6 +167,11 @@ database. A dedicated date-time dependency is unnecessary for the current
 absolute instants and PostgreSQL date-boundary contract.
 
 ## Web calendar
+
+Other surfaces link to a day with `/spaces/:spaceId/calendar?date=YYYY-MM-DD`
+only where the Calendar navigation entry is offered (`calendarSpaceAvailable`).
+The PhD Overview does this from its seven-day agenda; it creates and matches
+no events.
 
 Writers see a dismissible tip explaining that an Agent in the current Space can
 add events directly. Dismissal is remembered per user in the current browser.
@@ -131,6 +197,9 @@ regardless of column. The current event model has no assignee, attendee or
 per-event audience field. The custom view orders each column's all-day
 entries first, then timed entries by start. Simultaneous events have separate
 cards. The built-in TimeGrid views display overlapping events side by side.
+On a clock rollback, an event spanning the transition occupies two portions
+of the repeated hour on the shared wall-clock axis. Their labels give the
+original start and end with UTC offsets, and either opens the same event.
 
 In the Personal calendar, drag across time slots or all-day cells in either
 TimeGrid view to open the editor with the selected start and end. On touch,
@@ -140,11 +209,15 @@ the editor is open, including after a retryable save error. Closing the editor
 clears it. After Save it stays until the calendar refresh shows the saved event.
 
 The editor presents timed values in the browser's local time zone and
-retains the stored zone when editing an existing timed event. Its all-day
+retains the stored zone when editing an existing timed event. An edited
+minute in a repeated hour prefers that endpoint’s original local offset.
+The editor checks that the minute round-trips and that the ending instant
+follows the starting instant. Its all-day
 last date is inclusive in the form and becomes an exclusive end in the API
-payload. A timed event ending at local midnight excludes the following day
-when converted to all-day. Guests open read-only details. The gateway enforces Space access
-and handles idempotent writes against the same calendar store.
+payload. Conversion uses the local date of the instant immediately before the
+exclusive end, including on dates whose first local time is after midnight.
+Guests open read-only details. The gateway enforces Space access and handles
+idempotent writes against the same calendar store.
 
 Web reuse / dependency check. The module uses FullCalendar Standard
 (React, Core, TimeGrid and Interaction) and its public React custom-view

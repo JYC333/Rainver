@@ -342,6 +342,8 @@ describe("reading eligibility across every reading path", () => {
       );
     }
     const artifacts = new PgArtifactRepository(db.pool, { artifactStorageRoot: "/nonexistent", sandboxRoot: "/nonexistent" });
+    const list = () => artifacts.listVisible(SPACE, READER, { artifactType: "source_reader_document", limit: 50, offset: 0 });
+    await expect(list()).resolves.toMatchObject({ total: 1, items: [{ id: artifactId, content: null, exportable: true }] });
     await expect(artifacts.getVisible(SPACE, READER, artifactId, true)).resolves.toMatchObject({ content });
     await expect(artifacts.exportVisible(SPACE, READER, artifactId)).resolves.toMatchObject({ body: Buffer.from(content) });
     const reader = new PgReaderRepository(db.pool, config);
@@ -349,6 +351,7 @@ describe("reading eligibility across every reading path", () => {
     await expect(readDocument()).resolves.toMatchObject({ plain_text: "Full extracted text" });
 
     await db.pool.query(`UPDATE source_items SET access_level = 'summary' WHERE id = $1`, [item]);
+    await expect(list()).resolves.toMatchObject({ total: 1, items: [{ id: artifactId, content: null, exportable: false }] });
     await expect(artifacts.getVisible(SPACE, READER, artifactId, true)).resolves.toMatchObject({ content: null });
     await expect(artifacts.exportVisible(SPACE, READER, artifactId)).resolves.toBeNull();
     await expect(readDocument()).resolves.toBeNull();

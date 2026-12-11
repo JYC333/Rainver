@@ -821,7 +821,7 @@ export class ProjectResearchOrchestrator {
       if (!this.config) throw new HttpError(503, "Incremental source scans require server configuration");
       if (!state.channel_ids.length || !this.config) throw new ResearchWorkspaceMutationError(409, "Research workflow has no active search channels");
       for (const channelId of state.channel_ids) {
-        await new SourceChannelService(this.db, this.config).scan(identity, channelId);
+        await new SourceChannelService(this.db, this.config).ensureScan(identity, channelId);
       }
     }
     const existing = await this.activeIncremental(identity.spaceId, projectId, workflowId);
@@ -1623,7 +1623,7 @@ export class ProjectResearchOrchestrator {
       },
       activeOperation: (spaceId, id, workflowId) => this.activeResearchOperation(spaceId, id, workflowId),
       retryMonitorSetup: (user, id, state, originalId) => this.retryMonitorSetup(user, id, state, originalId),
-      ensureProcessingBatchSize: (user, ruleIds) => this.ensureResearchProcessingBatchSize(user, ruleIds),
+      ensureProcessingBatchSize: (user, projectId, ruleIds) => this.initialIntakeCoordinator().ensureProcessingBatchSize(user, projectId, ruleIds),
       setState: (row, state) => this.setState(row, state, deriveStepStates(state)),
       enqueueReconcile: (spaceId, userId, id, reason) => this.enqueueReconcile(spaceId, userId, id, reason),
       failOperation: (row, message) => this.failOperation(row, message),
@@ -1891,7 +1891,51 @@ export class ProjectResearchOrchestrator {
       [spaceId],
     );
     for (const operation of operations.rows) await this.reconcileOperation(spaceId, operation.id);
+    const idleWorkflows = await this.db.query<{ id: string; project_id: string }>(
+      `SELECT workflow.object_id AS id, workflow.project_id
+         FROM project_research_workflows workflow
+         JOIN projects project ON project.id=workflow.project_id AND project.space_id=workflow.space_id
+        WHERE workflow.space_id=$1 AND workflow.status='active' AND project.status='active'
+          AND jsonb_path_exists(workflow.state_json, '$.pending_incremental_source_item_ids[*] ? (@.type() == "string")')
+          AND NOT EXISTS (
+            SELECT 1 FROM project_operations op
+             WHERE op.space_id=workflow.space_id AND op.project_id=workflow.project_id
+               AND op.kind='research' AND op.status IN ('active','waiting_review')
+               AND op.progress_json->>'workflow_id'=workflow.object_id
+          )`,
+      [spaceId],
+    );
+    const results = [];
+    for (const workflow of idleWorkflows.rows) {
+      try {
+        await this.resumePendingIncremental(spaceId, workflow.project_id, workflow.id);
+      } catch (error) {
+        results.push(error);
+      }
+    }
+    if (results.length) throw new AggregateError(results, "Pending incremental research");
     return operations.rows.length;
+  }
+
+  private async resumePendingIncremental(spaceId: string, projectId: string, workflowId: string): Promise<void> {
+    await withRunTerminalOwner(this.db, db => researchGraphRunRefs(db, spaceId, projectId), async (db) => {
+      await lockActiveProjectForMutation(db, spaceId, projectId);
+      const service = new ProjectResearchOrchestrator(db, this.config);
+      if (await service.activeResearchOperation(spaceId, projectId, workflowId)) return;
+      const workflow = await service.workflow(spaceId, projectId, workflowId, true);
+      if (!workflow || workflow.status !== "active") return;
+      const value = objectValue(workflow.state_json);
+      const state = researchState(value);
+      if (!stringArray(value.pending_incremental_source_item_ids).length
+        || !state.channel_ids.length || state.project_source_binding_ids?.length !== state.channel_ids.length
+        || (objectValue(value.monitoring).active !== true && state.monitoring_active !== true)
+        || await service.hasResearchQuestionDrift(spaceId, projectId, value)) return;
+      const userId = await service.projectWriterActor(spaceId, projectId);
+      if (!userId) return;
+      await service.triggerIncrementalLocked({ spaceId, userId }, projectId, workflowId, {
+        idempotency_key: `pending-incremental:${workflowId}:${randomUUID()}`,
+      });
+    });
   }
 
   async onPostProcessingRecoveryStarted(input: { spaceId: string; operationId: string }): Promise<void> {
@@ -2061,10 +2105,6 @@ export class ProjectResearchOrchestrator {
     return new ProjectResearchInitialIntakeCoordinator(this.db, this.config);
   }
 
-  private ensureResearchProcessingBatchSize(identity: SpaceUserIdentity, ruleIds: string[]): Promise<void> {
-    return this.initialIntakeCoordinator().ensureProcessingBatchSize(identity, ruleIds);
-  }
-
   private async retryMonitorSetup(
     identity: SpaceUserIdentity,
     projectId: string,
@@ -2201,6 +2241,7 @@ export class ProjectResearchOrchestrator {
       failOperationIfCurrent: (operation, isCurrent, message, details) =>
         this.failOperationIfCurrent(operation, isCurrent, message, details),
       projectWriterActor: (spaceId, projectId) => this.projectWriterActor(spaceId, projectId),
+      projectWriterCandidates: (spaceId, projectId) => this.projectWriterCandidates(spaceId, projectId),
       reconcileCompletedRun: (spaceId, runId) => this.reconcileCompletedRun(spaceId, runId),
       createCheckpoint: (db, spaceId, projectId, workflowId, operationId, type, result) =>
         new ProjectResearchOrchestrator(db, this.config)
@@ -2295,6 +2336,7 @@ export class ProjectResearchOrchestrator {
       backfillPlanForItems: (spaceId, itemIds) => this.backfillPlanForItems(spaceId, itemIds),
       operationByIdempotency: (spaceId, projectId, key) => this.operationByIdempotency(spaceId, projectId, key),
       activeIncremental: (spaceId, projectId, workflowId) => this.activeIncremental(spaceId, projectId, workflowId),
+      activeResearchOperation: (spaceId, projectId, workflowId) => this.activeResearchOperation(spaceId, projectId, workflowId),
       createIncrementalOperation: ({ identity, projectId, workflowState, workflowId, sourceItemIds, idempotencyKey, watermarkAfter }) =>
         this.createOperation(identity, projectId, {
           title: "Process new research items",
@@ -2333,22 +2375,30 @@ export class ProjectResearchOrchestrator {
   }
 
   private async projectWriterActor(spaceId: string, projectId: string): Promise<string | null> {
+    return (await this.projectWriterCandidates(spaceId, projectId))[0] ?? null;
+  }
+
+  /** The project writer actor rule's candidates in its order: the Project owner and the Space's active owners and admins, by user id. */
+  private async projectWriterCandidates(spaceId: string, projectId: string): Promise<string[]> {
     const result = await this.db.query<{ user_id: string }>(
       `SELECT owner_user_id AS user_id FROM projects WHERE space_id=$1 AND id=$2 AND owner_user_id IS NOT NULL
        UNION ALL
        SELECT user_id FROM space_memberships WHERE space_id=$1 AND role IN ('owner','admin') AND status='active'
-       ORDER BY user_id LIMIT 1`,
+       ORDER BY user_id`,
       [spaceId, projectId],
     );
-    return result.rows[0]?.user_id ?? null;
+    return [...new Set(result.rows.map((row) => row.user_id))];
   }
 
   private async setWorkflowMonitoring(spaceId: string, projectId: string, workflowId: string, state: ResearchOperationState): Promise<void> {
+    // An earlier-history extension starts with monitoring already active.
+    // Its publication dates describe coverage, so keep the live scan state.
+    if (state.run_kind === "historical_backfill") return;
     // jsonb_set silently no-ops when an intermediate path key is missing, and
     // reused workflows (created by draft/item-limit paths) may have no
     // `monitoring` object at all — merge with || so the object is created.
     const workflowUpdatedAt = new Date().toISOString();
-    await this.db.query(
+    const monitoring = await this.db.query(
       `WITH changed AS (UPDATE project_research_workflows
           SET state_json=COALESCE(state_json,'{}'::jsonb) || jsonb_build_object(
                 'monitoring',
@@ -2358,9 +2408,11 @@ export class ProjectResearchOrchestrator {
                   'watermark_after', $5::jsonb
                 )
               )
-        WHERE space_id=$1 AND project_id=$2 AND object_id=$3 RETURNING object_id,space_id)
+        WHERE space_id=$1 AND project_id=$2 AND object_id=$3
+        RETURNING object_id,space_id)
        UPDATE space_objects object SET updated_at=$6 FROM changed
-        WHERE object.id=changed.object_id AND object.space_id=changed.space_id`,
+        WHERE object.id=changed.object_id AND object.space_id=changed.space_id
+       RETURNING object.id`,
       [
         spaceId,
         projectId,
@@ -2370,6 +2422,7 @@ export class ProjectResearchOrchestrator {
         workflowUpdatedAt,
       ],
     );
+    if (!monitoring.rows.length) return;
     for (const channelId of state.channel_ids ?? []) {
       const now = new Date().toISOString();
       const channel = await this.db.query<{
@@ -2380,8 +2433,8 @@ export class ProjectResearchOrchestrator {
         fetch_frequency: string;
         schedule_rule_json: unknown;
       }>(
-        `UPDATE source_channels SET status='active', fetch_frequency='daily', schedule_rule_json=COALESCE(schedule_rule_json, '{"frequency":"daily","hour":0,"minute":0}'::jsonb), updated_at=$3
-          WHERE space_id=$1 AND id=$2
+        `UPDATE source_channels SET updated_at=$3
+          WHERE space_id=$1 AND id=$2 AND status='active'
           RETURNING id, space_id,
             (SELECT owner_user_id FROM source_connections WHERE id=source_channels.source_connection_id) AS owner_user_id,
             status, fetch_frequency, schedule_rule_json`,
@@ -2396,6 +2449,7 @@ export class ProjectResearchOrchestrator {
       }) ?? state.watermark.after;
       await upsertSourceChannelScanTask(this.db, {
         channel: target,
+        keepNextRunAt: target.fetch_frequency !== "manual",
         nextRunAt: computeNextCheckAt(target.fetch_frequency, now, {
           scheduleRule: target.schedule_rule_json,
         }),
@@ -3203,9 +3257,10 @@ function incrementalStateFromWorkflow(
   const workflow = objectValue(workflowValue);
   const monitoring = objectValue(workflow.monitoring);
   const monitoringField = optionalString(monitoring.field) === "lastUpdatedDate" ? "lastUpdatedDate" : "submittedDate";
+  const currentWatermark = optionalString(monitoring.watermark_after);
   const resolvedWatermark = watermark ?? {
-    before: optionalString(monitoring.watermark_after),
-    after: null,
+    before: currentWatermark,
+    after: currentWatermark,
     overlap_hours: OVERLAP_HOURS,
   };
   return {

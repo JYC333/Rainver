@@ -41,6 +41,21 @@ function renderTab() {
 }
 
 describe('Task work tab', () => {
+  it('shows distinct times for responsibility events in the same minute', async () => {
+    const actor = { kind: 'user' as const, id: 'user-1', display_name: 'Test User' }
+    const events = [1, 59].map(second => ({
+      id: String(second),
+      event_kind: 'task.responsibility_changed',
+      occurred_at: new Date(2026, 11, 8, 15, 45, second).toISOString(),
+      data_json: {},
+      actor,
+    })) as TaskWorkView['events']
+    vi.mocked(tasksApi.work).mockResolvedValue(view({ events }) as never)
+    renderTab()
+    expect(await screen.findByText(/3:45:01 PM/)).toBeInTheDocument()
+    expect(screen.getByText(/3:45:59 PM/)).toBeInTheDocument()
+  })
+
   it('shows who is responsible', async () => {
     renderTab()
     expect(await screen.findByText('Responsible')).toBeInTheDocument()

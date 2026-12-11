@@ -52,6 +52,15 @@ async function authorize(db:Queryable,id:string,i:Input,a:OperationActor){
 export function projectManagementRegistrations(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>,config:ServerConfig):OperationRegistration[]{
  return Object.keys(PROJECT_MANAGEMENT_SCHEMAS).map(id=>({
   definition:definitions.get(id)!,
+  ...(id==='project.public_summary.save'?{
+   fingerprintInput(input:unknown){
+    return {format:'public_summary_save_preserve_omissions',input};
+   },
+   legacyFingerprintInput(input:unknown){
+    const draft=input as Record<string,unknown>;
+    return {...draft,source_refs:draft.source_refs??[],generated_by_run_id:draft.generated_by_run_id??null};
+   },
+  }:{}),
   ...(['project.update','project.archive'].includes(id)?{runTerminalOwner:{async discover(db:Queryable,raw:unknown,a:OperationActor){
     const i=raw as Input,requested=optionalString((raw as Record<string,unknown>).status);
     const current=(await db.query<{status:string}>('SELECT status FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL',[i.project_id,a.space_id])).rows[0];
@@ -115,8 +124,15 @@ export function projectManagementRegistrations(definitions:ReadonlyMap<string,Re
     case 'decision.commitment.deliver':{const result=await decisions.createDeliveryFromCommitment(p,i.project_id,i.case_id!,i.commitment_id!,body);row={id:(result.task as {id:string}).id};break;}
     default:throw new Error('Unregistered Project management command');
    }
-   return {id:row.id,space_id:p.spaceId,project_id:id==='project.create'?row.id:i.project_id};
+   return {id:row.id,space_id:p.spaceId,project_id:id==='project.create'?row.id:i.project_id,...(row.pending_mailbox_approval===true?{pending_mailbox_approval:true}:{})};
   },
-  classifyError(e){if(id==='project.create'&&e instanceof AgentMutationError)return markedRefusal(e,'projects');if(e instanceof NotebookChatBudgetError)return new OperationError('operation_limit_exceeded',429,false,'projectResearch');if(e instanceof ProjectArchivedMutationError||e instanceof ProjectManagementMutationError||e instanceof DecisionMutationError||e instanceof FocusAreaArchivedError||e instanceof ProjectUpdateUndoError||e instanceof InquiryMutationError||e instanceof NotebookChatMutationError||e instanceof NotebookSessionProjectError)return new OperationBusinessError(e.statusCode===409?'operation_conflict':'operation_invalid_input',e.statusCode===409?409:422,'projects');return undefined;},
+  classifyError(e){
+    if((id==='project.public_summary.publish'||id==='project.public_summary.save'||id==='project.brief.create')&&e instanceof ProjectManagementMutationError)return markedRefusal(e,'projects');
+    if(id==='project.brief.publish'&&e instanceof ProjectManagementMutationError&&(e.responseBody as {code?:string}|undefined)?.code==='project_brief_active_version_changed')return markedRefusal(e,'projects');
+    if(id==='project.create'&&e instanceof AgentMutationError)return markedRefusal(e,'projects');
+    if(e instanceof NotebookChatBudgetError)return new OperationError('operation_limit_exceeded',429,false,'projectResearch');
+    if(e instanceof ProjectArchivedMutationError||e instanceof ProjectManagementMutationError||e instanceof DecisionMutationError||e instanceof FocusAreaArchivedError||e instanceof ProjectUpdateUndoError||e instanceof InquiryMutationError||e instanceof NotebookChatMutationError||e instanceof NotebookSessionProjectError)return new OperationBusinessError(e.statusCode===409?'operation_conflict':'operation_invalid_input',e.statusCode===409?409:422,'projects');
+    return undefined;
+  },
  }));
 }

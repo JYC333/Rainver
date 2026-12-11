@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 vi.mock('../../../../contexts/AuthContext', () => ({
   useAuth: () => ({ currentUser: { id: 'user-1' } }),
+  useCurrentUserId: () => 'user-1',
 }))
 
 vi.mock('../../../../contexts/SpaceContext', () => ({
@@ -38,7 +39,7 @@ vi.mock('../../../../api/client', () => {
       ensureForProject: vi.fn().mockResolvedValue(collections[1]),
       create: vi.fn(), update: vi.fn(), delete: vi.fn(),
     },
-    notesTreeApi: { reorder: vi.fn() },
+    notesTreeApi: { reorder: vi.fn(), entries: vi.fn().mockResolvedValue({ items: [], next_cursor: null }) },
     notesApi: {
       list: vi.fn().mockResolvedValue(emptyPage),
       get: vi.fn().mockResolvedValue({
@@ -81,7 +82,8 @@ vi.mock('../../../../components/editor', async () => {
 })
 
 import ProjectNotesPage from '../ProjectNotesPage'
-import { notesApi, notesCollectionsApi } from '../../../../api/client'
+import { notesApi, notesCollectionsApi, notesTreeApi } from '../../../../api/client'
+import type { NoteSummary } from '../../../../types/api'
 
 function LocationProbe() {
   const location = useLocation()
@@ -130,13 +132,42 @@ describe('Project notes surface', () => {
     renderAt('/spaces/personal-1/projects/project-1/notes')
     await screen.findByLabelText('Notes organization')
 
-    await waitFor(() => expect(notesApi.list).toHaveBeenCalledWith(expect.objectContaining({
-      collection_ids: expect.arrayContaining(['col-project', 'col-project-sub']),
-    })))
+    await waitFor(() => expect(notesTreeApi.entries).toHaveBeenCalledWith(
+      expect.arrayContaining(['col-project', 'col-project-sub']), undefined,
+    ))
     for (const [params] of vi.mocked(notesApi.list).mock.calls) {
       const scoped = params?.collection_ids ?? [params?.collection_id]
       expect(scoped).not.toContain('col-inbox')
       expect(scoped).not.toContain('col-other')
+    }
+  })
+
+  it('opens notes beyond the first page and starts a search at offset zero', async () => {
+    const list = vi.mocked(notesApi.list)
+    const laterNote: NoteSummary = {
+      id: 'later-note', space_id: 'personal-1', title: 'Later note', excerpt: null,
+      status: 'active', content_format: 'prosemirror_json', primary_project_id: 'project-1',
+      project_role: null, role_project_id: null, placements: [], version: 1,
+      content_hash: null, updated_by_user_id: null, updated_by_run_id: null,
+      created_at: '', updated_at: '',
+    }
+    list.mockImplementation(async params => {
+      const offset = params?.offset ?? 0
+      const items = params?.collection_id && offset === 200
+        ? [laterNote]
+        : []
+      return { items, total: params?.collection_id ? 201 : 0, limit: 200, offset }
+    })
+    try {
+      renderAt('/spaces/personal-1/projects/project-1/notes')
+      fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+      expect(await screen.findByRole('button', { name: /Later note/ })).toBeVisible()
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({ collection_id: 'col-project', offset: 200, status: 'active' }))
+      fireEvent.change(screen.getByPlaceholderText('Search notes'), { target: { value: 'experiment' } })
+      expect(await screen.findByText('No matching notes')).toBeVisible()
+      expect(list).toHaveBeenCalledWith(expect.objectContaining({ q: 'experiment', offset: 0, status: 'active' }))
+    } finally {
+      list.mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0 })
     }
   })
 
@@ -152,6 +183,6 @@ describe('Project notes surface', () => {
 
     expect(await screen.findByTestId('loc')).toHaveTextContent('/projects/project-1/notes/note-7')
     expect(await screen.findByLabelText('Notes organization')).toBeInTheDocument()
-    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-7'))
+    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-7', { spaceId: 'personal-1' }))
   })
 })

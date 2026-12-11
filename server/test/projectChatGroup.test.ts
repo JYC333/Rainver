@@ -67,7 +67,7 @@ describe("projectChatToolPermissions", () => {
     // Project tools belong to the conversation's Project. Personal quotas
     // belong to the private conversation's owner.
     it("gives both Project chats the Project allowance and reserves quotas for a direct chat",()=>{
-      const inProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
+      const inProject = [...ROOM_CONVERSATION_TOOL_ALLOWANCE, "browser.page.use", "browser.page.interact", ...PROJECT_APPLICATIONS_TOOL_ALLOWANCE];
       expect(conversationToolGrantInput({ room_id: "room-1", project_id: "project-1" })).toEqual({
         capabilities_json: inProject,
         scenario_tool_allowance: inProject,
@@ -95,7 +95,7 @@ describe("projectChatToolPermissions", () => {
         ...CONVERSATION_TOOL_ALLOWANCE,
         "host.subscription_quota.read",
       ]);
-      expect(conversationToolGrantInput({ room_id: "room-1" }).scenario_tool_allowance).toEqual(ROOM_CONVERSATION_TOOL_ALLOWANCE);
+      expect(conversationToolGrantInput({ room_id: "room-1" }).scenario_tool_allowance).toEqual([...ROOM_CONVERSATION_TOOL_ALLOWANCE, "browser.page.use", "browser.page.interact"]);
     });
     it("adds lazy resource tools only when the triggering message owns resources",()=>{
       const clean = conversationToolGrantInput({ project_id: "project-1" });

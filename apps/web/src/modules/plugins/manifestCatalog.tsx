@@ -17,6 +17,13 @@ export interface ProjectPluginLayout {
   primary: readonly ({ entry: string } | { area: 'board' | 'agents' | 'rooms' | 'updates'; label?: string })[];
   gmailUpdates?: { entry: string; detailParam: string };
   areas: readonly ('notes' | 'inquiry' | 'sources' | 'files' | 'decisions')[];
+  /**
+   * A signed-in entry outside the Shell (`/<path>`, then
+   * `/spaces/:spaceId/<path>/projects/:projectId/:entry`) that renders the same
+   * `project.area` views as the Project; `home` is the entry it opens first and
+   * `title` the translation key of its product name.
+   */
+  standalone?: { path: string; home: string; title: string };
 }
 const projectLayouts = import.meta.glob<ProjectPluginLayout | undefined>(
   '../../../../../plugins/official/*/web/src/projectLayout.ts',
@@ -33,10 +40,12 @@ export function validateProjectPluginLayout(manifest: PluginOperationManifest, p
   const entries = manifest.web?.entries ?? [];
   const isArea = (id: string) => entries.some(entry => entry.id === id && entry.placements.includes('project.area'));
   const gmail = projectLayout.gmailUpdates;
+  const standalone = projectLayout.standalone;
   if (manifest.project_binding !== 'required' ||
     !entries.some(entry => entry.id === projectLayout.overview && entry.placements.includes('project.overview.card')) ||
     projectLayout.primary.some(item => 'entry' in item && !isArea(item.entry)) ||
-    (gmail && (!gmail.detailParam || !isArea(gmail.entry)))) {
+    (gmail && (!gmail.detailParam || !isArea(gmail.entry))) ||
+    (standalone && (!/^[a-z][a-z0-9-]*$/.test(standalone.path) || !isArea(standalone.home) || !standalone.title))) {
     throw new Error('Invalid bundled Project layout');
   }
 }
@@ -56,11 +65,19 @@ export const bundledOperationPlugins: BundledOperationPlugin[] = Object.entries(
 }).filter((p): p is BundledOperationPlugin => p !== null);
 // Vite selects a separate fixture entry only in plugin-acceptance mode.
 bundledOperationPlugins.push(...acceptanceOperationPlugins);
-const packageIds = new Set<string>();
+const packageIds = new Set<string>(), standalonePaths = new Set<string>();
 for (const bundle of bundledOperationPlugins) {
   if (packageIds.has(bundle.manifest.id)) throw new Error('Duplicate bundled operation plugin');
   packageIds.add(bundle.manifest.id);
+  const path = bundle.projectLayout?.standalone?.path;
+  if (path && standalonePaths.has(path)) throw new Error('Duplicate standalone plugin path');
+  if (path) standalonePaths.add(path);
 }
+/** Packages whose Project layout declares a standalone entry, for the signed-in routes outside the Shell. */
+export const standaloneOperationPlugins = bundledOperationPlugins.flatMap(bundle => {
+  const standalone = bundle.projectLayout?.standalone;
+  return standalone ? [{ pluginId: bundle.manifest.id, ...standalone }] : [];
+});
 export const manifestModules: Module[] = bundledOperationPlugins.flatMap(({
   manifest
 }) => pluginFrontendEntries(manifest).filter(e => e.placements.includes('navigation')).map(e => ({

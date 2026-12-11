@@ -10,6 +10,7 @@ import {projectWorkspaceCleanupAccess} from './workspaceProjectCleanup.js';
 import {workspaceRetentionRegistration} from './workspaceRetentionOperations.js';
 import {workspaceBranchAlignRegistration} from './workspaceBranchAlign.js';
 import {workspaceChangeListRegistration} from './workspaceChangeList.js';
+import {queueWorkspaceBackgroundMerge} from './workspaceBackgroundMerge.js';
 import {nativeWorkspaceRegistration,workspaceChangeGetRegistration} from './workspaceNativeOperations.js';
 import type {ServerConfig} from '../../config.js';
 import {workspaceVerificationRegistrations} from './workspaceVerificationOperations.js';
@@ -33,7 +34,7 @@ import {OperationBusinessError,OperationRefusal,hidden} from '../systemActions/o
 
 export async function authorizedWorkspaceChange(db:Queryable,id:string,actor:OperationActor,lock=false,conversationRecovery=false,readOnly=false,retainedClosure=false,candidateRecovery?:'verification'){
  if(!actor.on_behalf_of_user_id)throw hidden();
- const row=(await db.query<{id:string;workspace_id:string;project_id:string;originating_run_id:string;revision:number;state:string;generation:number;execution_host_id:string;host_owner:string|null;host_kind:string;owner_kind:string;workspace_location_id:string}>(`SELECT c.*,w.project_id,w.execution_host_id,w.owner_kind,w.workspace_location_id,h.owner_user_id AS host_owner,h.kind AS host_kind FROM workspace_change_sets c JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id WHERE c.id=$1 AND c.space_id=$2 `,[id,actor.space_id])).rows[0];
+ const row=(await db.query<{id:string;workspace_id:string;project_id:string;originating_run_id:string;revision:number;state:string;generation:number;source_commit:string|null;base_commit:string|null;execution_host_id:string;host_owner:string|null;host_kind:string;owner_kind:string;workspace_location_id:string}>(`SELECT c.*,w.project_id,w.execution_host_id,w.owner_kind,w.workspace_location_id,h.owner_user_id AS host_owner,h.kind AS host_kind FROM workspace_change_sets c JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id WHERE c.id=$1 AND c.space_id=$2 `,[id,actor.space_id])).rows[0];
  if(!row||row.host_kind==='remote'&&row.host_owner!==actor.on_behalf_of_user_id)throw hidden();
  const origin=await new PgRunRepository(db).getVisibleRun(actor.space_id,actor.on_behalf_of_user_id,row.originating_run_id);
  if(!origin||bodyWithheld(origin.effective_access_level))throw hidden();
@@ -72,6 +73,8 @@ export async function authorizedWorkspaceChange(db:Queryable,id:string,actor:Ope
  if(readOnly)await assertProjectWriter(db,actor.space_id,row.project_id,actor.on_behalf_of_user_id);
  else await assertProjectWriterForMutation(db,actor.space_id,row.project_id,actor.on_behalf_of_user_id);
  if(lock){
+  if(actor.run_id&&(await db.query(`SELECT 1 FROM runs WHERE id=$1 AND space_id=$2
+     AND contract_snapshot_json->>'workspace_merge_change_set_id'<>$3`,[actor.run_id,actor.space_id,id])).rowCount)throw hidden();
   await db.query('SELECT id FROM execution_workspaces WHERE id=$1 AND space_id=$2 FOR UPDATE',[row.workspace_id,actor.space_id]);
   const current=(await db.query<{revision:number;generation:number;state:string;source_commit:string|null;base_commit:string|null}>('SELECT revision,generation,state,source_commit,base_commit FROM workspace_change_sets WHERE id=$1 AND space_id=$2 FOR UPDATE',[id,actor.space_id])).rows[0];
   if(!current)throw hidden();
@@ -89,10 +92,11 @@ export function workspaceOperationRegistrations(definitions:ReadonlyMap<string,R
  const native=config?nativeWorkspaceRegistration(definitions,config):null;
  return [workspaceChangeGetRegistration(definitions),workspaceChangeListRegistration(definitions),workspaceBranchAlignRegistration(definitions),workspaceRetentionRegistration(definitions),...workspaceVerificationRegistrations(definitions),{
   definition:definitions.get('workspace.change.complete')!,
-  ...(native?{afterCommit:native.afterCommit}:{}),
+  ...(native?{async afterCommit(output,actor){wakeJobWorkers();await native.afterCommit?.(output,actor);}}:{}),
   async resolve(db,raw,actor){const input=WorkspaceChangeCompleteInputSchema.parse(raw),c=await authorizedWorkspaceChange(db,input.change_set_id,actor,false,true);return {authority:`workspace:${c.workspace_id}`,targets:{workspace_id:c.workspace_id,change_set_id:c.id},resourceType:'project',resourceId:c.project_id};},
   async authorize(db,raw,actor,scope){
    const input=WorkspaceChangeCompleteInputSchema.parse(raw),c=await authorizedWorkspaceChange(db,input.change_set_id,actor,true,true);
+   if(input.background&&(actor.run_id||actor.principal.kind!=='user'))throw hidden();
    await refuseSharedDelegatedPublication(db,actor,c,input.action);
    if(input.action==='checkpoint'&&c.access==='own'&&!input.commit&&!input.publication&&!input.verification){
     const integration=await db.query('SELECT 1 FROM task_merges WHERE change_set_id=$1 AND space_id=$2',[c.id,actor.space_id]);
@@ -102,6 +106,8 @@ export function workspaceOperationRegistrations(definitions:ReadonlyMap<string,R
   async authorizeResult(db,raw,actor){await authorizedWorkspaceChange(db,(raw as {change_set_id:string}).change_set_id,actor,false,true);},
   async execute(db,raw,actor,invocation){
    const input=WorkspaceChangeCompleteInputSchema.parse(raw),c=await authorizedWorkspaceChange(db,input.change_set_id,actor,true,true);
+   if(input.background&&config)return queueWorkspaceBackgroundMerge(db,config,actor,c,input);
+   if(input.background)throw workspaceStateRefusal('action_not_authorized');
    await refuseSharedDelegatedPublication(db,actor,c,input.action);
    if(actor.run_id&&native){
     const capability=(await db.query<{native:boolean|null}>("SELECT (capabilities_json->>'native_workspace_integration')::boolean AS native FROM hosts WHERE id=$1",[c.execution_host_id])).rows[0]?.native;

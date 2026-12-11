@@ -1,6 +1,6 @@
-import { projectBriefConversationProjection } from "../projects/briefConversationProjection.js";
+import { projectBriefContextText } from "../projects/briefConversationProjection.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
-import { retrievalItemProjects } from "./envelopeAuthority.js";
+import { retrievalProjectsByItem, type RetrievalProjectRef } from "./retrievalProjects.js";
 import type {
   ContextItem,
   MessageOut,
@@ -9,6 +9,7 @@ import type {
 } from "@rainver/protocol";
 import * as protocol from "@rainver/protocol";
 import { instructionInRunRequest } from "./runRequest.js";
+import { projectSummaryPublication } from "../retrieval/releaseClosure.js";
 import { createHash } from "node:crypto";
 import { hostThreadDispatchInputs } from "../hosts/threadDispatchInputs.js";
 import { selectedSkillInstruction } from "../skills/selectedSkills.js";
@@ -40,10 +41,11 @@ import {
 } from "../retrieval/sourcePolicy.js";
 import {
   retrievalEgressAllowed,
-  runtimeProviderEgressDestination,
   type RetrievalEgressDestination,
 } from "../retrieval/egress/egressPolicy.js";
 import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
+import { lineageRelease } from "../retrieval/lineageRelease.js";
+import { sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
 import {
   ContentAccessAuditService,
   contentResourceTypeForRetrievalObject,
@@ -68,6 +70,7 @@ import {
 import {
   loadActiveSemanticCheckpoint,
   loadConversationContinuityThroughMessage,
+  withholdPersonalRecent,
   loadRoomContinuityForRunRequest,
 } from "./conversationContinuity.js";
 import { assembleRoomConversationContext } from "../rooms/conversationContext.js";
@@ -76,7 +79,7 @@ import {
 } from "../skills/runtimeSkillProvider.js";
 import { isAcpRuntimeAdapter, isVendorCliAdapter } from "../runtimeAdapters/specs.js";
 import { assertBriefingReferencesDeliverable, isBriefingReference, pendingBriefingReferences } from "../informationDigest/briefing/referenceDelivery.js";
-import { runDestination } from "./runDestination.js";
+import { routedRuntimeProviderDestination, runDestination } from "./runDestination.js";
 import { acpSessionConfigFromRunOverride } from "../runs/cliConversationProtocol.js";
 import { ACP_RUNTIME_MANAGED_WINDOW } from "../usage/modelCatalog.js";
 import { effectiveRunProviderModel } from "../runs/remoteProviderBinding.js";
@@ -225,6 +228,8 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       revalidation: {
         message_created_at: String(current.created_at ?? ""),
         input_resource_ids: messageContext?.inputResourceIds ?? [],
+        // Delivered images and file snapshots: with input resources, what makes the message its sender's content.
+        attachment_part_ids: messageContext?.attachmentPartIds ?? [],
         ...(request.turn.current_message_ref.type === "run_request"
           ? { run_instruction_in_request: instructionInRunRequest(run) }
           : {}),
@@ -318,14 +323,15 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
       text: String(project.instruction.instruction_text ?? ""),
       conflictKey: "project_instruction",
     }));
-    if (project.brief && authority.controlSnapshot.project_brief_ref) standing.push(normalizeOwned({
+    if (project.brief && authority.controlSnapshot.project_brief_ref
+      && (await releasedBriefIds(this.db, request, authority, [String(project.brief.id)])).size) standing.push(normalizeOwned({
       authority, request,
       sourceRef: { type: "project_brief_version", id: String(project.brief.id), version: String(project.brief.version) },
       selection: "required", semanticRole: "reference_data", trust: "domain_approved",
       // The model needs the Project's meaning, not its persistence/audit
       // envelope. Keep ids, version state, timestamps and reviewer identities
       // in server-owned provenance only; never serialize them into prompt text.
-      text: JSON.stringify(projectBriefConversationProjection(project.brief)),
+      text: projectBriefContextText(project.brief),
     }));
     // Role system resources: the Data Pack is standing reference data (sent
     // again when its version changes, otherwise referenced by version on every
@@ -470,13 +476,20 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     const projectResearch = record(record(contract.workflow_input_json).project_research);
     const artifactId = stringValue(projectResearch.evidence_matrix_artifact_id);
     if (!artifactId || !authority.projectId) return null;
+    // The matrix is rewritten in place by every later queue: the Run is given only the version its queue froze
+    // (`synthesisCoordinator.queue`). A contract written before that version was frozen cannot say which it was given.
+    const { evidenceMatrixVersionHeld, frozenEvidenceMatrix } = await import("../projectResearch/artifactService.js");
+    const frozen = frozenEvidenceMatrix(contract);
+    if (!frozen || frozen.artifactId !== artifactId) throw new Error("Project Research Evidence Matrix version was not frozen for this Run");
     const result = await this.db.query<{
       content: string | null;
+      connections: unknown;
       visibility: "private" | "space_shared" | "selected_users";
       owner_user_id: string | null;
       updated_at: unknown;
     }>(
-      `SELECT artifact.content,artifact.visibility,artifact.owner_user_id,artifact.updated_at
+      `SELECT artifact.content,artifact.metadata_json->'source_connection_ids' AS connections,
+              artifact.visibility,artifact.owner_user_id,artifact.updated_at
          FROM artifacts artifact
         WHERE artifact.id=$1 AND artifact.space_id=$2 AND artifact.project_id=$3
           AND artifact.artifact_type='evidence_matrix'
@@ -489,6 +502,9 @@ class PgDirectProvider implements RuntimeContextChannelProvider {
     const { artifactBodyReleased } = await import("../artifacts/repository.js");
     const body = row ? await artifactBodyReleased(this.db, request.identity, artifactId) : null;
     if (!row || !body?.trim() || body !== row.content) throw new Error("Project Research Evidence Matrix is unavailable");
+    if (!evidenceMatrixVersionHeld(frozen, row.content, row.connections)) {
+      throw new Error("Project Research Evidence Matrix changed after its Run was queued");
+    }
     return normalizeContextItem({
       sourceRef: { type: "project_research_evidence_matrix", id: artifactId },
       acquisition: "direct",
@@ -644,27 +660,59 @@ class PgExplicitProvider implements RuntimeContextChannelProvider {
       .filter((ref) => !directRefKeys.has(refKey(ref)) && !excludedKeys.has(refKey(ref)));
     const oneOff = request.turn.one_off_refs.filter((ref) => !excludedKeys.has(refKey(ref)));
     assertExplicitControls(authority, refs(setupRefs.rows[0]?.pinned_refs_json), request.turn.one_off_refs);
+    // References were checked when pinned or attached; one the person has
+    // since lost is left out here and the rest of the context continues.
     const resolved = await resolveExplicitReferences(
       this.db,
       request.identity,
       [...pinned, ...oneOff],
       authority.projectId,
+      { withheldBrief: "omit" },
     );
-    return resolved.map((value, index) => {
-      const ref = [...pinned, ...oneOff][index]!;
+    const explicit = [...pinned, ...oneOff];
+    const releasedBriefs = await releasedBriefIds(this.db, request, authority,
+      explicit.filter((ref, index) => ref.type === "project_brief_version" && resolved[index]).map((ref) => ref.id));
+    return resolved.flatMap((value, index) => {
+      const ref = explicit[index]!;
+      if (!value || (ref.type === "project_brief_version" && !releasedBriefs.has(ref.id))) return [];
       const instruction = ref.type === "project_instruction_version";
+      // A Brief carries its one canonical text (`projectBriefContextText`), never its persistence envelope.
+      const text = instruction ? String(value.instruction_text ?? "")
+        : ref.type === "project_brief_version" ? projectBriefContextText(value) : JSON.stringify(value);
       return normalizeOwned({
         authority, request, sourceRef: ref,
         selection: "pinned",
         semanticRole: instruction ? "delegated_instruction" : "reference_data",
         trust: instruction ? "system_approved" : "user_confirmed",
-        text: instruction ? String(value.instruction_text ?? "") : JSON.stringify(value),
+        text,
         conflictKey: instruction ? "project_instruction" : null,
         acquisition: "explicit",
         sensitivity: "normal",
       });
     });
   }
+}
+
+/**
+ * The Brief versions whose whole Source lineage may reach this Run: the
+ * person, its Agent and its actual model destination (`lineageRelease`). A
+ * Brief restates what it cites, so one that may not is left out of the plan,
+ * and the Delivery gate rechecks the same rule (`authorizeExplicitSource`).
+ */
+async function releasedBriefIds(
+  db: Queryable,
+  request: RuntimeContextPlanningRequest,
+  authority: RuntimeContextAuthoritySnapshot,
+  briefIds: readonly string[],
+): Promise<Set<string>> {
+  if (!briefIds.length) return new Set();
+  const refs = briefIds.map((id) => ({ resource_type: "project_brief_version", id }));
+  const released = await lineageRelease(db, request.identity.spaceId, refs, {
+    viewerUserId: request.identity.userId,
+    agentId: authority.controlSnapshot.agent_id,
+    destination: authority.egressDestination,
+  });
+  return new Set(refs.filter((ref) => released.get(sourcedObjectKey(ref)) === null).map((ref) => ref.id));
 }
 
 class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
@@ -703,27 +751,27 @@ class PgCheckpointContinuityProvider implements RuntimeContextChannelProvider {
           workContextScopeId: request.turn.work_context_scope_id,
           currentMessageId: request.turn.current_message_ref.id,
         })
-      : {
-          ...(session.room_id
-            ? await loadRoomContinuityForRunRequest(this.db, {
-                spaceId: request.identity.spaceId,
-                sessionId: session.id,
-              })
-            : {
-                messages: await this.sessions.listRecentMessagesForContext(
-                request.identity.spaceId,
-                request.identity.userId,
-                session.id,
-                80,
-                ) ?? [],
-                room_conversation: false,
-              }),
-          checkpoint: await loadActiveSemanticCheckpoint(
+      : await (async () => {
+          const checkpoint = await loadActiveSemanticCheckpoint(
             this.db,
             request.identity.spaceId,
             request.turn.work_context_scope_id,
-          ),
-        };
+          );
+          if (session.room_id) {
+            return { ...await loadRoomContinuityForRunRequest(this.db, { spaceId: request.identity.spaceId, sessionId: session.id }), checkpoint };
+          }
+          // The personal Assistant's replies drawn from account or search content stay out (`withholdPersonalRecent`).
+          return withholdPersonalRecent(this.db, { spaceId: request.identity.spaceId, sessionId: session.id }, {
+            messages: await this.sessions.listRecentMessagesForContext(
+              request.identity.spaceId,
+              request.identity.userId,
+              session.id,
+              80,
+            ) ?? [],
+            room_conversation: false,
+            checkpoint,
+          });
+        })();
     const { messages, checkpoint } = bounded;
     const current = request.turn.current_message_ref.type === "message"
       ? messages.find((message) => message.id === request.turn.current_message_ref.id)
@@ -910,13 +958,17 @@ class PgRetrievalAuthorization implements RetrievalContextAuthorizationPort {
       retrieved.object_id,
     );
     if (!canonical) throw new Error("Retrieval source disappeared during Runtime Context planning");
+    const publication = retrieved.object_type === "project_public_summary" ? projectSummaryPublication(retrieved) : null;
+    const versionMatches = retrieved.object_type !== "project_public_summary" || (publication !== null
+      && publication.publication_id === canonical.summaryPublication?.publication_id
+      && publication.source_draft_version === canonical.summaryPublication?.source_draft_version);
     const sourceIds = canonical.sourceConnectionIds;
     const [sourceSnapshots, settings] = await Promise.all([
       loadSourcePolicySnapshots(this.db, request.spaceId, sourceIds),
       readSpaceRetrievalSettings(this.db, request.spaceId),
     ]);
     const destination = request.egressDestination ?? "internal_process";
-    const eligible = globalEligible && retrievalEgressAllowed({
+    const eligible = globalEligible && versionMatches && retrievalEgressAllowed({
       object_type: retrieved.object_type,
       object_id: retrieved.object_id,
       source_connection_ids: sourceIds,
@@ -936,6 +988,7 @@ class PgRetrievalAuthorization implements RetrievalContextAuthorizationPort {
         checked_by: "retrieval_engine_and_execution_control",
         source_updated_at: canonical.updatedAt,
         source_connection_ids: sourceIds,
+        ...publication,
       },
     };
   }
@@ -970,9 +1023,10 @@ class RuntimeContextRetrievalEngine {
 
   async search(input: Parameters<RetrievalSearchService["search"]>[0] & { isolatedProjectId?: string }) {
     const isolated = input.isolatedProjectId;
-    const inProject = async (objectType: RetrievalObjectType, objectId: string) => {
-      const projects = await retrievalItemProjects(this.db, input.spaceId, objectType, objectId);
-      return projects.length > 0 && projects.every(project => project === isolated);
+    const inProject = async (items: readonly RetrievalProjectRef[]) => {
+      const byItem = await retrievalProjectsByItem(this.db, input.spaceId, items);
+      return new Set([...byItem].filter(([, projects]) =>
+        projects.length && projects.every(project => project === isolated)).map(([key]) => key));
     };
     // The isolated Project joins the caller's scope inside search (before
     // ranking, truncation and each graph hop) and is checked again on delivery.
@@ -982,17 +1036,13 @@ class RuntimeContextRetrievalEngine {
       ...(callerScope?.refs ? { refs: callerScope.refs } : {}),
       async admits(candidates) {
         const admitted = callerScope ? await callerScope.admits(candidates) : null;
-        const keys = await Promise.all(candidates.map(async (c) => {
-          const key = `${c.objectType}:${c.objectId}`;
-          return (!admitted || admitted.has(key)) && await inProject(c.objectType, c.objectId) ? key : null;
-        }));
-        return new Set(keys.filter((key): key is string => key !== null));
+        return inProject(admitted ? candidates.filter(c => admitted.has(`${c.objectType}:${c.objectId}`)) : candidates);
       },
     } : callerScope;
     const result = await this.searchService.search({ ...input, candidateScope, skipAudit: true });
     if (!isolated) return result;
-    const eligible = await Promise.all(result.items.map(item => inProject(item.object_type, item.object_id)));
-    return { ...result, items: result.items.filter((_item, index) => eligible[index]), trace: undefined };
+    const eligible = await inProject(result.items.map(item => ({ objectType: item.object_type, objectId: item.object_id })));
+    return { ...result, items: result.items.filter(item => eligible.has(`${item.object_type}:${item.object_id}`)), trace: undefined };
   }
 
   async recordReads(input: {
@@ -1332,9 +1382,12 @@ export async function revalidateExecutionDestination(
   );
   const provider = result.rows[0];
   if (!provider) throw new Error("Execution model-provider grant is no longer active");
-  const destination = runtimeProviderEgressDestination(
+  // Held to the route the Run's sends take (`routedRuntimeProviderDestination`), as its lease will be minted.
+  const destination = await routedRuntimeProviderDestination(
+    db,
     runtimeKey,
     { ...provider, model: effectiveRunProviderModel(run, { ...provider, available_models: availableModels(provider.capabilities_json) }) },
+    { providerId, spaceId: control.space_id },
     control.space_id,
   );
   if (destination === "external_provider") {

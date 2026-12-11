@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { insertNoteCollection } from "./support/knowledgeFixtures.js";
+import { insertKnowledgeItem, insertNoteCollection } from "./support/knowledgeFixtures.js";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
@@ -71,6 +71,47 @@ function placementOrder(note: ListedNote, collectionId: string): number | undefi
 }
 
 describe("PgKnowledgeRepository note ordering (real Postgres)", () => {
+  it("lists active Wiki items by default and pages across statuses when explicitly requested", async () => {
+    if (!db.available || !app) return;
+    for (const status of ["active", "archived"]) {
+      await insertKnowledgeItem(db.pool, {
+        id: randomUUID(), spaceId: SPACE, ownerUserId: USER, status,
+        title: status, content: "Example", updatedAt: status === "active" ? "2026-01-02" : "2026-01-01",
+      });
+    }
+    for (const [query, titles, total] of [
+      ["", ["active"], 1],
+      ["?status=archived", ["archived"], 1],
+      ["?status=all", ["active", "archived"], 2],
+      ["?status=all&limit=1&offset=1", ["archived"], 2],
+    ] as const) {
+      const response = await app.inject({ method: "GET", url: "/api/v1/knowledge/items" + query });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().total).toBe(total);
+      expect(response.json().items.map((item: { title: string }) => item.title)).toEqual(titles);
+    }
+  });
+
+  it("searches note bodies and Knowledge item titles literally", async () => {
+    if (!db.available || !app) return;
+    const identity = { spaceId: SPACE, userId: USER };
+    const repository = new PgKnowledgeRepository(db.pool);
+    for (const text of ["rate_100%", "rateX100X"]) {
+      await repository.createNote(identity, { title: "Note", plain_text: text });
+      await insertKnowledgeItem(db.pool, {
+        id: randomUUID(), spaceId: SPACE, title: text, content: "Reference", ownerUserId: USER,
+      });
+    }
+    for (const q of ["rate_", "100%"]) {
+      const paging = { q, limit: 20, offset: 0, projectId: null, status: null };
+      const notes = await repository.listNotes(identity, { ...paging, collectionId: null, collectionIds: null });
+      const items = await repository.listItems(identity, { ...paging, knowledgeKind: null, visibility: null, projectFolderId: null });
+      expect(notes.total).toBe(1);
+      expect(items.total).toBe(1);
+      expect(items.items).toEqual([expect.objectContaining({ title: "rate_100%" })]);
+    }
+  });
+
   it("appends newly created notes to the end of their folder in creation order", async () => {
     if (!db.available || !app) return;
     const identity = { spaceId: SPACE, userId: USER };

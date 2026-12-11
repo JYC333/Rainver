@@ -1,6 +1,6 @@
 /** Typed bounds for automatic work; explicit retries remain revision checked. */
 export const WORKSPACE_INTEGRATION_LIMITS=Object.freeze({
- automaticRepairs:1,targetMoves:5,repairMaxSeconds:300,repairMaxCost:2,
+ automaticRepairs:1,targetMoves:5,repairMaxSeconds:300,backgroundMergeMaxSeconds:1200,repairMaxCost:2,
 });
 
 /** Only transport/lease failures may wait without consuming a Job attempt. */

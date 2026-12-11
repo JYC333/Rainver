@@ -493,10 +493,17 @@ describe("an unreadable refresh against a readable reading (real Postgres)", () 
   }
   const claudePool = async () => (await readSubscriptionQuotaPools(db.pool, "user-1", true)).find(pool => pool.connections.some(c => c.runtime_key === "claude_code"));
 
-  it("keeps the high reading, its account pool and its measurement clock through offline and timeout probes", async ctx => {
+  it("keeps the reading, account pool and measurement clock through transient failures including Claude renewal", async ctx => {
     if (!db.available) return ctx.skip();
     await seedReading();
-    for (const error of ["This host is offline.", "This host did not answer in time.", "Claude usage API returned HTTP 503."]) {
+    for (const error of [
+      "This host is offline.",
+      "This host did not answer in time.",
+      "Claude usage API returned HTTP 503.",
+      "Claude usage updates the next time Claude runs.",
+      "Claude usage will be available after Claude Code renews this login on the host.",
+      "Claude credentials could not be read. Retry in a moment.",
+    ]) {
       const row = await refreshHostUsage(db.pool, "host-1", "claude_code", "own", registry({ claude_code: unreadable(error) }));
       expect(row.quota).toMatchObject({ available: true, session_pct: 90, account, error });
       expect(row.checked_at).toBe(measured);
@@ -746,10 +753,13 @@ describe("a probe that outlives its answer or its authority (real Postgres)", ()
     it("returns the reading to a caller who still holds the host", async ctx => {
       if (!db.available) return ctx.skip();
       await withApp(async (app, commands) => {
-        vi.spyOn(sharedHostConnectionRegistry, "requestUsageProbe").mockResolvedValue(reading as never);
+        const probe = vi.spyOn(sharedHostConnectionRegistry, "requestUsageProbe").mockResolvedValue(reading as never);
         const { status } = await commands.run(app, { method: "POST", url }, "host-1");
         expect(status).toMatchObject({ status: "succeeded", kind: "runtime_usage_refresh" });
         expect((status.result as { quota: { account_display: { email: string } } }).quota.account_display.email).toBe("owner@vendor.invalid");
+        expect(probe.mock.lastCall?.[1].force).toBe(true);
+        await commands.run(app, { method: "POST", url, payload: { force: false } }, "host-1");
+        expect(probe.mock.lastCall?.[1].force).toBeUndefined();
       });
     });
 

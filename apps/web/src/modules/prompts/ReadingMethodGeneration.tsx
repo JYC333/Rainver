@@ -40,6 +40,7 @@ export function ReadingMethodGeneration({
     [description, setDescription] = useState(latest?.description ?? ''),
     [busy, setBusy] = useState(false),
     [error, setError] = useState('');
+  const [pollError, setPollError] = useState('');
   const owner = useRef<object | null>(null),
     pending = useRef(false),
     request = useRef(0);
@@ -64,6 +65,7 @@ export function ReadingMethodGeneration({
       setGeneration(null);
       setDescription('');
       setError('');
+      setPollError('');
       setBusy(false);
       pending.current = false;
     });
@@ -106,6 +108,7 @@ export function ReadingMethodGeneration({
       try {
         const view = await readingMethodsApi.generation(generation.id);
         if (!cancelled && live(token, e, id)) {
+          setPollError('');
           setBusy(true);
           await accept(view, token, e, id);
         }
@@ -118,7 +121,7 @@ export function ReadingMethodGeneration({
             setDescription('');
             current.current.withhold();
           }
-          setError(errMsg(error));
+          setPollError(errMsg(error));
         }
       } finally {
         inflight = false;
@@ -139,6 +142,7 @@ export function ReadingMethodGeneration({
     pending.current = true;
     setBusy(true);
     setError('');
+    setPollError('');
     try {
       await accept(await action(), token, e, id);
     } catch (error) {
@@ -192,7 +196,7 @@ export function ReadingMethodGeneration({
         {running && generation && <Button variant="outline" disabled={busy} onClick={() => void run(() => readingMethodsApi.cancelGeneration(generation.id))}>{t('readingMethod.cancel_generation')}</Button>}
         {generation && <Button variant="ghost" disabled={busy} onClick={() => void run(() => readingMethodsApi.generation(generation.id))}>{t('readingMethod.refresh_generation')}</Button>}
       </div>
-      {error && <p role="alert" className="break-words text-destructive">{error}</p>}
+      {(error || pollError) && <p role="alert" className="break-words text-destructive">{error || pollError}</p>}
     </Card>
     {generation && <Card className="space-y-3 p-4" aria-label={t('readingMethod.generated_candidate')}>
       <p role="status">{t('readingMethod.generation_status')}: {t(`readingMethod.generation_${generation.status}` as 'readingMethod.generation_queued', {

@@ -124,12 +124,14 @@ describe("PgMemoryProposalRepository against real Postgres", () => {
       actor_user_id: null,
       provenance_entries: [],
     });
-    const archive = await repo.archiveMemoryProposal(SPACE, USER, "memory-1", {
-      operation: "archive",
+    const archiveCommand = {
+      operation: "archive" as const,
       target_memory_id: "memory-1",
       actor_user_id: null,
       provenance_entries: [],
-    });
+    };
+    const archive = await repo.archiveMemoryProposal(SPACE, USER, "memory-1", archiveCommand);
+    expect(await repo.archiveMemoryProposal(SPACE, USER, "memory-1", archiveCommand)).toStrictEqual(archive);
 
     expect(update.proposal_type).toBe("memory_update");
     expect(archive.proposal_type).toBe("memory_archive");

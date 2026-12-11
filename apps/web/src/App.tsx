@@ -4,6 +4,7 @@ import { SpaceProvider } from './contexts/SpaceContext'
 import { AuthProvider } from './contexts/AuthContext'
 import { ThemeProvider } from './contexts/ThemeContext'
 import { UpdateNotAppliedNotice } from './core/UpdateNotAppliedNotice'
+import { ReleaseNotice, ReleaseProvider } from './core/ReleaseNotice'
 import ErrorBoundary from './core/ErrorBoundary'
 import { PageLoader } from './core/SuspensePage'
 import LoginPage from './pages/LoginPage'
@@ -46,13 +47,19 @@ function SpaceRoutes() {
   )
 }
 
+function PublicRoutes() {
+  return <><ReleaseNotice publicPage /><Outlet /></>
+}
+
 const routes = createRoutesFromElements(
   <Route element={<SpaceRoutes />}>
     {/* Public routes stay outside the Shell. */}
-    <Route path="/login" element={<LoginPage />} />
-    <Route path="/register" element={<RegistrationPage />} />
-    <Route path="/invitations/claim" element={<AcceptInvitationPage />} />
-    <Route path="/reset-password" element={<ResetPasswordPage />} />
+    <Route element={<PublicRoutes />}>
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/register" element={<RegistrationPage />} />
+      <Route path="/invitations/claim" element={<AcceptInvitationPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
+    </Route>
 
     {/* AuthenticatedApp matches the rest with its own descendant routes. */}
     <Route path="*" element={<RequireAuth><ErrorBoundary><AuthenticatedApp /></ErrorBoundary></RequireAuth>} />
@@ -66,8 +73,10 @@ export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
-        <RouterProvider router={router} future={{ v7_startTransition: true }} />
-        <UpdateNotAppliedNotice />
+        <ReleaseProvider>
+          <RouterProvider router={router} future={{ v7_startTransition: true }} />
+          <UpdateNotAppliedNotice />
+        </ReleaseProvider>
       </AuthProvider>
     </ThemeProvider>
   )

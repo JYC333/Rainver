@@ -1,5 +1,7 @@
 import {
 	pgTable,
+	pgSequence,
+	bigint,
 	index,
 	unique,
 	check,
@@ -20,6 +22,13 @@ import { spaceMemberships, spaces } from "./spaces.js";
  * `selected_users`. Resource existence is validated by the content-access
  * registry because PostgreSQL cannot express a foreign key to multiple tables.
  */
+/**
+ * One sequence for every grant revision (`content_access_grants.access_revision`): a value drawn on insert and,
+ * by the `content_access_grants_access_revision` trigger (migration 0041), on every update, so no two states of
+ * any grant row share one — a revocation and a re-grant keep the row's id but never its revision.
+ */
+export const contentAccessGrantRevisionSeq = pgSequence("content_access_grant_revision_seq");
+
 export const contentAccessGrants = pgTable("content_access_grants", {
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
@@ -32,6 +41,7 @@ export const contentAccessGrants = pgTable("content_access_grants", {
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
 	revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "string" }),
 	revokedByUserId: varchar("revoked_by_user_id", { length: 36 }),
+	accessRevision: bigint("access_revision", { mode: "number" }).default(sql`nextval('content_access_grant_revision_seq'::regclass)`).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_content_access_grants_grantee").using(
 		"btree",

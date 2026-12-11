@@ -32,11 +32,14 @@
  *   their own Run of their private conversation of that Project (`gmailApplicationFactsAudienceAdmitted`).
  * - **Narrowing in conversation.** `.list` (content-free; per-message outcomes only where the owner alone
  *   reads) and `.set_status` (pause or end) run in the owner's own turn in a conversation of the Project whose
- *   readers all read it, also after the conversation read mail: they widen nothing. Resuming or changing is a
- *   new card.
+ *   readers all read it, also after the conversation read mail: they widen nothing. Changing is a new card.
+ * - **The Project's shared automations** (ADR 0034 §8, `gmailProjectApplicationUpdates.ts`): `.list` also returns other
+ *   members' shared automations content-free (`project_automations`), and `.set_status` lets anyone who can edit the
+ *   Project pause a shared one or resume one paused by hand under its live consent. Ending one, resuming a private one
+ *   or one paused for a reason stays the owner's (a new card).
  *
  * Lock order as every Gmail writer and release: Project → person → Run → (the request's launch attempt) →
- * owner + Space mutex → connection → digest → consent. The fact command takes its Project `FOR UPDATE` before
+ * owner mutex → connection → digest → consent. The fact command takes its Project `FOR UPDATE` before
  * the operation core's actor pin (`plugins/operationRegistry.ts`), so the pin's person and Run (`FOR SHARE`,
  * never upgraded: taint is read `FOR SHARE`) follow it, as in the digest read's release, which holds the
  * Project `FOR SHARE` before the Run `FOR UPDATE`; a conversation tool that records a read takes the Run
@@ -60,16 +63,19 @@ import { runToolRequest } from "../../runs/runToolRequest.js";
 import { hidden } from "../../systemActions/operations/errors.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { effectiveRunTrigger } from "../../systemActions/effectiveRunTrigger.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
-import { applicationUpdateRunState, currentApplicationUpdateRuntime, GMAIL_APPLICATION_FLAG_ACTION } from "./gmailApplicationUpdateRuns.js";
+import { applicationBackfillReport, readApplicationBackfillSelection } from "./gmailApplicationBackfill.js";
+import { gmailDelegatedReadAvailable } from "./gmailDelegatedReadOperation.js";
+import { lockGmailOwner } from "./gmailConnections.js";
+import { applicationUpdateRunState, currentApplicationUpdateRuntime, runLaunchIsCurrent, GMAIL_APPLICATION_FLAG_ACTION, GMAIL_APPLICATION_MESSAGES_PER_RUN } from "./gmailApplicationUpdateRuns.js";
 import { applicationExecutionConfigurations, defaultApplicationExecution, type ApplicationExecutionList } from "./gmailApplicationExecution.js";
 import { gmailAgentReadConsentLive, GMAIL_CONSENT_ID } from "./gmailAgentReadGrants.js";
 import {
   APPLICATION_RUN_CURRENT_SQL, endGmailDigestIn, GMAIL_DIGEST_CONSENT_ID, GMAIL_DIGEST_READ_ACTION, gmailApplicationMailCounts, gmailDigestConversationAdmits, gmailDigestRunAdmits,
-  setGmailDigestStatusIn, type DigestRow,
+  gmailDigestConsentLive, gmailDigestStatus, setGmailDigestStatusIn, type DigestRow,
 } from "./gmailDigests.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
+import { listProjectApplicationAutomations, ProjectAutomationNotFound, ProjectAutomationRefusal, setProjectApplicationAutomationStatus } from "./gmailProjectApplicationUpdates.js";
 import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
 
 const PROPOSE = "source.gmail.application_updates.propose" as const;
@@ -77,7 +83,13 @@ const LIST = "source.gmail.application_updates.list" as const;
 const SET_STATUS = "source.gmail.application_updates.set_status" as const;
 type Identity = { spaceId: string; userId: string };
 
-const OWNER_TURN = "Automatic application updates are set up and managed only by the mailbox owner, in their own turn, in a conversation of this Project whose readers all work in it (their private conversation, a Room or the mainline). Ask them to continue there.";
+const OWNER_TURN = "Automatic application updates are set up, listed and managed only in a person's own turn, in a conversation of this Project whose readers all work in it (their private conversation, a Room or the mainline). Only the mailbox owner sets one up, changes or ends it; anyone who can edit the Project can pause or resume a shared one. Ask them to continue there.";
+async function memberMailGuidance(db: Queryable, spaceId: string, userId: string, sessionId: string | null) {
+  if (await gmailDelegatedReadAvailable(db, { spaceId, userId, sessionId })) {
+    return "For another person's shared mailbox, use source.gmail.delegated.read when offered in this turn. A Project editor can then record verified application facts under a Project-wide mailbox share. The owner's automatic backfill card is a separate workflow.";
+  }
+  return "No other mailbox currently shares read access with you in this Project. For member backfill, the mailbox owner can open Connectors → Gmail → Manage Project access, select this Project for that mailbox and save. Then request the backfill in a new turn in this Project.";
+}
 const result = (tool: string, modelResult: Record<string, unknown>) => ({ modelResult, summary: { tool_name: tool, ok: modelResult.ok === true, ...(modelResult.ok === true ? {} : { error: modelResult.error }) } });
 const refusal = (tool: string, code: string, message: string, extra: Record<string, unknown> = {}) => result(tool, { ok: false, error: code, message, ...extra });
 
@@ -97,12 +109,13 @@ export interface OwnerTurn { run: StoredRun; owner: string; projectId: string; c
  * Run (`FOR UPDATE` when the caller records a read in its taint, so that lock is never upgraded) → owner + Space
  * mutex. Returns the Run, owner, Project and the conversation's readers, or null.
  */
-export async function ownerTurn(tx: Queryable, runId: string, spaceId: string, runLock: "SHARE" | "UPDATE", shared: boolean): Promise<OwnerTurn | null> {
+export async function ownerTurn(tx: Queryable, runId: string, spaceId: string, runLock: "SHARE" | "UPDATE", shared: boolean, gmailMutex = true): Promise<OwnerTurn | null> {
   const owner = (await tx.query<{ instructed_by_user_id: string | null }>(`SELECT instructed_by_user_id FROM runs WHERE id=$1 AND space_id=$2`, [runId, spaceId])).rows[0]?.instructed_by_user_id ?? null;
   if (!owner) return null;
   try { await lockActivePerson(tx, spaceId, owner); } catch { return null; }
   const run = (await tx.query<StoredRun>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id=$1 AND space_id=$2 FOR ${runLock}`, [runId, spaceId])).rows[0];
-  await lockGmailOwnerSpace(tx, { spaceId, userId: owner });
+  // Without `gmailMutex` the caller takes the mutex of the mailbox owner it acts on itself (ADR 0034 §8), never two.
+  if (gmailMutex) await lockGmailOwner(tx, { spaceId, userId: owner });
   if (!run || run.instructed_by_user_id !== owner || !run.agent_id || !run.session_id) return null;
   const session = (await tx.query<{ project_id: string | null }>(
     `SELECT project_id FROM sessions WHERE id=$1 AND space_id=$2 AND status='active' AND project_id IS NOT NULL AND (room_id IS NOT NULL OR user_id=$3)`,
@@ -126,22 +139,25 @@ const EFFECT_LABEL: Record<GmailApplicationUpdateEffect, string> = {
 
 /** What the one card tells the owner before they decide (shown only to them). */
 export function applicationUpdatesCardSummary(payload: {
-  mailbox_email: string; effects: readonly GmailApplicationUpdateEffect[]; binding: Pick<GmailDigestRuntimeBinding, "agent_name" | "model_label"> | null; change?: boolean; audience?: GmailCardAudience | null; include_sent?: boolean; recover_failed_delivery?: true;
+  mailbox_email: string; effects: readonly GmailApplicationUpdateEffect[]; binding: Pick<GmailDigestRuntimeBinding, "agent_name" | "model_label"> | null; change?: boolean; audience?: GmailCardAudience | null; include_sent?: boolean; project_contacts?: boolean; recover_failed_delivery?: true; backfill_count?: number;
 }): string {
   const facts = payload.effects.map((effect) => EFFECT_LABEL[effect]).join(", ");
   // ADR 0036: what runs is chosen on the card, independent of the conversation it was asked in.
   const who = payload.binding ? `${payload.binding.agent_name} on ${payload.binding.model_label}` : "the Agent and model you choose on this card";
-  const head = `Mailbox ${payload.mailbox_email}: in the background, ${who} reads each new ${payload.include_sent ? "inbox or sent" : "inbox"} message from acceptance on (no search words; never spam, trash, ${payload.include_sent ? "" : "sent mail, "}drafts or chats; up to 20 per check) and records clear facts on the one matching application of this Project — ${facts}.`;
+  const head = `Mailbox ${payload.mailbox_email}: in the background, ${who} reads each new ${payload.include_sent ? "inbox or sent" : "inbox"} message from acceptance on (no search words; never spam, trash, ${payload.include_sent ? "" : "sent mail, "}drafts or chats; up to ${GMAIL_APPLICATION_MESSAGES_PER_RUN} per batch) and records clear facts on the one matching application of this Project — ${facts}.`;
   const where = payload.audience
     // ADR 0035 §1: the mail and the model's own report stay in the owner's private execution conversation.
-    ? ` Mail text, the Agent's report and unclear messages stay with you in a private conversation of this Project ("Gmail application updates"). Only the recorded changes on applications shared with the Project (application, change, dates) are posted here; applications only you can see are never mentioned. ${gmailCardAudienceText(payload.audience)}`
+    ? ` Mail text, the Agent's report and unclear messages stay with you in a private conversation of this Project ("Gmail application updates"). Only the recorded changes on applications shared with the Project (application, change, dates) are posted ${payload.backfill_count ? "in the shared conversation named on this card" : "here"}; applications only you can see are never mentioned. ${gmailCardAudienceText(payload.audience)}`
     : " Mail text, the Agent's report and unclear messages stay with you in your private conversation of this Project (\"Gmail application updates\"); nothing is posted anywhere else.";
   const choose = payload.binding ? "" : " No Agent and model is chosen yet: choose one that can run it before accepting.";
   // ADR 0037: launched as that conversation launches its turns; a runtime's explicit fallback report stops the round.
   const fallback = " It runs as your own conversation with that Agent runs. If its runtime reports that it answered with another model, that round stops, posts nothing and you get one notice; what was already handed out before the report cannot be taken back.";
   const recovery = payload.recover_failed_delivery
     ? ` If automatic delivery paused after repeated Run failures and the same mailbox consent is still active, accepting also checks mail since the last successful delivery or the start of that consent, whichever is later. The check looks back up to ${GMAIL_SYNC_LIMITS.recoveryMaxDays} days and up to ${GMAIL_SYNC_LIMITS.recoveryPageSize} recent messages. Previously processed messages keep their recorded outcome.` : "";
-  return `${head}${where} Accepting, declining or withdrawing, archiving, deleting and sending are never automatic. It runs only on the Agent and model you accept here; changing them is a new card.${fallback}${choose}${payload.change ? " This changes your existing automation for this mailbox and Project." : ""}${recovery}`;
+  const backfill = payload.backfill_count ? ` You also authorize a one-time private check of the ${payload.backfill_count} distinct ${payload.include_sent ? "incoming or sent" : "incoming"} messages selected in this turn, including older and archived mail. Messages already in the ledger keep their outcome. A unique match and an approved effect are required to record a fact.` : "";
+  const contacts = payload.project_contacts && payload.effects.includes("contact")
+    ? " On a shared application, current and future Project members can see new contacts’ names, roles and email addresses, plus the date and direction of correspondence. Email text and earlier private contact history stay private." : "";
+  return `${head}${backfill}${where}${contacts} Accepting, declining or withdrawing, archiving, deleting and sending are never automatic. It runs only on the Agent and model you accept here; changing them is a new card.${fallback}${choose}${payload.change ? " This changes your existing automation for this mailbox and Project." : ""}${recovery}`;
 }
 
 /** What `draftOnly` returns instead of inserting the card: the part one combined card (`gmail_setup`) carries. */
@@ -155,10 +171,10 @@ export async function proposeGmailApplicationUpdates(db: Queryable, config: Serv
     const { run, owner, projectId } = turn;
     const shared = !ownerOnlyConversation(turn);
     if (idempotencyKey && !options.draftOnly) {
-      const existing = (await tx.query<{ id: string; status: string }>(
-        `SELECT id,status FROM proposals WHERE space_id=$1 AND created_by_run_id=$2 AND proposal_type='gmail_digest_create' AND action_idempotency_key=$3`,
+      const existing = (await tx.query<{ id: string; status: string; backfill: boolean }>(
+        `SELECT id,status,payload_json ? 'backfill' AS backfill FROM proposals WHERE space_id=$1 AND created_by_run_id=$2 AND proposal_type='gmail_digest_create' AND action_idempotency_key=$3`,
         [spaceId, run.id, idempotencyKey])).rows[0];
-      if (existing) return accepted(existing.id, existing.status);
+      if (existing) return accepted(existing.id, existing.status, shared, undefined, existing.backfill);
     }
     // The automation writes through the Applications package bound to this Project, as the owner.
     const { operationPluginEnabled } = await import("../../plugins/operationEnablement.js");
@@ -166,37 +182,65 @@ export async function proposeGmailApplicationUpdates(db: Queryable, config: Serv
     const bound = await isPluginProjectBound(tx, "phd_application", spaceId, projectId);
     if (!bound || !await operationPluginEnabled(tx, "phd_application", spaceId, owner, config) || !await canWriteProject(tx, spaceId, projectId, owner))
       return refusal(PROPOSE, "gmail_digest_applications_unavailable", "PhD Application is not enabled and bound to this Project for the owner, or they cannot edit it. They turn it on in the Project's plugin settings first.");
-    const connections = (await tx.query<{ id: string; mailbox_email: string; generation: number }>(
-      `SELECT id,mailbox_email,generation FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2 AND status='active' AND agent_read_enabled ORDER BY connected_at FOR SHARE`,
+    const connections = (await tx.query<{ id: string; mailbox_email: string; generation: number; status: string; agent_read_enabled: boolean }>(
+      `SELECT id,mailbox_email,generation,status,agent_read_enabled FROM gmail_connections
+        WHERE space_id=$1 AND owner_user_id=$2 AND status IN ('active','reauth_required') ORDER BY connected_at FOR SHARE`,
       [spaceId, owner])).rows;
-    const chosen = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
-    if (!chosen.length) return refusal(PROPOSE, "gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Sources → Access and Gmail first.");
+    const matching = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
+    const chosen = matching.filter((row) => row.status === "active" && row.agent_read_enabled);
+    if (!chosen.length) {
+      if (matching.some((row) => row.status === "reauth_required")) return refusal(PROPOSE, "gmail_reauth_required",
+        "Google no longer accepts the mailbox connection. The mailbox owner reconnects it under Connectors → Gmail, then confirms a new Project card.");
+      return refusal(PROPOSE, "gmail_not_connected", "The person who started this turn has no matching Gmail connection that allows Agent reads. For their own mailbox, check Connectors → Gmail. " + await memberMailGuidance(tx, spaceId, owner, turn.run.session_id));
+    }
     // The reply reaches the whole conversation: the owner's addresses are listed only in a conversation only they read.
     if (chosen.length > 1) return refusal(PROPOSE, "gmail_digest_mailbox_ambiguous", shared ? "Ask the owner which mailbox, then pass mailbox_email." : "Ask which mailbox, then pass mailbox_email.", shared ? {} : { mailboxes: chosen.map((row) => row.mailbox_email) });
     const connection = chosen[0]!;
-    const effects = [...new Set(input.effects ?? GMAIL_APPLICATION_UPDATE_EFFECTS)].sort((a, b) => GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(a) - GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(b));
+
     // The automation this card changes, frozen with its version (the accepted card in force now): acceptance refuses the
     // card once another card changed it or the owner ended it, and a card for a new one once one exists (ADR 0036).
-    const existing = (await tx.query<{ id: string; proposal_id: string; agent_id: string; runtime_binding: GmailDigestRuntimeBinding | null }>(
-      `SELECT id,proposal_id,agent_id,runtime_binding FROM gmail_digests WHERE gmail_connection_id=$1 AND project_id=$2 AND kind='application' AND status<>'ended' ORDER BY created_at DESC LIMIT 1`,
+    const existing = (await tx.query<{ id: string; proposal_id: string; agent_id: string; effects: GmailApplicationUpdateEffect[]; session_id: string; notice_session_id: string | null; runtime_binding: GmailDigestRuntimeBinding | null }>(
+      `SELECT id,proposal_id,agent_id,effects,session_id,notice_session_id,runtime_binding FROM gmail_digests WHERE gmail_connection_id=$1 AND project_id=$2 AND kind='application' AND status<>'ended' ORDER BY created_at DESC LIMIT 1`,
       [connection.id, projectId])).rows[0] ?? null;
+    const effects = [...new Set(input.effects ?? (input.backfill_read_mail ? existing?.effects : undefined) ?? GMAIL_APPLICATION_UPDATE_EFFECTS)]
+      .sort((a, b) => GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(a) - GMAIL_APPLICATION_UPDATE_EFFECTS.indexOf(b));
+    const includeSent = !input.backfill_read_mail || !existing || !!existing.runtime_binding?.sent_from;
+    let backfill;
+    if (input.backfill_read_mail) {
+      const launchId = runToolRequest()?.launchId;
+      if (!launchId || !await runLaunchIsCurrent(tx, { spaceId, runId, launchId, lock: true }))
+        return refusal(PROPOSE, "gmail_backfill_launch_changed", "Repeat the search in this turn's current launch.");
+      const selection = await readApplicationBackfillSelection(tx, { spaceId, owner, projectId, connectionId: connection.id, runId }, { launchId }, includeSent);
+      if (!selection.items.length) return refusal(PROPOSE, "gmail_backfill_no_selection", "No eligible messages were prepared in this launch under the owner's current Project read grant. Use source.gmail.mail.read with prepare_application_backfill, then call this tool again.");
+      if (selection.items.length > 500 || selection.readIds.length > 500)
+        return refusal(PROPOSE, "gmail_backfill_selection_too_large", "One card accepts up to 500 distinct messages and 500 pages. Split the search across turns.");
+      backfill = { read_ids: selection.readIds, message_count: selection.items.length };
+    }
     const change = existing !== null;
     // ADR 0036: the Agent and model are the owner's choice on the card, among those that can run it in the background;
     // this conversation's own binding is only one candidate, so a binding that could never run it opens the card anyway.
-    const executionScope = { spaceId, ownerUserId: owner, projectId, draftingSessionId: run.session_id! };
+    const destination = backfill && existing ? existing.notice_session_id ?? existing.session_id : run.session_id!;
+    const sharedDestination = backfill && existing ? existing.notice_session_id !== null : shared;
+    const audienceScope = destination === run.session_id ? turn.conversation : await gmailDigestConversationAdmits(tx, {
+      spaceId, ownerUserId: owner, projectId, sessionId: destination, ownerOnly: !sharedDestination,
+    });
+    if (!audienceScope) return refusal(PROPOSE, "gmail_digest_audience_changed", "The existing automation's destination is no longer available to the mailbox owner.");
+    const executionScope = { spaceId, ownerUserId: owner, projectId, draftingSessionId: destination };
     const choices = await applicationExecutionConfigurations(tx, executionScope);
     const drafting = await currentApplicationUpdateRuntime(tx, { spaceId, sessionId: run.session_id!, agentId: run.agent_id! });
     const preset = await defaultApplicationExecution(tx, executionScope, choices,
       [existing ? { agentId: existing.agent_id, binding: existing.runtime_binding } : null, { agentId: run.agent_id!, binding: drafting }]);
-    const audience = shared ? await gmailCardAudience(tx, { spaceId, sessionId: run.session_id!, readers: turn.conversation.readers, isMainline: turn.conversation.isMainline }) : null;
+    const audience = sharedDestination ? await gmailCardAudience(tx, { spaceId, sessionId: destination, readers: audienceScope.readers, isMainline: audienceScope.isMainline }) : null;
     const binding = preset?.binding ?? null;
     const recoverFailedDelivery = change ? true as const : undefined;
-    const summary = applicationUpdatesCardSummary({ mailbox_email: connection.mailbox_email, effects, binding, change, audience, include_sent: true, recover_failed_delivery: recoverFailedDelivery });
+    const projectContacts = effects.includes("contact");
+    const summary = applicationUpdatesCardSummary({ project_contacts: projectContacts, mailbox_email: connection.mailbox_email, effects, binding, change, audience, include_sent: includeSent, recover_failed_delivery: recoverFailedDelivery, backfill_count: backfill?.message_count });
     const payload = {
       proposal_type: "gmail_digest_create", action_id: PROPOSE, kind: "application", connection_id: connection.id, connection_generation: connection.generation,
-      mailbox_email: connection.mailbox_email, project_id: projectId, session_id: run.session_id, agent_id: preset?.agentId ?? run.agent_id,
-      local_time: null, time_zone: null, shared_conversation: shared, effects, include_sent: true, runtime_binding: binding, ...(audience ? { audience } : {}),
+      mailbox_email: connection.mailbox_email, project_id: projectId, session_id: destination, agent_id: preset?.agentId ?? run.agent_id,
+      local_time: null, time_zone: null, shared_conversation: sharedDestination, effects, ...(projectContacts ? { project_contacts: true } : {}), ...(includeSent ? { include_sent: true } : {}), runtime_binding: binding, ...(audience ? { audience } : {}),
       replaces_digest_id: existing?.id ?? null, replaces_proposal_id: existing?.proposal_id ?? null,
+      ...(backfill ? { backfill } : {}),
       ...(recoverFailedDelivery ? { recover_failed_delivery: true } : {}),
     };
     if (options.draftOnly) {
@@ -205,14 +249,14 @@ export async function proposeGmailApplicationUpdates(db: Queryable, config: Serv
     }
     const proposal = await insertProposalRow(tx, {
       spaceId, proposalType: "gmail_digest_create",
-      title: `${change ? "Change automatic" : "Automatic"} application updates from Gmail · ${connection.mailbox_email}`,
+      title: `${backfill ? "Backfill selected Gmail messages for application updates" : change ? "Change automatic application updates from Gmail" : "Automatic application updates from Gmail"} · ${connection.mailbox_email}`,
       summary,
-      rationale: `Drafted from the mailbox owner's request. Accepting allows the Agent chosen on the card to read each new message of this mailbox in the background, on the model chosen there (it processes the mail), and to record only the listed facts on this Project's applications, each checked by Rainver first. ${shared ? "Mail text and the Agent's report reach only you; this conversation receives only the recorded changes on applications shared with the Project." : "Only you read the results, in your private conversation \"Gmail application updates\"."} Pause or end it here in conversation or under Sources → Access and Gmail.`,
+      rationale: `Drafted from the mailbox owner's request. Accepting allows the Agent chosen on the card to read each new message of this mailbox in the background, on the model chosen there (it processes the mail), and to record only the listed facts on this Project's applications, each checked by Rainver first. ${sharedDestination ? "Mail text and the Agent's report reach only you; the named shared destination receives only recorded changes on shared applications." : "Only you read the results, in your private conversation \"Gmail application updates\"."} Pause or end it here in conversation or under Connectors → Gmail.`,
       payload,
       createdByUserId: null, createdByAgentId: run.agent_id, createdByRunId: run.id, ownerUserId: owner,
       visibility: "private", riskLevel: "high", projectId: null, actionIdempotencyKey: idempotencyKey,
     });
-    return accepted(proposal.id, proposal.status, shared, executionNote(choices, binding));
+    return accepted(proposal.id, proposal.status, shared, executionNote(choices, binding), !!backfill);
   });
 }
 
@@ -231,40 +275,52 @@ function executionNote(listed: ApplicationExecutionList, binding: GmailDigestRun
   };
 }
 
-function accepted(proposalId: string, status: string, shared = false, execution?: ReturnType<typeof executionNote>) {
+function accepted(proposalId: string, status: string, shared = false, execution?: ReturnType<typeof executionNote>, backfill = false) {
   const choose = execution && !execution.preselected
     ? " No Agent and runtime in this Project can run it in their private conversation now; the card lists each configuration with the reason. The owner makes one available (for example by bringing its Host online), then chooses it on the card."
     : " The owner can choose another Agent and model on the card before accepting.";
   return result(PROPOSE, {
     ok: true, proposal_id: proposalId, status, ...(execution ? { execution } : {}),
-    next_step: (shared
+    next_step: backfill
+      ? `${status === "accepted" ? "This card was accepted. Verification runs privately." : status === "pending" ? "The owner must accept the private card to queue this selected mail." : "Check the card status before reporting a result."} In the owner’s private Project conversation, pass this proposal_id as backfill_proposal_id to the application-update list for each selected message’s status and posted fact count.`
+      : (shared
       ? "Nothing runs yet. Only the mailbox owner sees and decides the card. After acceptance, new inbox mail is checked in the background in their private conversation; only recorded changes on applications shared with the Project are posted here. Do not repeat mail content here."
       : "Nothing runs yet. The mailbox owner accepts or declines the card in this conversation. After acceptance, new inbox mail is checked in the background in their private conversation \"Gmail application updates\", which only they read.") + choose,
   });
 }
 
 /** The owner's automations of this Project, content-free, with their recent per-message outcome. */
-export async function listGmailApplicationUpdates(db: Queryable, runId: string, spaceId: string) {
+export async function listGmailApplicationUpdates(db: Queryable, runId: string, spaceId: string, backfillCardId?: string) {
   return withQueryableTransaction(db, async (tx) => {
     const turn = await ownerTurn(tx, runId, spaceId, "UPDATE", true);
     if (!turn) return refusal(LIST, "gmail_digest_owner_turn_required", OWNER_TURN);
     // Per-message outcomes are the owner's mail: only a conversation only they read receives them, and this
     // Run then holds them, as if it had read the mail. A shared conversation gets the content-free status only.
     const detailed = ownerOnlyConversation(turn);
-    if (detailed) await recordGmailDerivedRead(tx, { spaceId, runId: turn.run.id, ownerUserId: turn.owner, visibility: turn.run.visibility });
-    const rows = (await tx.query<DigestRow & { mailbox_email: string; consent_live: boolean }>(
-      `SELECT d.*,c.mailbox_email,EXISTS (SELECT 1 FROM plugin_data_grants g WHERE g.id=d.grant_id AND g.status='active') AS consent_live
-         FROM gmail_digests d JOIN gmail_connections c ON c.id=d.gmail_connection_id
+    let backfill;
+    if (backfillCardId) {
+      if (!detailed) return refusal(LIST, "gmail_backfill_private_results", "The mailbox owner can check this card in their private Project conversation.");
+      backfill = await applicationBackfillReport(tx, { spaceId, owner: turn.owner, projectId: turn.projectId }, backfillCardId);
+      if (!backfill) return refusal(LIST, "gmail_backfill_report_unavailable", "No accepted backfill report is available here under the current read authorization.");
+    }
+    const rows = (await tx.query<DigestRow & { mailbox_email: string; connection_status: string }>(
+      `SELECT d.*,c.mailbox_email,c.status AS connection_status
+         FROM gmail_digests d JOIN gmail_connections c ON c.id=d.gmail_connection_id AND c.space_id=d.space_id AND c.owner_user_id=d.owner_user_id
         WHERE d.space_id=$1 AND d.owner_user_id=$2 AND d.project_id=$3 AND d.kind='application' AND (d.status<>'ended' OR d.ended_at>now()-interval '30 days')
         ORDER BY d.created_at DESC LIMIT 10`, [spaceId, turn.owner, turn.projectId])).rows;
+    if (detailed && (rows.length > 0 || backfill)) {
+      await recordGmailDerivedRead(tx, { spaceId, runId, ownerUserId: turn.owner, visibility: turn.run.visibility });
+    }
     const automations: GmailApplicationUpdatesListOutput["automations"] = [];
     for (const row of rows) {
+      const consentLive = row.grant_id !== null && await gmailDigestConsentLive(tx, { spaceId, ownerUserId: turn.owner, grantId: row.grant_id });
+      const status = gmailDigestStatus(row, consentLive, row.connection_status);
       const base = {
         // A mailbox address is named only to a conversation only its owner reads.
-        digest_id: row.id, status: row.status === "ended" || !row.consent_live ? "ended" as const : row.status, ...(detailed ? { mailbox_email: row.mailbox_email } : {}), effects: row.effects ?? [],
+        digest_id: row.id, ...status, ...(detailed ? { mailbox_email: row.mailbox_email } : {}), effects: row.effects ?? [],
         agent_name: row.runtime_binding?.agent_name ?? "", model_label: row.runtime_binding?.model_label ?? "",
         covered_until: new Date(row.covered_until).toISOString(), last_delivered_at: row.last_delivered_at ? new Date(row.last_delivered_at).toISOString() : null,
-        last_error_code: row.last_error_code, failure_count: row.failure_count, results_to: row.notice_session_id ? "shared" as const : "private" as const,
+        failure_count: row.failure_count, results_to: row.notice_session_id ? "shared" as const : "private" as const,
       };
       if (!detailed) { automations.push(base); continue; }
       const recent = (await tx.query<{ google_message_id: string; received_at: Date; status: "pending" | "done" | "review" | "failed"; reason: string | null; candidate_application_ids: string[] }>(
@@ -278,27 +334,65 @@ export async function listGmailApplicationUpdates(db: Queryable, runId: string, 
         })),
       });
     }
-    return result(LIST, { ok: true, automations, next_step: detailed
-      ? "For what was recorded on each application, call plugin.phd_application.mail_fact.list for this Project. To change or resume an automation, draft a new card with source.gmail.application_updates.propose."
-      : "This conversation is read by others, so per-message outcomes are not listed here; the owner sees them in their private conversation of this Project. To change or resume an automation, draft a new card with source.gmail.application_updates.propose." });
+    // Other members' shared automations of this Project, content-free, as every reader of the Project sees them (ADR 0034 §8).
+    const projectAutomations = await listProjectApplicationAutomations(tx, { spaceId, userId: turn.owner, projectId: turn.projectId, excludeOwnerUserId: turn.owner }) ?? [];
+    const shared = projectAutomations.length
+      ? "This Project has shared Gmail application-update automations."
+      : "";
+    const own = automations.length
+      ? " Use automations for rules you own. For gmail_reauth_required, reconnect under Connectors → Gmail before confirming a new Project card. A shared rule paused by hand resumes with source.gmail.application_updates.set_status status active. To change a rule or resume a private rule or one paused for a reason, draft a card with source.gmail.application_updates.propose."
+      : "";
+    let nextStep = (shared + own).trim() || "No Gmail application-update automations are visible to you in this Project.";
+    if (projectAutomations.length || !automations.length) nextStep += " " + await memberMailGuidance(tx, spaceId, turn.owner, turn.run.session_id);
+    const details = detailed
+      ? " A done item was examined. shared_facts_posted counts only notices actually posted to the shared destination. For facts recorded on the applications, call plugin.phd_application.mail_fact.list in this private Project conversation."
+      : " The owner can see per-message outcomes in their private Project conversation.";
+    const timing = automations.length || projectAutomations.length
+      ? " For application updates, covered_until is the START of mail coverage. Report last_delivered_at for the last successful processing round. An active rule with a retry_at retries automatically; report its last_error_code and retry time."
+      : "";
+    return result(LIST, { ok: true, automations, ...(backfill ? { backfill } : {}), ...(projectAutomations.length ? { project_automations: projectAutomations } : {}), next_step: nextStep + timing + (automations.length || backfill ? details : "") });
   });
 }
 
-/** Pause or end one automation (narrowing only). The owner's own digest commands do the work under the same locks. */
-export async function setGmailApplicationUpdatesStatus(db: Queryable, runId: string, spaceId: string, input: { digest_id: string; status: "paused" | "ended" }) {
+/**
+ * Pause, resume or end one automation of this Project. The owner pauses or ends their own (ending revokes its consent);
+ * anyone who can edit the Project pauses a shared one or resumes one paused by hand under its live consent
+ * (`setProjectApplicationAutomationStatus`, ADR 0034 §8). Ending another's, or resuming a private one, is refused: the
+ * owner's new card. The owner's digest commands do the work under the owner's locks.
+ */
+export async function setGmailApplicationUpdatesStatus(db: Queryable, runId: string, spaceId: string, input: { digest_id: string; status: "paused" | "ended" | "active" }, config: ServerConfig) {
   return withQueryableTransaction(db, async (tx) => {
-    // Pausing or ending narrows and tells nothing about the mail: also from a shared conversation of the Project.
-    const turn = await ownerTurn(tx, runId, spaceId, "SHARE", true);
+    // Pausing, ending or resuming tells nothing about the mail: also from a shared conversation of the Project. The mutex
+    // taken is the mailbox owner's, by the digest command below.
+    const turn = await ownerTurn(tx, runId, spaceId, "SHARE", true, false);
     if (!turn) return refusal(SET_STATUS, "gmail_digest_owner_turn_required", OWNER_TURN);
-    const row = (await tx.query<{ id: string }>(`SELECT id FROM gmail_digests WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 AND project_id=$4 AND kind='application'`,
-      [input.digest_id, spaceId, turn.owner, turn.projectId])).rows[0];
-    if (!row) return refusal(SET_STATUS, "gmail_digest_not_found", "No such automation of the owner in this Project. Call source.gmail.application_updates.list and copy its digest_id.");
-    const identity: Identity = { spaceId, userId: turn.owner };
+    const row = (await tx.query<{ id: string; owner_user_id: string; shared: boolean }>(
+      `SELECT id,owner_user_id,notice_session_id IS NOT NULL AS shared FROM gmail_digests WHERE id=$1 AND space_id=$2 AND project_id=$3 AND kind='application'
+         AND (owner_user_id=$4 OR notice_session_id IS NOT NULL)`,
+      [input.digest_id, spaceId, turn.projectId, turn.owner])).rows[0];
+    const notFound = refusal(SET_STATUS, "gmail_digest_not_found", "No such automation in this Project. Call source.gmail.application_updates.list and copy its digest_id.");
+    if (!row) return notFound;
+    const own = row.owner_user_id === turn.owner;
+    if (input.status === "ended" && !own)
+      return refusal(SET_STATUS, "gmail_digest_owner_only", "Only the mailbox owner can end this automation, which also ends its Gmail permission. Pause it instead, or ask them.");
+    if (input.status === "active" && !row.shared)
+      return refusal(SET_STATUS, "gmail_digest_owner_card_required", "A private automation resumes only on a new card. Draft one with source.gmail.application_updates.propose.");
+    if (input.status === "ended" || (own && input.status === "paused")) {
+      const identity: Identity = { spaceId, userId: turn.owner };
+      try {
+        const done = input.status === "ended" ? await endGmailDigestIn(tx, identity, row.id) : await setGmailDigestStatusIn(tx, identity, row.id, "paused");
+        return result(SET_STATUS, { ok: true, digest_id: done.digest_id, status: done.status });
+      } catch {
+        return refusal(SET_STATUS, "gmail_digest_ended", "This automation has already ended. A new card from source.gmail.application_updates.propose starts it again.");
+      }
+    }
     try {
-      const done = input.status === "ended" ? await endGmailDigestIn(tx, identity, row.id) : await setGmailDigestStatusIn(tx, identity, row.id, "paused");
+      const done = await setProjectApplicationAutomationStatus(tx, config, { spaceId, userId: turn.owner }, { projectId: turn.projectId, digestId: row.id, status: input.status }, { lockAuthority: false });
       return result(SET_STATUS, { ok: true, digest_id: done.digest_id, status: done.status });
-    } catch {
-      return refusal(SET_STATUS, "gmail_digest_ended", "This automation has already ended. A new card from source.gmail.application_updates.propose starts it again.");
+    } catch (error) {
+      if (error instanceof ProjectAutomationNotFound) return notFound;
+      if (error instanceof ProjectAutomationRefusal) return refusal(SET_STATUS, error.code, error.detail);
+      throw error;
     }
   });
 }
@@ -306,7 +400,7 @@ export async function setGmailApplicationUpdatesStatus(db: Queryable, runId: str
 /**
  * The automation Run's running delivery under the rule version in force, with its automation, or null —
  * locked in the order of every Gmail writer (`gmailConnections.ts`): (person and Run, held by the caller) →
- * the request's launch attempt `FOR SHARE` → owner + Space mutex → connection `FOR SHARE` → digest
+ * the request's launch attempt `FOR SHARE` → owner mutex → connection `FOR SHARE` → digest
  * `FOR SHARE`. Before any lock past the Run, the Run must run on the automation's frozen configuration, for
  * `launchId` — the launch the request came from — while it is still the current one, and its runtime must not have
  * reported a fallback (`applicationUpdateRunState`, its attempt held until commit so a relaunch waits). Disconnect,
@@ -331,7 +425,7 @@ async function lockedAutomationDelivery(db: Queryable, input: {
   // A report this process receives from here on — while a statement below or the step's own write waits — stops the
   // step at its commit boundary instead (ADR 0037 §11).
   stopAtCommitOnModelFallback(db, { spaceId: input.spaceId, runId: input.runId }, input.fallbackAtCommit);
-  await lockGmailOwnerSpace(db, { spaceId: input.spaceId, userId: input.ownerUserId });
+  await lockGmailOwner(db, { spaceId: input.spaceId, userId: input.ownerUserId });
   await db.query(`SELECT id FROM gmail_connections WHERE id=$1 FOR SHARE`, [seen.gmail_connection_id]);
   // Read again under the locks: a writer that committed while this waited is seen. The same card (its id is
   // the rule version) keeps the same frozen binding, so the runtime check above still applies.
@@ -460,6 +554,9 @@ export async function gmailApplicationFactsAudienceAdmitted(db: Queryable, actor
   return !!await gmailDigestConversationAdmits(db, { spaceId: actor.space_id, ownerUserId: owner, projectId, sessionId: run.session_id, runId: actor.run_id, ownerOnly: true });
 }
 
+/** Resolved in the Applications package's schema by withPluginDb. */
+const APPLICATION_MAIL_FACTS_TABLE = "application_mail_facts";
+
 /** Inside an automation Run: keep one read message for the owner's review. Ids and a fixed reason only. */
 export async function flagGmailApplicationMessage(db: Queryable, run: RunRecord, input: GmailApplicationUpdatesFlagInput) {
   const tool = GMAIL_APPLICATION_FLAG_ACTION;
@@ -476,6 +573,22 @@ export async function flagGmailApplicationMessage(db: Queryable, run: RunRecord,
     if (!digest || !admitted?.ok || admitted.grantId !== digest.grant_id) return stopped;
     if (!await releasedMessage(tx, { spaceId: run.space_id, runId: run.id, launchId, messageId: input.message_id, frozen: digest.message_ids }))
       return refusal(tool, "gmail_digest_message_unknown", "Flag only a message id that source.gmail.digest.read returned to you since this Run last started.");
+    if (input.reason === "conflict") {
+      const { operationTransaction } = await import("../../../db/operationTransaction.js");
+      const { withPluginDb } = await import("../../plugins/operationDb.js");
+      const transaction = operationTransaction(tx);
+      try {
+        const actor = { space_id: run.space_id, on_behalf_of_user_id: owner } as OperationActor;
+        const decided = await withPluginDb(transaction.db, "phd_application", actor, pluginDb => pluginDb.query(
+          `SELECT 1 FROM ${APPLICATION_MAIL_FACTS_TABLE} WHERE space_id=current_setting('rainver.space_id')
+            AND user_id=current_setting('rainver.user_id') AND project_id=$1 AND source_message_id=$2 AND outcome='conflict' LIMIT 1`,
+          [digest.project_id, input.message_id]));
+        if (!decided.rows.length) return refusal(tool, "gmail_application_conflict_unverified",
+          "There is no recorded write conflict for this message. For a clear fact on one matching application, call mail_fact.apply now with its current revision, even if an earlier report mentioned this message. For unclear evidence or an ambiguous application, use the corresponding review reason.");
+      } finally {
+        transaction.close();
+      }
+    }
     const updated = await tx.query(`UPDATE gmail_digest_mail_items SET status='review',reason=$3,candidate_application_ids=$4::jsonb,updated_at=clock_timestamp()
         WHERE digest_id=$1 AND google_message_id=$2 AND status IN ('pending','review')`,
       [digest.id, input.message_id, input.reason, JSON.stringify([...new Set(input.candidate_application_ids ?? [])].slice(0, 5))]);
@@ -491,8 +604,8 @@ export function registerGmailApplicationUpdateTools(executors: Map<SystemActionI
   const db = () => getDbPool(config.databaseUrl!);
   executors.set(PROPOSE as SystemActionId, async (input, context) =>
     proposeGmailApplicationUpdates(db(), config, run.id, run.space_id, input as GmailApplicationUpdatesProposeInput, context.idempotency_key ?? null));
-  executors.set(LIST as SystemActionId, async () => listGmailApplicationUpdates(db(), run.id, run.space_id));
-  executors.set(SET_STATUS as SystemActionId, async (input) => setGmailApplicationUpdatesStatus(db(), run.id, run.space_id, input as { digest_id: string; status: "paused" | "ended" }));
+  executors.set(LIST as SystemActionId, async (input) => listGmailApplicationUpdates(db(), run.id, run.space_id, (input as { backfill_proposal_id?: string }).backfill_proposal_id));
+  executors.set(SET_STATUS as SystemActionId, async (input) => setGmailApplicationUpdatesStatus(db(), run.id, run.space_id, input as { digest_id: string; status: "paused" | "ended" | "active" }, config));
   executors.set(GMAIL_APPLICATION_FLAG_ACTION as SystemActionId, async (input) => flagGmailApplicationMessage(db(), run, input as GmailApplicationUpdatesFlagInput));
 }
 

@@ -33,3 +33,23 @@ export const InstanceInvitationResponseSchema = z.object({
   expires_at: z.string().datetime(),
 }).strict();
 export type InstanceInvitationResponse = z.infer<typeof InstanceInvitationResponseSchema>;
+
+export const KeyboardShortcutBindingSchema = z.object({
+  code: z.string().min(1).max(64).regex(/^[^\x00-\x1f\x7f]+$/)
+    .refine(code => !["Unidentified", "Tab", "Escape"].includes(code)),
+  alt: z.boolean(),
+  ctrl: z.boolean(),
+  meta: z.boolean(),
+  shift: z.boolean(),
+}).strict();
+
+export const KeyboardShortcutPreferenceSchema = z.object({
+  binding: z.union([KeyboardShortcutBindingSchema, z.literal("default"), z.null()]),
+}).strict();
+
+export const KeyboardShortcutUpdateSchema = KeyboardShortcutPreferenceSchema.extend({
+  import_if_missing: z.literal(true).optional(),
+});
+
+export type KeyboardShortcutBinding = z.infer<typeof KeyboardShortcutBindingSchema>;
+export type KeyboardShortcutPreference = z.infer<typeof KeyboardShortcutPreferenceSchema>;

@@ -13,6 +13,44 @@ describe("HostConnectionRegistry folder reads", () => {
     vi.useRealTimers();
   });
 
+  it.each(["disconnect", "replacement"])("ends only the affected Host's login and account sessions on %s", (cause) => {
+    const registry = new HostConnectionRegistry();
+    const first = sink([]);
+    const second = sink([]);
+    registry.registerConnection("host-1", first);
+    registry.registerConnection("host-2", second);
+    const login = { runtime_key: "codex_cli", installation: "own", login: null } as const;
+    const firstEvent = vi.fn();
+    const secondEvent = vi.fn();
+    const sessionId = registry.openLoginSession("host-1", login, firstEvent)!;
+    registry.openLoginSession("host-2", login, secondEvent);
+    const account = { tool_id: "lark_cli", account_key: "account-1", flow: "login" } as const;
+    const firstAccountEvent = vi.fn();
+    const secondAccountEvent = vi.fn();
+    const accountId = registry.openOrdinaryAccountSession("host-1", account, firstAccountEvent)!;
+    registry.openOrdinaryAccountSession("host-2", account, secondAccountEvent);
+
+    if (cause === "replacement") {
+      registry.registerConnection("host-1", sink([]));
+      expect(registry.unregisterConnection("host-1", first)).toBe(false);
+    } else {
+      expect(registry.unregisterConnection("host-1", first)).toBe(true);
+      registry.registerConnection("host-1", sink([]));
+    }
+    expect(firstEvent).toHaveBeenCalledExactlyOnceWith({ type: "exit", exit_code: -1, logged_in: null });
+    expect(secondEvent).not.toHaveBeenCalled();
+    expect(firstAccountEvent).toHaveBeenCalledExactlyOnceWith({
+      kind: "exit", outcome: "failed", error: "host_disconnected", status: null,
+    });
+    expect(secondAccountEvent).not.toHaveBeenCalled();
+    registry.receiveOrdinaryAccountSessionEvent("host-1", accountId, {
+      kind: "exit", outcome: "failed", error: "host_disconnected", status: null,
+    });
+    expect(firstAccountEvent).toHaveBeenCalledTimes(1);
+
+    expect(registry.sendLoginInput("host-1", sessionId, "")).toBe(false);
+  });
+
   it("reports active CLI operations, rejects duplicates, and clears completion and disconnect", async () => {
     const registry = new HostConnectionRegistry();
     const frames: Record<string, unknown>[] = [];

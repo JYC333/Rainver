@@ -1,3 +1,4 @@
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { Extension } from '@tiptap/core'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 
@@ -24,6 +25,8 @@ const BLOCK_ID_TYPES = [
   'bulletList',
   'orderedList',
   'horizontalRule',
+  'noteBlockReference',
+  'noteQuery',
 ]
 
 /**
@@ -83,6 +86,24 @@ export function stripEmptyBlockIds<T>(doc: T): T {
     next[key] = attrs
   }
   return next as T
+}
+
+// ProseMirror keeps untouched blocks by identity. Snapshot their normalized JSON
+// once so a keystroke in one paragraph does not serialize every other block.
+export function createNoteSnapshotReader() {
+  const blocks = new WeakMap<ProseMirrorNode, Record<string, unknown>>()
+  return (doc: ProseMirrorNode) => {
+    const content: Record<string, unknown>[] = []
+    doc.forEach(block => {
+      let json = blocks.get(block)
+      if (!json) {
+        json = stripEmptyBlockIds(block.toJSON()) as Record<string, unknown>
+        blocks.set(block, json)
+      }
+      content.push(json)
+    })
+    return { ...stripEmptyBlockIds(doc.copy().toJSON()), ...(content.length ? { content } : {}) }
+  }
 }
 
 export const BlockIds = Extension.create({

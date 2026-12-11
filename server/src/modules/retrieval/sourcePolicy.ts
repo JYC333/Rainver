@@ -1,3 +1,6 @@
+import { contentAccessLevelSql, contentReadSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
+import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { sourceDerivedArtifactReadableClause, sourceItemDocumentReadableClause } from "../sources/sourceItemAccess.js";
 import type { Queryable } from "../routeUtils/common.js";
 import type { RetrievalSourceEgressPolicy } from "./egress/egressPolicy.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
@@ -80,8 +83,15 @@ export const SOURCE_LINEAGE_PROVENANCE_TYPES = ["source_item", "source_snapshot"
  * its Source item or snapshot, which `source.item.update` may rebind or clear; a
  * pinned connection keeps answering for the entry either way (the union applies).
  */
+export const SOURCE_LINEAGE_READER_ARTIFACT_KEY = "reader_artifact_id";
+
 export const SOURCE_LINEAGE_PINNED_CONNECTIONS_KEY = "source_connection_ids";
 
+/**
+ * The connections of each target's provenance lineage. A deleted Source item
+ * or evidence row still answers for what was copied from it, so deleting it
+ * never lifts its connection's policy from the derived text.
+ */
 export async function loadSourceConnectionIdsForTargets(
   db: Queryable,
   spaceId: string,
@@ -100,7 +110,6 @@ export async function loadSourceConnectionIdsForTargets(
          ON pl.source_type = 'source_item'
         AND ii.space_id = pl.space_id
         AND ii.id = pl.source_id
-        AND ii.deleted_at IS NULL
        LEFT JOIN source_snapshots ss
          ON pl.source_type = 'source_snapshot'
         AND ss.space_id = pl.space_id
@@ -109,11 +118,9 @@ export async function loadSourceConnectionIdsForTargets(
          ON pl.source_type = 'extracted_evidence'
         AND ev.space_id = pl.space_id
         AND ev.id = pl.source_id
-        AND ev.deleted_at IS NULL
        LEFT JOIN source_items ii_ev
          ON ii_ev.space_id = ev.space_id
         AND ii_ev.id = COALESCE(ev.source_item_id, ev.origin_source_item_id)
-        AND ii_ev.deleted_at IS NULL
        LEFT JOIN source_snapshots ss_ev
          ON ss_ev.space_id = ev.space_id
         AND ss_ev.id = ev.source_snapshot_id
@@ -167,6 +174,14 @@ export async function lockSourceLineageEntries(
     [spaceId, snapshotIds],
   )).rows.map((row) => row.source_item_id) : [];
   const itemIds = uniqueStrings([...of("source_item"), ...evidence.map((row) => row.item_id), ...snapshotItems]).sort();
+  await lockSourceLineageRows(db, spaceId, { items: itemIds, snapshots: snapshotIds, evidence: evidenceIds });
+}
+
+/** Lock the ownership rows a caller discovered, in the Source writer's order. */
+export async function lockSourceLineageRows(db: Queryable, spaceId: string, rows: {
+  items: readonly string[]; snapshots: readonly string[]; evidence: readonly string[];
+}): Promise<void> {
+  const { items: itemIds, snapshots: snapshotIds, evidence: evidenceIds } = rows;
   if (itemIds.length) await db.query("SELECT id FROM source_items WHERE space_id = $1 AND id = ANY($2::varchar[]) ORDER BY id FOR SHARE", [spaceId, itemIds]);
   if (snapshotIds.length) await db.query("SELECT id FROM source_snapshots WHERE space_id = $1 AND id = ANY($2::varchar[]) ORDER BY id FOR SHARE", [spaceId, snapshotIds]);
   if (evidenceIds.length) await db.query("SELECT id FROM extracted_evidence WHERE space_id = $1 AND id = ANY($2::varchar[]) ORDER BY id FOR SHARE", [spaceId, evidenceIds]);
@@ -194,9 +209,44 @@ export async function sourceLineageReadable(
 /**
  * {@link sourceLineageReadable} per target: the ids of `targetIds` whose whole Source
  * lineage the viewer reads. A list of bodies (a Project notebook, a prompt's Notes)
- * withholds each other target's body by this one rule.
+ * withholds each other target's body by this one rule. A Note is judged by its
+ * canonical lineage (`objectSourceLineage`: through every Note, Artifact, Memory
+ * entry or Source record it was derived from, not only its direct provenance), every
+ * Note on that chain keeping its own captured-text gate
+ * ({@link noteCaptureReadableTargets}); an unverifiable lineage is not read.
  */
 export async function sourceLineageReadableTargets(
+  db: Queryable,
+  spaceId: string,
+  targetType: string,
+  targetIds: readonly string[],
+  context: SourceReadContext,
+): Promise<Set<string>> {
+  if (targetType !== "note") return noteCaptureReadableTargets(db, spaceId, targetType, targetIds, context);
+  const ids = uniqueStrings(targetIds);
+  if (!ids.length) return new Set();
+  // Loaded lazily: the lineage module builds on this one.
+  const { objectSourceLineage } = await import("./objectSourceConnections.js");
+  const lineage = await objectSourceLineage(db, spaceId, ids.map(id => ({ resource_type: "space_object", id })));
+  const found = ids.flatMap(id => {
+    const value = lineage.get(`space_object:${id}`);
+    return value ? [{ id, ...value }] : [];
+  });
+  const connections = await readableSourceConnectionIds(db, spaceId, found.flatMap(value => value.connections), context);
+  const chain = uniqueStrings(found.flatMap(value => [value.id, ...value.notes]));
+  const notes = await noteCaptureReadableTargets(db, spaceId, "note", chain, context);
+  return new Set(found.filter(value => value.connections.every(id => connections.has(id))
+    && notes.has(value.id) && value.notes.every(id => notes.has(id))).map(value => value.id));
+}
+
+/**
+ * The direct half of {@link sourceLineageReadableTargets}: each target's direct
+ * provenance connections and, for a Note, its captured Reader document still
+ * readable. For a caller that has already walked the whole canonical lineage
+ * (`readableObjectLineage`, `lineageRelease`, retrieval revalidation) and only
+ * needs each Note on it to keep its own gate.
+ */
+export async function noteCaptureReadableTargets(
   db: Queryable,
   spaceId: string,
   targetType: string,
@@ -206,9 +256,30 @@ export async function sourceLineageReadableTargets(
   const ids = uniqueStrings(targetIds);
   const lineage = await loadSourceConnectionIdsForTargets(db, spaceId, targetType, ids);
   const sourceIds = uniqueStrings([...lineage.values()].flat());
-  if (!sourceIds.length) return new Set(ids);
   const readable = await readableSourceConnectionIds(db, spaceId, sourceIds, context);
-  return new Set(ids.filter((id) => (lineage.get(id) ?? []).every((sourceId) => readable.has(sourceId))));
+  const candidates = ids.filter(id => (lineage.get(id) ?? []).every(sourceId => readable.has(sourceId)));
+  if (targetType !== "note" || !candidates.length) return new Set(candidates);
+  // Captured text retains the live item and original Reader artifact gates as
+  // well as pinned connection policy. Missing dependencies withhold the note.
+  const full = (type: "source_item" | "artifact", alias: string) =>
+    contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr: "$3" });
+  const denied = await db.query<{ target_id: string }>(
+    `SELECT DISTINCT pl.target_id FROM provenance_links pl
+      WHERE pl.space_id=$1 AND pl.target_type='note' AND pl.target_id=ANY($2::varchar[])
+        AND pl.source_type='source_item' AND pl.evidence_json ? '${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'
+        AND NOT EXISTS (
+          SELECT 1 FROM source_items i
+          JOIN artifacts a ON a.space_id=i.space_id AND a.id=pl.evidence_json->>'${SOURCE_LINEAGE_READER_ARTIFACT_KEY}'
+          WHERE i.space_id=pl.space_id AND i.id=pl.source_id AND i.deleted_at IS NULL
+            AND ${sourceItemDocumentReadableClause("i", "$3")} AND ${full("source_item", "i")}='full'
+            AND ${contentReadSql("artifact", "a", "$3")} AND ${full("artifact", "a")}='full'
+            AND ${roomRunReadAccessSql("a.run_id", "a.space_id", "$3")}
+            AND ${sourceDerivedArtifactReadableClause("a", "$3", true)}
+        )`,
+    [spaceId, candidates, context.viewerUserId],
+  );
+  const blocked = new Set(denied.rows.map(row => row.target_id));
+  return new Set(candidates.filter(id => !blocked.has(id)));
 }
 
 /**

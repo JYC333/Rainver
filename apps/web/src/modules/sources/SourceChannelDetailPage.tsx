@@ -1,7 +1,9 @@
+import { scanSourceMonitor } from './scanSourceMonitor'
+import { isSourceConnectionUnavailable, monitorFrequencyLabel, monitorLastScanLabel, sourceStatus, sourceStatusLabel } from './sourcePageModel'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import {SourceDispatchNotice} from './SourceDispatchNotice'
 import {readingGoalPath} from './sourceGoalNavigation'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, BookOpen, Globe2, Pause, Play, Plus, RefreshCw, Rss, Settings2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -25,21 +27,6 @@ function sourceIcon(channel: Pick<SourceChannel, 'channel_type'>) {
   }
 }
 
-function monitorDescription(channel: SourceChannel): string {
-  return sourceQueryText(channel)
-}
-
-function formatTimestamp(value: string | null): string {
-  return value ? new Date(value).toLocaleString() : 'Not yet scanned'
-}
-
-function statusLabel(status: SourceChannel['status'] | 'mixed') {
-  if (status === 'active') return 'Running'
-  if (status === 'paused') return 'Paused'
-  if (status === 'mixed') return 'Mixed'
-  return 'Archived'
-}
-
 /** A source detail page manages one origin and all of its independent monitors. */
 export default function SourceChannelDetailPage() {
   const { sourceId } = useParams<{ sourceId: string }>()
@@ -61,6 +48,7 @@ function ScopedSourceChannelDetail() {
   const { t } = useAppTranslation()
 
   const mounted = useRef(false)
+  const scanReads = useRef<AbortController | null>(null)
   const loadVersion = useRef(0)
   const load = useCallback(async () => {
     if (!mounted.current || !sourceId) return
@@ -70,7 +58,7 @@ function ScopedSourceChannelDetail() {
     setLoading(true)
     setLoadError(null)
     try {
-      const channelRows=await sourcesApi.channels()
+      const channelRows=await sourcesApi.channels({ source_connection_id: sourceId })
       if (!isCurrent()) return
       const direct = channelRows.filter(channel => channel.source_connection_id === sourceId)
       setChannels(direct)
@@ -85,32 +73,26 @@ function ScopedSourceChannelDetail() {
 
   useEffect(() => {
     mounted.current = true
+    const controller = new AbortController()
+    scanReads.current = controller
     void load()
     return () => {
       mounted.current = false
+      controller.abort()
       loadVersion.current++
     }
   }, [load])
 
   const source = channels[0] ?? null
-  const sourceStatus = useMemo(() => {
-    if (!channels.length) return 'paused' as const
-    const active = channels.filter(channel => channel.status === 'active').length
-    if (active === channels.length) return 'active' as const
-    if (active === 0) return 'paused' as const
-    return 'mixed' as const
-  }, [channels])
-
-  async function updateMonitor(id: string, run: () => Promise<string | void>) {
+  async function updateMonitor(id: string, run: (isCurrent: () => boolean) => Promise<void>) {
     if (pendingMonitors.current.has(id)) return
     const epoch = sessionEpoch()
     const isCurrent = () => mounted.current && epoch === sessionEpoch()
     pendingMonitors.current.add(id)
     setBusyMonitors(new Set(pendingMonitors.current))
     try {
-      const notice = await run()
+      await run(isCurrent)
       if (!isCurrent()) return
-      if (notice) toast.success(notice)
       await load()
     } catch (error) {
       if (!isCurrent()) return
@@ -126,11 +108,7 @@ function ScopedSourceChannelDetail() {
   }
 
   function scan(monitor: SourceChannel) {
-    return updateMonitor(monitor.id, async () => {
-      const job = await sourcesApi.scanChannel(monitor.id)
-      const dispatch = await sourcesApi.runJob(job.id)
-      return t(dispatch.status === 'pending' ? 'sources_ui.dispatch.queued' : 'sources_ui.dispatch.ended')
-    })
+    return updateMonitor(monitor.id, isCurrent => scanSourceMonitor(monitor, isCurrent, t, scanReads.current?.signal))
   }
 
   function toggle(monitor: SourceChannel) {
@@ -173,7 +151,7 @@ function ScopedSourceChannelDetail() {
             <p className="text-sm text-muted-foreground">{source.provider.display_name ?? source.provider.key ?? 'Provider'} · External source</p>
           </div>
         </div>
-        <Badge variant="muted">{statusLabel(sourceStatus)}</Badge>
+        <Badge variant="muted">{sourceStatusLabel(sourceStatus(channels))}</Badge>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -195,22 +173,23 @@ function ScopedSourceChannelDetail() {
         <div className="space-y-3">
           {channels.map(monitor => {
             const busy = busyMonitors.has(monitor.id)
+            const connectionUnavailable = isSourceConnectionUnavailable(monitor)
             return (
               <div key={monitor.id} className="rounded-lg border bg-card p-4">
                 <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
                   <div className="min-w-0 space-y-2">
-                    <div className="flex items-center gap-2 flex-wrap"><h3 className="font-medium">{monitor.name}</h3><Badge variant="muted">{statusLabel(monitor.status)}</Badge></div>
-                    <p className="text-sm text-muted-foreground">{monitorDescription(monitor)}</p>
+                    <div className="flex items-center gap-2 flex-wrap"><h3 className="font-medium">{monitor.name}</h3><Badge variant="muted">{sourceStatusLabel(monitor.status)}</Badge></div>
+                    <p className="text-sm text-muted-foreground">{sourceQueryText(monitor)}</p>
                     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                      <span>{monitor.fetch_frequency === 'manual' ? 'Manual updates' : `Updates ${monitor.fetch_frequency}`}</span>
-                      <span>Last scan: {formatTimestamp(monitor.scan_state.last_run_at)}</span>
+                      <span>{monitorFrequencyLabel(monitor.fetch_frequency)}</span>
+                      <span>Last scan: {monitorLastScanLabel(monitor.scan_state.last_run_at)}</span>
                     </div>
                   </div>
                   <div className="flex shrink-0 flex-wrap gap-2">
                         {monitor.goal_id&&<Button size="sm" variant="outline" onClick={()=>navigate(readingGoalPath(monitor.project_id,monitor.goal_id!))}>{t('sourceGoals.ownerControl')}</Button>}
-                    <Button size="sm" variant="outline" onClick={() => navigate(monitor.goal_id?readingGoalPath(monitor.project_id,monitor.goal_id!):`${readingGoalPath(monitor.project_id,'new')}?channel_id=${encodeURIComponent(monitor.id)}`)}><Settings2 className="size-4 mr-1" />{t('sourceGoals.adjust')}</Button>
-                    <Button size="sm" variant="outline" onClick={() => void toggle(monitor)} disabled={busy||!!monitor.goal_id}>{monitor.status === 'active' ? <Pause className="size-4" /> : <Play className="size-4" />}{monitor.status === 'active' ? 'Pause' : 'Resume'}</Button>
-                    <Button size="sm" variant="outline" onClick={() => void scan(monitor)} disabled={busy||!!monitor.goal_id}><RefreshCw className="size-4 mr-1" />Scan now</Button>
+                    <Button size="sm" variant="outline" disabled={connectionUnavailable} onClick={() => navigate(monitor.goal_id?readingGoalPath(monitor.project_id,monitor.goal_id!):`${readingGoalPath(monitor.project_id,'new')}?channel_id=${encodeURIComponent(monitor.id)}`)}><Settings2 className="size-4 mr-1" />{t('sourceGoals.adjust')}</Button>
+                    <Button size="sm" variant="outline" onClick={() => void toggle(monitor)} disabled={connectionUnavailable || busy || !!monitor.goal_id}>{monitor.status === 'active' ? <Pause className="size-4" /> : <Play className="size-4" />}{monitor.status === 'active' ? 'Pause' : 'Resume'}</Button>
+                    <Button size="sm" variant="outline" onClick={() => void scan(monitor)} disabled={monitor.status === 'archived' || connectionUnavailable || busy || !!monitor.goal_id}><RefreshCw className="size-4 mr-1" />Scan now</Button>
                   </div>
                 </div>
               </div>

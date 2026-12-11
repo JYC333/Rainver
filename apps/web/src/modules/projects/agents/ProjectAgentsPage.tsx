@@ -20,6 +20,7 @@ import { displayRoomTitle } from '../../agent_groups/roomTitle'
 import { CREATED_AGENT_PARAM, newAgentHref } from '../agentCreationReturn'
 import { AddProjectAgentDialog } from './AddProjectAgentDialog'
 import { JoinRoomDialog } from './JoinRoomDialog'
+import { ProjectAgentDefaultModelDialog } from './ProjectAgentDefaultModelDialog'
 import { PAGE_SIZE, usePageGeneration } from './usePagedSearch'
 
 /**
@@ -52,6 +53,7 @@ export default function ProjectAgentsPage() {
   const [adding, setAdding] = useState(false)
   const [joining, setJoining] = useState<ProjectAgent | null>(null)
   const [removing, setRemoving] = useState<ProjectAgent | null>(null)
+  const [editingDefault, setEditingDefault] = useState<{ projectId: string; agent: ProjectAgent } | null>(null)
   const [created, setCreated] = useState<{ id: string; name: string } | null>(null)
   // Every page — the first and each "load more" — belongs to one Project and one search.
   const pages = usePageGeneration(projectId)
@@ -98,6 +100,7 @@ export default function ProjectAgentsPage() {
     setTotal(0)
     setRooms([])
     setCanWrite(false)
+    setEditingDefault(null)
     setProjectName(undefined)
     setFailed(false)
     setLoading(true)
@@ -278,6 +281,11 @@ export default function ProjectAgentsPage() {
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
                     <DropdownMenuItem onSelect={() => navigate(`/agents/${agent.agent_id}`)}><Settings2 className="size-4" />{t('collab_ui.agents.configure')}</DropdownMenuItem>
+                    {canWrite && agent.status === 'active' && (
+                      <DropdownMenuItem onSelect={() => setEditingDefault({ projectId, agent })}>
+                        {t('collab_ui.agents.default_model')}
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onSelect={() => navigate(`/runs?agent_id=${encodeURIComponent(agent.agent_id)}`)}><History className="size-4" />{t('collab_ui.agents.work_history')}</DropdownMenuItem>
                     {canWrite && (
                       <DropdownMenuItem onSelect={() => setRemoving(agent)}><UserMinus className="size-4" />{t('collab_ui.agents.remove')}</DropdownMenuItem>
@@ -310,6 +318,14 @@ export default function ProjectAgentsPage() {
         onClose={() => setJoining(null)}
         onJoined={() => load(query)}
       />
+      {editingDefault?.projectId === projectId && (
+        <ProjectAgentDefaultModelDialog
+          key={editingDefault.agent.agent_id}
+          projectId={projectId}
+          agent={editingDefault.agent}
+          onClose={() => setEditingDefault(current => current === editingDefault ? null : current)}
+        />
+      )}
       <ConfirmDialog
         open={Boolean(removing)}
         onOpenChange={next => { if (!next) setRemoving(null) }}

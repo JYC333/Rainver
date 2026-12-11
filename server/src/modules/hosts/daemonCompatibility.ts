@@ -22,6 +22,13 @@
  * 0.4.10 moves Run tools onto the authenticated Host socket. Earlier daemons
  * only know the retired HTTP tool transport.
  *
+ * 0.4.11 is the first daemon whose delivery-recovery replay (at each
+ * `hello_ack`) keeps a copy until exact per-file receipts confirm it, with
+ * output sources keyed per launch (migration 0034). An earlier build would
+ * replay its kept copies by older rules — and may delete one the server never
+ * confirmed — so after 0034 it is not admitted, and an upload from a Host whose
+ * recorded daemon is below the floor is refused as well (`hostUploadAdmitted`).
+ *
  * 0.4.0 was the oldest daemon that merges a done Task's branch (ADR 0016 §11): `task_merge_prepare`,
  * `_continue`, `_abort` and `_finish`, and a conflict-resolution Run launched
  * into the Task worktree as a merge left it (`worktree.merge_id`). An older
@@ -35,7 +42,7 @@
  * depend on a field an older daemon does not read, and bump the daemon's own
  * `package.json` version with it.
  */
-export const MIN_HOST_DAEMON_VERSION = "0.4.10";
+export const MIN_HOST_DAEMON_VERSION = "0.4.11";
 
 const RELEASE_TRIPLE = /^(\d+)\.(\d+)\.(\d+)/;
 
@@ -63,4 +70,19 @@ export function hostDaemonMeetsMinimumVersion(reported: string | null | undefine
     if (version[index] !== floor[index]) return version[index] > floor[index];
   }
   return true;
+}
+
+/**
+ * Whether the Run-output upload routes take a request from this Host.
+ *
+ * The hello gate keeps a below-floor daemon from being acknowledged, which is
+ * what starts its recovery replay. A replay pass already in flight across a
+ * server restart never sends another hello, so the upload itself is checked
+ * against the version the Host last reported. Refused with 403, which every
+ * released daemon treats as transient: the copy stays unjudged and in place
+ * for an updated daemon. A row that has never reported a version has never
+ * been acknowledged and is left to the Run binding checks.
+ */
+export function hostUploadAdmitted(recorded: string | null | undefined): boolean {
+  return recorded === null || recorded === undefined || hostDaemonMeetsMinimumVersion(recorded);
 }

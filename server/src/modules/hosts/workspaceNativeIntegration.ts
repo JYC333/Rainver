@@ -53,17 +53,23 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
      WHERE b.run_id=$1 AND b.workspace_id=$2 AND r.status='running' FOR UPDATE OF r`,[request!.run_id,w!.id])).rows[0]:null;
     if(status==='waiting_for_target'&&!binding){status='failed';error='integration_current_run_ended';}
     const progress={request_id:requestId,action:request!.action,status,commit,onto_commit:onto,conflicted_files:files,error};
-    const state=!merge&&request?.action==='checkpoint'?'open':status==='merged'?'integrated':status==='no_changes'?'no_changes':status==='failed'?'blocked':'integrating';
+    // A terminated background Agent can leave a durable Host request in
+    // flight. After that request settles, let the merge Job own recovery.
+    const backgroundEnded=status==='failed'&&error==='integration_current_run_ended'&&merge?.detail_json.background_merge_run_id===request!.run_id;
+    const failed=status==='failed'&&!backgroundEnded;
+    const state=!merge&&request?.action==='checkpoint'?'open':status==='merged'?'integrated':status==='no_changes'?'no_changes':failed?'blocked':'integrating';
     const saved=await tx.query(`UPDATE workspace_change_sets SET state=$3,revision=revision+1,verification_json=verification_json||jsonb_build_object('native_progress',$4::jsonb),updated_at=now() WHERE id=$1 AND space_id=$2 AND verification_json->'native_request'->>'id'=$5 AND verification_json->'native_progress'->>'status'='pending'`,[changeId,spaceId,state,JSON.stringify(progress),requestId]);
     if(!saved.rowCount)return;
     // The requesting Run produced this version: it is a recorded contributor (workspaceContributors).
     if(commit&&['prepared','conflict','checkpointed'].includes(status))await tx.query(`UPDATE workspace_change_sets SET source_commit=$2,verification_json=${appendContributorSql('$3')} WHERE id=$1`,[changeId,commit,request!.run_id]);
     if(merge){
-     const mStatus=status==='merged'?'merged':status==='no_changes'?'no_changes':status==='failed'?'failed':status==='conflict'?'resolving':'verifying';
+     const mStatus=status==='merged'?'merged':status==='no_changes'?'no_changes':failed?'failed':status==='conflict'?'resolving':'verifying';
      const verification=request!.verification?{status:'passed',level:request!.verification.checks.length?'project':'basic',execution:'agent_native',candidate_commit:commit,checked_commit:request!.verification.commit,note:redactEvidenceText(request!.verification.note),checks:request!.verification.checks.map(check=>({verifier_type:'agent',key:redactEvidenceText(check.command),status:'passed',summary:redactEvidenceText(check.summary)}))}:null;
      if(binding){
       const detail={...frozenPublicationDetail(merge.detail_json),materialization_epoch:w!.materialization_epoch,
        slot_use_id:w!.retention_json?.slot_use_id??null,native_progress:progress,
+       ...(merge.detail_json.native_target_retry_used?{native_target_retry_used:true}:{}),
+       ...(merge.detail_json.background_merge_run_id?{background_merge_run_id:merge.detail_json.background_merge_run_id}:{}),
        native_publication_handoff:{run_id:request!.run_id,launch_sequence:binding.launch_sequence,candidate_commit:commit,onto_commit:onto,
         source_commit:merge.source_commit,base_commit:merge.base_commit},
        previous_attempt:merge.attempt_id,previous_detail:{native_integration:true,native_progress:progress,verification}};
@@ -107,7 +113,7 @@ export async function processNativeWorkspaceRequest(pool:Pool,config:ServerConfi
       if(owner.head_commit&&replaceableSourceCleanup(cleanup))await enqueueWorkspaceCleanup(tx,owner,{id:w.id,generation:w.generation},owner.head_commit,true,request!.user_id,merge.id);
       await refreshWorkspaceLifecycle(tx,w.id);
      }
-     if(['merged','no_changes','failed'].includes(status))await postWorkspaceIntegrationNotice(tx,merge.id,merge.attempt_id,status==='merged'?'integrated':status as 'no_changes'|'failed');
+     if(status==='merged'||status==='no_changes'||failed)await postWorkspaceIntegrationNotice(tx,merge.id,merge.attempt_id,status==='merged'?'integrated':status as 'no_changes'|'failed');
      if(status==='merged'&&verification){
       const at=new Date().toISOString();
       await new PgVerificationRepository(tx).upsertResults(spaceId,request!.run_id,[{verifier_type:'workspace_native',verifier_version:'agent_attested.v1',status:'passed',summary:'Agent checks in the original runtime environment; published tree matches checked version',evidence_refs_json:{integration_id:merge.id,candidate_commit:commit,checked_commit:request!.verification!.commit},details_json:{verification},started_at:at,completed_at:at}]);
@@ -259,6 +265,7 @@ export async function closeEndedNativeWorkspaceRequests(db:import('../routeUtils
   const ended=(await tx.query<{id:string;space_id:string;parent_workspace_id:string|null;requested_by_user_id:string;merge_id:string;attempt_id:string}>(`UPDATE workspace_change_sets c SET state='blocked',revision=c.revision+1,verification_json=jsonb_set(c.verification_json,'{native_progress}',(c.verification_json->'native_progress')||'{"status":"failed","error":"integration_current_run_ended"}'::jsonb),updated_at=now()
    FROM runs r,execution_workspaces w,task_merges m WHERE c.workspace_id=$1 AND w.id=c.workspace_id AND r.id=c.completion_basis AND r.space_id=c.space_id AND m.change_set_id=c.id AND m.space_id=c.space_id
     AND c.state='integrating' AND c.verification_json->'native_progress'->>'status' IN ('prepared','conflict','checkpointed','target_moved') AND r.status IN ('succeeded','failed','degraded','cancelled','orphaned')
+    AND m.detail_json->>'background_merge_run_id' IS DISTINCT FROM r.id
    RETURNING c.id,c.space_id,w.parent_workspace_id,m.requested_by_user_id,m.id AS merge_id,m.attempt_id`,[workspaceId])).rows;
   for(const c of ended){
    await tx.query("UPDATE task_merges SET status='failed',revision=revision+1,detail_json=detail_json||'{\"error\":\"integration_current_run_ended\"}'::jsonb,updated_at=now(),completed_at=now() WHERE id=$1",[c.merge_id]);

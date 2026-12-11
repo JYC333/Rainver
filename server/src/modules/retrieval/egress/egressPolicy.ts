@@ -20,6 +20,21 @@ import { isIP } from "node:net";
 import { isBlockedAddress, isLoopbackAddress, isSyntheticDnsAddress } from "@rainver/outbound-guard";
 import { adapterProviderApi, adapterProviderRequirement } from "../../runs/adapterProviderRequirement.js";
 import { providerDeployment, type ProviderDeployment } from "../../providers/deployment.js";
+import { HttpError } from "../../routeUtils/common.js";
+
+/** The current Space setting excludes this route as a candidate. */
+export class SpaceExternalEgressDenied extends HttpError {
+  constructor() {
+    super(403, "This Space does not allow requests to an external provider for this content");
+  }
+}
+
+/** The current Source consent excludes this route as a candidate. */
+export class SourceProviderEgressDenied extends HttpError {
+  constructor() {
+    super(403, "The Sources for this request do not allow this provider destination");
+  }
+}
 
 interface RetrievalEgressRef {
   object_type: string;
@@ -33,10 +48,48 @@ export type RetrievalEgressDestination =
   | "internal_process";
 
 /** Server-only physical-send authority; never serialized as a grant. */
-export type RetrievalSendCandidate = { objectType: import('@rainver/protocol').RetrievalObjectType; objectId: string; title: string; text: string | null; sourceConnectionIds?: readonly string[] };
+export type RetrievalSendCandidate = {
+  objectType: import('@rainver/protocol').RetrievalObjectType;
+  objectId: string;
+  title: string;
+  text: string | null;
+  sourceConnectionIds?: readonly string[];
+  summaryPublication?: import('../types.js').RevalidatedObject['summaryPublication'];
+};
 export type RetrievalSendAuthority = (candidates: readonly RetrievalSendCandidate[]) => (destination: RetrievalEgressDestination) => Promise<void>;
+/**
+ * The Provider target one physical send actually reaches: the `InvocationTarget` the call holds,
+ * the endpoint it is about to fetch and the model its request carries (after the Provider's and
+ * the transport's defaults). Credential-free by construction: no key, credential id or pool member.
+ */
+export interface ProviderSendTarget {
+  provider_id: string;
+  /** The Provider's home Space, where its deployment was declared. */
+  home_space_id: string;
+  provider_type: string;
+  /** The Provider's normalized base URL as the target was resolved. */
+  base_url: string | null;
+  deployment: ProviderDeployment;
+  network_profile_id: string | null;
+  /** `networkProfileDigest` of the network profile the call resolved and its fetch uses; `null` for none. */
+  network_profile_digest: string | null;
+  /** The model this request carries; for a send that names none, the Provider's default. */
+  model: string | null;
+  /** The physical request URL without credentials or query. */
+  endpoint: string;
+  /**
+   * How the transport reaches `endpoint` under that profile (`networkProfileRoute`): through its proxy,
+   * or directly (no proxy, or a `NO_PROXY` match).
+   */
+  route: "direct" | "proxy";
+}
+
 export interface RetrievalEgressPolicy {
-  authorizeSend?: (destination: RetrievalEgressDestination) => Promise<void>;
+  /**
+   * Runs right before each physical send with its destination, judged on `target` — the
+   * endpoint and model that send actually uses.
+   */
+  authorizeSend?: (destination: RetrievalEgressDestination, target: ProviderSendTarget) => Promise<void>;
   /**
    * Whether this space permits sending indexed content to an external model
    * provider. Default `true`.
@@ -128,6 +181,43 @@ export function providerEgressDestination(
   return "local_provider";
 }
 
+/**
+ * The destination one send actually reaches over its transport route (`networkProfileRoute`). A
+ * proxied send is an external destination whatever its URL names: the proxy resolves that target and
+ * connects from its own network, and nothing vouches that this is the instance's network — a loopback
+ * or private address there only names the target the proxy is asked for. A direct send is classified
+ * by its Provider (`providerEgressDestination`).
+ */
+export function providerRouteDestination(
+  subject: ProviderEgressSubject,
+  usingSpaceId: string,
+  route: "direct" | "proxy",
+): RetrievalEgressDestination {
+  return route === "proxy" ? "external_provider" : providerEgressDestination(subject, usingSpaceId);
+}
+
+/**
+ * The endpoint a provider-bound runtime adapter reaches (its vendor protocol's compatible URL), or the
+ * Provider's own base URL for an in-process call: the URL `runtimeProviderEgressDestination` classifies,
+ * and so the one whose network route (`networkProfileRoute`) the classification must hold on.
+ */
+export function runtimeProviderEndpoint(
+  runtimeKey: string | null | undefined,
+  provider: Pick<ProviderEgressSubject, "provider_type" | "base_url" | "config_json">,
+): string | null {
+  if (!adapterProviderApi(runtimeKey)) return provider.base_url ?? null;
+  const compatibleUrlKey = adapterProviderRequirement(runtimeKey, provider.provider_type)?.base_url_field ?? null;
+  const config = provider.config_json !== null
+    && typeof provider.config_json === "object"
+    && !Array.isArray(provider.config_json)
+    ? provider.config_json as Record<string, unknown>
+    : {};
+  const compatibleUrl = compatibleUrlKey && typeof config[compatibleUrlKey] === "string"
+    ? config[compatibleUrlKey].trim()
+    : "";
+  return compatibleUrl || null;
+}
+
 /** Classify the actual upstream used by a provider-bound runtime adapter. */
 export function runtimeProviderEgressDestination(
   runtimeKey: string | null | undefined,
@@ -139,20 +229,10 @@ export function runtimeProviderEgressDestination(
   // vendor's protocol (OpenCode) is classified by the endpoint it will reach.
   // The deployment declaration and the model are the Provider's own: a
   // runtime cannot be configured into a "local" classification the Provider
-  // was never declared to have.
-  const compatibleUrlKey = adapterProviderRequirement(runtimeKey, provider.provider_type)?.base_url_field ?? null;
-  const config = provider.config_json !== null
-    && typeof provider.config_json === "object"
-    && !Array.isArray(provider.config_json)
-    ? provider.config_json as Record<string, unknown>
-    : {};
-  const compatibleUrl = compatibleUrlKey && typeof config[compatibleUrlKey] === "string"
-    ? config[compatibleUrlKey].trim()
-    : "";
-  // Missing or malformed compatible endpoints, and a vendor protocol the
-  // runtime cannot bind, fail conservatively as external;
-  // the runtime binding will independently reject them before invocation.
-  return providerEgressDestination({ ...provider, base_url: compatibleUrl || null }, usingSpaceId);
+  // was never declared to have. Missing or malformed compatible endpoints,
+  // and a vendor protocol the runtime cannot bind, fail conservatively as
+  // external; the runtime binding will independently reject them before invocation.
+  return providerEgressDestination({ ...provider, base_url: runtimeProviderEndpoint(runtimeKey, provider) }, usingSpaceId);
 }
 
 /**

@@ -43,6 +43,9 @@ repository without an explicit license decision.
 - Value objects: `Amount`, `Cost`, `CostSpec`, `Position`,
   `Inventory`, and `Booking`.
 - PostgreSQL storage for the directive stream.
+- Full-book validation and the Beancount engine load postings in one batch for
+  the selected transactions. Viewer-scoped reads apply the transaction access
+  filter and preserve per-transaction posting order.
 - Repository and service methods over the stored stream.
 - Engine pipeline: load, normalize, sort,
   interpolate limited incomplete postings, validate, and export domain entries.

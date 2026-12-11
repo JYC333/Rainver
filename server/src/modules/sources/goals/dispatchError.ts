@@ -9,6 +9,7 @@ export function goalDispatchErrorCode(error:unknown):string{
   case 'source_goal_exploration_budget_exhausted':
   case 'source_goal_execution_setup_required':
   case 'source_goal_stopped':
+  case 'source_goal_isolated_conversation_required':
   case 'source_goal_access_required':return code;
  }
  if(e?.statusCode===403)return 'source_goal_access_required';

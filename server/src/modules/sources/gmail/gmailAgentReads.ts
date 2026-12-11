@@ -5,7 +5,7 @@
  *
  * It is the owner read's sequence (`gmailMailReads.ts`) with a narrower
  * request set: (1) a short admission transaction locks the read authority —
- * active person, owner + Space mutex, the active connection carrying the
+ * active person, owner mutex, the active connection carrying the
  * owner's Agent-read opt-in — and records its generation; (2) outside every
  * transaction, the Sources broker sends one `messages.list` and one
  * `messages.get format=full` per listed message (`gmailAgentReadContract.ts`:
@@ -39,6 +39,7 @@ export interface GmailAgentReadRequest {
   query: string | null;
   max: number;
   pageToken?: string;
+  prepareBackfill?: boolean;
   signal: AbortSignal;
   /** The caller's Run-consent recheck, before every physical send. */
   authorizeSend: (db: Queryable) => Promise<void>;
@@ -56,7 +57,9 @@ async function openAgentResume(config: ServerConfig, token: string | undefined) 
   }
 }
 
-export async function readGmailForAgent(config: ServerConfig, pool: Pool, input: GmailAgentReadRequest): Promise<{ output: GmailAgentReadOutput; snapshot: GmailReadSnapshot }> {
+export interface GmailBackfillItem { id: string; received_at: string; sent: boolean }
+
+export async function readGmailForAgent(config: ServerConfig, pool: Pool, input: GmailAgentReadRequest): Promise<{ output: GmailAgentReadOutput; snapshot: GmailReadSnapshot; backfillItems: GmailBackfillItem[] }> {
   if (!config.gmailOAuth) throw new GmailReadError(503, "gmail_not_configured", undefined, { stage: "admission" });
   const scope = gmailPageScope(config, pool, input.signal);
   const resume = await openAgentResume(config, input.pageToken);
@@ -104,6 +107,7 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
   }
   let truncated = false;
   const items: GmailAgentMessage[] = [];
+  const backfillItems: GmailBackfillItem[] = [];
   for (const [index, id] of ids.entries()) {
     if (!transport.roomForAnotherSend()) {
       nextPageToken = RESUME_PREFIX + await signGmailCursor(config, {
@@ -121,6 +125,9 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
     if (labels.some((label) => GMAIL_AGENT_EXCLUDED_LABELS.has(label))) continue;
     const at = internalDateIso(full.internalDate);
     if (gmailId(full.id) !== id || !at) { truncated = true; continue; }
+    if (input.prepareBackfill && Array.isArray(full.labelIds)) {
+      backfillItems.push({ id, received_at: at, sent: labels.includes("SENT") });
+    }
     const headers = full.payload?.headers;
     items.push({
       id, internal_date: at,
@@ -135,6 +142,6 @@ export async function readGmailForAgent(config: ServerConfig, pool: Pool, input:
       items, next_page_token: nextPageToken,
       truncated: truncated || items.some((item) => item.text_truncated),
     },
-    snapshot,
+    snapshot, backfillItems,
   };
 }

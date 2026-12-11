@@ -3,7 +3,7 @@ import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { randomUUID } from "node:crypto";
 import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
-import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { isUniqueViolation, HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { assertLinkTypeAllowed } from "../ontology/validation.js";
 import { threadReadableSql } from "../inquiry/threadAccess.js";
 
@@ -204,9 +204,4 @@ export async function pinnedResearchThreadId(
       : [input.spaceId, input.projectId, input.workflowId],
   );
   return result.rows[0]?.primary_thread_id ?? null;
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error
-    && (error as { code?: unknown }).code === "23505");
 }

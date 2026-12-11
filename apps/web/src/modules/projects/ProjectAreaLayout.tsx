@@ -3,10 +3,10 @@ import { isNotFoundError } from '../../lib/utils'
 import ProjectDetailPage from './ProjectDetailPage'
 import {useSpace} from '../../contexts/SpaceContext'
 import {registerInMemoryResidue,sessionEpoch} from '../../lib/sessionResidue'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {useProjectLiveRefresh} from '../../hooks/useProjectLiveRefresh'
 import { useAppTranslation } from '../../i18n'
-import { Link, NavLink, Outlet, useLocation, useParams } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation, useMatch, useParams } from 'react-router-dom'
 import { projectsApi } from '../../api/client'
 import type { Project, ProjectOverview } from '../../types/api'
 import { cn } from '../../lib/utils'
@@ -27,6 +27,13 @@ import { useProjectContentEdge } from './useProjectContentEdge'
  */
 export interface ProjectAreaOutletContext {
   onAccessChanged: () => void
+  snapshot: {
+    project: Project | null
+    failed?: boolean
+    overview: ProjectOverview | null
+    setProject: Dispatch<SetStateAction<Project | null>>
+    setOverview: Dispatch<SetStateAction<ProjectOverview | null>>
+  }
   OverviewPage: typeof ProjectDetailPage
   pluginLayout?: ReturnType<typeof useProjectPluginLayout>
 }
@@ -67,55 +74,53 @@ export default function ProjectAreaLayout() {
   const { projectId = '', spaceId = '' } = useParams()
   const { pathname } = useLocation()
   const boardArea = pathname.replace(/\/$/, '').endsWith(`/projects/${projectId}/board`)
-  const {userId}=useSpace()
+  const notesArea = useMatch('/spaces/:spaceId/projects/:projectId/notes/*')
+  // Board lanes and the Notes editor need a bounded viewport at every width.
+  const areaOwnsScroll = boardArea || Boolean(notesArea)
+  const {userId,activeSpaceName}=useSpace()
   const scope=`${spaceId}:${userId}:${projectId}`
   const [loadedScope,setLoadedScope]=useState('')
   const [cleared,setCleared]=useState(0)
-  useEffect(()=>registerInMemoryResidue(()=>{setLoadedScope('');setProject(null);setOverview(null);setCleared(n=>n+1)}),[])
+  useEffect(()=>registerInMemoryResidue(()=>{setLoadedScope('');setOverviewScope('');setProject(null);setOverview(null);setCleared(n=>n+1)}),[])
   const [project, setProject] = useState<Project | null>(null)
   const [overview, setOverview] = useState<ProjectOverview | null>(null)
 
-  const overviewVersion=useRef(0)
+  const overviewVersion = useRef(0)
+  const [overviewScope, setOverviewScope] = useState('')
+  const [metadataGeneration, setMetadataGeneration] = useState(0)
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    // This layout stays mounted across every Area sub-route (Outlet swaps
-    // only the child) — resolving an attention item on one Area and
-    // navigating to another must refresh the sidebar's attention badge, not
-    // just wait for the projectId itself to change.
-    let live=true;const epoch=sessionEpoch(),version=++overviewVersion.current
-    const isCurrent = () => live && version === overviewVersion.current && epoch === sessionEpoch()
-    projectsApi.get(projectId).then(async metadata => {
-      if (metadata.current_user_can_read === false) return [metadata, null] as const
-      try { return [metadata, await projectsApi.getOverview(projectId)] as const }
-      catch (error) {
-        if (isNotFoundError(error) || (error instanceof Error && 'status' in error && [401, 403].includes(Number(error.status)))) return [{ ...metadata, current_user_can_read: false }, null] as const
-        throw error
-      }
+    let live = true
+    const epoch = sessionEpoch()
+    projectsApi.get(projectId).then(metadata => {
+      if (!live || epoch !== sessionEpoch()) return
+      setLoadedScope(scope)
+      setProject(metadata)
+      setFailed(false)
+      if (metadata.current_user_can_read === false) setOverview(null)
+      setMetadataGeneration(generation => generation + 1)
+    }).catch(error => {
+      if (!live || epoch !== sessionEpoch()) return
+      setLoadedScope(scope); setProject(null); setOverview(null)
+      setFailed(!isNotFoundError(error) && ![401,403].includes(Number(error?.status)))
     })
-      .then(([nextProject, nextOverview]) => {
-        if (!isCurrent()) return
-        setLoadedScope(scope)
-        setProject(nextProject)
-        setOverview(nextOverview)
-      })
-      .catch(() => {
-        if (!isCurrent()) return
-        setLoadedScope(scope);setProject(null);setOverview(null)
-      })
-    return()=>{live=false;overviewVersion.current+=1}
-  }, [projectId, pathname,spaceId,userId,cleared])
+    return () => { live = false; overviewVersion.current++ }
+  }, [scope, projectId, pathname, cleared])
 
-  const refreshOverview=useCallback(async()=>{
-    if(loadedScope!==scope||project?.current_user_can_read===false)return
-    const version=++overviewVersion.current,epoch=sessionEpoch()
-    try{
-      const next=await projectsApi.getOverview(projectId)
-      if(version===overviewVersion.current&&epoch===sessionEpoch())setOverview(next)
-    }catch(error){
-      if(version===overviewVersion.current&&epoch===sessionEpoch()&&[401,403,404].includes((error as {status?:number})?.status??0)){
-        setOverview(null);setProject(current=>current?{...current,current_user_can_read:false}:current)
-      }
+  const refreshOverview = useCallback(async () => {
+    if (loadedScope !== scope || !project || project.current_user_can_read === false) return
+    const version = ++overviewVersion.current, epoch = sessionEpoch()
+    const current = () => version === overviewVersion.current && epoch === sessionEpoch()
+    try {
+      const next = await projectsApi.getOverview(projectId)
+      if (current()) { setOverview(next); setFailed(false); setOverviewScope(scope) }
+    } catch (error) {
+      if (!current()) return
+      if (isNotFoundError(error) || [401,403].includes(Number((error as {status?: number})?.status))) {
+        setOverview(null); setProject(current => current ? { ...current, current_user_can_read: false } : null)
+      } else if (overviewScope !== scope) { setFailed(true); setOverviewScope(scope) }
     }
-  },[projectId,scope,loadedScope,project?.current_user_can_read])
+  }, [projectId, scope, loadedScope, project, overviewScope])
   useEffect(()=>{
     const refresh=()=>{void refreshOverview()}
     window.addEventListener(REVIEW_ATTENTION_CHANGED_EVENT,refresh)
@@ -123,7 +128,7 @@ export default function ProjectAreaLayout() {
   },[refreshOverview])
   // The sidebar remains mounted on every Area. It must observe Agent-created,
   // updated and closed Tasks even when the person never changes the route.
-  useProjectLiveRefresh(projectId,refreshOverview,loadedScope===scope&&project?.current_user_can_read!==false)
+  useProjectLiveRefresh(projectId, refreshOverview, loadedScope === scope && !!project && project.current_user_can_read !== false, refreshOverview, metadataGeneration)
 
   // Capture is one affordance in the app shell, not one per Area and not a
   // second one per Project: a thought that arrives while doing an experiment
@@ -150,8 +155,9 @@ export default function ProjectAreaLayout() {
   useProjectContentEdge(content)
 
   const visibleProject=loadedScope===scope?project:null,visibleOverview=loadedScope===scope?overview:null
-  if (loadedScope !== scope) return <div className="p-6 text-sm text-muted-foreground">{t('management_ui.project_members.loading_project')}</div>
-  if (!visibleProject || visibleProject.current_user_can_read === false) return <ProjectDetailPage key={scope} onAccessChanged={() => setCleared(n => n + 1)} />
+  if (loadedScope !== scope || (canReadProject && overviewScope !== scope)) return <div className="p-6 text-sm text-muted-foreground">{t('management_ui.project_members.loading_project')}</div>
+  const snapshot = { project: visibleProject, overview: visibleOverview, setProject, setOverview, failed }
+  if (!visibleProject || visibleProject.current_user_can_read === false || failed) return <ProjectDetailPage key={scope} snapshot={snapshot} onAccessChanged={() => setCleared(n => n + 1)} />
   const closeNavigation = () => setNavigationOpen(false)
   const areaLink = (path: string, label: string, prominent = false) => (
     <NavLink
@@ -176,10 +182,13 @@ export default function ProjectAreaLayout() {
     : item.path === 'sources' ? t('nav.library') : item.label
   return (
     <ProjectFolderConversationProvider key={projectId} projectId={projectId}>
-      <div className={cn('project-area-layout lg:grid lg:grid-cols-[220px_minmax(0,1fr)]',boardArea?'flex h-full min-h-0 flex-col overflow-hidden':'min-h-full lg:h-full lg:min-h-0 lg:overflow-hidden')}>
-      <aside data-project-navigation data-shell-chrome className={cn('border-b border-border bg-muted/20 p-4 lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain lg:border-b-0 lg:border-r',boardArea&&'max-h-[40dvh] shrink-0 overflow-y-auto overscroll-y-contain lg:max-h-none')}>
+      <div className={cn('project-area-layout lg:grid lg:grid-cols-[220px_minmax(0,1fr)]',areaOwnsScroll?'flex h-full min-h-0 flex-col overflow-hidden':'min-h-full lg:h-full lg:min-h-0 lg:overflow-hidden')}>
+      <aside data-project-navigation data-shell-chrome className={cn('border-b border-border bg-muted/20 p-4 lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain lg:border-b-0 lg:border-r',areaOwnsScroll&&'max-h-[40dvh] shrink-0 overflow-y-auto overscroll-y-contain lg:max-h-none')}>
         <div className="flex min-w-0 items-center justify-between gap-3 px-2 lg:mb-5">
-          <p className="min-w-0 break-words font-semibold">{visibleProject?.name ?? 'Project'}</p>
+          <div className="min-w-0 break-words">
+            {activeSpaceName && <p className="text-xs text-muted-foreground">{activeSpaceName}</p>}
+            <p className="font-semibold">{visibleProject.name}</p>
+          </div>
           <button type="button" className="shrink-0 rounded border border-border px-3 py-1.5 text-xs lg:hidden" aria-expanded={navigationOpen} aria-controls="project-navigation-items" onClick={()=>setNavigationOpen(open=>!open)}>{t('monitoring.projectNavigation')} {navigationOpen ? '▴' : '▾'}</button>
         </div>
         <div id="project-navigation-items" className={cn('mt-4 lg:mt-0 lg:block', !navigationOpen && 'hidden')}>
@@ -249,9 +258,9 @@ export default function ProjectAreaLayout() {
       {/* The sidecar sits beside every Area, so discussing what you are looking
           at never means leaving it. It renders the Room's own conversation, not
           a private one. */}
-      <div className={cn('flex min-w-0',boardArea?'min-h-0 flex-1 overflow-hidden':'lg:min-h-0 lg:overflow-hidden')}>
-        <main ref={setContent} data-project-area-content className={cn('min-w-0 flex-1',boardArea?'min-h-0 overflow-hidden':'lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain')}><Outlet context={{ onAccessChanged: () => setCleared(n => n + 1), OverviewPage: ProjectDetailPage, pluginLayout } satisfies ProjectAreaOutletContext} /></main>
-        <div data-shell-chrome className="contents"><ProjectChatSidecar attention={visibleOverview?.attention} /></div>
+      <div className={cn('flex min-w-0',areaOwnsScroll?'min-h-0 flex-1 overflow-hidden':'lg:min-h-0 lg:overflow-hidden')}>
+        <main ref={setContent} data-project-area-content className={cn('min-w-0 flex-1',areaOwnsScroll?'min-h-0 overflow-hidden':'lg:min-h-0 lg:overflow-y-auto lg:overscroll-y-contain')}><Outlet context={{ onAccessChanged: () => setCleared(n => n + 1), OverviewPage: ProjectDetailPage, snapshot, pluginLayout } satisfies ProjectAreaOutletContext} /></main>
+        <div data-shell-chrome className="contents"><ProjectChatSidecar /></div>
       </div>
       </div>
     </ProjectFolderConversationProvider>

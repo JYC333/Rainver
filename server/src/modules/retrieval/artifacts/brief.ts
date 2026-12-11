@@ -73,6 +73,8 @@ export function buildRetrievalBriefArtifactSpec(
       score: item.score,
       matched_fields: item.matched_fields,
       source_refs: item.source_refs ?? [],
+      ...(item.publication_id !== undefined ? { publication_id: item.publication_id } : {}),
+      ...(item.source_draft_version !== undefined ? { source_draft_version: item.source_draft_version } : {}),
     })),
     // Aggregate the distinct source connection ids the answer derived from, so a
     // non-creator attaching this artifact later can be re-gated against the

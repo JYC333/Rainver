@@ -1,3 +1,4 @@
+import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import { ProjectNotificationsDialog } from './ProjectNotificationsDialog'
 import type { ProjectAreaOutletContext } from './ProjectAreaLayout'
 import {PluginSlot, ProjectPluginSlots} from '../plugins/PluginSlot'
@@ -44,10 +45,6 @@ import { useAppTranslation } from '../../i18n'
 
 function isProjectAccessError(error: unknown) {
   return error instanceof Error && 'status' in error && [401, 403, 404].includes(Number(error.status))
-}
-
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
 }
 
 /* ── Project settings dialog ──────────────────────────────────────────────── */
@@ -184,7 +181,7 @@ function EditProjectDialog({ project, overview, open, onOpenChange, onSaved }: E
  * Do not add Area links, a raw-material queue, an Area list with counts, or
  * a mode selector here: each of those is already on this screen.
  */
-export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged?: () => void } = {}) {
+export default function ProjectDetailPage({ onAccessChanged, snapshot }: { onAccessChanged?: () => void; snapshot?: ProjectAreaOutletContext['snapshot'] } = {}) {
   const layout = useOutletContext<Partial<ProjectAreaOutletContext> | null>()
   const { t } = useAppTranslation()
   const { projectId } = useParams<{ projectId: string }>()
@@ -196,11 +193,17 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
   currentScope.current = scope
   const [loadedScope, setLoadedScope] = useState('')
 
-  const [project, setProject] = useState<Project | null>(null)
-  const [kernelOverview, setKernelOverview] = useState<ProjectOverview | null>(null)
+  const [ownProject, setOwnProject] = useState<Project | null>(null)
+  const [ownOverview, setOwnOverview] = useState<ProjectOverview | null>(null)
+  const shared = snapshot ?? layout?.snapshot
+  const project = shared ? shared.project : ownProject
+  const kernelOverview = shared ? shared.overview : ownOverview
+  const setProject = shared?.setProject ?? setOwnProject
+  const setKernelOverview = shared?.setOverview ?? setOwnOverview
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
-  const [accessLimited, setAccessLimited] = useState(false)
+  const [ownAccessLimited, setAccessLimited] = useState(false)
+  const accessLimited = shared ? shared.project?.current_user_can_read === false : ownAccessLimited
   const [membersOpen, setMembersOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
   const [briefGoalOpen, setBriefGoalOpen] = useState(false)
@@ -281,13 +284,14 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
   }, [projectId, activeSpaceId, userId, loadImpl])
   // Stable callback for Pulse invalidations.
   const refreshOverview = useCallback(() => { void load(true) }, [load])
+  useProjectLiveRefresh(projectId ?? '', refreshOverview, !shared && !!project && !accessLimited)
   function refreshAccess() {
-    refreshOverview()
+    if (!shared) refreshOverview()
     onAccessChanged?.()
     layout?.onAccessChanged?.()
   }
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { if (!shared) void load() }, [load, shared])
 
   async function archive() {
     if (!project) return
@@ -303,7 +307,7 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
     }
   }
 
-  if (loading || loadedScope !== scope) {
+  if (!shared && (loading || loadedScope !== scope)) {
     return (
       <div className="p-6 space-y-4">
         <Skeleton className="h-10 w-64" />
@@ -313,13 +317,13 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
     )
   }
 
-  if (loadFailed) {
+  if (shared ? shared.failed : loadFailed) {
     return (
       <div className="p-6">
         <EmptyState
           title={t('management_ui.project_load.error_title')}
           description={t('management_ui.project_load.error_help')}
-          action={<Button variant="outline" onClick={() => void load()}>{t('management_ui.project_load.retry')}</Button>}
+          action={<Button variant="outline" onClick={() => shared ? onAccessChanged?.() : void load()}>{t('management_ui.project_load.retry')}</Button>}
         />
       </div>
     )
@@ -341,7 +345,6 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
   const pulse = projectId && <ProjectPulse
     projectId={projectId}
     overview={kernelOverview}
-    onOverviewChanged={refreshOverview}
     onDefineGoal={canEdit ? () => setBriefGoalOpen(true) : undefined}
   />
   return (
@@ -371,7 +374,7 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
             {project.description && (
               <p className="text-sm text-muted-foreground max-w-2xl">{project.description}</p>
             )}
-            <p className="text-xs text-muted-foreground">Updated {fmt(project.updated_at)}</p>
+            <p className="text-xs text-muted-foreground">Updated {formatDateTime(project.updated_at)}</p>
             {!accessLimited && <FocusAreaField
               targetKind="project"
               targetId={project.id}
@@ -495,7 +498,6 @@ export default function ProjectDetailPage({ onAccessChanged }: { onAccessChanged
       />
       <EditProjectBriefGoalDialog
         projectId={project.id}
-        brief={kernelOverview?.brief ?? null}
         canPublish={project.current_user_can_approve_context === true || project.owner_user_id === userId || ['owner', 'admin'].includes(spaces.find(space => space.id === activeSpaceId)?.role ?? '')}
         open={briefGoalOpen}
         onOpenChange={setBriefGoalOpen}

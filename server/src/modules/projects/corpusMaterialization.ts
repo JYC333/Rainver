@@ -16,6 +16,11 @@ function extractionProfileKey(value: unknown): string | null {
     : null;
 }
 
+/** PostgreSQL's serialization failure, deadlock, lock-not-available and statement or lock-timeout cancellation. */
+const TRANSACTION_LOCK_FAILURES: ReadonlySet<string> = new Set(["40001", "40P01", "55P03", "57014"]);
+const isTransactionLockFailure = (error: unknown) =>
+  TRANSACTION_LOCK_FAILURES.has(String((error as { code?: unknown } | null)?.code ?? ""));
+
 /**
  * Materializes only active SourceItem corpus rows that have passed triage.
  * The caller then runs the existing SourceItem-to-object promotion so human
@@ -91,6 +96,9 @@ export async function materializePassingProjectCorpusItems(
         .query(`ROLLBACK TO SAVEPOINT ${savepoint}`)
         .catch(() => undefined);
       await db.query(`RELEASE SAVEPOINT ${savepoint}`).catch(() => undefined);
+      // A lock or serialization failure (a deadlock, a lock timeout, a snapshot conflict) is the caller's transaction's,
+      // not this item's: the triage it belongs to fails whole rather than committing without the merge.
+      if (isTransactionLockFailure(error)) throw error;
       process.stderr.write(
         `[extraction_profile.${profile.entityType}] post-triage materialization failed (${row.source_item_id}): ${String((error as Error)?.message ?? error)}\n`,
       );

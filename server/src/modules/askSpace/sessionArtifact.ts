@@ -21,7 +21,7 @@ interface AskSpaceSessionArtifactContext {
    * gap refs), including a domain whose own Brief failed to save: the combined
    * answer, gap summary and provenance all derive from them.
    */
-  contributions: Array<{ domain: AskSpaceDomain; refs: Array<{ object_type: string; object_id: string }> | null }>;
+  contributions: Array<{ domain: AskSpaceDomain; refs: Array<{ object_type: string; object_id: string; publication_id?: string; source_draft_version?: number }> | null }>;
   gapSummary: AskSpaceGapSummary;
   provenance: AskSpaceProvenanceItem[];
   synthesized: boolean;

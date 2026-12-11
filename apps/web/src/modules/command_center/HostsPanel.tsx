@@ -168,9 +168,9 @@ export default function HostsPanel() {
       // Background refreshes should not produce a toast every few seconds
       // while the server is temporarily unavailable. The initial load still
       // reports the failure to the user.
-      if (showLoading) toast.error(errMsg(error))
+      if (showLoading && request === hostsRequest.current) toast.error(errMsg(error))
     } finally {
-      setLoading(false)
+      if (request === hostsRequest.current) setLoading(false)
     }
   }, [loadProvisioning])
 
@@ -200,6 +200,7 @@ export default function HostsPanel() {
   async function revoke(hostId: string) {
     try {
       await hostsApi.revoke(hostId)
+      setHosts(current => current.map(host => host.id === hostId ? { ...host, status: 'revoked' } : host))
       toast.success('Host revoked')
       void load()
     } catch (error) {

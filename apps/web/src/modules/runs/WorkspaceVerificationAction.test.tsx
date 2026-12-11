@@ -2,9 +2,9 @@ import {render,screen,fireEvent,waitFor} from '@testing-library/react'
 import {beforeEach,expect,it,vi} from 'vitest'
 import {WorkspaceVerificationAction} from './WorkspaceVerificationAction'
 import {ConversationScope} from '../conversation/ConversationScope'
-import {roomsApi,agentsApi,queryOperation} from '../../api/client'
+import {roomsApi,agentsApi,callOperation,queryOperation} from '../../api/client'
 import i18n from '../../i18n'
-vi.mock('../../api/client',()=>({queryOperation:vi.fn(),roomsApi:{sendMessage:vi.fn()},agentsApi:{chat:vi.fn()}}))
+vi.mock('../../api/client',()=>({callOperation:vi.fn(),queryOperation:vi.fn(),roomsApi:{sendMessage:vi.fn()},agentsApi:{chat:vi.fn()}}))
 const state={integration_id:'integration',change_set_id:'change',project_id:'project',folder_id:'folder',folder_name:'Code',config_version:null,test_commands:[],build_commands:[],validation_recipe_id:null,integration_revision:9,can_retry:true,integration_status:'verification_failed',conversation_id:'conversation',room_id:'room',agent_id:'agent',source_commit:'a'.repeat(40)}
 beforeEach(async()=>{vi.clearAllMocks();await i18n.changeLanguage('en');vi.mocked(queryOperation).mockResolvedValue({status:'succeeded',data:state} as never);vi.mocked(roomsApi.sendMessage).mockResolvedValue({status:'succeeded',data:{}} as never)})
 it('hands the saved integration to the Agent with one action and no command or ID form',async()=>{
@@ -52,8 +52,21 @@ it('uses the normal direct-chat ingress for an original direct conversation',asy
  render(<WorkspaceVerificationAction integrationId="integration"/>);fireEvent.click(screen.getByRole('button'))
  expect(await screen.findByRole('status')).toHaveTextContent('original conversation');expect(roomsApi.sendMessage).not.toHaveBeenCalled();expect(agentsApi.chat).toHaveBeenCalledWith('agent',expect.objectContaining({session_id:'conversation',message:expect.stringContaining('before replying')}),expect.objectContaining({idempotencyKey:expect.any(String)}))
 })
-it('uses the current workspace query to continue an open native batch through the ordinary conversation',async()=>{
- render(<WorkspaceVerificationAction changeSetId="native-change"/>);fireEvent.click(screen.getByRole('button'));
- expect(await screen.findByRole('status')).toHaveTextContent('original conversation');
- expect(queryOperation).toHaveBeenCalledWith('workspace.change.get',{change_set_id:'native-change'},expect.any(Object));expect(roomsApi.sendMessage).toHaveBeenCalledOnce();expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+it('queues the exact native batch without sending a message and reuses the key after an ambiguous response',async()=>{
+ vi.mocked(queryOperation).mockResolvedValue({status:'succeeded',data:{...state,revision:7,state:'open'}} as never)
+ vi.mocked(callOperation).mockRejectedValueOnce(new Error('connection lost')).mockResolvedValueOnce({status:'succeeded',data:{state:'integrating'}} as never)
+ const refresh=vi.fn()
+ render(<ConversationScope spaceId="source"><WorkspaceVerificationAction changeSetId="native-change" label="Merge into dev" onRetried={refresh}/></ConversationScope>)
+ fireEvent.click(screen.getByRole('button',{name:'Merge into dev'}))
+ expect(await screen.findByRole('alert')).toHaveTextContent('connection lost')
+ fireEvent.click(screen.getByRole('button',{name:'Merge into dev'}))
+ expect(await screen.findByRole('status')).toHaveTextContent('Merge queued')
+ expect(queryOperation).toHaveBeenCalledExactlyOnceWith('workspace.change.get',{change_set_id:'native-change'},expect.objectContaining({spaceId:'source'}))
+ expect(callOperation).toHaveBeenCalledTimes(2)
+ expect(vi.mocked(callOperation).mock.calls[1]).toEqual(vi.mocked(callOperation).mock.calls[0])
+ expect(callOperation).toHaveBeenCalledWith('workspace.change.complete',
+  {change_set_id:'native-change',expected_revision:7,background:true,summary:'Merge saved changes'},expect.any(String),expect.objectContaining({spaceId:'source'}))
+ expect(refresh).toHaveBeenCalledOnce()
+ expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+ expect(agentsApi.chat).not.toHaveBeenCalled()
 });

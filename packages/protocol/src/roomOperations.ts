@@ -37,7 +37,9 @@ export const ROOM_OPERATION_SCHEMAS={
  'room.conversation.restore_deleted':{input:z.object(conversation).strict(),output:conversationReceipt},
  'room.conversation.delete':{input:z.object(conversation).strict(),output:conversationReceipt},
  'room.conversation.delete_empty':{input:z.object(conversation).strict(),output:conversationReceipt},
- 'room.conversation.create':{input:z.object(room).strict(),output:conversationReceipt},
+ // A caller reuses the person's newest unused set-up draft of the Room by default. `reuse_open_draft:false`
+ // is a person explicitly starting a new conversation: always a new one, never an older empty one.
+ 'room.conversation.create':{input:z.object({...room,reuse_open_draft:z.boolean().optional()}).strict(),output:conversationReceipt},
  'room.conversation.attach_references':{input:AttachThreadReferencesRequestSchema.extend(conversation).strict(),output:conversationReceipt.extend({attached:z.number().int().nonnegative()}).strict()},
  'room.message.send':{input:SendRoomMessageRequestSchema.innerType().extend(conversation).strict().superRefine((value,ctx)=>{
    if(!value.content&&value.input_parts.length===0)ctx.addIssue({code:'custom',path:['content'],message:'content or an input part is required'});

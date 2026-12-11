@@ -1,7 +1,7 @@
-import { act, renderHook } from '@testing-library/react'
-import { clearSessionResidue } from './sessionResidue'
-import { describe, expect, it } from 'vitest'
-import { createShortcutCapture, saveShortcut, signature, useShortcut } from './keyboardShortcuts'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { clearSessionResidue, scopedUserStorageKey } from './sessionResidue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createShortcutCapture, loadShortcut, saveShortcut, signature, useShortcut } from './keyboardShortcuts'
 
 describe('shortcut capture', () => {
   const down = (code: string, options: KeyboardEventInit = {}) => new KeyboardEvent('keydown', { code, ...options })
@@ -39,15 +39,47 @@ describe('shortcut capture', () => {
   })
 })
 
-it('isolates disabled bindings by account and follows sign-out cleanup', () => {
-  const { result, rerender } = renderHook(({ user }) => useShortcut(user, 'voice_record'), {
-    initialProps: { user: 'first' },
-  })
-  act(() => saveShortcut('first', 'voice_record', null))
-  expect(result.current).toBeNull()
-  rerender({ user: 'second' })
-  expect(result.current?.code).toBe('KeyV')
+afterEach(() => {
   clearSessionResidue()
-  rerender({ user: 'first' })
+  vi.unstubAllGlobals()
+})
+
+it('loads each account separately and keeps a disabled shortcut after switching back', async () => {
+  let account = 'first'
+  const server = new Map()
+  vi.stubGlobal('fetch', vi.fn(async (_url, options) => {
+    if (options.method === 'PUT') server.set(account, JSON.parse(options.body))
+    return Response.json(server.get(account) ?? { binding: 'default' })
+  }))
+  const { result, rerender } = renderHook(({ user }) => useShortcut(user, 'voice_record'), {
+    initialProps: { user: account },
+  })
+  await waitFor(() => expect(result.current?.code).toBe('KeyV'))
+  await act(async () => { await saveShortcut('first', 'voice_record', null) })
+  expect(result.current).toBeNull()
+  act(() => clearSessionResidue())
+  account = 'second'
+  rerender({ user: account })
+  await waitFor(() => expect(result.current?.code).toBe('KeyV'))
+  act(() => clearSessionResidue())
+  account = 'first'
+  await act(async () => { rerender({ user: account }) })
+  expect(fetch).toHaveBeenCalledTimes(4)
+  expect(result.current).toBeNull()
+  expect(server.get('first')).toEqual({ binding: null })
+  expect(server.has('second')).toBe(false)
+})
+
+it('imports a legacy preference only if the server has never saved one', async () => {
+  const key = scopedUserStorageKey('keyboard-shortcut', 'first', 'voice_record')
+  localStorage.setItem(key, 'disabled')
+  const fetch = vi.fn(async () => Response.json({ binding: 'default' }))
+  vi.stubGlobal('fetch', fetch)
+  await loadShortcut('first', 'voice_record')
+  const { result } = renderHook(() => useShortcut('first', 'voice_record'))
   expect(result.current?.code).toBe('KeyV')
+  expect(fetch).toHaveBeenCalledWith('/api/v1/me/keyboard-shortcuts/voice_record', expect.objectContaining({
+    method: 'PUT', body: JSON.stringify({ binding: null, import_if_missing: true }),
+  }))
+  expect(localStorage.getItem(key)).toBeNull()
 })

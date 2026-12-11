@@ -77,3 +77,14 @@ export const wechatRoomInputs = pgTable("wechat_room_inputs", {
   index("ix_wechat_room_inputs_pending").on(t.nextCheckAt, t.createdAt, t.id).where(sql`${t.status} = 'pending'`),
   check("ck_wechat_room_input_status", sql`${t.status} in ('pending', 'attempted', 'accepted', 'failed', 'skipped')`),
 ]);
+
+// One browser profile can be paired to a person. The browser keeps the
+// plaintext credential. Rainver stores only digests and invitation expiry.
+export const browserConnectors = pgTable("browser_connectors", {
+  userId: varchar("user_id", { length: 36 }).primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  tokenDigest: varchar("token_digest", { length: 64 }).unique(),
+  inviteDigest: varchar("invite_digest", { length: 64 }).unique(),
+  inviteExpiresAt: timestamp("invite_expires_at", { withTimezone: true, mode: "string" }),
+}, t => [
+  check("ck_browser_connector_invite", sql`(${t.inviteDigest} IS NULL) = (${t.inviteExpiresAt} IS NULL)`),
+]);

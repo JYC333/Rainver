@@ -1,6 +1,3 @@
-import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
-import {isolatedWorkspaceContract} from '../projectFolders/executionWorkspaces.js';
-import {workspaceChangesForRun} from '../projectFolders/workspaceReadModel.js';
 import { stateChangingReadAllowed } from "../../gateway/csrfOrigin.js";
 import { readRunFilePreview } from "./filePreview.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -8,8 +5,7 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { checkInternalToken } from "../../gateway/internalAuth.js";
 import { PgActivityRepository } from "../activity/repository.js";
 import { PgArtifactRepository } from "../artifacts/repository.js";
-import { PgProposalRepository } from "../proposals/repository.js";
-import { resolveIdentity as resolveRouteIdentity, dbPool, page, sendRouteError } from "../routeUtils/common.js";
+import { params, query, resolveIdentity as resolveRouteIdentity, dbPool, page, sendRouteError } from "../routeUtils/common.js";
 import { PgRunRepository, type VisibleRunRecord } from "./repository.js";
 import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { authorizeRunCommand } from "./runCommandAuthority.js";
@@ -24,18 +20,18 @@ import { assembleRunInputEnvelope, logicalRunInput } from "./runInputEnvelope.js
 import {
   artifactSummaryToOut,
   proposalSummaryToOut,
-  runEvaluationToOut,
   runEventToOut,
   runFinalizationToOut,
   runLineageToOut,
-  runStatusToOut,
-  runAttemptToOut,
   runStepToOut,
-  runSupervisorDecisionToOut,
   runToOut,
-  verificationResultToOut,
 } from "./runReadModel.js";
 import { resolveRunRemoteness } from "./runRemoteness.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import {
+  boundedInt, runArtifactsPersonRead, runAttemptsPersonRead, runDetailPersonRead, runEvaluationPersonRead, runEvaluationsPersonRead,
+  runFinalizationPersonRead, runFinalizationsPersonRead, runListPersonRead, runProposalsPersonRead, runStatusPersonRead, runVerificationsPersonRead,
+} from "./personReads.js";
 
 interface RunsCommandServices {
   orchestration: Pick<RunOrchestrationService, "executeRun" | "cancelRun">;
@@ -59,15 +55,6 @@ export function __setRunsCommandServicesFactoryForTests(
 
 export function __setRunsIdentityForTests(identity: RunsIdentityOverride | null): void {
   identityOverride = identity;
-}
-
-
-function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
-}
-
-function query(request: FastifyRequest): Record<string, string | undefined> {
-  return request.query as Record<string, string | undefined>;
 }
 
 function bodyText(request: FastifyRequest): string {
@@ -135,7 +122,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       reply.header("cache-control", "no-store");
-      return reply.send(await readRunFilePreview(dbPool(context.config), context.config, identity, params(request).runId!, query(request).path ?? ""));
+      return reply.send(await readRunFilePreview(dbPool(context.config), context.config, identity, params(request).runId!, query(request).path ?? "", query(request).output_ref ?? null));
     } catch (error) { return sendRouteError(reply, error); }
   });
   // Service-authenticated internal execute for synchronous server callers
@@ -163,53 +150,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   });
 
 
-  app.get("/api/v1/runs", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const q = query(request);
-    const repository = PgRunRepository.fromConfig(context.config);
-    try {
-      const runs = await repository.listRuns({
-        space_id: identity.spaceId,
-        user_id: identity.userId,
-        status: q.status ?? null,
-        mode: q.mode ?? null,
-        agent_id: q.agent_id ?? null,
-        project_folder_id: q.project_folder_id ?? null,
-        project_id: q.project_id ?? null,
-        workflow_version_id: q.workflow_version_id ?? null,
-        capability_id: q.capability_id ?? null,
-        run_role: q.run_role === "coordinator" ? "coordinator" : q.run_role === "execution" ? "execution" : null,
-        limit: boundedInt(q.limit, 50, 1, 200),
-        offset: boundedInt(q.offset, 0, 0, Number.MAX_SAFE_INTEGER),
-      });
-      const providers = new Map<string, ReturnType<PgRunRepository["getModelProviderSummary"]>>();
-      const providerFor = (run: VisibleRunRecord) => {
-        if (!run.model_provider_id) return null;
-        const key = JSON.stringify([run.space_id, run.model_provider_id]);
-        const existing = providers.get(key);
-        if (existing) return existing;
-        const pending = repository.getModelProviderSummary(run.space_id, run.model_provider_id);
-        providers.set(key, pending);
-        return pending;
-      };
-      const [remote, summaries] = await Promise.all([
-        resolveRunRemoteness(repository.queryable, runs),
-        Promise.all(runs.map(providerFor)),
-      ]);
-      return reply.send(runs.map((run, index) =>
-        runToOut(run, summaries[index] ?? null, { executes_remotely: remote.has(run.id) }),
-      ));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, runListPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runListPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/status", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    return reply.send(runStatusToOut(result.run));
-  });
+  registerPersonReadRoute(app, runStatusPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runStatusPersonRead.deps(dbPool(context.config), context.config));
 
   app.get("/api/v1/runs/:runId/io", async (request, reply) => {
     const result = await visibleRun(context, request, reply);
@@ -256,45 +201,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     return reply.send(page(items, items.length, limit, offset));
   });
 
-  app.get("/api/v1/runs/:runId/artifacts", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const q = query(request);
-    const limit = boundedInt(q.limit, 100, 1, 200);
-    const offset = boundedInt(q.offset, 0, 0, Number.MAX_SAFE_INTEGER);
-    return reply.send(
-      await PgArtifactRepository.fromConfig(context.config).listVisible(
-        result.run.space_id,
-        result.identity.userId,
-        {
-          runId: result.run.id,
-          limit,
-          offset,
-        },
-      ),
-    );
-  });
+  registerPersonReadRoute(app, runArtifactsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runArtifactsPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/proposals", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const q = query(request);
-    const status = q.status === "all" ? null : q.status ?? null;
-    const limit = boundedInt(q.limit, 100, 1, 200);
-    const offset = boundedInt(q.offset, 0, 0, Number.MAX_SAFE_INTEGER);
-    return reply.send(
-      await PgProposalRepository.fromConfig(context.config).listVisible(
-        result.run.space_id,
-        result.identity.userId,
-        {
-          status,
-          createdByRunId: result.run.id,
-          limit,
-          offset,
-        },
-      ),
-    );
-  });
+  registerPersonReadRoute(app, runProposalsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runProposalsPersonRead.deps(dbPool(context.config), context.config));
 
   app.get("/api/v1/runs/:runId/trace", async (request, reply) => {
     const result = await visibleRun(context, request, reply);
@@ -348,113 +259,26 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     return reply.send(turn);
   });
 
-  app.get("/api/v1/runs/:runId/attempts", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const [attempts, supervisorDecisions] = await Promise.all([
-      result.repository.listRunAttempts(result.run.space_id, result.run.id),
-      result.repository.listRunSupervisorDecisions(result.run.space_id, result.run.id),
-    ]);
-    const level = result.run.effective_access_level;
-    return reply.send({
-      attempts: attempts.map((attempt) => runAttemptToOut(attempt, level)),
-      supervisor_decisions: supervisorDecisions.map((decision) => runSupervisorDecisionToOut(decision, level)),
-    });
-  });
+  registerPersonReadRoute(app, runAttemptsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runAttemptsPersonRead.deps(dbPool(context.config), context.config));
 
+  registerPersonReadRoute(app, runFinalizationPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runFinalizationPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/finalization", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const finalization = await result.repository.getLatestRunFinalization(
-      result.run.space_id,
-      result.run.id,
-    );
-    if (!finalization) {
-      return reply.code(404).send({
-        detail: `No finalization found for run '${result.run.id}'. POST /runs/${result.run.id}/finalize first.`,
-      });
-    }
-    return reply.send(runFinalizationToOut(finalization, result.run.effective_access_level));
-  });
+  registerPersonReadRoute(app, runFinalizationsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runFinalizationsPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/finalizations", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const finalizations = await result.repository.listRunFinalizations(
-      result.run.space_id,
-      result.run.id,
-    );
-    return reply.send(finalizations.map((finalization) => runFinalizationToOut(finalization, result.run.effective_access_level)));
-  });
+  registerPersonReadRoute(app, runEvaluationPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runEvaluationPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/evaluation", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const evaluation = await result.repository.getLatestRunEvaluation(
-      result.run.space_id,
-      result.run.id,
-    );
-    if (!evaluation) {
-      return reply.code(404).send({
-        detail: `No evaluation found for run '${result.run.id}'. POST /runs/${result.run.id}/finalize first.`,
-      });
-    }
-    return reply.send(runEvaluationToOut(evaluation, result.run.effective_access_level));
-  });
+  registerPersonReadRoute(app, runEvaluationsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runEvaluationsPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/evaluations", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const evaluations = await result.repository.listRunEvaluations(
-      result.run.space_id,
-      result.run.id,
-    );
-    return reply.send(evaluations.map((evaluation) => runEvaluationToOut(evaluation, result.run.effective_access_level)));
-  });
+  registerPersonReadRoute(app, runVerificationsPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runVerificationsPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/runs/:runId/verification", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const verifications = await result.repository.listVerificationResults(
-      result.run.space_id,
-      result.run.id,
-    );
-    return reply.send(verifications.map((verification) => verificationResultToOut(verification, result.run.effective_access_level)));
-  });
-
-  app.get("/api/v1/runs/:runId/verifications", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const verifications = await result.repository.listVerificationResults(
-      result.run.space_id,
-      result.run.id,
-    );
-    return reply.send(verifications.map((verification) => verificationResultToOut(verification, result.run.effective_access_level)));
-  });
-
-  app.get("/api/v1/runs/:runId", async (request, reply) => {
-    const result = await visibleRun(context, request, reply);
-    if (!result) return reply;
-    const [runOut, invocationSnapshots, linkedTasks, workSkillContentHash, workspaceChanges] = await Promise.all([
-      runToOutWithProvider(result.repository, result.run),
-      new InvocationSnapshotService(dbPool(context.config))
-        .listSafeForInvocation(result.run.space_id, result.run.id),
-      result.repository.linkedTasksForViewer(result.run.space_id, result.run.id, result.identity.userId),
-      new PgRunToolIdentityRepository(result.repository.queryable)
-        .workSkillContentHash(result.run.space_id, result.run.id),
-      !isolatedWorkspaceContract(result.run.contract_snapshot_json)||bodyWithheld(result.run.effective_access_level)?Promise.resolve([]):workspaceChangesForRun(dbPool(context.config),result.run,result.identity.userId),
-    ]);
-    return reply.send({
-      ...runOut,
-      invocation_snapshots: invocationSnapshots,
-      linked_tasks: linkedTasks,
-      workspace_changes: workspaceChanges,
-      // A hash of code-owned Skill text, not Run content, so a summary viewer
-      // sees it too.
-      work_skill: workSkillContentHash ? { content_hash: workSkillContentHash } : null,
-    });
-  });
+  registerPersonReadRoute(app, runDetailPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => runDetailPersonRead.deps(dbPool(context.config), context.config));
 
 
 
@@ -516,17 +340,6 @@ async function runToOutWithProvider(
   return runToOut(run, provider, { executes_remotely: remote.has(run.id) });
 }
 
-function boundedInt(
-  value: string | undefined,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
-  if (value == null || value.trim() === "") return fallback;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(Math.max(parsed, min), max);
-}
 
 /**
  * The Run's Artifacts as the Artifact collection releases them to this

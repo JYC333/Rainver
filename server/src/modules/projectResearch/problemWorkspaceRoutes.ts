@@ -9,7 +9,17 @@ import { researchMetadataReadableSql } from './researchOperationMetadata.js';
 export function registerProblemResearchRoutes(app: FastifyInstance, context: ModuleContext) {
     app.get('/api/v1/projects/:projectId/research/report-page',async(request,reply)=>{
       const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-      try{const rawCursor=query(request).after_report_id;if(rawCursor!==undefined&&(typeof rawCursor!=='string'||!rawCursor.trim()||rawCursor.length>128))throw new HttpError(422,'Invalid report cursor');return reply.send(await new ProjectResearchReportRepository(dbPool(context.config)).page(identity,String(params(request).projectId),rawCursor===undefined?null:String(rawCursor)));}catch(error){return sendRouteError(reply,error);}
+      try {
+        const { after_report_id: cursor, workflow_id: workflow } = query(request);
+        if (cursor !== undefined && (typeof cursor !== 'string' || !cursor.trim() || cursor.length > 128))
+          throw new HttpError(422, 'Invalid report cursor');
+        if (workflow !== undefined && (typeof workflow !== 'string' || !workflow.trim() || workflow.length > 128))
+          throw new HttpError(422, 'Invalid research workflow');
+        return reply.send(await new ProjectResearchReportRepository(dbPool(context.config))
+          .page(identity, String(params(request).projectId), cursor ?? null, workflow ?? null));
+      } catch (error) {
+        return sendRouteError(reply, error);
+      }
     });
     app.get('/api/v1/projects/:projectId/inquiry/threads/:threadId/research-operations', async (request, reply) => {
         const identity = await resolveIdentity(context.config, request, reply);

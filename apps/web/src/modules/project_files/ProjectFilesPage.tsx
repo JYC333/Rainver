@@ -1,3 +1,4 @@
+import { ProjectFileNoteReferences } from '../knowledge/ObjectNoteReferences'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useMatch, useParams, useSearchParams } from 'react-router-dom'
 import { Folder, FolderPlus, FilePlus, GitBranch, FileDiff, Info, Loader, RefreshCw, Settings as SettingsIcon, Trash2 } from 'lucide-react'
@@ -115,6 +116,10 @@ export default function ProjectFilesPage() {
   }, [selectedFolder?.id, setSelectedFolderId])
   const [locations, setLocations] = useState<WorkspaceLocation[]>([])
   const [foldersLoading, setFoldersLoading] = useState(true)
+  const [foldersError, setFoldersError] = useState<string | null>(null)
+  const foldersRequest = useRef(0)
+  const currentProjectId = useRef(projectId)
+  currentProjectId.current = projectId
   const [createFolderOpen, setCreateFolderOpen] = useState(false)
 
   // `?setup=folder` opens the connect dialog on arrival — the way Pulse and
@@ -189,30 +194,46 @@ export default function ProjectFilesPage() {
   useEffect(() => () => setCurrentFileAttachment(null), [setCurrentFileAttachment])
 
   const loadFolders = useCallback(async () => {
-    if (!projectId) return
+    if (!projectId || projectId !== currentProjectId.current) return
+    const request = ++foldersRequest.current
+    const current = () => request === foldersRequest.current && projectId === currentProjectId.current
     setFoldersLoading(true)
+    setFoldersError(null)
     try {
-      const page = await projectFoldersApi.list(projectId, { limit: '200' })
-      setFolders(page.items)
+      const limit = 200
+      const collected = new Map<string, ProjectFolder>()
+      for (let offset = 0; ; offset += limit) {
+        const page = await projectFoldersApi.list(projectId, {
+          limit: String(limit),
+          ...(offset > 0 ? { offset: String(offset) } : {}),
+        })
+        if (!current()) return
+        for (const folder of page.items) collected.set(folder.id, folder)
+        if (page.items.length < limit || offset + page.items.length >= page.total) break
+      }
+      const next = [...collected.values()]
+      setFolders(next)
       setSelectedFolder(current => {
-        if (current && page.items.some(f => f.id === current.id)) return current
-        const target = preselectedId ? page.items.find(f => f.id === preselectedId) : null
-        return target ?? page.items[0] ?? null
+        if (current && collected.has(current.id)) return current
+        return (preselectedId ? collected.get(preselectedId) : undefined) ?? next[0] ?? null
       })
     } catch (e) {
-      toast.error(errMsg(e))
+      if (current()) setFoldersError(errMsg(e))
     } finally {
-      setFoldersLoading(false)
+      if (current()) setFoldersLoading(false)
     }
     // preselectedId only picks the first selection; changing it must not reload the folders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId])
 
-  useEffect(() => { void loadFolders() }, [loadFolders])
+  useEffect(() => {
+    void loadFolders()
+    return () => { foldersRequest.current += 1 }
+  }, [loadFolders])
 
   // Consume each URL action once; a later manual Folder selection must stay selected.
   useEffect(() => {
-    if (foldersLoading || !preselectedId || consumedFolderLink.current === navigationKey) return
+    if (foldersLoading || foldersError !== null || !preselectedId || consumedFolderLink.current === navigationKey) return
     consumedFolderLink.current = navigationKey
     if (selectedFolder?.id !== preselectedId) {
       const target = folders.find(folder => folder.id === preselectedId)
@@ -221,12 +242,15 @@ export default function ProjectFilesPage() {
     }
     // Use the same draft-flushing path as the Folder picker, once per navigation.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navigationKey, preselectedId, foldersLoading])
+  }, [navigationKey, preselectedId, foldersLoading, foldersError])
 
   async function unregisterFolder(folder: ProjectFolder, confirm = false) {
     try {
       await projectFoldersApi.unregister(projectId, folder.id, confirm)
       setDraftsToConfirm(null)
+      setFolders(current => current.filter(item => item.id !== folder.id))
+      setSelectedFolder(current => current?.id === folder.id ? null : current)
+      setManuallySelectedFolderId(current => current === folder.id ? null : current)
       toast.success('Project Folder unregistered')
       await loadFolders()
     } catch (e) {
@@ -707,6 +731,26 @@ export default function ProjectFilesPage() {
     </Button>
   )
 
+  const foldersAlert = foldersError !== null && (
+    <div role="alert" className="space-y-2 p-3 text-sm text-destructive">
+      <p>{foldersError}</p>
+      <Button size="sm" variant="outline" onClick={() => void loadFolders()}>{t('pagination.retry')}</Button>
+    </div>
+  )
+
+  if (foldersError !== null && folders.length === 0) {
+    return (
+      <>
+        {createFolderDialog}
+        {foldersAlert}
+        <div className="flex flex-wrap gap-2 px-3">
+          <Button onClick={() => setCreateFolderOpen(true)}>Create or connect Folder</Button>
+          {agentWorkspacesEntry}
+        </div>
+      </>
+    )
+  }
+
   if (!foldersLoading && folders.length === 0) {
     return (
       <>
@@ -729,6 +773,7 @@ export default function ProjectFilesPage() {
     <>
     {createFolderDialog}
     <div className="flex flex-col overflow-hidden" style={{ height: 'calc(100vh - 56px)' }}>
+      {foldersAlert}
       {/* This toolbar button acts on whichever Folder is selected rather than
           on one the user pointed at in a list, and unregistering removes the
           registration row outright, so name the target before doing it. */}
@@ -984,32 +1029,37 @@ export default function ProjectFilesPage() {
                     : undefined}
                 />
               ) : centerView.mode === 'file' ? (
-                <ProjectFileEditor
-                  colorMode={theme}
-                  ref={editorRef}
-                  // Keyed on the file being rendered, never on the pending
-                  // selection: the previous file stays visible while the next
-                  // one loads, and remounting early pinned the editor's path
-                  // state to the file it was replacing.
-                  key={`file:${selectedFolder?.id ?? ''}:${centerView.data.path}`}
-                  file={centerView.data}
-                  initialLine={linkedFile === centerView.data.path ? Number(searchParams.get('line')) || undefined : undefined}
-                  draft={fileDraft}
-                  draftLoading={draftLoading}
-                  saving={mutationLoading}
-                  onDraftUpsert={handleDraftUpsert}
-                  onDraftDiscard={handleDraftDiscard}
-                  onDraftSave={handleDraftSave}
-                  onCloseFailedSave={handleCloseFailedSave}
-                  onDraftRebase={handleDraftRebase}
-                  onConvert={centerView.data.conversion_available ? handleConvertFile : undefined}
-                  onHistory={() => { setHistoryOpen(true); setRevisionPreview(null) }}
-                  projectFolderId={selectedFolder?.id}
-                  workspaceLocationId={selectedLocation?.id}
-                  workspaceLocationAvailable={Boolean(selectedLocation?.execution_ready && selectedLocation.host_online)}
-                  onAttachmentStateChange={publishCurrentFileAttachment}
-                  onEdit={() => pinFile(centerView.data.path)}
-                />
+                <>
+                  {selectedFolder && <div className="shrink-0 border-b border-border px-3 py-2">
+                    <ProjectFileNoteReferences project={projectId} folder={selectedFolder.id} file={centerView.data.path} />
+                  </div>}
+                  <ProjectFileEditor
+                    colorMode={theme}
+                    ref={editorRef}
+                    // Keyed on the file being rendered, never on the pending
+                    // selection: the previous file stays visible while the next
+                    // one loads, and remounting early pinned the editor's path
+                    // state to the file it was replacing.
+                    key={`file:${selectedFolder?.id ?? ''}:${centerView.data.path}`}
+                    file={centerView.data}
+                    initialLine={linkedFile === centerView.data.path ? Number(searchParams.get('line')) || undefined : undefined}
+                    draft={fileDraft}
+                    draftLoading={draftLoading}
+                    saving={mutationLoading}
+                    onDraftUpsert={handleDraftUpsert}
+                    onDraftDiscard={handleDraftDiscard}
+                    onDraftSave={handleDraftSave}
+                    onCloseFailedSave={handleCloseFailedSave}
+                    onDraftRebase={handleDraftRebase}
+                    onConvert={centerView.data.conversion_available ? handleConvertFile : undefined}
+                    onHistory={() => { setHistoryOpen(true); setRevisionPreview(null) }}
+                    projectFolderId={selectedFolder?.id}
+                    workspaceLocationId={selectedLocation?.id}
+                    workspaceLocationAvailable={Boolean(selectedLocation?.execution_ready && selectedLocation.host_online)}
+                    onAttachmentStateChange={publishCurrentFileAttachment}
+                    onEdit={() => pinFile(centerView.data.path)}
+                  />
+                </>
               ) : centerView.mode === 'new-file' ? (
                 <ProjectFileEditor
                   colorMode={theme}

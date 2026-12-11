@@ -2,11 +2,15 @@ import type { RequestOptions } from './transport'
 import { ApiRequestError, post, request } from './transport'
 import type { OperationId, OperationInput, OperationOutcome, OperationOutput } from '@rainver/protocol'
 
+export function completedCommandData<T>(result: OperationOutcome<T>): T {
+  if (!('status' in result) || result.status !== 'succeeded') throw new Error('Command did not complete')
+  return result.data
+}
+
 /** A keyed command at a retained URL whose adapter owns a pre-transaction step; never retried. */
 export async function operationAt<T>(method:'POST'|'PUT'|'PATCH'|'DELETE',path:string,body:unknown,key:string,options:RequestOptions={}):Promise<T>{
   const result=await request<OperationOutcome<T>>(method,path,body,{...options,idempotencyKey:key})
-  if(!('status' in result)||result.status!=='succeeded')throw new Error('Command did not complete')
-  return result.data
+  return completedCommandData(result)
 }
 
 /**
@@ -29,8 +33,7 @@ export function callOperation<Id extends OperationId>(id:Id,input:OperationInput
 /** One explicit-key command attempt; never retried. Returns only the body-free receipt. */
 export async function commandReceipt<Id extends OperationId>(id:Id,input:OperationInput<Id>,key:string,options:RequestOptions={}):Promise<OperationOutput<Id>> {
   const result=await callOperation(id,input,key,options)
-  if(!('status' in result)||result.status!=='succeeded')throw new Error('Command did not complete')
-  return result.data
+  return completedCommandData(result)
 }
 
 /** A read-only core query sent to its retained POST URL (no key; bodies can exceed a query string). */

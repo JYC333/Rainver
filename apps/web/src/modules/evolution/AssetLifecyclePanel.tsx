@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ExternalLink, Loader2, Pencil, Play, Plus, Send, TestTube2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { evolutionApi, runsApi } from '../../api/client'
@@ -385,7 +385,9 @@ export default function AssetLifecyclePanel({
 }) {
   const { t } = useAppTranslation()
   const [cases, setCases] = useState<EvolvableAssetEvaluationCase[]>([])
-  const [casesLoading, setCasesLoading] = useState(false)
+  const [casesLoading, setCasesLoading] = useState(true)
+  const [casesError, setCasesError] = useState<string | null>(null)
+  const casesRequest = useRef(0)
   const [versionDialogOpen, setVersionDialogOpen] = useState(false)
   const [editingVersion, setEditingVersion] = useState<EvolvableAssetVersion | null>(null)
   const [caseDialogOpen, setCaseDialogOpen] = useState(false)
@@ -396,11 +398,26 @@ export default function AssetLifecyclePanel({
 
   const approvedVersions = useMemo(() => versions.filter(version => version.status === 'approved'), [versions])
   const loadCases = useCallback(async () => {
+    const request = ++casesRequest.current
     setCasesLoading(true)
-    try { setCases(await evolutionApi.evaluationCases(asset.id)) } catch (error) { toast.error(errMsg(error)); setCases([]) } finally { setCasesLoading(false) }
+    setCasesError(null)
+    try {
+      const next = await evolutionApi.evaluationCases(asset.id)
+      if (request === casesRequest.current) setCases(next)
+    } catch (error) {
+      if (request === casesRequest.current) {
+        setCases([])
+        setCasesError(errMsg(error))
+      }
+    } finally {
+      if (request === casesRequest.current) setCasesLoading(false)
+    }
   }, [asset.id])
 
-  useEffect(() => { void loadCases() }, [loadCases])
+  useEffect(() => {
+    void loadCases()
+    return () => { casesRequest.current += 1 }
+  }, [loadCases])
 
   async function transition(version: EvolvableAssetVersion, status: string) {
     setBusyVersionId(version.id)
@@ -409,10 +426,15 @@ export default function AssetLifecyclePanel({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-2"><Button size="sm" onClick={() => { setEditingVersion(null); setVersionDialogOpen(true) }}><Plus className="size-3.5" /> {t('evolution.lifecycle.create_candidate_version')}</Button><Button size="sm" variant="outline" onClick={() => setCaseDialogOpen(true)} disabled={approvedVersions.length === 0}><TestTube2 className="size-3.5" /> {t('evolution.lifecycle.create_case')}</Button><Button size="sm" variant="outline" onClick={() => setEvaluationDialogOpen(true)} disabled={cases.length === 0}><Play className="size-3.5" /> {t('evolution.lifecycle.run_evaluation')}</Button><Button size="sm" variant="outline" onClick={() => { setPromotionVersionId(null); setPromotionDialogOpen(true) }} disabled={versions.every(version => version.status !== 'candidate' && version.status !== 'testing')}><Send className="size-3.5" /> {t('evolution.lifecycle.promotion_proposal')}</Button></div>
+      <div className="flex flex-wrap gap-2"><Button size="sm" onClick={() => { setEditingVersion(null); setVersionDialogOpen(true) }}><Plus className="size-3.5" /> {t('evolution.lifecycle.create_candidate_version')}</Button><Button size="sm" variant="outline" onClick={() => setCaseDialogOpen(true)} disabled={approvedVersions.length === 0}><TestTube2 className="size-3.5" /> {t('evolution.lifecycle.create_case')}</Button><Button size="sm" variant="outline" onClick={() => setEvaluationDialogOpen(true)} disabled={casesLoading || cases.length === 0}><Play className="size-3.5" /> {t('evolution.lifecycle.run_evaluation')}</Button><Button size="sm" variant="outline" onClick={() => { setPromotionVersionId(null); setPromotionDialogOpen(true) }} disabled={versions.every(version => version.status !== 'candidate' && version.status !== 'testing')}><Send className="size-3.5" /> {t('evolution.lifecycle.promotion_proposal')}</Button></div>
       <p className="text-xs text-muted-foreground">{t('evolution.lifecycle.panel_hint')}</p>
       <Card className="mb-0 p-4"><CardTitle className="mb-3">{t('evolution.lifecycle.version_lifecycle')}</CardTitle>{versions.length === 0 ? <EmptyState title={t('evolution.lifecycle.no_versions')} description={t('evolution.lifecycle.no_versions_hint')} /> : <div className="space-y-2">{versions.map(version => <div key={version.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant="secondary">v{version.version}</Badge><EvolutionStatusBadge status={version.status} />{version.stale_parent && <Badge variant="warning">{t('evolution.lifecycle.stale_parent')}</Badge>}</div><div className="flex flex-wrap gap-1.5">{version.status === 'draft' && <Button size="sm" variant="ghost" onClick={() => { setEditingVersion(version); setVersionDialogOpen(true) }}><Pencil className="size-3.5" /> {t('evolution.edit')}</Button>}{version.status === 'draft' && <Button size="sm" variant="outline" onClick={() => void transition(version, 'candidate')} disabled={busyVersionId === version.id}>{t('evolution.lifecycle.move_candidate')}</Button>}{version.status === 'candidate' && <Button size="sm" variant="outline" onClick={() => void transition(version, 'testing')} disabled={busyVersionId === version.id}>{t('evolution.lifecycle.move_testing')}</Button>}{(version.status === 'candidate' || version.status === 'testing') && <Button size="sm" variant="ghost" onClick={() => { setPromotionVersionId(version.id); setPromotionDialogOpen(true) }}>{t('evolution.lifecycle.promote')}</Button>}</div></div><div className="mt-2 grid gap-1 text-xs text-muted-foreground sm:grid-cols-2"><span>{t('evolution.lifecycle.meta_source', { value: version.source })}</span><span>{t('evolution.lifecycle.meta_parent', { value: version.parent_version_id?.slice(-8) ?? '-' })}</span><span>{t('evolution.lifecycle.meta_scope', { value: `${version.scope_type}${version.scope_id ? `:${version.scope_id.slice(-8)}` : ''}` })}</span><span>{t('evolution.lifecycle.meta_content', { value: version.content_ref ?? t('evolution.lifecycle.inline_json') })}</span></div></div>)}</div>}</Card>
-      <Card className="mb-0 p-4"><div className="flex items-center justify-between gap-2"><CardTitle className="mb-0">{t('evolution.lifecycle.evaluation_cases')}</CardTitle><span className="text-xs text-muted-foreground">{casesLoading ? t('evolution.lifecycle.loading') : t('evolution.lifecycle.case_count', { count: cases.length })}</span></div>{cases.length === 0 ? <EmptyState className="mt-3" title={t('evolution.lifecycle.no_cases')} description={t('evolution.lifecycle.no_cases_hint')} /> : <div className="mt-3 space-y-2">{cases.map(item => <div key={item.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-medium">{item.name}</p><p className="text-xs text-muted-foreground">{t('evolution.lifecycle.case_baseline', { id: item.baseline_version_id.slice(-8) })}{item.source_run_id ? ` · ${t('evolution.lifecycle.case_source_run', { id: item.source_run_id.slice(-8) })}` : ''}</p></div><EvolutionStatusBadge status={item.status} /></div><div className="mt-2 grid gap-2 md:grid-cols-3"><div><Label className="text-xs">{t('evolution.lifecycle.field_input')}</Label><JsonBlock value={item.input_json} /></div><div><Label className="text-xs">{t('evolution.lifecycle.field_expectation')}</Label><JsonBlock value={item.expectation_json} /></div><div><Label className="text-xs">{t('evolution.lifecycle.field_baseline_output')}</Label><JsonBlock value={item.baseline_output_json} /></div></div></div>)}</div>}</Card>
+      <Card className="mb-0 p-4"><div className="flex items-center justify-between gap-2"><CardTitle className="mb-0">{t('evolution.lifecycle.evaluation_cases')}</CardTitle><span className="text-xs text-muted-foreground">{casesLoading ? t('evolution.lifecycle.loading') : casesError === null ? t('evolution.lifecycle.case_count', { count: cases.length }) : null}</span></div>{casesLoading ? null : casesError !== null ? (
+        <div role="alert" className="mt-3 space-y-2 text-sm text-destructive">
+          <p>{casesError}</p>
+          <Button size="sm" variant="outline" onClick={() => void loadCases()}>{t('pagination.retry')}</Button>
+        </div>
+      ) : cases.length === 0 ? <EmptyState className="mt-3" title={t('evolution.lifecycle.no_cases')} description={t('evolution.lifecycle.no_cases_hint')} /> : <div className="mt-3 space-y-2">{cases.map(item => <div key={item.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-medium">{item.name}</p><p className="text-xs text-muted-foreground">{t('evolution.lifecycle.case_baseline', { id: item.baseline_version_id.slice(-8) })}{item.source_run_id ? ` · ${t('evolution.lifecycle.case_source_run', { id: item.source_run_id.slice(-8) })}` : ''}</p></div><EvolutionStatusBadge status={item.status} /></div><div className="mt-2 grid gap-2 md:grid-cols-3"><div><Label className="text-xs">{t('evolution.lifecycle.field_input')}</Label><JsonBlock value={item.input_json} /></div><div><Label className="text-xs">{t('evolution.lifecycle.field_expectation')}</Label><JsonBlock value={item.expectation_json} /></div><div><Label className="text-xs">{t('evolution.lifecycle.field_baseline_output')}</Label><JsonBlock value={item.baseline_output_json} /></div></div></div>)}</div>}</Card>
       <Card className="mb-0 p-4"><div className="flex items-center justify-between gap-2"><CardTitle className="mb-0">{t('evolution.lifecycle.evaluation_runs_title')}</CardTitle><Button size="sm" variant="ghost" onClick={() => void onReload()}><ExternalLink className="size-3.5" /> {t('evolution.lifecycle.refresh_evidence')}</Button></div>{evaluations.length === 0 ? <EmptyState className="mt-3" title={t('evolution.no_evaluation_runs')} description={t('evolution.lifecycle.no_runs_hint')} /> : <div className="mt-3 space-y-2">{evaluations.map(run => <div key={run.id} className="rounded-md border border-border p-3"><div className="flex flex-wrap items-center gap-1.5"><EvolutionStatusBadge status={run.status} /><Badge variant="outline">{run.evaluator_version}</Badge><span className="font-mono text-xs text-muted-foreground">{run.id.slice(0, 12)}</span></div><div className="mt-2 grid gap-2 md:grid-cols-2"><JsonBlock value={run.metrics} /><JsonBlock value={run.blockers} /></div></div>)}</div>}</Card>
       <VersionDialog open={versionDialogOpen} asset={asset} versions={versions} editing={editingVersion} onOpenChange={setVersionDialogOpen} onSaved={onReload} />
       <CaseDialog open={caseDialogOpen} asset={asset} approvedVersions={approvedVersions} onOpenChange={setCaseDialogOpen} onSaved={loadCases} />

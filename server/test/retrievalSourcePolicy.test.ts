@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Queryable } from "../src/modules/routeUtils/common.js";
+import { provenanceSourceTypes } from "../src/modules/ontology/entities.js";
+import { PROVENANCE_EDGE } from "../src/modules/retrieval/objectSourceConnections.js";
 import { loadSourcePolicySnapshots, sourceConnectionIdsFromMetadata, sourceConnectionIdsFromSourceRefs, sourcePolicyAllowsRead } from "../src/modules/retrieval/sourcePolicy.js";
 
 const SPACE = "space-1";
@@ -9,6 +11,12 @@ const READER = "reader-1";
 const AGENT = "agent-1";
 
 describe("retrieval source policy", () => {
+  it("judges every registered provenance source type as a lineage edge or as domain-owned", () => {
+    // A type added to the registry without a decision here would leave every object it derives unverifiable.
+    expect(provenanceSourceTypes().filter(type => !Object.hasOwn(PROVENANCE_EDGE, type))).toEqual([]);
+    expect(Object.keys(PROVENANCE_EDGE).sort()).toEqual([...provenanceSourceTypes()].sort());
+  });
+
   it("extracts source connection ids from explicit metadata and source refs", () => {
     expect(sourceConnectionIdsFromMetadata({
       source_connection_id: SOURCE,

@@ -3,3 +3,7 @@ import {HttpError} from '../routeUtils/common.js';
 export class KnowledgeProfileValidationError extends HttpError {
  constructor(message:string){super(422,message);}
 }
+
+export class AffiliationArchiveDateError extends HttpError {
+  constructor(message: string) { super(422, message); }
+}

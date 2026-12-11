@@ -1,6 +1,7 @@
 import { registerOperationAdapters } from '../systemActions/operations/routeAdapter.js';
 import { ReadingService } from "./readingService.js";
-import { ReadingPreferences } from "./readingPreferences.js";
+import { readingPreferencePersonRead } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import type { FastifyInstance } from "fastify";
 import { ReadingQuerySchema } from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
@@ -41,14 +42,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     {method:'PATCH',url:'/api/v1/spaces/:spaceId/projects/:projectId/reading/items/:itemId/state',operation:'reading.project_state.set',spaceParam:'spaceId',params:{projectId:'project_id',itemId:'item_id'}},
   ]);
   const preferencePath = "/api/v1/spaces/:spaceId/projects/:projectId/reading-preference";
-  app.get(preferencePath, async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    if (params(request).spaceId !== identity.spaceId) return reply.code(404).send({ detail: "Space not found" });
-    try {
-      return reply.send(await new ReadingPreferences(dbPool(context.config)).get(identity, params(request).projectId ?? ""));
-    } catch (error) { return sendRouteError(reply, error); }
-  });
+  // Shared with the personal Assistant (`reading.preference`): the same read, body and refusals.
+  registerPersonReadRoute(app, readingPreferencePersonRead, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => readingPreferencePersonRead.deps(dbPool(context.config)));
   registerOperationAdapters(app, context.config, [{
     method: 'PUT', url: preferencePath, operation: 'reading.preference.set',
     spaceParam: 'spaceId', params: { projectId: 'project_id' },
@@ -106,7 +102,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       const episodes = await new PgSourceAnnotationRepository(dbPool(context.config)).episodeSummaries(spaceId, {
         responsibleUserId: identity.userId,
       });
-      return reply.send({ episodes: episodes.map(({ responsible_user_id: _owner, ...episode }) => episode) });
+      // `unconnected_count` is the notice's attribution record (`recoveryAttribution`), not part of this route's shape.
+      return reply.send({ episodes: episodes.map(({ responsible_user_id: _owner, unconnected_count: _unconnected, ...episode }) => episode) });
     } catch (error) {
       return sendRouteError(reply, error);
     }

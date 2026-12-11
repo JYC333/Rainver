@@ -1,7 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
-import { ResearchScanTimeline } from './ResearchScanTimeline'
 import { ProjectResearchStandingPanel } from './ProjectResearchStandingPanel'
 import { projectResearchApi } from '../../api/client'
 
@@ -63,13 +62,4 @@ describe('ProjectResearchStandingPanel', () => {
       expect(projectResearchApi.retryStandingBatch).toHaveBeenCalledWith('project-1', 'blocked-1')
     })
   })
-})
-
-it('links a completed scan update to the explicit standing tab', () => {
-  render(<ResearchScanTimeline projectId="project-1" monitoringActive summaries={[{
-    workflow_id: 'workflow-1', scan_date: '2026-10-24', new_item_count: 1,
-    relevant_count: 1, maybe_count: 0, supports_count: 1, contradicts_count: 0,
-    new_direction_count: 0, comparisons: [], integrity_alerts: [],
-  } as never]} />)
-  expect(screen.getByRole('link', { name: 'View update' })).toHaveAttribute('href', '/projects/project-1/inquiry')
 })

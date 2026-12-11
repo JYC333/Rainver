@@ -6,6 +6,7 @@ export const QuotaRecoverySchema = z.object({
   auto_continue: z.boolean(),
   can_switch_model: z.boolean().optional(),
   settings_model_switch: z.boolean().optional(),
+  settings_auto_continue: z.boolean().optional(),
   switched_model: z.string().min(1).max(512).optional(),
   refused_at: ISODateTimeSchema,
   intent_at: ISODateTimeSchema,

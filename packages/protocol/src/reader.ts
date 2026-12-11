@@ -20,6 +20,15 @@ export const ReaderAnnotationCreateSchema = z.object({
   anchor_json: z.record(z.string(), z.unknown()),
   color: z.string().optional(),
   label: z.string().optional(),
+  /**
+   * The body version the quote was taken on, as the document read named it (`artifact_id`, `source_snapshot_id`;
+   * both null for a Source item's excerpt). The server proves it only when it is the version it actually parses and
+   * shows the writer now and the quote is that body's text at the anchor's range; an annotation of a Source item without
+   * a proven version is kept, and never given to the personal Assistant's model.
+   */
+  document_version: z.object({
+    artifact_id: z.string().min(1).max(64).nullable(), source_snapshot_id: z.string().min(1).max(64).nullable(),
+  }).strict().optional(),
 }).strict();
 export type ReaderAnnotationCreate = z.infer<typeof ReaderAnnotationCreateSchema>;
 

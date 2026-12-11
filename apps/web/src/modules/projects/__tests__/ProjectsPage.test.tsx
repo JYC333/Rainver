@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
@@ -144,4 +144,45 @@ describe('ProjectsPage', () => {
     expect(screen.queryByRole('button', { name: /^Delivery/ })).not.toBeInTheDocument()
     expect(within(screen.getByRole('dialog')).getAllByRole('textbox')).toHaveLength(1)
   })
+})
+
+it('keeps archived results when the earlier active request finishes later', async () => {
+  type Page = Awaited<ReturnType<typeof projectsApi.list>>
+  let finishActive!: (page: Page) => void
+  const page = (name: string, status: string) => ({
+    items: [{ id: status, name, status, updated_at: '2026-07-01T00:00:00Z' }],
+    total: 1, limit: 100, offset: 0,
+  }) as Page
+  vi.mocked(projectsApi.list)
+    .mockImplementationOnce(() => new Promise(resolve => { finishActive = resolve }))
+    .mockResolvedValueOnce(page('Archived project', 'archived'))
+  render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
+  await userEvent.click(screen.getByRole('button', { name: 'Active' }))
+  await userEvent.click(await screen.findByRole('option', { name: 'Archived' }))
+  expect(await screen.findByText('Archived project')).toBeVisible()
+  await act(async () => finishActive(page('Old active project', 'active')))
+  expect(screen.getByText('Archived project')).toBeVisible()
+  expect(screen.queryByText('Old active project')).not.toBeInTheDocument()
+})
+
+it('opens the next project page and resets pagination when switching status', async () => {
+  vi.mocked(projectsApi.list).mockImplementation(async params => ({
+    items: [{
+      id: String(params?.offset ?? 0),
+      name: params?.status === 'archived' ? 'Archived result' : params?.offset ? 'Older project' : 'Recent project',
+      status: params?.status,
+      updated_at: '2026-07-01T00:00:00Z',
+    }],
+    total: params?.status === 'archived' ? 1 : 101,
+    limit: 100,
+    offset: params?.offset ?? 0,
+  }) as Awaited<ReturnType<typeof projectsApi.list>>)
+  render(<MemoryRouter><ProjectsPage /></MemoryRouter>)
+  await userEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+  expect(await screen.findByText('Older project')).toBeVisible()
+  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'active', limit: 100, offset: 100 })
+  await userEvent.click(screen.getByRole('button', { name: 'Active' }))
+  await userEvent.click(await screen.findByRole('option', { name: 'Archived' }))
+  expect(await screen.findByText('Archived result')).toBeVisible()
+  expect(projectsApi.list).toHaveBeenLastCalledWith({ status: 'archived', limit: 100, offset: 0 })
 })

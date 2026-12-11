@@ -1,3 +1,6 @@
+import {InquiryThreadService} from '../src/modules/inquiry/threadService.js';
+import {createBoundResearchOperation} from '../src/modules/projectResearch/researchProblemCalls.js';
+import {createResearchWorkflow} from '../src/modules/projectResearch/workflowOntology.js';
 // Demotion disclosure titles over real producers and the real content-policy
 // writer: a report-derived Proposal and a shared Source analysis named by a
 // consuming Run follow their own detail readers at creation, readback and
@@ -80,6 +83,32 @@ const stored=async(id:string)=>(await db.pool.query('SELECT exposure_snapshot_js
 type Exposure={consuming_runs:Array<{run_id:string;title:string}>;shared_derived_outputs:Array<{id:string;title:string;link:string}>};
 const title=(body:{exposure:Exposure},id:string)=>[...body.exposure.consuming_runs.map(r=>[r.run_id,r.title]),...body.exposure.shared_derived_outputs.map(o=>[o.id,o.title])].find(([k])=>k===id)?.[1];
 const refusal=async(p:Promise<unknown>)=>p.then(()=>null,(error:{statusCode?:number;responseBody?:unknown})=>({status:error.statusCode,metadata:error.responseBody}));
+
+it('keeps a disclosure actionable when a linked artifact origin needs reconciliation',async()=>{
+ const source=await sourceArtifact();
+ const run=await consumingRun({type:'artifact',id:source},owner,'Owner instruction');
+ const output=await runOutput(run,'Unreleased output title','full');
+ const thread=String((await new InquiryThreadService(db.pool).createThread(as(owner),project,{kind:'question',statement:'Why did the experiment fail?'})).id);
+ const workflow=randomUUID(),key=randomUUID();
+ await createResearchWorkflow(db.pool,{id:workflow,spaceId:space,projectId:project,title:'Evidence workflow',status:'active',state:{},startedByUserId:owner,primaryThreadId:thread,now:new Date().toISOString()});
+ const operation=await createBoundResearchOperation(db.pool,as(owner),project,{
+  title:'Bound evidence call',intentText:'Find the cause',status:'active',steps:[],
+  progress:{schema_version:'project_research_operation.v1',workflow_id:workflow,thread_scope:[{thread_id:thread,version:1,kind:'question',statement:'Why did the experiment fail?'}],idempotency:{key,fingerprint:key},history:{max_items:20},channel_ids:[]},
+ });
+ await db.pool.query(`UPDATE project_operations
+   SET progress_json=progress_json||jsonb_build_object('artifact_ids',jsonb_build_array($2::text))
+   WHERE id=$1`,[operation.id,output]);
+ const baseline=await disclose('artifact',source);
+ expect(title(await readBack('artifact',source,baseline),output)).toBe('Unreleased output title');
+
+ await db.pool.query(`UPDATE project_operations SET research_call_json=research_call_json-'problem_revision' WHERE id=$1`,[operation.id]);
+ await expect(new PgArtifactRepository(db.pool,config()).getVisible(space,owner,output))
+  .rejects.toMatchObject({statusCode:409,message:'Research call binding requires reconciliation'});
+
+ const disclosure=await disclose('artifact',source);
+ expect(title(await readBack('artifact',source,disclosure),output)).toBe(`Artifact ${output.slice(0,8)}`);
+ expect(await refusal(confirm('artifact',source,disclosure))).toBeNull();
+});
 
 it('releases a report-derived Proposal title only while its report closure is releasable, at creation, readback and confirmation',async()=>{
  // The real producer chain: a Source-derived Knowledge item → Brief → Claim

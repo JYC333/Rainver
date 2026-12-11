@@ -1,5 +1,5 @@
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
-import { saveConversationModelSwitch, conversationModelSwitchAllowed } from "../src/modules/sessions/conversationQuotaPolicy.js";
+import { conversationAutoContinueAllowed, saveConversationModelSwitch, conversationModelSwitchAllowed } from "../src/modules/sessions/conversationQuotaPolicy.js";
 import { conversationTurnTaken } from "../src/modules/sessions/conversationRuntimeSessionRepository.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,6 +21,8 @@ import { withDbTransaction } from "../src/modules/routeUtils/common.js";
 import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { runsModule } from "../src/modules/runs/index.js";
+import { agentsModule } from "../src/modules/agents/index.js";
+import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { loadConfig } from "../src/config.js";
 import { __setRunsIdentityForTests } from "../src/modules/runs/routes.js";
 import type { FastifyInstance } from "fastify";
@@ -644,6 +646,42 @@ describe("explicit native model switching", () => {
     await supervise();
     expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(Date.now() + 1000) })).toBe(1);
     expect((await jobs())[0].payload_json.supervisor_attempt).toBe(2);
+  });
+  it.for([false, true])("uses the conversation's same-model preference and rechecks it at reset (revoked: %s)", async (revoked, ctx) => {
+    if (!db.available) return ctx.skip();
+    await advertise();
+    const repository = new PgRunRepository(db.pool);
+    const before = (await repository.getRun(SPACE, RUN))!;
+    app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [agentsModule, systemActionsModule]);
+    __setAuthIdentityForTests({ spaceId: SPACE, userId: USER });
+    const catalog = () => app!.inject({ url: `/api/v1/agents/${AGENT}/conversation-backends?session_id=${SESSION}` });
+    const save = (enabled: boolean) => app!.inject({
+      method: "POST", url: "/api/v1/actions/conversation.session_config.save",
+      headers: { "idempotency-key": randomUUID() },
+      payload: { agent_id: AGENT, session_id: SESSION, allow_quota_auto_continue: enabled },
+    });
+    expect((await catalog()).json()).toMatchObject({ allow_quota_auto_continue: false, allow_quota_model_switch: false });
+    const saved = await save(true);
+    expect(saved.statusCode, saved.body).toBe(200);
+    expect((await catalog()).json()).toMatchObject({ allow_quota_auto_continue: true, allow_quota_model_switch: false });
+    const otherSession = randomUUID();
+    await db.pool.query(`INSERT INTO sessions (id, space_id, user_id, agent_id, project_id, status, created_at, updated_at)
+      VALUES ($1,$2,$3,$4,$5,'active',now(),now())`, [otherSession, SPACE, USER, AGENT, PROJECT]);
+    expect(await conversationAutoContinueAllowed(db.pool, SPACE, otherSession, USER)).toBe(false);
+    expect(await conversationAutoContinueAllowed(db.pool, SPACE, SESSION, randomUUID())).toBe(false);
+    await supervise();
+    const held = await marker();
+    expect(held.recovery).toMatchObject({ auto_continue: true, settings_auto_continue: true, can_switch_model: true });
+    expect(held.recovery.switched_model).toBeUndefined();
+    expect((await repository.getRun(SPACE, RUN))!.model_override_json).toEqual(before.model_override_json);
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota })).toBe(0);
+    if (revoked) {
+      const response = await save(false);
+      expect(response.statusCode, response.body).toBe(200);
+    }
+    expect(await releaseHeldRuns(db.pool, { source: emptyQuota, now: new Date(Date.parse(held.resets_at) + 1000) })).toBe(revoked ? 0 : 1);
+    expect(await jobs()).toHaveLength(revoked ? 0 : 1);
+    if (revoked) expect((await marker()).recovery).toMatchObject({ auto_continue: false, pause_reason: "user" });
   });
   it("waits for consent then switches within the same native session and existing attempt budget", async ctx => {
     if (!db.available) return ctx.skip();

@@ -26,6 +26,24 @@ export interface SourcePostProcessingRetrievalContextRef {
   source_refs?: Record<string, unknown>[];
 }
 
+/**
+ * The Project public summary version a run's context was written with, and
+ * that version's whole Source lineage then (`citedSourceLineages` over its own
+ * `source_refs`): every connection it carries, directly or through a cited
+ * Note, Memory entry or Artifact, the Notes on the way, and the objects it
+ * cites. Recorded on the Artifacts the run writes, whose Source lineage
+ * carries them.
+ */
+export interface SourcePostProcessingProjectSummaryBinding {
+  project_id: string;
+  publication_id: string | null;
+  source_draft_version: number | null;
+  published_at: string | null;
+  source_connection_ids: string[];
+  source_note_ids: string[];
+  cited_refs: { resource_type: string; id: string }[];
+}
+
 export interface SourcePostProcessingRetrievalContextSnapshot {
   enabled: boolean;
   query: string | null;
@@ -33,6 +51,7 @@ export interface SourcePostProcessingRetrievalContextSnapshot {
   pinned: SourcePostProcessingRetrievalContextRef[];
   items: SourcePostProcessingRetrievalContextRef[];
   errors?: Array<{ domain: SourcePostProcessingRetrievalDomain | "project"; message: string }>;
+  project_summary_bindings?: SourcePostProcessingProjectSummaryBinding[];
 }
 
 export function renderInstruction(input: {

@@ -123,6 +123,32 @@ async function issuedFor(runtime: AuthRuntime, email: string): Promise<string[]>
 }
 
 describe("browser accounts", () => {
+  it("parses browser JSON when migrating and saving a keyboard shortcut", async () => {
+    if (!db.available) return;
+    const config = authConfig();
+    await account(config, "a@example.test");
+    const app = buildModuleServer(config, [authModule]);
+    const browser = new Browser();
+    const url = "/api/v1/me/keyboard-shortcuts/voice_record";
+    const binding = { code: "AltRight", alt: false, ctrl: false, meta: false, shift: false };
+    try {
+      expect((await signIn(app, browser, "a@example.test")).statusCode).toBe(200);
+      const headers = { origin: config.frontendUrl, cookie: browser.header(), "content-type": "application/json" };
+      const save = (payload: object) => app.inject({ method: "PUT", url, headers, payload: JSON.stringify(payload) });
+      const imported = await save({ binding, import_if_missing: true });
+      expect(imported.statusCode).toBe(200);
+      expect(imported.json()).toEqual({ binding });
+      expect((await save({ binding: { ...binding, code: "Escape" } })).statusCode).toBe(400);
+      expect((await save({ binding: null })).statusCode).toBe(200);
+      expect((await save({ binding, import_if_missing: true })).json()).toEqual({ binding: null });
+      const current = await app.inject({ method: "GET", url, headers: { cookie: browser.header() } });
+      expect(current.statusCode).toBe(200);
+      expect(current.json()).toEqual({ binding: null });
+    } finally {
+      await app.close();
+    }
+  });
+
   it("adds an existing account beside the current one and switches between them across a restart", async () => {
     if (!db.available) return;
     const config = authConfig();

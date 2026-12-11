@@ -7,7 +7,7 @@ import {Button} from '../../components/ui/button'
 import {usePeriodicRefresh} from '../../hooks/usePeriodicRefresh'
 import {useAppTranslation} from '../../i18n'
 import {useConversationScope} from './ConversationScope'
-import {WorkspaceChangeList,workspaceIntegrationProgressKey,workspaceRunActive} from '../runs/WorkspaceChangeList'
+import {WorkspaceChangeList,workspaceIntegrationAttentionKey,workspaceIntegrationProgressKey,workspaceRunActive} from '../runs/WorkspaceChangeList'
 
 /**
  * Unfinished workspace work of the whole conversation that no loaded turn
@@ -61,14 +61,17 @@ export function ConversationPendingWork({conversationId,presented,refreshToken,a
  if(!remaining.length&&!(cursor&&moreError))return null
  const pending=remaining.filter(item=>!item.change.cleanup_only)
  const cleanup=remaining.some(item=>item.change.cleanup_only)
- const attention=pending.some(item=>item.change.state==='blocked'||item.change.lifecycle?.phase==='blocked')
+ const attention=new Set(pending.flatMap(({change})=>{
+  const key=workspaceIntegrationAttentionKey(change)??(change.state==='blocked'||change.lifecycle?.phase==='blocked'?'agent_workspaces_ui.turn_summary.status.attention':null)
+  return key?[key]:[]
+ }))
  return <details className="w-full min-w-0 rounded-md border border-border bg-muted/20 px-2.5 py-1.5 text-xs" data-testid="conversation-pending-work">
   <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-1.5 [&::-webkit-details-marker]:hidden">
    <GitBranch className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true"/>
    <span className="font-medium">{cleanup&&!pending.length?t('agent_workspaces_ui.turn_summary.cleanup_attention'):t(cursor?'agent_workspaces_ui.turn_summary.pending_title_more':'agent_workspaces_ui.turn_summary.pending_title',{count:pending.length})}</span>
    {cleanup&&pending.length>0&&<Badge variant="warning" role="status">{t('agent_workspaces_ui.turn_summary.cleanup_attention')}</Badge>}
    {[...new Set(progress)].map(key=><Badge key={key} variant="muted" role="status">{t(key)}</Badge>)}
-   {attention&&<Badge variant="warning" role="status">{t('agent_workspaces_ui.turn_summary.status.attention')}</Badge>}
+   {[...attention].map(key=><Badge key={key} variant="warning" role="status">{t(key)}</Badge>)}
   </summary>
   <div className="mt-2 border-t border-border pt-2">
    {remaining.length>0&&<WorkspaceChangeList entries={remaining.map(item=>({change:item.change,runId:item.run.id,runSucceeded:item.run.status==='succeeded',runActive:workspaceRunActive(item.run.status),agentLabel:agentName(item.run.agent_id)}))} onChanged={refresh} showRunLink/>}

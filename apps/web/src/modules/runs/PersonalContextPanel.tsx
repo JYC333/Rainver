@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Eye, History, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { personalMemoryGrantsApi } from '../../api/client'
@@ -32,9 +32,9 @@ function fmt(dt: string | null | undefined) {
 }
 
 function clampInt(value: string, fallback: number, min: number, max: number) {
-  const parsed = Number.parseInt(value, 10)
-  if (!Number.isFinite(parsed)) return fallback
-  return Math.max(min, Math.min(max, parsed))
+  const parsed = Number(value)
+  if (!value.trim() || !Number.isFinite(parsed)) return fallback
+  return Math.max(min, Math.min(max, Math.trunc(parsed)))
 }
 
 function buildSafeMemoryFilter(maxItems: number): PersonalMemoryGrantSafeMemoryFilter {
@@ -114,7 +114,10 @@ export function PersonalContextPanel({ run, currentUserId, personalSpaceId, spac
     void loadGrants()
   }, [loadGrants])
 
+  const previewRequest = useRef(0)
+
   async function previewGrant() {
+    const request = ++previewRequest.current
     setPreviewing(true)
     setPreview(null)
     setPreviewError(null)
@@ -130,9 +133,9 @@ export function PersonalContextPanel({ run, currentUserId, personalSpaceId, spac
         read_expires_in_seconds: safeExpires,
         memory_filter: buildSafeMemoryFilter(safeMaxItems),
       })
-      setPreview(result)
+      if (request === previewRequest.current) setPreview(result)
     } catch (e) {
-      setPreviewError(errMsg(e))
+      if (request === previewRequest.current) setPreviewError(errMsg(e))
     } finally {
       setPreviewing(false)
     }
@@ -140,8 +143,10 @@ export function PersonalContextPanel({ run, currentUserId, personalSpaceId, spac
 
   /** A preview answers one set of parameters; editing them withdraws it, so Allow never acts on parameters nobody previewed. */
   function changeParameter(set: (value: string) => void, value: string) {
+    ++previewRequest.current
     set(value)
     setPreview(null)
+    setPreviewError(null)
   }
 
   async function createGrant() {

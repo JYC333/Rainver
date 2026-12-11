@@ -18,7 +18,7 @@ describe("ProjectResearchRetryService", () => {
       .retry(identity, "project", operation.id);
 
     expect(result).toEqual({ id: operation.id });
-    expect(ports.ensureProcessingBatchSize).toHaveBeenCalledWith(identity, ["rule"]);
+    expect(ports.ensureProcessingBatchSize).toHaveBeenCalledWith(identity, "project", ["rule"]);
     expect(ports.setState).toHaveBeenCalledWith(
       operation,
       expect.objectContaining({ current_stage: "screening", stage_state: "running" }),

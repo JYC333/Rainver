@@ -6,14 +6,16 @@ import { subscribeNoteChanged } from '../../core/noteEvents'
 import { FolderPlus, Plus, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiRequestError, notesApi, notesCollectionsApi, notesTreeApi } from '../../api/client'
+import { useCurrentUserId } from '../../contexts/AuthContext'
 import { useSpace } from '../../contexts/SpaceContext'
 import { cn, errMsg } from '../../lib/utils'
-import type { Note, NoteCollection, NoteSummary } from '../../types/api'
+import type { Note, NoteCollection, NoteSummary, NoteTreeEntry } from '../../types/api'
 import { DocumentTab } from '../../components/ui/document-tab'
 import { Button } from '../../components/ui/button'
 import { Label } from '../../components/ui/label'
 import { Input } from '../../components/ui/input'
 import { Select } from '../../components/ui/select'
+import { Pagination } from '../../components/ui/pagination'
 import { Skeleton } from '../../components/ui/skeleton'
 import { emptyRichTextDocument, richTextSnapshotFromDocument } from '../../components/editor'
 import {
@@ -51,6 +53,8 @@ import {
 } from './notesPageModel'
 import { useAppTranslation } from '../../i18n'
 
+const NOTES_PAGE_SIZE = 200
+
 type CollectionDialogState =
   | { mode: 'create-root'; collection?: undefined }
   | { mode: 'create-child'; collection: NoteCollection }
@@ -79,6 +83,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
   const { t } = useAppTranslation()
   const navigate = useNavigate()
   const { activeSpaceId } = useSpace()
+  const accountId = useCurrentUserId()
   const location = useLocation()
   const noteId = activeNoteIdFromPath(scope.basePath, stripSpacePrefix(location.pathname))
 
@@ -86,13 +91,14 @@ export default function NotesPage({ scope }: NotesPageProps) {
   const [collectionsLoading, setCollectionsLoading] = useState(true)
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null)
 
-  const [notes, setNotes] = useState<NoteSummary[]>([])
+  const [notes, setNotes] = useState<(NoteTreeEntry & { excerpt?: string | null })[]>([])
   // Every note in the space, nested under its folder in the tree.
-  const [allNotes, setAllNotes] = useState<NoteSummary[]>([])
+  const [allNotes, setAllNotes] = useState<NoteTreeEntry[]>([])
   const [collapsedCollections, setCollapsedCollections] = useState<Set<string>>(() => new Set())
   const [resolvedTitles, setResolvedTitles] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
+  const [mobileSearch, setMobileSearch] = useState(false)
 
   // The tree, the note query and the open tabs are all scoped to one folder's
   // subtree. It is a mode over the single tree, not a second page.
@@ -167,22 +173,58 @@ export default function NotesPage({ scope }: NotesPageProps) {
   )
   const scopedCollectionById = useMemo(() => new Map(scopedCollections.map(c => [c.id, c])), [scopedCollections])
   const scopeCollectionIds = useMemo(() => (hoistedIds ? [...hoistedIds] : null), [hoistedIds])
+  // A temporary folder focus narrows the list, but links can open any
+  // visible Note in the pinned Project subtree.
+  const projectCollectionIds = useMemo(
+    () => hoistedCollectionIds(visibleCollections, pinnedRootId),
+    [visibleCollections, pinnedRootId],
+  )
+  const inventoryCollectionIds = useMemo(
+    () => projectCollectionIds ? [...projectCollectionIds] : scopeCollectionIds,
+    [projectCollectionIds, scopeCollectionIds],
+  )
+  const projectNoteIds = useMemo(() => new Set(projectCollectionIds
+    ? allNotes.filter(note => note.placements.some(placement => projectCollectionIds.has(placement.collection_id)))
+      .map(note => encodeURIComponent(note.id))
+    : []), [allNotes, projectCollectionIds])
+  const resolveRelatedPath = useCallback((path: string) => {
+    const match = /^\/knowledge\/notes\/([^/?#]+)([?#].*)?$/.exec(path)
+    return match && projectNoteIds.has(match[1])
+      ? `${scope.basePath}/${match[1]}${match[2] ?? ''}`
+      : path
+  }, [projectNoteIds, scope.basePath])
   // Until the collections have loaded the hoisted subtree is unknown, and an
   // unscoped fetch would briefly pull in notes this surface must not show.
   const scopeReady = !hoistRootId || !collectionsLoading
   const selectedCollection = selectedCollectionId ? scopedCollectionById.get(selectedCollectionId) ?? null : null
   const canCreateNote = Boolean(activeSpaceId) && selectedCollection?.system_role !== 'archive'
   const searchQuery = query.trim()
+  const listScope = JSON.stringify([activeSpaceId, scope.tabsScopeKey, hoistRootId, selectedCollectionId, searchQuery])
+  const [position, setPosition] = useState({ scope: listScope, offset: 0 })
+  const [listTotal, setListTotal] = useState<number | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const offset = position.scope === listScope ? position.offset : 0
+  if (position.scope !== listScope) {
+    setPosition({ scope: listScope, offset: 0 })
+    setLoading(true)
+  }
+  const changeNotesPage = (nextOffset: number) => {
+    setLoading(true)
+    setPosition({ scope: listScope, offset: nextOffset })
+  }
 
   const parentOptions = useMemo(() => {
-    const excluded = collectionDialog?.mode === 'move' ? collectionDialog.collection.id : null
+    const excluded = collectionDialog?.mode === 'move'
+      ? hoistedCollectionIds(collections, collectionDialog.collection.id)
+      : null
+    const projectIds = hoistedCollectionIds(visibleCollections, pinnedRootId)
     return [
-      { value: ROOT_PARENT, label: 'Root' },
+      ...(pinnedRootId ? [] : [{ value: ROOT_PARENT, label: 'Root' }]),
       ...visibleCollections
-        .filter(c => c.id !== excluded)
+        .filter(c => !excluded?.has(c.id) && (!projectIds || projectIds.has(c.id)))
         .map(c => ({ value: c.id, label: collectionPath(c, collectionById) })),
     ]
-  }, [collectionById, collectionDialog, visibleCollections])
+  }, [collectionById, collectionDialog, collections, pinnedRootId, visibleCollections])
 
   const loadCollections = useCallback(async (options: { silent?: boolean } = {}) => {
     if (!activeSpaceId) {
@@ -211,13 +253,17 @@ export default function NotesPage({ scope }: NotesPageProps) {
    */
   // Every keystroke and folder change starts a new list request; only the
   // latest one may write the list, however the answers are ordered.
+  const noteMoveEpoch = useRef(0)
   const notesRequestRef = useRef(0)
   const loadNotes = useCallback(async () => {
     const requestId = ++notesRequestRef.current
-    const current = () => requestId === notesRequestRef.current
+    const epoch = noteMoveEpoch.current
+    const current = () => requestId === notesRequestRef.current && epoch === noteMoveEpoch.current
+    setListError(null)
     const inScope = scopeCollectionIds === null || scopeCollectionIds.length > 0
     if (!activeSpaceId || !scopeReady || !inScope || (!searchQuery && !selectedCollectionId)) {
       setNotes([])
+      setListTotal(null)
       setLoading(false)
       return
     }
@@ -228,39 +274,64 @@ export default function NotesPage({ scope }: NotesPageProps) {
         ...(searchQuery
           ? { q: searchQuery, ...(scopeCollectionIds ? { collection_ids: scopeCollectionIds } : {}) }
           : { collection_id: selectedCollectionId! }),
-        status: showingArchive ? 'archived' : undefined,
-        limit: 200,
+        status: showingArchive ? 'archived' : 'active',
+        limit: NOTES_PAGE_SIZE,
+        offset,
       })
       if (!current()) return
+      setListTotal(page.total)
       setNotes(showingArchive ? page.items : hideArchivedOrDeletedNotes(page.items))
     } catch (e) {
       if (!current()) return
-      toast.error(errMsg(e))
+      setListError(errMsg(e))
+      setListTotal(null)
       setNotes([])
     } finally {
-      if (current()) setLoading(false)
+      if (requestId === notesRequestRef.current) setLoading(false)
     }
-  }, [activeSpaceId, scopeCollectionIds, scopeReady, searchQuery, selectedCollection?.system_role, selectedCollectionId])
+  }, [activeSpaceId, listScope, offset, scopeCollectionIds, scopeReady, searchQuery, selectedCollection?.system_role, selectedCollectionId])
 
-  const loadAllNotes = useCallback(async () => {
-    const inScope = scopeCollectionIds === null || scopeCollectionIds.length > 0
+  const allNotesRequestRef = useRef(0)
+  const inventoryReady = useRef(false)
+  const pendingNoteMoves = useRef(0)
+  const loadAllNotes = useCallback(async (reconciling = false) => {
+    if (!reconciling && pendingNoteMoves.current) return
+    const epoch = noteMoveEpoch.current
+    inventoryReady.current = false
+    const requestId = ++allNotesRequestRef.current
+    const inScope = inventoryCollectionIds === null || inventoryCollectionIds.length > 0
     if (!activeSpaceId || !scopeReady || !inScope) {
       setAllNotes([])
       return
     }
     try {
-      const page = await notesApi.list({
-        ...(scopeCollectionIds ? { collection_ids: scopeCollectionIds } : {}),
-        limit: 200,
-      })
-      setAllNotes(hideArchivedOrDeletedNotes(page.items))
-    } catch {
+      const collected = new Map<string, NoteTreeEntry>()
+      let cursor: string | undefined
+      do {
+        const page = await notesTreeApi.entries(inventoryCollectionIds, cursor)
+        if (requestId !== allNotesRequestRef.current || (!reconciling && epoch !== noteMoveEpoch.current)) return
+        for (const note of page.items) collected.set(note.id, note)
+        cursor = page.next_cursor ?? undefined
+      } while (cursor)
+      setAllNotes(hideArchivedOrDeletedNotes([...collected.values()]))
+      inventoryReady.current = true
+    } catch (error) {
+      if (reconciling) toast.error(errMsg(error))
       // Tree nesting is best-effort; the center list surfaces hard load errors.
     }
-  }, [activeSpaceId, scopeCollectionIds, scopeReady])
+  }, [activeSpaceId, inventoryCollectionIds, scopeReady])
+
+  const latestNoteLoads = useRef<{ list: typeof loadNotes; tree: typeof loadAllNotes } | null>(null)
+  useEffect(() => {
+    latestNoteLoads.current = { list: loadNotes, tree: loadAllNotes }
+    return () => { latestNoteLoads.current = null }
+  }, [loadNotes, loadAllNotes])
 
   useEffect(() => { loadCollections() }, [loadCollections])
-  useEffect(() => { loadAllNotes() }, [loadAllNotes])
+  useEffect(() => {
+    void loadAllNotes()
+    return () => { allNotesRequestRef.current += 1 }
+  }, [loadAllNotes])
 
   // The selection follows the scope: hoisting into a folder whose subtree does
   // not contain the selected folder lands on the hoist root itself.
@@ -286,15 +357,33 @@ export default function NotesPage({ scope }: NotesPageProps) {
 
   useEffect(() => { writeHoistRoot(scope.tabsScopeKey, focusRootId) }, [scope.tabsScopeKey, focusRootId])
 
-  useEffect(() => { loadNotes() }, [loadNotes])
+  useEffect(() => {
+    void loadNotes()
+    return () => { notesRequestRef.current += 1 }
+  }, [loadNotes])
 
   // A capture can create the note it writes into, so the list and the tree have
   // to hear about it too — the open editor refreshing itself is not enough when
   // the note is not in the list yet.
-  useEffect(
-    () => subscribeNoteChanged(() => { void Promise.all([loadNotes(), loadAllNotes()]) }),
-    [loadAllNotes, loadNotes],
-  )
+  useEffect(() => {
+    let live = true
+    const versions = new Map<string, number>()
+    const unsubscribe = subscribeNoteChanged(({ noteId: changed }) => {
+      if (!changed || !activeSpaceId || !scopeReady || inventoryCollectionIds?.length === 0) return
+      void loadNotes()
+      if (!inventoryReady.current) { void loadAllNotes(); return }
+      const epoch = noteMoveEpoch.current
+      const inventoryRequest = allNotesRequestRef.current
+      const version = (versions.get(changed) ?? 0) + 1
+      versions.set(changed, version)
+      void notesTreeApi.entries(inventoryCollectionIds, undefined, changed).then(({ items }) => {
+        if (!live || epoch !== noteMoveEpoch.current || inventoryRequest !== allNotesRequestRef.current || versions.get(changed) !== version || pendingNoteMoves.current) return
+        const row = items.find(item => item.id === changed)
+        setAllNotes(current => row ? [...current.filter(item => item.id !== changed), row] : current.filter(item => item.id !== changed))
+      }).catch(() => { /* Keep the existing tree on transient failures. */ })
+    })
+    return () => { live = false; unsubscribe() }
+  }, [activeSpaceId, inventoryCollectionIds, loadAllNotes, loadNotes, scopeReady])
 
   useEffect(() => {
     if (prevSpace.current !== activeSpaceId) {
@@ -315,18 +404,18 @@ export default function NotesPage({ scope }: NotesPageProps) {
   const onNoteResolved = useCallback((n: Note) => {
     setResolvedTitles(prev => (prev[n.id] === n.title ? prev : { ...prev, [n.id]: n.title }))
     if (n.status === 'archived' || n.status === 'deleted') {
-      setNotes(prev => prev.filter(x => x.id !== n.id))
+      setNotes(prev => prev.filter(x => x.id !== n.id || (n.status === 'archived' && x.status === 'archived')))
       setAllNotes(prev => prev.filter(x => x.id !== n.id))
       return
     }
-    const upsert = (prev: NoteSummary[]) => {
+    const upsert = (prev: NoteTreeEntry[]) => {
       const idx = prev.findIndex(x => x.id === n.id)
       if (idx === -1) return [n, ...prev]
       const next = prev.slice()
       next[idx] = n
       return next
     }
-    setNotes(upsert)
+    setNotes(prev => prev.map(note => note.id === n.id ? n : note))
     setAllNotes(upsert)
   }, [])
 
@@ -343,21 +432,18 @@ export default function NotesPage({ scope }: NotesPageProps) {
   // the list is a set of titles with no place in the tree. A note in several
   // folders names them all rather than picking one arbitrarily.
   const folderNamesFor = useCallback(
-    (note: NoteSummary) => note.placements
+    (note: NoteTreeEntry) => note.placements
       .map(placement => collectionById.get(placement.collection_id)?.name)
       .filter((name): name is string => Boolean(name)),
     [collectionById],
   )
 
-  const titleFor = useCallback(
-    (id: string) => (
-      resolvedTitles[id]
-      ?? notes.find(n => n.id === id)?.title
-      ?? allNotes.find(n => n.id === id)?.title
-      ?? 'Untitled note'
-    ),
-    [allNotes, resolvedTitles, notes],
-  )
+  const noteTitleById = useMemo(() => new Map([
+    ...allNotes.map(note => [note.id, note.title] as const),
+    ...notes.map(note => [note.id, note.title] as const),
+    ...Object.entries(resolvedTitles),
+  ]), [allNotes, notes, resolvedTitles])
+  const titleFor = useCallback((id: string) => noteTitleById.get(id) ?? 'Untitled note', [noteTitleById])
 
   const syncSelectedCollection = useCallback((collectionId: string | null | undefined) => {
     if (!collectionId || !scopedCollectionById.has(collectionId)) return
@@ -380,10 +466,16 @@ export default function NotesPage({ scope }: NotesPageProps) {
     syncSelectedCollection(inScope?.collection_id)
   }, [allNotes, notes, scopedCollectionById, syncSelectedCollection])
 
+  const closeMobileSearch = useCallback(() => {
+    setMobileSearch(false)
+    setQuery('')
+  }, [])
+
   const openNote = useCallback((id: string) => {
+    if (mobileSearch) closeMobileSearch()
     syncSelectedCollectionForNote(id)
     navigate(`${scope.basePath}/${id}`)
-  }, [navigate, scope.basePath, syncSelectedCollectionForNote])
+  }, [closeMobileSearch, mobileSearch, navigate, scope.basePath, syncSelectedCollectionForNote])
 
   const selectCollection = useCallback((id: string) => {
     setSelectedCollectionId(id)
@@ -450,12 +542,13 @@ export default function NotesPage({ scope }: NotesPageProps) {
   const restoreDeletedNotes = useCallback(async (targetNotes: NoteDeleteTarget[]) => {
     try {
       await Promise.all(targetNotes.map(note => notesApi.update(note.id, { status: restoreStatus(note.status) })))
-      await Promise.all([loadAllNotes(), loadNotes()])
+      const loads = latestNoteLoads.current
+      if (loads) await Promise.all([loads.tree(), loads.list()])
       toast.success(targetNotes.length === 1 ? 'Note restored' : `${targetNotes.length} notes restored`)
     } catch (e) {
       toast.error(errMsg(e))
     }
-  }, [loadAllNotes, loadNotes])
+  }, [])
 
   const softDeleteNotes = useCallback(async (targetNotes: NoteDeleteTarget[]) => {
     const uniqueNotes = [...new Map(targetNotes.map(note => [note.id, note])).values()]
@@ -478,11 +571,11 @@ export default function NotesPage({ scope }: NotesPageProps) {
     }
     if (failure) {
       toast.error(errMsg(failure.reason))
-      await Promise.all([loadAllNotes(), loadNotes()])
-      return false
     }
-    return true
-  }, [loadAllNotes, loadNotes, removeNoteIdsFromView, restoreDeletedNotes])
+    const loads = latestNoteLoads.current
+    if (loads) await Promise.all([loads.list(), failure ? loads.tree() : undefined])
+    return !failure
+  }, [removeNoteIdsFromView, restoreDeletedNotes])
 
   const archiveNotes = useCallback(async (targetNotes: Array<Pick<NoteSummary, 'id' | 'title'>>) => {
     const uniqueNotes = resolveDeleteTargets(targetNotes)
@@ -496,8 +589,9 @@ export default function NotesPage({ scope }: NotesPageProps) {
       toast.success(archivedNotes.length === 1 ? 'Note archived' : `${archivedNotes.length} notes archived`)
     }
     if (failure) toast.error(errMsg(failure.reason))
-    await Promise.all([loadAllNotes(), loadNotes()])
-  }, [loadAllNotes, loadNotes, removeNoteIdsFromView, resolveDeleteTargets])
+    const loads = latestNoteLoads.current
+    if (loads) await Promise.all([loads.tree(), loads.list()])
+  }, [removeNoteIdsFromView, resolveDeleteTargets])
 
   const deleteNotes = useCallback(async (targetNotes: Array<Pick<NoteSummary, 'id' | 'title'>>) => {
     const uniqueNotes = resolveDeleteTargets(targetNotes)
@@ -549,6 +643,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
         ...(targetCollection ? { collection_id: targetCollection.id } : {}),
       })
       onNoteResolved(note)
+      void latestNoteLoads.current?.list()
       toast.success('Note created')
       openNote(note.id)
     } catch (e) {
@@ -568,8 +663,8 @@ export default function NotesPage({ scope }: NotesPageProps) {
    * the top level would land outside the subtree the user is looking at. */
   function openCreateRoot() {
     const hoistRoot = hoistRootId ? scopedCollectionById.get(hoistRootId) : null
-    if (hoistRoot) {
-      openCreateChild(hoistRoot)
+    if (hoistRootId) {
+      if (hoistRoot) openCreateChild(hoistRoot)
       return
     }
     setCollectionDialog({ mode: 'create-root' })
@@ -613,6 +708,8 @@ export default function NotesPage({ scope }: NotesPageProps) {
 
   function submitCollectionDialog() {
     if (!collectionDialog) return
+    if ((collectionDialog.mode === 'move' || collectionDialog.mode === 'create-child')
+      && !parentOptions.some(option => option.value === collectionParentId)) return
     if (collectionDialog.mode !== 'move' && !collectionName.trim()) {
       toast.error('Folder name is required')
       return
@@ -720,6 +817,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
     try {
       const updated = await notesApi.addPlacement(targetNoteId, collectionId, shareWithProject)
       onNoteResolved(updated)
+      void latestNoteLoads.current?.list()
       toast.success(`Also placed in ${collectionById.get(collectionId)?.name ?? 'that folder'}`)
     } catch (e) {
       // Dropping a note into another Project's folder is a permission change,
@@ -751,6 +849,7 @@ export default function NotesPage({ scope }: NotesPageProps) {
     try {
       const updated = await notesApi.removePlacement(targetNoteId, collectionId)
       onNoteResolved(updated)
+      void latestNoteLoads.current?.list()
       toast.success(`Removed from ${collectionById.get(collectionId)?.name ?? 'that folder'}`)
     } catch (e) {
       if (e instanceof ApiRequestError && e.code === 'note_owning_entry_required') {
@@ -781,21 +880,22 @@ export default function NotesPage({ scope }: NotesPageProps) {
   }, [collectionById, entryDialog, visibleCollections])
 
   function dropNotes(updates: NoteMove[]) {
-    const optimisticAllNotes = applyNoteMoves(allNotes, updates)
-    const optimisticVisibleNotes = selectedCollectionId
-      ? optimisticAllNotes.filter(note => (
-        note.placements.some(placement => placement.collection_id === selectedCollectionId)
-        && (selectedCollection?.system_role === 'archive' ? note.status === 'archived' : note.status === 'active')
-      ))
-      : []
+    noteMoveEpoch.current += 1
+    pendingNoteMoves.current += 1
+    const movedIds = new Set(updates.map(update => update.noteId))
+    const incoming = allNotes.filter(note => movedIds.has(note.id))
     treeMutationQueue.enqueue({
       key: 'notes',
       apply: () => {
-        setAllNotes(optimisticAllNotes)
-        // While searching, the centre list is a query result over the whole
-        // surface, not the selected folder's contents — there is no local
-        // answer to what a move does to it, so it is left to the reconcile.
-        if (!searchQuery) setNotes(optimisticVisibleNotes)
+        setAllNotes(current => applyNoteMoves(current, updates))
+        if (!searchQuery && selectedCollectionId) {
+          setNotes(current => {
+            const listedIds = new Set(current.map(note => note.id))
+            return applyNoteMoves([...current, ...incoming.filter(note => !listedIds.has(note.id))], updates)
+              .filter(note => note.placements.some(placement => placement.collection_id === selectedCollectionId)
+                && (selectedCollection?.system_role === 'archive' ? note.status === 'archived' : note.status === 'active'))
+          })
+        }
       },
       persist: async () => {
         await notesTreeApi.reorder({
@@ -808,31 +908,71 @@ export default function NotesPage({ scope }: NotesPageProps) {
           })),
         })
       },
-      reconcile: async () => { await Promise.all([loadNotes(), loadAllNotes()]) },
-      // The search view above was deliberately not updated optimistically, so
-      // refresh it once the move has landed — without blocking the tree, which
-      // is already showing the new position.
-      afterSuccess: searchQuery ? () => { void loadNotes() } : undefined,
+      reconcile: async () => {
+        const loads = latestNoteLoads.current
+        if (loads) await Promise.all([loads.list(), loads.tree(true)])
+      },
+    })
+    void treeMutationQueue.whenIdle().then(() => {
+      pendingNoteMoves.current -= 1
+      const loads = latestNoteLoads.current
+      if (pendingNoteMoves.current === 0 && loads) void Promise.all([loads.list(), loads.tree()])
     })
   }
 
-  const noteTitleById = useMemo(
-    () => new Map(allNotes.map(note => [note.id, resolvedTitles[note.id] ?? note.title])),
-    [allNotes, resolvedTitles],
-  )
   const aside = scope.renderAside?.({
     noteTitleById,
     onNotesChanged: () => { void Promise.all([loadNotes(), loadAllNotes()]) },
   })
 
+  const listPane = (
+    <div className="h-full overflow-y-auto">
+      {!loading && listError !== null ? (
+        <div role="alert" className="space-y-2 p-6 text-sm text-destructive">
+          <p>{listError}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => void loadNotes()}>{t('pagination.retry')}</Button>
+            {offset > 0 && (
+              <Button size="sm" variant="outline" onClick={() => changeNotesPage(offset - NOTES_PAGE_SIZE)}>
+                {t('core_ui.pagination.previous')}
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : <NotesListPane
+        loading={loading || collectionsLoading}
+        hasSpace={Boolean(activeSpaceId)}
+        hasCollections={Boolean(searchQuery) || scopedCollections.length > 0}
+        collection={selectedCollection}
+        notes={notes}
+        searching={Boolean(searchQuery)}
+        creating={creating}
+        canCreateNote={canCreateNote}
+        onOpen={openNote}
+        onNew={createNote}
+        titleFor={titleFor}
+        folderNamesFor={folderNamesFor}
+      />}
+      {!loading && !collectionsLoading && listTotal !== null && (
+        <Pagination className="px-6 py-2" total={listTotal} limit={NOTES_PAGE_SIZE} offset={offset} onChange={changeNotesPage} />
+      )}
+    </div>
+  )
+
   const headerActions = (
-    <div className="flex items-center gap-2">
-      <div className="relative hidden sm:block">
+    <div className="flex flex-wrap items-center gap-2">
+      <Button size="icon" variant="outline" className="md:hidden"
+        aria-label={t('knowledge_ui.notes_edit.search')} aria-expanded={mobileSearch}
+        onClick={() => mobileSearch ? closeMobileSearch() : setMobileSearch(true)}>
+        <Search className="size-4" />
+      </Button>
+      <div className="relative hidden md:block">
         <Search className="size-4 absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
         <Input
           value={query}
           onChange={e => setQuery(e.target.value)}
-          placeholder="Search notes"
+          aria-label={t('knowledge_ui.notes_edit.search')}
+          placeholder={t('knowledge_ui.notes_edit.search')}
           className="h-8 w-44 pl-8"
         />
       </div>
@@ -854,7 +994,10 @@ export default function NotesPage({ scope }: NotesPageProps) {
       <div className="flex-1 min-h-0 flex">
         <aside
           aria-label="Notes organization"
-          className="hidden md:flex w-64 shrink-0 flex-col border-r border-border bg-card/40 overflow-y-auto p-2"
+          className={cn(
+            'w-64 shrink-0 flex-col border-r border-border bg-card/40 overflow-y-auto p-2',
+            noteId && searchQuery ? 'hidden' : 'hidden md:flex',
+          )}
         >
           {collectionsLoading ? (
             <div className="p-2 space-y-2">
@@ -940,35 +1083,51 @@ export default function NotesPage({ scope }: NotesPageProps) {
             </div>
           )}
 
-          <div className="flex-1 min-h-0">
-            {noteId ? (
-              // The editor owns its own scroll so its bottom status bar stays pinned.
-              <NoteEditor noteId={noteId} onNoteResolved={onNoteResolved} />
-            ) : (
-              <div className="h-full overflow-y-auto">
-                <NotesListPane
-                  loading={loading || collectionsLoading}
-                  hasSpace={Boolean(activeSpaceId)}
-                  hasCollections={scopedCollections.length > 0}
-                  collection={selectedCollection}
-                  notes={notes}
-                  searching={Boolean(searchQuery)}
-                  creating={creating}
-                  canCreateNote={canCreateNote}
-                  onOpen={openNote}
-                  onNew={createNote}
-                  titleFor={titleFor}
-                  folderNamesFor={folderNamesFor}
-                />
-              </div>
+          <div className="relative flex flex-1 min-h-0">
+            {noteId && searchQuery && (
+              <section aria-label={t('knowledge_ui.notes_edit.results')}
+                className="hidden w-64 shrink-0 border-r border-border bg-card/40 md:block">
+                {listPane}
+              </section>
             )}
+            {mobileSearch && (
+              <section aria-label={t('knowledge_ui.notes_edit.results')}
+                className="absolute inset-0 z-10 flex flex-col bg-background md:hidden">
+                <div className="shrink-0 border-b border-border p-3">
+                  <Input autoFocus value={query} onChange={e => setQuery(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Escape') closeMobileSearch() }}
+                    aria-label={t('knowledge_ui.notes_edit.search')}
+                    placeholder={t('knowledge_ui.notes_edit.search')} />
+                </div>
+                {searchQuery && <div className="min-h-0 flex-1">{listPane}</div>}
+              </section>
+            )}
+            <div className={cn('min-w-0 flex-1', mobileSearch && 'invisible md:visible')}>
+              {noteId ? (
+                // The editor owns its own scroll so its bottom status bar stays pinned.
+                <NoteEditor
+                  key={JSON.stringify([accountId, activeSpaceId])}
+                  noteId={noteId}
+                  openNotes={openIds.filter(id => !pinnedRootId || projectNoteIds.has(encodeURIComponent(id)))
+                    .map(id => ({ id, title: titleFor(id) }))}
+                  routeHash={location.hash}
+                  resolveRelatedPath={resolveRelatedPath}
+                  onNoteResolved={onNoteResolved}
+                />
+              ) : (
+                listPane
+              )}
+            </div>
           </div>
         </div>
 
         {aside && (
           <aside
             aria-label="Notes assistant"
-            className="hidden xl:flex w-[22rem] shrink-0 flex-col border-l border-border bg-card/40 p-3"
+            className={cn(
+              'hidden w-[22rem] shrink-0 flex-col border-l border-border bg-card/40 p-3',
+              noteId && searchQuery ? '2xl:flex' : 'xl:flex',
+            )}
           >
             {aside}
           </aside>

@@ -17,6 +17,8 @@ export interface ProjectSidecarConversationProps {
   projectId: string
   roomId: string
   sessionId: string
+  /** The panel's new-conversation draft in this Room. */
+  draftId?: string
   recipientAgentId?: string
   onClearRecipient: () => void
   conversations: RoomConversationRecord[]
@@ -49,6 +51,7 @@ export default function ProjectSidecarConversation(props: ProjectSidecarConversa
       recipientAgentId={props.recipientAgentId}
       onClearRecipient={props.onClearRecipient}
       conversationId={props.sessionId || null}
+      draftId={props.draftId}
       executionReady={props.executionReady}
       participantAgentIds={executionSummary?.state === 'initialized'
         ? (executionSummary.runtimes?.length ? executionSummary.runtimes : (executionSummary.runtime ? [executionSummary.runtime] : [])).map(pin => pin.agent_id)

@@ -9,4 +9,4 @@ export {
   type ReaderMark,
   type ReaderNode,
 } from "./document.js";
-export { markdownToReaderDocument } from "./markdown.js";
+export { markdownToReaderDocument, markdownToReaderDocumentBounded } from "./markdown.js";

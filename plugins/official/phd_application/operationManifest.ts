@@ -34,7 +34,7 @@ export const HistoryEntry = z.object({
 export type HistoryEntry = z.infer<typeof HistoryEntry>;
 const SourceOut = z.object({label: z.string().nullable(), url: z.string().nullable()}).strict();
 const UpcomingDeadline = z.object({kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict();
-const DeadlineOut = z.object({id: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, task_id: z.string().nullable()}).strict();
+const DeadlineOut = z.object({attended: z.boolean().optional(), id: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, task_id: z.string().nullable()}).strict();
 const Version = z.number().int().positive();
 const GenerationRowOut = z.object({
   id: z.string(), requirements: z.string(), created_at: z.string(),
@@ -75,7 +75,7 @@ const ContactOut = z.object({
   id: z.string(), application_ids: z.array(z.string()), name: z.string(), role: z.string(), email: z.string().nullable(), affiliation: z.string().nullable(), note: z.string().nullable(),
   events: z.number().int(), last_event: z.object({occurred_on: Day, channel: z.string(), direction: z.string(), response: z.string(), next_step: z.string().nullable()}).strict().nullable(),
 }).strict();
-const EventOut = z.object({id: z.string(), occurred_on: Day, channel: z.string(), direction: z.string(), summary: z.string(), response: z.string(), next_step: z.string().nullable(), created_at: Stamp}).strict();
+const EventOut = z.object({id: z.string(), occurred_on: Day, channel: z.string(), direction: z.string(), summary: z.string(), response: z.string(), next_step: z.string().nullable(), created_at: Stamp, automatic_reply: z.boolean().optional()}).strict();
 const Ref = (key: string) => z.object({[key]: z.string()}).strict();
 const LibraryUseOut = z.object({
   material_id: z.string(), application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), archived: z.boolean(),
@@ -132,11 +132,11 @@ const scheduleView = z.object({
 }).strict().nullable();
 
 export const inputs = {
-  'opportunity.list': z.object({...project}).strict(),
+  'opportunity.list': z.object({...project, unstarted_only: z.boolean().optional()}).strict(),
   'opportunity.prepare_outreach': z.object({
     ...project, opportunity_id: id, batch_id: id.optional(), batch_result_index: z.number().int().min(0).max(29).optional(), task_language: z.enum(['en', 'zh-CN']).optional(),
   }).strict(),
-  'opportunity_search.list': z.object({...project}).strict(),
+  'opportunity_search.list': z.object({...project, include_observations: z.boolean().optional()}).strict(),
   'opportunity_search.get': z.object({...project, batch_id: id}).strict(),
   'opportunity_search.save': searchSchema.extend(project),
   'opportunity_schedule.draft': phdSearchDirection.extend(project),
@@ -153,7 +153,7 @@ export const inputs = {
   'application.list': z.object({...project, include_archived: z.boolean().optional(), track: z.enum(APPLICATION_TRACKS).optional()}).strict(),
   'application.get': z.object({...project, application_id: id}).strict(),
   'application.share': z.object({...project, application_ids: z.array(id).min(1).max(100)}).strict(),
-  'application.summary': z.object({...project}).strict(),
+  'application.summary': z.object({...project, include_overview: z.boolean().optional()}).strict(),
   'application.create': z.object({
     ...project, track: z.enum(APPLICATION_TRACKS).default('phd'), institution: text(200), program: text(200), department: optionalText(200), intake: optionalText(100), notes: optionalText(4000),
     source: SourceSchema.nullable().optional(), deadlines: z.array(DeadlineInput).max(20).optional(), create_tasks: z.boolean().optional(), checklist: z.enum(['track_default', 'empty']).default('track_default'),
@@ -175,6 +175,7 @@ export const inputs = {
   'application.propose_status': z.object({...project, application_id: id, status: z.enum(DECISION_STATUSES), result_note: optionalText(1000)}).strict(),
   'deadline.add': z.object({...project, application_id: id, ...DeadlineInput.shape, create_task: z.boolean().optional()}).strict(),
   'deadline.update': z.object({...project, deadline_id: id, kind: z.enum(DEADLINE_KINDS).optional(), label: optionalText(200), due_on: DaySchema.optional()}).strict(),
+  'deadline.confirm_attendance': z.object({...project, deadline_id: id, due_on: DaySchema}).strict(),
   'deadline.remove': z.object({...project, deadline_id: id}).strict(),
   'material.add': z.object({...project, application_id: id, kind: z.enum(MATERIAL_KINDS), label: optionalText(200), required: z.boolean().optional()}).strict(),
   'material.update': z.object({...project, material_id: id, label: optionalText(200), required: z.boolean().optional(), status: z.enum(MATERIAL_STATUSES).optional(), reference: ReferenceInput.nullable().optional()}).strict(),
@@ -203,6 +204,8 @@ export const inputs = {
   'contact.list_events': z.object({...project, contact_id: id}).strict(),
   'contact.create': z.object({...project, application_ids: ContactLinks.optional(), name: text(200), role: z.enum(CONTACT_ROLES), email: z.string().trim().max(320).email().nullable().optional(), affiliation: optionalText(200), note: optionalText(2000)}).strict(),
   'contact.update': z.object({...project, contact_id: id, application_ids: ContactLinks.optional(), name: text(200).optional(), role: z.enum(CONTACT_ROLES).optional(), email: z.string().trim().max(320).email().nullable().optional(), affiliation: optionalText(200), note: optionalText(2000)}).strict(),
+  'contact.merge': z.object({...project, contact_id: id, target_contact_id: id}).strict(),
+  'contact.delete': z.object({...project, contact_id: id}).strict(),
   'contact.log_event': z.object({...project, contact_id: id, occurred_on: DaySchema, channel: z.enum(CONTACT_CHANNELS), direction: z.enum(CONTACT_DIRECTIONS), summary: text(2000), response: z.enum(CONTACT_RESPONSES), next_step: optionalText(500)}).strict(),
   'mail_fact.apply': z.object({...project, application_id: id, expected_revision: z.number().int().positive(), source: MailFactSource, effect: MailFactEffect}).strict(),
   'mail_fact.list': z.object({...project, application_id: id.optional(), limit: z.number().int().min(1).max(50).optional()}).strict(),
@@ -212,7 +215,8 @@ export type ApplicationsOperation = keyof typeof inputs;
 export const outputs = {
   'opportunity.list': z.object({items: z.array(linkedOpportunitySchema)}).strict(),
   'opportunity.prepare_outreach': z.object({application_id: id, created: z.boolean()}).strict(),
-  'opportunity_search.list': z.object({items: z.array(batchSchema.omit({results: true}).extend({result_count: z.number().int()}))}).strict(),
+  'opportunity_search.list': z.object({items: z.array(batchSchema.omit({results: true}).extend({result_count: z.number().int(),
+    observations: z.array(z.object({id, title: z.string()})).optional()}))}).strict(),
   'opportunity_search.get': batchSchema,
   'opportunity_schedule.draft': z.object({href: z.string()}).strict(),
   'opportunity_schedule.get': scheduleView,
@@ -243,6 +247,13 @@ export const outputs = {
     /** Funding records (track `funding`), not archived. */
     funding: z.object({total: z.number().int(), open: z.number().int()}).strict(),
     recent_changes: z.array(HistoryEntry),
+    overview: z.object({
+      records: z.array(z.object({
+        id, track: z.string(), institution: z.string(), program: z.string(), status: z.string(),
+        submission: z.string().nullable(), opportunity_closed: z.boolean(), pending_materials: z.number().int().nonnegative(),
+        deadlines: z.array(UpcomingDeadline.extend({id, task_id: id.nullable(), task_status: z.enum(['done', 'cancelled']).optional(), attended: z.boolean().optional()})),
+      }).strict()),
+    }).strict().optional(),
     upcoming: z.array(z.object({application_id: z.string(), track: z.string(), institution: z.string(), program: z.string(), kind: z.string(), label: z.string().nullable(), due_on: Day, official_at: Stamp.optional()}).strict()),
   }).strict(),
   'application.create': z.object({application_id: z.string(), revision: z.number().int(), task_ids: z.array(z.string())}).strict(),
@@ -255,6 +266,7 @@ export const outputs = {
   'funding.unlink': z.object({funding_id: z.string(), application_id: z.string()}).strict(),
   'deadline.add': z.object({deadline_id: z.string(), task_id: z.string().nullable()}).strict(),
   'deadline.update': Ref('deadline_id'),
+  'deadline.confirm_attendance': Ref('deadline_id'),
   'deadline.remove': Ref('deadline_id'),
   'material.add': Ref('material_id'),
   'material.update': Ref('material_id'),
@@ -288,6 +300,8 @@ export const outputs = {
   'contact.list_events': z.object({items: z.array(EventOut)}).strict(),
   'contact.create': Ref('contact_id'),
   'contact.update': Ref('contact_id'),
+  'contact.merge': Ref('contact_id'),
+  'contact.delete': Ref('contact_id'),
   'contact.log_event': Ref('event_id'),
   /** The application's revision after the call (unchanged unless recorded); `replayed` when this message, effect and application already had an outcome. */
   // `project_shared`, `institution` and `program` let the host post a recorded fact on an application the Project
@@ -312,7 +326,7 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'opportunity_schedule.control': {person_only: true, title: 'Control managed PhD search', description: 'Pause, resume, or request an immediate PhD search round'},
   'opportunity_search.save': {title: 'Save a PhD opportunity search', description: 'Save a search round with actual criteria, sources and evidence safe to share in this Project. Keep the canonical institution, position reference and recruitment round for repeat results. Include only candidates with a known round. Pass the original evidence references returned by project.reading.read for checked pages and each excerpt. Zero matches require original coverage; report limitations honestly. Do not include identities, private eligibility facts, private sources, or email.'},
   'application.list': {kind: 'query', title: 'List applications', description: 'List program applications (track phd) and funding records (track funding) visible in this Project with next deadline, checklist progress and funding links; filter by track'},
-  'application.get': {kind: 'query', title: 'Read an application', description: 'Read one program application or funding record with its deadlines, material checklist and linked funding or program applications; referenced core objects are resolved for the readers'},
+  'application.get': {kind: 'query', title: 'Read an application', description: 'Read one program application or funding record with its deadlines, meetings, history, materials and linked records. For a request to check a meeting, interview or reschedule, read this Project record first, even if Gmail access is unavailable. Project readers can read shared facts without owning the mailbox. A recorded date alone does not confirm the latest invitation, time or time zone.'},
   'application.summary': {kind: 'query', title: 'Summarize applications', description: 'Program application counts by status and checklist completion, funding counts and the next upcoming deadlines'},
   'application.create': {title: 'Create an application', description: 'Create a program application (institution, program) or a funding record (track funding: funder as institution, name as program, required submission separate or automatic, optional program applications it applies to) with deadlines, source and the track checklist; due dates become Project Tasks only when asked per deadline. When the request identifies a supervisor or other contact for the application, look up and link the matching contact using this application ID.'},
   'application.share': {person_only: true, title: 'Share existing applications with the Project', description: 'Make the specified applications owned by the caller readable by Project members'},
@@ -324,6 +338,7 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'funding.unlink': {title: 'Unlink funding from an application', description: 'Remove a funding link; neither record is changed'},
   'deadline.add': {title: 'Add a deadline', description: 'Add one of several deadlines; optionally create a Project Task due that day'},
   'deadline.update': {title: 'Edit a deadline', description: 'Change a deadline kind, label or date; a linked Task is not changed'},
+  'deadline.confirm_attendance': {person_only: true, title: 'Confirm meeting attendance', description: 'Record that you attended the interview or meeting on the shown date'},
   'deadline.remove': {title: 'Remove a deadline', description: 'Remove a deadline; a linked Task stays on the Board'},
   'material.add': {title: 'Add a material item', description: 'Add a required or optional material to the checklist'},
   'material.update': {title: 'Update a material item', description: 'Change a material status or label, or reference an existing Project Artifact or Task'},
@@ -340,13 +355,15 @@ const specs: Record<ApplicationsOperation, Spec> = {
   'library.add': {title: 'Add a library material', description: 'Register an existing Note you can read (a Note of this Project or a Project-free personal Note) as a reusable material; the Note is not changed'},
   'library.update': {title: 'Edit a library material', description: 'Change a library material\'s kind or label'},
   'library.remove': {title: 'Remove a library material', description: 'Remove a Note from the library; the Note and the materials that pin it are not changed'},
-  'contact.list': {kind: 'query', data_class: 'personal', title: 'List contacts', description: 'List supervisors, referees and other contacts visible in this Project with their linked applications and latest contact event'},
-  'contact.list_events': {kind: 'query', data_class: 'personal', title: 'List contact events', description: 'List the recorded contact history with one contact'},
+  'contact.list': {kind: 'query', data_class: 'personal', title: 'List contacts', description: 'List supervisors, referees and other contacts visible in this Project with their linked applications and latest non-automatic contact event'},
+  'contact.list_events': {kind: 'query', data_class: 'personal', title: 'List contact events', description: 'List the recorded contact history with one contact, including shared correspondence summaries accessible to Project readers. Use it alongside the application record to check replies and rescheduling. These are recorded facts, not the original email or invitation.'},
   'contact.create': {data_class: 'personal', title: 'Add a contact', description: 'Add a supervisor, referee or other contact. First look up contacts and active applications in this Project, reuse a unique matching contact with contact.update, and include application_ids for all clearly identified links. Leave ambiguous matches for the person to resolve.'},
   'contact.update': {data_class: 'personal', title: 'Edit a contact', description: 'Edit a contact or replace its links. To add a link, first read the existing links and pass their union with the clearly matched application IDs; remove existing links only when requested.'},
+  'contact.merge': {person_only: true, data_class: 'personal', title: 'Merge duplicate contacts', description: 'Keep the chosen contact and move the duplicate’s application links, notes and contact history into it'},
+  'contact.delete': {person_only: true, data_class: 'personal', title: 'Delete an unused contact', description: 'Delete a contact with no application links or contact history'},
   'contact.log_event': {data_class: 'personal', title: 'Log a contact event', description: 'Record correspondence that already happened with its response and next step. Reuse the matching Project contact, link a clearly identified application if needed, then log the event. Nothing is sent.'},
   'mail_fact.apply': {title: 'Record an application fact from Gmail', description: 'In the owner\'s automatic application-update Run, record one fact for an application from an authorized Gmail message. Use contact for actual email correspondence, with its direction and the other person\'s address. An institutional result, receipt or deadline requires an incoming message. The server checks the source, card, current revision and prior outcomes.'},
-  'mail_fact.list': {kind: 'query', title: 'List facts recorded from Gmail', description: 'List the facts your automatic Gmail application updates recorded or left for you, newest first, with the application, the value before and after and the Gmail message id'},
+  'mail_fact.list': {kind: 'query', title: 'List facts recorded from Gmail', description: 'List the requesting mailbox owner’s private Gmail automation audit, with the recorded changes and Gmail message IDs. For shared application and meeting facts use application.get and contact.list_events regardless of mailbox ownership. This audit does not determine whether a member can read Gmail under a separate delegation.'},
 };
 
 const manifest: PluginOperationManifest = {
@@ -374,7 +391,7 @@ const manifest: PluginOperationManifest = {
     // External facts the owner's Gmail application updates recorded (ADR 0034): the owner's own rows, read with mail_fact.list.
     {name: 'mail_fact'},
   ],
-  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy'],
+  migrations: ['0000_phd_application_baseline', '0001_opportunity_discovery', '0002_outreach_preparation', '0003_application_history', '0004_application_history_privacy', '0005_meeting_attendance'],
   core_ports: ['tasks.create', 'references.resolve', 'notes.read', 'notes.draft'],
   proposalTypes: [{id: STATUS_PROPOSAL_TYPE, operation: `plugin.${PLUGIN_ID}.application.propose_status`, payload_schema: inputs['application.propose_status']}],
   web: {entries: [

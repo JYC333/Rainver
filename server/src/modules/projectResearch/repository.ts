@@ -939,31 +939,46 @@ export class ProjectResearchRepository {
     );
     const findings: Array<{ severity: "high" | "medium" | "low"; claim_link_id: string; code: string; message: string }> = [];
 
-    for (const link of links.rows) {
-      const citationAnchors = Array.isArray(link.citation_anchors_json)
-        ? link.citation_anchors_json.filter((v): v is string => typeof v === "string")
-        : [];
-      const plannedExperimentIds = Array.isArray(link.planned_experiment_ids_json)
-        ? link.planned_experiment_ids_json.filter((v): v is string => typeof v === "string")
-        : [];
-
-      for (const citedObjectId of citationAnchors) {
-        const exists = await this.db.query<{ object_id: string }>(
-          `SELECT pci.object_id
-             FROM project_corpus_items pci
-             JOIN space_objects so
-               ON so.id = pci.object_id
-              AND so.space_id = pci.space_id
-              AND so.deleted_at IS NULL
-            WHERE pci.space_id = $1
-              AND pci.project_id = $2
-              AND pci.object_id = $3
-              AND pci.status = 'active'
-              AND ${contentReadSql("space_object", "so", "$4")}
-            LIMIT 1`,
-          [spaceId, projectId, citedObjectId, viewerUserId],
-        );
-        if (!exists.rows[0]) {
+    const claimLinks = links.rows.map(link => ({
+      ...link,
+      citations: Array.isArray(link.citation_anchors_json) ? link.citation_anchors_json.filter((v): v is string => typeof v === "string") : [],
+      experiments: Array.isArray(link.planned_experiment_ids_json) ? link.planned_experiment_ids_json.filter((v): v is string => typeof v === "string") : [],
+    }));
+    const evidenceByClaim = new Map<string, Array<string | null>>();
+    if (claimLinks.length) {
+      const sources = await this.db.query<{claim_id: string; source_object_id: string | null}>(
+        "SELECT claim_id, source_object_id FROM claim_sources WHERE space_id=$1 AND claim_id=ANY($2::varchar[]) ORDER BY claim_id,id",
+        [spaceId, [...new Set(claimLinks.map(link => link.claim_id))]],
+      );
+      for (const source of sources.rows) {
+        const group = evidenceByClaim.get(source.claim_id) ?? [];
+        group.push(source.source_object_id);
+        evidenceByClaim.set(source.claim_id, group);
+      }
+    }
+    const materialIds = new Set(claimLinks.flatMap(link => link.citations));
+    for (const sources of evidenceByClaim.values()) for (const id of sources) if (id) materialIds.add(id);
+    const corpus = new Map<string, boolean>();
+    if (materialIds.size) {
+      const materials = await this.db.query<{object_id: string; readable: boolean}>(`
+        SELECT pci.object_id, (so.id IS NOT NULL AND so.deleted_at IS NULL AND ${contentReadSql("space_object","so","$4")}) AS readable
+        FROM project_corpus_items pci LEFT JOIN space_objects so ON so.id=pci.object_id AND so.space_id=pci.space_id
+        WHERE pci.space_id=$1 AND pci.project_id=$2 AND pci.object_id=ANY($3::varchar[]) AND pci.status='active'`,
+        [spaceId,projectId,[...materialIds],viewerUserId]);
+      for (const material of materials.rows) corpus.set(material.object_id,material.readable);
+    }
+    const experimentIds = [...new Set(claimLinks.flatMap(link => link.experiments))];
+    const definitions = new Set<string>();
+    if (experimentIds.length) {
+      const rows = await this.db.query<{id: string}>(
+        "SELECT object_id AS id FROM experiment_definitions WHERE space_id=$1 AND project_id=$2 AND object_id=ANY($3::varchar[])",
+        [spaceId,projectId,experimentIds],
+      );
+      for (const row of rows.rows) definitions.add(row.id);
+    }
+    for (const link of claimLinks) {
+      for (const citedObjectId of link.citations) {
+        if (!corpus.get(citedObjectId)) {
           findings.push({
             severity: "high",
             claim_link_id: link.id,
@@ -973,11 +988,8 @@ export class ProjectResearchRepository {
         }
       }
 
-      const evidenceRows = await this.db.query<{ source_object_id: string | null }>(
-        `SELECT source_object_id FROM claim_sources WHERE space_id = $1 AND claim_id = $2`,
-        [spaceId, link.claim_id],
-      );
-      if (evidenceRows.rows.length === 0 && !link.unresolved_gap) {
+      const evidence = evidenceByClaim.get(link.claim_id) ?? [];
+      if (evidence.length === 0 && !link.unresolved_gap) {
         findings.push({
           severity: "high",
           claim_link_id: link.id,
@@ -985,30 +997,19 @@ export class ProjectResearchRepository {
           message: "Claim has no evidence link and is not marked as a material gap",
         });
       }
-      for (const evidence of evidenceRows.rows) {
-        if (!evidence.source_object_id) continue;
-        const inCorpus = await this.db.query<{ id: string }>(
-          `SELECT id FROM project_corpus_items
-            WHERE space_id = $1 AND project_id = $2 AND object_id = $3 AND status = 'active' LIMIT 1`,
-          [spaceId, projectId, evidence.source_object_id],
-        );
-        if (!inCorpus.rows[0]) {
+      for (const sourceId of evidence) {
+        if (sourceId && !corpus.has(sourceId)) {
           findings.push({
             severity: "medium",
             claim_link_id: link.id,
             code: "evidence_not_in_project_corpus",
-            message: `Evidence source ${evidence.source_object_id} is not visible in this project's corpus`,
+            message: `Evidence source ${sourceId} is not visible in this project's corpus`,
           });
         }
       }
 
-      for (const experimentDefinitionId of plannedExperimentIds) {
-        const definition = await this.db.query<{ id: string }>(
-          `SELECT object_id AS id FROM experiment_definitions
-            WHERE space_id = $1 AND project_id = $2 AND object_id = $3 LIMIT 1`,
-          [spaceId, projectId, experimentDefinitionId],
-        );
-        if (!definition.rows[0]) {
+      for (const experimentDefinitionId of link.experiments) {
+        if (!definitions.has(experimentDefinitionId)) {
           findings.push({
             severity: "high",
             claim_link_id: link.id,

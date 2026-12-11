@@ -2,6 +2,9 @@ import {insertProposalRow} from '../src/modules/proposals/reviewPackets.js';
 import {PgProposalApplyService} from '../src/modules/proposals/applyService.js';
 import { ProjectResearchRepository } from "../src/modules/projectResearch/repository.js";
 import { assertResearchResultRunEgress } from "../src/modules/projectResearch/researchResultEgress.js";
+import { registerProjectResearchSystemActionExecutors } from "../src/modules/projectResearch/projectResearchSystemActionExecutors.js";
+import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.js";
+import type { SystemActionId } from "@rainver/protocol";
 import type { RunRecord } from "../src/modules/runs/repository.js";
 import { ResearchContextRepository } from "../src/modules/projectResearch/question/researchContextRepository.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
@@ -12,7 +15,7 @@ import { retainReaderBody } from "./support/readingMaterial.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
-import { seedSpaceOwnerProject } from "./support/domainSeeds.js";
+import { seedRun, seedSpaceOwnerProject } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { InquiryThreadService } from "../src/modules/inquiry/threadService.js";
 import { InquiryIterationService } from "../src/modules/inquiry/iterationService.js";
@@ -194,6 +197,43 @@ describe('Research call identity and evidence boundary',()=>{
   await db.pool.query(`UPDATE source_connections SET status='archived' WHERE id=$1`,[connection]);
   await expect(new ResearchOperationCancelService(db.pool).cancelOperation(identity(),project,a.id,'Source withdrawn')).resolves.toMatchObject({status:'cancelled'});
   await expect(new ResearchProblemResultService(db.pool).read(identity(),project,a.id)).rejects.toThrow();
+ });
+ it('walks an evidence row a persisted report alone cites by its whole lineage at the formal research.read_result: its own item open, the Artifact it was copied from carrying a closed Source refuses the result to the model; reopened, it is given',async()=>{
+  const open=randomUUID(),closed=randomUUID();
+  await seedArxivSourceChain(db.pool,{space,owner,connection:open,connector:randomUUID(),channel:[],now:new Date().toISOString()});
+  await db.pool.query(`INSERT INTO source_connections SELECT (jsonb_populate_record(NULL::source_connections,to_jsonb(c)||jsonb_build_object('id',$2::text,'name','arXiv upstream'))).* FROM source_connections c WHERE id=$1`,[open,closed]);
+  const cited=await seedRelevantCorpusItem(db.pool,{space,project,owner});await db.pool.query(`UPDATE source_items SET connection_id=$2 WHERE id=$1`,[cited.sourceItemId,open]);
+  const upstream=await seedRelevantCorpusItem(db.pool,{space,project,owner});await db.pool.query(`UPDATE source_items SET connection_id=$2 WHERE id=$1`,[upstream.sourceItemId,closed]);
+  // The evidence row's text was copied from an Artifact that is the upstream item's Reader document: its item names the
+  // open connection, its Artifact the closed one.
+  const copied=await retainReaderBody(db.pool,{space,owner,item:upstream.sourceItemId,text:'Upstream reader body'});
+  const evidence=randomUUID();
+  await db.pool.query(`INSERT INTO extracted_evidence (id,space_id,owner_user_id,visibility,source_item_id,artifact_id,evidence_type,title,content_excerpt,trust_level,extraction_method,status,created_at,updated_at)
+    VALUES ($1,$2,$3,'space_shared',$4,$5,'excerpt','Cited evidence','Cited evidence excerpt','normal','manual','active',now(),now())`,[evidence,space,owner,cited.sourceItemId,copied]);
+  const a=await start();
+  const synthesis=randomUUID(),archive=randomUUID();
+  await seedRun(db.pool,{id:synthesis,space,owner,agent:randomUUID(),version:randomUUID()});
+  await db.pool.query(`INSERT INTO artifacts (id,space_id,owner_user_id,artifact_type,title,content,mime_type,visibility,export_formats_json,project_id,created_at,updated_at)
+    VALUES ($1,$2,$3,'report','Archived report','Archived report body','text/markdown','private','[]'::jsonb,$4,now(),now())`,[archive,space,owner,project]);
+  await db.pool.query(`INSERT INTO project_research_reports (id,space_id,project_id,workflow_id,operation_id,synthesis_run_id,run_kind,research_question,
+      research_question_version,content_json,reader_document_json,normalized_text,content_hash,archive_artifact_id,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,'baseline','Why fail?',1,$7::jsonb,'{}'::jsonb,'Report text',$8,$9,now(),now())`,
+  [randomUUID(),space,project,workflow,a.id,synthesis,JSON.stringify({schema_version:'research_report.v1',summary:'Report',findings:[{title:'Finding',references:[{reference_id:'ref-1a',evidence_id:evidence}]}],sources:[],ideas:[],limitations:[]}),'0'.repeat(64),archive]);
+  const caller={id:randomUUID(),space_id:space,project_id:project,runtime_key:'codex_cli',contract_snapshot_json:{},instructed_by_user_id:owner,owner_user_id:owner} as RunRecord;
+  const executors=new Map<SystemActionId,SystemActionExecutor>();
+  registerProjectResearchSystemActionExecutors(executors,loadConfig({SERVER_DATABASE_URL:db.connectionUri}),caller);
+  const read=()=>executors.get('research.read_result')!({operation_id:a.id},{} as never);
+  const egress=(id:string,klass:string)=>db.pool.query(`UPDATE source_connections SET policy_json=jsonb_build_object('schema_version',1,'source_egress_class',$2::text,'source_egress_configured',true) WHERE id=$1`,[id,klass]);
+  await expect(read()).resolves.toMatchObject({modelResult:{ok:true,tool:'research.read_result'}});
+  await egress(closed,'internal_only');
+  // The person still reads the result in the browser; the model is refused it.
+  expect((await new ResearchProblemResultService(db.pool).read(identity(),project,a.id)).status).toBe('active');
+  await expect(read()).rejects.toMatchObject({statusCode:403});
+  await egress(closed,'external_provider_allowed');
+  await expect(read()).resolves.toMatchObject({modelResult:{ok:true}});
+  // The evidence row's own item closed refuses it too.
+  await egress(open,'internal_only');
+  await expect(read()).rejects.toMatchObject({statusCode:403});
  });
  it('does not call an unresolved history or broken binding reconciled',async()=>{
   const a=await start();await reconcileResearchCall(db.pool,space,a.id);await db.pool.query(`UPDATE inquiry_thread_steps SET target_ref_id=$2 WHERE id=$1`,[(await op(a.id)).research_step_id,randomUUID()]);

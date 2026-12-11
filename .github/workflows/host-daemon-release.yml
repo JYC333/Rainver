@@ -46,6 +46,7 @@ jobs:
     outputs:
       channel: ${{ steps.channel.outputs.channel }}
       ref: ${{ steps.release.outputs.ref }}
+      reused: ${{ steps.reuse.outputs.ready }}
     steps:
       - id: channel
         name: Resolve channel and source branch
@@ -90,6 +91,39 @@ jobs:
           [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "Unexpected commit id: $ref" >&2; exit 1; }
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
+      - name: Verify existing immutable Host assets
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_SHA: ${{ steps.release.outputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="host-build-${PINNED_SHA}"
+          # A cache miss (including an incomplete release) uses the normal build.
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null)" != "$PINNED_SHA" ]]; then exit 0; fi
+          mkdir -p reuse
+          cd reuse
+          assets=(BUILD_ID install-host.sh rainver-host-{,adapters-,node-}linux-{arm64,x64}.tar.gz)
+          patterns=()
+          for asset in "${assets[@]}" SHA256SUMS; do patterns+=(--pattern "$asset"); done
+          gh release download "$tag" "${patterns[@]}" || exit 0
+          for asset in "${assets[@]}" SHA256SUMS; do [[ -s "$asset" ]] || exit 0; done
+          [[ "$(cat BUILD_ID)" == "$PINNED_SHA" ]] || exit 0
+          cmp -s install-host.sh ../ops/scripts/host/install-host.sh || exit 0
+          sha256sum "${assets[@]}" | sort > expected
+          sort SHA256SUMS | cmp -s expected - || exit 0
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage verified existing archives
+        if: steps.reuse.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rainver-host-linux-reused
+          path: reuse/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
   # The packages the daemon ships are tested at the pinned commit before
   # anything is built from it or published.
   verify:
@@ -129,6 +163,7 @@ jobs:
           pnpm --filter @rainver/host-daemon test
 
   build:
+    if: needs.resolve.outputs.reused != 'true'
     needs: [resolve, verify]
     strategy:
       matrix:
@@ -203,7 +238,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [resolve, build]
+    needs: [resolve, verify, build]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.build.result == 'success' || (needs.resolve.outputs.reused == 'true' && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
@@ -236,6 +272,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_CHANNEL: ${{ needs.resolve.outputs.channel }}
           RELEASE_REF: ${{ needs.resolve.outputs.ref }}
+          REUSED_IMMUTABLE: ${{ needs.resolve.outputs.reused }}
         shell: bash
         run: |
           set -euo pipefail
@@ -245,6 +282,11 @@ jobs:
           immutable_tag="host-build-${build_sha}"
           if ! gh release view "$immutable_tag" >/dev/null 2>&1; then
             gh release create "$immutable_tag" release/* --target "$build_sha" --title "Rainver Host ${short_sha}" --notes "Verified Host and adapter assets for ${build_sha}." --prerelease --latest=false
+          elif [[ "${REUSED_IMMUTABLE:-}" != true ]]; then
+            # A deployed daemon fetches optional adapters from this exact tag later.
+            # Fresh rolling archives cannot repair an existing inconsistent build.
+            echo "Existing $immutable_tag did not pass asset verification. Channel promotion stopped." >&2
+            exit 1
           fi
           release_tag="host-${RELEASE_CHANNEL}"
           git tag --force "$release_tag" "$build_sha"

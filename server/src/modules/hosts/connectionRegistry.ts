@@ -21,7 +21,9 @@ export type HostRequestPayload<T extends HostServerFrame["type"]> = Omit<HostSer
  * machine runs no proxy, and a Run that touched no network has nothing to
  * report.
  */
-export type HostRunCompletion = Pick<HostDaemonFrameOf<"complete">, "exit_code" | "timed_out" | "error" | "startup_failure" | "eof_reaped" | "egress" | "task_worktree" | "time_zone" | "native_runtime_version" | "execution_workspace" | "execution_workspace_reports">;
+export type HostRunCompletion = Omit<HostDaemonFrameOf<"complete">, "type" | "run_id" | "launch_id">;
+/** A launch's completion; `not_sent` when its frame never left this server (no Host knows the launch). */
+export type HostLaunchCompletion = HostRunCompletion & { not_sent?: true };
 /**
  * A Task branch request (settle, branch delete, the merge steps) and the reply
  * frame that answers it, whole. Prepare and continue share one reply shape.
@@ -120,7 +122,13 @@ interface PendingRun {
    * before sending the first `stdin` frame.
    */
   onLaunched?: () => void;
-  resolveComplete: (result: HostRunCompletion) => void;
+  resolveComplete: (result: HostLaunchCompletion) => void;
+  /**
+   * Whether `sink.send` was called with this launch's frame. Until then no
+   * Host can know the launch, so every way this dispatch ends is `not_sent`;
+   * after it, the frame may have left even when the call threw.
+   */
+  sent: boolean;
   graceTimer: ReturnType<typeof setTimeout> | null;
   /**
    * A controller-driven run needs live `stdin` / `stdin_close` for the whole
@@ -144,18 +152,7 @@ interface HostConnection {
 
 /** What the daemon reports back for one `install_tool` / `uninstall_tool` request. */
 /** Terminal report of one ambient-session import; sessions arrive before it, one frame each. */
-interface AmbientImportResult {
-  ok: boolean;
-  error: string | null;
-  session_count: number;
-  /**
-   * Every session the host still holds for the folder, as it enumerated them.
-   * Null when the enumeration itself failed — the difference matters, because
-   * an empty list is evidence that the history is gone and a failed one is
-   * evidence of nothing.
-   */
-  listed_session_ids: string[] | null;
-}
+type AmbientImportResult = Omit<HostDaemonFrameOf<"ambient_import_result">, "type" | "request_id">;
 
 /**
  * What one `command_run` produced, plus whether the host answered at all —
@@ -375,11 +372,8 @@ export class HostConnectionRegistry {
       clearTimeout(pending.timer);
       pending.resolve({ ok: false, error: "host_disconnected", status: null });
     }
-    for (const [sessionId, session] of this.ordinaryAccountSessions) {
-      if (session.hostId !== hostId) continue;
-      this.ordinaryAccountSessions.delete(sessionId);
-      session.onEvent({ kind: "exit", outcome: "failed", error: "host_disconnected", status: null });
-    }
+    this.endHostLogins(hostId);
+    this.endHostOrdinaryAccountSessions(hostId);
     for (const [requestId, pending] of this.pendingOrdinaryTools) {
       if (pending.hostId !== hostId) continue;
       this.pendingOrdinaryTools.delete(requestId);
@@ -481,10 +475,18 @@ export class HostConnectionRegistry {
     for (const pending of this.sourceExecutions.values()) {
       if (pending.hostId === hostId) pending.settle({status:"failed",output_json:null,error:"source_host_disconnected"});
     }
-    this.connections.get(hostId)?.sink?.close(1000, "superseded_by_new_connection");
+    const previousSink = this.connections.get(hostId)?.sink;
+    if (previousSink && previousSink !== sink) {
+      this.endHostLogins(hostId);
+      this.endHostOrdinaryAccountSessions(hostId);
+      previousSink.close(1000, "superseded_by_new_connection");
+    }
     this.connections.set(hostId, { sink, sourcesEnabled });
     for (const [runId, pendingRun] of this.pending) {
       if (pendingRun.hostId !== hostId) continue;
+      // Still waiting for its Job admission on the connection this one replaced: its frame never
+      // left and never will (the admission's send finds the socket changed), so no Host can report it.
+      if (!pendingRun.sent && previousSink !== sink) { this.settleUnsent(hostId, runId, pendingRun.launchId, "host_offline"); continue; }
       if (reconcileRuns) this.awaitReconnectedRun(runId, pendingRun);
       else this.resumePendingRun(sink, runId, pendingRun);
     }
@@ -511,7 +513,8 @@ export class HostConnectionRegistry {
     const pending = this.currentDispatch(hostId, frame.run_id, frame.launch_id);
     if (!pending?.graceTimer) return;
     if (frame.phase === "missing") {
-      this.finishPendingRun(frame.run_id, pending, {exit_code: -1, timed_out: false, error: "host_disconnected"});
+      // `missing` means unknown for a frame that was handed over, but certain for one that never was.
+      this.finishPendingRun(frame.run_id, pending, {exit_code: -1, timed_out: false, error: "host_disconnected", ...(!pending.sent && { not_sent: true as const })});
       return;
     }
     if (frame.phase === "launched") this.receiveLaunched(hostId, frame.run_id, frame.launch_id);
@@ -533,7 +536,7 @@ export class HostConnectionRegistry {
       if (this.pending.get(runId) !== pending) return;
       try { this.sendTerminate(pending.hostId, runId, true); }
       catch { this.owedStop(pending.hostId, runId, pending.launchId, true); }
-      this.finishPendingRun(runId, pending, { exit_code: -1, timed_out: false, error: "host_disconnected" });
+      this.finishPendingRun(runId, pending, { exit_code: -1, timed_out: false, error: "host_disconnected", ...(!pending.sent && { not_sent: true as const }) });
     }, RECONNECT_GRACE_MS);
     pending.graceTimer.unref?.();
   }
@@ -548,7 +551,11 @@ export class HostConnectionRegistry {
     if (!connection || connection.sink !== sink) return false;
     connection.sink = null;
     for (const [runId, pendingRun] of this.pending) {
-      if (pendingRun.hostId === hostId) this.awaitReconnectedRun(runId, pendingRun);
+      if (pendingRun.hostId !== hostId) continue;
+      // A frame still waiting for its admission was never handed to this socket: it is settled as
+      // not sent now, rather than probed after a reconnect that could only answer `missing`.
+      if (!pendingRun.sent) this.settleUnsent(hostId, runId, pendingRun.launchId, "host_offline");
+      else this.awaitReconnectedRun(runId, pendingRun);
     }
     this.failPendingRequests(hostId);
     return true;
@@ -606,10 +613,16 @@ export class HostConnectionRegistry {
     maxConcurrentRuns: number | null = null,
     /** The attempt's recorded launch nonce; the registry mints one only for callers that recorded none. */
     launchId: string = randomUUID(),
-  ): Promise<HostRunCompletion> {
+    /**
+     * Called once the frame was handed to the Host connection (or that call
+     * threw, so it may have left): from then on a stop must reach the Host.
+     * Never called for a launch that ends `not_sent`.
+     */
+    onSent?: () => void,
+  ): Promise<HostLaunchCompletion> {
     // A slot can become available on a different socket callback, long after
     // this worker lost its Job. Carry the credential into the actual send.
-    const start=bindJobEffectAuthority(()=>this.sendLaunch(hostId,runId,frame,launchId,onOutput,onStderr,onLaunched));
+    const start=bindJobEffectAuthority(()=>this.sendLaunch(hostId,runId,frame,launchId,onOutput,onStderr,onLaunched,onSent));
     if (!maxConcurrentRuns || this.inFlightFor(hostId) < maxConcurrentRuns) {
       return start();
     }
@@ -618,7 +631,7 @@ export class HostConnectionRegistry {
       waiters.push({
         runId,
         start: () => { resolve(start()); },
-        cancel: () => resolve({ exit_code: -1, timed_out: false, error: "run_abandoned_before_launch" }),
+        cancel: () => resolve({ exit_code: -1, timed_out: false, error: "run_abandoned_before_launch", not_sent: true }),
       });
       this.launchWaiters.set(hostId, waiters);
     });
@@ -632,11 +645,12 @@ export class HostConnectionRegistry {
     onOutput?: (chunk: string) => void,
     onStderr?: (chunk: string) => void,
     onLaunched?: () => void,
-  ): Promise<HostRunCompletion> {
+    onSent?: () => void,
+  ): Promise<HostLaunchCompletion> {
     const connection = this.connections.get(hostId);
     if (!connection?.sink) {
       this.releaseSlot(hostId);
-      return Promise.resolve({ exit_code: -1, timed_out: false, error: "host_offline" });
+      return Promise.resolve({ exit_code: -1, timed_out: false, error: "host_offline", not_sent: true });
     }
     const sink = connection.sink;
     // A retry of the same Run before its earlier attempt reported (the
@@ -647,20 +661,27 @@ export class HostConnectionRegistry {
     const previous = this.pending.get(runId);
     if (previous) {
       if (previous.graceTimer) clearTimeout(previous.graceTimer);
-      previous.resolveComplete({ exit_code: -1, timed_out: false, error: "superseded_by_retry" });
+      // An earlier dispatch still waiting for its admission never left: no Host holds it.
+      previous.resolveComplete({ exit_code: -1, timed_out: false, error: "superseded_by_retry", ...(!previous.sent && { not_sent: true as const }) });
     }
-    const completion = new Promise<HostRunCompletion>((resolve) => {
-      this.pending.set(runId, { hostId, launchId, onOutput, onStderr, onLaunched, resolveComplete: resolve, graceTimer: null, pendingStdin: [], waitingForWorkspace: false });
+    const completion = new Promise<HostLaunchCompletion>((resolve) => {
+      this.pending.set(runId, { hostId, launchId, onOutput, onStderr, onLaunched, resolveComplete: resolve, sent: false, graceTimer: null, pendingStdin: [], waitingForWorkspace: false });
     });
     const launch: HostLaunchFrame = { ...frame, type: "launch", run_id: runId, launch_id: launchId };
     const send=()=>{
       // A Run may have stopped while the Job admission write waited. The
       // reserved pending entry also preserves Host capacity during that wait.
-      if(this.pending.get(runId)?.launchId!==launchId)return;
-      if(this.connections.get(hostId)?.sink!==sink){this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'host_offline'},launchId);return;}
-      try {sink.send(launch);}catch{this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'host_offline'},launchId);}
+      const pending=this.currentDispatch(hostId,runId,launchId);
+      if(!pending)return;
+      // The connection was replaced while admission waited: this frame was never handed to any socket.
+      if(this.connections.get(hostId)?.sink!==sink){this.settleUnsent(hostId,runId,launchId,'host_offline');return;}
+      pending.sent=true;
+      // From here the frame may have left even if the call throws: the outcome is not known, so it is not `not_sent`.
+      try {sink.send(launch);}catch{onSent?.();this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'host_offline'},launchId);return;}
+      onSent?.();
     };
-    if(hasJobEffectAuthority())void performJobEffect(send).catch(()=>this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'job_execution_authority_lost'},launchId));
+    // Admission refused before the effect ran: the frame was never handed over.
+    if(hasJobEffectAuthority())void performJobEffect(send).catch(()=>{if(!this.currentDispatch(hostId,runId,launchId)?.sent)this.settleUnsent(hostId,runId,launchId,'job_execution_authority_lost');else this.receiveComplete(hostId,runId,{exit_code:-1,timed_out:false,error:'job_execution_authority_lost'},launchId);});
     else send();
     // Every path that resolves this promise is a Run that has stopped
     // executing — a `complete` frame, a host that was offline, a disconnect
@@ -686,6 +707,11 @@ export class HostConnectionRegistry {
     // different attempt of the same run id on the host.
     const pending = this.pending.get(runId);
     const launchId = pending?.hostId === hostId ? pending.launchId : undefined;
+    // Its frame is still waiting for the Job admission write: no Host has heard of it, so it is abandoned here.
+    if (pending && launchId && !pending.sent) {
+      this.settleUnsent(hostId, runId, launchId, "run_abandoned_before_launch");
+      return true;
+    }
     const connection = this.connections.get(hostId);
     if (!connection?.sink) {
       if (launchId) this.owedStop(hostId, runId, launchId, force);
@@ -895,6 +921,15 @@ export class HostConnectionRegistry {
     this.connections.get(hostId)?.sink?.send({ type: "ordinary_account_session_close", session_id: sessionId });
   }
 
+  private endHostOrdinaryAccountSessions(hostId: string): void {
+    for (const [sessionId, session] of this.ordinaryAccountSessions) {
+      if (session.hostId !== hostId) continue;
+      this.receiveOrdinaryAccountSessionEvent(hostId, sessionId, {
+        kind: "exit", outcome: "failed", error: "host_disconnected", status: null,
+      });
+    }
+  }
+
   receiveOrdinaryAccountSessionEvent(hostId: string, sessionId: string, event: OrdinaryAccountSessionEvent): void {
     const session = this.ordinaryAccountSessions.get(sessionId);
     if (!session || session.hostId !== hostId) return;
@@ -931,7 +966,7 @@ export class HostConnectionRegistry {
       const timer = setTimeout(() => {
         this.pendingImports.delete(requestId);
         resolve({ ok: false, error: "ambient_import_timed_out", session_count: 0, listed_session_ids: null });
-      }, AMBIENT_IMPORT_TIMEOUT_MS);
+      }, frame.preview ? 30_000 : AMBIENT_IMPORT_TIMEOUT_MS);
       timer.unref?.();
       this.pendingImports.set(requestId, { hostId, onSession, resolve, timer });
       connection.sink!.send({ ...frame, type: "ambient_import", request_id: requestId });
@@ -1278,6 +1313,13 @@ export class HostConnectionRegistry {
     this.connections.get(hostId)?.sink?.send({ type: "login_close", session_id: sessionId });
   }
 
+  private endHostLogins(hostId: string): void {
+    for (const [sessionId, session] of this.logins) {
+      if (session.hostId !== hostId) continue;
+      this.receiveLoginEvent(hostId, sessionId, { type: "exit", exit_code: -1, logged_in: null });
+    }
+  }
+
   /** Routes a daemon's `login_output` / `login_exit` frame to the stream that opened the session. */
   receiveLoginEvent(hostId: string, sessionId: string, event: LoginSessionEvent): void {
     const pending = this.logins.get(sessionId);
@@ -1492,6 +1534,17 @@ export class HostConnectionRegistry {
 
   /** Routes a daemon's `complete` frame and clears the pending entry. */
   receiveComplete(hostId: string, runId: string, result: HostRunCompletion, launchId: string): void {
+    // Only this registry knows a frame never left; a completion from elsewhere never says so.
+    const { not_sent: _claimed, ...completion } = result as HostLaunchCompletion;
+    this.finishDispatch(hostId, runId, launchId, completion);
+  }
+
+  /** Ends a dispatch whose frame was never handed to a Host connection: the launch's nonce can be given back. */
+  private settleUnsent(hostId: string, runId: string, launchId: string, error: string): void {
+    this.finishDispatch(hostId, runId, launchId, { exit_code: -1, timed_out: false, error, not_sent: true });
+  }
+
+  private finishDispatch(hostId: string, runId: string, launchId: string, result: HostLaunchCompletion): void {
     const stopping = this.stoppingAttempts.get(launchId);
     if (stopping?.hostId === hostId && stopping.runId === runId) stopping.settle(true);
     const pending = this.currentDispatch(hostId, runId, launchId);
@@ -1499,7 +1552,7 @@ export class HostConnectionRegistry {
     this.finishPendingRun(runId, pending, result);
   }
 
-  private finishPendingRun(runId: string, pending: PendingRun, result: HostRunCompletion): void {
+  private finishPendingRun(runId: string, pending: PendingRun, result: HostLaunchCompletion): void {
     if (pending.graceTimer) clearTimeout(pending.graceTimer);
     this.pending.delete(runId);
     pending.resolveComplete(result);

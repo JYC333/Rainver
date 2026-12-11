@@ -442,3 +442,61 @@ it('keeps saved-but-refresh-failed feedback after the participant editor is unmo
  expect(sessionsApi.initializeExecution).toHaveBeenCalledOnce()
  expect(vi.mocked(sessionsApi.initializeExecution).mock.calls[0]![1].participants_revision).toBe('old')
 })
+
+it('asks a draft’s setup again under its key only while the server can still replay it; past that it asks nothing until the person chooses a new setup', async () => {
+  const { DRAFT_SETUP_REPLAY_WINDOW_MS } = await import('./draftSetupKey')
+  const t0 = Date.UTC(2026, 11, 1)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(t0)
+  const created = vi.fn()
+  vi.mocked(roomsApi.createConversation)
+    // The command's receipt never arrived.
+    .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    // The command failed for the moment: whether it made a conversation is unknown.
+    .mockRejectedValueOnce(Object.assign(new Error('Service unavailable'), { status: 503 }))
+    .mockRejectedValueOnce(Object.assign(new Error('Service unavailable'), { status: 503 }))
+    .mockResolvedValueOnce({ id: 'session-2' } as never)
+  const content = (draftId: string) => <MemoryRouter><ConversationScope spaceId="space-b" actionUserId="user-1"><ConversationExecutionPreflight
+    projectId="project-1" roomId="room-1" sessionId={null} draftId={draftId} detail={detail} onConversationCreated={created} /></ConversationScope></MemoryRouter>
+  const view = render(content('expiring-draft'))
+  await environment()
+  const keyOf = (call: number) => (vi.mocked(roomsApi.createConversation).mock.calls[call]![1] as { idempotencyKey?: string }).idempotencyKey
+  const configure = async () => {
+    const button = screen.getByRole('button', { name: 'Configure conversation' })
+    await waitFor(() => expect(button).toBeEnabled())
+    fireEvent.click(button)
+  }
+  await configure()
+  await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(1))
+  now.mockReturnValue(t0 + 60_000)
+  await configure()
+  await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(2))
+  // Up to the last moment of the window the retry is the same request under the same key.
+  now.mockReturnValue(t0 + DRAFT_SETUP_REPLAY_WINDOW_MS - 1)
+  await configure()
+  await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(3))
+  expect(keyOf(1)).toBe(keyOf(0))
+  expect(keyOf(2)).toBe(keyOf(0))
+
+  // Past it, the record that would answer may be gone: nothing is asked, and the person is told to check.
+  now.mockReturnValue(t0 + DRAFT_SETUP_REPLAY_WINDOW_MS)
+  await configure()
+  expect(await screen.findByRole('alert')).toHaveTextContent('may already have become a conversation')
+  await configure()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  expect(roomsApi.createConversation).toHaveBeenCalledTimes(3)
+
+  // Another draft is a setup of its own, untouched by the expired one.
+  view.rerender(content('other-draft'))
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  view.rerender(content('expiring-draft'))
+  expect(screen.getByRole('alert')).toBeInTheDocument()
+
+  // Only the person's explicit choice sets the draft up anew, under a new key.
+  fireEvent.click(screen.getByRole('button', { name: 'Set up as a new conversation' }))
+  await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(4))
+  expect(keyOf(3)).toEqual(expect.any(String))
+  expect(keyOf(3)).not.toBe(keyOf(0))
+  await waitFor(() => expect(created).toHaveBeenCalledWith({ id: 'session-2' }))
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  now.mockRestore()
+})

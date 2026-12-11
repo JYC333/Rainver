@@ -1,12 +1,11 @@
-import { excerptHead } from "../../../text.js";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { resolveNextPageUrl, storeDownloadedAsset, storeFollowedPage } from "../sourceStepFiles.js";
+import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
   CustomSourceHandlerInput,
   CustomSourcePipelineDefinition,
-  CustomSourcePipelineNextPage,
   CustomSourcePipelinePaginateStep,
   CustomSourcePipelineStep,
   CustomSourcePolicyEnvelope,
@@ -16,16 +15,13 @@ import { redactSecretPatterns } from "../../runs/evidenceRedaction.js";
 import {
   fetchAllowedOriginResponse,
   guardedResponseText,
+  sourceStepFetchOptions,
   type CustomSourceFetchCredential,
 } from "./customSourceEndpointFetch.js";
 import type { GuardedResponse, OutboundGuard } from "../outboundUrlSafety.js";
 import {
   buildListItems,
   buildSinglePageItem,
-  bodyOnly,
-  extractTagText,
-  resolveUrl,
-  stripTags,
   type CustomSourcePipelineItem,
 } from "./customSourceHtmlExtract.js";
 import {
@@ -190,10 +186,6 @@ function checkDeadline(ctx: PipelineContext): void {
   if (Date.now() > ctx.deadlineAt) throw new PipelineTimeoutError("pipeline exceeded its timeout budget");
 }
 
-function remainingMs(ctx: PipelineContext): number {
-  return Math.max(1, ctx.deadlineAt - Date.now());
-}
-
 function primaryEndpointUrl(ctx: PipelineContext): string | null {
   return ctx.handlerInput.source.endpoint_url ?? null;
 }
@@ -209,16 +201,6 @@ function requireVar<K extends PipelineVar["kind"]>(
     throw new PipelineStepError(`pipeline variable "${name}" is a ${found.kind} value, expected ${kind}`);
   }
   return found as Extract<PipelineVar, { kind: K }>;
-}
-
-/** One place the two network-facing options are assembled, so no step forgets the body ceiling or the guard. */
-function fetchOptions(ctx: { limits: { max_download_bytes: number }; credential: CustomSourceFetchCredential | null; guard?: OutboundGuard; deadlineAt: number }) {
-  return {
-    signal: AbortSignal.timeout(remainingMs(ctx as PipelineContext)),
-    credential: ctx.credential,
-    maxDownloadBytes: ctx.limits.max_download_bytes,
-    ...(ctx.guard ? { guard: ctx.guard } : {}),
-  };
 }
 
 function errorMessage(error: unknown): string {
@@ -241,7 +223,7 @@ async function execFetchPage(
     return;
   }
   checkDeadline(ctx);
-  const response = await fetchAllowedOriginResponse(step.url, ctx.policyEnvelope.allowed_network_origins, fetchOptions(ctx));
+  const response = await fetchAllowedOriginResponse(step.url, ctx.policyEnvelope.allowed_network_origins, sourceStepFetchOptions(ctx));
   if (!response.ok) throw new PipelineStepError(`fetch_page(${step.bind}): HTTP ${response.status} from ${step.url}`);
   const text = guardedResponseText(response);
   ctx.vars.set(step.bind, { kind: "html", value: text, sourceUrl: step.url });
@@ -291,7 +273,7 @@ async function execFollowLink(
     const item = itemsVar.value[i]!;
     let text: string;
     try {
-      const response = await fetchAllowedOriginResponse(item.source_uri, ctx.policyEnvelope.allowed_network_origins, fetchOptions(ctx));
+      const response = await fetchAllowedOriginResponse(item.source_uri, ctx.policyEnvelope.allowed_network_origins, sourceStepFetchOptions(ctx));
       if (!response.ok) {
         ctx.warnings.push(`follow_link: ${item.source_uri} returned HTTP ${response.status}`);
         continue;
@@ -301,17 +283,7 @@ async function execFollowLink(
       ctx.warnings.push(`follow_link: ${item.source_uri} failed: ${errorMessage(error)}`);
       continue;
     }
-    const detailTitle = extractTagText(text, "title");
-    if (detailTitle) item.title = excerptHead(detailTitle, 512);
-    const detailExcerpt = excerptHead(stripTags(bodyOnly(text)), 4000);
-    if (detailExcerpt) item.excerpt = detailExcerpt;
-    if (ctx.filesWritten < ctx.limits.max_files) {
-      const filePath = await writeSnapshotText(ctx, text, "html");
-      item.snapshots.push({ snapshot_type: "raw_html", file_path: filePath, mime_type: "text/html" });
-      ctx.filesWritten += 1;
-    } else {
-      ctx.warnings.push(`follow_link: ${item.source_uri} snapshot skipped, max_files reached`);
-    }
+    await storeFollowedPage(ctx, item, text);
   }
 }
 
@@ -332,28 +304,12 @@ async function execDownloadAsset(
     checkDeadline(ctx);
     let response: GuardedResponse;
     try {
-      response = await fetchAllowedOriginResponse(item.source_uri, ctx.policyEnvelope.allowed_network_origins, fetchOptions(ctx));
+      response = await fetchAllowedOriginResponse(item.source_uri, ctx.policyEnvelope.allowed_network_origins, sourceStepFetchOptions(ctx));
     } catch (error) {
       ctx.warnings.push(`download_asset: ${item.source_uri} failed: ${errorMessage(error)}`);
       continue;
     }
-    if (!response.ok) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} returned HTTP ${response.status}`);
-      continue;
-    }
-    const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim();
-    if (step.mime_allowlist && step.mime_allowlist.length > 0 && !step.mime_allowlist.includes(mimeType)) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} mime type ${mimeType} not in mime_allowlist`);
-      continue;
-    }
-    if (response.truncated) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} exceeded max_download_bytes, skipped`);
-      continue;
-    }
-    const buf = Buffer.from(response.bytes);
-    const filePath = await writeSnapshotBuffer(ctx, buf, extensionForMime(mimeType));
-    item.snapshots.push({ snapshot_type: "download", file_path: filePath, mime_type: mimeType });
-    ctx.filesWritten += 1;
+    await storeDownloadedAsset(ctx, item, response, step.mime_allowlist);
   }
 }
 
@@ -383,7 +339,7 @@ async function execPaginate(
     checkDeadline(ctx);
     let response: GuardedResponse;
     try {
-      response = await fetchAllowedOriginResponse(nextUrl, ctx.policyEnvelope.allowed_network_origins, fetchOptions(ctx));
+      response = await fetchAllowedOriginResponse(nextUrl, ctx.policyEnvelope.allowed_network_origins, sourceStepFetchOptions(ctx));
     } catch (error) {
       ctx.warnings.push(`paginate: failed to fetch page ${pageIndex + 1}: ${errorMessage(error)}`);
       break;
@@ -397,51 +353,4 @@ async function execPaginate(
   }
 
   ctx.vars.set(step.bind, { kind: "items", value: merged });
-}
-
-function resolveNextPageUrl(
-  nextPage: CustomSourcePipelineNextPage,
-  currentUrl: string | null,
-  currentHtml: string,
-  pageIndex: number,
-): string | null {
-  if (nextPage.mode === "query_param") {
-    if (!currentUrl) return null;
-    try {
-      const url = new URL(currentUrl);
-      url.searchParams.set(nextPage.param, String(nextPage.start_page + pageIndex - 1));
-      return url.toString();
-    } catch {
-      return null;
-    }
-  }
-  const match =
-    currentHtml.match(/<(?:a|link)[^>]*rel=["']next["'][^>]*href=["']([^"']+)["']/i) ??
-    currentHtml.match(/<(?:a|link)[^>]*href=["']([^"']+)["'][^>]*rel=["']next["']/i);
-  if (!match) return null;
-  return resolveUrl(match[1] ?? null, currentUrl);
-}
-
-async function writeSnapshotText(ctx: PipelineContext, text: string, extension: string): Promise<string> {
-  return writeSnapshotBuffer(ctx, Buffer.from(text, "utf8"), extension);
-}
-
-async function writeSnapshotBuffer(ctx: PipelineContext, buf: Buffer, extension: string): Promise<string> {
-  const fileName = `${createHash("sha256").update(buf).digest("hex")}.${extension}`;
-  await writeFile(join(ctx.filesRoot, fileName), buf);
-  return fileName;
-}
-
-const MIME_EXTENSIONS: Record<string, string> = {
-  "application/pdf": "pdf",
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "text/html": "html",
-  "text/plain": "txt",
-  "application/json": "json",
-};
-
-function extensionForMime(mimeType: string): string {
-  return MIME_EXTENSIONS[mimeType] ?? "bin";
 }

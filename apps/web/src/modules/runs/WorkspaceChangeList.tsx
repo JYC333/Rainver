@@ -10,6 +10,7 @@ import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription,DialogFo
 import {SpaceLink} from '../../core/spaceNav'
 import {useConversationScope} from '../conversation/ConversationScope'
 import {useAppTranslation} from '../../i18n'
+import {formatBytes,formatDateTime} from '../../i18n/format'
 import {errMsg} from '../../lib/utils'
 import {ConversationRunControls,PresentedRunDecisions} from '../conversation/ConversationRunControls'
 
@@ -19,17 +20,32 @@ const ACTIVE_RUN_STATUSES=new Set(['queued','running','cancelling','waiting_for_
 /** Whether the Run a batch is read through is still working (the server's active set). */
 export const workspaceRunActive=(status:string)=>ACTIVE_RUN_STATUSES.has(status)
 
+/** The batch's own facts admit a background merge. Callers also hold it while a
+ * Run they know is using the batch works (`runActive`); the server rechecks. */
+export function canRequestNativeIntegration(c:WorkspaceChangeView){
+ return c.can_manage&&c.native_integration&&!c.parent_workspace_id&&!c.merge_blocker&&c.integration_detail?.checkpoint_blocked!==true&&c.integration_detail?.continuation_active!==true
+  &&c.workspace_state!=='blocked'&&c.retention?.state!=='missing'
+  &&(c.state==='blocked'||c.state==='open'&&Boolean(c.source_commit&&c.source_commit!==c.base_commit))
+}
+
 export const TERMINAL_CHANGE_STATES=['integrated','no_changes','abandoned']
+
+export function workspaceIntegrationAttentionKey(change:WorkspaceChangeView):string|null{
+ const pause=change.integration_detail?.verification_pause
+ return pause==='review_required'||pause==='needs_attention'?`agent_workspaces_ui.integration_status.${pause}`:null
+}
 
 /** Project the saved integration phase, independently of the Agent's Run. */
 export function workspaceIntegrationProgressKey(change:WorkspaceChangeView):string|null{
+ if(workspaceIntegrationAttentionKey(change))return null
+ if(change.integration_detail?.continuation_active===true)return 'workspace_ui.execution.integration_progress.preparing'
  if(change.state!=='integrating'&&change.state!=='ready')return null
  const progress=change.integration_detail?.native_progress as {status?:unknown;action?:unknown}|undefined
  if(change.integration_detail?.reconcile_only===true)return 'workspace_ui.execution.reconciling'
  if(progress?.status==='waiting_for_target'||change.integration_status==='waiting_local_changes')return 'workspace_ui.execution.integration_progress.waiting_target'
  if(progress?.status==='pending'&&progress.action==='publish')return 'workspace_ui.execution.integration_progress.publishing'
  if(progress?.status==='conflict'||change.integration_status==='resolving')return 'workspace_ui.execution.integration_progress.resolving'
- if(progress?.status==='pending'&&progress.action==='prepare'||change.integration_status==='rebasing')return 'workspace_ui.execution.integration_progress.preparing'
+ if(progress?.status==='pending'&&progress.action==='prepare'||['queued','rebasing'].includes(change.integration_status??''))return 'workspace_ui.execution.integration_progress.preparing'
  if(progress?.status==='prepared'||change.integration_status==='verifying')return 'workspace_ui.execution.integration_progress.verifying'
  return 'workspace_ui.execution.integration_progress.merging'
 }
@@ -46,7 +62,7 @@ export function workspaceChangeLabelKey(c:WorkspaceChangeView,runActive=false){
  if(c.state==='no_changes'&&c.integration_detail?.adoption_proof==='target_paths_match')return 'workspace_ui.execution.in_target'
  if(c.state==='abandoned'&&c.retention?.reason==='discarded')return 'agent_workspaces_ui.state.discarded'
  if(c.state==='abandoned'&&c.integration_detail?.missing_acknowledged===true)return 'workspace_ui.execution.missing_closed'
- const progress=workspaceIntegrationProgressKey(c)
+ const progress=workspaceIntegrationAttentionKey(c)??workspaceIntegrationProgressKey(c)
  if(progress)return progress
  if(c.state==='integrated'&&c.landing==='parent')return 'agent_workspaces_ui.landing.parent'
  if(c.state==='integrated'&&c.landing==='parent_unverified')return 'agent_workspaces_ui.landing.parent_unverified'
@@ -58,7 +74,7 @@ export function workspaceChangeLabelKey(c:WorkspaceChangeView,runActive=false){
  * command goes through Operation Core with the batch's current revision, and a
  * row never claims a merge the server has not recorded.
  */
-export function WorkspaceChangeList({entries,onChanged,showRunLink=false}:{entries:WorkspaceChangeEntryView[];onChanged:()=>void;showRunLink?:boolean}){
+export function WorkspaceChangeList({entries,onChanged,showRunLink=false,showClosure=true,primaryChangeId}:{entries:WorkspaceChangeEntryView[];onChanged:()=>void;showRunLink?:boolean;showClosure?:boolean;primaryChangeId?:string}){
  const {t}=useAppTranslation(),scope=useConversationScope()
  const presentedDecisions=useContext(PresentedRunDecisions)
  const [error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false)
@@ -101,21 +117,23 @@ export function WorkspaceChangeList({entries,onChanged,showRunLink=false}:{entri
   {new Set(changes.map(c=>c.workspace_location_id)).size>1&&<p className="text-xs text-muted-foreground">{t('workspace_ui.execution.multi_repository')}</p>}
   {entries.map((entry,index)=>{
    const c=entry.change
+   const continuing=c.integration_detail?.continuation_active===true
    // Retention belongs to the workspace generation: show it once, on its newest batch.
    const firstOfWorkspace=changes.findIndex(other=>other.workspace_id===c.workspace_id&&other.generation===c.generation)===index
    const checkpointBlocked=c.integration_detail?.checkpoint_blocked===true||c.workspace_state==='blocked'
    const conflictPaths=c.integration_detail?.conflicted_files
    const canResolve=c.integration_status==='conflict'&&Array.isArray(conflictPaths)&&conflictPaths.length>0&&conflictPaths.every(path=>typeof path==='string')
    const saved=c.source_commit!==null,terminal=TERMINAL_CHANGE_STATES.includes(c.state)
-   const message=checkpointBlocked?'workspace_checkpoint_blocked':typeof c.integration_detail?.error==='string'?c.integration_detail.error:c.integration_status==='waiting_local_changes'?'integration_waiting_local_changes':null
+   const message=continuing?null:checkpointBlocked?'workspace_checkpoint_blocked':typeof c.integration_detail?.error==='string'?c.integration_detail.error:c.integration_status==='waiting_local_changes'?'integration_waiting_local_changes':null
    const target=c.target_ref&&!c.parent_workspace_id?c.target_ref.replace(/^refs\/heads\//,''):null
    const freeBytes=typeof c.inventory?.free_bytes==='number'?c.inventory.free_bytes:null
    const technical=Boolean(c.base_commit||c.target_ref||freeBytes!==null||(firstOfWorkspace&&c.retention&&(c.retention.retained_refs>0||c.retention.unclaimed_refs>0)))
    return <Fragment key={c.change_set_id}><div className="min-w-0 space-y-2 border-t border-border pt-3 first:border-t-0 first:pt-0" data-testid={`workspace-change-${c.change_set_id}`}>
     <div className="flex flex-wrap items-center gap-2">
      {entry.agentLabel&&<span className="text-xs font-medium text-muted-foreground">{entry.agentLabel}</span>}
-     <Badge variant={c.state==='blocked'?'warning':'default'}>{t(workspaceChangeLabelKey(c,entry.runActive))}</Badge>
+     <Badge variant={workspaceIntegrationAttentionKey(c)||c.state==='blocked'&&!continuing?'warning':'default'}>{t(workspaceChangeLabelKey(c,entry.runActive))}</Badge>
      {!saved&&!checkpointBlocked&&!terminal&&<span className="text-xs text-muted-foreground">{t('workspace_ui.execution.checkpoint_pending')}</span>}
+     {c.integration_at&&<time dateTime={c.integration_at} className="text-xs text-muted-foreground">{formatDateTime(c.integration_at)}</time>}
      {target&&<span className="min-w-0 break-all text-xs text-muted-foreground">{t('workspace_ui.execution.target',{target})}</span>}
     </div>
     {c.lifecycle&&<p role="status" className="text-xs text-muted-foreground">{t(`workspace_ui.execution.lifecycle.${c.lifecycle.phase}`)}</p>}
@@ -133,19 +151,19 @@ export function WorkspaceChangeList({entries,onChanged,showRunLink=false}:{entri
      <div className="mt-1 space-y-1 break-all font-mono">
       {c.base_commit&&<p>{t(c.baseline_mode==='snapshot'?'workspace_ui.execution.snapshot_base':'workspace_ui.execution.committed_base',{commit:c.base_commit.slice(0,8)})}</p>}
       {c.target_ref&&<p>{t('workspace_ui.execution.target',{target:c.target_ref})}</p>}
-      {freeBytes!==null&&<p>{t('workspace_ui.execution.disk_available',{gb:(freeBytes/1024**3).toFixed(1)})}</p>}
+      {freeBytes!==null&&<p>{t('workspace_ui.execution.disk_available',{size:formatBytes(freeBytes)})}</p>}
       {firstOfWorkspace&&c.retention&&c.retention.retained_refs>0&&<p>{t('workspace_ui.execution.retention.refs',{count:c.retention.retained_refs})}</p>}
       {firstOfWorkspace&&c.retention&&c.retention.unclaimed_refs>0&&<p>{t('workspace_ui.execution.retention.unclaimed',{count:c.retention.unclaimed_refs})}</p>}
      </div>
     </details>}
     <div className="flex flex-wrap gap-2 empty:hidden">
-     {c.can_manage&&c.state==='blocked'&&c.integration_id&&!checkpointBlocked&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'reconcile')}>{t('workspace_ui.execution.reconcile')}</Button>}
+     {c.can_manage&&c.state==='blocked'&&!continuing&&c.integration_id&&!checkpointBlocked&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'reconcile')}>{t('workspace_ui.execution.reconcile')}</Button>}
      {c.can_manage&&c.native_integration&&c.state==='blocked'&&c.integration_id&&c.candidate_commit&&message==='location_busy'&&<Button size="sm" variant="outline" disabled={busy} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>}
-     {c.can_manage&&c.native_integration&&!checkpointBlocked&&c.retention?.state!=='missing'&&['open','blocked'].includes(c.state)&&<WorkspaceVerificationAction changeSetId={c.change_set_id} onRetried={onChanged}/>}
+     {c.change_set_id!==primaryChangeId&&!entry.runActive&&canRequestNativeIntegration(c)&&<WorkspaceVerificationAction changeSetId={c.change_set_id} onRetried={onChanged}/>}
      {c.can_manage&&!c.native_integration&&saved&&(c.state==='open'||c.state==='blocked'&&!c.integration_id)&&entry.runSucceeded&&<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText(c.summary??t('workspace_ui.execution.default_summary'));setDialog({entry,action:'complete'})}}>{t('workspace_ui.execution.complete')}</Button>}
      {c.can_manage&&!c.native_integration&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||['verification_failed','conflict'].includes(c.integration_status??''))&&<WorkspaceVerificationAction integrationId={c.integration_id} onRetried={onChanged}/>}
      {c.can_manage&&!c.native_integration&&c.state==='blocked'&&c.integration_id&&(c.integration_detail?.error==='verification_unconfigured'||c.integration_status==='verification_failed'?null:canResolve?<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>{setText('');setDialog({entry,action:'resolve'})}}>{t('workspace_ui.execution.resolve')}</Button>:<Button size="sm" variant="outline" disabled={busy||checkpointBlocked} onClick={()=>void execute(entry,'retry')}>{t('workspace_ui.execution.retry')}</Button>)}
-     {c.can_manage&&['open','ready','blocked'].includes(c.state)&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>{setText('');setDialog({entry,action:'abandon'})}}>{t('workspace_ui.execution.abandon')}</Button>}
+     {showClosure&&c.can_manage&&!continuing&&['open','ready','blocked'].includes(c.state)&&<Button size="sm" variant="ghost" disabled={busy} onClick={()=>{setText('');setDialog({entry,action:'abandon'})}}>{t('workspace_ui.execution.abandon')}</Button>}
      {showRunLink&&entries.findIndex(other=>other.runId===entry.runId)===index&&<Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${entry.runId}`}>{t('workspace_ui.execution.details')}</SpaceLink></Button>}
     </div>
    </div>{c.resolution_run_id&&!presentedDecisions.has(c.resolution_run_id)&&c.integration_status==='resolving'&&<div className="min-w-0 space-y-2 border-t border-border pt-3"><p className="text-sm font-medium">{t('workspace_ui.execution.repair_task')}</p><ConversationRunControls runId={c.resolution_run_id} reviewOnly onChanged={onChanged} /></div>}</Fragment>

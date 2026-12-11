@@ -78,6 +78,33 @@ describe("PgSessionRepository against real Postgres", () => {
     expect((await repo.listSessions(SPACE, "user-2", 50, 0)).total).toBe(0);
   });
 
+  it("pages sessions in a stable order when their update times tie", async () => {
+    if (!db.available || !repo) return;
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) ids.push((await repo.createSession(SPACE, USER, {})).id);
+    await db.pool.query("UPDATE sessions SET updated_at=now() WHERE id=ANY($1::varchar[])", [ids]);
+
+    const first = await repo.listSessions(SPACE, USER, 2, 0);
+    const second = await repo.listSessions(SPACE, USER, 2, 2);
+    expect(first.total).toBe(3);
+    expect([...first.items, ...second.items].map(session => session.id)).toEqual(ids.sort().reverse());
+  });
+
+  it("names each direct conversation's Agent from its binding or latest Agent reply", async () => {
+    if (!db.available || !repo) return;
+    const silent = await repo.createSession(SPACE, USER, { title: "never ran" });
+    const replied = await repo.createSession(SPACE, USER, { title: "replied" });
+    await seedRun(db.pool!, { id: "run-direct", space: SPACE, owner: USER, agent: "agent-direct", version: "agent-version-direct" });
+    await repo.addAssistantMessageForRun(SPACE, USER, replied.id, "run-direct", { content: "hello" });
+
+    const page = await repo.listSessions(SPACE, USER, 50, 0);
+    const byId = new Map(page.items.map(item => [item.id, item]));
+    expect(page.total).toBe(2);
+    expect(byId.get(replied.id)?.agent_id).toBe("agent-direct");
+    // A conversation that never ran is still listed, without an invented Agent.
+    expect(byId.get(silent.id)?.agent_id).toBeNull();
+  });
+
   it("appends a message, touches the session, and returns it", async () => {
     if (!db.available || !repo) return;
     const created = await repo.createSession(SPACE, USER, {});

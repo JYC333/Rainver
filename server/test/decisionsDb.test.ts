@@ -75,6 +75,12 @@ describe("Decision Domain (real Postgres)", () => {
     // Once decided, Options can no longer be added — too late.
     await expect(cases.addOption(identity, PROJECT, decisionCase.id as string, { title: "too late" })).rejects.toMatchObject({ statusCode: 409 });
 
+    await expect(cases.scoreOption(identity, PROJECT, decisionCase.id as string, {
+      option_id: optionA.id, criterion_id: criterion.id, score: 1,
+    })).rejects.toMatchObject({ statusCode: 409 });
+    expect((await cases.getCase(identity, PROJECT, decisionCase.id as string)).scores)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ option_id: optionA.id, score: 5 })]));
+
     const commitment = await cases.addCommitment(identity, PROJECT, decisionCase.id as string, { statement: "Migrate to Provider A by Q3" });
     expect(commitment).toMatchObject({ created_delivery_task_id: null });
 

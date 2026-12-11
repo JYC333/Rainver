@@ -30,7 +30,7 @@ import { withQueryableTransaction, type Queryable } from "../../routeUtils/commo
 import type { RunRecord } from "../../runs/repository.js";
 import { effectiveRunTrigger } from "../../systemActions/effectiveRunTrigger.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailConnections.js";
 
 const TOOL = "source.gmail.monitor.propose" as const;
 
@@ -64,7 +64,7 @@ const RUN_COLUMNS = `id,space_id,agent_id,project_id,visibility,owner_user_id,se
 
 /**
  * The scenario check, the replay lookup and the insert share one transaction
- * behind the owner's person lock and owner + Space mutex: two concurrent calls
+ * behind the owner's person lock and owner mutex: two concurrent calls
  * with one key cannot both insert, and an audience or membership change that
  * commits first is what the check sees. The unlocked read only finds whose
  * locks to take.
@@ -78,7 +78,7 @@ export async function proposeGmailMonitor(db: Queryable, runId: string, spaceId:
     try { await lockActivePerson(tx, spaceId, owner); } catch { return refusal("gmail_monitor_private_turn_required", "The mailbox owner is no longer an active member here."); }
     // Person → Run → mutex, as every Gmail release of this same Run takes them (never the mutex first).
     const run = (await tx.query<StoredRun>(`SELECT ${RUN_COLUMNS} FROM runs WHERE id=$1 AND space_id=$2 FOR SHARE`, [runId, spaceId])).rows[0];
-    await lockGmailOwnerSpace(tx, { spaceId, userId: owner });
+    await lockGmailOwner(tx, { spaceId, userId: owner });
     if (!run || run.instructed_by_user_id !== owner || !(await gmailMonitorScenarioAllowed(tx, run))) return refusal("gmail_monitor_private_turn_required", PRIVATE_TURN_MESSAGE);
     if (idempotencyKey) {
       const existing = (await tx.query<{ id: string; status: string }>(
@@ -92,7 +92,7 @@ export async function proposeGmailMonitor(db: Queryable, runId: string, spaceId:
       [spaceId, owner])).rows;
     const chosen = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
     if (!connections.length || (input.mailbox_email && !chosen.length)) {
-      return refusal("gmail_not_connected", "This person has no active Gmail connection here. They connect Gmail once under Sources → Access and Gmail.");
+      return refusal("gmail_not_connected", "This person has no active Gmail connection here. They connect Gmail once under Connectors → Gmail.");
     }
     if (chosen.length > 1) {
       // The audience is the owner alone, so naming their own mailboxes back to them is safe.
@@ -116,7 +116,7 @@ function accepted(proposalId: string, status: string) {
   return {
     modelResult: {
       ok: true, proposal_id: proposalId, status,
-      next_step: "Nothing is monitored yet. The mailbox owner accepts or declines this draft (Sources → Access and Gmail, or by telling you to accept it). You will not see any mail; matches reach only the owner as a private reminder.",
+      next_step: "Nothing is monitored yet. The mailbox owner accepts or declines this draft (Connectors → Gmail, or by telling you to accept it). You will not see any mail; matches reach only the owner as a private reminder.",
     },
     // Run evidence stays content-free: no proposal id (the draft is found by its Run and call key).
     summary: { tool_name: TOOL, ok: true },

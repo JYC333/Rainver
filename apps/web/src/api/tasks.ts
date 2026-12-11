@@ -103,14 +103,15 @@ export const tasksApi = {
   create: (data: OperationInput<'task.create'>, options: { spaceId?: string } = {}, key: string = crypto.randomUUID()) =>
     operationAt<OperationOutput<'task.create'>>('POST', '/tasks', data, key, { spaceId: options.spaceId }),
   get:    (id: string) => get<Task>(`/tasks/${id}`),
-  update: async (id: string, data: Record<string, unknown>, key?:string) => {
-    if(Object.prototype.hasOwnProperty.call(data,'board_id')||Object.prototype.hasOwnProperty.call(data,'column_id')){
-      // Placement and the accompanying contract edits commit together.
-      await callOperation('task.place_in_space_board',{task_id:id,changes:data as OperationInput<'task.place_in_space_board'>['changes']},key??crypto.randomUUID());
-      return get<Task>(`/tasks/${id}`);
+  updateCommand: async (id: string, data: Record<string, unknown>, key: string = crypto.randomUUID()) => {
+    if (Object.prototype.hasOwnProperty.call(data, 'board_id') || Object.prototype.hasOwnProperty.call(data, 'column_id')) {
+      return commandReceipt('task.place_in_space_board', { task_id: id, changes: data as OperationInput<'task.place_in_space_board'>['changes'] }, key)
     }
-    await operationAt<OperationOutput<'task.update'>>('PATCH', `/tasks/${encodeURIComponent(id)}`, data, key??crypto.randomUUID())
-    return get<Task>(`/tasks/${id}`)
+    return operationAt<OperationOutput<'task.update'>>('PATCH', `/tasks/${encodeURIComponent(id)}`, data, key)
+  },
+  update: async (id: string, data: Record<string, unknown>, key?: string): Promise<Task> => {
+    await tasksApi.updateCommand(id, data, key)
+    return tasksApi.get(id)
   },
   createRun: (taskId: string, body: TaskRunCreateBody = {}, key: string = crypto.randomUUID()) =>
     // One Run, whichever branch admits it: the remote path creates its Run

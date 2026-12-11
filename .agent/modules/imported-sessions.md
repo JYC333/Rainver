@@ -9,7 +9,7 @@ system as it stands.**
 
 ## Why it exists
 
-Someone who has already worked in a folder with their own CLI has a month of
+Someone who has already worked in a folder with their own CLI has existing
 context Rainver cannot see. Without it, the first Run dispatched to that folder
 starts from nothing, and the reasoning behind decisions already made is
 unrecoverable. The import is how that stops being true.
@@ -22,24 +22,18 @@ What is imported becomes Rainver's own records.
 
 ## Where the history comes from
 
-Every supported runtime exposes its past sessions through the Agent Client
-Protocol — `session/list` to enumerate for a directory, `session/load` to
-replay one as `session/update` notifications. That is the only source. There is
-no vendor session-file parser anywhere in the tree, and adding one is a
-non-goal: the formats are undocumented, self-corrupting (chains that break on
-resume, one conversation split across files by compaction), and there would be
-three of them to maintain forever.
+Codex uses its official App Server when the Host resolves a native Codex
+executable. `thread/list` enumerates saved threads and `thread/turns/list`
+reads saved turns without resuming the original thread. A writer can keep the
+same thread open while this reader imports its saved history.
 
-A runtime that does not advertise both `list` and `load` is not offered.
+Other supported runtimes use Agent Client Protocol `session/list` and
+`session/load`. Both capabilities are required for this path. Existing
+imports that recorded an ACP writer-lock refusal retain that status until a
+later successful import.
 
-Codex's ACP history replay can be refused while its session is open in another
-Codex client. Folder import settings explain this prerequisite; a recorded
-`thread_active_writer` refusal is shown as Session in use with close-and-retry
-guidance in settings and the imported transcript. Existing imported history
-remains readable. Deleting it does not release the vendor's session lock.
-Import continues through ACP; there is no native-history fallback.
-
-The daemon runs the ACP conversation and returns trimmed, redacted records; the
+The Host uses one history reader interface for browsing, counting, and importing.
+The import flow trims and redacts records before sending them. The
 server never sees the raw replay. Both trimming
 and redaction must happen before anything crosses the network:
 
@@ -47,6 +41,7 @@ and redaction must happen before anything crosses the network:
 |---|---|
 | user text | in full — intent is what a later reader needs |
 | agent text | in full — decisions and their explanations live here |
+| message images | bounded inline PNG, JPEG, GIF or WebP; unsupported, missing or oversized data is marked unavailable |
 | `tool_call` | name, status, and truncated arguments — what files, what commands |
 | `tool_call_update` | status and the first 512 bytes of the result |
 | `plan` | the last version only |
@@ -72,11 +67,13 @@ bookmark is wrong the first time someone uses their own CLI normally.
   its message ids `item-1`, `item-2` … per session.
 - **The incremental unit is the session.** Replaying costs an agent process, and
   `session/list` reports every session's `updatedAt` in one call, so the server
-  sends the timestamps it holds and the daemon replays only what moved.
+  sends the timestamps it holds and automatic sync reads only what moved.
+  Explicitly selecting a session reads it again even when its timestamp matches.
 - **Reconciliation is record-level and server-side.** Seen and identical is
   skipped; unseen is inserted; seen with a different hash is *not* overwritten —
   the first import stays authoritative and `conflict_hash` records that the
-  source disagreed, because by then the import may be the only copy.
+  source disagreed, because by then the import may be the only copy. A message
+  with identical content and no stored images can gain images in place on reimport.
 - **Gone is decided by what the host enumerated**, never by what the server
   holds. `held` (everything the runtime still has for the folder, before any
   window or cap) is kept separate from `selected` (what this sync will replay),
@@ -112,6 +109,16 @@ decision.
   existing import settings. Counts cover up to 50 sessions in the last 30 days,
   not all historical sessions. Browser focus and minute refreshes read cached
   metadata only; they never trigger imports or increase the discovery window.
+- **Browse local conversations** opens a dedicated history picker from
+  Folder settings. The paginated list scrolls inside the picker and keeps the
+  import action visible. It covers the full history the paired CLI exposes for that folder.
+  Each response includes up to 50 redacted titles, timestamps and selection IDs,
+  excludes managed sessions, and is never cached or stored. Preview calls ACP
+  `session/list` only. The Host owner with Project write can check up to 200
+  sessions across pages and import them with the existing sync command and
+  selected visibility. Explicit selections are looked up without the recent
+  cutoff. The separate **Import recent** action and standing sync retain their
+  recent window. Older paired Hosts must be updated to browse full history.
 - **The visibility picker is the only gate**, and it states the consequence at
   the point of choice: *Project shared* is readable by members and is what
   extraction reads; *only me* is a read-only archive that extraction never
@@ -165,28 +172,9 @@ behind by a process that died can be swept back, which the pending count does be
 reporting, because that count is what decides whether the button that would
 have swept it is shown at all.
 
-`imported_history_summaries` holds one short account per session — what a
-whole-session reference carries, since a thousand-record transcript has no
-other bounded form. Its
-records are fixed until the folder is re-synced, so one row is enough,
-rewritten when `last_record_at` moves past `covered_through_record_at`. The
-upsert is monotonic, because two runs may overlap and the slower one read the
-older records.
-
-One is produced **on demand**: when somebody references a whole session and no
-current summary exists, in the attach path but outside the Room row-lock
-transaction. Nothing is generated at import, and that is deliberate. A first
-sync can land two hundred sessions; describing every one of them to serve the
-few anyone reaches for is waste, and on a *scheduled* sync it is also spending
-nobody was present to authorize
-([ADR 0010](../decisions/0010-agent-workbench-product-direction.md)). The
-person's own press of "Continue in Rainver" is both the consent and the bound.
-
-Generating it therefore needs the same access gate the copy does — `full`,
-`includeOversight: false`, under the asking person's identity — because the
-call is metered to the session's *owner*. Without that gate a session id alone
-would let anyone spend a colleague's budget, and the timing would tell them
-whether the session exists.
+Whole-session references direct the Agent to the permission-checked
+original-history tools. Existing conversation messages retain the references
+that were attached to them.
 
 The four public read-side shapes — session, record, sync report, and
 extraction outcome — come from `packages/protocol/src/ambientSessions.ts`.
@@ -244,13 +232,22 @@ being present, and attended consent does not stand in for unattended spending
 ## Surfaces
 
 - **Folder settings** — the per-runtime import policy: counts, the visibility
-  picker, "keep syncing", "extract automatically" (default off), "import now",
-  and batch delete. Deleting warns first: the host's copy may already be gone,
+  picker, "keep syncing", "extract automatically" (default off), "browse local conversations", "import recent",
+  and batch delete of up to 200 imported sessions at once. Each consent switch
+  updates only its own setting. Before a folder import, the worker checks that
+  the saved visibility matches the choice shown when the import was requested.
+  If they differ, the person must review the latest choice and retry. The confirmation names the selected count and keeps that
+  batch fixed until the person confirms or cancels. Deleting warns first: the host's copy may already be gone,
   so this can be the only one, and anything already extracted keeps its text
   while its citations stop resolving.
-- **Project conversations** — imported sessions listed read-only beside the
-  Project's own, marked as such on the row rather than only on the page they
-  open, plus "Extract to Brief" when there is something unread.
+- **Project conversations** — separate tabs for Rainver conversations and imported history. Rainver
+  conversations open by default. Imported rows and transcripts are marked
+  read-only and use the same localized status badges as Folder settings for
+  private, partial, in-use and missing-on-host sessions. Only private sessions
+  are marked "Only you". The in-use guidance stays beside the transcript and
+  folder import controls, with user-facing text in place of raw vendor errors.
+  The transcript links back to the imported tab. "Extract to Brief" is
+  available when there is something unread.
 - **An imported session** — a deterministic derived view (files touched,
   commands run) above the transcript, and a continuation that hands the Room's
   own composer a **reference** to the session rather than dispatching from a
@@ -274,7 +271,11 @@ being present, and attended consent does not stand in for unattended spending
   attached through the Conversation endpoint before the addressed message.
   Abandoning the draft leaves no message or Run behind.
 
-  The transcript keeps user and Agent text in source order. Consecutive tool,
+  The transcript keeps user and Agent messages in source order, in the same
+  right/left color pattern as Rainver conversations. Raster attachments are
+  retained separately from text within the existing record payload; valid
+  inline encodings in older records render as images without re-import.
+  Missing image bytes cannot be recovered from the saved record. Consecutive tool,
   plan and other activity records form a default-collapsed group; individual
   tool details reuse the normal conversation Tool disclosure. Files/commands
   are also folded by default. Expanding a group exposes the original per-record
@@ -285,12 +286,8 @@ being present, and attended consent does not stand in for unattended spending
   picked at the source and copied in as a `reference` message, once, with
   provenance and `external_untrusted` trust
   ([`rooms.md`](rooms.md) §Thread References).
-  A *whole* session can be too: that grain carries the session's
-  `imported_history_summaries` row, written on demand if it has none. The 409
-  naming the records as the alternative is for a session that cannot be
-  summarized at all — no readable records. Do not use it for a session whose
-  turn has not come. Either way it is refused rather than silently shipping a
-  truncated transcript under the name "the session".
+  A *whole* session can be referenced for on-demand original-history lookup.
+  The file and command overview opens from the transcript header.
 
   The read is `readImportedSessionForViewer`, the module's own, so the
   transcript gate has one definition. Two things about it. It requires `full`,
@@ -302,8 +299,12 @@ being present, and attended consent does not stand in for unattended spending
   and wrong for a caller that copies the transcript where other people read
   it. Oversight is audit, not a route to publish.
 
-  There is no live wiring that re-resolves a reference every turn. A reference
-  is not that shape. Do not re-resolve it on each turn.
+  An Agent follows a whole-session reference through `conversation.search`
+  and `conversation.read`, which look up the imported original in bounded
+  pages. The reference must be on
+  the active branch, and the Run's instructor and every current conversation
+  reader must still have full access to the same-Project source without
+  oversight. An individual record reference carries only the copied excerpt.
 
   Carrying a session into a thread is what a thread reference is for. A Room
   conversation has its own Work Context scope (Conversation × recipient), so a

@@ -9,10 +9,13 @@ export interface CliExecutionResult {
   stderr: string;
   timed_out: boolean;
   startup_failure?: HostDaemonFrameOf<"complete">["startup_failure"];
+  workspace_checkout_refusal?: HostDaemonFrameOf<"complete">["workspace_checkout_refusal"];
   /** Executing Host's effective CLI timezone, never the control plane's. */
   time_zone?: string;
   native_runtime_version?: string | null;
   failure_code?: "timeout" | "launch_wait_timeout" | "stall_timeout" | "sandbox_runner_unavailable" | "sandbox_namespace_unavailable" | "output_limit_exceeded";
+  /** The launch frame never left this server (the Host was offline, or the stop came first): no Host knows it. */
+  launch_not_sent?: true;
   /**
    * How long the runtime had been silent when the run was given up on. Set on
    * a timeout or stall so the failure can say whether the runtime was working
@@ -53,6 +56,21 @@ export interface CliProcessRegistry {
    * reach, still stops the launch. Close it when the invocation returns.
    */
   openInvocation?(runId: string): { signal: AbortSignal; close: () => void };
+  /**
+   * The invocation is about to bind its launch nonce and send the frame. Until
+   * `markDispatched` (or the invocation closes), a stop waits for it
+   * (`settledBeforeDispatch`).
+   */
+  markLaunching?(runId: string): void;
+  /** The Run's launch frame is handed to the Host connection now: a stop reads the launch it must stop on the Host. */
+  markDispatched?(runId: string): void;
+  /**
+   * Resolves once an invocation of the Run that is binding its launch has
+   * handed its frame to the Host connection or returned (a launch it bound but
+   * never sent was given back first), or after `timeoutMs`. A stop waits on it
+   * after aborting, so it never waits on a Host for a launch that was not sent.
+   */
+  settledBeforeDispatch?(runId: string, timeoutMs: number): Promise<void>;
   registerRemote?(runId: string, terminate: () => void, forceTerminate: () => void): void;
   deregister(runId: string): void;
   terminate(runId: string): boolean;
@@ -71,6 +89,12 @@ export interface CliCommandExecutor {
     scope_id?: string;
     stdin: string | null;
     process_registry?: CliProcessRegistry;
+    /**
+     * A remote executor calls this once it hands the launch frame to the Host
+     * connection (or that call threw, so the frame may have left). Until then
+     * no Host can know the launch, so a caller may give its nonce back.
+     */
+    on_frame_sent?: () => void;
     /**
      * Aborted at the Run's explicit time limit, after which orchestration
      * stops the runtime through the normal stop path. An executor that still
@@ -159,6 +183,9 @@ export class LocalCliProcessRegistry implements CliProcessRegistry {
   private readonly processes = new Map<string, { terminate: () => void; forceTerminate: () => void; lastActivityAt: number }>();
   private readonly exitWaiters = new Map<string, Set<(exited: boolean) => void>>();
   private readonly invocations = new Map<string, Set<AbortController>>();
+  /** Runs whose invocation is binding a launch and has not handed its frame to the Host connection, and who waits. */
+  private readonly launching = new Set<string>();
+  private readonly dispatchWaiters = new Map<string, Set<() => void>>();
 
   register(): void {
     throw new Error("Application-server subprocess registration is disabled; use registerRemote.");
@@ -174,8 +201,32 @@ export class LocalCliProcessRegistry implements CliProcessRegistry {
       close: () => {
         open.delete(controller);
         if (open.size === 0 && this.invocations.get(runId) === open) this.invocations.delete(runId);
+        this.markDispatched(runId);
       },
     };
+  }
+
+  markLaunching(runId: string): void {
+    this.launching.add(runId);
+  }
+
+  markDispatched(runId: string): void {
+    if (!this.launching.delete(runId)) return;
+    const waiters = this.dispatchWaiters.get(runId);
+    this.dispatchWaiters.delete(runId);
+    for (const done of waiters ?? []) done();
+  }
+
+  settledBeforeDispatch(runId: string, timeoutMs: number): Promise<void> {
+    if (!this.launching.has(runId)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const waiters = this.dispatchWaiters.get(runId) ?? new Set<() => void>();
+      const done = () => { clearTimeout(timer); waiters.delete(done); resolve(); };
+      const timer = setTimeout(done, Math.max(0, timeoutMs));
+      timer.unref?.();
+      waiters.add(done);
+      this.dispatchWaiters.set(runId, waiters);
+    });
   }
 
   registerRemote(runId: string, terminate: () => void, forceTerminate: () => void): void {

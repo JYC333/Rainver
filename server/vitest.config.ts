@@ -26,10 +26,12 @@ const testFiles = listTestFiles("test");
 // Unreviewed files conservatively retain integration setup.
 export const pureFiles = [
   "test/agentGuides.test.ts", "test/composeConfig.test.ts", "test/config.test.ts", "test/testHygiene.test.ts",
-  "test/boundaries.test.ts", "test/frontendProxy.test.ts",
+  "test/boundaries.test.ts", "test/frontendProxy.test.ts", "test/webReleaseStream.test.ts",
   "test/projectReadingQualityFixture.test.ts",
   // Briefing excerpt rendering uses only protocol constants and pure formatting.
   "test/informationBriefingPrompt.test.ts",
+  // The Reader passage for the personal Assistant's model: string arithmetic only.
+  "test/readerPassage.test.ts",
   // Imports only the type of the Sources broker route; no runtime dependency.
   // Gmail text normalization: Node Buffer/TextDecoder and the Sources stripHtml helper only.
   "test/gmailMessageText.test.ts",

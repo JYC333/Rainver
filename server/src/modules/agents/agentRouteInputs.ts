@@ -24,10 +24,6 @@ interface AgentConfigPatch {
   maxRunTimeSeconds?: number;
 }
 
-export function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
-}
-
 export function jsonBody(request: FastifyRequest): Record<string, unknown> {
   const text = request.body instanceof Buffer ? request.body.toString("utf8") : "";
   if (!text) return {};

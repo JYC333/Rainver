@@ -1,5 +1,8 @@
 import {
   AMBIENT_DEFAULT_MAX_SESSIONS,
+  AMBIENT_MAX_SELECTED_SESSIONS,
+  type AmbientHistoryCursor,
+  type AmbientHistoryPage,
   AMBIENT_DEFAULT_WINDOW_DAYS,
   AMBIENT_TRIM_LIMITS,
   AmbientImportPolicySchema,
@@ -8,6 +11,7 @@ import {
   OWN_INSTALLATION,
   type AmbientImportPolicy,
   type AmbientImportPolicyEntry,
+  type AmbientSessionCandidate,
   type AmbientSessionCount,
   type AmbientSessionImport,
   type AmbientUsage,
@@ -28,14 +32,6 @@ import { PgActivityRepository } from "../activity/repository.js";
 import { PgImportedSessionRepository, type ImportedSessionRow } from "./repository.js";
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 
-/**
- * A ceiling on one sync's in-flight sessions.
- *
- * The daemon is a machine the person owns, not a trusted peer: its reports are
- * parsed, and their volume is bounded, so a misbehaving or compromised host
- * cannot fill this process's memory with one request.
- */
-const MAX_SESSIONS_PER_SYNC = 200;
 /** The report's error when a written session's replay stopped part way (and nothing worse happened). */
 const PARTIAL_REPLAY_ERROR = "a session's history could only be read in part; the next sync retries it";
 
@@ -166,6 +162,48 @@ export class ImportedSessionService {
     });
   }
 
+  async listCandidates(
+    identity: SpaceUserIdentity, locationId: string, runtimeKey: string, installation: string,
+    cursor: AmbientHistoryCursor | null = null,
+  ): Promise<AmbientHistoryPage> {
+    const target = await this.requireTarget(identity, locationId);
+    if (!target.host_online) throw new HttpError(503, "The paired host is offline");
+    if (!acpRuntimeProbes().some((probe) => probe.runtime_key === runtimeKey)) {
+      throw new HttpError(422, "Unknown runtime adapter");
+    }
+    const result = await sharedHostConnectionRegistry.requestAmbientImport(target.host_id, {
+      workspace_location_id: locationId,
+      runtime_key: runtimeKey,
+      installation,
+      preview: true,
+      preview_cursor: cursor,
+      session_ids: [],
+      retry_session_ids: [],
+      unchanged: [],
+      window_days: AMBIENT_DEFAULT_WINDOW_DAYS,
+      max_sessions: AMBIENT_DEFAULT_MAX_SESSIONS,
+      limits: AMBIENT_TRIM_LIMITS,
+    }, () => {});
+    if (!result.ok) throw new HttpError(503, result.error === "host_offline"
+      ? "The paired host is offline"
+      : result.error ?? "Could not list local conversations");
+    if (!result.candidates || result.next_cursor === undefined) {
+      throw new HttpError(422, "Update the paired host to browse all local conversations");
+    }
+    const managed = await new PgHostThreadRepository(this.db).listVendorSessionIds({
+      workspaceLocationId: locationId, runtimeKey, runtimeInstallation: installation,
+    });
+    const current = await this.requireTarget(identity, locationId);
+    if (current.host_id !== target.host_id || current.project_id !== target.project_id || !current.host_online) {
+      throw new HttpError(404, "Workspace location changed or the paired host is no longer online");
+    }
+    const candidates = new Map<string, AmbientSessionCandidate>();
+    for (const candidate of result.candidates) {
+      if (!managed.has(candidate.session_id)) candidates.set(candidate.session_id, candidate);
+    }
+    return { sessions: [...candidates.values()], next_cursor: result.next_cursor };
+  }
+
   /** Counts the daemon last observed, for the offer; never content. */
   async counts(identity: SpaceUserIdentity, locationId: string): Promise<AmbientSessionCount[]> {
     await this.requireTarget(identity, locationId);
@@ -194,7 +232,7 @@ export class ImportedSessionService {
     input: {
       runtime_key: string;
       installation?: string;
-      sync: boolean;
+      sync?: boolean;
       default_visibility?: "private" | "space_shared";
       auto_extract?: boolean;
     },
@@ -202,29 +240,22 @@ export class ImportedSessionService {
     await this.requireTarget(identity, locationId);
     const installation = input.installation ?? OWN_INSTALLATION;
     return this.rewritePolicy(locationId, (policy) => {
-    const entry: AmbientImportPolicyEntry = {
-      runtime_key: input.runtime_key,
-      installation,
-      sync: input.sync,
-      // Carried forward when the caller only moved the sync switch: silently
-      // resetting a session default the person chose is how private history
-      // becomes shared without anyone deciding it.
-      default_visibility: input.default_visibility
-        ?? policy.entries.find((existing) =>
-          existing.runtime_key === input.runtime_key && existing.installation === installation)?.default_visibility
-        ?? "space_shared",
-      auto_extract: input.auto_extract
-        ?? policy.entries.find((existing) =>
-          existing.runtime_key === input.runtime_key && existing.installation === installation)?.auto_extract
-        ?? false,
-      updated_at: new Date().toISOString(),
-      updated_by_user_id: identity.userId,
-    };
-    const entries = policy.entries.filter(
-      (existing) => !(existing.runtime_key === entry.runtime_key && existing.installation === entry.installation),
-    );
-    entries.push(entry);
-    return { ...policy, entries, offered_at: policy.offered_at ?? new Date().toISOString() };
+      const previous = policy.entries.find(entry =>
+        entry.runtime_key === input.runtime_key && entry.installation === installation);
+      const entry: AmbientImportPolicyEntry = {
+        runtime_key: input.runtime_key,
+        installation,
+        sync: input.sync ?? previous?.sync ?? false,
+        default_visibility: input.default_visibility ?? previous?.default_visibility ?? "space_shared",
+        auto_extract: input.auto_extract ?? previous?.auto_extract ?? false,
+        updated_at: new Date().toISOString(),
+        updated_by_user_id: identity.userId,
+      };
+      const entries = policy.entries.filter(
+        (existing) => !(existing.runtime_key === entry.runtime_key && existing.installation === entry.installation),
+      );
+      entries.push(entry);
+      return { ...policy, entries, offered_at: policy.offered_at ?? new Date().toISOString() };
     });
   }
 
@@ -283,6 +314,7 @@ export class ImportedSessionService {
       installation?: string;
       session_ids?: string[] | null;
       visibility?: "private" | "space_shared";
+      expected_visibility?: "private" | "space_shared";
       /**
        * Who asked. A scheduled sync is nobody being present, and ADR 0010
        * does not let a person's attended consent stand in for that.
@@ -321,7 +353,14 @@ export class ImportedSessionService {
     const entry = policy.entries.find(
       (candidate) => candidate.runtime_key === input.runtime_key && candidate.installation === installation,
     );
-    const visibility = input.visibility ?? entry?.default_visibility ?? "space_shared";
+    const savedVisibility = entry?.default_visibility ?? "space_shared";
+    if (input.expected_visibility !== undefined && (
+      input.expected_visibility !== savedVisibility ||
+      (input.visibility !== undefined && input.visibility !== savedVisibility)
+    )) {
+      throw new HttpError(409, "Import visibility changed. Review who can read it and try again.");
+    }
+    const visibility = input.visibility ?? savedVisibility;
 
     const alreadyHeld = await this.sessions.countForRuntime({
       spaceId: identity.spaceId,
@@ -365,10 +404,13 @@ export class ImportedSessionService {
         // whole import — the source may not exist to retry against. The cap
         // is what stops a misbehaving daemon from filling this process's
         // memory with one request.
-        if (replays.length >= MAX_SESSIONS_PER_SYNC) return;
+        if (replays.length >= AMBIENT_MAX_SELECTED_SESSIONS) return;
         const parsed = AmbientSessionImportSchema.safeParse(session);
-        if (parsed.success) replays.push(parsed.data);
-        else report.malformed_sessions += 1;
+        if (!parsed.success) {
+          report.malformed_sessions += 1;
+        } else if (!input.session_ids || input.session_ids.includes(parsed.data.session.session_id)) {
+          replays.push(parsed.data);
+        }
       },
     );
     const hostThreadSessionIds = await new PgHostThreadRepository(this.db).listVendorSessionIds({
@@ -425,6 +467,13 @@ export class ImportedSessionService {
     }
 
     report.error = result.ok ? report.error : result.error;
+    if (result.ok && input.session_ids) {
+      const found = result.listed_session_ids && new Set(result.listed_session_ids);
+      const missing = [...new Set(input.session_ids)].filter(id => hostThreadSessionIds.has(id) || (found && !found.has(id)));
+      if (missing.length > 0) {
+        report.error ??= `${missing.length} selected conversation(s) could not be found. Refresh the list and try again`;
+      }
+    }
     // Decided from what the host actually enumerated, never from what this
     // server happens to hold: the server's own set always contains the
     // sessions in question, so using it would mean nothing is ever gone.

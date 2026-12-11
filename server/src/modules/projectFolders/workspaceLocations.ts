@@ -396,14 +396,16 @@ export class PgWorkspaceLocationRepository {
       if (existing) existing.push(count);
       else byLocation.set(count.location_id, [count]);
     }
-    for (const [locationId, locationCounts] of byLocation) {
-      await this.db.query(
-        `UPDATE workspace_locations
-            SET ambient_session_counts_json = $3::jsonb, updated_at = now()
-          WHERE id = $1 AND execution_host_id = $2 AND execution_host_kind = 'remote' AND status <> 'archived'`,
-        [locationId, hostId, JSON.stringify(locationCounts)],
-      );
-    }
+    if (!byLocation.size) return;
+    await this.db.query(
+      `UPDATE workspace_locations location
+          SET ambient_session_counts_json = report.counts, updated_at = now()
+         FROM jsonb_to_recordset($2::jsonb) AS report(id varchar, counts jsonb)
+        WHERE location.id = report.id AND location.execution_host_id = $1
+          AND location.execution_host_kind = 'remote' AND location.status <> 'archived'
+          AND location.ambient_session_counts_json IS DISTINCT FROM report.counts`,
+      [hostId, JSON.stringify(Array.from(byLocation, ([id, counts]) => ({ id, counts })))],
+    );
   }
 
   /**
@@ -418,36 +420,40 @@ export class PgWorkspaceLocationRepository {
       await this.db.query(
         `UPDATE workspace_locations
             SET execution_ready = false, updated_at = now()
-          WHERE execution_host_id = $1 AND execution_host_kind = 'remote' AND status <> 'archived'`,
+          WHERE execution_host_id = $1 AND execution_host_kind = 'remote' AND status <> 'archived' AND execution_ready`,
         [hostId],
       );
       return { changed: [], headMoved: [] };
     }
-    const changed: string[] = [];
-    const headMoved: string[] = [];
-    for (const report of reports) {
-      const updated = await this.db.query<{ changed: boolean; head_moved: boolean }>(
-        `WITH previous AS (
-           SELECT git_head, dirty FROM workspace_locations
-            WHERE id = $1 AND execution_host_id = $2 AND execution_host_kind = 'remote' AND status <> 'archived'
-         )
-         UPDATE workspace_locations
-            SET branch = $3, git_head = $4, dirty = $5, execution_ready = $6,
-                last_seen_at = now(), updated_at = now()
-          WHERE id = $1 AND execution_host_id = $2 AND execution_host_kind = 'remote' AND status <> 'archived'
-          RETURNING ((SELECT git_head FROM previous) IS DISTINCT FROM $4::varchar
-                     OR (SELECT dirty FROM previous) IS DISTINCT FROM $5::boolean) AS changed,
-                    ((SELECT git_head FROM previous) IS DISTINCT FROM $4::varchar) AS head_moved`,
-        [report.location_id, hostId, storableBranch(report.branch ?? null), report.git_head ?? null, report.dirty ?? null, report.execution_ready],
-      );
-      if (updated.rows[0]?.changed) changed.push(report.location_id);
-      if (updated.rows[0]?.head_moved) headMoved.push(report.location_id);
-    }
+    // One snapshot supplies the previous HEAD/dirty values for merge wakeups.
+    const batch = new Map(reports.map(report => [report.location_id, {
+      ...report, branch: storableBranch(report.branch ?? null),
+    }]));
+    const updated = await this.db.query<{ id: string; changed: boolean; head_moved: boolean }>(
+      `WITH reports AS (
+         SELECT * FROM jsonb_to_recordset($2::jsonb) AS r(location_id varchar, branch varchar,
+           git_head varchar, dirty boolean, execution_ready boolean)
+       ), previous AS MATERIALIZED (
+         SELECT l.id, l.git_head, l.dirty FROM workspace_locations l JOIN reports r ON r.location_id=l.id
+          WHERE l.execution_host_id=$1 AND l.execution_host_kind='remote' AND l.status<>'archived'
+          ORDER BY l.id FOR UPDATE OF l
+       )
+       UPDATE workspace_locations l
+          SET branch=r.branch, git_head=r.git_head, dirty=r.dirty, execution_ready=r.execution_ready,
+              last_seen_at=now(), updated_at=now()
+         FROM reports r JOIN previous p ON p.id=r.location_id
+        WHERE l.id=p.id
+        RETURNING l.id, (p.git_head IS DISTINCT FROM r.git_head OR p.dirty IS DISTINCT FROM r.dirty) AS changed,
+                  (p.git_head IS DISTINCT FROM r.git_head) AS head_moved`,
+      [hostId, JSON.stringify([...batch.values()])],
+    );
+    const changed = updated.rows.filter(row => row.changed).map(row => row.id);
+    const headMoved = updated.rows.filter(row => row.head_moved).map(row => row.id);
     await this.db.query(
       `UPDATE workspace_locations
           SET execution_ready = false, updated_at = now()
         WHERE execution_host_id = $1 AND execution_host_kind = 'remote' AND status <> 'archived'
-          AND NOT (id = ANY($2::varchar[]))`,
+          AND execution_ready AND NOT (id = ANY($2::varchar[]))`,
       [hostId, seen],
     );
     return { changed, headMoved };

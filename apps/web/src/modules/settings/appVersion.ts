@@ -1,27 +1,64 @@
 import { collectLayoutDiagnostics } from './layoutDiagnostics'
-export interface AppBuild { id: string; builtAt: string; inputsHash?: string }
+
+export interface AppBuild {
+  id: string
+  builtAt: string
+  compatibilityEpoch: number
+  inputsHash?: string
+}
+
+export interface ServedAppBuild extends AppBuild {
+  minimumCompatibilityEpoch: number
+}
+
 /** The running build, from the meta tags the production build writes into its HTML. */
 export function readCurrentBuild(doc: Document | undefined = typeof document === 'undefined' ? undefined : document): AppBuild {
   const meta = (name: string) => doc?.querySelector(`meta[name="${name}"]`)?.getAttribute('content') ?? ''
   const id = meta('rainver-build-id')
-  if (!id) return { id: 'development', builtAt: '' }
+  if (!id) return { id: 'development', builtAt: '', compatibilityEpoch: 0 }
   const inputsHash = meta('rainver-build-inputs')
-  return { id, builtAt: meta('rainver-build-at'), ...(/^[a-f0-9]{64}$/.test(inputsHash) ? { inputsHash } : {}) }
+  const epoch = meta('rainver-compatibility-epoch')
+  const compatibilityEpoch = /^\d+$/.test(epoch) && Number.isSafeInteger(Number(epoch)) ? Number(epoch) : 0
+  return { id, builtAt: meta('rainver-build-at'), compatibilityEpoch, ...(/^[a-f0-9]{64}$/.test(inputsHash) ? { inputsHash } : {}) }
 }
 export const currentBuild: AppBuild = readCurrentBuild()
 
-export async function fetchLatestBuild(): Promise<AppBuild> {
-  const response = await fetch(`/version.json?check=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+export function requiresAppUpdate(running: AppBuild, served: ServedAppBuild): boolean {
+  return running.compatibilityEpoch < served.minimumCompatibilityEpoch
+}
+
+function isEpoch(epoch: unknown): epoch is number {
+  return typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0
+}
+
+export async function fetchLatestBuild(cancel?: AbortSignal): Promise<ServedAppBuild> {
+  const timeout = AbortSignal.timeout(10000)
+  const signal = cancel ? AbortSignal.any([cancel, timeout]) : timeout
+  const response = await fetch(`/version.json?check=${Date.now()}`, { cache: 'no-store', signal })
   if (!response.ok) throw new Error('Version check failed')
   const value: unknown = await response.json()
   if (!value || typeof value !== 'object' || !('id' in value) || !('builtAt' in value)
     || typeof value.id !== 'string' || !value.id || typeof value.builtAt !== 'string') throw new Error('Invalid build version')
-  return { id: value.id, builtAt: value.builtAt, ...('inputsHash' in value && typeof value.inputsHash === 'string' && /^[a-f0-9]{64}$/.test(value.inputsHash) ? { inputsHash: value.inputsHash } : {}) }
+
+  // A rollback to a manifest predating compatibility epochs has a floor of
+  // zero. Once either field is present, require a complete, consistent pair.
+  const hasPolicy = 'compatibilityEpoch' in value || 'minimumCompatibilityEpoch' in value
+  const policy = value as Partial<Record<'compatibilityEpoch' | 'minimumCompatibilityEpoch', unknown>>
+  const compatibilityEpoch = hasPolicy ? policy.compatibilityEpoch : 0
+  const minimumCompatibilityEpoch = hasPolicy ? policy.minimumCompatibilityEpoch : 0
+  if (!isEpoch(compatibilityEpoch) || !isEpoch(minimumCompatibilityEpoch) || minimumCompatibilityEpoch > compatibilityEpoch) {
+    throw new Error('Invalid build compatibility policy')
+  }
+  return {
+    id: value.id, builtAt: value.builtAt, compatibilityEpoch, minimumCompatibilityEpoch,
+    ...('inputsHash' in value && typeof value.inputsHash === 'string' && /^[a-f0-9]{64}$/.test(value.inputsHash) ? { inputsHash: value.inputsHash } : {}),
+  }
 }
 
 // Set in this tab's sessionStorage when it reloads to apply an update that
 // it could not activate first, because unsaved input held the page.
 const UPDATE_AFTER_RELOAD = 'rainver:update-after-reload'
+const UPDATE_TARGET = 'rainver:update-target'
 // After a prevented beforeunload, a page still alive this long kept its input:
 // a confirmed reload is served by the worker and unloads well within it.
 const KEPT_AFTER_MS = 2000
@@ -93,11 +130,10 @@ function activate(worker: ServiceWorker): Promise<void> {
   })
 }
 
-// Whether the update this tab reloaded for could not be activated afterwards
-// (the worker timed out or became redundant). The mark that asked for it is
-// already gone, so this is the only trace: the app shows it with the same
-// explicit action, and nothing retries by itself.
+// A failed activation or version confirmation stays visible until the person
+// retries or dismisses it. Keep the target for an explicit retry in this tab.
 let updateNotApplied = false
+let retryTarget: string | undefined
 const updateNotAppliedListeners = new Set<() => void>()
 function setUpdateNotApplied(on: boolean) {
   if (updateNotApplied === on) return
@@ -109,10 +145,28 @@ export function subscribeUpdateNotApplied(listener: () => void) {
   updateNotAppliedListeners.add(listener)
   return () => { updateNotAppliedListeners.delete(listener) }
 }
-export const dismissUpdateNotApplied = () => setUpdateNotApplied(false)
+export const dismissUpdateNotApplied = () => {
+  retryTarget = undefined
+  setUpdateNotApplied(false)
+}
 
-function rememberUpdate(on: boolean) {
-  try { if (on) sessionStorage.setItem(UPDATE_AFTER_RELOAD, '1'); else sessionStorage.removeItem(UPDATE_AFTER_RELOAD) } catch { /* storage unavailable */ }
+function rememberUpdate(target?: string, activateAfterReload = false) {
+  try {
+    if (target) sessionStorage.setItem(UPDATE_TARGET, target)
+    else sessionStorage.removeItem(UPDATE_TARGET)
+    if (activateAfterReload) sessionStorage.setItem(UPDATE_AFTER_RELOAD, '1')
+    else sessionStorage.removeItem(UPDATE_AFTER_RELOAD)
+  } catch { /* storage unavailable */ }
+}
+
+async function reloadForUpdate(target?: string, activateAfterReload = false): Promise<RunOutcome> {
+  rememberUpdate(target, activateAfterReload)
+  const outcome = await reloadUnlessKept().catch(error => {
+    rememberUpdate()
+    throw error
+  })
+  if (outcome === 'kept') rememberUpdate()
+  return outcome
 }
 
 /**
@@ -130,8 +184,8 @@ export type UpdateOutcome = RunOutcome | 'failed'
  * be retried. A waiting worker is activated only once no unsaved input holds
  * this tab: activation also moves this tab off its own worker and cached build.
  */
-export function reloadLatestBuild(): Promise<'kept'> {
-  return explicitRun().then(outcome => outcome === 'reloaded' ? new Promise<never>(() => {}) : 'kept')
+export function reloadLatestBuild(target = retryTarget): Promise<'kept'> {
+  return explicitRun(target).then(outcome => outcome === 'reloaded' ? new Promise<never>(() => {}) : 'kept')
 }
 
 // The one update run this document has in progress. Settings, the module-load
@@ -151,28 +205,42 @@ function runUpdateOnce(explicit: boolean, start: () => Promise<RunOutcome>): Pro
 // Explicit requests made during a start-up continuation share its outcome,
 // except when it had nothing to apply: then they run one explicit update
 // together.
-function explicitRun(): Promise<RunOutcome> {
-  if (!updateRun) return runUpdateOnce(true, requestUpdate)
+function explicitRun(target?: string): Promise<RunOutcome> {
+  if (!updateRun) return runUpdateOnce(true, () => requestUpdate(target))
   if (updateRun.explicit) return updateRun.run
-  updateRun.then ??= updateRun.run.then(outcome => outcome === 'nothing' ? explicitRun() : outcome)
+  updateRun.then ??= updateRun.run.then(outcome => outcome === 'nothing' ? explicitRun(target) : outcome)
   return updateRun.then
 }
 
-async function requestUpdate(): Promise<RunOutcome> {
-  const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : undefined
-  if (registration) {
+async function findUpdateWorker(registration: ServiceWorkerRegistration, target?: string) {
+  const waiting = registration.waiting
+  try {
     await registration.update()
-    const worker = registration.installing ?? registration.waiting
-    if (worker && pageHoldsUnsavedWork()) {
-      // The fresh document, which holds no input, activates it.
-      rememberUpdate(true)
-      const outcome = await reloadUnlessKept()
-      if (outcome === 'kept') rememberUpdate(false)
-      return outcome
-    }
-    if (worker) await activate(worker)
+  } catch (error) {
+    const installed = registration.waiting ?? waiting
+    if (installed?.state === 'installed' || installed?.state === 'activating' || installed?.state === 'activated') return installed
+    if (!target) throw error
+    // Recheck the known release through a distinct URL and bypass the HTTP
+    // cache for its script and imports. Keep the same scope and active worker
+    // until this candidate is installed and the tab agrees to reload.
+    const fresh = await navigator.serviceWorker.register(`/sw.js?release=${encodeURIComponent(target)}`, {
+      scope: registration.scope,
+      updateViaCache: 'none',
+    })
+    return fresh.installing ?? fresh.waiting
   }
-  return reloadUnlessKept()
+  return registration.installing ?? registration.waiting
+}
+
+async function requestUpdate(target?: string): Promise<RunOutcome> {
+  const registration = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : undefined
+  const worker = registration ? await findUpdateWorker(registration, target) : null
+  if (worker && pageHoldsUnsavedWork()) {
+    // The fresh document, which holds no input, activates it.
+    return reloadForUpdate(target, true)
+  }
+  if (worker) await activate(worker)
+  return reloadForUpdate(target)
 }
 
 /**
@@ -187,24 +255,40 @@ export function finishUpdateAfterReload(): Promise<UpdateOutcome> {
 }
 
 async function continueUpdate(): Promise<RunOutcome> {
-  let requested = false
-  try { requested = sessionStorage.getItem(UPDATE_AFTER_RELOAD) !== null } catch { return 'nothing' }
-  if (!requested || !('serviceWorker' in navigator)) return 'nothing'
-  rememberUpdate(false)
-  const registration = await navigator.serviceWorker.getRegistration()
-  if (!registration?.installing && !registration?.waiting) return 'nothing'
+  let activateAfterReload: boolean
+  let target: string | undefined
   try {
-    // Offline, the worker that already installed still applies.
-    await registration.update().catch(() => {})
-    const worker = registration.installing ?? registration.waiting
-    if (!worker) return 'nothing'
-    await activate(worker)
+    activateAfterReload = sessionStorage.getItem(UPDATE_AFTER_RELOAD) !== null
+    target = sessionStorage.getItem(UPDATE_TARGET) ?? undefined
+  } catch { return 'nothing' }
+  if (!activateAfterReload && !target) return 'nothing'
+  rememberUpdate()
+  try {
+    if (target === currentBuild.id) return 'nothing'
+    if (activateAfterReload && 'serviceWorker' in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration()
+      if (registration?.installing || registration?.waiting) {
+        const worker = await findUpdateWorker(registration)
+        if (worker) {
+          await activate(worker)
+          return await reloadForUpdate(target)
+        }
+      }
+    }
+    if (target) {
+      // A deployment or rollback may have changed the target since the click.
+      const latest = await fetchLatestBuild()
+      if (latest.id !== currentBuild.id) {
+        target = latest.id
+        throw new Error('The updated build did not load')
+      }
+    }
+    return 'nothing'
   } catch (error) {
-    // Timed out or redundant: stay on this build and say so.
+    retryTarget = target
     setUpdateNotApplied(true)
     throw error
   }
-  return reloadUnlessKept()
 }
 
 export function readLayoutDiagnostics() {

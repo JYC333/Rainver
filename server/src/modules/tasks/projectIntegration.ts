@@ -13,6 +13,7 @@ interface DeliveryTask {
   title: string;
   status: string;
   due_at: string | null;
+  due_date_only: boolean;
   blocked_reason: string | null;
   claimed_by_user_id: string | null;
   claimed_by_agent_id: string | null;
@@ -28,7 +29,7 @@ async function deliveryTasks(
   projectId: string,
 ): Promise<DeliveryTask[]> {
   const result = await db.query<DeliveryTask>(
-    `SELECT t.id,t.title,t.status,t.due_at,t.blocked_reason,
+    `SELECT t.id,t.title,t.status,t.due_at,t.due_date_only,t.blocked_reason,
             t.claimed_by_user_id,t.claimed_by_agent_id,
             t.assigned_user_id,t.assigned_agent_id,t.created_by_user_id,
             ${responsibleUserSql("t", "p")} AS responsible_user_id
@@ -101,6 +102,8 @@ function mergeAttentionItem(projectId: string, merge: BlockedMerge): ProjectAtte
     area_kind: "delivery",
     source_type: "task_merge",
     source_id: merge.id,
+    // The item shows the Task's title.
+    subject_refs: [{ resource_type: "task", id: merge.task_id }],
     // Waiting on the person's own edits resolves itself once they commit;
     // the others need a decision.
     severity: merge.status === "waiting_local_changes" ? "normal" : "high",
@@ -136,7 +139,9 @@ async function taskAttentionItems(db: Queryable, identity: SpaceUserIdentity, pr
     // from a Run failure.
     .filter((task) => (open(task) && task.status === "waiting_for_review")
       || task.status === "blocked"
-      || (open(task) && task.due_at !== null && Date.parse(task.due_at) < now))
+      || (open(task) && task.due_at !== null && (task.due_date_only
+        ? Date.parse(task.due_at) + 86_400_000 <= now
+        : Date.parse(task.due_at) < now)))
     // Only the responsible person is interrupted. Everyone else still sees
     // the Task on the Board and can take it over; they just are not told to.
     .filter((task) => task.responsible_user_id === identity.userId)

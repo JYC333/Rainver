@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ListTree, RefreshCw } from 'lucide-react'
-import { toast } from 'sonner'
 import { plansApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -11,6 +10,8 @@ import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
 import { EmptyState } from '../../components/ui/empty-state'
 import { Skeleton } from '../../components/ui/skeleton'
+
+const PAGE_SIZE = 100
 
 function fmt(value: string | null | undefined): string {
   return value ? new Date(value).toLocaleString() : '—'
@@ -38,28 +39,60 @@ function PlanCard({ plan }: { plan: PlanSummary }) {
 }
 
 export default function PlansPage() {
-  const { activeSpaceId, activeSpaceName } = useSpace()
+  const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  return <SpacePlans key={JSON.stringify([activeSpaceId, userId])} activeSpaceId={activeSpaceId} activeSpaceName={activeSpaceName} />
+}
+
+function SpacePlans({ activeSpaceId, activeSpaceName }: Pick<ReturnType<typeof useSpace>, 'activeSpaceId' | 'activeSpaceName'>) {
+  const requestVersion = useRef(0)
   const [plans, setPlans] = useState<PlanSummary[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
+  const [nextOffset, setNextOffset] = useState<number | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [moreError, setMoreError] = useState<string | null>(null)
+
+  const load = useCallback(async (offset = 0) => {
+    const request = ++requestVersion.current
     if (!activeSpaceId) {
       setPlans([])
       setLoading(false)
       return
     }
-    setLoading(true)
+    const append = offset > 0
+    setLoading(!append)
+    setLoadingMore(append)
+    setError(null)
+    setMoreError(null)
+    if (!append) setNextOffset(null)
     try {
-      setPlans(await plansApi.list({ limit: 100 }))
-    } catch (error) {
-      toast.error(errMsg(error))
-      setPlans([])
+      const result = await plansApi.list({ limit: PAGE_SIZE + 1, offset })
+      if (request !== requestVersion.current) return
+      const page = result.slice(0, PAGE_SIZE)
+      setPlans(previous => append
+        ? Array.from(new Map([...previous, ...page].map(plan => [plan.id, plan])).values())
+        : page)
+      setNextOffset(result.length > PAGE_SIZE ? offset + PAGE_SIZE : null)
+    } catch (err) {
+      if (request !== requestVersion.current) return
+      if (append) setMoreError(errMsg(err))
+      else {
+        setError(errMsg(err))
+        setPlans([])
+      }
     } finally {
-      setLoading(false)
+      if (request === requestVersion.current) {
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [activeSpaceId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { requestVersion.current++ }
+  }, [load])
 
   return (
     <div className="max-w-6xl space-y-6 p-6">
@@ -76,10 +109,23 @@ export default function PlansPage() {
       </div>
       {loading ? (
         <div className="mt-4 space-y-3"><Skeleton className="h-24 w-full" /><Skeleton className="h-24 w-full" /></div>
+      ) : error !== null ? (
+        <div role="alert" className="space-y-2 text-sm text-destructive">
+          <p>Could not load Agent plans: {error}</p>
+          <Button size="sm" variant="outline" onClick={() => void load()}>Retry</Button>
+        </div>
       ) : plans.length === 0 ? (
         <EmptyState title="No Agent plans yet" description="Open a source Task and choose Ask Agent to plan. Plans appear here after the Agent proposes them." />
       ) : (
-        <div className="grid gap-3 md:grid-cols-2">{plans.map(plan => <PlanCard key={plan.id} plan={plan} />)}</div>
+        <>
+          <div className="grid gap-3 md:grid-cols-2">{plans.map(plan => <PlanCard key={plan.id} plan={plan} />)}</div>
+          {moreError && <p role="alert" className="text-sm text-destructive">Could not load more plans: {moreError}</p>}
+          {nextOffset !== null && (
+            <Button variant="outline" disabled={loadingMore} onClick={() => void load(nextOffset)}>
+              {loadingMore ? 'Loading more plans…' : moreError ? 'Retry loading more plans' : 'Load more plans'}
+            </Button>
+          )}
+        </>
       )}
     </div>
   )

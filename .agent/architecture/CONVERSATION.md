@@ -106,7 +106,9 @@ and sixteen across the instance. The server needs direct HTTPS access to Groq.
 The browser records WebM, Ogg, or MP4 audio and uploads it only when recording
 ends. Recordings stop after five minutes and uploads are capped at 10 MiB.
 The authenticated `GET /api/v1/conversation-inputs/voice` returns
-`{ available }`. The corresponding multipart `POST` accepts a single
+`{ available }`; the personal Assistant reads the same body as
+`conversation_inputs.voice`, attributed to the `server_setting`
+`system.voice_transcription` ([Agents](../modules/agents.md)). The corresponding multipart `POST` accepts a single
 `file` and returns `{ text }`. The Groq adapter sends audio to its fixed
 transcription URL with the selected model and a 45-second timeout. Audio stays
 in memory during the request. While recording, the composer shows live
@@ -117,21 +119,45 @@ and keeps the conversation and its draft open.
 Clicking the right half (Send) or pressing Enter with focus on the recording
 area ends recording and, once the final text is
 available, submits it with the existing draft through the regular conversation
-send flow without inserting the transcript into the editor. The usual send
+send flow without inserting the transcript into the editor. Room routing and
+audience confirmation carry the transcript with the send attempt. A failed send
+can return the unsent transcript to the draft for recovery. The usual send
 permissions and attachment checks still apply. The default recording shortcut
 is Alt/Option+Shift+V. It works in the focused conversation and also without
-editor focus when only one conversation is visible. Dialogs, menus and unrelated
+editor focus when only one conversation is visible. Agent Work uses its open
+detail when focus remains on the surrounding app controls. Dialogs, menus and unrelated
 text inputs keep their own keyboard handling.
 Settings → Keyboard shortcuts captures and tests a replacement from keyboard
 events in a focused dialog. Standalone modifiers fire on release only when
 pressed alone. Tab and Escape remain available for dialog navigation and
-cancellation. Bindings are scoped to the current account and browser and
-follow the browser's sign-out cleanup policy. On small touch screens,
+cancellation. Bindings and explicit disabled/default choices are stored under the authenticated
+user's account on the server. The tab clears its in-memory copy on account changes
+and reads the active account's preference before enabling the shortcut. On small touch screens,
 a separate control switches between the compact keyboard editor and a
 single-row hold-to-talk control. The editor is hidden in hold mode, retaining
 its draft for the switch back.
 Releasing a press sends after transcription; sliding up before release or a
 cancelled touch discards the recording.
+
+Transient transcription failures retain the last recording in memory and
+offer a manual retry or discard. The retry reuses the same audio and original
+draft/send intent; it does not start the microphone again. Session termination
+and discard release the audio.
+
+Confirmed voice sends survive in-app navigation while transcription or cleanup
+is in flight when the composer has a continuation destination. Writable Room
+conversations (including Project sidecar and Agent Work), existing direct and
+notebook sessions, and writable Source Goal discussions use the same recorder,
+retry and detached Shell bar. The bar shows the original conversation, duration,
+and live waveform, and offers discard, append to the original draft without
+navigation, or send. Destination adapters recheck access before detached upload
+and submit through the corresponding existing command with the original Space
+and conversation bound. Cross-page sends contain only the transcript and
+preserve the existing typed draft. Room destination sends use the ordinary
+queue. A refused send preserves the transcript for copying or retrying.
+An unknown outcome is retried with the original key. Closing the tab or
+changing accounts ends the in-memory session. Direct and notebook composers
+without an established session still handle their first voice message locally.
 
 Instance administrators can enable light transcript cleanup and select a chat
 API provider and model they own in their personal Space, in Instance Settings
@@ -142,12 +168,19 @@ again before sending. The requesting Space controls egress. Cleanup uses the
 versioned `system.voice.transcript_cleanup` prompt and the existing model
 credential authorization and metering path. Only the transcript and prompt
 are sent to the cleanup model, subject to the Space's external egress policy.
+When the instance setting has cleanup enabled, the read-only preparation
+(policy, binding, Space egress and Prompt) runs alongside the transcription
+request. The model is called only after the full transcript arrives. A failed or
+cancelled transcription cancels preparation and never calls the model.
+Authorization and configuration are checked again at send time.
 Cleanup makes one attempt for at most 1,200 characters with a fixed
-four-second deadline. This is a user wait limit and a trial setting. Compare
+four-second deadline. The deadline starts when the transcript arrives and
+includes any preparation still running. This is a user wait limit and a trial setting. Compare
 latency samples within the same configured model before tuning it. Longer input, unavailable models and
 implausibly short or long output, and JSON or fenced wrappers fall back to the raw transcript. The HTTP
-request returns one final draft fragment. Audio and draft content are never
-included in cleanup diagnostic logs. Caller cancellation and the cleanup
+request returns one final draft fragment. The completion log records
+recognition, cleanup and overlapped preparation durations (`cleanup_prepare_ms`).
+Audio and draft content are never included in cleanup diagnostic logs. Caller cancellation and the cleanup
 deadline do not count against credential health. The built-in Prompt is
 registered by the normal startup seed. Until seeded, cleanup uses the raw
 transcript.
@@ -175,8 +208,19 @@ Sent and queued user messages that meet the long-paste threshold show a
 compact preview with a read-only full-text dialog. This also applies to
 historical messages. Image attachments remain separately visible alongside
 the message text and are loaded through the authenticated media endpoint.
-The inline Room editor grows to 30% of the dynamic viewport
-height or 10rem, whichever is smaller, and then scrolls within its text area.
+The inline Room editor starts at one text line with enough vertical padding
+to balance the controls below it. The shared direct-chat textarea uses the
+same padding. Each
+wrapped or explicit line increases its height until it reaches the smaller of
+30% of the dynamic viewport height and 10rem. Deleting text shrinks it again.
+The Personal Assistant reads its conversation immediately after a send receipt. A periodic read started before that receipt cannot replace the new transcript or schedule an additional poll.
+
+Direct chat and Personal Assistant share a textarea with the same limit. Its
+placeholder stays on one line even in narrow panes. The textarea uses
+native content sizing when available and otherwise measures the wrapped draft
+on edits, restoration and width changes. Longer input scrolls inside the editor. The separate control row can wrap, and selected attachments
+add their own preview area above the editor. Room transcript padding accounts for
+the scrolling gutter so its message rows align with the input frame.
 
 Reuse / Dependency Check: reuse the shared attachment area, draft storage
 and Radix Dialog and Textarea controls. Sending still uses the existing
@@ -259,6 +303,31 @@ cannot be attributed: once a private call without an id has been seen, every
 later id-less update that does not itself name a private action is reduced to
 its status and kind (no title) until the session ends; an ordinary id-less
 start still passes through and does not end this.
+A call also matches when any of those fields or its `locations` names the
+action id with `.`, `_` or `-` separators, so a file-viewing call that opens a
+Host-saved browser capture (`browser-page-use-capture-<uuid>.png`) is reduced
+with its image output. A capture file name in an update's content (text or
+diff paths), raw output, `_meta` or top-level `error` also reduces that update
+and every later update of the call as `browser.page.use`, so a runtime that
+reports the path only in its output does not persist the path or the following
+image output. Because a runtime may send a call's image output before naming
+the file (or never), any update carrying image data (an image content block or
+MIME type, a data URL, or base64 PNG/JPEG/GIF/WebP bytes) is reduced without
+a title and keeps its call reduced; a later path then titles it. When an
+update is reduced, the thread projection drops that call's cached output
+snapshot, so text presented before recognition is not presented again with
+the reduced row, and the row's stored tool details carry an internal
+`presentation_reset` marker. The turn projector (the same one behind live
+frames and replay) then replaces that tool card's name, input, output and
+details with the reduced row's instead of keeping earlier values, and never
+copies the marker into a `TurnPart`; an ordinary update's missing fields still
+keep the card's earlier values. A pending or running update (or start) that
+arrives after a call's terminal status is ignored, except when it is reduced:
+then it is persisted with the call's terminal status, so the reset clears the
+finished card without reopening it, and a repeated identical update is not
+persisted again. Text output an ordinary-looking call sent
+before its path appeared, if it carried no image data, stays in its earlier
+history rows, though the card no longer shows it.
 The projection retains read compatibility for older rows with missing starts
 or null ids, but incomplete trace metadata is never presented as a tool
 failure; only a provider-reported failed status is one.
@@ -374,6 +443,12 @@ Two clients need a settled turn from a saved reply, and both go through
 
 `modules/streaming/turnStream.ts` serves one snapshot followed by a frame per
 change: `turn.part_appended`, `turn.part_updated`, `turn.state_changed`.
+While socket writes await drain, the stream skips new poll batches. It closes
+if the backlog persists for 30 seconds. A reconnect starts with a fresh snapshot.
+The connection folds the latest attempt in ascending event-index pages up to a fixed log watermark.
+Subsequent polls project appended rows. A new attempt or host-thread binding starts a fresh fold.
+The complete turn includes events beyond the first 2,000 rows. Viewer-specific cards and access are read afresh.
+Both managed and Host event logs index `(run_id, event_index)` for cursor reads.
 
 Queued delegation snapshots may carry `queue_wait_reason` for parent execution
 or delegation admission. The same scheduling reader supplies `agent.list_runs`.
@@ -406,6 +481,8 @@ part or state changed, so long commands and approval waits do not leave the
 response idle. Comments do not change the turn cursor or create transcript parts.
 
 A dropped connection is not the turn ending: the Run keeps going on the server.
+The Project Agent chat opens as soon as the Agent loads; the Project name and list-membership hint hydrate independently of the transcript.
+
 Direct chat follows its turn with `followTurn` (`apps/web/src/api/conversation.ts`).
 It opens the stream again after a network failure, a 5xx, an ending before
 `done`/`failed` (including one while blocked) or a stream that closed without a
@@ -432,10 +509,17 @@ would otherwise show a finished turn as failed.
 How a turn ended and reading its saved reply are separate. Once the stream
 says `done`, `readTurnReply` reads the conversation's messages for the reply,
 again after a broken connection or a 5xx, and a few times while the row is
-absent. A refused read is a `TurnReplyRefusedError`: the turn stays finished
-with what was streamed, and the panel reports the refusal through
-`onReadError`. A send and a followed turn settle the same way and both carry
-the reply's cards, produced Artifacts and Gmail result.
+absent. A refused read is a `TurnReplyRefusedError` carrying the server's
+`state`: a done turn stays done with what was streamed, a failed one stays
+failed with its own error diagnostic as the reason, and the panel reports the
+refusal through `onReadError`. A send and a followed turn settle the same way
+and both carry the reply's cards, output ref, produced Artifacts and Gmail
+result.
+A `verification_failed` chat Run keeps its reply but is published `failed`
+before `finalizeChatTurn` saves it, so `loadRunTurn` (`chatReplyPending`)
+reports such a turn `working` until `chat_completed`; the terminal-chat sweep
+bounds that wait. Other failures save no direct-chat reply and read `failed`
+at once.
 
 Reopening a direct conversation reads the newest Run of every person message
 that no reply names — its own Run or its latest retry, for up to the twenty
@@ -506,6 +590,10 @@ it still places its Agent and its delegation group — but the turn is not read
 again and says that its work is withheld, as a summary-only Run's does;
 summary-only Runs are never streamed or read back as turns.
 
+The shared conversation surface labels human messages with the display name
+projected by the Room message read, including the viewer's messages and
+readable history from earlier Room members.
+
 A 401/403/404 on a read of the conversation's messages is a different thing:
 the conversation itself is no longer the viewer's to read. The surface drops
 everything it holds of it (messages, queued messages, Runs and turns,
@@ -541,7 +629,11 @@ a discussion — and the Manager's own judgment decides whether to delegate.
   addressed — reads the **shared window**: on a fresh or reset vendor session
   the standing context, Project state and the conversation title, with no
   transcript (history is read on demand with `conversation.search` /
-  `conversation.read`); on a resumed session only the messages since its own
+  `conversation.read`). Search checks Agent text, tool input summaries and tool result
+  summaries and shows an excerpt from the first matching field. Both tools accept an ISO date
+  or a timestamp with a timezone for time bounds. Date-only bounds cover the UTC
+  day, and an explicit timestamp is inclusive. Returned timestamps retain UTC
+  microsecond precision and can be passed back as time bounds. On a resumed session only the messages since its own
   last turn, plus the standing context when it changed (`modules/rooms.md`, "Host-bound
   specialists and direct chat"). A recipient serialized behind others also gets the
   replies already given to the same message, each with its `[Changes]` block.
@@ -633,8 +725,11 @@ Context card or Project-sidecar runtime editor. Preflight remains mounted while 
 dialog is closed so readiness does not depend on opening settings. The dialog has a
 bounded viewport height and internal scrolling in full Room, Project sidecar and
 Agent Work consumers. A direct chat uses the same entry with its single Agent.
-Direct ChatPanel reserves mobile space below its composer so the Shell capture
-action cannot intercept Send.
+Direct ChatPanel reserves mobile space below its composer for the stacked Shell assistant and
+capture launchers, keeping Send reachable. When an unzoomed mobile keyboard
+overlaps the layout viewport, the panel fits the visible bottom and limits the
+draft to 30% of the visual height. The Personal Assistant phone dialog uses
+the same panel sizing. Room uses the existing mobile Shell geometry.
 A successful settings write followed by a failed catalog read exposes read-only
 refresh recovery rather than another save; sending remains blocked until verified.
 Local discard remains available for uncommitted model and quota-consent drafts even
@@ -674,7 +769,15 @@ The four states are one bubble, not four components. The conversation
 projection preserves assistant text and tool calls in protocol order while
 keeping reasoning out of the conversation. A tool's card updates in place and
 retains completed results. Consecutive read/search calls share a collapsible
-group; parameters, output and file changes expand on demand. Tool disclosure
+group; its header counts the outcomes of the whole group. A failed call can
+show as recovered when a later event explicitly reports success for the same
+call identity in the same launch, or a later read with recorded
+matching input succeeds under a new call ID (see the [ACP event normalizers](../modules/runtime-adapters.md#conversation-events)).
+Matching names or errors alone never resolve a failure. A recovered read keeps
+its historical result behind the step disclosure. Earlier failures remain in the underlying execution log. Runtime
+retry waits that have ended move to Diagnostic logs. Ending a wait does not
+establish that any particular tool recovered. Parameters, output and file
+changes expand on demand. Tool disclosure
 choices survive updates, whole-process folding and replacement of a live turn
 by its saved message. The bounded disclosure store belongs to the conversation
 container and stores no message bodies. Technical diagnostics and
@@ -913,7 +1016,8 @@ message appears in place once the server posts it at the turn boundary
 not be sent" and the reason, and Dismiss for its sender.
 
 Direct Agent chat permits preparing the next message's text and attachments
-while the accepted turn runs, but does not submit a second active turn. The
+while the accepted turn runs, but does not submit a second active turn. Its
+send indicator ends at the command receipt. The transcript tracks execution separately. The
 server's acceptance consumes only the submitted draft: text edited since the
 send, subsequently added attachments and uploads still in progress remain.
 New drafts continue to persist during the response, including when the first
@@ -1041,7 +1145,14 @@ an unavailable state with no action targets. Direct chat reuses
 integration system messages, preserving streaming replies and message IDs.
 
 RoomMessageComposer and ConversationInputComposer both pass the source scope to
-session file search and Folder tree/location/snapshot reads. Search cancellation
+session file search and Folder tree/location/snapshot reads. Before a Session exists,
+both pickers filter files on the current directory page. Opening a directory requests
+its direct children, and the next page uses the returned `next_offset`. Going back
+restores the previous directory and offset. Closing or switching the picker invalidates
+pending listings. A pending snapshot
+from the picker or a Room @file selection blocks button, keyboard and direct-chat form submissions through
+the shared composer guard until the read and digest settle. Resetting the draft
+invalidates the pending selection and its late success or failure. Search cancellation
 and panel cancellation combine through `lib/mergeAbortSignals.ts`, which uses
 AbortController listeners rather than AbortSignal.any. Direct chat consumes its
 self-accepted Session once; an external selection starts a new request lifetime,
@@ -1060,7 +1171,16 @@ again, through `useAttentionViewing` to the Shell's attention provider, which re
 the personal reads server-side; the optional onMessagesDisplayed callback
 additionally tells Agent Work what this open showed, and initial read failures
 call onReadError instead. These are display evidence for personal reading
-decisions, not another fetch or send path. Room Surface's
+decisions, not another fetch or send path. The same surfaces, and the shared
+`useRunActions`, also tell that provider about a send, decision or stop while it is
+in flight and what the server confirmed (the Runs a send started, the Run's reread
+status), so Agent Work's list rows can show it on the exact source Space row; this
+is presentation only. A Room send's acceptance receipt (`onAccepted`, with the
+Runs it names) confirms the hint and starts watching those Runs before the message
+is read back, and a reread that then fails is reported as such (sent, reloading)
+rather than as a failed send; the accepted draft and key were already consumed,
+so retrying never sends it twice (see
+[Agent Attention](../modules/agent-attention.md#left-column-views-and-the-conversation-directory)). Room Surface's
 readOnly mode keeps its authorized transcript and existing update mechanisms,
 hides the composer and omits Proposal/discussion mutation callbacks. Nested
 ConversationScope lifetimes preserve the workbench's action user/membership hints;
@@ -1108,6 +1228,12 @@ explicit Agent-specific reset choices are revealed on expansion in a bounded
 scroll area. No notice wrapper is mounted when no runtime is expired, keeping
 the configured execution row at its compact height.
 
+A selected active Room conversation offers **Copy link for Notes** and
+**Citing notes**. The citation uses the Project Rooms destination for that
+conversation. The backlink read requires the current Room and conversation
+audience as well as access to the citing Note. See the [Notes module
+guide](../modules/knowledge-base.md).
+
 ## File links and temporary previews
 
 Assistant replies with a known producing Run resolve local file references as
@@ -1127,10 +1253,13 @@ ACL, pinned active Location, Host ownership/liveness and PathPolicy, no
 symlinks); text opens Files & Code at `?folder=...&path=...&line=...`.
 Workspace raster images open in the same preview dialog. Workspace migration
 fails explicitly rather than silently opening another checkout.
-Resolving a file reference does not open a loading dialog: workspace text
-navigates directly once authorized. Only returned preview content or a read
-error opens the dialog. The file title stays above the preview body while a long
-text file scrolls within the dialog.
+Workspace text navigates directly once authorized. A Run output opens its
+dialog during the read and shows a loading state. The file title stays above
+the preview body while a long text file scrolls within the dialog.
+Image previews open fitted to the viewport. The mouse wheel zooms around the
+pointer, and dragging a zoomed image pans within its bounds. In the focused
+preview, plus and minus zoom, the arrow keys pan, and zero restores the fitted
+view.
 
 For a temporary image or text preview, the Agent copies the file into its
 Run's `RAINVER_OUTPUT_DIR` and uses
@@ -1147,6 +1276,33 @@ upload acknowledgement before collection. HTML is inert source text, not a
 rendered report or a gallery: use direct raster links for visual comparisons.
 Prompt guidance lives in the generated Work Skill, not repository AGENTS files;
 path/Run/artifact authorization remains enforced by the preview API.
+The preview finds a name by the Host upload's own record of it, so a file the
+Run also declared as a Task output (which retypes the artifact) stays
+previewable. A name with no file answers `output_unavailable` with a reason
+from what the upload carried (`output_json.output_delivery`): `pending` (the
+current attempt has not uploaded yet; the dialog offers a retry), `rejected`
+(uploaded but refused by type, size or name), `not_delivered` (the upload did
+not include it) or `not_received` (the Run ended and no upload arrived; the
+Host keeps a recovery copy of a failed upload).
+Links in the current turn are decided before any click. Each Host event
+records the launch writing it (`host_thread_events.launch_id`), and a text
+part carries that launch as an opaque `output_ref` (a digest, never the launch
+nonce): a parked Run resumes under a new launch, and its `/__run_output__/`
+names refer to that launch's files, not to a same-named file an earlier launch
+delivered. `RunTurn.outputs` lists, per referenced launch, `pending` (the
+Run's current launch has not uploaded), `delivered` with the names this reader
+may open (the artifact detail-read gate, without recording a read), or
+`unavailable`; the stream sends it on `turn.state_changed` whenever it changes.
+Only a delivered, readable name is a button, and the preview request names its
+`output_ref` so only that launch's file is read. Otherwise the link's words stay
+in the reply with a short inline reason (`not uploaded yet` / `not available`).
+Saved replies keep the producing launch in their message metadata, so opening
+one before the turn loads and replacing streamed text with the stored reply
+both keep the same file scope. A historical reply without a reference can
+resolve on click only if one launch is recorded and there is no recorded
+restart. When the scope is ambiguous, the preview asks the user to have the
+file shared again. A supervisor hold over an already ended attempt shows
+undelivered files as missing.
 
 The browser reads only on click, in the source conversation's Space, and opens
 a closable Dialog without changing the current route. PNG/JPEG/GIF/WebP bytes
@@ -1257,6 +1413,50 @@ bound batches, lists each batch once and leaves a batch several turns share to
 the latest *settled* group that touches it (`planTurnSummaries`); earlier
 groups keep their exact per-Run diffs, and a later group that is still running
 or waiting for approval does not take a batch from them.
+The mounted Room conversation subscribes to the existing Project update
+stream in its source Space. A notification rereads pending work and summaries
+with unfinished changes, even if their Runs already ended. It refreshes the
+transcript in place and checks older loaded failure notices by message ID
+through the same Room read. A confirmed obsolete notice leaves the timeline
+without dropping older messages or requiring the person to reopen it.
+An eligible saved batch shows its merge action using the Run's existing
+workspace facts while the summary refreshes them. The diff is checked
+separately in the expanded section.
+Neither the collapsed nor the expanded merge action is offered while another Run is using the
+batch. This includes any Run of the summary that is still working and a
+later turn's Run the conversation still sees as active or waiting for review
+(`useBusyChangeSets`). It also includes a batch whose server `merge_blocker`
+reports that any bound Run is active, waiting for review or still owes its
+checkpoint. The summary reads the batch again when such a later Run starts or
+settles, and keeps polling while `merge_blocker` is set.
+The conversation, not a summary, records each release (`useMergeHolds`, keyed by
+batch): the number of the newest workspace read started anywhere on the page
+when the batch left the busy set. Whichever summary shows a released batch, the
+one that held it or one `planTurnSummaries` hands it to as the later turn
+settles, holds its merge until that summary's own read of the batch's Run,
+started after that number, succeeds and reports no `merge_blocker`. Facts a
+summary mounted with (the Run record's snapshot), already had, or was still
+reading do not count; neither do a failed read or a remaining blocker. A batch
+that becomes busy again is released again with a newer number. Holds live as long
+as the conversation surface: a Space, Room, conversation, viewer or permission
+change mounts a new surface with none, and reads of the old one are abandoned.
+A batch that was never busy still offers its merge at once.
+Every workspace read is abandoned after 20 seconds and reported as a failed read
+(with the summary's Refresh). Ordinary pending work is polled every 3 seconds for
+at most 120 reads per batch, counted from when that batch became ordinary
+pending work: a batch entering it is not cut short by reads another batch used
+up, and one that stays ordinary pending work, while other reading continues,
+keeps the count it has. A mounted summary keeps reading a released batch it still
+waits to confirm without that limit: quickly at first, then backing off until
+reads start at most 30 seconds apart, until it is confirmed or the summary
+unmounts. That interval runs from when the previous read started, so a read that
+timed out after 20 seconds is followed by the next one 10 seconds later, not 30.
+Each read decides what follows from its own result, with the summary's
+confirmation rule, not from what the summary last rendered: a batch it confirms
+that the server still reports changing (for example `integrating`) becomes
+ordinary pending work, with its own 120 reads counted from then. Each batch is confirmed on its own. Refresh restarts both with an
+immediate read. The server's background-merge admission
+still makes the final decision.
 The line names the most urgent state — needs a decision, merging, not saved,
 saved privately, kept, merged into the target, adopted by the parent — from
 server facts: `landing` is `target` for an integrated root batch, `parent` only
@@ -1268,9 +1468,9 @@ no changes. Approval, stop, resume, retry and quota controls stay with their Run
 and are never folded into this summary. A separate collapsed pending-work line at the end of the transcript, after
 current Run content, lists unfinished batches of the conversation that no mounted summary is
 displaying (older pages, failed turns, retained generations, unadopted
-children). Each summary reports the batches it actually shows; one that is
-checking, failed to read a Run, or is not rendered claims none, so a blocked
-batch stays in the pending line. The line pages with the server cursor and
+children). Each summary reports the batches it actually shows. If it has no
+batch facts to display or is not rendered, the batch stays in the pending
+line. The line pages with the server cursor and
 continues past a page that is entirely shown above. Direct-chat Run
 controls show the same summary for their single Run.
 When asked to fix integration conflicts, an authorized Agent can send
@@ -1322,6 +1522,14 @@ or anonymous prose after a tool call, replaces the candidate final reply; progre
 still streams separately. On reload the persisted assistant reply is authoritative:
 buffered earlier prose remains work history and only the last reply stays visible
 when work is folded. Usage and other metadata notifications do not split prose.
+
+Conversation settings offers one **Automatically continue after quota resets**
+checkbox for the current conversation. It is off by default and saves on change.
+People with settings-write access can change it during an active Run.
+It applies to the saving person's future quota interruptions across that
+conversation's Agents, even after reload. The existing settings command updates
+only this preference, preserving runtime choices. Turning it off before
+admission pauses successors relying on it.
 
 The saved per-Agent conversation controls also offer advance consent to switch
 models after native CLI quota exhaustion. This is off by default, saved with the
@@ -1377,6 +1585,10 @@ in Rooms, the Project panel and Agent Work; before selection is available they u
 the uninitialized roster semantics. The singular runtime resolves the active manager; models saved in the composer
 refresh scoped execution summaries immediately. Room defaults are per-Agent
 patches with CAS on the existing Room roster revision, preserving omitted entries.
+For a new conversation, an explicit Room runtime and its options take precedence
+over the matching Project Agent default. An unset Room runtime inherits the
+Project Agent setting where eligible. The session binding stores the result at
+initialization, so later changes at either scope affect only new conversations.
 Delegated and continuation Runs cannot use the three settings write operations,
 even when their effective root origin is manual. See [Rooms](../modules/rooms.md#conversation-participants-and-room-defaults).
 
@@ -1434,6 +1646,8 @@ independent siblings, so their clicks do not toggle the parameter disclosure.
 Composer Agent/File/Skill autocomplete uses ComposerSuggestions with the shared
 Radix Popover layer outside transcript clipping. It anchors to the editor, keeps
 typing focus, contains menu scrolling and preserves keyboard/click insertion.
+When a shorter Room suggestion list takes the selected index out of range,
+the first option becomes selected for highlighting, accessibility and keyboard insertion.
 Reuse / Dependency Check: reuse the installed Radix Popover and shared dialog
 container support; no new positioning engine or dependency.
 
@@ -1496,11 +1710,22 @@ direct link) pops or closes it the same way. A close whose pop lands on another
 entry than expected (an overlay marker copied onto a later entry) closes what
 is still open there in place instead of staying pending.
 Mobile open/close never changes the remembered desktop sidecar preference.
+Project attention belongs to the Project page. The mobile Project chat header
+contains the conversation navigation.
 Conversation entry loads the newest message page. The transcript opens at its
 bottom once the selected conversation's messages are ready. The loading indicator
 ends when the message page arrives while Run details hydrate in the background. A reader can scroll
 back and request older messages while the conversation is open. Known permission
 changes still dispose the request scope and protected state (including an initial denial).
+
+Direct Agent chat displays the authorized saved messages as soon as their page
+arrives. Recent reply turns and unreplied Run states load in parallel. Sending
+stays gated until those reads settle and any pending approval is restored.
+Its background integration poll requests only the notices in that same message
+window. On the Project conversation list, native rows render independently of
+mainline Room and import statistics, and imported sessions load on their tab.
+A direct Room link found on the first authorized directory page can start its
+transcript while the remaining pages populate navigation.
 
 ### Revisit cache for the latest page
 

@@ -1,4 +1,4 @@
-import { pgTable, index, unique, uniqueIndex, check, foreignKey, varchar, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { pgTable, index, unique, check, foreignKey, varchar, integer, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
 /**
@@ -17,7 +17,6 @@ export const sourceProviders = pgTable("source_providers", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
-	uniqueIndex("ix_source_providers_provider_key").using("btree", table.providerKey.asc().nullsLast()),
 	unique("source_providers_provider_key_key").on(table.providerKey),
 	index("ix_source_providers_status").using("btree", table.status.asc().nullsLast()),
 	index("ix_source_providers_category").using("btree", table.category.asc().nullsLast()),
@@ -42,7 +41,6 @@ export const sourceConnectors = pgTable("source_connectors", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
-	uniqueIndex("ix_source_connectors_connector_key").using("btree", table.connectorKey.asc().nullsLast()),
 	unique("source_connectors_connector_key_key").on(table.connectorKey),
 	index("ix_source_connectors_connector_type").using("btree", table.connectorType.asc().nullsLast()),
 	index("ix_source_connectors_status").using("btree", table.status.asc().nullsLast()),

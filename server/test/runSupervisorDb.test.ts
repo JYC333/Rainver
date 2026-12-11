@@ -1287,11 +1287,11 @@ describe("run attempts and supervisor against shared PostgreSQL", () => {
     await new PgJobQueueRepository(db.pool).ensureRunCancellationJob(SPACE, ids[1]!);
 
     const repository = new PgRunRepository(db.pool);
-    const [first] = await repository.listCancellingAgentRuns(1);
+    const [first] = await repository.listCancellingRunsWithoutCanceller(1);
     expect(first?.id).toBe(ids[0]);
-    const second = await repository.listCancellingAgentRuns(1, first);
+    const second = await repository.listCancellingRunsWithoutCanceller(1, first);
     expect(second.map(row => row.id)).toEqual([ids[2]]);
-    expect(await repository.listCancellingAgentRuns(1, second[0])).toEqual([]);
+    expect(await repository.listCancellingRunsWithoutCanceller(1, second[0])).toEqual([]);
   });
 
   it("caps settlement backoff after many failed passes without overflowing", async (ctx) => {

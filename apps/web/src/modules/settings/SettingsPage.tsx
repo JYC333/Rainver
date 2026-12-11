@@ -1,3 +1,4 @@
+import { PersonalAssistantModelSettings } from './PersonalAssistantModelSettings'
 import { AppVersionPanel } from './AppVersionPanel'
 import { PluginDataConsentPanel } from '../plugins/PluginDataConsentPanel'
 import { useState, useId } from 'react'
@@ -81,6 +82,11 @@ export default function SettingsPage() {
           <p className="text-sm text-muted-foreground">{t('settings.subtitle')}</p>
         </div>
       </div>
+
+      <Card id="personal-assistant-model">
+        <CardTitle>{t('personal_assistant.title')}</CardTitle>
+        <PersonalAssistantModelSettings />
+      </Card>
 
       {/* Model providers */}
       <Card>

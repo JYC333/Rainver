@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
@@ -45,6 +45,38 @@ afterEach(() => {
 const owner = { spaceId: SPACE, userId: OWNER };
 
 describe("Delivery attention (real Postgres)", () => {
+  it("distinguishes a due day from an exact midnight and keeps the marker in sync on updates", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const project = await new PgProjectRepository(db.pool).create(owner, { name: "Delivery dates" });
+    const projectId = project.id as string;
+    const tasks = new PgTaskRepository(db.pool);
+    const create = (title: string, dueAt: string) => tasks.createTask(owner, {
+      project_id: projectId, title, due_at: dueAt, status: "in_progress", visibility: "space_shared",
+    });
+    const day = await create("Due during the day", "2026-12-01");
+    const midnight = await create("Due at midnight", "2026-12-01T00:00:00Z");
+    expect(day).toMatchObject({ due_at: midnight.due_at, due_date_only: true });
+    expect(midnight.due_date_only).toBe(false);
+    const attention = new ProjectAttentionService(db.pool);
+    const now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-01T12:00:00Z"));
+    try {
+      expect((await attention.listAttentionItems(owner, projectId)).map((item) => item.source_id))
+        .toEqual([midnight.id]);
+      now.mockReturnValue(Date.parse("2026-12-02T00:00:00Z"));
+      expect((await attention.listAttentionItems(owner, projectId)).map((item) => item.source_id).sort())
+        .toEqual([day.id, midnight.id].sort());
+    } finally {
+      now.mockRestore();
+    }
+    expect(await tasks.updateTask(owner, day.id, { title: "Renamed" })).toMatchObject({ due_date_only: true });
+    expect(await tasks.updateTask(owner, day.id, { due_at: "2026-12-01T00:00:00Z" }))
+      .toMatchObject({ due_date_only: false });
+    expect(await tasks.updateTask(owner, midnight.id, { due_at: "2026-12-01" }))
+      .toMatchObject({ due_date_only: true });
+    expect(await tasks.updateTask(owner, midnight.id, { due_at: null }))
+      .toMatchObject({ due_at: null, due_date_only: false });
+  });
+
   it("interrupts the responsible person about a decision, a block, and an overdue Task — and nobody else", async () => {
     if (!db.available) return;
     const project = await new PgProjectRepository(db.pool).create(owner, { name: "Release" });

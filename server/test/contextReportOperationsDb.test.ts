@@ -30,6 +30,11 @@ import {waitForBlockedBy} from './support/lockWait.js';
 import {RetrievalProjectionService} from '../src/modules/retrieval/projectionService.js';
 import {knowledgeRetrievalRegistry} from '../src/modules/knowledge/retrievalAdapter.js';
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
+import {readAccount} from '../src/modules/systemActions/moduleReads.js';
+import {entryDelivery} from '../src/modules/agents/personalAccountDelivery.js';
+import {personalSourceRelease,sourceDependenciesHeld,type SourceDependencyCollector} from '../src/modules/agents/personalSourceRelease.js';
+import {updateSpaceRetrievalSettings} from '../src/modules/retrieval/settings.js';
+import type {AgentRunRecord} from '../src/modules/runs/repository.js';
 const db=useTestDatabase(import.meta.filename,{max:6});
 let space:string,owner:string,project:string,item:string,app:ReturnType<typeof buildModuleServer>;
 const config=()=>loadConfig({SERVER_DATABASE_URL:db.connectionUri});
@@ -242,6 +247,48 @@ describe('report poll release applies the canonical Source policy gate',()=>{
   const {artifact}=await persisted('knowledge.maintenance.scan',{});
   await db.pool.query("UPDATE space_memberships SET role='member' WHERE space_id=$1 AND user_id=$2",[space,owner]);
   const view=await app.inject({method:'GET',url:'/api/v1/artifacts/'+artifact});expect(view.json()).toMatchObject({content:null,metadata_json:null});expect(view.body).not.toContain('PRIVATE');
+ });
+ it('gives a formal maintenance packet Proposal its report-derived text by the report and its Sources: a local model yes, an external one only metadata, a withdrawal stops it',async()=>{
+  // The Source consents to local model processing only; the Space itself allows external egress.
+  await db.pool.query("UPDATE source_connections SET consent_json=$2::jsonb,policy_json=$3::jsonb WHERE id=$1",[connection,
+   JSON.stringify({...consent(true),allow_local_provider_egress:true,allow_external_model_egress:false}),JSON.stringify({schema_version:1,source_egress_class:'local_provider_allowed'})]);
+  await updateSpaceRetrievalSettings(db.pool,space,{external_egress_enabled:true});
+  const {artifact}=await persisted('knowledge.maintenance.scan',{});
+  const packet=String((await db.pool.query("SELECT id FROM proposals WHERE proposal_type='retrieval_maintenance_packet' AND payload_json->>'report_artifact_id'=$1",[artifact])).rows[0].id);
+  const agent=randomUUID();
+  const read=()=>readAccount(db.pool,{userId:owner,config:config()},{kind:'entry',space_id:space,read:'proposals.get',params:{proposalId:packet}} as never) as Promise<{result:Record<string,unknown>}>;
+  const deliver=async(result:unknown,destination:'local_provider'|'external_provider')=>{
+   const collected:SourceDependencyCollector=new Map();
+   const release=personalSourceRelease(db.pool,{agent_id:agent,space_id:space} as AgentRunRecord,owner,collected,async()=>destination);
+   const delivery=await entryDelivery(db.pool,owner,result as never,async spaces=>new Map(spaces.map(id=>[id,null])),release);
+   return {delivery,collected,text:JSON.stringify(delivery)};
+  };
+  // The person's card: the packet's report-derived title and summary, non-empty.
+  const browser=await read();
+  expect(browser.result).toMatchObject({id:packet,proposed_title:expect.stringMatching(/findings/)});
+  const summary=String(browser.result.proposed_content);expect(summary.length).toBeGreaterThan(0);
+  const local=await deliver(browser,'local_provider');
+  expect(local.delivery).toMatchObject({delivered:true,count:1});expect(local.text).toContain(summary);expect(local.text).toMatch(/findings/);
+  // Attributed to the report through its own read gate and to the Source its finding's Knowledge item came from.
+  expect(local.delivery.delivered&&local.delivery.sources.get(space)).toEqual(expect.arrayContaining([{resource_type:'proposal',id:packet},{resource_type:'artifact',id:artifact,ownGate:true,input:true}]));
+  const recorded=local.collected.get(space)!;
+  expect(Object.keys(recorded.connections)).toEqual([connection]);
+  expect(recorded.roots).toContainEqual({resource_type:'artifact',id:artifact,gate:'artifact',level:'full',generation:expect.any(String)});
+  const held=()=>sourceDependenciesHeld(db.pool,space,recorded,{viewerUserId:owner,agentId:agent,destination:async()=>'local_provider'});
+  expect(await held()).not.toBeNull();
+  // An external model receives the packet's reviewed metadata alone, naming nothing the report carried.
+  const external=await deliver(browser,'external_provider');
+  expect(external.delivery).toMatchObject({delivered:true,count:1,result:{result:{id:packet,proposal_type:'retrieval_maintenance_packet',status:'pending',body_withheld:true}}});
+  for(const hidden of [summary,'findings','PRIVATE',item,artifact])expect(external.text).not.toContain(hidden);
+  expect(external.delivery.delivered&&external.delivery.sources.get(space)).toEqual([{resource_type:'proposal',id:packet}]);
+  // The Source's read consent is withdrawn: the card withholds the packet's text, the local continuation is not held.
+  await db.pool.query(CONSENT_SQL,[connection,JSON.stringify({...consent(false),allow_local_provider_egress:true,allow_external_model_egress:false})]);
+  expect(await held()).toBeNull();
+  const withdrawn=await read();
+  expect(withdrawn.result).toMatchObject({proposed_title:'Retrieval maintenance packet',proposed_content:''});
+  const after=await deliver(withdrawn,'local_provider');
+  expect(after.delivery).toMatchObject({delivered:true,count:1,result:{result:{body_withheld:true}}});
+  for(const hidden of [summary,'findings','PRIVATE',item])expect(after.text).not.toContain(hidden);
  });
  it('aggregates a released diagnostics report in Context Ops and drops its codes once the reader loses Context Ops scan authority',async()=>{
   // A diagnostics report recording a complete, legitimately empty dependency

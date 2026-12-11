@@ -27,6 +27,9 @@ import { HostRunToolRequestFrameSchema, HostRunToolResultFrameSchema, HostRunToo
 import { z } from "zod";
 import { IdSchema, ISODateTimeSchema } from "./common.js";
 import {
+  AMBIENT_DEFAULT_MAX_SESSIONS,
+  AmbientHistoryCursorSchema,
+  AmbientSessionCandidateSchema,
   AmbientSessionCountSchema,
   AmbientSessionImportSchema,
   AmbientTrimLimitsSchema,
@@ -540,6 +543,8 @@ export const HostCommandRunFrameSchema = z.object({
  */
 export const HostUsageProbeFrameSchema = z.object({
   type: z.literal("usage_probe"),
+  /** An explicit refresh may recheck a previously rejected Claude access token. */
+  force: z.boolean().optional(),
   request_id: IdSchema,
   runtime_key: RuntimeKeySchema,
   installation: z.string().min(1),
@@ -920,6 +925,10 @@ export const HostAmbientImportFrameSchema = z.object({
   installation: z.string().min(1),
   /** Null replays every session in the window; a list replays only those. */
   session_ids: z.array(z.string()).nullable(),
+  /** Preview requests also send an empty session_ids list, so no replay is requested. */
+  preview: z.literal(true).optional(),
+  /** Null starts the unfiltered history listing; absent selects the legacy recent preview. */
+  preview_cursor: AmbientHistoryCursorSchema.nullable().optional(),
   /** Sessions held unfinished server-side; replayed even outside the window. */
   retry_session_ids: z.array(z.string()),
   /** Sessions the server already holds and the `updated_at` it holds them at. */
@@ -1060,7 +1069,7 @@ export type HostCommandOutcome = z.infer<typeof HostCommandOutcomeSchema>;
 export const HostServerFrameSchema = z.discriminatedUnion("type", [
   HostSourceExecuteFrameSchema, HostSourceCancelFrameSchema, HostSourceResponseFrameSchema,
   HostRunToolResultFrameSchema,
-  z.object({ type: z.literal("hello_ack"), host_id: IdSchema, runtime_probes: z.array(RuntimeProbeSchema), run_completion_ack: z.literal(true).optional() }),
+  z.object({ type: z.literal("hello_ack"), host_liveness: z.literal(true).optional(), host_id: IdSchema, runtime_probes: z.array(RuntimeProbeSchema), run_completion_ack: z.literal(true).optional() }),
   // The catalog can change while a daemon stays connected (for example when
   // an ACP registry agent is enabled), so every acknowledgement refreshes the
   // probes instead of making a reconnect part of installation.
@@ -1160,6 +1169,7 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
   HostRunToolRequestFrameSchema, HostRunToolCancelFrameSchema, HostRunToolResultAckFrameSchema,
   HostHelloFrameSchema,
   HostHeartbeatFrameSchema,
+  z.object({ type: z.literal("host_liveness") }),
   /** The child process is registered; `stdin` frames may follow. */
   z.object({ type: z.literal("launched"), run_id: IdSchema, launch_id: IdSchema }),
   /**
@@ -1179,6 +1189,8 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     error: z.string().nullable(),
     /** Host-local native login preparation stopped this launch before ACP began. */
     startup_failure: z.enum(["login_required", "login_refresh_unavailable"]).optional(),
+    /** The primary checkout was refused by the symlink guard before execution. */
+    workspace_checkout_refusal: z.literal("workspace_checkout_symlink_unsupported").optional(),
     /** Cursor needed a Host signal after ACP closed input. The real process exit code is retained. */
     eof_reaped: z.literal(true).optional(),
     /** Effective CLI timezone for interpreting vendor-local quota reset clocks. */
@@ -1303,6 +1315,8 @@ export const HostDaemonFrameSchema = z.discriminatedUnion("type", [
     session_count: z.number().int().min(0),
     /** What the runtime still holds for the folder; null when the enumeration was inconclusive. */
     listed_session_ids: z.array(z.string()).nullable(),
+    candidates: z.array(AmbientSessionCandidateSchema).max(AMBIENT_DEFAULT_MAX_SESSIONS).optional(),
+    next_cursor: AmbientHistoryCursorSchema.nullable().optional(),
   }),
   /**
    * Shape only. `result` is validated by the server against the folder-read
@@ -1442,3 +1456,46 @@ export const HostRunOutputsUploadSchema = z.object({
   files: z.array(z.object({ name: z.string().min(1).max(512), content: z.string(), encoding: z.literal("base64").optional() })).max(1_000),
 });
 export type HostRunOutputsUpload = z.infer<typeof HostRunOutputsUploadSchema>;
+
+/**
+ * What the control plane kept of one diff upload, so the Host can tell a diff
+ * that is safe to drop from one it still holds the only copy of.
+ * `stored`: the whole diff is the Run's `remote_diff` artifact. `truncated`:
+ * only its first part was stored. `review_basis`: a read-only review recorded
+ * the version it read; it has no change of its own to store. `absent`: the
+ * upload carried no diff text.
+ */
+export const HostRunDiffReceiptSchema = z.object({
+  artifact_id: IdSchema.nullable(),
+  diff_state: z.enum(["stored", "truncated", "review_basis", "absent"]),
+  /**
+   * SHA-256 (hex) of the UTF-8 bytes of the diff text the control plane
+   * holds for this launch, computed from the stored row. A replay answers the
+   * first delivery's digest, so a Host whose diff text differs (the same
+   * launch re-captured) sees a mismatch. Absent from an older control plane:
+   * the Host then cannot prove the text is kept and keeps its copy.
+   */
+  diff_sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
+});
+export type HostRunDiffReceipt = z.infer<typeof HostRunDiffReceiptSchema>;
+
+/**
+ * What the control plane kept of one output upload. `persisted` names every
+ * file stored for this launch (on a replay, what the first delivery stored);
+ * `skipped` the files of this request it refused (type, size, name or count).
+ * A Host treats any file not confirmed by `persisted_files` as still only its own.
+ */
+export const HostRunOutputsReceiptSchema = z.object({
+  artifact_ids: z.array(IdSchema),
+  skipped: z.array(z.string()),
+  persisted: z.array(z.string()),
+  /**
+   * For each persisted file, the SHA-256 (hex) of the bytes the control plane
+   * stored, computed from the stored rows (on a replay, the first delivery's
+   * bytes). A Host drops its own copy of a file only when this names exactly
+   * that relative path with the digest of the bytes it still holds; a name
+   * without a digest (an older control plane) proves nothing.
+   */
+  persisted_files: z.array(z.object({ name: z.string(), sha256: z.string().regex(/^[0-9a-f]{64}$/) })).optional(),
+});
+export type HostRunOutputsReceipt = z.infer<typeof HostRunOutputsReceiptSchema>;

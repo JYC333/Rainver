@@ -4,6 +4,8 @@ import { MemoryRouter, useLocation } from 'react-router-dom'
 import { ConversationFilePreview } from '../ConversationFilePreview'
 import { ConversationScope } from '../ConversationScope'
 import { MessageResponse } from '../../../components/ai-elements/message'
+import { MarkdownOutputScope } from '../../../components/ai-elements/markdownFileContext'
+import type { TurnOutputs } from '@rainver/protocol'
 import { runsApi } from '../../../api/client'
 
 vi.mock('../../../api/client', () => ({ runsApi: { filePreview: vi.fn() } }))
@@ -12,6 +14,62 @@ function show(body: string, run = 'run-1') {
   return render(<MemoryRouter initialEntries={['/spaces/active/home']}><Location /><ConversationScope spaceId="source"><ConversationFilePreview runId={run}><MessageResponse>{body}</MessageResponse></ConversationFilePreview></ConversationScope></MemoryRouter>)
 }
 beforeEach(() => { vi.mocked(runsApi.filePreview).mockReset(); URL.createObjectURL = vi.fn(() => 'blob:preview'); URL.revokeObjectURL = vi.fn() })
+
+const REF_A = 'a'.repeat(32)
+const REF_B = 'b'.repeat(32)
+function showTurn(parts: Array<{ text: string; ref?: string }>, outputs: TurnOutputs) {
+  return render(<MemoryRouter><ConversationScope spaceId="source"><ConversationFilePreview runId="run-1" outputs={outputs}>
+    {parts.map((part, index) => <MarkdownOutputScope key={index} outputRef={part.ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>)}
+  </ConversationFilePreview></ConversationScope></MemoryRouter>)
+}
+
+describe('Run output links in the current turn', () => {
+  it('offers a file only from the launch that wrote the link, and says why another is not ready without hiding the reply', async () => {
+    vi.mocked(runsApi.filePreview).mockResolvedValue({ kind: 'text', name: 'a.txt', content: 'from A' })
+    showTurn([
+      { text: 'Earlier [A file](/__run_output__/a.txt) here.', ref: REF_A },
+      { text: 'Now [B file](/__run_output__/a.txt) and ![Chart](/__run_output__/chart.png) after.', ref: REF_B },
+      { text: 'And [Missing](/__run_output__/gone.txt).', ref: REF_A },
+    ], [{ ref: REF_A, state: 'delivered', files: ['a.txt'] }, { ref: REF_B, state: 'pending', files: [] }])
+    // The whole reply is there; only the action waits.
+    expect(await screen.findByText(/after\./)).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'B file' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Chart' })).toBeNull()
+    expect(screen.getAllByText('· not uploaded yet')).toHaveLength(2)
+    expect(screen.queryByRole('link', { name: 'Missing' })).toBeNull()
+    expect(screen.getByText('· not available')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: 'A file' }))
+    await waitFor(() => expect(runsApi.filePreview).toHaveBeenCalledWith('run-1', '/__run_output__/a.txt', expect.objectContaining({ spaceId: 'source' }), REF_A))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('from A')
+  })
+
+  it('makes a link openable when its launch delivers and withholds unbound links in the current turn', async () => {
+    vi.mocked(runsApi.filePreview).mockResolvedValue({ kind: 'text', name: 'a.txt', content: 'x' })
+    const view = showTurn([{ text: '[Report](/__run_output__/a.txt)', ref: REF_B }, { text: '[Old](/__run_output__/old.txt)' }],
+      [{ ref: REF_B, state: 'pending', files: [] }])
+    expect(await screen.findByText('Old')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Old' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Report' })).toBeNull()
+    expect(screen.getByText('· not uploaded yet')).toBeInTheDocument()
+    view.rerender(<MemoryRouter><ConversationScope spaceId="source"><ConversationFilePreview runId="run-1" outputs={[{ ref: REF_B, state: 'delivered', files: ['a.txt'] }]}>
+      <MarkdownOutputScope outputRef={REF_B}><MessageResponse>{'[Report](/__run_output__/a.txt)'}</MessageResponse></MarkdownOutputScope>
+      <MarkdownOutputScope><MessageResponse>{'[Old](/__run_output__/old.txt)'}</MessageResponse></MarkdownOutputScope>
+    </ConversationFilePreview></ConversationScope></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('link', { name: 'Report' }))
+    await waitFor(() => expect(runsApi.filePreview).toHaveBeenLastCalledWith('run-1', '/__run_output__/a.txt', expect.anything(), REF_B))
+  })
+
+  it('opens only the saved reply’s launch before its turn is loaded', async () => {
+    vi.mocked(runsApi.filePreview).mockResolvedValue({ kind: 'output_unavailable', name: 'a.txt', reason: 'not_delivered' })
+    render(<MemoryRouter><ConversationScope spaceId="source"><ConversationFilePreview runId="run-1">
+      <MarkdownOutputScope outputRef={REF_B}><MessageResponse>{'Already readable. [Report](/__run_output__/a.txt)'}</MessageResponse></MarkdownOutputScope>
+    </ConversationFilePreview></ConversationScope></MemoryRouter>)
+    expect(await screen.findByText(/Already readable/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: 'Report' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('uploaded files do not include this name')
+    expect(runsApi.filePreview).toHaveBeenCalledWith('run-1', '/__run_output__/a.txt', expect.anything(), REF_B)
+  })
+})
 
 describe('conversation file preview', () => {
   it.each(['AGENTS.md', './AGENTS.md', '.agent/INDEX.md', 'src/app.ts:12', '../outside.md'])('preserves the relative file reference %s for server validation', async path => {
@@ -38,6 +96,18 @@ describe('conversation file preview', () => {
     expect(dialog).toHaveTextContent(/no longer kept/)
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByRole('button', { name: /try again/i })).toBeNull()
+  })
+  it('says an output is still uploading with a retry, and a refused output without one', async () => {
+    vi.mocked(runsApi.filePreview).mockResolvedValueOnce({ kind: 'output_unavailable', name: 'chart.png', reason: 'pending' })
+    show('![Chart](/__run_output__/chart.png)')
+    fireEvent.click(await screen.findByRole('button', { name: 'Chart' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent(/not been uploaded from the Host yet/)
+    expect(screen.queryByRole('alert')).toBeNull()
+    vi.mocked(runsApi.filePreview).mockResolvedValueOnce({ kind: 'output_unavailable', name: 'chart.png', reason: 'rejected' })
+    fireEvent.click(screen.getByRole('button', { name: /try again/i }))
+    expect(await screen.findByText(/it was refused/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /try again/i })).toBeNull()
+    expect(runsApi.filePreview).toHaveBeenNthCalledWith(2, 'run-1', '/__run_output__/chart.png', expect.objectContaining({ spaceId: 'source' }))
   })
   it('opens the linked file in source-Space Files & Code without navigating to the host path', async () => {
     let resolve!: (value: { kind: 'workspace'; project_id: string; folder_id: string; path: string; line: number }) => void
@@ -82,7 +152,9 @@ describe('conversation file preview', () => {
     vi.mocked(runsApi.filePreview).mockReturnValueOnce(new Promise(r => { resolve = r })).mockResolvedValueOnce({ kind: 'text', name: 'new.txt', content: 'new preview' })
     show('[Old](/__run_output__/old.txt) [New](/__run_output__/new.txt)')
     fireEvent.click(await screen.findByRole('link', { name: 'Old' }))
-    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Loading preview')
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     fireEvent.click(screen.getByRole('link', { name: 'New' }))
     expect(await screen.findByText('new preview')).toBeInTheDocument()
     resolve({ kind: 'text', name: 'old.txt', content: 'stale preview' })

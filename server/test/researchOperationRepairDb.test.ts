@@ -127,6 +127,15 @@ describe('Research metadata and invocation repair (real PostgreSQL)',()=>{
   app=buildModuleServer(config(),[projectsModule]);let cursor:string|undefined;const items:Record<string,unknown>[]=[];
   do{const r=await app.inject({method:'GET',url:`/api/v1/projects/${project}/operations?limit=1${cursor?`&after_id=${cursor}`:''}`});expect(r.statusCode).toBe(200);items.push(...r.json());cursor=r.headers['x-next-cursor'] as string|undefined;}while(cursor);
   expect(new Set(items.map(i=>i.id)).size).toBe(3);expect(items.find(i=>i.id===legacy.id)?.title).toBe('Legacy manual operation');
+  const researchItems:Record<string,unknown>[]=[];
+  do {
+   const r=await app.inject({method:'GET',url:`/api/v1/projects/${project}/operations?kind=research&limit=1${cursor?`&after_id=${cursor}`:''}`});
+   expect(r.statusCode).toBe(200);
+   researchItems.push(...r.json());
+   cursor=r.headers['x-next-cursor'] as string|undefined;
+  } while(cursor);
+  expect(researchItems.map(item=>item.id)).toEqual(items.filter(item=>item.kind==='research').map(item=>item.id));
+  expect(researchItems).toHaveLength(2);
   const peer=randomUUID();await seedSpaceMember(db.pool,{space,user:peer});
   await db.pool.query(`INSERT INTO project_members(id,space_id,project_id,user_id,role,status,created_at,updated_at) VALUES($1,$2,$3,$4,'member','active',now(),now())`,[randomUUID(),space,project,peer]);
   await db.pool.query(`UPDATE space_objects SET visibility='private' WHERE id=$1`,[thread]);

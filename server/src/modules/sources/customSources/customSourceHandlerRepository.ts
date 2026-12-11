@@ -432,7 +432,7 @@ export class PgCustomSourceHandlerRepository {
     const rows = await this.db.query<HandlerRunRow>(
       `SELECT ${HANDLER_RUN_COLUMNS} FROM source_handler_runs
         WHERE space_id = $1 AND source_connection_id = $2
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT $3 OFFSET $4`,
       [...params, filters.limit, filters.offset],
     );

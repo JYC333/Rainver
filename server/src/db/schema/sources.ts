@@ -96,6 +96,13 @@ export const sourceItems = pgTable("source_items", {
 	readingBodyRevision: integer("reading_body_revision").default(0).notNull(),
 	readingBodyChangedAt: timestamp("reading_body_changed_at", { withTimezone: true, mode: 'string' }),
 	excerpt: varchar({ length: 2048 }),
+	/**
+	 * Revision of `excerpt`, which its writers overwrite in place: advanced by the `source_items_excerpt_revision` trigger
+	 * (migration 0053) on every change of the excerpt by any writer, never rewound, so an excerpt changed and later
+	 * restored is still a different revision. A personal Assistant delivery of the excerpt as the item's Reader body
+	 * (`reader.documents.get`) is pinned to it.
+	 */
+	excerptRevision: integer("excerpt_revision").default(0).notNull(),
 	contentState: varchar("content_state", { length: 64 }).notNull(),
 	retentionPolicy: varchar("retention_policy", { length: 32 }).notNull(),
 	relevanceScore: doublePrecision("relevance_score"),
@@ -109,6 +116,13 @@ export const sourceItems = pgTable("source_items", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `source_items_access_revision` trigger (migration 0044) on any change of its Space, Project, owner, visibility, access level, connection or deletion (a new capture or Reader version leaves it), by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_source_items_reading_family").on(table.spaceId, table.canonicalUri, table.readingInitialHash).where(sql`deleted_at IS NULL`),
 	index("ix_source_items_canonical_uri").using("btree", table.spaceId.asc().nullsLast(), table.canonicalUri.asc().nullsLast()),
@@ -199,6 +213,13 @@ export const sourceSnapshots = pgTable("source_snapshots", {
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
 	visibility: varchar({ length: 32 }).default('private').notNull(),
 	accessLevel: varchar("access_level", { length: 16 }).default('full').notNull(),
+	/**
+	 * Grant generation of the snapshot's read policy and body: advanced by the `source_snapshots_access_revision`
+	 * trigger (migration 0042) on any change of its Space, Project, owner, visibility, access level, Source item,
+	 * connection, body Artifact or content hash, by every writer. A snapshot a Run's text was derived from is
+	 * continued in a model context only while it is still at the revision it was released under.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 	sourceItemId: varchar("source_item_id", { length: 36 }),
 	connectionId: varchar("connection_id", { length: 36 }),
 	// Immutable project analysis versions reuse snapshots without replacing article bodies.
@@ -292,6 +313,15 @@ export const sourceConnections = pgTable("source_connections", {
 	activeRecipeVersionId: varchar("active_recipe_version_id", { length: 36 }),
 	repairStatus: varchar("repair_status", { length: 32 }).default('ok').notNull(),
 	lastHandlerRunId: varchar("last_handler_run_id", { length: 36 }),
+	/**
+	 * Grant generation of the connection's read and egress policy: advanced by
+	 * the `source_connections_access_revision` trigger (migration 0038) on any
+	 * change of owner, Project, visibility, access level, status, deletion,
+	 * consent or policy, by every writer. A revocation followed by a re-grant
+	 * leaves a different revision, so content released under the earlier
+	 * grant is never continued as if under the later one.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
@@ -635,6 +665,21 @@ export const readerAnnotations = pgTable("reader_annotations", {
 	anchorState: varchar("anchor_state", { length: 32 }).default('unverified').notNull(),
 	createdByUserId: varchar("created_by_user_id", { length: 36 }).notNull(),
 	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
+	/**
+	 * Grant generation of the annotation's read policy: advanced by the `reader_annotations_access_revision` trigger
+	 * (migration 0051) on any change of its Space, Project, document, owner, visibility, access level or status, by every
+	 * writer. An annotation given to the personal Assistant's model is continued only while it is still at the revision it
+	 * was given under (`personalSourceRelease`, `OWN_CONTENT_ROOT_TABLES`).
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
+	/**
+	 * The body version of a Source item the quote was taken on, as the server proved it when the quote was written
+	 * (`annotationBodyVersion`): `{ artifact_id, snapshot_id }` — the item's extracted Artifact (`snapshot_id` null), an
+	 * extracted snapshot's Artifact the Reader fell back to, or both null for the item's own excerpt. Null when no
+	 * version was proven (an annotation written before this column, or one whose claimed version was not the one shown):
+	 * its quote never reaches the personal Assistant's model (migration 0052).
+	 */
+	bodyVersionJson: jsonb("body_version_json"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
@@ -668,6 +713,7 @@ export const readerAnnotations = pgTable("reader_annotations", {
 	check("ck_reader_annotations_access_level", sql`access_level IN ('full', 'summary')`),
 	check("ck_reader_annotations_status", sql`(status)::text = ANY (ARRAY[('active'::character varying)::text, ('archived'::character varying)::text])`),
 	check("ck_reader_annotations_anchor_state", sql`(anchor_state)::text = ANY (ARRAY[('verified'::character varying)::text, ('unverified'::character varying)::text])`),
+	check("ck_reader_annotations_body_version_json", sql`body_version_json IS NULL OR jsonb_typeof(body_version_json) = 'object'::text`),
 	check("ck_reader_annotations_document_type", sql`document_type IN ('source_item', 'source_snapshot', 'research_report', 'research_notebook')`),
 	check("ck_reader_annotations_anchor_json", sql`jsonb_typeof(anchor_json) = 'object'::text`),
 ]);
@@ -680,6 +726,13 @@ export const readerCommentThreads = pgTable("reader_comment_threads", {
 	createdByUserId: varchar("created_by_user_id", { length: 36 }).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
+	/**
+	 * Lifecycle generation of the thread: advanced by the `reader_comment_threads_access_revision` trigger (migration 0055)
+	 * each time it is archived or restored, or moved to another annotation or Space, by every writer — a resolve or reopen
+	 * leaves it. A thread given to the personal Assistant's model is continued only while it is still at the generation it
+	 * was given under (`readableReaderDiscussionRoots`), so an archive undone before any check still stops that context.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_reader_comment_threads_space_annotation").using("btree", table.spaceId.asc().nullsLast(), table.annotationId.asc().nullsLast(), table.status.asc().nullsLast()),
 	index("ix_reader_comment_threads_space_user").using("btree", table.spaceId.asc().nullsLast(), table.createdByUserId.asc().nullsLast(), table.status.asc().nullsLast()),
@@ -710,6 +763,13 @@ export const readerComments = pgTable("reader_comments", {
 	createdByUserId: varchar("created_by_user_id", { length: 36 }).notNull(),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
+	/**
+	 * Generation of the comment's text and lifecycle: advanced by the `reader_comments_access_revision` trigger (migration
+	 * 0053) on any change of its body, status, thread or Space, by every writer. A comment given to the personal
+	 * Assistant's model is continued only while it is still at the generation it was given under
+	 * (`readableReaderDiscussionRoots`), so a body rewritten, or an archive undone, stops that context.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_reader_comments_space_thread").using("btree", table.spaceId.asc().nullsLast(), table.threadId.asc().nullsLast(), table.status.asc().nullsLast()),
 	index("ix_reader_comments_space_user").using("btree", table.spaceId.asc().nullsLast(), table.createdByUserId.asc().nullsLast(), table.status.asc().nullsLast()),

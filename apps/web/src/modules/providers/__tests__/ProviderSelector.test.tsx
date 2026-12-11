@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import ProviderSelector from '../ProviderSelector'
@@ -78,16 +78,28 @@ describe('ProviderSelector', () => {
     expect(screen.getByDisplayValue('rerank-v4.0-pro')).toBeInTheDocument()
   })
 
-  it('discovers MiniMax models and selects the first result for an unset model', async () => {
-    vi.mocked(providersApi.usable).mockResolvedValueOnce([{
+  it.each(['', 'explicit-model'])('waits for MiniMax identity before resolving model "%s"', async model => {
+    const mini = {
       id: 'mini', name: 'MiniMax', provider_type: 'minimax', enabled: true,
-      default_model: 'MiniMax-M3', available_models: ['MiniMax-M3'],
-    }] as never)
-    vi.mocked(providersApi.models).mockResolvedValueOnce({ models: ['MiniMax-M3.1-Flash'], source: 'live' })
+      default_model: 'configured-model', available_models: ['configured-model'],
+    }
+    let finishProviders!: () => void
+    vi.mocked(providersApi.usable).mockImplementationOnce(() => new Promise(resolve => {
+      finishProviders = () => resolve([mini] as never)
+    }))
+    const models = vi.mocked(providersApi.models).mockClear()
+    models.mockResolvedValueOnce({ models: ['discovered-model'], source: 'live' })
     const onChange = vi.fn()
-    render(<MemoryRouter future={routerFuture}><ProviderSelector value={{ provider_id: 'mini', model: '' }} onChange={onChange} /></MemoryRouter>)
-    await waitFor(() => expect(onChange).toHaveBeenCalledWith({ provider_id: 'mini', model: 'MiniMax-M3.1-Flash' }))
-    expect(providersApi.models).toHaveBeenCalledWith('mini', true)
+    render(<MemoryRouter future={routerFuture}><ProviderSelector value={{ provider_id: 'mini', model }} onChange={onChange} /></MemoryRouter>)
+    expect(models).not.toHaveBeenCalled()
+    await act(async () => { finishProviders() })
+    expect(models.mock.calls).toEqual([['mini', true]])
+    if (model) {
+      expect(screen.getByDisplayValue(model)).toBeVisible()
+      expect(onChange).not.toHaveBeenCalled()
+    } else {
+      expect(onChange.mock.calls).toEqual([[{ provider_id: 'mini', model: 'discovered-model' }]])
+    }
     expect(screen.queryByPlaceholderText('model name')).toBeNull()
   })
 

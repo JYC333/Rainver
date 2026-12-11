@@ -33,7 +33,9 @@ const run = (status = "succeeded") => seedAttentionRun(db.pool, {
 });
 const repository = () => new AgentAttentionRepository(db.pool);
 async function page(query = {}) {
-  return repository().page((await loadWorks(db.pool, user)).map(item => boundWork(item)), AgentAttentionQuerySchema.parse(query), new Date().toISOString());
+  const parsed = AgentAttentionQuerySchema.parse(query);
+  const works = await loadWorks(db.pool, user, undefined, undefined, parsed.view === "current" ? "current_list" : "display");
+  return repository().page(works.map(item => boundWork(item)), parsed, new Date().toISOString());
 }
 async function session(ids: string[]) {
   const id = randomUUID();
@@ -254,14 +256,18 @@ describe("persisted work mapping and source deduplication", () => {
     expect(item.group).toBe("needs_you");
     expect(item.visible_run_count).toBe(2);
   });
-  it("projects persisted automation provenance without generating another work", async () => {
+  it("keeps manual automation fires and excludes scheduled fires from current work", async () => {
     const id = await run(),
       automationId = await automation(id);
     await db.pool.query(`INSERT INTO automation_runs(id,automation_id,target_type,run_id,created_at)
       VALUES($1,$2,'agent_run',$3,now())`, [randomUUID(), automationId, id]);
+    await db.pool.query(`UPDATE runs SET trigger_origin='automation' WHERE id=$1`, [id]);
     const item = (await page()).items[0]!;
     expect(item.visible_run_count).toBe(1);
     expect(item.runs[0]!.automation_id).toBe(automationId);
+    await db.pool.query(`UPDATE automation_runs SET trigger_type='schedule' WHERE run_id=$1`, [id]);
+    expect((await page()).items).toEqual([]);
+    expect((await page({ view: 'history' })).items[0]?.runs[0]?.run_id).toBe(id);
   });
   it("does not revive unread results superseded by a direct retry chain", async () => {
     const old = await run(),

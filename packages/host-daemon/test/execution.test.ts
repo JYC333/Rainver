@@ -1221,16 +1221,27 @@ async function initRepository(dir: string): Promise<void> {
 }
 
 /** A stand-in control plane that records each Run's diff upload body. */
-async function captureUploads(failOutputs = false): Promise<{ server: Server; diffs: Map<string, Record<string, unknown>> }> {
+/** `failOutputs`: the status each successive outputs upload answers (201 after the list). */
+async function captureUploads(failOutputs: number[] = []): Promise<{ server: Server; diffs: Map<string, Record<string, unknown>>; outputCalls: () => number }> {
   const diffs = new Map<string, Record<string, unknown>>();
+  let outputs = 0;
   const server = createServer((request, response) => {
     let body = "";
     request.on("data", (chunk: Buffer) => { body += chunk.toString("utf8"); });
     request.on("end", () => {
       const match = /\/runs\/([^/]+)\/diff$/.exec(request.url ?? "");
       if (match) diffs.set(decodeURIComponent(match[1]!), JSON.parse(body) as Record<string, unknown>);
-      response.writeHead(failOutputs && request.url?.endsWith("/outputs") ? 503 : 201, { "content-type": "application/json" });
-      response.end("{}");
+      const isOutputs = request.url?.endsWith("/outputs") ?? false;
+      const status = isOutputs ? failOutputs[outputs++] ?? 201 : 201;
+      response.writeHead(status, { "content-type": "application/json" });
+      // A receipt as the control plane gives one: every file sent is kept, and the whole diff.
+      const sent = JSON.parse(body) as { files?: Array<{ name: string; content: string; encoding?: "base64" }>; diff?: string | null };
+      const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+      const receipt = isOutputs
+        ? { artifact_ids: [], skipped: [], persisted: sent.files!.map((file) => file.name),
+            persisted_files: sent.files!.map((file) => ({ name: file.name, sha256: digest(Buffer.from(file.content, file.encoding === "base64" ? "base64" : "utf8")) })) }
+        : { artifact_id: null, diff_state: "stored", diff_sha256: typeof sent.diff === "string" ? digest(Buffer.from(sent.diff, "utf8")) : null };
+      response.end(status === 409 ? JSON.stringify({ detail: "This Run attempt has already ended; its outputs are closed", code: "attempt_ended" }) : status === 201 ? JSON.stringify(receipt) : "{}");
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1243,7 +1254,7 @@ async function captureUploads(failOutputs = false): Promise<{ server: Server; di
     token: "secret-token",
     workspaces: { "folder-1": workspaceDir },
   });
-  return { server, diffs };
+  return { server, diffs, outputCalls: () => outputs };
 }
 
 function frameIndex(frames: Record<string, unknown>[], type: string): number {
@@ -1429,8 +1440,48 @@ describe("Location lease", () => {
     }
   });
 
+  it("retries a transient output upload failure while the attempt is still open", async () => {
+    const { server, outputCalls } = await captureUploads([503]);
+    try {
+      const { send, complete } = collectSend();
+      await handleLaunch({
+        run_id: "transient-delivery", launch_id: "transient-delivery-launch", workspace_location_id: "folder-1",
+        argv: ["sh", "-c", 'echo result > "$RAINVER_OUTPUT_DIR/result.txt"'],
+      }, send, () => {});
+      expect(await complete()).toMatchObject({ exit_code: 0 });
+      expect(outputCalls()).toBe(2);
+      expect(existsSync(join(configDir, "run-delivery-recovery"))).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps a file the upload could not carry after a delivered upload, judged and not retried", async () => {
+    const { server, outputCalls } = await captureUploads();
+    try {
+      const { send, complete } = collectSend();
+      await handleLaunch({
+        run_id: "partial-delivery", launch_id: "partial-delivery-launch", workspace_location_id: "folder-1",
+        argv: ["sh", "-c", 'echo ok > "$RAINVER_OUTPUT_DIR/note.txt"; printf "%%PDF\\000\\001" > "$RAINVER_OUTPUT_DIR/report.pdf"'],
+      }, send, () => {});
+      // The delivery itself succeeded: the Run is not failed for it.
+      expect(await complete()).toMatchObject({ exit_code: 0 });
+      expect(outputCalls()).toBe(1);
+      const recovery = join(configDir, "run-delivery-recovery");
+      const [attempt] = await readdir(recovery);
+      expect((await readFile(join(recovery, attempt!, "outputs", "report.pdf"))).subarray(0, 4).toString()).toBe("%PDF");
+      expect(JSON.parse(await readFile(join(recovery, attempt!, "verdict.json"), "utf8"))).toMatchObject({
+        version: 2, state: "unconfirmed", pending_files: ["report.pdf"], output_files: 2, reclaimable: false,
+      });
+      expect(existsSync(runDirForTests("partial-delivery"))).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
   it("preserves the output files and fails the Run when delivery is rejected", async () => {
-    const { server } = await captureUploads(true);
+    // A refusal is final: no in-exit retry of it.
+    const { server, outputCalls } = await captureUploads([409]);
     try {
       const { send, complete } = collectSend();
       await handleLaunch({
@@ -1442,6 +1493,7 @@ describe("Location lease", () => {
       const [attempt] = await readdir(recovery);
       expect(await readFile(join(recovery, attempt!, "outputs", "result.txt"), "utf8")).toBe("result\n");
       expect(existsSync(runDirForTests("failed-delivery"))).toBe(false);
+      expect(outputCalls()).toBe(1);
     } finally {
       server.close();
     }

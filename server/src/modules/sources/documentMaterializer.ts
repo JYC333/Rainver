@@ -100,6 +100,14 @@ async function materializeDocumentInTransaction(
   const now = new Date().toISOString();
   const existingObjectId = existing.rows[0]?.object_id;
   if (existingObjectId) {
+    // Lock order shared with the model channel: the item (above), the document's lock, then this Source record —
+    // rewritten before the link is, so a release or continuation holding it (`holdMaterializedObjects`, after the
+    // Source items it judges) sees the merge whole (under REPEATABLE READ one committed after its snapshot fails that
+    // lock with 40001) or makes it wait. A row only locked would not fail that snapshot: the row is updated.
+    await db.query(
+      "UPDATE sources SET metadata_json = metadata_json WHERE space_id = $1 AND object_id = $2",
+      [input.spaceId, existingObjectId],
+    );
     await linkSourceItemReference(db, input, existingObjectId, now);
     return { objectId: existingObjectId, created: false };
   }

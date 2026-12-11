@@ -1,16 +1,21 @@
+import { ArrowLeft } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, useRef, type ReactNode } from 'react';
 import { Link, useParams, useLocation, useNavigate, useOutletContext } from 'react-router-dom';
 import { pluginFrontendEntries, type OfficialPluginListItem } from '@rainver/protocol';
-import { pluginsApi, projectsApi, queryPluginOperation, callPluginOperation, queryOperation } from '../../api/client';
+import { activityApi, pluginsApi, projectsApi, queryPluginOperation, callPluginOperation } from '../../api/client';
 import { useSpace } from '../../contexts/SpaceContext';
 import { useAppTranslation } from '../../i18n';
 import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue';
-import { spacePath } from '../../core/navigation';
+import { calendarSpaceAvailable, spacePath } from '../../core/navigation';
+import { notifyReviewAttentionChanged } from '../../core/reviewAttention';
+import { mergeAbortSignals } from '../../lib/mergeAbortSignals';
+import { commandReceipt } from '../../api/operations';
 import ErrorBoundary from '../../core/ErrorBoundary';
 import { isModuleLoadFailure, ModuleLoadFailurePanel } from '../../core/ModuleLoadFailure';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Textarea } from '../../components/ui/textarea';
+import { DatePicker } from '../../components/ui/date-picker';
 import { Select } from '../../components/ui/select';
 import { Badge } from '../../components/ui/badge';
 import { formatDate, formatDateTime } from '../../i18n/format';
@@ -20,24 +25,34 @@ import { bundledPlugin, bundledOperationPlugins } from './manifestCatalog';
 import type { PluginOps, PluginSlotComponent, PluginSlotContext } from './slotTypes';
 import { ProjectGmailUpdates } from '../sources/gmail/ProjectGmailUpdates';
 import { useProjectPluginReach } from './ProjectPluginNavigation';
-import { onProjectPluginBindingsChanged } from './useProjectPluginBindings';
+import { onProjectPluginBindingsChanged, readProjectPluginBindings } from './useProjectPluginBindings';
 import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh';
 import { onPluginStateChanged } from './pluginStateEvents';
 import type { ProjectAreaOutletContext } from '../projects/ProjectAreaLayout';
 import { projectTaskHref } from '../projects/taskHref';
-import { projectDocuments } from './projectDocuments';
+import { projectDocuments, textUploadState } from './projectDocuments';
 import { PluginAgentSetup } from './PluginAgentSetup';
 type Placement = 'navigation' | 'project.area' | 'project.overview.card';
 export function PluginSlot({
   pluginId,
   entryId,
   placement,
-  fallback
+  fallback,
+  entryPath,
+  onAvailability
 }: {
   pluginId: string;
   entryId: string;
   placement?: Placement;
   fallback?: ReactNode;
+  /**
+   * Where this package's own `project.area` entries open; the Project's plugin routes by default.
+   * A slot given one is outside the Project (the standalone entry), where there is no Project
+   * chat panel, so it offers no assistant setup or shortcut.
+   */
+  entryPath?: (entry: string) => string;
+  /** Told when the slot shows its view (true) or its disabled state (false). */
+  onAvailability?: (available: boolean) => void;
 }) {
   const layout = useOutletContext<Partial<ProjectAreaOutletContext> | null>()?.pluginLayout;
   const activeOverview = layout?.pluginId === pluginId ? layout.overview : undefined;
@@ -45,7 +60,8 @@ export function PluginSlot({
     {
       userId,
       activeSpaceId,
-      preferredSpaceId
+      preferredSpaceId,
+      spaces
     } = useSpace(),
     {
       t, locale
@@ -54,28 +70,34 @@ export function PluginSlot({
     projectId = params.projectId ?? null;
   const surface = placement ?? (projectId ? 'project.area' : 'navigation');
   const scope = `${surface}:${userId}:${spaceId}:${projectId}:${pluginId}:${entryId}`;
+  // The Calendar's own Space gate; the Calendar page rechecks membership when opened.
+  const calendarAvailable = spaces?.some(space => space.id === spaceId && calendarSpaceAvailable(space)) ?? false;
   return <ScopedSlot key={scope} {...{
-    activeOverview,
-    spaceId,
+    activeOverview, calendarAvailable,
+    userId, spaceId,
     projectId,
     pluginId,
     entryId,
     scope,
-    t, locale, fallback,
+    t, locale, fallback, entryPath, onAvailability,
     placement: surface
   }} />;
 }
 function ScopedSlot({
-  activeOverview,
-  spaceId,
+  activeOverview, calendarAvailable,
+  userId, spaceId,
   projectId,
   pluginId,
   entryId,
   scope,
-  t, locale, fallback,
+  t, locale, fallback, entryPath, onAvailability,
   placement
 }: {
+  entryPath?: (entry: string) => string;
+  onAvailability?: (available: boolean) => void;
   activeOverview?: string;
+  calendarAvailable: boolean;
+  userId?: string | null;
   spaceId: string;
   projectId: string | null;
   pluginId: string;
@@ -117,11 +139,14 @@ function ScopedSlot({
   }, []);
   useEffect(() => registerInMemoryResidue(denied), [denied]);
   useEffect(() => {
+    if (state === 'enabled' || state === 'disabled') onAvailability?.(state === 'enabled');
+  }, [state, onAvailability]);
+  useEffect(() => {
     const epoch = sessionEpoch();
     let activeRead: AbortController | undefined;
     let sequence = 0,
       live = true;
-    const refresh = async () => {
+    const refresh = async (event?: Event) => {
       const current = ++sequence;
       activeRead?.abort();
       const controller = new AbortController();
@@ -139,12 +164,7 @@ function ScopedSlot({
         }), projectId ? projectsApi.get(projectId, {
           spaceId,
           signal: controller.signal
-        }) : Promise.resolve(null), projectBound ? queryOperation('official_plugin.project_binding.list', {
-          project_id: projectId!
-        }, {
-          spaceId,
-          signal: controller.signal
-        }) : Promise.resolve(null)]);
+        }) : Promise.resolve(null), projectBound ? readProjectPluginBindings(projectId!, spaceId, userId, controller.signal, event) : Promise.resolve(null)]);
         if (!live || epoch !== sessionEpoch() || current !== sequence) return;
         const item = items.find(i => i.descriptor.id === pluginId);
         const bound = !projectBound || !!binding && 'status' in binding && binding.status === 'succeeded' && binding.data.items.some(i => i.plugin_id === pluginId && i.effective);
@@ -174,7 +194,7 @@ function ScopedSlot({
     };
     ++lifetime.current.generation;
     void refresh();
-    const focus = () => void refresh();
+    const focus = (event?: Event) => void refresh(event);
     window.addEventListener('focus', focus);
     // A slot mounted on its own (a Project plugin route) follows a binding change in this tab at once, not on the next poll.
     const unsubscribeBinding = projectId && bundle?.manifest.project_binding === 'required' ? onProjectPluginBindingsChanged(projectId, focus) : () => {};
@@ -208,6 +228,8 @@ function ScopedSlot({
       throw error;
     }
   }, [projectId, placement, bundle, entryId, state, spaceId, denied]);
+  // A catalog refresh rebuilds the adapter while the same upload can still be retried.
+  const stagedUploads = useMemo(textUploadState, [scope, lifetime.current.controller, state]);
   const ctx = useMemo<PluginSlotContext>(() => {
     const epoch = sessionEpoch(),
       bindingGeneration = lifetime.current.generation;
@@ -269,15 +291,20 @@ function ScopedSlot({
         throw error;
       }
     };
-    const areaPath = (target: string) => projectId && bundle?.manifest.web?.entries.some(
+    // The Project's own route for an entry: what Activity targets name.
+    const projectAreaPath = (target: string) => projectId && bundle?.manifest.web?.entries.some(
       entry => entry.id === target && entry.placements.includes('project.area'),
     ) ? spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(target)}`) : null;
+    const areaPath = (target: string) => {
+      const path = projectAreaPath(target);
+      return path && (entryPath?.(target) ?? path);
+    };
     const navigateEntry = (target: string, targetSearch?: string) => {
       const pathname = areaPath(target);
       if (pathname) navigate({ pathname, search: targetSearch });
     };
     const documents = projectId && placement === 'project.area' && entry?.project_documents
-      ? projectDocuments(projectId, projectAccess) : undefined;
+      ? projectDocuments(projectId, stagedUploads, projectAccess) : undefined;
     return {
       spaceId,
       projectId,
@@ -292,6 +319,7 @@ function ScopedSlot({
         Input,
         Textarea,
         Select,
+        DatePicker,
         Badge,
         Card,
         CardHeader,
@@ -325,14 +353,58 @@ function ScopedSlot({
         loadProjectTasks,
         formatInstant: formatDateTime,
         TaskLink: ({ id, children }) => <Link className="inline-flex items-center max-md:min-h-[44px] underline-offset-4 hover:underline focus-visible:underline" to={spacePath(spaceId, projectTaskHref(projectId ?? '', id))}>{children}</Link>,
+        ProjectUpdatesLink: placement === 'project.overview.card' && projectId ? () =>
+          <Link className="inline-flex items-center max-md:min-h-[44px] hover:underline underline-offset-4"
+            to={spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}/updates`)}>{t('collab_ui.nav.updates')}</Link> : undefined,
+        renderOverviewGmailNotice: placement === 'project.overview.card' && projectId && bundle?.projectLayout?.gmailUpdates ? () => {
+          const href = areaPath(bundle.projectLayout!.gmailUpdates!.entry);
+          return href && <ProjectGmailUpdates projectId={projectId} spaceId={spaceId} scopeKey={scope}
+            overviewHref={`${href}#gmail-application-updates`} />;
+        } : undefined,
         hasProjectOverview: Boolean(activeOverview),
-        renderAgentSetup: shortcut => projectId && <PluginAgentSetup
+        CalendarDayLink: placement === 'project.overview.card' && calendarAvailable ? ({ day, children }) =>
+          <Link className="inline-flex items-center max-md:min-h-[44px] hover:underline focus-visible:underline underline-offset-4"
+            to={{ pathname: spacePath(spaceId, '/calendar'), search: `?date=${encodeURIComponent(day)}` }}>{children}</Link> : undefined,
+        renderAgentSetup: (shortcut, options) => projectId && !entryPath && <PluginAgentSetup
           pluginId={pluginId}
           projectId={projectId}
           canWrite={projectCanWrite}
+          compact={options?.compact}
           searchShortcut={shortcut && { ...shortcut, revision: projectRevision, onSetup: () => activeOverview ? navigate(spacePath(spaceId, `/projects/${encodeURIComponent(projectId)}`)) : navigateEntry(shortcut.setupEntry) }}
         />,
         navigateEntry,
+        captureViewAlerts: placement === 'project.area' && projectId ? async signal => {
+          const path = projectAreaPath(entryId);
+          if (!path) return async () => false;
+          const options = { spaceId, signal: mergeAbortSignals(lifetime.current.controller.signal, signal) };
+          // Activity resolves targets under the caller's live access. Freeze that server read
+          // rather than comparing database timestamps with the browser clock.
+          const records = await activityApi.list({
+            project_id: projectId, status: 'raw', source_type: 'operational_alert', limit: 100,
+          }, options);
+          const pending = records.flatMap(record => {
+            const target = record.target_path && spacePath(spaceId, record.target_path);
+            const titles = record.content?.split('\n').map(title => title.trim()).filter(Boolean) ?? [];
+            return record.source_type === 'operational_alert' && target?.startsWith(path + '?batch=') && titles.length
+              ? [{ id: record.id, search: target.slice(path.length), titles, key: crypto.randomUUID() }] : [];
+          });
+          const archived = new Set<string>();
+          return async isViewing => {
+            const current = () => !options.signal?.aborted && epoch === sessionEpoch();
+            const eligible = (record: typeof pending[number]) =>
+              !archived.has(record.id) && isViewing(record.search, record.titles);
+            const matching = pending.filter(eligible);
+            if (!current() || !matching.length) return false;
+            await projectAccess();
+            if (!current()) return false;
+            const results = await Promise.allSettled(matching.filter(eligible).map(async record => {
+              await commandReceipt('activity.archive', {activity_id: record.id}, record.key, options);
+              archived.add(record.id);
+            }));
+            if (results.some(result => result.status === 'fulfilled')) notifyReviewAttentionChanged();
+            return results.some(result => result.status === 'rejected');
+          };
+        } : undefined,
         entrySearch: search,
         setEntrySearch: value => navigate({search: value}),
         EntryLink: ({
@@ -342,13 +414,19 @@ function ScopedSlot({
           const pathname = areaPath(target);
           if (!pathname) return null;
           const to = { pathname, search: targetSearch };
+          if (action === 'back') return <Button asChild size="icon" variant="ghost" className="max-md:size-11">
+            <Link to={to} title={typeof children === 'string' ? children : undefined}>
+              <ArrowLeft aria-hidden="true" />
+              <span className="sr-only">{children}</span>
+            </Link>
+          </Button>;
           return action
             ? <Button asChild size="sm" variant="secondary" className="max-md:min-h-[44px]"><Link to={to}>{children}</Link></Button>
             : <Link className="inline-flex max-md:min-h-[44px] items-center hover:underline focus-visible:underline underline-offset-4" to={to}>{children}</Link>;
         }
       }
     };
-  }, [bundle, state, catalog, spaceId, projectId, projectCanWrite, projectRevision, pluginId, t, locale, denied, search, navigate, loadProjectTasks, placement, activeOverview, entry?.project_documents]);
+  }, [stagedUploads, bundle, state, catalog, calendarAvailable, spaceId, projectId, projectCanWrite, projectRevision, pluginId, t, locale, denied, search, navigate, loadProjectTasks, placement, activeOverview, entryId, entry?.project_documents, scope, entryPath]);
   const { t: translate } = useAppTranslation();
   if (state === 'disabled' && fallback) return <>{fallback}</>;
   const title = entry ? translate(`modules.plugin.${pluginId}.${entry.id}`, { defaultValue: entry.title }) : t('plugin_ui.title');

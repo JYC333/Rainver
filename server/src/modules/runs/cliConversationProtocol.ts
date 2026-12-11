@@ -42,20 +42,29 @@ export interface AcpSessionConfigSelection {
   fallback_to_default?: boolean;
 }
 
-export function acpSessionConfigFromRunOverride(value: unknown): AcpSessionConfigSelection[] {
-  const candidate = record(value).acp_session_config;
-  if (!Array.isArray(candidate)) return [];
-  const saved = record(value).acp_session_config_source === "saved";
-  return candidate.flatMap((entry) => {
+export function acpSessionConfigFromRunOverride(value: unknown, strictConversationModel = false): AcpSessionConfigSelection[] {
+  const override = record(value);
+  const candidate = override.acp_session_config;
+  const saved = override.acp_session_config_source === "saved";
+  const selections = (Array.isArray(candidate) ? candidate : []).flatMap((entry): AcpSessionConfigSelection[] => {
     const item = record(entry);
     const id = stringField(item, "id");
     const type = item.type === "select" || item.type === "boolean" ? item.type : null;
     const category = typeof item.category === "string" ? item.category : item.category === null ? null : undefined;
     const validValue = type === "select" ? typeof item.value === "string" : typeof item.value === "boolean";
     return id && type && category !== undefined && validValue
-      ? [{ id, type, value: item.value as string | boolean, category, ...(saved ? { fallback_to_default: true } : {}) }]
+      ? [{ id, type, value: item.value as string | boolean, category, ...(saved && !(strictConversationModel && category === "model") ? { fallback_to_default: true } : {}) }]
       : [];
   });
+  // Older queued conversation turns may have discarded the model at admission.
+  if (strictConversationModel && !selections.some(selection => selection.category === "model")) {
+    const dropped = Array.isArray(override.acp_session_config_dropped)
+      ? override.acp_session_config_dropped.map(record).find(entry => entry.category === "model") : undefined;
+    if (dropped && typeof dropped.id === "string" && typeof dropped.value === "string") {
+      selections.push({ id: dropped.id, category: "model", type: "select", value: dropped.value });
+    }
+  }
+  return selections;
 }
 
 /**
@@ -97,6 +106,7 @@ export function createCliConversationController(input: {
   /** Ask a capable runtime to admit its Host-local tool directory, resolved by the Host. */
   local_tool_directory?: boolean;
   session_config?: AcpSessionConfigSelection[];
+  conversation_managed_model?: boolean;
   wechat_model_alternatives?: readonly string[];
   runtime_session_id?: string | null;
   allow_resumed_model_change?: boolean;
@@ -241,6 +251,7 @@ export class AcpController implements CliStdioController {
     cwd: string;
     local_tool_directory?: boolean;
     session_config?: AcpSessionConfigSelection[];
+    conversation_managed_model?: boolean;
     wechat_model_alternatives?: readonly string[];
     runtime_session_id?: string | null;
     allow_resumed_model_change?: boolean;
@@ -463,6 +474,16 @@ export class AcpController implements CliStdioController {
         return;
       }
       this.captureConfigOptions(record(message.result));
+      if (this.input.conversation_managed_model) {
+        const model = this.advertisedConfigOptions.find(option => option.category === "model" && option.type === "select");
+        // Default is a Rainver picker choice. Send it only when it is also an
+        // actual adapter option; otherwise use the session's own model.
+        const defaultOptionId = model && configChoiceValues(model).includes("default") ? stringField(model, "id") : null;
+        this.input.session_config = this.input.session_config?.flatMap(selection => {
+          if (selection.category !== "model" || selection.value !== "default") return [selection];
+          return defaultOptionId ? [{ ...selection, id: defaultOptionId }] : [];
+        });
+      }
       if (!this.sendNextConfig(send, closeStdin)) {
         this.enterPhase("prompt");
         this.prompt(send);
@@ -490,9 +511,12 @@ export class AcpController implements CliStdioController {
         && configChoiceValues(appliedOption).includes(appliedOption.currentValue)
         && (aliasNamesChoice(appliedOption, appliedOption.currentValue, String(selection.value))
           || (selection.fallback_to_default && appliedOption.currentValue !== this.aliasPreviousValue));
+      const runtimeDefault = this.input.conversation_managed_model && selection.category === "model"
+        && selection.value === "default" && typeof appliedOption?.currentValue === "string"
+        && appliedOption.currentValue.length > 0;
       if (!appliedOption || appliedOption.type !== selection.type
         || appliedOption.category !== selection.category
-        || (appliedOption.currentValue !== selection.value && !resolvedAlias)) {
+        || (appliedOption.currentValue !== selection.value && !resolvedAlias && !runtimeDefault)) {
         if (selection.fallback_to_default) {
           // The session stays on whatever it was on; the turn goes ahead.
           this.dropConfig(selection, "not_applied");

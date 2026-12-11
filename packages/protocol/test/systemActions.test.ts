@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { POLICY_ACTION_REGISTRY, SYSTEM_ACTION_GATE_CLASSES, SYSTEM_ACTION_REGISTRY, SystemActionDefinitionSchema, systemActionInputJsonSchema, TaskInquiryThreadsPageSchema, TaskUpdateAgentInputSchema } from "../src/index.js";
+import { PERSONAL_ACCOUNT_READ_ACTION, POLICY_ACTION_REGISTRY, SYSTEM_ACTION_GATE_CLASSES, SYSTEM_ACTION_REGISTRY, SystemActionDefinitionSchema, systemActionInputJsonSchema, TaskInquiryThreadsPageSchema, TaskUpdateAgentInputSchema } from "../src/index.js";
 import type { SystemActionDefinition } from "../src/index.js";
 
 describe("SYSTEM_ACTION_REGISTRY", () => {
@@ -13,8 +13,73 @@ describe("SYSTEM_ACTION_REGISTRY", () => {
       expect(policyById.has(definition.policy_action)).toBe(true);
       expect(SystemActionDefinitionSchema.safeParse(definition).success).toBe(true);
       // Migrated operations declare concrete required inputs; only legacy placeholder schemas accept an empty object.
-      if(!definition.execution && !["project.reading.records","project.reading.read","project.reading.read_public","source.material.submit","source.material.investigate","source.goal.read","source.goal.sources","source.goal.inspect","source.goal.write_version","source.goal.repair_candidate","authorization.request","input_resource.read","input_resource.search","conversation.search","source.channel.propose_activation","project.source.propose_bind","project.monitoring.propose","project.monitoring.propose_details","project.propose_definition","source.backfill.propose_start","task.plan.propose","inquiry.create_thread","inquiry.record_conclusion","inquiry.record_work","inquiry.link_task","inquiry.list_tasks","inquiry.reference_task_result","inquiry.close_round","inquiry.read_problem","inquiry.promote_knowledge","research.read_result","research.adopt_result","research.start_acquisition","research.cancel_acquisition","agent.delegate","agent.cancel_run","task.create","task.create_batch","task.report","task.handoff","task.set_status","task.delete","board.configure","task.move_to_column","task.complete","task.request_review","proposal.decide","memory.remember","memory.revise","artifact.submit","handoff.write","source.gmail.monitor.propose","source.gmail.digest.propose","source.gmail.application_updates.set_status","source.gmail.application_updates.flag","source.gmail.setup.propose","source.gmail.delegation.propose","source.gmail.delegation.end"].includes(definition.id))expect(definition.input_schema.safeParse({}).success).toBe(true);
+      if(!definition.execution && ![PERSONAL_ACCOUNT_READ_ACTION,"project.reading.records","project.reading.read","project.reading.read_public","source.material.submit","source.material.investigate","source.goal.read","source.goal.sources","source.goal.inspect","source.goal.write_version","source.goal.repair_candidate","authorization.request","input_resource.read","input_resource.search","conversation.search","source.channel.propose_activation","project.source.propose_bind","project.monitoring.propose","project.monitoring.propose_details","project.propose_definition","source.backfill.propose_start","task.plan.propose","inquiry.create_thread","inquiry.record_conclusion","inquiry.record_work","inquiry.link_task","inquiry.list_tasks","inquiry.reference_task_result","inquiry.close_round","inquiry.read_problem","inquiry.promote_knowledge","research.read_result","research.adopt_result","research.start_acquisition","research.cancel_acquisition","agent.delegate","agent.cancel_run","task.create","task.create_batch","task.report","task.handoff","task.set_status","task.delete","board.configure","task.move_to_column","task.complete","task.request_review","proposal.decide","memory.remember","memory.revise","artifact.submit","handoff.write","source.gmail.monitor.propose","source.gmail.digest.propose","source.gmail.application_updates.set_status","source.gmail.application_updates.flag","source.gmail.setup.propose","source.gmail.delegation.propose","source.gmail.delegation.end"].includes(definition.id))expect(definition.input_schema.safeParse({}).success).toBe(true);
     }
+  });
+
+  it("accepts both authorization-list outcomes from the Gmail conversation tool", () => {
+    const tool = "source.gmail.delegation.list";
+    const schema = SYSTEM_ACTION_REGISTRY.find(({ id }) => id === tool)!.output_schema;
+    const success = { modelResult: { ok: true, delegations: [] }, summary: { tool_name: tool, ok: true } };
+    expect(schema.parse(success)).toEqual(success);
+    for (const error of ["gmail_delegation_owner_turn_required", "gmail_delegation_no_owned_mailbox"]) {
+      const refusal = { modelResult: { ok: false, error, message: "Refused." }, summary: { tool_name: tool, ok: false, error } };
+      expect(schema.parse(refusal)).toEqual(refusal);
+    }
+    expect(schema.safeParse({ ...success, modelResult: { ok: true, delegations: [{}] } }).success).toBe(false);
+  });
+
+  it("requires a selector for personal account reads", () => {
+    const action = SYSTEM_ACTION_REGISTRY.find(({ id }) => id === PERSONAL_ACCOUNT_READ_ACTION)!;
+    expect(action.input_schema.safeParse({}).success).toBe(false);
+    expect(action.input_schema.safeParse({ kind: "projects" }).success).toBe(false);
+    expect(action.input_schema.parse({ kind: "projects", status: "active" })).toEqual({
+      kind: "projects",
+      status: "active",
+    });
+    expect(action.input_schema.safeParse({ kind: "entry", read: "tasks.get", space_id: "space-1", params: { taskId: "task-1" } }).success).toBe(true);
+    // Only catalog reads; no free-form route, method or body.
+    expect(action.input_schema.safeParse({ kind: "entry", read: "GET /api/v1/tasks" }).success).toBe(false);
+    expect(action.input_schema.safeParse({ kind: "entry", read: "tasks.get", url: "/api/v1/admin" }).success).toBe(false);
+    expect(action.input_schema.safeParse({ kind: "entry", read: "tasks.get", params: { taskId: { $ne: 1 } } }).success).toBe(false);
+  });
+
+  it.each(["conversation.search", "conversation.read"] as const)("validates the %s time window", (id) => {
+    const schema = SYSTEM_ACTION_REGISTRY.find(action => action.id === id)!.input_schema;
+    const input = id === "conversation.search" ? { query: "notes" } : {};
+    expect(schema.safeParse({ ...input, since: "2026-11-01", until: "2026-11-30T17:00:00+01:00" }).success).toBe(true);
+    const at = "2026-10-01T10:06:00.123456Z";
+    expect(schema.parse({ ...input, since: at, until: at })).toMatchObject({ since: at, until: at });
+    for (const value of ["1", "foo 1", "2026-02-30", "0000-01-01", "2026-11-30T17:00:00+16:00"]) {
+      expect(schema.safeParse({ ...input, since: value }).success).toBe(false);
+      expect(schema.safeParse({ ...input, until: value }).success).toBe(false);
+    }
+  });
+
+  it.each(["due_at", "start_after"] as const)("validates task.create scheduling field %s", (field) => {
+    const schema = SYSTEM_ACTION_REGISTRY.find(action => action.id === "task.create")!.input_schema;
+    for (const value of [null, "2028-02-29", "2026-12-01T10:30:00+01:00", "0001-01-01T00:01:00+00:01", "9999-12-31T23:00:00Z"]) {
+      expect(schema.safeParse({ title: "Task", [field]: value }).success).toBe(true);
+    }
+    for (const value of ["2026-02-30", "2026-02-30T17:00:00Z", "2026-12-01T10:30:00", "1", "0001-01-01T00:00:00+00:01", "9999-12-31T23:00:00-01:00"]) {
+      expect(schema.safeParse({ title: "Task", [field]: value }).success).toBe(false);
+    }
+  });
+
+  it("reserves the parsed observation source for governed reconciliation", () => {
+    const ids = {
+      project_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      experiment_run_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      definition_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    };
+    const input = { ...ids, metric_name: "accuracy", value_number: 0.9 };
+    const record = SYSTEM_ACTION_REGISTRY.find(action => action.id === "experiment.observation.record")!.input_schema;
+    const complete = SYSTEM_ACTION_REGISTRY.find(action => action.id === "experiment.run.complete")!.input_schema;
+    expect(record.safeParse({ ...input, source: "manual" }).success).toBe(true);
+    expect(record.safeParse({ ...input, source: "parsed" }).success).toBe(false);
+    const observation = { metric_name: input.metric_name, value_number: input.value_number };
+    expect(complete.safeParse({ ...ids, status: "completed", observations: [observation] }).success).toBe(true);
+    expect(complete.safeParse({ ...ids, status: "completed", observations: [{ ...observation, source: "parsed" }] }).success).toBe(false);
   });
 
   it("requires a URL and bounds the optional public original offset", () => {

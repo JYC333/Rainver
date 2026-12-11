@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import i18n from '../../../i18n'
@@ -84,6 +84,31 @@ describe('PublicationsPage', () => {
       'href',
       '/spaces/space-2/artifacts/artifact-copy',
     )
+  })
+
+  it('ignores a delayed Received result after switching to Published', async () => {
+    let resolveReceived!: (response: { items: typeof publication[] }) => void
+    listPublications
+      .mockReturnValueOnce(new Promise(resolve => { resolveReceived = resolve }))
+      .mockResolvedValueOnce({ items: [{ ...publication, title: 'Published report' }] })
+    render(<MemoryRouter><PublicationsPage /></MemoryRouter>)
+
+    fireEvent.mouseDown(screen.getByRole('tab', { name: 'Published' }), { button: 0 })
+    expect(await screen.findByText('Published report')).toBeInTheDocument()
+    await act(async () => resolveReceived({ items: [publication] }))
+    expect(screen.getByText('Published report')).toBeInTheDocument()
+    expect(screen.queryByText('Shared report')).not.toBeInTheDocument()
+  })
+
+  it('offers retry after a list error without showing an empty state', async () => {
+    listPublications.mockRejectedValueOnce(new Error('Publications unavailable'))
+      .mockResolvedValueOnce({ items: [publication] })
+    render(<MemoryRouter><PublicationsPage /></MemoryRouter>)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Publications unavailable')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Shared report')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   describe('in Chinese', () => {

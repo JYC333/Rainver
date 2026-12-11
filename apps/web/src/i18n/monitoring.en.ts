@@ -14,6 +14,7 @@ export const monitoringEn = {
     manageLinkedSources: "Manage linked sources",
     saveMaterial: "Save a link",
     readingHome: "Reading",
+    noMatchingLibraryItems: 'No matching items',
     readingIntro: "Your information, ready to read",
     sourceManagement: "Source settings",
     sourceManagementIntro: "Manage subscriptions and collection.",

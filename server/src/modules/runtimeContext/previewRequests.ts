@@ -12,6 +12,7 @@ import {executeSourceDispatch} from '../sources/sourceDispatchExecution.js';
 import {withheldRetrievalRefs} from '../retrieval/artifactRelease.js';
 import {assertActiveWorkContextReadable,workContextEffectiveProject} from './workContextService.js';
 import {PgInvocationDeliveryAuthorizer} from './gateway.js';
+import {rankedSummaryPublication} from './summaryDeliveryAuthority.js';
 import {createProductionRuntimeContextPlanningService,runtimeContextRetrievalRegistry} from './productionAcquisition.js';
 
 const ID='runtime_context.preview.request';
@@ -82,7 +83,10 @@ export async function releaseRuntimeContextPreview(db:Queryable,identity:SpaceUs
  const envelope=parsed.data;
  return withQueryableTransaction(db,async(tx:Queryable)=>{
   const types=new Set<string>(runtimeContextRetrievalRegistry.objectTypes());
-  const refs=envelope.items.filter(item=>types.has(item.source_ref.type)).map(item=>({object_type:item.source_ref.type as RetrievalObjectType,object_id:item.source_ref.id}));
+  const refs=envelope.items.filter(item=>types.has(item.source_ref.type)).map(item=>({
+   object_type:item.source_ref.type as RetrievalObjectType,object_id:item.source_ref.id,
+   ...(item.acquisition==='retrieval'&&item.source_ref.type==='project_public_summary'?rankedSummaryPublication(item):null),
+  }));
   const scope=envelope.turn_request.work_context_scope_id;
   try{
    const workContextProject=await workContextEffectiveProject(tx,identity,scope).catch((error:unknown)=>{if(error instanceof HttpError&&error.statusCode===404)return null;throw error;});
@@ -92,11 +96,11 @@ export async function releaseRuntimeContextPreview(db:Queryable,identity:SpaceUs
    return await new PgInvocationDeliveryAuthorizer(config).authorizePreviewRelease(tx,identity,envelope,{
     retrievalGroups:[{registry:runtimeContextRetrievalRegistry,refs}],
     workContextProject,
-    afterGate:async()=>{
+    afterGate:async releaseOptions=>{
      // The Work Context lock and its locked Setup read, as Setup writers take them.
      const active=await assertActiveWorkContextReadable(tx,identity,scope);
      if(String(active.version)!==String(envelope.setup_ref?.version??''))return {result:null,withheld:1};
-     const withheld=await withheldRetrievalRefs(tx,identity,runtimeContextRetrievalRegistry,refs,'runtime context preview result read');
+     const withheld=await withheldRetrievalRefs(tx,identity,runtimeContextRetrievalRegistry,refs,'runtime context preview result read',releaseOptions);
      return withheld?{result:null,withheld}:{result:envelope,withheld:0};
     },
    });

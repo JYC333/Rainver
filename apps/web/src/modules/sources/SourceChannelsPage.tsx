@@ -1,3 +1,4 @@
+import { isSourceConnectionUnavailable, monitorFrequencyLabel, monitorLastScanLabel, sourceStatus, sourceStatusLabel } from './sourcePageModel'
 import {SourceDispatchNotice} from './SourceDispatchNotice'
 import {readingGoalPath} from './sourceGoalNavigation'
 import { SpaceLink as ReadingLink } from '../../core/spaceNav'
@@ -5,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { BookOpen, Globe2, KeyRound, Pause, Play, Plus, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
+import { scanSourceMonitor } from './scanSourceMonitor'
 import { ApiRequestError, sourcesApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { EmptyState } from '../../components/ui/empty-state'
@@ -24,7 +26,6 @@ interface SourceGroup {
   name: string
   provider: SourceChannel['provider']
   monitors: SourceChannel[]
-  status: 'active' | 'paused' | 'mixed'
 }
 
 function monitorKindLabel(channel: Pick<SourceChannel, 'channel_type'>): string {
@@ -46,26 +47,35 @@ function sourceIcon(channel: Pick<SourceChannel, 'channel_type'>) {
   }
 }
 
-function monitorDescription(channel: SourceChannel): string {
-  return sourceQueryText(channel)
+function compareMonitorUpdates(a: SourceChannel, b: SourceChannel) {
+  return String(a.updated_at ?? '').localeCompare(String(b.updated_at ?? ''))
 }
 
-function formatTimestamp(value: string | null): string {
-  return value ? new Date(value).toLocaleString() : 'Not yet scanned'
+function latestMonitor(row: SourceChannel, updated?: SourceChannel) {
+  if (!updated) return row
+  const order = compareMonitorUpdates(updated, row)
+  if (order !== 0) return order > 0 ? updated : row
+
+  const lastRun = row.scan_state.last_run_at
+  const updatedLastRun = updated.scan_state.last_run_at
+  if (lastRun && (!updatedLastRun || Date.parse(lastRun) > Date.parse(updatedLastRun))) {
+    return { ...updated, scan_state: { ...updated.scan_state, last_run_at: lastRun } }
+  }
+  return updated
+}
+
+function sortMonitorsByUpdate(channels: SourceChannel[]) {
+  return channels.sort((a, b) =>
+    compareMonitorUpdates(b, a) || b.id.localeCompare(a.id),
+  )
 }
 
 function groupSources(channels: SourceChannel[]): SourceGroup[] {
   const groups = new Map<string, SourceGroup>()
   for (const channel of channels) {
-    // The source reads as running or not; archived monitors count as stopped
-    // for the whole, the same way whichever monitor comes first.
-    const status = channel.status === 'active' ? 'active' : 'paused'
     const existing = groups.get(channel.source_connection_id)
     if (existing) {
       existing.monitors.push(channel)
-      existing.status = existing.status === 'mixed' || existing.status !== status
-        ? 'mixed'
-        : existing.status
       continue
     }
     groups.set(channel.source_connection_id, {
@@ -73,17 +83,9 @@ function groupSources(channels: SourceChannel[]): SourceGroup[] {
       name: channel.source_name,
       provider: channel.provider,
       monitors: [channel],
-      status,
     })
   }
   return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name))
-}
-
-function statusLabel(status: SourceGroup['status'] | SourceChannel['status']) {
-  if (status === 'active') return 'Running'
-  if (status === 'paused') return 'Paused'
-  if (status === 'mixed') return 'Mixed'
-  return 'Archived'
 }
 
 /** Sources are origins; query and scheduling rules are shown as nested monitors. */
@@ -103,13 +105,20 @@ function ScopedSourceChannels() {
   const [search, setSearch] = useState('')
   const pendingActions = useRef(new Set<string>())
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(() => new Set())
+  const [loadingRecommendations, setLoadingRecommendations] = useState(true)
+  const [recommendationError, setRecommendationError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [followedError, setFollowedError] = useState<string | null>(null)
   const { t } = useAppTranslation()
 
   const loadVersion = useRef(0)
   const mounted = useRef(false)
+  const scanReads = useRef<AbortController | null>(null)
   const accessVersion = useRef(0)
+  const monitorChanges = useRef(new Map<string, SourceChannel>())
+  const followedChanges = useRef(new Map<string, FollowedSourceChannel>())
+  const handledRecommendations = useRef(new Set<string>())
   const clearLists = useCallback(() => {
     accessVersion.current++
     setChannels([])
@@ -121,31 +130,69 @@ function ScopedSourceChannels() {
     const version = ++loadVersion.current
     const epoch = sessionEpoch()
     const isCurrent = () => version === loadVersion.current && epoch === sessionEpoch()
+    const updatedMonitors = new Map<string, SourceChannel>()
+    monitorChanges.current = updatedMonitors
+    const changes = new Map<string, FollowedSourceChannel>()
+    followedChanges.current = changes
+    const handled = new Set<string>()
+    handledRecommendations.current = handled
     let refused = false
+    const canApplySupplementalLists = () => isCurrent() && !refused
     setLoading(true)
     // The followed list is its own request: if it fails, the rest of the page
     // still shows, with a note where the list would be.
     setFollowedError(null)
     void sourcesApi.followed()
-      .then(rows => { if (isCurrent() && !refused) setFollowed(rows) })
-      .catch(error => { if (isCurrent() && !refused) setFollowedError(errMsg(error)) })
-    try {
-      const [providerRows, channelRows, recommendationRows] = await Promise.all([
-        sourcesApi.providers(),
-        sourcesApi.channels(),
-        sourcesApi.recommendations(),
-      ])
-      if (!isCurrent()) return
-      setProviders(providerRows)
-      setChannels(channelRows)
-      setRecommendations(recommendationRows)
-    } catch (error) {
+      .then(rows => {
+        if (!canApplySupplementalLists()) return
+        setFollowed([...Array.from(changes.values()).reverse(), ...rows.filter(row => !changes.has(row.id))])
+      })
+      .catch(error => { if (canApplySupplementalLists()) setFollowedError(errMsg(error)) })
+    function reportLoadError(error: unknown) {
       if (!isCurrent()) return
       if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) {
         refused = true
         clearLists()
+        setRecommendationError(null)
       }
+      setLoadError(errMsg(error))
       toast.error(errMsg(error))
+    }
+
+    setLoadError(null)
+    setLoadingRecommendations(true)
+    void sourcesApi.recommendations()
+      .then(rows => {
+        if (!canApplySupplementalLists()) return
+        setRecommendationError(null)
+        setRecommendations(rows.filter(row => !handled.has(row.id)))
+      })
+      .catch(error => {
+        if (!canApplySupplementalLists()) return
+        if (
+          error instanceof TypeError ||
+          error instanceof SyntaxError ||
+          (error instanceof ApiRequestError && error.status >= 500 && error.status < 600)
+        ) {
+          setRecommendationError(errMsg(error))
+          setRecommendations([])
+        } else {
+          reportLoadError(error)
+        }
+      })
+
+      .finally(() => { if (isCurrent()) setLoadingRecommendations(false) })
+
+    try {
+      const [providerRows, channelRows] = await Promise.all([
+        sourcesApi.providers(),
+        sourcesApi.channels(),
+      ])
+      if (!isCurrent() || refused) return
+      setProviders(providerRows)
+      setChannels(updatedMonitors.size ? sortMonitorsByUpdate(channelRows.map(row => latestMonitor(row, updatedMonitors.get(row.id)))) : channelRows)
+    } catch (error) {
+      reportLoadError(error)
     } finally {
       if (isCurrent()) setLoading(false)
     }
@@ -153,9 +200,13 @@ function ScopedSourceChannels() {
 
   useEffect(() => {
     mounted.current = true
+    const controller = new AbortController()
+    scanReads.current = controller
+    setLoadError(null)
     void load()
     return () => {
       mounted.current = false
+      controller.abort()
       loadVersion.current++
     }
   }, [load])
@@ -166,7 +217,7 @@ function ScopedSourceChannels() {
     return sourceGroups.filter(source => {
       if (providerFilter && source.provider.key !== providerFilter) return false
       if (!needle) return true
-      const text = [source.name, source.provider.display_name ?? '', ...source.monitors.flatMap(monitor => [monitor.name, monitorDescription(monitor)])].join(' ')
+      const text = [source.name, source.provider.display_name ?? '', ...source.monitors.flatMap(monitor => [monitor.name, sourceQueryText(monitor)])].join(' ')
       return text.toLowerCase().includes(needle)
     })
   }, [providerFilter, search, sourceGroups])
@@ -202,26 +253,38 @@ function ScopedSourceChannels() {
 
   function scan(monitor: SourceChannel) {
     return runAction(monitor.id, async isCurrent => {
-      const job = await sourcesApi.scanChannel(monitor.id)
-      const dispatch = await sourcesApi.runJob(job.id)
-      if (!isCurrent()) return
-      toast.success(t(dispatch.status === 'pending' ? 'sources_ui.dispatch.queued' : 'sources_ui.dispatch.ended'))
-      await load()
+      const signal = scanReads.current?.signal
+      await scanSourceMonitor(monitor, isCurrent, t, signal)
+      if (!isCurrent() || signal?.aborted) return
+      const rows = await sourcesApi.channels({ source_connection_id: monitor.source_connection_id }, { signal })
+      if (!isCurrent() || signal?.aborted) return
+      const updated = rows.find(row => row.id === monitor.id)
+      if (!updated) return
+      monitorChanges.current.set(monitor.id, updated)
+      setChannels(current => current.map(row => row.id === monitor.id ? latestMonitor(row, updated) : row))
     })
   }
 
   function toggle(monitor: SourceChannel) {
     return runAction(monitor.id, async isCurrent => {
-      await sourcesApi.updateChannel(monitor.id, { status: monitor.status === 'active' ? 'paused' : 'active' })
-      if (isCurrent()) await load()
+      const updated = await sourcesApi.updateChannel(monitor.id, { status: monitor.status === 'active' ? 'paused' : 'active' })
+      if (!isCurrent()) return
+      monitorChanges.current.set(monitor.id, updated)
+      setChannels(current => sortMonitorsByUpdate(current.map(row => row.id === monitor.id ? latestMonitor(row, updated) : row)))
     })
+  }
+
+  function updateFollowed(channel: FollowedSourceChannel) {
+    followedChanges.current.delete(channel.id)
+    followedChanges.current.set(channel.id, channel)
+    setFollowed(current => [channel, ...current.filter(item => item.id !== channel.id)])
   }
 
   function setFollowing(channel: FollowedSourceChannel, status: 'subscribed' | 'muted') {
     return runAction(channel.id, async isCurrent => {
       await sourcesApi.setChannelSubscription(channel.id, status)
       if (!isCurrent()) return
-      setFollowed(current => current.map(item => item.id === channel.id ? { ...item, subscription_status: status } : item))
+      updateFollowed({ ...channel, subscription_status: status })
       toast.success(status === 'muted' ? t('sources_ui.followed.left_toast') : t('sources_ui.followed.rejoined_toast'))
     })
   }
@@ -230,11 +293,12 @@ function ScopedSourceChannels() {
     return runAction(recommendation.id, async isCurrent => {
       await sourcesApi.decideRecommendation(recommendation.id, decision)
       if (!isCurrent()) return
+      handledRecommendations.current.add(recommendation.id)
       setRecommendations(current => current.filter(item => item.id !== recommendation.id))
-      if (decision === 'subscribed') {
-        setFollowed(current => [{ ...recommendation, subscription_status: 'subscribed' as const }, ...current.filter(item => item.id !== recommendation.id)])
+      if (decision !== 'dismissed') {
+        updateFollowed({ ...recommendation, subscription_status: decision })
       }
-      toast.success(decision === 'subscribed' ? 'Source followed' : decision === 'muted' ? 'Source recommendation muted' : 'Recommendation dismissed')
+      toast.success(t(`sources_ui.recommendations.${decision}`))
     })
   }
 
@@ -250,8 +314,8 @@ function ScopedSourceChannels() {
           <SourceDispatchNotice />
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => void load()} disabled={loading}><RefreshCw className="size-4 mr-2" />Refresh</Button>
-          <Button variant="outline" asChild><ReadingLink to="/sources/access"><KeyRound className="size-4 mr-2" aria-hidden="true" />{t('gmail_ui.entry')}</ReadingLink></Button>
+          <Button variant="outline" onClick={() => void load()} disabled={loading || (recommendationError !== null && loadingRecommendations)}><RefreshCw className="size-4 mr-2" />Refresh</Button>
+          <Button variant="outline" asChild><ReadingLink to="/sources/access"><KeyRound className="size-4 mr-2" aria-hidden="true" />{t('sourceGoals.credentials')}</ReadingLink></Button>
           <Button onClick={() => navigate(readingGoalPath(null,'new'))}><Plus className="size-4 mr-2" />{t('sourceGoals.begin')}</Button>
         </div>
       </div>
@@ -286,13 +350,27 @@ function ScopedSourceChannels() {
         </section>
       )}
 
+      {recommendationError !== null && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm">
+          {loadingRecommendations ? (
+            <span role="status">{t('sources_ui.recommendations.refreshing')}</span>
+          ) : (
+            <span role="alert">{t('sources_ui.recommendations.load_failed', { message: recommendationError })}</span>
+          )}
+          <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading || loadingRecommendations}>{t('sources_ui.detail.retry')}</Button>
+        </div>
+      )}
+
       {recommendations.length > 0 && (
-        <section className="space-y-3 rounded-lg border border-accent bg-accent/20 p-4" aria-label="Source recommendations">
+        <section className="space-y-3 rounded-lg border border-accent bg-accent/20 p-4" aria-label={t('sources_ui.recommendations.region')}>
           <div className="flex items-start gap-2">
             <Sparkles className="mt-0.5 size-4 text-accent-foreground" />
             <div>
-              <h2 className="font-medium">Sources to broaden your coverage</h2>
-              <p className="text-xs text-muted-foreground">These remain suggestions until you choose to follow them.</p>
+              <h2 className="font-medium">{t('sources_ui.recommendations.title')}</h2>
+              <p className="text-xs text-muted-foreground">{t('sources_ui.recommendations.description')}</p>
+              <div role="status" className="text-xs text-muted-foreground">
+                {loadingRecommendations ? t('sources_ui.recommendations.refreshing') : null}
+              </div>
             </div>
           </div>
           <div className="space-y-2">
@@ -302,12 +380,12 @@ function ScopedSourceChannels() {
                 <div key={recommendation.id} className="flex flex-col gap-3 rounded-md border bg-card p-3 md:flex-row md:items-center md:justify-between">
                   <div>
                     <p className="font-medium">{recommendation.source_name} · {recommendation.name}</p>
-                    <p className="text-xs text-muted-foreground">{recommendation.recommendation_message ?? 'Recommended from outside your current subscriptions.'}</p>
+                    <p className="text-xs text-muted-foreground">{recommendation.recommendation_message ?? t('sources_ui.recommendations.fallback')}</p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" onClick={() => void decideRecommendation(recommendation, 'subscribed')} disabled={busy}>Follow</Button>
-                    <Button size="sm" variant="outline" onClick={() => void decideRecommendation(recommendation, 'dismissed')} disabled={busy}>Not now</Button>
-                    <Button size="sm" variant="ghost" onClick={() => void decideRecommendation(recommendation, 'muted')} disabled={busy}>Mute</Button>
+                    <Button size="sm" onClick={() => void decideRecommendation(recommendation, 'subscribed')} disabled={busy || loadingRecommendations}>{t('sources_ui.recommendations.follow')}</Button>
+                    <Button size="sm" variant="outline" onClick={() => void decideRecommendation(recommendation, 'dismissed')} disabled={busy || loadingRecommendations}>{t('sources_ui.recommendations.dismiss')}</Button>
+                    <Button size="sm" variant="ghost" onClick={() => void decideRecommendation(recommendation, 'muted')} disabled={busy || loadingRecommendations}>{t('sources_ui.recommendations.mute')}</Button>
                   </div>
                 </div>
               )
@@ -324,9 +402,16 @@ function ScopedSourceChannels() {
         <div className="flex items-center gap-2 text-sm text-muted-foreground"><SlidersHorizontal className="size-4" /><Select options={[{ value: '', label: 'All platforms' }, ...providers.map(provider => ({ value: provider.provider_key, label: provider.display_name }))]} value={providerFilter} onChange={setProviderFilter} size="sm" ariaLabel="Filter sources by platform" /></div>
       </div>
 
-      {channels.length === 0 && !loading ? (
+      {loadError !== null && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-sm" role="alert">
+          <span>{t('sources_ui.list.load_failed', { message: loadError })}</span>
+          <Button size="sm" variant="outline" onClick={() => void load()} disabled={loading}>{t('sources_ui.detail.retry')}</Button>
+        </div>
+      )}
+
+      {channels.length === 0 && !loading && loadError === null ? (
         <EmptyState title={t('sourceGoals.question')} description={t('sourceGoals.examples')} action={<Button onClick={() => navigate(readingGoalPath(null,'new'))}><Plus className="size-4 mr-2" />{t('sourceGoals.begin')}</Button>} />
-      ) : visibleSources.length === 0 && !loading ? (
+      ) : visibleSources.length === 0 && !loading && loadError === null ? (
         <EmptyState title="No matching sources" description="Try a different source, platform, or monitor name." />
       ) : (
         <div className="space-y-4">
@@ -339,7 +424,7 @@ function ScopedSourceChannels() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <Link className="font-medium hover:underline truncate" to={source.id}>{source.name}</Link>
                       <Badge variant="outline">{source.provider.display_name ?? source.provider.key ?? 'Provider'}</Badge>
-                      <Badge variant="muted">{statusLabel(source.status)}</Badge>
+                      <Badge variant="muted">{sourceStatusLabel(sourceStatus(source.monitors))}</Badge>
                     </div>
                     <p className="mt-1 text-sm text-muted-foreground">{source.monitors.length} {source.monitors.length === 1 ? 'monitor' : 'monitors'} · {source.provider.display_name ?? source.provider.key ?? 'External source'}</p>
                   </div>
@@ -355,19 +440,19 @@ function ScopedSourceChannels() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-medium">{monitor.name}</span>
-                          <Badge variant="muted">{statusLabel(monitor.status)}</Badge>
+                          <Badge variant="muted">{sourceStatusLabel(monitor.status)}</Badge>
                         </div>
-                        <p className="mt-1 truncate text-sm text-muted-foreground">{monitorDescription(monitor)}</p>
+                        <p className="mt-1 truncate text-sm text-muted-foreground">{sourceQueryText(monitor)}</p>
                         <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
                           <span>{monitorKindLabel(monitor)}</span>
-                          <span>{monitor.fetch_frequency === 'manual' ? 'Manual updates' : `Updates ${monitor.fetch_frequency}`}</span>
-                          <span>Last scan: {formatTimestamp(monitor.scan_state.last_run_at)}</span>
+                          <span>{monitorFrequencyLabel(monitor.fetch_frequency)}</span>
+                          <span>Last scan: {monitorLastScanLabel(monitor.scan_state.last_run_at)}</span>
                         </div>
                       </div>
                       <div className="flex shrink-0 gap-2">
                         {monitor.goal_id&&<Button size="sm" variant="outline" onClick={()=>navigate(readingGoalPath(monitor.project_id,monitor.goal_id!))}>{t('sourceGoals.ownerControl')}</Button>}
-                        <Button variant="outline" size="sm" onClick={() => void toggle(monitor)} disabled={busy||!!monitor.goal_id}>{monitor.status === 'active' ? <Pause className="size-4" /> : <Play className="size-4" />}{monitor.status === 'active' ? 'Pause' : 'Resume'}</Button>
-                        <Button variant="outline" size="sm" onClick={() => void scan(monitor)} disabled={busy||!!monitor.goal_id}><RefreshCw className="size-4 mr-1" />Scan now</Button>
+                        <Button variant="outline" size="sm" onClick={() => void toggle(monitor)} disabled={isSourceConnectionUnavailable(monitor) || busy || !!monitor.goal_id}>{monitor.status === 'active' ? <Pause className="size-4" /> : <Play className="size-4" />}{monitor.status === 'active' ? 'Pause' : 'Resume'}</Button>
+                        <Button variant="outline" size="sm" onClick={() => void scan(monitor)} disabled={monitor.status === 'archived' || isSourceConnectionUnavailable(monitor) || busy || !!monitor.goal_id}><RefreshCw className="size-4 mr-1" />Scan now</Button>
                       </div>
                     </div>
                   )

@@ -153,3 +153,43 @@ export const roomQueuedMessages = pgTable("room_queued_messages", {
 	check("ck_room_queued_messages_status", sql`status IN ('queued', 'released', 'withdrawn', 'failed')`),
 	check("ck_room_queued_messages_request", sql`jsonb_typeof(request_json) = 'object'`),
 ]);
+
+/**
+ * How the text of a person's Room message was entered, recorded with the message by its one formal writer (the Room
+ * send, `RoomService.dispatchRoomMessage`) as the sender's own client described its composer
+ * (`SendRoomMessageRequest.text_origin`), never later and never by another writer. `typed`: all of the text was typed
+ * into the composer. `appended`: anything else reached it — a long paste, a text file or a voice transcript appended (the
+ * browser merges them into one text), a paste, drop or dictation into the editor, a restored draft, an undo or redo. A
+ * message without a row — every message written before this record, by a WeChat bridge, a discussion, a live input or
+ * any other path — has no description. `content_sha256` is the digest of the exact text described. A client's word
+ * describes its input alone and proves nothing about where the text came from: no read is admitted or refused by it.
+ * A send carrying input parts (images, files, resources, Skills) is not recorded.
+ */
+export const roomMessageTextOrigins = pgTable("room_message_text_origins", {
+	messageId: varchar("message_id", { length: 36 }).primaryKey().notNull(),
+	spaceId: varchar("space_id", { length: 36 }).notNull(),
+	sessionId: varchar("session_id", { length: 36 }).notNull(),
+	authorUserId: varchar("author_user_id", { length: 36 }).notNull(),
+	origin: varchar({ length: 16 }).notNull(),
+	contentSha256: varchar("content_sha256", { length: 64 }).notNull(),
+	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+	index("ix_room_message_text_origins_session").on(table.spaceId, table.sessionId),
+	foreignKey({
+		columns: [table.messageId],
+		foreignColumns: [messages.id],
+		name: "room_message_text_origins_message_id_fkey",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.sessionId, table.spaceId],
+		foreignColumns: [sessions.id, sessions.spaceId],
+		name: "room_message_text_origins_session_scope_fkey",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.authorUserId],
+		foreignColumns: [users.id],
+		name: "room_message_text_origins_author_user_id_fkey",
+	}).onDelete("cascade"),
+	check("ck_room_message_text_origins_origin", sql`origin IN ('typed', 'appended')`),
+	check("ck_room_message_text_origins_sha256", sql`content_sha256 ~ '^[0-9a-f]{64}$'`),
+]);

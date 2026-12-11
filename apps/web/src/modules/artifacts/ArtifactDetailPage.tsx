@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useAppTranslation } from '../../i18n'
+import { formatDateTime } from '../../i18n/format'
+import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
+import { useEffect, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { ArrowLeft } from 'lucide-react'
@@ -15,11 +18,9 @@ import { PreviewBadge } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
 
-function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
-}
-
 export default function ArtifactDetailPage() {
+  // Keep displayed timestamps in sync with the application language.
+  useAppTranslation()
   const { artifactId = '' } = useParams()
   const [searchParams] = useSearchParams()
   const { activeSpaceId, userId } = useSpace()
@@ -35,6 +36,9 @@ function ArtifactDetail() {
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [readVersion, setReadVersion] = useState(0)
+  const exportInFlight = useRef(false)
+  const [exporting, setExporting] = useState(false)
+  const [exportUnavailable, setExportUnavailable] = useState(false)
   const listHref = `/artifacts${projectFolderId ? `?project_folder_id=${encodeURIComponent(projectFolderId)}` : ''}`
 
   useEffect(() => {
@@ -50,7 +54,9 @@ function ArtifactDetail() {
       setError(null)
       try {
         const r = await artifactsApi.get(artifactId, { project_folder_id: projectFolderId || undefined })
-        if (!cancelled) setA(r)
+        if (!cancelled) {
+          setA(r)
+        }
       } catch (e) {
         if (!cancelled) {
           if (!isNotFoundError(e)) setError(errMsg(e))
@@ -64,17 +70,24 @@ function ArtifactDetail() {
   }, [artifactId, activeSpaceId, projectFolderId, readVersion])
 
   async function exportArt() {
-    if (!a) return
+    if (!a?.exportable || exportInFlight.current) return
+    exportInFlight.current = true
+    setExporting(true)
+    setExportUnavailable(false)
     try {
       await artifactsApi.export(a.id, { project_folder_id: projectFolderId || undefined })
       toast.success('Download started')
     } catch (e) {
       if (isNotFoundError(e)) {
+        setExportUnavailable(true)
         setA(null)
         setError(null)
         setLoading(true)
         setReadVersion(current => current + 1)
       } else toast.error(errMsg(e))
+    } finally {
+      exportInFlight.current = false
+      setExporting(false)
     }
   }
 
@@ -83,6 +96,8 @@ function ArtifactDetail() {
       <Button variant="ghost" size="sm" asChild>
         <Link to={listHref}><ArrowLeft className="size-4 mr-1" />Artifacts</Link>
       </Button>
+
+      {exportUnavailable && !loading && <p role="status" className="text-sm text-destructive">{(error || a?.exportable) ? 'Export failed. The artifact could not be downloaded.' : 'This artifact is no longer available to export.'}</p>}
 
       {loading && <Skeleton className="h-40 w-full" />}
 
@@ -99,7 +114,7 @@ function ArtifactDetail() {
             <h1 className="text-lg font-semibold tracking-tight">{a.title}</h1>
             <div className="flex flex-wrap items-center gap-2">
               <ContentAccessControl resourceType="artifact" resourceId={a.id} ownerUserId={a.owner_user_id ?? null} />
-              <Button size="sm" variant="outline" disabled={!a.exportable} onClick={exportArt}>Export</Button>
+              <Button size="sm" variant="outline" disabled={!a.exportable || exporting} onClick={exportArt}>Export</Button>
             </div>
           </div>
           <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
@@ -108,19 +123,20 @@ function ArtifactDetail() {
             <ScopeBadge visibility={a.visibility} />
             {a.project_folder_id && <Badge variant="outline">folder</Badge>}
             {a.preview && <PreviewBadge />}
-            <span>{fmt(a.created_at)}</span>
+            <span>{formatDateTime(a.created_at, { timeStyle: 'medium' })}</span>
             {a.run_id && (
               <Link to={`/runs/${a.run_id}`} className="text-accent-foreground hover:underline ml-2">
                 Open run
               </Link>
             )}
           </div>
+          <ObjectNoteReferences kind="artifact" id={a.id} path={`/artifacts/${encodeURIComponent(a.id)}`} />
           <div className="grid gap-3 rounded-md border border-border bg-muted/15 p-3 text-xs sm:grid-cols-2">
             <div><p className="text-muted-foreground">Artifact ID</p><p className="break-all font-mono">{a.id}</p></div>
             <div><p className="text-muted-foreground">Surface role</p><p>{a.surface_role.replace(/_/g, ' ')}</p></div>
             {a.project_id && <div><p className="text-muted-foreground">Project ID</p><p className="break-all font-mono">{a.project_id}</p></div>}
             {a.project_folder_id && <div><p className="text-muted-foreground">Project Folder ID</p><p className="break-all font-mono">{a.project_folder_id}</p></div>}
-            <div><p className="text-muted-foreground">Updated</p><p>{fmt(a.updated_at)}</p></div>
+            <div><p className="text-muted-foreground">Updated</p><p>{formatDateTime(a.updated_at, { timeStyle: 'medium' })}</p></div>
             <div><p className="text-muted-foreground">Storage</p><p>{a.storage_ref ?? (a.has_inline_content ? 'Inline archive' : 'Unavailable')}</p></div>
           </div>
         </Card>

@@ -13,9 +13,55 @@ import {
 } from "../routeUtils/common.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "../projects/access.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
+import { knowledgeItemReadableSql } from "../knowledge/knowledgeRepositoryRows.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { assertThreadReadable } from "../inquiry/threadAccess.js";
+import { sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
 import type { PinnedSourceRef } from "./outbox.js";
+
+/** How many of one Project's Knowledge changes await review (`getReviewSummary`), with its one-line summary. */
+export interface ReviewSummary { pending: number; promotion: number; revalidation: number; no_impact: number; summary: string }
+
+/**
+ * The revalidation results that needed no review (`no_impact`) of a Project's Knowledge items, each counted only while
+ * the reader may see both the item in the Wiki (`knowledgeItemReadableSql`) and the Note or Inquiry Thread whose change
+ * event it was checked against, through that object's own read gate (`$1` Space, `$2` Project, `$3` reader). The event's
+ * own persisted source (`domain_change_outbox.source_kind`, `source_id`) names that object, never a provenance link. A
+ * result is one Knowledge item checked against one change event, so one event can give several and one item several.
+ * A Note source also answers to its Source lineage, as its detail does (`getNoteRow`): `$4` names the Note sources the
+ * reader reads that way (`readableNoteSources`). A Thread's detail has no lineage gate, so neither has its result here.
+ */
+const NO_IMPACT_CONTENT = `knowledge_revalidation_outcomes o
+  JOIN knowledge_items ki ON ki.object_id=o.knowledge_item_id AND ki.space_id=o.space_id
+  JOIN space_objects so ON so.id=ki.object_id AND so.space_id=ki.space_id AND so.object_type='knowledge_item'
+  JOIN domain_change_outbox e ON e.id=o.event_id AND e.space_id=o.space_id
+  JOIN space_objects src ON src.id=e.source_id AND src.space_id=e.space_id AND src.object_type=e.source_kind
+ WHERE o.space_id=$1 AND so.primary_project_id=$2 AND o.outcome='no_impact'
+   AND ${knowledgeItemReadableSql("so", "$3")} AND ${contentReadSql("space_object", "src", "$3")}`;
+const NO_IMPACT_OUTCOMES = `${NO_IMPACT_CONTENT} AND (e.source_kind<>'note' OR e.source_id=ANY($4::varchar[]))`;
+
+/**
+ * The source a result is attributed to: the event's object when the item's formal promotion pinned that same object
+ * (`pinned_source_ref_json`: a Note revision's `note_id`, an Inquiry Thread revision's `thread_id`), else null.
+ */
+const ATTRIBUTED_SOURCE = `CASE WHEN ki.pinned_source_ref_json->>'kind'
+    = CASE e.source_kind WHEN 'note' THEN 'note_revision' WHEN 'inquiry_thread' THEN 'inquiry_thread_revision' END
+  AND ki.pinned_source_ref_json->>(CASE e.source_kind WHEN 'note' THEN 'note_id' ELSE 'thread_id' END) = e.source_id
+  THEN e.source_id END`;
+
+/** The `no_impact` results of one Knowledge item attributed to one source (`source` null: not attributable). */
+export interface NoImpactResults { item: string; source: string | null; results: number }
+
+/** The summary of these counts, worded as the route always worded it, `no_impact` as revalidation results. */
+export function reviewSummary(counts: Omit<ReviewSummary, "summary">): ReviewSummary {
+  const { pending, promotion, revalidation, no_impact } = counts;
+  return {
+    pending, promotion, revalidation, no_impact,
+    summary: pending === 0
+      ? `${no_impact} revalidation results needed no review.`
+      : `${pending} Knowledge changes need review: ${revalidation} updates and ${promotion} new promotions. ${no_impact} revalidation results needed no review.`,
+  };
+}
 
 const CANDIDATE_KINDS = new Set(["concept", "lesson", "procedure", "decision", "summary"]);
 const DECISIONS = new Set(["promote", "dismiss", "defer"]);
@@ -460,32 +506,46 @@ export class KnowledgePromotionCandidateService {
   async getReviewSummary(
     identity: SpaceUserIdentity,
     projectId: string,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<ReviewSummary> {
     await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
-    const counts = await this.db.query<{
-      pending: number; promotion: number; revalidation: number; no_impact: number;
-    }>(
+    const counts = await this.db.query<Omit<ReviewSummary, "summary">>(
       `SELECT
          count(*) FILTER (WHERE status='pending')::int AS pending,
          count(*) FILTER (WHERE status='pending' AND trigger='promotion')::int AS promotion,
          count(*) FILTER (WHERE status='pending' AND trigger='revalidation')::int AS revalidation,
-         (SELECT count(*)::int FROM knowledge_revalidation_outcomes o
-           JOIN knowledge_items ki ON ki.object_id=o.knowledge_item_id AND ki.space_id=o.space_id
-          JOIN space_objects so ON so.id=ki.object_id AND so.space_id=ki.space_id
-          WHERE o.space_id=$1 AND so.primary_project_id=$2 AND o.outcome='no_impact'
-            AND (so.visibility='space_shared' OR so.owner_user_id=$3)) AS no_impact
+         (SELECT count(*)::int FROM ${NO_IMPACT_OUTCOMES}) AS no_impact
        FROM knowledge_promotion_candidates
         WHERE space_id=$1 AND project_id=$2
           AND (visibility='space_shared' OR owner_user_id=$3)`,
+      [identity.spaceId, projectId, identity.userId, await this.readableNoteSources(identity, projectId)],
+    );
+    return reviewSummary(counts.rows[0] ?? { pending: 0, promotion: 0, revalidation: 0, no_impact: 0 });
+  }
+
+  /**
+   * The results behind the summary's `no_impact` count, by Knowledge item and the source each is attributed to
+   * (`ATTRIBUTED_SOURCE`) — read in the same snapshot as the summary by the caller, under the same gates. Ordered.
+   */
+  async noImpactResults(identity: SpaceUserIdentity, projectId: string): Promise<NoImpactResults[]> {
+    const rows = await this.db.query<NoImpactResults>(
+      `SELECT ki.object_id AS item, ${ATTRIBUTED_SOURCE} AS source, count(*)::int AS results FROM ${NO_IMPACT_OUTCOMES}
+        GROUP BY 1, 2 ORDER BY 1, 2 NULLS LAST`,
+      [identity.spaceId, projectId, identity.userId, await this.readableNoteSources(identity, projectId)],
+    );
+    return rows.rows;
+  }
+
+  /**
+   * The Note sources of these results whose detail the reader may open: past their content gate, their whole Source
+   * lineage admits the reader (`sourceLineageReadableTargets`, one batch, as `getNoteRow` judges one Note).
+   */
+  private async readableNoteSources(identity: SpaceUserIdentity, projectId: string): Promise<string[]> {
+    const notes = await this.db.query<{ id: string }>(
+      `SELECT DISTINCT e.source_id AS id FROM ${NO_IMPACT_CONTENT} AND e.source_kind='note'`,
       [identity.spaceId, projectId, identity.userId],
     );
-    const row = counts.rows[0] ?? { pending: 0, promotion: 0, revalidation: 0, no_impact: 0 };
-    return {
-      ...row,
-      summary: row.pending === 0
-        ? `${row.no_impact} source changes were checked with no review required.`
-        : `${row.pending} Knowledge changes need review: ${row.revalidation} updates and ${row.promotion} new promotions. ${row.no_impact} source changes required no action.`,
-    };
+    return [...await sourceLineageReadableTargets(this.db, identity.spaceId, "note", notes.rows.map(row => row.id),
+      { viewerUserId: identity.userId })];
   }
 
   async openReviewPacket(

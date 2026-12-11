@@ -42,7 +42,7 @@ export const gmailConnections = pgTable("gmail_connections", {
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_gmail_connections_owner_space").using("btree", table.ownerUserId.asc().nullsLast(), table.spaceId.asc().nullsLast()),
 	unique("uq_gmail_connections_owner_subject").on(table.spaceId, table.ownerUserId, table.googleSubject),
-	unique("uq_gmail_connections_credential").on(table.credentialId),
+	index("ix_gmail_connections_credential").on(table.credentialId),
 	unique("uq_gmail_connections_id_space_owner").on(table.id, table.spaceId, table.ownerUserId),
 	foreignKey({ columns: [table.spaceId], foreignColumns: [spaces.id], name: "gmail_connections_space_id_fkey" }).onDelete("cascade"),
 	foreignKey({ columns: [table.ownerUserId], foreignColumns: [users.id], name: "gmail_connections_owner_user_id_fkey" }).onDelete("cascade"),
@@ -124,6 +124,7 @@ export const gmailProjectThreadSelections = pgTable("gmail_project_thread_select
  * headers, snippets or bodies. One row commits before any content is serialized.
  */
 export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
+  backfillSelection: jsonb("backfill_selection"),
 	id: varchar({ length: 36 }).primaryKey().notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
 	ownerUserId: varchar("owner_user_id", { length: 36 }).notNull(),
@@ -152,7 +153,7 @@ export const gmailReadAuditEvents = pgTable("gmail_read_audit_events", {
 	foreignKey({ columns: [table.selectionId], foreignColumns: [gmailProjectThreadSelections.id], name: "gmail_read_audit_events_selection_id_fkey" }).onDelete("set null"),
 	// The owner is the actor of their own reads (an Agent reads on the owner's behalf, recorded with its Run, ADR 0032);
 	// a delegated read's actor is the member the owner delegated to, and it names that delegation (ADR 0035 §4).
-	check("ck_gmail_read_audit_actor_owner", sql`(operation = 'delegated_read') = (actor_user_id <> owner_user_id) AND (operation = 'delegated_read') = (delegation_id IS NOT NULL)`),
+	check("ck_gmail_read_audit_actor_owner", sql`(operation = 'delegated_read' OR actor_user_id = owner_user_id) AND (operation = 'delegated_read') = (delegation_id IS NOT NULL)`),
 	check("ck_gmail_read_audit_operation", sql`operation IN ('thread_search', 'thread_read', 'agent_read', 'digest_read', 'delegated_read')`),
 	check("ck_gmail_read_audit_agent_run", sql`(operation IN ('agent_read', 'digest_read', 'delegated_read')) = (run_id IS NOT NULL) AND (run_id IS NULL) = (agent_id IS NULL)`),
 	check("ck_gmail_read_audit_item_count", sql`item_count >= 0`),
@@ -398,6 +399,7 @@ export const gmailDigestItems = pgTable("gmail_digest_items", {
  * ids). Ids, times and fixed codes only; pruned after 30 days.
  */
 export const gmailDigestMailItems = pgTable("gmail_digest_mail_items", {
+  backfillSent: boolean("backfill_sent").default(false).notNull(),
 	digestId: varchar("digest_id", { length: 36 }).notNull(),
 	googleMessageId: varchar("google_message_id", { length: 64 }).notNull(),
 	spaceId: varchar("space_id", { length: 36 }).notNull(),
@@ -487,9 +489,10 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 	gmailConnectionId: varchar("gmail_connection_id", { length: 36 }).notNull(),
 	connectionGeneration: integer("connection_generation").notNull(),
 	projectId: varchar("project_id", { length: 36 }).notNull(),
-	granteeUserId: varchar("grantee_user_id", { length: 36 }).notNull(),
-	queryScope: varchar("query_scope", { length: 200 }).notNull(),
-	proposalId: varchar("proposal_id", { length: 36 }).notNull(),
+	granteeUserId: varchar("grantee_user_id", { length: 36 }),
+	queryScope: varchar("query_scope", { length: 200 }),
+	// A Project-wide grant can also come directly from the owner's Connector settings.
+	proposalId: varchar("proposal_id", { length: 36 }),
 	status: varchar({ length: 16 }).notNull(),
 	endReason: varchar("end_reason", { length: 64 }),
 	revokedByUserId: varchar("revoked_by_user_id", { length: 36 }),
@@ -500,6 +503,7 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_gmail_read_delegations_grantee").using("btree", table.spaceId.asc().nullsLast(), table.granteeUserId.asc().nullsLast(), table.projectId.asc().nullsLast()),
 	index("ix_gmail_read_delegations_owner").using("btree", table.spaceId.asc().nullsLast(), table.ownerUserId.asc().nullsLast()),
+	uniqueIndex("uq_gmail_read_delegations_project_live").on(table.gmailConnectionId, table.projectId).where(sql`status = 'active' AND grantee_user_id IS NULL`),
 	unique("uq_gmail_read_delegations_proposal").on(table.proposalId),
 	uniqueIndex("uq_gmail_read_delegations_live").on(table.gmailConnectionId, table.projectId, table.granteeUserId).where(sql`status = 'active'`),
 	foreignKey({ columns: [table.gmailConnectionId, table.spaceId, table.ownerUserId], foreignColumns: [gmailConnections.id, gmailConnections.spaceId, gmailConnections.ownerUserId], name: "gmail_read_delegations_connection_fkey" }).onDelete("cascade"),
@@ -508,7 +512,8 @@ export const gmailReadDelegations = pgTable("gmail_read_delegations", {
 	check("ck_gmail_read_delegations_status", sql`status IN ('active', 'revoked')`),
 	check("ck_gmail_read_delegations_revoked", sql`(status = 'revoked') = (revoked_at IS NOT NULL)`),
 	check("ck_gmail_read_delegations_grantee", sql`grantee_user_id <> owner_user_id`),
-	check("ck_gmail_read_delegations_scope", sql`length(btrim(query_scope)) > 0`),
+	check("ck_gmail_read_delegations_scope", sql`(grantee_user_id IS NULL AND query_scope IS NULL) OR (grantee_user_id IS NOT NULL AND query_scope IS NOT NULL AND length(btrim(query_scope)) > 0)`),
+	check("ck_gmail_read_delegations_source", sql`${table.proposalId} IS NOT NULL OR ${table.granteeUserId} IS NULL`),
 	check("ck_gmail_read_delegations_end_reason", sql`end_reason IS NULL OR end_reason ~ '^gmail_[a-z_]{1,58}$'`),
 	check("ck_gmail_read_delegations_count", sql`read_count >= 0`),
 ]);

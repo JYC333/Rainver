@@ -1,15 +1,21 @@
+import { roomVoiceDestination } from './roomVoiceDestination'
+import { roomSendWasRefused } from '../../api/rooms'
 import { usePeriodicRefresh } from '../../hooks/usePeriodicRefresh'
+import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
+import { useVoiceContinuation, VoiceDestinationContext } from './VoiceContinuation'
 import { sessionEpoch } from '../../lib/sessionResidue'
 import { useConversationSettings } from './useConversationSettings'
 import type { ConversationExecutionPreflightProps } from './ConversationExecutionPreflight'
 import {ConversationUsage} from './ConversationUsage'
 import { messageRunIds, currentRoomActivity, delegatedChildren, isTerminalRunStatus, roomLiveRunAnchors, roomTurnGroups, retryBatchRunIds, roomRetryBlock } from './roomTimeline'
-import { planTurnSummaries, usePresentedChanges } from './turnWorkspacePresentation'
+import { planTurnSummaries, useBusyChangeSets, useMergeHolds, usePresentedChanges } from './turnWorkspacePresentation'
 import { TurnWorkspaceSummary } from './TurnWorkspaceSummary'
 import { ConversationPendingWork } from './ConversationPendingWork'
 import {WorkspaceIntegrationNotice,isWorkspaceIntegrationNotice} from './WorkspaceIntegrationNotice'
 import { ConversationFilePreview } from "./ConversationFilePreview"
+import { MarkdownOutputScope } from "../../components/ai-elements/markdownFileContext"
 import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
+import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { ConversationScope, useConversationScope } from './ConversationScope'
 import {
@@ -22,7 +28,7 @@ import {
   storeConversationPage,
   type ConversationPageScope,
 } from '../../lib/conversationPageCache'
-import { cloneElement, isValidElement, Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { Bot, Loader2, MessagesSquare, Quote, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, ApiRequestError, roomsApi, runsApi } from '../../api/client'
@@ -52,14 +58,15 @@ import { DisclosureDialog } from '../agent_groups/conversation/DisclosureDialog'
 import { PickToolbar } from '../agent_groups/conversation/PickToolbar'
 import { ActionPreviewCards, decidableByViewer, type ActionDecision } from './ActionPreviewCard'
 import { MessageResponse } from '../../components/ai-elements/message'
-import { AwaitingAnswerMarker, ConversationTurn } from './ConversationTurn'
-import { readBackTurnState, settledTurn } from './settledTurn'
+import { AwaitingAnswerMarker } from './AwaitingAnswerMarker'
+import { ConversationTurn } from './ConversationTurn'
+import { messageOutputRef, readBackTurnState, settledTurn } from './settledTurn'
 import {
   RoomMessageComposer,
   emptyRoomMessageComposerValue,
-  roomMessageRecipientIds,
   roomMessageRoute,
 } from '../agent_groups/RoomMessageComposer'
+import { roomSendDecision } from './roomSendDecision'
 import {
   ConversationAgentSessionConfigs,
   mergeSessionConfig,
@@ -166,6 +173,7 @@ function sameCurrentFilePart(part: ConversationInputPart, current: CurrentFileAt
 }
 
 interface ConversationSurfaceProps {
+  voiceTitle?: string
   pendingControls?: ReactNode
   /** Read an authorized transcript without offering conversation mutations. */
   readOnly?: boolean
@@ -175,9 +183,21 @@ interface ConversationSurfaceProps {
   spaceId?: string
   roomId: string
   recipientAgentId?: string
+  /**
+   * Changes each time the recipient is chosen again, even the same Agent: a
+   * new choice starts the composer on an ordinary message once more.
+   */
+  recipientChoice?: number
   onClearRecipient?: () => void
   /** Null while a new Conversation is still awaiting explicit execution setup. */
   conversationId: string | null
+  /**
+   * Which new-conversation draft this is, when the caller holds more than one
+   * (the Room page: one per entry of the browser's history), and which draft
+   * the conversation shown became. Another draft starts with nothing written,
+   * chosen or set up in this one; omitted, the Room has one draft.
+   */
+  draftId?: string
   /** The Room's roster, for mentions and labels. Fetched when not supplied. */
   detail?: RoomDetail | null
   /** `full` is the Room page; `panel` is the Project chat sidecar. */
@@ -242,11 +262,20 @@ export function ConversationSurface(props: ConversationSurfaceProps) {
   const actionSpaceId = props.spaceId ?? inherited.spaceId ?? activeSpaceId
   const actionRole = spaces?.find(space => space.id === actionSpaceId)?.role
     ?? (inherited.spaceId === actionSpaceId ? inherited.actionRole : undefined) ?? 'member'
-  const [destination, setDestination] = useState({ id: props.conversationId, epoch: 0 })
-  if (destination.id !== props.conversationId) {
-    // Explicit setup binds the unsent draft to its first Session without losing text/picks.
-    const openingDraft = destination.id === null && props.conversationId !== null
-    setDestination({ id: props.conversationId, epoch: destination.epoch + (openingDraft ? 0 : 1) })
+  /**
+   * The conversation this draft's own setup made (set when the setup answers).
+   * It decides the one change of destination that keeps what is being written:
+   * the draft shown becoming that conversation, with the caller still naming
+   * the same draft. Any other change — another conversation, another draft,
+   * or that conversation reached any other way — starts a new lifetime, with
+   * nothing written, chosen or set up carried into it.
+   */
+  const promotedDraft = useRef<string | null>(null)
+  const [destination, setDestination] = useState({ id: props.conversationId, draft: props.draftId, epoch: 0 })
+  if (destination.id !== props.conversationId || (props.conversationId === null && destination.draft !== props.draftId)) {
+    const promotion = destination.id === null && props.conversationId !== null
+      && destination.draft === props.draftId && promotedDraft.current === props.conversationId
+    setDestination({ id: props.conversationId, draft: props.draftId, epoch: destination.epoch + (promotion ? 0 : 1) })
   }
   // Reading-position namespaces survive initial detail hydration. Keep the
   // existing scope disposal for every supplied permission transition below.
@@ -263,14 +292,30 @@ export function ConversationSurface(props: ConversationSurfaceProps) {
     invalidatedPermission.current = permissionEpoch
     invalidateConversationPages({ roomId: props.roomId })
   }, [permissionEpoch, props.roomId])
+  const voiceContinuation = useVoiceContinuation()
+  const voiceDestination = actionSpaceId && props.conversationId
+    ? roomVoiceDestination(actionSpaceId, props.roomId, props.conversationId,
+      props.voiceTitle ?? props.detail?.room.title ?? i18n.t('conversation_ui.voice.open_original'))
+    : null
+  const previousRole = useRef(actionRole)
+  useLayoutEffect(() => {
+    if (suppliedPermission === false || props.readOnly || previousRole.current !== actionRole) {
+      voiceContinuation?.revoke(actionSpaceId, `room:${props.roomId}:${props.conversationId}`)
+    }
+    previousRole.current = actionRole
+  }, [actionRole, actionSpaceId, props.roomId, props.conversationId, props.readOnly, suppliedPermission, voiceContinuation])
   return <ConversationScope key={`${props.spaceId ?? ''}:${props.roomId}:${destination.epoch}:${userId}:${actionRole}:${props.readOnly}:${props.detail?.viewer_can_write}`} spaceId={props.spaceId} actionUserId={userId} actionRole={actionRole}>
-    <ConversationSurfaceContent {...props} permissionEpoch={permissionEpoch} />
+    <VoiceDestinationContext.Provider value={voiceDestination}>
+      <ConversationSurfaceContent {...props} permissionEpoch={permissionEpoch} draftPromotedTo={promotedDraft} />
+    </VoiceDestinationContext.Provider>
   </ConversationScope>
 }
 
 function ConversationSurfaceContent({
   roomId,
   conversationId,
+  draftId,
+  draftPromotedTo,
   permissionEpoch,
   detail: suppliedDetail,
   variant,
@@ -290,6 +335,7 @@ function ConversationSurfaceContent({
   implicitInputResource = null,
   composerAttachments,
   recipientAgentId,
+  recipientChoice,
   onClearRecipient,
   participantAgentIds,
   executionReady = true,
@@ -299,13 +345,17 @@ function ConversationSurfaceContent({
   readOnly = false,
   onMessagesDisplayed,
   onReadError,
-}: ConversationSurfaceProps & { permissionEpoch: number }) {
+}: ConversationSurfaceProps & { permissionEpoch: number; draftPromotedTo: MutableRefObject<string | null> }) {
   const scope = useConversationScope()
   const { userId, activeSpaceId } = useSpace()
   const quotaSpaceId = scope.spaceId ?? activeSpaceId
   const { t } = useAppTranslation()
   const [detail, setDetail] = useState<RoomDetail | null>(suppliedDetail ?? null)
   const [messages, setMessages] = useState<RoomMessage[]>([])
+  const messagesRef = useRef(messages)
+  messagesRef.current = messages
+  const [workspaceLiveRevision, setWorkspaceLiveRevision] = useState(0)
+  const noticesToRecheck = useRef(0)
   // Messages waiting for the conversation's turn, posted by the server at the
   // next turn boundary; the poll replaces this with what still waits.
   const [queued, setQueued] = useState<QueuedRoomMessage[]>([])
@@ -320,12 +370,12 @@ function ConversationSurfaceContent({
   const [messagesLoading, setMessagesLoading] = useState(true)
   const [messagesOwner, setMessagesOwner] = useState<string | null>(null)
   const messagesReady = !messagesLoading && messagesOwner === conversationId
-  useAttentionViewing(scope.spaceId, conversationId, {
+  useAttentionViewing(quotaSpaceId ?? undefined, conversationId, {
     messages: messages.map(message => ({ id: message.id, content: message.content, awaitingAnswer: message.metadata_json?.awaiting_answer })),
     ready: messagesReady,
   })
   useEffect(() => {
-    if (messagesReady && messages.length) onMessagesDisplayed?.(messages.map(message => message.id))
+    if (messagesReady) onMessagesDisplayed?.(messages.map(message => message.id))
   }, [messagesReady, messages, onMessagesDisplayed])
   const readErrorRef = useRef(onReadError)
   readErrorRef.current = onReadError
@@ -397,12 +447,24 @@ function ConversationSurfaceContent({
   const settingsDraft = useConversationSettings(`${scope.spaceId}:${scope.actionUserId}:${roomId}:${conversationId}:${scope.actionRole}:${detail?.viewer_can_write}:${readOnly}`, previousConversationId.current === null && Boolean(conversationId))
   const [sessionConfig, setSessionConfig] = useState<Record<string, SessionConfigSelection[]>>({})
   const sendingRef = useRef(false)
+  // The source Space and conversation's Agent Work row shows a send or decision until it is answered.
+  const reportActivity = useLocalActivityReporter()
   const [continuation, setContinuation] = useState<PendingProposalContinuation | null>(null)
   /** The conversation's discussions, by id; read when a message names one. */
   const [discussions, setDiscussions] = useState<Record<string, RoomDiscussion>>({})
   const discussionsRef = useRef<Record<string, RoomDiscussion>>({})
   const [discussionDialogOpen, setDiscussionDialogOpen] = useState(false)
-  const [discussionSendMode, setDiscussionSendMode] = useState<'join' | 'separate'>('join')
+  /**
+   * Where a message goes while a discussion is active. A recipient chosen
+   * before the message was written (`recipientAgentId`) is an ordinary,
+   * direct message to that Agent, so it starts on "Ordinary message": an
+   * active discussion never silently takes the message instead. The person can
+   * still choose the discussion, and the recipient line says what happens.
+   */
+  const recipientPresetRef = useRef(recipientAgentId)
+  recipientPresetRef.current = recipientAgentId
+  const [discussionSendMode, setDiscussionSendMode] = useState<'join' | 'separate'>(recipientAgentId ? 'separate' : 'join')
+  useEffect(() => { if (recipientAgentId) setDiscussionSendMode('separate') }, [recipientAgentId, recipientChoice])
   /**
    * Each discussion's cost lines and quota hold, read when
    * its record changes — once per wave, not on every poll.
@@ -422,9 +484,20 @@ function ConversationSurfaceContent({
   const [picking, setPicking] = useState(false)
   const pickingRef = useRef(false)
   const referencesAttachedRef = useRef(false)
-  const draftPromotedTo = useRef<string | null>(null)
-  const appendVoiceText = useRef<((text: string) => void) | null>(null)
-  const draftDestination = `room:${roomId}:${conversationId ?? 'new'}`
+  const appendVoiceText = useRef<((text: string) => boolean) | null>(null)
+  // Whether this draft's text holds anything not typed into the editor: a paste (however short), a drop, a voice
+  // transcript, text restored from a stored draft (which keeps no record of how it was entered), or an undo or redo
+  // (which can bring back any of these, or a message already sent). Cleared once the draft is empty again. Only a draft
+  // without any of these is described as typed when sent.
+  const draftNotTypedRef = useRef(false)
+  const markNotTyped = useCallback(() => { draftNotTypedRef.current = true }, [])
+  const voiceIntoDraft = useCallback((text: string) => {
+    markNotTyped()
+    return appendVoiceText.current?.(text) ?? false
+  }, [markNotTyped])
+  // A new conversation's draft is stored as its own: one draft never restores another's text.
+  const newDraftDestination = `room:${roomId}:new${draftId ? `:${draftId}` : ''}`
+  const draftDestination = conversationId ? `room:${roomId}:${conversationId}` : newDraftDestination
   const {
     value: composer,
     pastedText,
@@ -434,6 +507,7 @@ function ConversationSurfaceContent({
     setParts: setInputParts,
     draftRef,
     beginSubmission,
+    persistDraft,
   } = useConversationDraft({
     destination: draftDestination,
     flushOnUnmount: true,
@@ -443,14 +517,32 @@ function ConversationSurfaceContent({
     routeChoiceOf: composerRouteChoice,
     sessionId: conversationId,
     fileSources: inputFileSources ?? [],
-    onTextRestored: (text, routeChoice) => setRestoredDraft(current => ({ token: (current?.token ?? 0) + 1, text, routeChoice })),
+    onTextRestored: (text, routeChoice) => {
+      markNotTyped()
+      setRestoredDraft(current => ({ token: (current?.token ?? 0) + 1, text, routeChoice }))
+    },
   })
+  // Cleared only when a draft that held text is emptied (sent or deleted), never by a render that saw it empty before
+  // a restore or an insertion filled it.
+  const draftWasEmptyRef = useRef(true)
+  useEffect(() => {
+    const empty = !composer.text.trim() && !pastedText.trim()
+    if (empty && !draftWasEmptyRef.current) draftNotTypedRef.current = false
+    draftWasEmptyRef.current = empty
+  }, [composer.text, pastedText])
+
+  const voiceContinuation = useVoiceContinuation()
+  useLayoutEffect(() => {
+    if (readOnly || !conversationId) return
+    return voiceContinuation?.registerDraftEditor(draftDestination, voiceIntoDraft)
+  }, [conversationId, draftDestination, readOnly, voiceContinuation, voiceIntoDraft])
 
   useEffect(() => {
     const previous = previousConversationId.current
-    // Keep a draft typed before explicit execution setup when the new
-    // Conversation is opened. All other navigation starts with a clean
-    // composer, so text cannot accidentally follow an existing thread.
+    // Keep a draft typed before explicit execution setup when this draft's
+    // own setup opens its Conversation (the only change of conversation that
+    // keeps this lifetime, see `promotedDraft`). Any other navigation starts
+    // with a clean composer, so text cannot follow an existing thread.
     if (previous !== undefined && !(previous === null && conversationId !== null)) {
       setComposer(emptyRoomMessageComposerValue())
       setInputParts([])
@@ -459,7 +551,7 @@ function ConversationSurfaceContent({
     }
     if (previous !== conversationId && draftPromotedTo.current !== conversationId) draftPromotedTo.current = null
     previousConversationId.current = conversationId
-    setDiscussionSendMode('join')
+    setDiscussionSendMode(recipientPresetRef.current ? 'separate' : 'join')
   }, [conversationId, setComposer, setInputParts])
 
   useEffect(() => { runsRef.current = runs }, [runs])
@@ -584,7 +676,7 @@ function ConversationSurfaceContent({
   const refreshDiscussionDetails = useCallback(async (items: readonly RoomDiscussion[], readScope = scope) => {
     if (!conversationId) return
     await Promise.all(items.map(async item => {
-      if (detailVersions.current.get(item.id) === item.updated_at) return
+      if ((detailVersions.current.get(item.id) ?? '') >= item.updated_at) return
       const version = item.updated_at
       detailVersions.current.set(item.id, version)
       // Only the read for the latest version lands: an older one resolving
@@ -609,6 +701,25 @@ function ConversationSurfaceContent({
     }))
   }, [conversationId, refreshRuns, roomId, scope])
 
+  const readDiscussionById = useCallback(async (discussionId: string, readScope = scope) => {
+    if (!conversationId) return
+    const current = () => !readScope.signal?.aborted && !conversationRefusedRef.current
+    const detail = await roomsApi.discussion(roomId, conversationId, discussionId, readScope)
+    if (!current()) return
+    const next = detail.discussion
+    const version = next.updated_at
+    const heldVersion = detailVersions.current.get(discussionId)
+    setDiscussions(previous => previous[discussionId]?.updated_at > version
+      ? previous : { ...previous, [discussionId]: next })
+    if (!heldVersion || heldVersion <= version) {
+      detailVersions.current.set(discussionId, version)
+      setDiscussionDetails(previous => previous[discussionId]?.discussion.updated_at > version
+        ? previous : { ...previous, [discussionId]: detail })
+      await refreshRuns(detail.waves.flatMap(wave => wave.run_ids),
+        () => current() && detailVersions.current.get(discussionId) === version, readScope)
+    }
+  }, [conversationId, refreshRuns, roomId, scope])
+
   /**
    * Re-read the discussions these messages name, the way Runs are refreshed:
    * only while one is unknown or not yet concluded, so a transcript whose
@@ -630,7 +741,8 @@ function ConversationSurfaceContent({
       if (!held || held.status === 'active') return false
       return (newest.get(id) ?? '') <= held.updated_at
     }
-    if (referenced.every(settled)) return
+    const pending = referenced.filter(id => !settled(id))
+    if (!pending.length) return
     await roomsApi.discussions(roomId, conversationId, readScope)
       .then(async list => {
         if (readScope.signal?.aborted || conversationRefusedRef.current) return
@@ -644,11 +756,15 @@ function ConversationSurfaceContent({
           }
           return next
         })
-        // Only the discussions this transcript shows get their cost lines read.
-        await refreshDiscussionDetails(list.items.filter(item => item.session_id === conversationId && referenced.includes(item.id)), readScope)
+        const visible = list.items.filter(item => item.session_id === conversationId && referenced.includes(item.id))
+        const listed = new Set(visible.map(item => item.id))
+        await Promise.allSettled([
+          refreshDiscussionDetails(visible, readScope),
+          ...pending.filter(id => !listed.has(id)).map(id => readDiscussionById(id, readScope)),
+        ])
       })
       .catch(() => { /* Messages remain visible even when discussion header facts cannot be read. */ })
-  }, [conversationId, refreshDiscussionDetails, roomId, scope])
+  }, [conversationId, readDiscussionById, refreshDiscussionDetails, roomId, scope])
 
   const loadMessages = useCallback(async (pollSignal?: AbortSignal) => {
     // Nothing has been said, so there is nothing to read. Returning rather
@@ -656,6 +772,7 @@ function ConversationSurfaceContent({
     // unaware that a conversation can be absent.
     if (!conversationId || conversationRefusedRef.current) return
     const sequence = ++requestSequence.current
+    const noticeRevision = noticesToRecheck.current
     const ticket = conversationPageTicket()
     const signal = mergeAbortSignals(scope.signal, pollSignal)
     const readScope = pollSignal ? { ...scope, signal } : scope
@@ -705,8 +822,38 @@ function ConversationSurfaceContent({
       ...Object.keys(runsRef.current),
     ])
     const runRead = refreshRuns(runIds, () => sequence === requestSequence.current, readScope)
-    if (pollSignal) await Promise.all([discussionRead, runRead])
-    else await runRead
+    // A latest-page read cannot speak for older notices we still have on screen.
+    // Check just those notices by ID, through the same authorized transcript.
+    const noticeRead = noticeRevision ? (async () => {
+      const held = messagesRef.current
+      const overlap = held.findIndex(message => latestIds.has(message.id))
+      const olderNotices = !replacePage && overlap > 0 ? held.slice(0, overlap).filter(message => {
+        const metadata = message.metadata_json
+        if (!isWorkspaceIntegrationNotice(message) || !metadata || !('execution_details' in metadata)) return false
+        const outcome = (metadata.execution_details as { outcome?: unknown } | undefined)?.outcome
+        return typeof outcome === 'string' && ['failed', 'verification_failed', 'conflict', 'repair_started'].includes(outcome)
+      }) : []
+      const checkedWindow = pageReplacementRef.current
+      const results = await Promise.allSettled(olderNotices.map(async ({ id }) => {
+        const result = await roomsApi.messages(roomId, conversationId, { messageId: id, limit: 1 }, readScope)
+        return result.items.length ? null : id
+      }))
+      if (signal?.aborted || sequence !== requestSequence.current || checkedWindow !== pageReplacementRef.current) return
+      const refused = results.find((result): result is PromiseRejectedResult =>
+        result.status === 'rejected' && isConversationAccessRefusal(result.reason))
+      if (refused) {
+        refuseConversation(refused.reason)
+        return
+      }
+      if (noticesToRecheck.current === noticeRevision && results.every(result => result.status === 'fulfilled')) noticesToRecheck.current = 0
+      const removed = new Set(results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []))
+      if (!removed.size) return
+      // Reject an older pagination response that could reinsert a removed notice.
+      pageReplacementRef.current = { ...checkedWindow }
+      setMessages(current => current.filter(message => !removed.has(message.id)))
+    })() : undefined
+    if (pollSignal) await Promise.all([discussionRead, runRead, noticeRead])
+    else await Promise.all([runRead, noticeRead])
     if (signal?.aborted || sequence !== requestSequence.current) return
     // Turns held from a broken stream or an unsettled read are read again now.
     if (staleTurns.current.size) {
@@ -896,6 +1043,12 @@ function ConversationSurfaceContent({
   }, [loadMessages, refreshIntervalMs, scope, t])
   // A refused conversation is not polled: asking again changes nothing.
   usePeriodicRefresh(refreshVisibleConversation, refreshIntervalMs, Boolean(conversationId) && !conversationRefused)
+  useProjectLiveRefresh(detail?.room.project_id ?? '', async () => {
+    setWorkspaceLiveRevision(revision => revision + 1)
+    noticesToRecheck.current = requestSequence.current + 1
+    if (sendingRef.current) return
+    await loadMessages(AbortSignal.timeout(20_000))
+  }, Boolean(conversationId) && !conversationRefused, undefined, 0, quotaSpaceId ?? undefined)
 
   useEffect(() => {
     const controllers = streamControllers.current
@@ -1053,15 +1206,47 @@ function ConversationSurfaceContent({
   const composerRoute = useMemo(() => roomMessageRoute(composer, managerAgentId), [composer, managerAgentId])
   const activeDiscussion = Object.values(discussions).find(item =>
     item.session_id === conversationId && item.status === 'active') ?? null
-  const usePreferredRecipient = composerRoute.routing_mode === 'direct' && !composerRoute.recipient_segments.length
-    && !(activeDiscussion && discussionSendMode === 'join')
-  const preferredRecipientUnavailable = usePreferredRecipient && !!recipientAgentId && !preferredRecipient
-
-  const addressedAgentIds = useMemo(
-    () => roomMessageRecipientIds(composerRoute,
-      usePreferredRecipient ? preferredRecipient?.id ?? managerAgentId : managerAgentId),
-    [composerRoute, managerAgentId, preferredRecipient?.id, usePreferredRecipient],
-  )
+  const joinDiscussionId = activeDiscussion && discussionSendMode === 'join' ? activeDiscussion.id : null
+  const recipientPreset = useMemo(() => recipientAgentId
+    ? { agentId: recipientAgentId, participant: preferredRecipient?.id === recipientAgentId }
+    : null, [recipientAgentId, preferredRecipient?.id])
+  // Where this draft goes, as the send will decide it; the recipient line says the same.
+  const sendDecision = useMemo(() => roomSendDecision({
+    route: composerRoute, text: composer.text, managerAgentId, preset: recipientPreset, joinDiscussionId,
+  }), [composerRoute, composer.text, managerAgentId, recipientPreset, joinDiscussionId])
+  const preferredRecipientUnavailable = sendDecision.held
+  const addressedAgentIds = sendDecision.addressedAgentIds
+  const agentName = (agentId: string | undefined) => roomAgents.find(agent => agent.id === agentId)?.name
+  const recipientName = agentName(recipientAgentId) ?? t('conversation_ui.surface.addressed_agent_fallback')
+  const recipientLine = (() => {
+    const names = namesOf(sendDecision.addressedAgentIds)
+    const manager = agentName(managerAgentId ?? undefined) ?? t('conversation_ui.surface.addressed_manager_fallback')
+    // A joined discussion is said beside who actually receives the message:
+    // the server dispatches it as addressed and then makes it part of the discussion.
+    if (sendDecision.discussionId) {
+      switch (sendDecision.preset) {
+        case null: case 'held': return null
+        case 'coordination': return t('conversation_ui.surface.addressed_agent_discussion_coordination', { name: recipientName, manager })
+        case 'addressed': return t('conversation_ui.surface.addressed_agent_discussion_named', { names })
+        case 'bypassed': return sendDecision.named
+          ? t('conversation_ui.surface.addressed_agent_discussion_overridden', { name: recipientName, names })
+          : t('conversation_ui.surface.addressed_agent_discussion', { name: recipientName, names })
+      }
+    }
+    switch (sendDecision.preset) {
+      case null: return null
+      case 'held': return t('conversation_ui.surface.addressed_agent_unavailable')
+      case 'coordination': return t('conversation_ui.surface.addressed_agent_coordination', { name: recipientName, manager })
+      case 'addressed': return sendDecision.addressedAgentIds.length === 1
+        ? t('conversation_ui.surface.addressed_agent', { name: recipientName })
+        : t('conversation_ui.surface.addressed_agent_named', { names })
+      case 'bypassed': return t('conversation_ui.surface.addressed_agent_overridden', { name: recipientName, names })
+    }
+  })()
+  function namesOf(agentIds: string[]): string {
+    return agentIds.map(id => agentName(id) ?? t('conversation_ui.surface.addressed_agent_fallback'))
+      .join(t('conversation_ui.surface.addressed_agents_separator'))
+  }
   const inputCapabilityMessage = useMemo(() => {
     if (!inputParts.some(part => part.kind === 'image')) return null
     const incompatible = addressedAgentIds.flatMap(agentId => {
@@ -1129,42 +1314,45 @@ function ConversationSurfaceContent({
     })
   }, [backendCatalogs, sessionConfig])
 
+  const recoverVoiceTranscript = useCallback((transcript?: string) => {
+    if (!transcript) return
+    setPastedText(withPastedText(draftRef.current.pastedText, transcript))
+    persistDraft()
+  }, [draftRef, persistDraft, setPastedText])
+
   const sendMessage = useCallback(async (confirmDisclosure?: string[], liveTarget: RoomLiveTarget | null = 'auto', chosen?: RoomLiveInputCandidate, transcript = '') => {
-    const appendedText = withPastedText(transcript, pastedText)
+    const appendedText = withPastedText(pastedText, transcript)
     const text = withPastedText(composer.text, appendedText)
     if (!conversationId || sendingRef.current || savingSettings > 0 || !executionReady) return
     // A Run the person chose is only ever the target of this exact text-only draft. If the draft now
     // carries what a running turn cannot take, the choice is refused, never turned into an ordinary send.
     const explicitTarget = typeof liveTarget === 'object' && liveTarget !== null
     if (explicitTarget && (inputParts.length > 0 || implicitInputResource || references?.length || focusRefs?.length
-      || (activeDiscussion && discussionSendMode === 'join'))) {
+      || joinDiscussionId)) {
       setLiveChoice({ candidates: [], unavailable: true, transcript })
       return
     }
-    if (!settingsDraft.beforeSend()) return
-    const route = composerRoute
-    const routingMode = route.routing_mode
-    if (preferredRecipientUnavailable) return
-    const rawSegments = usePreferredRecipient && preferredRecipient
-      ? [{ recipient_agent_ids: [preferredRecipient.id], content: composer.text }]
-      : route.recipient_segments
-    const segments = rawSegments
-      .map((segment, index, all) => ({ recipient_agent_ids: uniqueIds(segment.recipient_agent_ids),
-        content: withPastedText(segment.content, index === all.length - 1 ? appendedText : '') }))
-      .filter(segment => segment.recipient_agent_ids.length > 0 && (segment.content || inputParts.length > 0 || implicitInputResource))
-    const recipientAgentIds = uniqueIds(
-      routingMode === 'agent_coordination' || segments.length === 0
-        ? managerAgentId ? [managerAgentId] : []
-        : segments.flatMap(segment => segment.recipient_agent_ids),
-    )
+    if (!settingsDraft.beforeSend()) { recoverVoiceTranscript(transcript); return }
+    // The decision the recipient line shows, with this send's appended text.
+    const decision = roomSendDecision({
+      route: composerRoute, text: composer.text, appendedText, hasInput: inputParts.length > 0 || !!implicitInputResource,
+      managerAgentId, preset: recipientPreset, joinDiscussionId,
+    })
+    if (decision.held) return
+    const routingMode = decision.routing_mode
+    const segments = decision.segments
+    const recipientAgentIds = decision.recipientAgentIds
     const submittedDraft = draftRef.current
     const submissionEpoch = sessionEpoch()
     let submission: ReturnType<typeof beginSubmission> | undefined
     let accepted = false
     sendingRef.current = true
     setSendPhase('posting')
+    const activity = reportActivity({ kind: 'sending', spaceId: quotaSpaceId, sessionId: conversationId })
     void scrolling.scrollToBottom()
     try {
+      const pending = beginSubmission(submittedDraft, inputParts)
+      submission = pending
       let effectiveInputParts = inputParts.filter(part => !implicitInputResource || !sameCurrentFilePart(part, implicitInputResource))
       if (implicitInputResource) {
         const resource = await implicitInputResource.flushForSend()
@@ -1186,7 +1374,12 @@ function ConversationSurfaceContent({
       }
       const request = {
         content: text,
-        ...(activeDiscussion && discussionSendMode === 'join' ? { discussion_id: activeDiscussion.id } : {}),
+        // How the text was entered, as this composer knows it: typed into the editor alone, or anything else — pasted
+        // text, a text file or a voice transcript appended, a paste, drop or dictation into the editor, a restored
+        // draft, an undo or redo (`draftNotTypedRef`). The server records it with the message as a description only:
+        // it admits or refuses nothing.
+        ...(text ? { text_origin: appendedText.trim() || draftNotTypedRef.current ? 'appended' as const : 'typed' as const } : {}),
+        ...(decision.discussionId ? { discussion_id: decision.discussionId } : {}),
         ...(effectiveInputParts.length > 0 ? { input_parts: effectiveInputParts } : {}),
         routing_mode: routingMode,
         // Mentions route in both places a conversation is read. Do not omit
@@ -1197,8 +1390,8 @@ function ConversationSurfaceContent({
           : variant === 'full' ? { recipient_segments: null } : {}),
         // A mention inside a sentence hands the message to the manager and
         // names who should do the work.
-        ...(routingMode === 'agent_coordination' && route.coordination_target_agent_ids.length > 0
-          ? { coordination_target_agent_ids: route.coordination_target_agent_ids }
+        ...(routingMode === 'agent_coordination' && decision.coordination_target_agent_ids.length > 0
+          ? { coordination_target_agent_ids: decision.coordination_target_agent_ids }
           : {}),
         backends: configuredBackendsFor(recipientAgentIds),
         ...(focusRefs ? { focus_refs: focusRefs } : {}),
@@ -1210,18 +1403,20 @@ function ConversationSurfaceContent({
       // Text the route's one active Run can take goes into it; the server decides and refuses to guess.
       // Anything a running turn cannot carry keeps its ordinary meaning.
       const live = liveTarget && effectiveInputParts.length === 0 && !references?.length && !focusRefs?.length
-        && !(activeDiscussion && discussionSendMode === 'join') ? liveTarget : null
+        && !decision.discussionId ? liveTarget : null
       const body = { ...request, ...(live ? { live_target: live } : {}) }
       const fingerprint = JSON.stringify([scope.spaceId, roomId, conversationId, body])
       const idempotencyKey = sendKeyRef.current?.fingerprint === fingerprint ? sendKeyRef.current.key : crypto.randomUUID()
       sendKeyRef.current = { fingerprint, key: idempotencyKey }
-      const promotedDestination = `room:${roomId}:new`
+      const promotedDestination = newDraftDestination
       const promotedDraft = draftPromotedTo.current === conversationId ? readConversationDraft(promotedDestination) : null
-      const pending = beginSubmission(submittedDraft, inputParts)
-      submission = pending
-      const onAccepted = () => {
+      const onAccepted = (receipt: { runIds: string[] }) => {
         if (accepted) return
         accepted = true
+        // The receipt is the authority for what was sent and started. The row hint and the
+        // turn watch rest on it now, so a failed reread below leaves neither looking idle.
+        activity.confirm({ runIds: receipt.runIds })
+        if (receipt.runIds.length && !scope.signal?.aborted) watchRuns(receipt.runIds)
         if (!scope.signal?.aborted) setSendPhase('reading')
         sendKeyRef.current = null
         if (pending.accept()) {
@@ -1237,7 +1432,7 @@ function ConversationSurfaceContent({
         if (draftPromotedTo.current === conversationId) draftPromotedTo.current = null
       }
       const dispatched = await roomsApi.sendMessage(roomId, conversationId, body, { ...scope, idempotencyKey, onAccepted })
-      onAccepted()
+      onAccepted({ runIds: 'live' in dispatched ? [dispatched.live.run_id] : 'run_ids' in dispatched ? dispatched.run_ids : [] })
       if (scope.signal?.aborted) return
       setLiveChoice(null)
       // An in-flight read can still describe the list before this receipt.
@@ -1269,6 +1464,10 @@ function ConversationSurfaceContent({
     } catch (error) {
       if (scope.signal?.aborted) return
       if (accepted) {
+        // Sent, then the reread failed: that is a reading problem, not a failed send. The draft
+        // is already cleared and its key spent, so nothing invites sending it again; the
+        // conversation is reread on its own and the confirmed hint stays.
+        toast.warning(t('conversation_ui.surface.sent_reread_failed'))
         void loadMessages().catch(() => undefined)
         onSentRef.current?.()
         return
@@ -1288,7 +1487,7 @@ function ConversationSurfaceContent({
         const candidates = Array.isArray(error.payload?.candidates) ? error.payload.candidates as RoomLiveInputCandidate[] : []
         const unavailable = error.code === ROOM_LIVE_INPUT_TARGET_UNAVAILABLE
         setLiveChoice(candidates.length > 0 || unavailable ? { candidates, unavailable, transcript } : null)
-        if (candidates.length === 0 && !unavailable) toast.error(errMsg(error))
+        if (candidates.length === 0 && !unavailable) { recoverVoiceTranscript(transcript); toast.error(errMsg(error)) }
         return
       }
       // A pick the server will never accept — a thread with no summary yet,
@@ -1302,16 +1501,19 @@ function ConversationSurfaceContent({
         && (error.code === 'reference_summary_unavailable' || error.code === 'reference_source_unavailable')
         && (references?.length ?? 0) > 0) {
         onReferencesRejected?.()
+        recoverVoiceTranscript(transcript)
         toast.error(t('conversation_ui.surface.picks_dropped', { error: errMsg(error) }))
         return
       }
+      recoverVoiceTranscript(transcript)
       toast.error(errMsg(error))
     } finally {
+      activity.end()
       submission?.finish()
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, preferredRecipient, preferredRecipientUnavailable, usePreferredRecipient, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings])
+  }, [reportActivity, quotaSpaceId, activeDiscussion, beginSubmission, composer, composerRoute, configuredBackendsFor, conversationId, newDraftDestination, draftPromotedTo, discussionSendMode, executionReady, focusRefs, implicitInputResource, inputParts, pastedText, draftRef, loadMessages, managerAgentId, recipientPreset, joinDiscussionId, onReferencesRejected, references, detail?.agent_members, roomId, variant, watchRuns, scope, savingSettings, recoverVoiceTranscript, scrolling, settingsDraft, t])
 
   // A changed draft is a different send: a pending choice no longer applies to it. Everything that
   // decides whether and where the text could go counts — its words, route, attachments, references,
@@ -1337,13 +1539,23 @@ function ConversationSurfaceContent({
     if (sendingRef.current || savingSettings > 0 || !executionReady || !settingsDraft.beforeSend()) return
     sendingRef.current = true
     setSendPhase('posting')
+    const activity = reportActivity({ kind: 'sending', spaceId: quotaSpaceId, sessionId: conversationId })
     const attempt = entry.resendAttempt ?? {
       key: crypto.randomUUID(),
       body: { ...entry.request, backends: configuredBackendsFor(entry.recipient_agent_ids) },
     }
     setLiveDeliveries(current => current.map(item => item.message_id === messageId ? { ...item, resendAttempt: attempt } : item))
+    let accepted = false
+    // As for a first send: the acceptance receipt confirms the hint and starts the watch.
+    const onAccepted = ({ runIds }: { runIds: string[] }) => {
+      if (accepted) return
+      accepted = true
+      activity.confirm({ runIds })
+      if (runIds.length && !scope.signal?.aborted) watchRuns(runIds)
+    }
     try {
-      const dispatched = await roomsApi.sendMessage(roomId, conversationId, attempt.body, { ...scope, idempotencyKey: attempt.key })
+      const dispatched = await roomsApi.sendMessage(roomId, conversationId, attempt.body, { ...scope, idempotencyKey: attempt.key, onAccepted })
+      onAccepted({ runIds: 'live' in dispatched ? [dispatched.live.run_id] : 'run_ids' in dispatched ? dispatched.run_ids : [] })
       if (scope.signal?.aborted) return
       if (!('live' in dispatched)) {
         requestSequence.current += 1
@@ -1362,15 +1574,24 @@ function ConversationSurfaceContent({
       void scrolling.scrollToBottom()
       dismissLiveDelivery(messageId)
     } catch (error) {
+      if (accepted) {
+        // Sent; only the reread failed. The delivery is no longer offered for resending.
+        if (scope.signal?.aborted) return
+        dismissLiveDelivery(messageId)
+        toast.warning(t('conversation_ui.surface.sent_reread_failed'))
+        void loadMessages().catch(() => undefined)
+        return
+      }
       if (roomSendWasRefused(error)) {
         setLiveDeliveries(current => current.map(item => item.message_id === messageId ? { ...item, resendAttempt: undefined } : item))
       }
       toast.error(errMsg(error))
     } finally {
+      activity.end()
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [configuredBackendsFor, conversationId, dismissLiveDelivery, executionReady, liveDeliveries, loadMessages, roomId, savingSettings, scope, scrolling, settingsDraft, watchRuns])
+  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, dismissLiveDelivery, executionReady, liveDeliveries, loadMessages, roomId, savingSettings, scope, scrolling, settingsDraft, watchRuns, t])
 
   // A decision made here continues the conversation here.
   const continueAfterDecision = useCallback(async (preview: ChatActionPreview, action: ActionDecision) => {
@@ -1380,6 +1601,7 @@ function ConversationSurfaceContent({
     setSendPhase('posting')
     void scrolling.scrollToBottom()
     setContinuation({ proposalId: preview.proposal_id, action, phase: 'submitting', runIds: [] })
+    const activity = reportActivity({ kind: 'approving', spaceId: quotaSpaceId, sessionId: conversationId })
     try {
       if (action === 'accept') await onBeforeContinue?.(action)
       if (scope.signal?.aborted) return
@@ -1388,6 +1610,8 @@ function ConversationSurfaceContent({
         proposal_id: preview.proposal_id,
         backends: configuredBackendsFor(managerAgentId ? [managerAgentId] : []),
       }, scope)
+      // A Proposal decision has no Run reason to converge on; the continuation's Runs are the result.
+      activity.confirm({ runIds: receipt.run_ids })
       if (scope.signal?.aborted) return
       setContinuation(current => current && current.proposalId === preview.proposal_id
         ? { ...current, phase: 'running', runIds: receipt.run_ids }
@@ -1399,10 +1623,11 @@ function ConversationSurfaceContent({
         : current)
       throw error
     } finally {
+      activity.end()
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [configuredBackendsFor, conversationId, managerAgentId, onBeforeContinue, roomId, watchRuns, scope])
+  }, [reportActivity, quotaSpaceId, configuredBackendsFor, conversationId, managerAgentId, onBeforeContinue, roomId, watchRuns, scope])
 
   const keepDiscussion = useCallback((discussion: RoomDiscussion) => {
     setDiscussions(current => ({ ...current, [discussion.id]: discussion }))
@@ -1433,19 +1658,38 @@ function ConversationSurfaceContent({
     await loadMessages()
   }, [adoptQuota, conversationId, loadMessages, roomId, scope])
 
+  const refreshDiscussionAfterCommand = useCallback(async (discussionId: string, spaceId: string) => {
+    if (!conversationId || scope.signal?.aborted) return
+    const current = () => !scope.signal?.aborted && !conversationRefusedRef.current
+    let refreshFailed = false
+    try {
+      const readScope = { ...scope, spaceId }
+      await readDiscussionById(discussionId, readScope)
+    } catch {
+      refreshFailed = true
+    }
+    if (!current()) return
+    try {
+      await loadMessages()
+    } catch {
+      refreshFailed = true
+    }
+    if (refreshFailed && current()) toast.warning(t('conversation_ui.discussion.command_refresh_failed'))
+  }, [conversationId, loadMessages, readDiscussionById, scope, t])
+
   const stopDiscussion = useCallback(async (discussionId: string) => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
-    keepDiscussion(await roomsApi.stopDiscussion(roomId, conversationId, discussionId, scope))
-    await loadMessages()
-  }, [conversationId, keepDiscussion, loadMessages, roomId, scope])
+    const receipt = await roomsApi.stopDiscussion(roomId, conversationId, discussionId, scope)
+    await refreshDiscussionAfterCommand(receipt.discussion_id, receipt.space_id)
+  }, [conversationId, refreshDiscussionAfterCommand, roomId, scope, t])
 
   // Extending re-posts the held mentions as the next wave; their Runs arrive
   // on the messages the next read brings back.
   const extendDiscussion = useCallback(async (discussionId: string, rounds: number) => {
     if (!conversationId) throw new Error(t('conversation_ui.surface.unavailable'))
-    keepDiscussion(await roomsApi.extendDiscussion(roomId, conversationId, discussionId, { rounds }, scope))
-    await loadMessages()
-  }, [conversationId, keepDiscussion, loadMessages, roomId, scope])
+    const receipt = await roomsApi.extendDiscussion(roomId, conversationId, discussionId, { rounds }, scope)
+    await refreshDiscussionAfterCommand(receipt.discussion_id, receipt.space_id)
+  }, [conversationId, refreshDiscussionAfterCommand, roomId, scope, t])
 
   // Opening a discussion posts its topic as the person's message, so it lands
   // the way a send does.
@@ -1454,13 +1698,17 @@ function ConversationSurfaceContent({
     if (sendingRef.current) throw new Error(t('conversation_ui.surface.wait_send'))
     sendingRef.current = true
     setSendPhase('posting')
+    const activity = reportActivity({ kind: 'sending', spaceId: quotaSpaceId, sessionId: conversationId })
     void scrolling.scrollToBottom()
     try {
       const opened = await roomsApi.openDiscussion(roomId, conversationId, request, scope)
+      activity.confirm({ runIds: opened.run_ids })
       if (scope.signal?.aborted) return
       requestSequence.current += 1
       cacheProbeSupersededRef.current = true
       keepDiscussion(opened.discussion)
+      // The person opened it just now, so their next message joins it; the
+      // recipient line says so while a chosen recipient is kept.
       setDiscussionSendMode('join')
       watchRuns(opened.run_ids)
       setMessages(current => uniqueMessages([...current, opened.message]))
@@ -1468,10 +1716,11 @@ function ConversationSurfaceContent({
       onSentRef.current?.()
       setDiscussionDialogOpen(false)
     } finally {
+      activity.end()
       sendingRef.current = false
       setSendPhase('idle')
     }
-  }, [conversationId, keepDiscussion, roomId, watchRuns, scope])
+  }, [reportActivity, quotaSpaceId, conversationId, keepDiscussion, roomId, watchRuns, scope])
 
   /** The pick, in the shape the server takes. Always from *this* conversation. */
   const picksFromSelection = useCallback((): ThreadReferencePick[] => (
@@ -1538,6 +1787,8 @@ function ConversationSurfaceContent({
     message.run_id && isSettledRoomReply(message) ? [message.run_id] : []))
   const turnGroups = roomTurnGroups(messages, runs)
   const summaryByAnchor = planTurnSummaries(turnGroups, runs)
+  // Held here, keyed by batch, so a release outlives the summary that showed it.
+  const mergeHolds = useMergeHolds(useBusyChangeSets(runs))
   const activityRuns = currentRoomActivity(
     timelineMessages.filter(message => !discussionNoticeOf(message) && !messageReference(message.metadata_json)),
     turnGroups, runs, allDelegatedRunIds,
@@ -1573,6 +1824,8 @@ function ConversationSurfaceContent({
 
   const renderAgentTurn = (runId: string) => (
     <RoomAgentTurn
+      sessionId={conversationId}
+      spaceId={quotaSpaceId ?? undefined}
       key={runId}
       runId={runId}
       turn={liveTurns[runId]}
@@ -1593,6 +1846,8 @@ function ConversationSurfaceContent({
         runs={group.runs}
         exclude={group.exclude}
         onPresented={ids => reportPresented(message.id, ids)}
+        mergeHolds={mergeHolds}
+        liveRevision={workspaceLiveRevision}
         projectId={detail?.room.project_id ?? null}
         agentName={run => agentNameForRun(run.id)}
       />
@@ -1707,6 +1962,18 @@ function ConversationSurfaceContent({
 
   const settingsLocked = scope.actionRole === 'worker' || scope.actionRole === 'viewer' || sending
   const executionActive = Object.values(runs).some(run => run.status === 'running')
+  const quotaSettingsAgent = participantAgents.find(agent => backendCatalogs[agent.id] && !backendErrors[agent.id])
+  const quotaAutoContinue = conversationId && quotaSettingsAgent && !readOnly && detail?.viewer_can_write
+    && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? {
+      sessionId: conversationId,
+      enabled: backendCatalogs[quotaSettingsAgent.id]?.allow_quota_auto_continue ?? false,
+      onSave: async (enabled: boolean) => {
+        await agentsApi.saveConversationQuotaAutoContinue(quotaSettingsAgent.id, conversationId, enabled, scope)
+        if (scope.signal?.aborted || activeSettingsScope.current !== scope || previousConversationId.current !== conversationId) return
+        setLoadedBackendCatalogs(current => Object.fromEntries(Object.entries(current).map(([id, catalog]) =>
+          [id, { ...catalog, allow_quota_auto_continue: enabled }])))
+      },
+    } : undefined
   const agentConfigurations = settingsDraft.configure(participantAgents.map(agent => {
     const catalog = backendCatalogs[agent.id]
     const backend = catalog?.binding ?? catalog?.options.find(option => option.usable !== false)
@@ -1781,7 +2048,7 @@ function ConversationSurfaceContent({
         aria-label={t('conversation_ui.surface.messages')}
         aria-live="polite"
       >
-        <ConversationContent scrollClassName="overscroll-y-contain" className={compact ? 'gap-3 p-3' : 'gap-4 px-5 py-4'}>
+        <ConversationContent scrollClassName="overscroll-y-contain" className={compact ? 'gap-3 px-2 py-3' : 'gap-4 px-3 py-4'}>
         {messagesLoading && (
           <div className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" />{t('conversation_ui.surface.loading')}
@@ -1839,7 +2106,10 @@ function ConversationSurfaceContent({
           request={disclosure}
           humans={humans}
           busy={disclosure?.attachTo ? picking : sending}
-          onCancel={() => setDisclosure(null)}
+          onCancel={() => {
+            recoverVoiceTranscript(disclosure?.transcript)
+            setDisclosure(null)
+          }}
           onConfirm={confirmUserIds => {
             const attachTo = disclosure?.attachTo
             setDisclosure(null)
@@ -1853,7 +2123,7 @@ function ConversationSurfaceContent({
             <ConversationPendingWork
               conversationId={conversationId}
               presented={presentedChangeSetIds}
-              refreshToken={`${messages.length}:${settledRunCount}`}
+              refreshToken={`${messages.length}:${settledRunCount}:${workspaceLiveRevision}`}
               agentName={agentId => labelAgents.find(agent => agent.id === agentId)?.name}
             />
           )}
@@ -1895,11 +2165,13 @@ function ConversationSurfaceContent({
         )}
         {runSettings}
         {composerAttachments}
-        {recipientAgentId && (
+        {recipientLine && (
           <div className="flex flex-wrap items-center gap-2 px-2 text-xs">
-            <span role={preferredRecipient ? 'status' : 'alert'}>{preferredRecipient
-              ? t('conversation_ui.surface.addressed_agent', { name: preferredRecipient.name })
-              : t('conversation_ui.surface.addressed_agent_unavailable')}</span>
+            {/* Says where this message actually goes, from the decision the
+                send uses: a manager arranging a mention inside a sentence, the
+                Agents it names, or the chosen Agent — and, beside that, a
+                joined discussion it becomes part of. */}
+            <span role={sendDecision.held ? 'alert' : 'status'}>{recipientLine}</span>
             <Button type="button" size="sm" variant="ghost" className="max-md:min-h-[44px]" onClick={onClearRecipient}>
               {t('conversation_ui.surface.clear_addressed_agent')}
             </Button>
@@ -1918,12 +2190,17 @@ function ConversationSurfaceContent({
             disabled={sending || savingSettings > 0 || !executionReady}
             onChoose={candidate => void sendMessage(undefined, { run_id: candidate.run_id }, candidate, liveChoice.transcript)}
             onOrdinary={() => void sendMessage(undefined, null, undefined, liveChoice.transcript)}
-            onDismiss={() => setLiveChoice(null)} />
+            onDismiss={() => {
+              recoverVoiceTranscript(liveChoice.transcript)
+              setLiveChoice(null)
+            }} />
         )}
         <ConversationComposer
           pastedText={pastedText} onPastedTextChange={setPastedText}
           voiceDestination={draftDestination}
-          onTranscript={text => appendVoiceText.current?.(text)}
+          onTranscript={voiceIntoDraft}
+          onPaste={markNotTyped}
+          onDrop={markNotTyped}
           onVoiceSend={text => void sendMessage(undefined, 'auto', undefined, text)}
           renderInputReferences={false}
           editor={<RoomMessageComposer
@@ -1946,6 +2223,7 @@ function ConversationSurfaceContent({
             onInputPartsChange={setInputParts}
             recipientAgentIds={addressedAgentIds}
             managerAgentId={managerAgentId}
+            onUntypedInput={markNotTyped}
             embedded
           />}
           controls={(
@@ -1977,14 +2255,15 @@ function ConversationSurfaceContent({
               )}
               {isValidElement<ConversationExecutionPreflightProps>(executionPreflight)
                 ? cloneElement(executionPreflight, {
-                    agentConfigurations, disabled: settingsLocked, executionActive, settingsOpen: settingsDraft.open,
+                    agentConfigurations, disabled: settingsLocked, executionActive, settingsOpen: settingsDraft.open, quotaAutoContinue,
                     onSettingsOpenChange: settingsDraft.onOpenChange,
+                    draftId: executionPreflight.props.draftId ?? draftId,
                     onConversationCreated: conversation => {
                       draftPromotedTo.current = conversation.id
                       executionPreflight.props.onConversationCreated?.(conversation)
                     },
                   })
-                : <ConversationAgentSessionConfigs agents={agentConfigurations} open={settingsDraft.open} onOpenChange={settingsDraft.onOpenChange} disabled={settingsLocked} executionActive={executionActive} />}
+                : <ConversationAgentSessionConfigs agents={agentConfigurations} open={settingsDraft.open} onOpenChange={settingsDraft.onOpenChange} disabled={settingsLocked} executionActive={executionActive} quotaAutoContinue={quotaAutoContinue} />}
             </>
           )}
           note={!executionReady ? t('conversation_ui.surface.configure_first') : undefined}
@@ -2058,19 +2337,23 @@ function RoomMessageView({
   const label = system
     ? t('conversation_ui.surface.execution')
     : mine
-    ? (human?.display_name ?? human?.email ?? (message.user_id === viewerUserId ? t('conversation_ui.surface.you') : t('conversation_ui.surface.person')))
+    ? (message.author_display_name || human?.display_name || (message.user_id === viewerUserId ? t('conversation_ui.surface.you') : t('conversation_ui.surface.person')))
     : agents.find(agent => agent.id === message.sender_agent_id)?.name ?? t('conversation_ui.surface.agent')
   // Explicit delegation only: parent_run_id alone also marks serial queueing.
   const delegated = message.role === 'assistant' && runIds.some(id => delegatedRunIds.includes(id))
   const foldReply = canFoldDelegatedReply(message, runIds, runs, turn, delegated)
   const previews = metadataActionPreviews(message.metadata_json)
   const previewRunId = message.run_id ?? (runIds.length === 1 ? runIds[0] : null)
+  // The reply's producing launch, recorded when it was saved: before its turn
+  // loads, and after the saved text replaces the streamed one, its output
+  // links still open that launch's files only.
+  const replyOutputRef = messageOutputRef(message.metadata_json)
   const reply = <>
     <ConversationInputPartsView parts={message.input_parts} text={message.content} />
     {isWorkspaceIntegrationNotice(message)?<WorkspaceIntegrationNotice message={message}/>:turn
-      ? <ConversationTurn turn={settledTurn(turn, turn.state, message.content)!} runHref={`/runs/${turn.run_id}`} className="max-w-none" />
+      ? <ConversationTurn turn={settledTurn(turn, turn.state, message.content, replyOutputRef)!} runHref={`/runs/${turn.run_id}`} className="max-w-none" />
       : mine ? <ConversationUserText text={message.content} />
-      : message.content && (previewRunId && !system ? <ConversationFilePreview key={previewRunId} runId={previewRunId}><MessageResponse>{message.content}</MessageResponse></ConversationFilePreview> : <MessageResponse>{message.content}</MessageResponse>)}
+      : message.content && (previewRunId && !system ? <ConversationFilePreview key={previewRunId} runId={previewRunId}><MarkdownOutputScope outputRef={replyOutputRef ?? undefined}><MessageResponse>{message.content}</MessageResponse></MarkdownOutputScope></ConversationFilePreview> : <MessageResponse>{message.content}</MessageResponse>)}
   </>
   return (
     // Who said it has to be readable at a glance in a column of mixed-language
@@ -2078,6 +2361,7 @@ function RoomMessageView({
     <div
       className={`group ${mine ? 'flex justify-end pl-6' : 'flex w-full justify-start pr-6'} ${picked ? 'bg-accent/40' : ''}`}
       data-role={system ? 'system' : mine ? 'user' : 'agent'}
+      data-message-id={message.id}
     >
       {pickable && (
         // Shown on hover, or whenever anything is picked, so the transcript
@@ -2097,7 +2381,7 @@ function RoomMessageView({
           ? 'min-w-0 max-w-full rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-muted-foreground'
           : mine
           ? 'min-w-0 max-w-full rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-primary-foreground'
-          : 'min-w-0 max-w-full rounded-2xl rounded-bl-sm border border-border bg-muted/60 px-3 py-2'}>
+          : 'w-fit min-w-0 max-w-full rounded-2xl rounded-bl-sm border border-border bg-muted/60 px-3 py-2'}>
           <div className={`mb-1 flex min-w-0 items-center gap-2 text-[11px] font-medium ${mine ? 'text-primary-foreground/70' : 'text-muted-foreground'}`}>
             {!mine && <Bot className="size-3.5 shrink-0" />}
             <span className="truncate">{label}</span>
@@ -2160,8 +2444,10 @@ function RoomMessageView({
  * streaming text under the person: while the Agent works there is then no
  * Agent-side bubble, and after it replies the status stays under the person.
  */
-function RoomAgentTurn({ runId, turn, agentName, delegatedBy, run, withheld = false, projectId, onRetry, retryBlocked }: {
+function RoomAgentTurn({ runId, sessionId, spaceId, turn, agentName, delegatedBy, run, withheld = false, projectId, onRetry, retryBlocked }: {
   runId: string
+  sessionId: string | null
+  spaceId?: string
   /** The turn was refused to this viewer, so there is none to wait for. */
   withheld?: boolean
   turn?: RunTurn
@@ -2175,6 +2461,10 @@ function RoomAgentTurn({ runId, turn, agentName, delegatedBy, run, withheld = fa
   const { t } = useAppTranslation()
   const waitingForAgents = run?.status === 'waiting_for_dependency'
   const waiting = !run || run.status === 'queued' || waitingForAgents
+  useAttentionViewing(spaceId, sessionId, {
+    ready: !waiting && !withheld,
+    results: turn?.result_version ? [{ run_id: runId, ...turn.result_version }] : [],
+  })
   const hasWork = run?.started_at && turn?.parts.some(part => part.type !== 'reasoning' && part.type !== 'action_preview'
     && (part.type !== 'text' || Boolean(part.text.trim())))
   return (
@@ -2263,15 +2553,6 @@ type LiveDeliveryEntry = RoomLiveDelivery & {
   resendAttempt?: { key: string; body: LiveResendRequest }
 }
 
-function roomSendWasRefused(error: unknown): boolean {
-  if (!(error instanceof ApiRequestError)) return false
-  // Only refusals that establish the command wrote nothing let the next attempt start fresh.
-  return error.status === 422 && error.code === 'operation_invalid_input'
-    || error.status === 429 && error.code === 'operation_limit_exceeded'
-    || error.status === 409 && (error.code === 'operation_conflict'
-      || error.code === ROOM_LIVE_INPUT_CHOICE_REQUIRED || error.code === ROOM_LIVE_INPUT_TARGET_UNAVAILABLE
-      || error.code === 'reference_disclosure_confirmation_required')
-}
 
 /** The start of an addition's text, shown beside its delivery state. */
 function liveExcerpt(text: string): string {

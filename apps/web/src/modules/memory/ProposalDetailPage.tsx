@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useState, useRef, useSyncExternalStore } from 'react'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
+import { useLocation, useParams } from 'react-router-dom'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
 import { ArrowLeft } from 'lucide-react'
 import { toast } from 'sonner'
@@ -17,6 +19,7 @@ import { codePatchAcceptOptions } from './codePatchConfirm'
 import { acceptRefusalKey, CONVERSATION_CARD_ONLY_PROPOSAL_TYPES, decisionOpenOutsideConversation } from './acceptOutcome'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
 import { notifyReviewAttentionChanged } from '../../core/reviewAttention'
+import SavedRefreshError from '../tasks/SavedRefreshError'
 import { MemoryRevisionEditor } from './MemoryRevisionEditor'
 import { formatDateTime } from '../../i18n/format'
 import { proposalTitle } from './proposalTitle'
@@ -25,14 +28,23 @@ import { evolutionAssetPath } from '../evolution/paths'
 import { GmailApplicationExecutionChoice, gmailApplicationExecutionAcceptable, type GmailApplicationExecutionState } from '../sources/gmail/GmailApplicationExecutionChoice'
 import { ApiRequestError } from '../../api/transport'
 
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
-}
-
 export default function ProposalDetailPage() {
   const { proposalId = '' } = useParams()
+  const { activeSpaceId, userId } = useSpace()
+  const epoch = useSyncExternalStore(registerInMemoryResidue, sessionEpoch)
+  return <ProposalDetail key={JSON.stringify([epoch, userId, activeSpaceId, proposalId])} proposalId={proposalId} />
+}
+
+function ProposalDetail({ proposalId }: { proposalId: string }) {
+  const inScope = useMountedSession()
+  const readVersion = useRef(0)
   const navigate = useSpaceNavigate()
   const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  const { state } = useLocation()
+  const origin = state?.proposalList
+  const returnSearch = origin && origin.activeSpaceId === activeSpaceId && origin.userId === userId &&
+    origin.epoch === sessionEpoch() && typeof origin.search === 'string' ? origin.search : ''
+  const listPath = returnSearch ? `/proposals?${returnSearch}` : '/proposals'
   const [p, setP] = useState<Proposal | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -42,30 +54,32 @@ export default function ProposalDetailPage() {
   const executionScope = useMemo(() => ({ spaceId: activeSpaceId ?? undefined }), [activeSpaceId])
   const { t } = useAppTranslation()
 
-  useEffect(() => {
-    if (!proposalId) return
-    if (!activeSpaceId) {
-      setP(null)
+  const [readFailure, setReadFailure] = useState<'saved' | 'refresh' | null>(null)
+  const load = useCallback(async (reason: 'initial' | 'saved' | 'refresh' = 'initial') => {
+    if (!inScope()) return
+    const version = ++readVersion.current
+    const current = () => inScope() && version === readVersion.current
+    if (!activeSpaceId || !proposalId) {
       setLoading(false)
       return
     }
-    let cancelled = false
-    ;(async () => {
-      setLoading(true)
-      try {
-        const r = await proposalsApi.get(proposalId)
-        if (!cancelled) setP(r)
-      } catch (e) {
-        if (!cancelled) {
-          toast.error(errMsg(e))
-          setP(null)
-        }
-      } finally {
-        if (!cancelled) setLoading(false)
-      }
-    })()
-    return () => { cancelled = true }
-  }, [proposalId, activeSpaceId])
+    if (reason !== 'refresh') setLoading(true)
+    try {
+      const next = await proposalsApi.get(proposalId, { spaceId: activeSpaceId })
+      if (!current()) return
+      setP(next)
+      setReadFailure(null)
+    } catch (error) {
+      if (!current()) return
+      setP(null)
+      setReadFailure(reason === 'initial' ? null : reason)
+      if (reason !== 'saved') toast.error(errMsg(error))
+    } finally {
+      if (current()) setLoading(false)
+    }
+  }, [activeSpaceId, proposalId, inScope])
+
+  useEffect(() => { void load() }, [load])
 
   // Every pending proposal, as on the list: plan reviews, capability installs
   // and the rest are sent here to be decided, and a type the server cannot
@@ -81,16 +95,20 @@ export default function ProposalDetailPage() {
   const executionBlocked = Boolean(p?.chosen_on_card) && (!choosesExecution || !gmailApplicationExecutionAcceptable(execution))
 
   async function decide(action: 'accept' | 'reject') {
-    if (!p) return
+    if (!p || busy || !inScope()) return
+    const options = action === 'accept' ? codePatchAcceptOptions(p) : {}
+    if (options === null || (action === 'accept' && executionBlocked)) return
     setBusy(true)
+    let readReason: 'saved' | 'refresh' = 'saved'
     try {
       if (action === 'accept') {
-        const options = codePatchAcceptOptions(p)
-        if (options === null || executionBlocked) return
         const out: ProposalAcceptOut = await proposalsApi.accept(p.id, { ...options, ...(choosesExecution && execution?.revision ? { expectedRevision: execution.revision } : {}) })
+        if (!inScope()) return
         const refusal = acceptRefusalKey(out)
-        if (refusal) toast.error(t(refusal))
-        else if(out.result_type==='code_patch_pending'){toast.info(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));}
+        if (refusal) {
+          readReason = 'refresh'
+          toast.error(t(refusal))
+        } else if(out.result_type==='code_patch_pending'){toast.info(t(`mixed_surfaces.code_patch_${out.result.status === 'pending' ? 'queued' : out.result.status}`));}
         else if (out.result_type === 'memory_entry') {
           toast.success('Accepted — memory entry created.')
         } else if (out.result_type === 'code_patch_apply') {
@@ -122,12 +140,13 @@ export default function ProposalDetailPage() {
         }
       } else {
         await proposalsApi.reject(p.id)
+        if (!inScope()) return
         toast.success('Proposal rejected.')
       }
       notifyReviewAttentionChanged()
-      const r = await proposalsApi.get(p.id)
-      setP(r)
     } catch (e) {
+      if (!inScope()) return
+      readReason = 'refresh'
       const message = errMsg(e)
       const code = e instanceof ApiRequestError ? (e.payload?.error as { metadata?: { code?: unknown } } | undefined)?.metadata?.code : undefined
       // A refused acceptance of a card chosen on: show it again as it stands now before anything else is accepted.
@@ -146,37 +165,39 @@ export default function ProposalDetailPage() {
       } else {
         toast.error(message)
       }
-      // A refused decision (e.g. 404 after expiry or another person's decision) shows the live state.
-      await proposalsApi.get(p.id).then(setP).catch(() => undefined)
     } finally {
-      setBusy(false)
+      await load(readReason)
+      if (inScope()) setBusy(false)
     }
   }
 
   async function approveEgress() {
-    if (!p) return
+    if (!p || busy || !inScope()) return
     setBusy(true)
     try {
       await proposalsApi.approveEgressGrantingUserProposal(p.id, { grant_id: p.grant_id ?? undefined })
+      if (!inScope()) return
       toast.success('Egress review approval recorded')
       notifyReviewAttentionChanged()
-      setP(await proposalsApi.get(p.id))
+      await load('saved')
     } catch (e) {
-      toast.error(errMsg(e))
+      if (inScope()) toast.error(errMsg(e))
     } finally {
-      setBusy(false)
+      if (inScope()) setBusy(false)
     }
   }
 
   return (
     <div className="p-6 space-y-6 max-w-3xl">
       <Button variant="ghost" size="sm" asChild>
-        <Link to="/proposals"><ArrowLeft className="size-4 mr-1" />Proposals</Link>
+        <Link to={listPath}><ArrowLeft className="size-4 mr-1" />Proposals</Link>
       </Button>
 
       {loading && <Skeleton className="h-40 w-full" />}
 
-      {!loading && !p && (
+      {!loading && readFailure === 'saved' && <SavedRefreshError onRetry={() => void load('saved')} />}
+      {!loading && readFailure === 'refresh' && <Button variant="outline" onClick={() => void load('refresh')}>{t('board_ui.retry_read')}</Button>}
+      {!loading && !p && !readFailure && (
         <Card className="p-8 text-center text-sm text-muted-foreground">
           {activeSpaceId ? 'Proposal not found.' : 'Select an operational space to view this proposal.'}
         </Card>
@@ -188,7 +209,7 @@ export default function ProposalDetailPage() {
             <div className="space-y-2 text-sm text-muted-foreground">
               <p>{t(`mixed_surfaces.code_patch_${p.code_patch_decision.status}`)}</p>
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={async () => setP(await proposalsApi.get(p.id))}>{t('mixed_surfaces.code_patch_refresh')}</Button>
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => void load('refresh')}>{t('mixed_surfaces.code_patch_refresh')}</Button>
                 <Button size="sm" variant="outline" asChild><Link to="/jobs">{t('mixed_surfaces.code_patch_jobs')}</Link></Button>
               </div>
             </div>
@@ -237,7 +258,7 @@ export default function ProposalDetailPage() {
             onApprove={approveEgress}
           />
           <p className="text-xs text-muted-foreground">
-            review_deadline {fmt(p.review_deadline)} · expires {fmt(p.expires_at)}
+            review_deadline {formatDateTime(p.review_deadline)} · expires {formatDateTime(p.expires_at)}
           </p>
           {choosesExecution && (
             <GmailApplicationExecutionChoice proposalId={p.id} scope={executionScope} onState={setExecution} reloadKey={executionReload} />
@@ -247,8 +268,9 @@ export default function ProposalDetailPage() {
           )}
           {p.operator_revision
             ? <MemoryRevisionEditor proposal={p} onRevised={(revised) => {
+              if (!inScope()) return
               setP(revised)
-              if (revised.id !== p.id) navigate(`/proposals/${revised.id}`, { replace: true })
+              if (revised.id !== p.id) navigate(`/proposals/${revised.id}`, { replace: true, state })
             }} />
             : <p className="text-sm whitespace-pre-wrap">{(choosesExecution && execution?.summary) || p.proposed_content}</p>}
           {p.proposal_type === 'retrieval_maintenance_packet' && (
@@ -260,7 +282,7 @@ export default function ProposalDetailPage() {
             </div>
           )}
           <p className="text-xs text-muted-foreground italic">Rationale: {p.rationale}</p>
-          <p className="text-xs text-muted-foreground">{fmt(p.created_at)}</p>
+          <p className="text-xs text-muted-foreground">{formatDateTime(p.created_at)}</p>
           {p.status === 'accepted' && acceptedAsset?.proposalId === p.id && (
             <div className="pt-2 border-t border-border">
               <Button size="sm" variant="outline" asChild>

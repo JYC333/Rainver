@@ -14,6 +14,7 @@ export const monitoringZhCN = {
     manageLinkedSources: "管理关联来源",
     saveMaterial: "保存链接",
     readingHome: "阅读",
+    noMatchingLibraryItems: '没有匹配的条目',
     readingIntro: "从值得看的内容开始",
     sourceManagement: "来源管理",
     sourceManagementIntro: "在这里管理订阅与采集。",

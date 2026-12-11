@@ -23,7 +23,7 @@ export function attentionRegistrations(definitions:ReadonlyMap<string,Registered
    const identity=id==='attention.views.record'?{kind:'session' as const,source_id:out.session_id}:out.identity;
    await admitAttention(db,userId,out.space_id,identity);
    await lockPersonalReceiptSpace(db,userId);
-   const items=await loadWorks(db,userId,undefined,{space_id:out.space_id,identity});
+   const items=await loadWorks(db,userId,undefined,{space_id:out.space_id,identity},"read_state");
    if(id==='attention.read_state.change'){
     const item=findWork(items,out.space_id,identity),state=(raw as {state:{subject:Parameters<typeof subjectId>[0]}}).state;
     if(!item.read_states.some(s=>s.subject.kind===state.subject.kind&&subjectId(s.subject)===subjectId(state.subject)))throw hidden();

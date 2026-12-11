@@ -48,6 +48,22 @@ describe("code patch workspace collection", () => {
     expect(collected.skipped[0]!.reason).toContain("git_diff_failed");
   });
 
+  it("hashes a multi-chunk binary preimage, an empty blob and an absent path in the same collection", async () => {
+    const root = await tmpRoot();
+    await git(root, ["init"]);
+    const binary = Buffer.alloc(160_000,255);
+    await writeFile(join(root,"bulk.txt"),binary);
+    await writeFile(join(root,"empty.txt"),"");
+    await git(root,["add","."]);
+    await git(root,["-c","user.name=Test","-c","user.email=test@example.com","commit","-m","init"]);
+    for (const path of ["bulk.txt","empty.txt","new.txt"]) await writeFile(join(root,path),"new");
+    const {operations,skipped}=await collectWorktreeChanges(root,null);
+    expect(skipped).toEqual([]);
+    expect(operations.map(op=>[op.path,op.preimage_exists,op.preimage_sha256])).toEqual([
+      ["bulk.txt",true,createHash("sha256").update(binary).digest("hex")],["empty.txt",true,sha256("")],["new.txt",false,null],
+    ]);
+  });
+
   it("collects skipped changes as structured entries", async () => {
     const root = await tmpRoot();
     await git(root, ["init"]);

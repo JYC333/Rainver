@@ -9,13 +9,8 @@ import { extractRetrievalLinks } from "../retrieval/linkExtractor.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { objectStatusJoinSql, objectStatusSql } from "../../db/objectStatusSql.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
-import {
-  loadSourceConnectionIdsForTargets,
-  loadSourcePolicySnapshots,
-  loadViewerSpaceRole,
-  sourceConnectionIdsFromMetadata,
-  sourcePolicyAllowsRead,
-} from "../retrieval/sourcePolicy.js";
+import { loadSourcePolicySnapshots } from "../retrieval/sourcePolicy.js";
+import { objectSourceLineage, readableLineages, sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
 import { hasDeclaration } from "../ontology/linkTypes.js";
 
 /**
@@ -59,6 +54,7 @@ interface VisibleNoteRow {
   object_profile_id: string | null;
   object_profile: string | null;
   object_profile_label: string | null;
+  source_connection_ids: string[];
 }
 
 interface VisibleActivityRow {
@@ -179,7 +175,7 @@ export async function runRelationDiscoveryScan(
         id: note.id,
         title: note.title,
         text: note.plain_text ?? "",
-        sourceConnectionIds: [],
+        sourceConnectionIds: note.source_connection_ids,
         objectProfileId: note.object_profile_id ?? null,
         objectProfile: note.object_profile ?? null,
         objectProfileLabel: note.object_profile_label ?? null,
@@ -203,8 +199,7 @@ export async function runRelationDiscoveryScan(
   }
   if (sourceTypes.includes("artifact")) {
     const artifacts = await loadVisibleArtifacts(db, input.spaceId, input.userId, limit);
-    const visibleArtifacts = await filterBySourcePolicy(db, input.spaceId, input.userId, artifacts);
-    for (const artifact of visibleArtifacts) {
+    for (const artifact of artifacts) {
       sources.push({
         objectType: "artifact",
         id: artifact.id,
@@ -342,17 +337,7 @@ async function loadVisibleItems(
       LIMIT $3`,
     [spaceId, userId, limit],
   );
-  const sourceIdsByTarget = await loadSourceConnectionIdsForTargets(
-    db,
-    spaceId,
-    "knowledge",
-    result.rows.map((row) => row.id),
-  );
-  const rows = result.rows.map((row) => ({
-    ...row,
-    source_connection_ids: sourceIdsByTarget.get(row.id) ?? [],
-  }));
-  return filterBySourcePolicy(db, spaceId, userId, rows);
+  return readableWithLineage(db, spaceId, userId, "space_object", result.rows);
 }
 
 async function loadVisibleNotes(
@@ -361,7 +346,7 @@ async function loadVisibleNotes(
   userId: string,
   limit: number,
 ): Promise<VisibleNoteRow[]> {
-  const result = await db.query<VisibleNoteRow>(
+  const result = await db.query<Omit<VisibleNoteRow, "source_connection_ids">>(
     `SELECT n.object_id AS id, so.title, n.plain_text, n.status,
             kind.id AS object_profile_id, kind.key AS object_profile, kind.label AS object_profile_label
        FROM notes n
@@ -382,7 +367,7 @@ async function loadVisibleNotes(
       LIMIT $3`,
     [spaceId, userId, limit],
   );
-  return result.rows;
+  return readableWithLineage(db, spaceId, userId, "space_object", result.rows);
 }
 
 async function loadVisibleActivities(
@@ -420,33 +405,29 @@ async function loadVisibleArtifacts(
       LIMIT $3`,
     [spaceId, userId, limit],
   );
-  return result.rows.map((row) => ({
-    ...row,
-    source_connection_ids: sourceConnectionIdsFromMetadata(row.metadata_json),
-  }));
+  return readableWithLineage(db, spaceId, userId, "artifact", result.rows);
 }
 
-async function filterBySourcePolicy<T extends { source_connection_ids: string[] }>(
+/**
+ * The rows whose whole Source lineage the viewer reads now
+ * (`readableObjectLineage`'s rule: every connection, directly or through
+ * what each row was derived from, and every Note's captured text on the
+ * way), each with those connections. A row whose lineage cannot be verified
+ * is left out, so discovery never reads, or attributes, text a reader's own
+ * route would withhold.
+ */
+async function readableWithLineage<T extends { id: string }>(
   db: Queryable,
   spaceId: string,
   userId: string,
+  resourceType: "space_object" | "artifact",
   rows: readonly T[],
-): Promise<T[]> {
-  const sourceConnectionIds = uniqueSourceConnectionIds(rows);
-  if (sourceConnectionIds.length === 0) return [...rows];
-  const snapshots = await loadSourcePolicySnapshots(db, spaceId, sourceConnectionIds);
-  const viewerSpaceRole = await loadViewerSpaceRole(db, spaceId, userId);
-  return rows.filter((row) =>
-    row.source_connection_ids.every((sourceConnectionId) => {
-      const snapshot = snapshots.get(sourceConnectionId);
-      return snapshot
-        ? sourcePolicyAllowsRead(snapshot, {
-            viewerUserId: userId,
-            viewerSpaceRole,
-          })
-        : false;
-    }),
-  );
+): Promise<(T & { source_connection_ids: string[] })[]> {
+  if (!rows.length) return [];
+  const lineage = await objectSourceLineage(db, spaceId, rows.map((row) => ({ resource_type: resourceType, id: row.id })));
+  const found = rows.map((row) => lineage.get(`${resourceType}:${row.id}`) ?? null);
+  const readable = await readableLineages(db, { spaceId, userId }, found);
+  return rows.flatMap((row, index) => readable[index] ? [{ ...row, source_connection_ids: found[index]!.connections }] : []);
 }
 
 // --- resolution --------------------------------------------------------------
@@ -788,17 +769,6 @@ function shortTitle(value: string): string {
   return trimmed.length > 60 ? `${trimmed.slice(0, 57)}...` : trimmed;
 }
 
-function uniqueSourceConnectionIds(rows: readonly { source_connection_ids: readonly string[] }[]): string[] {
-  const out: string[] = [];
-  for (const row of rows) {
-    for (const id of row.source_connection_ids) {
-      const normalized = id.trim();
-      if (normalized && !out.includes(normalized)) out.push(normalized);
-    }
-  }
-  return out;
-}
-
 function uniqueResolutionEntries(index: ResolutionIndex): ResolutionEntry[] {
   const out = new Map<string, ResolutionEntry>();
   for (const entry of index.exact.values()) out.set(entry.itemId, entry);
@@ -935,8 +905,8 @@ async function hasVisibleObjectHintRelation(
 ): Promise<boolean> {
   const allowFrom = hint.direction !== "to";
   const allowTo = hint.direction !== "from";
-  const result = await db.query<{ id: string }>(
-    `SELECT r.id
+  const result = await db.query<{ id: string; other_id: string }>(
+    `SELECT r.id, other_so.id AS other_id
        FROM object_relations r
        JOIN space_objects other_so
          ON other_so.id = CASE WHEN r.from_object_id = $3 THEN r.to_object_id ELSE r.from_object_id END
@@ -983,10 +953,19 @@ async function hasVisibleObjectHintRelation(
         AND other_so.object_type = $7
         AND ${readableClause("$6", "other_so")}
         AND ($8::varchar IS NULL OR endpoint_kind.id = $8)
-      LIMIT 1`,
+      ORDER BY r.id`,
     [spaceId, hint.link_type, sourceObjectId, allowFrom, allowTo, userId, hint.endpoint_object_type, hint.endpoint_object_profile_id],
   );
-  return result.rows.length > 0;
+  if (!result.rows.length) return false;
+  // A relation fills the hint only while the reader reads it as the discovery reads everything else: the
+  // relation's own Source lineage (the claim or object it was drawn from) and the other end's. One that
+  // cannot be read so does not count, so a gap is never closed by what the reader may not see.
+  const refs = result.rows.flatMap((row) => [
+    { resource_type: "object_relation", id: row.id }, { resource_type: "space_object", id: row.other_id },
+  ]);
+  const lineage = await objectSourceLineage(db, spaceId, refs);
+  const readable = await readableLineages(db, { spaceId, userId }, refs.map((ref) => lineage.get(sourcedObjectKey(ref)) ?? null));
+  return result.rows.some((_, index) => readable[2 * index] && readable[2 * index + 1]);
 }
 
 function requiredRelationHintGapCandidate(

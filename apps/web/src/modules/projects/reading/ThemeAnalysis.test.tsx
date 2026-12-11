@@ -4,7 +4,7 @@ import {MemoryRouter} from 'react-router-dom'
 import {ThemeAnalysis} from './ThemeAnalysis'
 import {projectReadingApi} from '../../../api/client'
 vi.mock('../../../api/client',()=>({projectReadingApi:{themes:vi.fn(),consent:vi.fn(),retryTheme:vi.fn()}}))
-vi.mock('../../../components/agents/AgentExecutionPicker',()=>({AgentExecutionPicker:()=> <p>Execution choices</p>}))
+vi.mock('../../../components/agents/AgentExecutionPicker',()=>({AgentExecutionPicker:({onChange,onSelectionValidity}:{onChange:(value:{agent_id:string;runtime_profile_id:string})=>void;onSelectionValidity:(valid:boolean)=>void})=><button onClick={()=>{onChange({agent_id:'a',runtime_profile_id:'rp'});onSelectionValidity(true)}}>Execution choices</button>}))
 afterEach(()=>{vi.useRealTimers();vi.resetAllMocks()})
 const result=(status='complete')=>({analysis:{enabled:true,version_id:'v'},rounds:[{id:'r',status,coverage:{}}]})
 async function open(){const view=render(<MemoryRouter><ThemeAnalysis space="s" user="u" goal="g" version="v" canManage/></MemoryRouter>);await act(async()=>{const details=view.container.querySelector('details')!;details.open=true;fireEvent(details,new Event('toggle'))});return view}
@@ -43,4 +43,35 @@ it('removes cached controls if revalidation after reopening revokes access',asyn
 it('stops active-round refreshes while the retained panel is closed',async()=>{
  vi.useFakeTimers();vi.mocked(projectReadingApi.themes).mockResolvedValue(result('collecting') as never);const view=await open();const details=view.container.querySelector('details')!;
  await act(async()=>{details.open=false;fireEvent(details,new Event('toggle'));await vi.advanceTimersByTimeAsync(15000)});expect(projectReadingApi.themes).toHaveBeenCalledTimes(1);view.unmount();
+})
+
+it('requires a fresh confirmation and execution choice after disabling analysis',async()=>{
+ const off={analysis:{enabled:false,version_id:'v'},rounds:[]}
+ vi.mocked(projectReadingApi.themes).mockResolvedValueOnce(off as never)
+  .mockResolvedValueOnce(result() as never).mockResolvedValueOnce(off as never)
+ vi.mocked(projectReadingApi.consent).mockResolvedValue({} as never)
+ await open()
+ fireEvent.click(await screen.findByRole('checkbox'))
+ fireEvent.click(screen.getByRole('button',{name:'Execution choices'}))
+ fireEvent.click(screen.getByRole('button',{name:'Confirm and enable analysis'}))
+ fireEvent.click(await screen.findByRole('button',{name:'Disable analysis only'}))
+ const enable=await screen.findByRole('button',{name:'Confirm and enable analysis'})
+ const confirm=screen.getByRole('checkbox')
+ expect(confirm).not.toBeChecked()
+ fireEvent.click(confirm)
+ expect(enable).toBeDisabled()
+ expect(projectReadingApi.consent).toHaveBeenCalledTimes(2)
+})
+
+it('clears a failed analysis action when retrying the settings read',async()=>{
+ vi.mocked(projectReadingApi.themes).mockResolvedValue(result() as never)
+ vi.mocked(projectReadingApi.consent).mockRejectedValueOnce(new Error('Analysis settings changed'))
+ await open()
+ fireEvent.click(await screen.findByRole('button',{name:'Disable analysis only'}))
+ expect(await screen.findByRole('alert')).toHaveTextContent('Analysis settings changed')
+ fireEvent.click(screen.getByRole('button',{name:'Try again'}))
+ await act(async()=>{})
+ expect(projectReadingApi.themes).toHaveBeenCalledTimes(2)
+ expect(projectReadingApi.consent).toHaveBeenCalledTimes(1)
+ expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })

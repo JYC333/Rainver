@@ -61,10 +61,10 @@ export default function ProjectFolderSettingsPage() {
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
     if (!projectId || !folderId) return
-    const days = retentionDays.trim() ? parseInt(retentionDays, 10) : null
-    const count = maxCount.trim() ? parseInt(maxCount, 10) : null
-    if (days !== null && (isNaN(days) || days < 1)) { toast.error(t('management_ui.folder_settings.retention_invalid')); return }
-    if (count !== null && (isNaN(count) || count < 1)) { toast.error(t('management_ui.folder_settings.max_invalid')); return }
+    const days = retentionDays.trim() ? Number(retentionDays) : null
+    const count = maxCount.trim() ? Number(maxCount) : null
+    if (days !== null && (!Number.isSafeInteger(days) || days < 1)) { toast.error(t('management_ui.folder_settings.retention_invalid')); return }
+    if (count !== null && (!Number.isSafeInteger(count) || count < 1)) { toast.error(t('management_ui.folder_settings.max_invalid')); return }
     setSaving(true)
     try {
       await projectFoldersApi.update(projectId, folderId, { snapshot_retention_days: days, snapshot_max_count: count })

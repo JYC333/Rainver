@@ -332,7 +332,7 @@ describe("experimentsDb", () => {
         executor_type: "managed_code_comparison",
         config: {
           project_folder_id: WORKSPACE, editable_scope: ["src/prompts/variants"], protected_scope: ["src/prompts/core"],
-          run_command: "npm test", setup_commands: ["npm install"], metric_parser: { format: "json" },
+          run_command: "npm test", setup_commands: ["npm install"], metric_parser: { format: "json", metric_name: "accuracy" },
           time_budget_seconds: 600, timeout_seconds: 120, resource_budget: { cpu: 2 },
         },
       });
@@ -374,7 +374,25 @@ describe("experimentsDb", () => {
       );
       expect(launched).toMatchObject({ status: "queued", is_baseline: false });
       expect(launched.run_id).toBeTruthy();
+      expect(launched.manual_completion_allowed).toBe(false);
+      await expect(runs.completeRun(identity, PROJECT, definition.id as string, launched.id as string, {
+        status: "completed",
+        observations: [{ metric_name: "score", value_number: 99 }],
+      })).rejects.toMatchObject({ statusCode: 409 });
+      await expect(runs.recordObservation(identity, PROJECT, definition.id as string, launched.id as string, {
+        metric_name: "accuracy", value_number: 99, source: "manual", is_primary: true,
+      })).rejects.toMatchObject({ statusCode: 409 });
       const managedRunId = launched.run_id as string;
+      const attached = await runs.createRun(identity, PROJECT, definition.id as string, version.id as string, {
+        run_id: managedRunId, is_baseline: false,
+      });
+      expect(attached.manual_completion_allowed).toBe(true);
+      await expect(runs.recordObservation(identity, PROJECT, definition.id as string, attached.id as string, {
+        metric_name: "accuracy", value_number: 99, source: "parsed",
+      })).rejects.toMatchObject({ statusCode: 422 });
+      await expect(runs.completeRun(identity, PROJECT, definition.id as string, attached.id as string, {
+        status: "completed",
+      })).resolves.toMatchObject({ status: "completed" });
       expect((await db.pool.query<{ count: number }>(
         `SELECT count(*)::int AS count FROM jobs WHERE job_type='agent_run' AND payload_json->>'run_id'=$1`,
         [managedRunId],
@@ -389,7 +407,7 @@ describe("experimentsDb", () => {
         run_id: managedRunId,
         space_id: SPACE,
         status: "succeeded",
-        output_json: { experiment_metrics: { accuracy: 0.91, notes: "stable" } },
+        output_json: { experiment_metrics: { loss: null, blank: "  ", ["x".repeat(129)]: 12, notes: "stable", "accuracy ": 0.91 } },
         completed_at: new Date().toISOString(),
       });
       const recovery = new RunRecoveryService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}), runRepository);
@@ -398,8 +416,10 @@ describe("experimentsDb", () => {
       expect((await runs.listRuns(identity, PROJECT, definition.id as string))
         .find(row => row.id === launched.id)).toMatchObject({ status: "completed" });
       const observations = await runs.listObservations(identity, PROJECT, definition.id as string, launched.id as string);
+      expect(observations).toHaveLength(2);
       expect(observations).toEqual(expect.arrayContaining([
-        expect.objectContaining({ metric_name: "accuracy", value_number: 0.91, source: "parsed" }),
+        expect.objectContaining({ metric_name: "accuracy", value_number: 0.91, source: "parsed", is_primary: true }),
+        expect.objectContaining({ metric_name: "notes", is_primary: false }),
       ]));
 
       const queued = await runs.launchManagedRun(identity, PROJECT, definition.id as string, version.id as string,

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { SystemActionGateClassSchema } from './systemActions.js';
+import { SystemActionGateClassSchema } from './systemActionGates.js';
 import type { Queryable } from './plugins.js';
 import type { OperationActor, OperationOutcome } from './operations.js';
 export type PluginOperationId = `plugin.${string}.${string}.${string}`;
@@ -283,6 +283,8 @@ export interface PluginOperationContext {
   };
   /** The host found a sensitive source read in the originating Applications command or proposal. */
   readonly suppressApplicationHistory?: true;
+  /** The accepted Gmail rule covers new contact details on shared applications. */
+  readonly gmailProjectContacts?: true;
   /** Host-supplied scope and read attribution for the bundled Applications queries. */
   readonly applicationRead?: {
     readonly projectOnly: boolean;

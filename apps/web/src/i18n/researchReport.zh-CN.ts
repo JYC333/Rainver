@@ -1,4 +1,14 @@
 export const researchReportZhCN = {
+  research_checkpoint: {
+    usage: '处理用量',
+    runs: '智能体运行：已完成 {{completed}} 次，共 {{total}} 次',
+    input_tokens: '输入词元：{{value}}',
+    output_tokens: '输出词元：{{value}}',
+    cost: '预计费用：{{value}}',
+    model: '模型：{{value}}',
+    not_reported: '未上报',
+    after_approval: '批准后',
+  },
   research_report: {
     title: '研究报告',
     back: '报告',

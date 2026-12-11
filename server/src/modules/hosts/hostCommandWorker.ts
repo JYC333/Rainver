@@ -145,7 +145,7 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
   runtime_usage_refresh:{repeatable:true,journal:false,policy:'host.manage',
     async run(pool,_config,intent,hosts){
       try{
-        const row=await refreshHostUsage(pool,intent.host_id,frozen(intent,'runtime_key'),frozen(intent,'installation'),hosts as never);
+        const row=await refreshHostUsage(pool,intent.host_id,frozen(intent,'runtime_key'),frozen(intent,'installation'),hosts as never,intent.frozen_json.force!==false);
         return {sent:true,answered:true,settlement:{ok:true,result:row as unknown as Record<string,unknown>,error:null}};
       }catch(error){return refusedRun(error);}
     },
@@ -161,6 +161,7 @@ export const HOST_COMMAND_HANDLERS:Record<HostCommandKind,KindHandler>={
       try{
         const report=await new ImportedSessionService(pool,config).sync({spaceId:intent.space_id,userId:intent.user_id},frozen(intent,'location_id'),{
           runtime_key:frozen(intent,'runtime_key'),installation:frozen(intent,'installation'),session_ids:frozen<string[]|null>(intent,'session_ids'),
+          ...(frozen(intent,'expected_visibility')?{expected_visibility:frozen<'private'|'space_shared'>(intent,'expected_visibility')}:{}),
           ...(frozen(intent,'visibility')?{visibility:frozen<'private'|'space_shared'>(intent,'visibility')}:{}),
         });
         return ambientDelivery(report as unknown as Record<string,unknown>);

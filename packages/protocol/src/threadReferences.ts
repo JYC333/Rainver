@@ -15,7 +15,7 @@
  *   now*. A whole thread is otherwise far past any turn's budget.
  * - `messages` — specific messages from another conversation, any set, not
  *   only a tail.
- * - `imported_session` — an imported CLI session, carried as its summary.
+ * - `imported_session` — an imported CLI session, referenced for on-demand original-history reads.
  * - `imported_records` — specific records from one.
  *
  * The two grains may be combined in a single attach.
@@ -109,6 +109,20 @@ export const SensitiveReadProvenanceSchema = z.array(z.object({
   owner_user_id: IdSchema.nullable(),
 }).strict()).max(100);
 
+/**
+ * The source facts besides sensitive reads that a conversation's history holds (whoever brought them in): the owners
+ * of ordinary private content, the personal Memory grants delivered and the personal plugin reads with their owners
+ * (`null`: unknown). A copy records its source's, so the conversation it lands in keeps them for its later Runs.
+ */
+export const SourceFactsProvenanceSchema = z.object({
+  ordinary_source_owner_user_ids: z.array(IdSchema).max(100),
+  personal_memory_grant_ids: z.array(IdSchema).max(100),
+  personal_reads: z.array(z.object({
+    plugin_id: z.string().min(1).max(200),
+    owner_user_id: IdSchema.nullable(),
+  }).strict()).max(100),
+}).strict();
+
 export const ThreadReferenceProvenanceSchema = z.object({
   kind: ThreadReferenceSourceKindSchema,
   source_id: IdSchema,
@@ -153,6 +167,19 @@ export const ThreadReferenceProvenanceSchema = z.object({
    * against the source conversation.
    */
   sensitive_reads_version: z.literal(2).optional(),
+  /**
+   * A conversation copy (`thread`, `messages`) only: the source conversation's other source facts when copied.
+   * Every later Run of the conversation this copy lands in inherits them, weighed against its own instructing person.
+   */
+  source_facts: SourceFactsProvenanceSchema.optional(),
+  /**
+   * `2`: `source_facts` is complete. `1` was recorded from older Run summaries and is also answered by its source, as
+   * a conversation copy without it is.
+   *
+   * `source_project_id`, `sensitive_reads`, `source_facts` and their versions are the server's inheritance record:
+   * stored with the copy, never returned by a message read.
+   */
+  source_facts_version: z.union([z.literal(1), z.literal(2)]).optional(),
   attached_by_user_id: IdSchema,
   attached_at: z.string().min(1),
 }).strict();

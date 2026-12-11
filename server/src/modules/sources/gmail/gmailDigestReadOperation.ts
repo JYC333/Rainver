@@ -117,6 +117,7 @@ interface ReleaseFacts {
 
 const withheld = () => new OperationError("operation_audit_unavailable", 503, true);
 const MESSAGES: Partial<Record<string, string>> = {
+  gmail_reauth_required: "Google no longer accepts this Gmail connection. The mailbox owner reconnects it under Connectors → Gmail before confirming a new Project card.",
   gmail_digest_unavailable: "This digest cannot read mail any more (the owner paused or ended it, or the connection changed). Tell the owner the digest could not be produced.",
   gmail_digest_audience_outside_project: "Someone who reads this conversation no longer works in its Project, so this digest cannot read mail here. Do not summarize anything; say the digest could not be produced.",
   gmail_digest_audience_not_owner: "This is not (or no longer) only the mailbox owner's private conversation, so the automatic application updates cannot read mail here. Record nothing; say the check could not be completed.",
@@ -228,13 +229,18 @@ export function gmailDigestReadRegistration(definitions: ReadonlyMap<string, Reg
       // A daily or rule digest's mail goes only to a Run on the configuration its card showed, as created and launched (ADR 0035 §3).
       if (digest.kind !== "application" && !await digestRunOnConfirmedRuntime(db, { spaceId: actor.space_id, runId: actor.run_id!, binding: digest.runtime_binding, requireLaunchBound: true }))
         throw refuse(409, "gmail_digest_runtime_changed");
+      const ids = Array.isArray(delivery.message_ids) ? delivery.message_ids : null;
+      const backfillSent = digest.kind === "application" && ids && digest.runtime_binding?.sent_from
+        ? (await db.query<{ google_message_id: string }>(`SELECT google_message_id FROM gmail_digest_mail_items
+            WHERE digest_id=$1 AND backfill_sent AND google_message_id=ANY($2::varchar[])`, [digest.id, ids])).rows.map(row => row.google_message_id)
+        : [];
       let page: Awaited<ReturnType<typeof readGmailDigestPage>>;
       try {
         page = await runHostWorkOutsideOperation(async () => {
           const pool = getDbPool(config.databaseUrl!);
           return readGmailDigestPage(config, pool, {
             spaceId: actor.space_id, ownerUserId: person, connectionId: digest.gmail_connection_id, kind: digest.kind, window, sentFrom: digest.runtime_binding?.sent_from,
-            ids: Array.isArray(delivery.message_ids) ? delivery.message_ids : null, pageToken: cursor?.page ?? null,
+            ids, backfillSent, pageToken: cursor?.page ?? null,
             signal: invocation?.signal ?? new AbortController().signal, deadlineAt,
             // Ending or pausing the digest, a lost consent, or the Run or delivery ending stops the read before its next send.
             authorizeSend: async (db) => {

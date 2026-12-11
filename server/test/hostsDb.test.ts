@@ -140,6 +140,8 @@ describe("hosts repository", () => {
     const stale = await repo.listVisibleTo(OWNER);
     const staleHost = stale.find((h) => h.id === registered.host_id);
     expect(staleHost?.status).toBe("offline");
+    expect(await repo.recordLiveness(registered.host_id)).toBe(true);
+    expect((await repo.listVisibleTo(OWNER)).find(host => host.id === registered.host_id)?.status).toBe("online");
   });
 
   // The built-in host is a daemon connection. Do not report it permanently
@@ -204,6 +206,7 @@ describe("hosts repository", () => {
 
     const revoked = await repo.revoke(OWNER, registered.host_id);
     expect(revoked).toBe(true);
+    expect(await repo.recordLiveness(registered.host_id)).toBe(false);
     expect(await repo.authenticate(registered.token)).toBeNull();
   });
 

@@ -10,6 +10,15 @@ describe('Relations operation contracts',()=>{
    expect(s.input.safeParse({title:'x',project_id:null,unexpected:true}).success).toBe(false);
   }
  });
+ it('validates affiliation calendar dates and compares offsets as instants', () => {
+  const ids = {person_object_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', organization_object_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'};
+  const schema = RELATION_OPERATION_SCHEMAS['relation.affiliation.propose'].input;
+  expect(schema.safeParse({...ids, start_date: '2026-02-30'}).success).toBe(false);
+  expect(schema.safeParse({...ids, start_date: '2026-12-02', end_date: '2026-12-01'}).success).toBe(false);
+  expect(schema.safeParse({...ids, start_date: '2026-12-01T02:00:00+02:00', end_date: '2026-12-01T00:00:00Z'}).success).toBe(true);
+  const end = RELATION_OPERATION_SCHEMAS['relation.affiliation.end.propose'].input;
+  expect(end.safeParse({affiliation_id: ids.person_object_id, end_date: '2026-02-30T00:00:00Z'}).success).toBe(false);
+ });
  it('requires exactly one source pointer matching the declared source kind',()=>{
   const object_id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const schema=RELATION_OPERATION_SCHEMAS['relation.source_link.create'].input;

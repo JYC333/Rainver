@@ -16,6 +16,8 @@ import type {
   SessionPage,
 } from "@rainver/protocol";
 import { __setContentCreationContextResolverForTests } from "../src/modules/access/creationContext.js";
+import { __setAuthRepositoryForTests } from "../src/modules/auth/identity.js";
+import { deniedAuthRepository } from "./support/routeFakes.js";
 
 let app: FastifyInstance;
 
@@ -47,6 +49,7 @@ type Repo = Pick<
   | "listSessions"
   | "getSession"
   | "listMessages"
+  | "messageById"
   | "createSession"
   | "addMessage"
   | "reflectSession"
@@ -62,6 +65,7 @@ function repo(overrides: Partial<Repo>): Repo {
     listSessions: notCalled("listSessions"),
     getSession: notCalled("getSession"),
     listMessages: notCalled("listMessages"),
+    messageById: notCalled("messageById"),
     createSession: notCalled("createSession"),
     addMessage: notCalled("addMessage"),
     reflectSession: notCalled("reflectSession"),
@@ -184,6 +188,18 @@ describe("session read routes", () => {
 });
 
 describe("conversation voice input", () => {
+  it("refuses voice availability without a signed-in identity, before reading the setting", async () => {
+    __setAuthRepositoryForTests(deniedAuthRepository());
+    try {
+      app = buildModuleServer(sessionsConfig(), [sessionsModule]);
+      const response = await app.inject({ method: "GET", url: "/api/v1/conversation-inputs/voice" });
+      expect(response.statusCode).toBe(401);
+      expect(response.body).not.toContain("available");
+    } finally {
+      __setAuthRepositoryForTests(null);
+    }
+  });
+
   it("rejects a non-audio upload before lookup or egress", async () => {
     __setSessionIdentityForTests({ spaceId: "space-1", userId: "user-1" });
     app = buildModuleServer(sessionsConfig(), [sessionsModule]);
@@ -236,6 +252,107 @@ describe("voice admission", () => {
     expect(admit("e")).toBeNull();
     now = 60_000;
     expect(admit("a")).toBeTypeOf("function");
+  });
+});
+
+describe("voice cleanup overlapping transcription", () => {
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  };
+
+  it("prepares before the transcript exists and calls the model once with the full transcript", async () => {
+    const { overlapVoiceCleanup } = await import("../src/modules/sessions/voiceCleanup.js");
+    const prepared = deferred<null | ((text: string, signal: AbortSignal) => Promise<string>)>();
+    const prepare = vi.fn((_signal: AbortSignal) => prepared.promise);
+    const call = vi.fn(async (text: string) => `${text}。`);
+    const cleanup = overlapVoiceCleanup(prepare, new AbortController().signal);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    prepared.resolve(call);
+    expect(await cleanup.polish("完整原文")).toEqual({ text: "完整原文。", outcome: "cleaned" });
+    expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0]?.[0]).toBe("完整原文");
+    expect(cleanup.prepareMs).toBeTypeOf("number");
+  });
+
+  it("starts the four-second budget with the transcript and spends it on remaining preparation", async () => {
+    const { overlapVoiceCleanup } = await import("../src/modules/sessions/voiceCleanup.js");
+    vi.useFakeTimers();
+    try {
+      let prepareSignal: AbortSignal | undefined;
+      const prepared = deferred<null | ((text: string, signal: AbortSignal) => Promise<string>)>();
+      const cleanup = overlapVoiceCleanup(signal => { prepareSignal = signal; return prepared.promise; }, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(10_000); // a slow transcription does not consume the budget
+      expect(prepareSignal?.aborted).toBe(false);
+      const result = cleanup.polish("原文");
+      await vi.advanceTimersByTimeAsync(3_000);
+      let callSignal: AbortSignal | undefined;
+      prepared.resolve((_text, signal) => { callSignal = signal; return new Promise(() => {}); });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(callSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await result).toEqual({ text: "原文", outcome: "timeout_or_cancelled" });
+      expect(callSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out unfinished preparation without calling the model", async () => {
+    const { overlapVoiceCleanup } = await import("../src/modules/sessions/voiceCleanup.js");
+    let prepareSignal: AbortSignal | undefined;
+    const call = vi.fn(async () => "整理后");
+    const prepared = deferred<typeof call>();
+    const cleanup = overlapVoiceCleanup(signal => { prepareSignal = signal; return prepared.promise; }, new AbortController().signal);
+    expect(await cleanup.polish("原文", 5)).toEqual({ text: "原文", outcome: "timeout_or_cancelled" });
+    expect(prepareSignal?.aborted).toBe(true);
+    prepared.resolve(call);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it("cancels preparation after a failed transcription without an unhandled rejection", async () => {
+    const { overlapVoiceCleanup } = await import("../src/modules/sessions/voiceCleanup.js");
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", record);
+    try {
+      let prepareSignal: AbortSignal | undefined;
+      const prepared = deferred<null>();
+      const cleanup = overlapVoiceCleanup(signal => { prepareSignal = signal; return prepared.promise; }, new AbortController().signal);
+      cleanup.cancel();
+      expect(prepareSignal?.aborted).toBe(true);
+      prepared.reject(new Error("prepare failed"));
+      overlapVoiceCleanup(() => { throw new Error("sync prepare failure"); }, new AbortController().signal).cancel();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", record);
+    }
+  });
+
+  it("falls back to the transcript for failed, unavailable, skipped and cancelled cleanup", async () => {
+    const { overlapVoiceCleanup } = await import("../src/modules/sessions/voiceCleanup.js");
+    const live = new AbortController().signal;
+    expect(await overlapVoiceCleanup(async () => { throw new Error("db"); }, live).polish("原文"))
+      .toEqual({ text: "原文", outcome: "failed" });
+    expect(await overlapVoiceCleanup(async () => null, live).polish("原文")).toEqual({ text: "原文", outcome: "unavailable" });
+    for (const text of [" ", "字".repeat(1_201)]) {
+      let prepareSignal: AbortSignal | undefined;
+      const call = vi.fn(async () => "整理后");
+      const cleanup = overlapVoiceCleanup(async signal => { prepareSignal = signal; return call; }, live);
+      expect(await cleanup.polish(text)).toEqual({ text, outcome: "skipped" });
+      expect(prepareSignal?.aborted).toBe(true);
+      expect(call).not.toHaveBeenCalled();
+    }
+    const caller = new AbortController();
+    const call = vi.fn(async () => "整理后");
+    const cleanup = overlapVoiceCleanup(async () => call, caller.signal);
+    caller.abort();
+    expect(await cleanup.polish("原文")).toEqual({ text: "原文", outcome: "skipped" });
+    expect(call).not.toHaveBeenCalled();
   });
 });
 

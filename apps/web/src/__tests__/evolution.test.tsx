@@ -250,6 +250,15 @@ describe('Evolution module', () => {
     mockEvolutionData()
   })
 
+  it('retries a failed main Evolution read', async () => {
+    evolutionApiMock.summary.mockRejectedValueOnce(new Error('Evolution unavailable'))
+    render(<MemoryRouter future={routerFuture}><EvolutionPage /></MemoryRouter>)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Evolution unavailable')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(evolutionApiMock.summary).toHaveBeenCalledTimes(2))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('registers the /evolution route module', () => {
     const module = moduleForPath('/evolution')
     expect(module?.id).toBe('evolution')

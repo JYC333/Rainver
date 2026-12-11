@@ -52,7 +52,9 @@ carries confidence and `updatedAt` only; `evidence_summary` stays on the
 knowledge-relation APIs, which already gate the objects, rather than riding
 along on the graph projection. The server's
 `global` mode is intentionally aggregated: it returns cluster nodes plus capped
-hub/recent objects rather than an unbounded raw graph.
+hub/recent objects rather than an unbounded raw graph. Its total comes from the
+visible per-kind counts. Local and search degrees count visible edges incident
+to the selected nodes.
 
 The Inquiry graph producer (`inquiry/graphService.ts` `getInquiryGraph`) applies
 the same `space_object` content predicate to Thread nodes, the visible-node
@@ -96,22 +98,18 @@ details-panel rendering.
 
 ## Renderer Boundary
 
-G6 imports are confined to `apps/web/src/components/graph/core/createGraphRenderer.ts`
-and tests that mock or assert that boundary. `@antv/g-webgl` is loaded lazily
-only when the selected renderer is `webgl`.
+The module registry and Project Inquiry's **Relations** tab load GraphView on
+demand. Its renderer adapter imports `core/graphEngine.ts` once the projection
+contains nodes. Opening an empty graph loads the controls and empty state.
+A nonempty graph registers G6's circle and rectangle nodes, line edges, light
+base theme, configured behaviors, layouts and required transforms. The WebGL
+backend loads when selected. Product modules access these through GraphView.
 
-The built-in Graph route is lazy-loaded by the module registry. The Project
-Inquiry Map also imports `GraphView` only when its **Relations** tab mounts, so
-opening the Project, Focus view, Map view, or Map's **Structure** tab does not
-download the graph renderer.
-
-GraphView, G6, and WebGL build chunks use stable graph-specific prefixes. They
-are excluded from the PWA application-shell precache and use a separate
-`CacheFirst` runtime cache after their first successful online load. Therefore
-a device that has never opened a graph needs a connection for that first graph
-visit; subsequent visits can reuse the cached renderer offline. This keeps the
-large optional renderer out of every install without making it reload on every
-graph visit.
+The production build tree-shakes G6's pure ESM re-export module and the
+unused HTML image-export helper from AntV G. When upgrading G6, check the
+registered defaults and run the production browser test below. Graph assets
+are outside the PWA shell precache. After their first online use they share
+the bounded `hashed-static-v1` runtime cache with other hashed feature assets.
 
 No domain module, API client, or server file may import G6 or pass G6-specific
 option objects as part of its public contract. Renderer replacement is therefore
@@ -174,6 +172,12 @@ Domain modules may choose node/edge kinds and theme hints through the projection
 contract. They must not import renderer packages directly and must not create
 domain-specific graph renderer forks.
 
+Notes lazily mounts the shared GraphView in compact mode from the editor's
+**Relations** panel. Compact mode uses a concentric layout with viewport
+controls and delegates destination navigation to its caller. The
+[Notes guide](knowledge-base.md#block-references) documents the authorization
+and navigation contract for the one-hop Note projection.
+
 ## Scale Policy
 
 The renderer layout policy is centralized in
@@ -218,6 +222,8 @@ Use the smallest layer that proves the change:
   G6 packages;
 - bundle boundary: source-level web test that Inquiry uses a dynamic graph
   import;
+- production Canvas, layout changes and WebGL: build the web app and run
+  `node --test src/__tests__/graph-renderer.browser.mjs` from `apps/web`;
 - backend projection and view state: real-DB server tests, because visibility,
   CTE traversal, aggregation, truncation, and upsert behavior depend on SQL;
 - domain graph producers: route tests that parse responses with

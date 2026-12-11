@@ -62,9 +62,12 @@ export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{s
    setResolving(false)
   })().catch(e=>{if(!c.signal.aborted){setError(e);setResolving(false)}})
   return()=>c.abort()},[])
+ const [executionValid,setExecutionValid]=useState(false)
+ const partialSelection=Boolean(execution.agent_id)!==Boolean(execution.runtime_profile_id)
+ const executionBlocked=partialSelection||Boolean(execution.agent_id&&!executionValid)
  const chosen=execution.agent_id&&execution.runtime_profile_id?execution:null
  async function confirm(){
-  const intent=text.trim();if(busy||resolving||intent.length<3)return
+  const intent=text.trim();if(busy||resolving||executionBlocked||intent.length<3)return
   if(!SourceGoalSafeTextSchema.safeParse(intent).success){setError({status:422,code:'source_goal_use_credential_channel'});return}
   const pending:Confirmed={...(stored.current??{}),key:key.current,choice,search_path:searchPath,execution:chosen??{agent_id:'',runtime_profile_id:''}}
   stored.current=pending;sessionStorage.setItem(storage,JSON.stringify(pending))
@@ -101,12 +104,12 @@ export function TopicCreate({spaceId,userId,projectId,legacyChannel,navigate}:{s
      <div className="mt-3 space-y-3">
       <p className="text-xs text-muted-foreground">{t('topics.advancedHint')}</p>
       <div className="space-y-2" role="group" aria-label={t('sourceGoals.searchPath')}><p className="text-sm font-medium">{t('sourceGoals.searchPath')}</p><div className="flex flex-wrap gap-2">{(['agent','api'] as const).map(p=><Button key={p} type="button" size="sm" aria-pressed={searchPath===p} variant={searchPath===p?'default':'outline'} disabled={busy} onClick={()=>setSearchPath(p)}>{t(p==='agent'?'sourceGoals.agentPath':'sourceGoals.apiPath')}</Button>)}</div><p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">{t(searchPath==='agent'?'sourceGoals.nativeSearchUsage':'sourceGoals.apiSearchUsage')}</p></div>
-      <AgentExecutionPicker className="p-3" spaceId={spaceId} userId={userId} value={execution} onChange={setExecution} disabled={busy}/>
+      <AgentExecutionPicker className="p-3" spaceId={spaceId} userId={userId} value={execution} onChange={setExecution} onSelectionValidity={setExecutionValid} disabled={busy}/>
      </div>
     </details>
     {recovered&&!kind&&<p role="status" className="rounded-lg border border-border p-3 text-sm">{t('topics.recoverNotice')}</p>}
     {kind&&<div role="alert" className="space-y-2 rounded-lg border border-destructive/40 p-3 text-sm"><p>{t(`sourceGoals.${kind}`)}</p>{kind==='errorCredentials'&&<Button variant="outline" size="sm" asChild><SpaceLink to="/sources/access">{t('sourceGoals.credentials')}</SpaceLink></Button>}</div>}
-    <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={busy||resolving||text.trim().length<3}>{t(busy?'topics.confirming':'topics.confirm')}</Button><p className="text-xs text-muted-foreground">{t('topics.confirmNote')}</p></div>
+    <div className="flex flex-wrap items-center gap-3"><Button type="submit" disabled={busy||resolving||executionBlocked||text.trim().length<3}>{t(busy?'topics.confirming':'topics.confirm')}</Button><p className="text-xs text-muted-foreground">{t(executionBlocked?'sourceGoals.completeExecutionSelection':'topics.confirmNote')}</p></div>
    </form>
   </Card>
  </div>

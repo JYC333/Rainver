@@ -5,7 +5,7 @@ import type { Run } from '../../../types/api'
 import { useRunActions } from '../useRunActions'
 
 vi.mock('../../../api/client', () => ({
-  runsApi: { quotaRecovery: vi.fn(), stop: vi.fn(), resume: vi.fn(), abandon: vi.fn(), get: vi.fn() },
+  runsApi: { quotaRecovery: vi.fn(), requestStop: vi.fn(), resume: vi.fn(), abandon: vi.fn(), get: vi.fn() },
   authorizationRequestsApi: { approve: vi.fn(), reject: vi.fn() },
 }))
 const canonical = { id: 'run-b', space_id: 'space-b', status: 'cancelled' } as Run
@@ -34,7 +34,7 @@ describe('shared Run actions', () => {
     const changed = vi.fn()
     const { result } = renderHook(() => useRunActions('run-b', scope, changed))
     await act(async () => { expect(await result.current.perform({ kind: 'stop' })).toBe(true) })
-    expect(runsApi.stop).toHaveBeenCalledExactlyOnceWith('run-b', expect.objectContaining({ spaceId: 'space-b', signal: expect.any(AbortSignal) }))
+    expect(runsApi.requestStop).toHaveBeenCalledExactlyOnceWith('run-b', expect.objectContaining({ spaceId: 'space-b', signal: expect.any(AbortSignal) }))
     expect(changed).toHaveBeenCalledExactlyOnceWith(canonical)
     expect(runsApi.get).toHaveBeenCalledWith('run-b', expect.objectContaining({ spaceId: 'space-b' }))
   })
@@ -47,12 +47,12 @@ describe('shared Run actions', () => {
   })
   it('aborts an old command when changing Run/Space and ignores its late result', async () => {
     let finish!: () => void
-    vi.mocked(runsApi.stop).mockReturnValue(new Promise(resolve => { finish = () => resolve({} as never) }))
+    vi.mocked(runsApi.requestStop).mockReturnValue(new Promise(resolve => { finish = () => resolve({} as never) }))
     const changed = vi.fn()
     const { result, rerender } = renderHook(({ id, spaceId }) => useRunActions(id, { spaceId }, changed), { initialProps: { id: 'run-a', spaceId: 'space-a' } })
     let old!: Promise<boolean>
     act(() => { old = result.current.perform({ kind: 'stop' }) })
-    const options = vi.mocked(runsApi.stop).mock.calls[0]![1]!
+    const options = vi.mocked(runsApi.requestStop).mock.calls[0]![1]!
     rerender({ id: 'run-b', spaceId: 'space-b' })
     expect(options.signal!.aborted).toBe(true)
     await act(async () => { finish(); expect(await old).toBe(false) })
@@ -69,7 +69,7 @@ describe('shared Run actions', () => {
     act(() => { pending = result.current.perform({ kind: 'resume' }) })
     await act(async () => { expect(await result.current.perform({ kind: 'stop' })).toBe(false); fail(new Error('Denied')); await pending })
     await waitFor(() => expect(result.current.error).toBe('Denied'))
-    expect(runsApi.stop).not.toHaveBeenCalled()
+    expect(runsApi.requestStop).not.toHaveBeenCalled()
     expect(changed).not.toHaveBeenCalled()
   })
   it('treats an applied command as done when only the Run reread fails', async () => {

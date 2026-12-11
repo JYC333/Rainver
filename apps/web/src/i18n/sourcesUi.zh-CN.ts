@@ -1,7 +1,7 @@
 /** UI copy: the Sources pages' followed-sources list and source loading states. */
 export const sourcesUiZhCN = {
   sources_ui: {
-    dispatch: {"queued":'监测扫描已入队',"ended":'监测扫描已结束',"queued_help": "已入队表示请求已接受，不代表处理完成。状态和结果请查看", "results_link": "任务队列", "unknown_help": "任务开始后失败，结果可能未知，且不会自动重试。请先核对任务及来源历史，再发起新操作。", "unknown_result": "结果可能未知：外部效果可能已经发生。此任务不会自动再次执行。请先查看日志和来源结果，再提交新操作。"},
+    dispatch: {failed: '监测扫描失败',"queued":'监测扫描已入队',"ended":'监测扫描已结束',"queued_help": "已入队表示请求已接受，不代表处理完成。状态和结果请查看", "results_link": "任务队列", "unknown_help": "任务开始后失败，结果可能未知，且不会自动重试。请先核对任务及来源历史，再发起新操作。", "unknown_result": "结果可能未知：外部效果可能已经发生。此任务不会自动再次执行。请先查看日志和来源结果，再提交新操作。"},
     followed: {
       region: '已关注的来源',
       title: '你关注的来源',
@@ -13,6 +13,23 @@ export const sourcesUiZhCN = {
       left_toast: '已退订该来源。它此前送达的内容仍可在资料库中阅读。',
       rejoined_toast: '已重新关注该来源',
       load_failed: '无法加载你关注的来源。{{message}}',
+    },
+    list: { load_failed: '无法加载来源设置。{{message}}' },
+    configuration_refresh_failed: '无法刷新来源设置。当前显示的设置可能已过期。',
+    unavailable_selection: '所选来源已不可用。请选择其他来源。',
+    recommendations: {
+      refreshing: '正在刷新推荐…',
+      load_failed: '无法加载来源推荐。{{message}}',
+      region: '来源推荐',
+      title: '拓宽信息覆盖范围的来源',
+      description: '你可以选择关注这些推荐来源。',
+      fallback: '这是你当前订阅范围之外的推荐来源。',
+      follow: '关注',
+      dismiss: '暂不关注',
+      mute: '静音',
+      subscribed: '已关注来源',
+      muted: '已静音推荐来源',
+      dismissed: '已忽略推荐',
     },
     detail: {
       load_failed_title: '无法加载此来源',

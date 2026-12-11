@@ -917,6 +917,14 @@ describe('hierarchical workspace publication',()=>{
 
 // Published content can outlive its original integration attempt or commit ID.
 describe('external adoption proof',()=>{
+ it('checks a 55 MB patch above the old 8 MiB proof limit',async()=>{
+  const base=await initRepository();
+  await personCommits('large.txt','sample content\n'.repeat(3_700_000),'large saved delta');
+  const source=git(['rev-parse','HEAD']);
+  const {workspaceDeltaAlreadyApplied}=await import('../src/appliedWorkspaceDelta.js');
+  expect(await workspaceDeltaAlreadyApplied(workspaceDir,base,source,source)).toBe(true);
+  expect(await workspaceDeltaAlreadyApplied(workspaceDir,base,source,base)).toBe(false);
+ });
  it('recognizes an applied patch after later independent edits without touching the real index or source files',async()=>{
   const base=await initRepository();
   await writeFile(join(workspaceDir,'feature.txt'),'feature\n');git(['add','feature.txt']);git(['commit','-qm','feature']);const source=git(['rev-parse','HEAD']);

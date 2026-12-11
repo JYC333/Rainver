@@ -20,6 +20,9 @@ export const coreUiEn = {
       instance_admin_message: 'Only the configured instance admin can open this page.',
     },
     focus_areas: {
+      name_too_long: 'Use at most {{max}} characters.',
+      choices_load_failed: 'Could not load some options for adding content.',
+      list_load_failed: 'Could not load domains.',
       new_domain: 'New domain',
       name_placeholder: 'My finances',
       creating: 'Creating…',
@@ -30,7 +33,6 @@ export const coreUiEn = {
       untitled_item: 'Untitled item',
       untitled: 'Untitled',
       load_failed_title: 'Could not load this domain',
-      load_failed_description: 'Refresh to try again.',
       back: '← Domains',
       nothing_title: 'Nothing points here yet',
       nothing_description: 'Add a project, note or knowledge item below.',

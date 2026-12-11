@@ -7,7 +7,7 @@ import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 import { externalConversation, readExternalConversationReply } from "../rooms/externalConversation.js";
 import { HttpError, type Queryable, withQueryableTransaction } from "../routeUtils/common.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import { wechatPersonalSpace } from "./wechatPersonalChat.js";
+import { personalAssistantSpace } from "../agents/personalAssistant.js";
 import { readWechatPersonalReply } from "./wechatPersonalReply.js";
 import { MAX_OUTBOUND_TEXT_BYTES } from "./ilink.js";
 
@@ -41,21 +41,21 @@ export function wechatLookupIntent(text: string) {
   return { kind, query } as const;
 }
 
-export async function createWechatLookup(db: Queryable, userId: string, intent: { kind: WechatLookup["kind"]; query: string }): Promise<WechatLookup> {
+export async function createPersonalLookupPointers(db: Queryable, userId: string, intent: { kind: WechatLookup["kind"]; query: string }, auditSearch = false): Promise<WechatLookup> {
   if (intent.kind === "history") {
     return { kind: "history", preview: intent.query ? true : undefined, sessions: await new PgSessionRepository(db).findOwnHistory(userId, intent.query, limit) };
   }
-  const result = await new CrossSpaceRetrievalService(db, false).search({ userId, query: intent.query, maxResults: limit });
+  const result = await new CrossSpaceRetrievalService(db, auditSearch).search({ userId, query: intent.query, maxResults: limit });
   return { kind: "materials", preview: true, ids: result.items.map(item => item.pointer.pointer_id) };
 }
 
-async function resolveLookup(db: Queryable, userId: string, raw: unknown) {
+export async function resolvePersonalLookupPointers(db: Queryable, userId: string, raw: unknown) {
   const parsed = lookupSchema.safeParse(raw);
   if (!parsed.success) throw new HttpError(404, "WeChat result unavailable");
   const lookup = parsed.data;
   if (lookup.kind === "materials") {
     const { items } = await new CrossSpaceRetrievalService(db).resolve(userId, lookup.ids);
-    return items.map(item => ({ title: item.title, space: item.space_name, text: item.snippet ?? "" }));
+    return items.map(item => ({ title: item.title ?? null, space: item.space_name, text: item.snippet ?? "" }));
   }
 
   const repo = new PgSessionRepository(db);
@@ -75,7 +75,7 @@ async function resolveLookup(db: Queryable, userId: string, raw: unknown) {
       : await repo.listMessages(ref.space_id, userId, ref.id, 10, 0);
     if (!messages) continue;
     items.push({
-      title: session.title,
+      title: session.title ?? null,
       space: space.name,
       text: messages.map(message => message.content.slice(0, 4000)).join("\n\n"),
     });
@@ -185,7 +185,7 @@ async function historyPreviews(db: Queryable, userId: string, generation: string
             AND project_id IS NULL AND project_folder_id IS NULL FOR SHARE`,
         [ref.space_id, userId, ref.id],
       );
-      if (!source.rowCount || ref.space_id !== await wechatPersonalSpace(db, userId)) return null;
+      if (!source.rowCount || ref.space_id !== await personalAssistantSpace(db, userId)) return null;
       const session = await repo.getSession(ref.space_id, userId, ref.id);
       if (!session) return null;
       const messages = await repo.listMessages(ref.space_id, userId, ref.id, 1, 0);
@@ -213,7 +213,7 @@ export async function prepareWechatLookupRelease(db: Queryable, userId: string, 
     : await historyPreviews(db, userId, generation, lookup.sessions);
   if (!items?.length) return null;
   const spaces: Array<{ id: string; notify: boolean }> = [];
-  const personalSpaceId = await wechatPersonalSpace(db, userId);
+  const personalSpaceId = await personalAssistantSpace(db, userId);
   if (!personalSpaceId) return null;
   for (const id of [...new Set(items.map(item => item.spaceId))].sort()) {
     await db.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`runtime-egress-settings:${id}`]);
@@ -273,10 +273,10 @@ export async function readWechatResult(db: Queryable, userId: string, receiptId:
     )).rows[0];
     if (!receipt?.lookup_pointers) throw new HttpError(404, "WeChat result unavailable");
     if (!personalReplyPointer.safeParse(receipt.lookup_pointers).success) {
-      return { items: await resolveLookup(tx, userId, receipt.lookup_pointers) };
+      return { items: await resolvePersonalLookupPointers(tx, userId, receipt.lookup_pointers) };
     }
     if (receipt.personal_run_id) {
-      const space = await wechatPersonalSpace(tx, userId);
+      const space = await personalAssistantSpace(tx, userId);
       const answer = space && await readWechatPersonalReply(tx, space, userId, receipt.personal_run_id);
       if (answer && answer.status === "ready" && "content" in answer && answer.content) {
         return { items: [{ title: null, space: null, text: answer.content }] };

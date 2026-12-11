@@ -120,6 +120,7 @@ export const ProposalAcceptResultTypeSchema = z.enum([
   "gmail_digest",
   "gmail_setup",
   "gmail_read_delegation",
+  "project_member_mailbox_approval",
   "gmail_private_read",
   "gmail_private_check",
   "agent_version",

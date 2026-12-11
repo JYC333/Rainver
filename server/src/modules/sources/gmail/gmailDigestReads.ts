@@ -85,6 +85,7 @@ export interface GmailDigestReadRequest {
   spaceId: string; ownerUserId: string; connectionId: string; kind: GmailDigestKind;
   window: { start: Date; end: Date };
   sentFrom?: string;
+  backfillSent?: readonly string[];
   /** Rule digests and application updates: the frozen message ids of this delivery. */
   ids: readonly string[] | null;
   pageToken: string | null;
@@ -172,7 +173,7 @@ export async function readGmailDigestPage(config: ServerConfig, pool: Pool, inpu
     const at = internalDateIso(full.internalDate);
     if (gmailId(full.id) !== id || !at || !Array.isArray(full.labelIds)) throw new GmailReadError(502, "gmail_upstream_error");
     const sent = input.kind === "application" && labels.includes("SENT");
-    if (labels.some((label) => GMAIL_AGENT_EXCLUDED_LABELS.has(label)) || (sent && !(Date.parse(at) >= sentFromMs))) {
+    if (labels.some((label) => GMAIL_AGENT_EXCLUDED_LABELS.has(label)) || (sent && !(Date.parse(at) >= sentFromMs) && !input.backfillSent?.includes(id))) {
       if (input.kind !== "daily") excludedIds.push(id);
       continue;
     }

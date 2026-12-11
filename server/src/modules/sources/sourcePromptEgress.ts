@@ -73,7 +73,8 @@ export async function assertSourceEgressAllowedForDestination(
   }
 }
 
-async function resolveAgentPromptEgressDestination(
+/** Where an Agent's prompt goes under its selected (or default enabled) runtime Profile. */
+export async function resolveAgentPromptEgressDestination(
   db: Queryable,
   spaceId: string,
   agentId: string,

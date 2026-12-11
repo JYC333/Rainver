@@ -99,7 +99,7 @@ navigation, metadata, and domain actions.
   the selection and the draft for a retry. Summary-only annotations cannot be
   selected.
 - Comment drafts (`commentDrafts.ts`) live outside the component lifecycle in
-  this tab's memory only, keyed by Space, document and annotation. Leaving the
+  this tab's memory only, keyed by user, Space, document and annotation. Leaving the
   Reader by any route (Shell links, browser history, programmatic navigation,
   document switches) keeps them; returning restores them with a visible
   "unsent comments" cue. Sending is claimed in the same store: a comment being
@@ -222,6 +222,15 @@ navigation, metadata, and domain actions.
   a fixed 15px; block hover offsets apply only inside the Reader column, and only
   for a fine pointer (`hover: hover`), so a tap never leaves a block lit.
 
+Project Reader offers **Save selection to Project Notes** on the current
+deterministically extracted original. It creates a private Project Note with
+a source link and the original's Source lineage. The server verifies the
+selection as contiguous text in the retained Reader document, using line breaks
+between text blocks just as the editor does for paragraphs and table cells.
+The Reader's **Citing notes**
+panel opens the exact paragraph on an accessible Note. See the [Notes module
+guide](../modules/knowledge-base.md) for the shared backlink contract.
+
 ### Retained Source reading versions
 
 The Source Reader header's **Version history** opens a paginated list of retained
@@ -272,10 +281,264 @@ position. No web Reader surface shows `research_notebook` (a Note opens in the
 Notes editor), so no position is recorded for it. Reading-list progress, previous/next and "mark read and next" are Library
 features over the unified Reading list (source items only).
 
+- **Document body for the personal Assistant** (`GET /api/v1/reader/documents/:type/:id`,
+  `reader.documents.get`, `modules/reader/personReads.ts`): the browser route is
+  the shared entry and keeps its body and effect (a Source item read marks it
+  opened, with `origin` for B54). The Assistant's model read and the person's
+  card (`PersonReadInput.model` / `redisplay`) resolve the same document with
+  the same gates, parse and fallback, no file read inside the read's
+  transaction and nothing marked opened (`inlineReaderDocument`): the card from
+  inline bodies only; the model also from a Source item body kept in a file,
+  which the account read prepares before each attempt's snapshot opens, on
+  that read's own connection — no transaction open on it, holding only the
+  person's Assistant lock, never a second connection of the pool, which a full
+  pool would never give while every other holder waits for that lock
+  (`PersonReadEntry.prepareModelRead` → `prepareReaderFiles`, the writers'
+  sealed preparation, run by `withRepeatableRead`'s `beforeAttempt(attempt, db)`,
+  so an attempt run again after a serialization failure or a moved body pointer
+  prepares the files its own snapshot names, never reusing an earlier
+  attempt's) and the read uses only as sealed. Preparation is bounded and
+  comes after the cheap refusals: in the Space the selector reads, never for
+  a selector withheld before reading, and only once the passage selector parses
+  (`passageQuery`), the launch may still read (`launchReads`, the same
+  predicate the snapshot checks locked), that Space still has the person as an
+  active member and its model egress on (`sourceVerdict`) and the item, then each body version whose file
+  would be read (the extracted Artifact, or the snapshot the Reader fell back
+  to, each through its own gate as the person alone with its whole Source
+  lineage), is released to this launch's model as the read's row would carry
+  it (`ModelPreparationGates.released`: the delivery's own
+  `personalSourceRelease`, unlocked, recording nothing; `prepareReaderFiles`'
+  `admit`, judged before that version's file is opened). A refused version's
+  file is never read and stops the preparation; the read's row then names that
+  version (`inlineReaderDocument`'s `candidate`), so the snapshot withholds it
+  as `source_not_released` whether its file exists, is missing or its body is
+  inline, while the person's own Reader still shows it; the model's preparation
+  is sealed and kept even when the item then resolves to no document (an open
+  body that does not parse, its fallback refused and no excerpt:
+  `prepareReaderFiles`' `unresolved: "keep"`), so the read names the refused
+  version rather than an earlier one it gave — otherwise no
+  file is read and the snapshot refuses or withholds exactly as before; one
+  document, each version's file read once, at most `READER_BODY_FILE_MAX_BYTES`, and once
+  a file cannot be read no fallback file after it is read (`stopAtUnreadable`:
+  the document is withheld whole then). What the preparation read, gave or
+  refused is bound to the version it was read for — its Artifact, the snapshot
+  whose body it is, and the path (`ReaderFilePreparation`'s `bodyKey`), never the
+  path alone: two versions naming one file are prepared and judged each for
+  itself, and a version the sealed preparation did not capture is
+  `ReaderPreparationStale` though another version's file sits at that path. The card is
+  re-read through that gate (so it sees a revocation) and given the document's
+  type, id and title alone — never its text; a Source item whose shown body is
+  in a file and that has no excerpt to fall back on is given its own title,
+  read under the same Reader gates, and a Source snapshot whose body is in a
+  file its body Artifact's own title, the one the Reader shows for a body that
+  names none (`inlineReaderDocument`'s `title`). The model is
+  given a document from any Space the person is an active member of whose own
+  model egress setting is on — the Personal Space, a Team or a Household alike,
+  by the person's own Reader gate and that switch, judged live at each read with
+  no disclosure (ADR 0013, 2026-12-06 amendment); a non-Personal Space's
+  document is recorded in that Space's egress ledger, announced by pointers to
+  its members under its live notification setting and pinned with its reader
+  authority, as any read of that Space is, and a continued context stops once the
+  switch is off, the person's Source access or membership ends (`personReadsDb`
+  "gives the model a Team Space's Reader document"). The person's Reader gate is
+  the Reader's own, read as the person alone in full: a Source item through the
+  Reader's document gate (`sourceItemReaderBodyReadClause`, the release's `reader`
+  item gate) — so a reader the Source's consent names is given the body whether
+  or not they ever subscribed, as the Reader opens it for them, but never a Space
+  owner or admin through the consent's admin admission (oversight) — and the body
+  version through its own gates in full; the model read, its file preparation and
+  a continued context (queue and bind) judge that same gate, and no other read's
+  item gate changes (the Library's `sources.items.get` still follows
+  subscriptions). Each member's content egress notice of such a read is a Reader
+  body group (`EgressGroup.reader`, notices marked `reader_groups` 1): its item,
+  Artifact and snapshot are shown to a member only when that member reads them as
+  this read's release does (`readerBodyRootsReadable`: the Reader's item gate, the
+  Artifact with its whole Source context and the snapshot with its connection's
+  consent, in full, no oversight) — when the notice is written, read back and
+  judged as told — so a named reader who never subscribed is told and a member who
+  reads only the Artifact's summary, or the snapshot's row without its Source's
+  consent, is not; an earlier build's unmarked notice is judged so when its
+  receipt proves a Reader body read (`personReadsDb` "gives a Team Reader body to
+  a reader its Source's consent names who never subscribed"; without such a
+  receipt — none linked, or its Run since deleted with its ledger — it keeps the
+  general gates it was written under). Within one Run a Reader body group is
+  counted as told only by an earlier Reader body group of the same whole root
+  (the item and the very body version shown), and never tells or is told by a
+  group of the general gates, so a general read and a Reader read of the same
+  item are each announced in either order and each withdrawn only by its own
+  gate (`personReadsDb` "announces one Run's general-gate reads and Reader body
+  reads"). A research Note section's notice holds its Note (`space_object`)
+  alone, which no Reader body gate judges: it is written as a general-gate
+  group, as an earlier build's notice of it is recovered, so within one Run it
+  tells and is told by either and by the Note's general read (`personReadsDb`
+  "classifies a Team research Note section") — and only a Source item's or a
+  research Note section's: its type, id, title and one passage of its plain text in whole characters
+  (`readerPassage`, `modules/reader/passage.ts`: `text_offset`/`text_limit` in
+  UTF-16 code units, default 8,000, at most 16,000, cut shorter where its
+  serialized form would outgrow 16,000 characters — measured only at
+  whole-character ends — but always at least one character, so a character of
+  two code units is given whole even at `text_limit` 1 and an offset inside one
+  starts at it; every passage before the end moves on), its `text_version` and
+  `next_text_offset` while text remains — never `content_json`, hashes, version
+  ids, Source URI or reading state. `text_version` is keyed with the instance's
+  master key over the item, the body version shown and that version's revision
+  (an Artifact's or snapshot's `access_revision`, or the excerpt's
+  `excerpt_revision`; for a research Note, `notes.version`); a passage after the
+  first must name it, and is refused (409) once the text changed, so passages of
+  two texts are never joined. That refusal is the entry's `modelRefusal`
+  (`PersonReadEntry`): `entryDelivery` tells it only after the document's own
+  Reader gate, the shown body version's own gates and the whole Source release
+  let the document through, and before anything is collected — so with the
+  Source closed to this model, a Note drawn from a Source it may not receive or a
+  body file that cannot be read, an earlier, current or made-up `text_version` is withheld
+  exactly as a fresh read is (a lost Reader gate is the same 404 for every
+  version), and a refusal it does give delivers, logs and pins nothing
+  (`personReadsDb` "refuses reading on a changed Reader text (409) only after …").
+  A snapshot or research report selector is withheld before reading. An item
+  whose shown body is in a file is given that file's text as the preparation
+  sealed it, its `text_version` also keyed on the text of that file alone —
+  the one the version shown parses from, never another file read on the way
+  to it (a file rewritten in place at the same path refuses reading on); it is
+  withheld as `unverifiable_source` — never given the fallback version — when
+  the file could not be read (missing, not a regular file, over the bound) or
+  was never read, but only once the item's own Reader gate, the version the
+  read resolved (its Artifact and snapshot through their own gates) and the
+  whole Source release let the document through
+  (`PersonReadEntry.modelRowUnverified`, judged by `entryDelivery` after the
+  release, the row attributed to the item and that version): with the item's or
+  that version's Source closed to this model it is withheld as
+  `source_not_released` whether the file exists, is missing or the body is
+  inline, and no file is read, so nothing tells the model whether a file it may
+  not receive exists. An attempt whose preparation did not hold what its
+  snapshot shows — the body version moved after it sealed
+  (`ReaderPreparationStale`, marked on the preparation as `stale`; the version
+  the snapshot resolved is kept as the row's `candidate`), or a gate that
+  skipped it (the Space's egress, the item's or the version's Source) opened
+  before the snapshot — and that would withhold the document as unverifiable is
+  run again, prepared anew, while attempts remain (`PreparationUnsettled`); only
+  the last withholds it, judged on the version its own snapshot resolved: one
+  whose Source is closed is withheld as `source_not_released` in any attempt,
+  never retried for it (`personReadsDb` "prepares a file-backed Reader body for the
+  model again before every attempt", "prepares a file-backed Reader body for
+  the model only for a model the item's Source may reach", "binds a prepared
+  Reader body to the very version it was read or refused for", "binds a
+  prepared Reader body to its snapshot as well as its Artifact and path"). Its pins are
+  an inline body's (the Artifact's `access_revision` covers `storage_path`, not
+  the file's bytes): stored body files are write-once. No writer rewrites one
+  in place — extraction's raw snapshots, Custom Source outputs and materialized
+  Run files each go to a new path named by a fresh id, a Reader document
+  version is a new inline Artifact (`storeSourceReaderArtifact`) and moves the
+  item's pointer, and retention removes a file (which then cannot be read and
+  is withheld) — so a body's bytes change only with its pointer, which the
+  pins and every attempt's preparation follow. A rewrite at the same path is
+  outside that contract (an out-of-band change on disk): reading on across it is
+  refused and the next read gives the new bytes, but a context continued from
+  before it is judged by the pins alone (`personReadsDb` "gives the model a
+  Personal Space Source item's Reader text kept in a file"). Account reads
+  are made by Web Runs only; a Web turn's read of such a body — given or
+  withheld — in the personal Session that WeChat continues marks that Session
+  as any account read does (`personal_web_retrieval`), so the WeChat side skips
+  that turn's reply and refuses the next WeChat message as Web-only; a withheld
+  read records no Source and reads no file. That shared-Session gate is checked
+  on a synthetic Session (`personReadsDb` "keeps a file-backed Reader body read
+  on Web off the WeChat side of the shared personal Session"), and end to end
+  through the WeChat bridge over a synthetic iLink transport (`roomsDb.suite`
+  "simulates the WeChat bridge end to end around a Web Reader body read", and
+  "refuses a WeChat personal reply at the bridge's preflight"): a WeChat message
+  received through iLink becomes a personal turn whose reply the bridge sends; a
+  second message's turn, linked to its receipt by the bridge, finishes with its
+  reply unsent; after a Web turn of that same Session reads a file-backed Reader
+  body, the bridge's check before sending refuses that pending reply (the receipt
+  settled `skipped`, nothing sent) — and a reply already planned and claimed
+  before the Web read is refused by the per-part preflight's fresh read (settled
+  `failed`, never replayed); the next WeChat message starts no turn and is
+  answered by the Web-only notice alone, word for word, no send carrying the body.
+  That is a simulation (no real iLink, phone or account); a real WeChat
+  round-trip, and a Room's own Reader body path, remain unverified. A research Note section is
+  pinned on its Note through the Note's own gate in full (`ownGated`
+  `space_object`, as `notes.get` reads it: its Space, its access and every Source
+  its provenance names releasing it to this model), so a Note drawn from a Source
+  this model may not receive is withheld and a new such link stops a continued
+  context; an edit of the Note does not by itself stop one (its root pins access,
+  not text), only reading on across it (`personReadsDb` "gives the model a
+  Personal Space research Note section's Reader text"). A Source item is
+  pinned on the Source item read as the person alone in full (`own` gate, which
+  for a full delivery also pins `source_items.excerpt_revision`: migration 0053's
+  trigger advances it on every in-place change of the excerpt by any writer and
+  never rewinds it, so an excerpt changed and later restored still stops a
+  context) and on the shown body version through its own gate in full
+  (`ownGated` artifact and snapshot, without oversight), so revocation, a changed
+  body or a Source that stops releasing it stops a continued context at the
+  queue, the bind and history. A receipt without `reader_body_projection` 1
+  (`READER_BODY_PROJECTION`) stops its Run (`personReadsDb` "gives the model a
+  Personal Space Source item's Reader text one passage of whole characters",
+  "pins a Source item's excerpt given as its Reader text"; `readerPassage.test.ts`).
 - **Reading position** (`reader_positions`, `modules/reader/positions.ts`,
   `useReaderPosition`): private per person and document, never shared, never
   read status. `GET/PUT /api/v1/reader/documents/:type/:id/position` pass the
-  document's own Reader gate on every call. A report carries the document
+  document's own Reader gate on every call. The GET is shared with the Web
+  personal Assistant (`reader.documents.position`, `modules/reader/personReads.ts`):
+  same gate, body and refusals; its model receives a position only from the
+  person's Personal Space (a Team's is withheld whole, so its ledger and notice
+  never name the document), progress and times only, never the quote, text before
+  it, offsets or hashes, and a Source snapshot's or a research report's position
+  never reaches it — a snapshot's position, none or refusal alike, decided from the
+  selector before the Assistant's read touches the document or position, while the
+  browser and the person's card keep it (see [agents](../modules/agents.md)). The
+  person's own document Note association (`GET .../note`, `reader_document_notes`,
+  `ReaderDocumentNotes.get`) is shared the same way (`reader.documents.note`): the
+  browser keeps its body; the model gets only the Note's id and status, from the
+  Personal Space alone, never a Source snapshot's, attributed to the document and
+  the Note through their own gates at summary level. The person's annotations of
+  a document (`GET .../annotations`, `PgAnnotationRepository.listAnnotations`) are
+  shared too (`reader.documents.annotations`): the browser keeps its body; the
+  model gets, from the Personal Space alone and while its model egress is open,
+  each annotation's type, quoted text, label, colour, anchor state and times —
+  never its anchor, owner or sharing, nor a Source snapshot's or a research
+  report's — each only while the person reads it in full through its own gate
+  (pinned to `reader_annotations.access_revision`, migration 0051) and the
+  document through its own gate in full, its lineage walked through the
+  document so a Source that does not release it to the model withholds it.
+  The list pages by `limit`/`offset` when asked (`{ items, limit, offset }`);
+  for the model alone, an annotation whose quote does not fit even alone is
+  read by `annotation_id`, one passage of its quote at a time (`text_offset`,
+  `text_limit`, `text_version`; the browser route ignores these keys).
+  An annotation's discussion threads (`GET /annotations/:annotationId/threads`,
+  `PgCommentRepository.listThreads`) are shared the same way
+  (`reader.annotations.threads`): the browser keeps its body; the model gets,
+  from the Personal Space alone, each thread's id, status and times with its
+  comments' text and times, never their authors. Each thread and comment given
+  is pinned as itself at its generation (`readableReaderDiscussionRoots`,
+  `access_revision` of `reader_comment_threads` / `reader_comments`, migration
+  0053: a thread's archive and restore, a comment's text and status), so
+  archiving one thread or one comment alone stops a context given it, and so
+  does restoring it or rewriting the comment since, even with no check between.
+  A Source item's retained
+  versions (`GET /source-items/:itemId/versions` and `.../versions/:snapshotId`,
+  `ReaderSourceVersions`) are shared too (`reader.source_versions.list`,
+  `reader.source_versions.get`) in any Space the person reads: the browser
+  keeps its bodies and refusals; the model gets each version's id, capture time
+  and whether it is current, and an earlier version's text one passage at a
+  time under the item's Reader gate and the version's own snapshot and Artifact
+  gates, refused (409) once that text changed.
+  A Source item annotation records the body version it quotes
+  (`body_version_json`, migration 0052: the extracted Artifact, the extracted
+  snapshot fallback, or neither for the excerpt) as a proof bound to its quote
+  (`proof: quote_range_v2`, `quote_sha256`; an earlier build's `quote_slice_v1`,
+  checked with a `slice` that truncates or clips its range, is never taken as
+  stored but judged again on the inline body of the Artifact it names at its
+  `utf16` range, and proves nothing for the excerpt, a range of another unit, or a
+  body that cannot be re-read so). Create sends `document_version`;
+  the server reads the body the Reader actually shows (the same visibility,
+  parse and fallback choice, inline bodies only, never a file inside the write
+  transaction) and records the proof only when the claim names exactly that
+  version and the quote is that body's normalized text at the anchor's range.
+  Range replace records it only when the new quote is that slice of the
+  hash-checked document at its new range. Otherwise the annotation is kept for
+  the person with no proof. That version is pinned through its own gates and
+  closes the annotation's Source lineage; an annotation without a proof, with a
+  version recorded before quotes were checked (no `proof`), or with a proof of
+  another quote is withheld from the model. A report carries the document
   version it was measured on (`content_hash`, `structure_hash`), the place
   (`block_index`, `pm_pos`, `text_offset`, ≤200-char quote, ≤80-char text
   before), its progress fraction and the time it was measured.
@@ -347,6 +610,9 @@ features over the unified Reading list (source items only).
   `GET/PUT /api/v1/reader/preferences/appearance`), so it follows them across
   devices and Spaces. Applied at once as column custom properties; saved 0.5 s
   after the last change; a failed save says so and keeps what is shown.
+  The person's Web personal Assistant reads the same value through its
+  `reader_appearance` account selector (`ReaderAppearanceSettings.forUser`;
+  see [agents.md](../modules/agents.md#account-personal-assistant)).
 - **Contents** (`[`): the document's headings, current section marked, docked
   left when the row is at least 1180 px wide and otherwise laid over the text;
   overlays never stack (opening one closes the other).
@@ -371,8 +637,8 @@ features over the unified Reading list (source items only).
   annotation offers Undo, which is real: the server restores the archived row
   (owner only, `PATCH status: active`, and only while the document is readable
   — creation's rule) with its comment threads; an unsent draft is not
-  restored. The restored annotation joins the list only under the authority
-  epoch the Undo started in. Evidence and proposal actions keep their meaning:
+  restored. Undo requires the Reader, session, document and annotation
+  authority that removed it. Evidence and proposal actions keep their meaning:
   evidence is saved directly, proposals wait for review.
 - **Motion and focus**: smooth scrolling, flashes and transitions are off under
   `prefers-reduced-motion`; every Reader control has a visible focus ring.
@@ -429,9 +695,12 @@ The whitelist reuses `safeAppPath`, accepts only canonical paths and exact query
 shapes with real calendar dates, and rejects extra query, fragments, encoding,
 external paths and Project mismatches. Undated legacy edition entries remain
 valid. The return label for either edition is Daily editions / 每日版.
-The day briefing used for previous/next navigation is reread on a Space change;
-old briefing responses cannot restore names or links from the earlier scope.
-Initial document reads, like reloads, discard replies from an ended session.
+The Library Reader clears its body, annotations and tools during render when
+the session, user, Space or Project context changes. A different day within
+the same scope refreshes the briefing navigation and keeps the open article.
+Old briefing and document replies cannot restore the earlier scope. Reading
+list neighbours and return positions stored in the tab require the same user,
+Space and list address. Older entries without a user are ignored.
 Reader extraction results/failure details fallback, header metadata, Inspector
 selection/comments/actions and notebook copy use the shared browser locale catalog.
 Annotation/open-thread counts use i18next plural rules (English one/other; Chinese

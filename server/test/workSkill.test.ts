@@ -49,6 +49,22 @@ describe("the Skill a Run is given", () => {
     expect(renderWorkSkill(ungranted)).not.toContain("artifact.submit");
     expect(workSkillPromptPointer("/host/SKILL.md", ungranted)).not.toContain("artifact.submit");
   });
+
+  it("gives Project discovery instructions on fresh and resumed turns with the Web account-read grant", () => {
+    const options = workSkillOptionsForRun(run({
+      session_id: "session-1",
+      permission_snapshot_json: grants("personal.account.read"),
+    }));
+    const skill = renderWorkSkill(options);
+    expect(skill).toContain('{"kind":"projects","status":"active"}');
+    expect(skill).not.toContain("You are talking with a person inside a Rainver Project");
+    expect(skill).not.toContain("Read the Project's state before recommending anything");
+    for (const resumed of [false, true]) {
+      expect(workSkillPromptPointer("/host/SKILL.md", options, resumed)).toContain("before asking the person for its exact name");
+    }
+    expect(workSkillPromptPointer("/host/SKILL.md", workSkillOptionsForRun(run({ session_id: "other" }))))
+      .not.toContain("personal.account.read");
+  });
 });
 
 it.each([null,'goal-session'])('gives a Sources goal Run only its actual actions with Session %s',sessionId=>{

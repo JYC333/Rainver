@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { __setNetworkRetryDelayForTests, __setProviderHttpClientForTests, completeProviderChat, completeProviderEmbedding, completeProviderRerank, completeProviderText, ProviderInvocationError } from "../src/modules/providers/invocation/invocation.js";
 import { orderPoolMembers, type InvocationTarget, type PoolOutcome, type ProviderCommandStore, type ProviderTaskChainEntry } from "../src/modules/providers/commands/store.js";
 import type { UsageObservation } from "../src/modules/usage/index.js";
@@ -1681,4 +1681,16 @@ describe('single-attempt Think auxiliary invocations',()=>{
   const common={provider_id:'first',single_attempt:true as const,metering:{subject_user_id:'user-1'},spend:{kind:'person' as const,user_id:'user-1'}};
   await expect(kind==='embedding'?completeProviderEmbedding(store,'space-1',{...common,inputs:['Question']}):completeProviderRerank(store,'space-1',{...common,query:'Question',documents:['Document']})).rejects.toBeDefined();expect(sends).toBe(1);
  });
+});
+
+
+it("leaves fallback target loading until a preceding provider exhausts its candidates", async () => {
+  const store = makeStore({ primary: target("primary", [{ member: "one", key: "k" }], { fallback_provider_ids: ["unused"] }) }, []);
+  const reads = vi.spyOn(store, "getInvocationTarget");
+  scriptedHttp([{ status: 200 }]);
+  await completeProviderText(store, "space-1", {
+    provider_id: "primary", system: "sys", user: "hello",
+    spend: { kind: "person", user_id: "user-1" }, metering: { subject_user_id: "user-1" },
+  });
+  expect(reads.mock.calls.map(call => call[1])).toEqual(["primary"]);
 });

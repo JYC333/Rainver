@@ -1,5 +1,6 @@
 import type {SourceGoalDetail} from '@rainver/protocol'
 import {useAppTranslation} from '../../i18n'
+import {formatDateTime} from '../../i18n/format'
 import {SpaceLink} from '../../core/spaceNav'
 import {safeHttpUrl} from '../../lib/safeHttpUrl'
 
@@ -30,7 +31,7 @@ export function SourceGoalPreviewResult({preview,pending,sources}:{preview?:Prev
  return <>
   {preview.status==='running'?<p role="status">{text('previewWorking')}</p>:preview.status==='partial'?<p role="status">{text('partial')}</p>:null}
   {expired&&<p role="status">{text('previewExpired')}</p>}
-  {preview.result_json.observed_at&&<p className="text-xs text-muted-foreground">{text('previewChecked')}: {new Date(preview.result_json.observed_at).toLocaleString()}</p>}
+  {preview.result_json.observed_at&&<p className="text-xs text-muted-foreground">{text('previewChecked')}: {formatDateTime(preview.result_json.observed_at)}</p>}
   {preview.result_json.contributions.map(c=>{
    const validation=c.validation as {errors?:unknown;filtered_count?:number}|undefined
    const errors=c.error?[c.error]:Array.isArray(validation?.errors)?validation.errors.filter((e):e is string=>typeof e==='string'):[]
@@ -42,7 +43,7 @@ export function SourceGoalPreviewResult({preview,pending,sources}:{preview?:Prev
     {!items.length&&!messages.length&&<p role="status" className="text-sm">{text('previewEmpty')}</p>}
     {typeof validation?.filtered_count==='number'&&validation.filtered_count>0&&<p className="text-xs text-muted-foreground">{t('sourceGoals.previewFiltered',{count:validation.filtered_count})}</p>}
     {c.status!=='succeeded'&&<SpaceLink className="text-sm underline" to={`/sources/${c.source_connection_id}`}>{text('sourceSettings')}</SpaceLink>}
-    {items.map(i=><article key={i.external_id} className="space-y-1 border-t border-border py-3"><a className="font-medium underline" href={safeHttpUrl(i.source_uri)??undefined} target="_blank" rel="noreferrer">{i.title}</a><p className="text-xs text-muted-foreground">{i.published_at?new Date(i.published_at).toLocaleString():text('unknownTime')}</p>{i.excerpt&&<p className="text-sm">{i.excerpt}</p>}{(c.coverage as {verification?:string}|undefined)?.verification==='agent_provided_unverified'&&<p className="text-xs text-muted-foreground">{i.reading_content?t('reading.materialPreparedPreview'):t('reading.materialLinkOnlyPreview')}</p>}</article>)}
+    {items.map(i=><article key={i.external_id} className="space-y-1 border-t border-border py-3"><a className="font-medium underline" href={safeHttpUrl(i.source_uri)??undefined} target="_blank" rel="noreferrer">{i.title}</a><p className="text-xs text-muted-foreground">{formatDateTime(i.published_at,{fallback:text('unknownTime')})}</p>{i.excerpt&&<p className="text-sm">{i.excerpt}</p>}{(c.coverage as {verification?:string}|undefined)?.verification==='agent_provided_unverified'&&<p className="text-xs text-muted-foreground">{i.reading_content?t('reading.materialPreparedPreview'):t('reading.materialLinkOnlyPreview')}</p>}</article>)}
    </section>
   })}
  </>

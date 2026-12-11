@@ -5,7 +5,7 @@ import { getDbPool } from "../../src/db/pool.js";
 import { buildJobHandlerRegistry } from "../../src/modules/jobs/workerRuntime.js";
 import { JobWorker } from "../../src/modules/jobs/worker.js";
 import { PgJobQueueRepository } from "../../src/modules/jobs/repository.js";
-import { resolveProviderCommandStore } from "../../src/modules/providers/commands/store.js";
+import { __setProviderCommandStoreForTests, resolveProviderCommandStore, type ProviderCommandStore } from "../../src/modules/providers/commands/store.js";
 import { __setProviderHttpClientForTests } from "../../src/modules/providers/invocation/invocation.js";
 import { PROVIDER_TASK_RUN_JOB_TYPE } from "../../src/modules/runs/providerTaskRunHandler.js";
 import { openAiChatResponse } from "./piAiHttp.js";
@@ -127,4 +127,37 @@ export async function performQueuedProviderTaskJob(
     if ("job_id" in result && result.job_id === job.id) return result;
   }
   throw new Error(`The worker never claimed the job of Run ${runId}`);
+}
+
+/**
+ * The production provider store with hooks in the two windows a send gate must cover: right after
+ * the call resolved its `InvocationTarget`, and after each attempt transaction committed (its
+ * post-commit usage attribution), before that attempt's request is prepared and fetched.
+ */
+export function interceptProviderWindows(config: ServerConfig, hooks: {
+  afterTarget?: () => Promise<unknown>;
+  targetWhen?: () => boolean;
+  afterAttemptCommit?: (attempt: number) => Promise<unknown>;
+}): void {
+  const real = resolveProviderCommandStore(config);
+  let attempts = 0, resolved = false;
+  __setProviderCommandStoreForTests(new Proxy(real, {
+    get(target, prop) {
+      if (prop === "getInvocationTarget") {
+        return async (...args: Parameters<ProviderCommandStore["getInvocationTarget"]>) => {
+          const invocationTarget = await target.getInvocationTarget(...args);
+          if (!resolved && (hooks.targetWhen?.() ?? true)) { resolved = true; await hooks.afterTarget?.(); }
+          return invocationTarget;
+        };
+      }
+      if (prop === "resolveUsageAttribution") {
+        return async (input: Parameters<ProviderCommandStore["resolveUsageAttribution"]>[0]) => {
+          if (input.run_id) { attempts += 1; await hooks.afterAttemptCommit?.(attempts); }
+          return target.resolveUsageAttribution(input);
+        };
+      }
+      const value = Reflect.get(target, prop, target) as unknown;
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  }));
 }

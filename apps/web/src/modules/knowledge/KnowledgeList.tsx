@@ -7,6 +7,7 @@ import { Input } from '../../components/ui/input'
 import { Label } from '../../components/ui/label'
 import { Select } from '../../components/ui/select'
 import { Skeleton } from '../../components/ui/skeleton'
+import { useAppTranslation } from '../../i18n'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { fmt, KNOWLEDGE_ITEM_KINDS, KNOWLEDGE_STATUSES, KNOWLEDGE_VISIBILITIES } from './utils'
 import type { RetrievalSearchResult } from '../../types/api'
@@ -22,6 +23,8 @@ interface KnowledgeListProps {
   items: KnowledgeItemSummary[]
   total: number
   loading: boolean
+  loadError?: string | null
+  onRetry?: () => void
   hasOperationalSpace: boolean
   filters: KnowledgeFilters
   onFiltersChange: (filters: KnowledgeFilters) => void
@@ -36,6 +39,8 @@ export default function KnowledgeList({
   items,
   total,
   loading,
+  loadError,
+  onRetry,
   hasOperationalSpace,
   filters,
   onFiltersChange,
@@ -45,6 +50,7 @@ export default function KnowledgeList({
   searchResults = null,
   onSearchResultOpen,
 }: KnowledgeListProps) {
+  const { t } = useAppTranslation()
   const filtersActive = filters.knowledgeKind !== '' || filters.status !== 'active' || filters.visibility !== '' || filters.q.trim() !== ''
   const showingSearch = searchResults !== null
   const displayedCount = showingSearch ? searchResults.length : items.length
@@ -55,7 +61,7 @@ export default function KnowledgeList({
       <div className="flex flex-col gap-3 mb-4 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <CardTitle>{showingSearch ? 'Search Results' : 'Items'}</CardTitle>
-          <p className="text-xs text-muted-foreground mt-1">Showing {displayedCount} of {displayedTotal} total.</p>
+          {!loading && loadError == null && <p className="text-xs text-muted-foreground mt-1">Showing {displayedCount} of {displayedTotal} total.</p>}
         </div>
         <div className="flex flex-wrap gap-2 items-end">
           <div className="min-w-[140px]">
@@ -69,9 +75,10 @@ export default function KnowledgeList({
           <div className="min-w-[130px]">
             <Label className="text-xs">status</Label>
             <Select
+              ariaLabel="status"
               value={filters.status}
               onChange={status => onFiltersChange({ ...filters, status })}
-              options={[{ value: '', label: 'any' }, ...KNOWLEDGE_STATUSES.map(s => ({ value: s, label: s }))]}
+              options={[{ value: 'all', label: t('knowledge_ui.wiki.all_statuses') }, ...KNOWLEDGE_STATUSES.map(s => ({ value: s, label: s }))]}
             />
           </div>
           <div className="min-w-[150px]">
@@ -98,7 +105,13 @@ export default function KnowledgeList({
       </div>
 
       {loading && <Skeleton className="h-32 w-full" />}
-      {!loading && displayedCount === 0 && (
+      {!loading && loadError != null && (
+        <div className="space-y-2">
+          <p role="alert">Could not load knowledge items. {loadError}</p>
+          <Button type="button" size="sm" variant="outline" onClick={onRetry}>Try again</Button>
+        </div>
+      )}
+      {!loading && loadError == null && displayedCount === 0 && (
         <p className="text-muted-foreground text-center py-10 text-sm">
           {!hasOperationalSpace
             ? 'Select an operational space to browse knowledge.'

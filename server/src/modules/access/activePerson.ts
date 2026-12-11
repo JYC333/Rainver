@@ -2,9 +2,11 @@ import {HttpError,type Queryable} from '../routeUtils/common.js';
 
 /** Call after Project audience/member locks and before domain roots. The auth
  * disable writer updates users, so this fence covers it as well as Space exit.
- * Keep users before memberships, as lockProjectAudience does. */
-export async function lockActivePerson(db:Queryable,spaceId:string,userId:string):Promise<void>{
+ * Keep users before memberships, as lockProjectAudience does. When the caller
+ * also needs the Space row, pin it in between, as invitation acceptance does. */
+export async function lockActivePerson(db:Queryable,spaceId:string,userId:string,options:{lockSpace?:true}={}):Promise<void>{
  const user=await db.query(`SELECT id FROM users WHERE id=$1 AND status='active' FOR SHARE`,[userId]);
+ if(options.lockSpace)await db.query(`SELECT id FROM spaces WHERE id=$1 FOR SHARE`,[spaceId]);
  const member=await db.query(`SELECT id FROM space_memberships WHERE space_id=$1 AND user_id=$2 AND status='active' FOR SHARE`,[spaceId,userId]);
  if(!user.rows.length||!member.rows.length)throw new HttpError(403,'Active user and Space membership required');
 }

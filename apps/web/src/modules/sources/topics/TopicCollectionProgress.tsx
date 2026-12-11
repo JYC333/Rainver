@@ -30,14 +30,13 @@ export function activeCollectionRun(detail:SourceGoalDetail):CollectionRun|undef
 
 /** Compact live view over the existing authorized Run-turn SSE. Neither a
  * heartbeat nor silence is evidence that the Agent is making progress or stuck. */
-export function TopicCollectionProgress({run,spaceId,onReload}:{run:CollectionRun;spaceId:string;onReload:()=>Promise<void>}){
+export function TopicCollectionProgress({run,spaceId,onReload,stopState,onStop}:{run:CollectionRun;spaceId:string;onReload:()=>Promise<void>;stopState?:'pending'|'confirmed'|'failed';onStop:()=>void}){
  const {t}=useAppTranslation()
  const [turn,setTurn]=useState<RunTurn|null>(null)
  const [connection,setConnection]=useState<'connecting'|'live'|'retrying'|'denied'>('connecting')
  const [lastActivity,setLastActivity]=useState<number|null>(null)
  const [now,setNow]=useState(Date.now)
- const [stopping,setStopping]=useState(false)
- const [stopError,setStopError]=useState(false)
+ const stopping=stopState==='pending'||stopState==='confirmed'
  const reload=useRef(onReload);reload.current=onReload
  useEffect(()=>{
   const controller=new AbortController();let retry:ReturnType<typeof setTimeout>|undefined
@@ -75,17 +74,12 @@ export function TopicCollectionProgress({run,spaceId,onReload}:{run:CollectionRu
   else if(part.type==='text'&&part.text.trim())latestText=part
  }
  const waiting=turn?.state==='blocked'||['waiting_for_review','waiting_for_dependency'].includes(run.status)
- const phase=turn?.state==='failed'?'failed':turn?.state==='done'||run.phase==='validating'?'saving':run.status==='cancelling'?'stopping':waiting?'waiting':run.status==='queued'&&!turn?.parts.length?'queued':'working'
+ const phase=turn?.state==='failed'?'failed':turn?.state==='done'||run.phase==='validating'?'saving':(stopping||run.status==='cancelling')?'stopping':waiting?'waiting':run.status==='queued'&&!turn?.parts.length?'queued':'working'
  const quiet=phase==='working'&&lastActivity!==null&&now-lastActivity>=5*60_000
- async function stop(){
-  setStopping(true);setStopError(false)
-  try{await runsApi.stop(run.id,{spaceId});await reload.current()}
-  catch{setStopError(true)}finally{setStopping(false)}
- }
  return <section aria-label={t('topics.collectionProgress.title')} className="space-y-2 border-t border-border pt-3 text-sm">
   <div className="flex flex-wrap items-center justify-between gap-2"><p role="status" className="font-medium">{t(`topics.collectionProgress.${phase}`)}</p><div className="flex flex-wrap gap-2">
    <Button size="sm" variant="ghost" asChild><SpaceLink to={`/runs/${run.id}`}>{t('topics.openExecution')}</SpaceLink></Button>
-   {!['saving','failed'].includes(phase)&&connection!=='denied'&&<Button size="sm" variant="outline" disabled={stopping||phase==='stopping'} onClick={()=>void stop()}>{t(`topics.collectionProgress.${stopping||phase==='stopping'?'stopping':'stop'}`)}</Button>}
+   {!['saving','failed'].includes(phase)&&connection!=='denied'&&<Button size="sm" variant="outline" disabled={stopping||phase==='stopping'} onClick={onStop}>{t(`topics.collectionProgress.${stopping||phase==='stopping'?'stopping':'stop'}`)}</Button>}
   </div></div>
   {connection==='denied'?<p className="text-muted-foreground">{t('topics.collectionProgress.denied')}</p>:<>
    {tools.length>0&&<><p className="text-xs text-muted-foreground">{t('topics.collectionProgress.tools',{completed:tools.filter(p=>p.status==='succeeded').length,count:tools.length})}</p><ul className="space-y-1">{tools.slice(-2).map(tool=><li key={tool.index} className="flex min-w-0 gap-2"><span className="min-w-0 truncate" title={tool.name}>{tool.name}</span><span className="shrink-0 text-xs text-muted-foreground">{t(`topics.collectionProgress.tool.${tool.status}`)}</span></li>)}</ul></>}
@@ -94,6 +88,6 @@ export function TopicCollectionProgress({run,spaceId,onReload}:{run:CollectionRu
    {quiet&&<p className="text-xs text-muted-foreground">{t('topics.collectionProgress.quiet')}</p>}
    {(connection==='retrying'||connection==='connecting')&&<p className="text-xs text-muted-foreground">{t(`topics.collectionProgress.${connection}`)}</p>}
   </>}
-  {stopError&&<p role="alert" className="text-destructive">{t('topics.collectionProgress.stopError')}</p>}
+  {stopState==='failed'&&<p role="alert" className="text-destructive">{t('topics.collectionProgress.stopError')}</p>}
  </section>
 }

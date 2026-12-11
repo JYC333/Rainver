@@ -1,13 +1,13 @@
 import { ApplicationHistory } from './applicationHistory';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ContactHistory } from './contactHistory';
-import { blank, deadlineLabel, Field, k, Notice, TaskStatusBadge, touch, useOperations, type Ctx } from './viewKit';
+import { ContactHistory, ContactStatus } from './contactHistory';
+import { blank, DateField, deadlineLabel, Disclosure, Field, k, Notice, TaskStatusBadge, touch, useOperations, type Ctx } from './viewKit';
 import { MaterialNotes } from './materialNotes';
 import { preparationBlock, type Opportunity } from '../../discovery';
-import { OpportunityEvidence } from './opportunitiesView';
+import { OpportunityEvidence } from './opportunityResultCards';
 import { LinkPicker } from './linkPicker';
 import { recordName, statusVariant, tabOf, type Application, type Contact, type Detail, type Open } from './records';
-import { DEADLINE_KINDS, DECISION_STATUSES, FUNDING_SUBMISSIONS, MATERIAL_KINDS, MATERIAL_STATUSES, PERSON_DECIDED_STATUSES, PROGRESS_STATUSES } from '../../domain';
+import { DEADLINE_FORM_KINDS, DECISION_STATUSES, FUNDING_SUBMISSIONS, MATERIAL_KINDS, MATERIAL_STATUSES, PERSON_DECIDED_STATUSES, PROGRESS_STATUSES } from '../../domain';
 
 /**
  * One program application or funding record, created and read the same way from
@@ -47,8 +47,8 @@ export function NewApplication({ ctx, track, programs = [], appliesTo = [], onCr
       <Field label={t(k('intake'))}><Input className={touch} value={form.intake} placeholder={t(k('intake_placeholder'))} onChange={e => set('intake')(e.target.value)} /></Field>
       <Field label={t(k('source_label'))}><Input className={touch} value={form.source_label} onChange={e => set('source_label')(e.target.value)} /></Field>
       <Field label={t(k('source_url'))}><Input className={touch} type="url" inputMode="url" value={form.source_url} placeholder="https://" onChange={e => set('source_url')(e.target.value)} /></Field>
-      <Field label={t(k('first_deadline'))}><Select ariaLabel={t(k('deadline_kind_label'))} value={form.kind} onChange={set('kind')} options={DEADLINE_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
-      <Field label={t(k('due_on'))}><Input className={touch} type="date" value={form.due_on} onChange={e => set('due_on')(e.target.value)} /></Field>
+      <Field label={t(k('first_deadline'))}><Select ariaLabel={t(k('deadline_kind_label'))} value={form.kind} onChange={set('kind')} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
+      <DateField ctx={ctx} label={t(k('due_on'))} value={form.due_on} onChange={value => set('due_on')(value)} />
     </div>
     <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-primary" checked={form.create_tasks} onChange={e => set('create_tasks')(e.target.checked)} />{t(k('create_task'))}</label>
     {funding && <LinkPicker ctx={ctx} label={t(k('applies_to'))} hint={t(k('applies_to_hint'))} options={programs.filter(a => !a.archived)} value={links} onChange={setLinks} emptyText={t(k('no_programs'))} />}
@@ -157,8 +157,7 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         <Notice text={t(k('outreach_draft_hint'))} />
       </>}
     </ui.CardContent></ui.Card>}
-    <section className="space-y-3" aria-label={t(k('status_section'))}>
-      <h4 className="text-sm font-semibold">{t(k('status_section'))}</h4>
+    <Disclosure title={t(k('status_section'))}><section className="space-y-3" aria-label={t(k('status_section'))}>
       <Field label={t(k('result_note'))}><Input className={touch} disabled={!editable} value={resultNote} onChange={e => setResultNote(e.target.value)} /></Field>
       <div className="grid gap-3 md:grid-cols-2">
         <div className="space-y-2"><Field label={t(k('progress_label'))}><Select ariaLabel={t(k('progress_label'))} disabled={!editable} value={progress} onChange={setProgress} options={PROGRESS_STATUSES.map(v => ({ value: v, label: t(k(`status.${v}`)) }))} /></Field>
@@ -166,17 +165,14 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         <div className="space-y-2"><Field label={t(k('decision_label'))} hint={t(k('decision_hint'))}><Select ariaLabel={t(k('decision_label'))} disabled={!editable} value={decisions.includes(decision as never) ? decision : decisions[0]!} onChange={setDecision} options={decisions.map(v => ({ value: v, label: t(k(`status.${v}`)) }))} /></Field>
           <Button className={touch} size="sm" variant="outline" disabled={busy || !editable} onClick={() => void run('application.propose_status', { application_id: a.id, status: decisions.includes(decision as never) ? decision : decisions[0]!, ...(resultNote.trim() ? { result_note: resultNote.trim() } : {}) }, 'saved')}>{t(k('propose_decision'))}</Button></div>
       </div>
-    </section>
-    <LinkedRecords ctx={ctx} detail={detail} candidates={candidates} target={linkTarget} setTarget={setLinkTarget} busy={busy} onOpen={onOpen}
-      onLink={id => run('funding.link', funding ? { funding_id: a.id, application_id: id } : { funding_id: id, application_id: a.id }, 'saved')}
-      onUnlink={id => run('funding.unlink', funding ? { funding_id: a.id, application_id: id } : { funding_id: id, application_id: a.id }, 'saved')} />
+    </section></Disclosure>
     <section className="space-y-3 border-t border-border pt-4" aria-label={t(k('deadlines'))}>
       <h4 className="text-sm font-semibold">{t(k('deadlines'))}</h4>
       {detail.deadlines.length ? <ul className="space-y-2">{detail.deadlines.map(d => {
         const name = d.label || t(k(`deadline_kind.${d.kind}`));
         return <li key={d.id} className="space-y-3 rounded-md border border-border p-3 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 break-words"><span className="font-medium">{formatDay(d.due_on)}</span> · {name}{d.task_id && <span className="ml-2 text-xs text-muted-foreground">{t(k('task_linked'))}</span>}</span>
+            <span className="min-w-0 break-words"><span className="font-medium">{formatDay(d.due_on)}</span> · {name}{d.task_id && <span className="ml-2 text-xs text-muted-foreground">{t(k('task_linked'))}</span>}{d.attended && <Badge className="ml-2" variant="success">{t(k('interview_attended'))}</Badge>}</span>
             <div className="flex flex-wrap items-center gap-2">
               <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-expanded={editing?.id === d.id} aria-label={t(k('edit_deadline'), { label: name })} onClick={() => setEditing(e => e?.id === d.id ? null : { id: d.id, kind: d.kind, label: d.label ?? '', due_on: d.due_on })}>{t(k('edit'))}</Button>
               <Button className={touch} size="sm" variant="ghost" disabled={busy || !editable} aria-label={t(k('remove_deadline'), { label: name })} onClick={() => void run('deadline.remove', { deadline_id: d.id }, 'saved')}>{t(k('remove'))}</Button>
@@ -184,9 +180,9 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
           </div>
           {editable && editing?.id === d.id && <div className="space-y-3 border-t border-border pt-3">
             <div className="grid gap-3 md:grid-cols-3">
-              <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} value={editing.kind} onChange={v => setEditing(x => x && { ...x, kind: v })} options={DEADLINE_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
+              <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} value={editing.kind === 'interview' ? 'meeting' : editing.kind} onChange={v => setEditing(x => x && { ...x, kind: d.kind === 'interview' && v === 'meeting' ? 'interview' : v })} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
               <Field label={t(k('deadline_label'))}><Input className={touch} value={editing.label} onChange={e => setEditing(x => x && { ...x, label: e.target.value })} /></Field>
-              <Field label={t(k('due_on'))}><Input className={touch} type="date" value={editing.due_on} onChange={e => setEditing(x => x && { ...x, due_on: e.target.value })} /></Field>
+              <DateField ctx={ctx} label={t(k('due_on'))} value={editing.due_on} onChange={value => setEditing(x => x && { ...x, due_on: value })} />
             </div>
             {d.task_id && <p className="text-xs text-muted-foreground">{t(k('deadline_task_kept'))}</p>}
             <div className="flex flex-wrap gap-2">
@@ -197,15 +193,17 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         </li>;
       })}</ul>
         : <p className="text-sm text-muted-foreground">{t(k('no_deadlines'))}</p>}
-      <div className="grid gap-3 md:grid-cols-3">
-        <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} disabled={!editable} value={deadline.kind} onChange={v => setDeadline(d => ({ ...d, kind: v }))} options={DEADLINE_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
-        <Field label={t(k('deadline_label'))}><Input className={touch} disabled={!editable} value={deadline.label} onChange={e => setDeadline(d => ({ ...d, label: e.target.value }))} /></Field>
-        <Field label={t(k('due_on'))}><Input className={touch} type="date" disabled={!editable} value={deadline.due_on} onChange={e => setDeadline(d => ({ ...d, due_on: e.target.value }))} /></Field>
-      </div>
-      <div className="flex flex-wrap items-center gap-3">
-        <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-primary" disabled={!editable} checked={deadline.create_task} onChange={e => setDeadline(d => ({ ...d, create_task: e.target.checked }))} />{t(k('create_task'))}</label>
-        <Button className={touch} size="sm" variant="outline" disabled={busy || !deadline.due_on || !editable} onClick={async () => { if (await run('deadline.add', { application_id: a.id, kind: deadline.kind, label: blank(deadline.label), due_on: deadline.due_on, create_task: deadline.create_task }, 'saved')) setDeadline({ kind: 'application', label: '', due_on: '', create_task: false }); }}>{t(k('add_deadline'))}</Button>
-      </div>
+      {editable && <Disclosure title={t(k('add_deadline'))}>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field label={t(k('deadline_kind_label'))}><Select ariaLabel={t(k('deadline_kind_label'))} disabled={!editable} value={deadline.kind} onChange={v => setDeadline(d => ({ ...d, kind: v }))} options={DEADLINE_FORM_KINDS.map(v => ({ value: v, label: t(k(`deadline_kind.${v}`)) }))} /></Field>
+          <Field label={t(k('deadline_label'))}><Input className={touch} disabled={!editable} value={deadline.label} onChange={e => setDeadline(d => ({ ...d, label: e.target.value }))} /></Field>
+          <DateField ctx={ctx} label={t(k('due_on'))} disabled={!editable} value={deadline.due_on} onChange={value => setDeadline(d => ({ ...d, due_on: value }))} />
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="h-4 w-4 accent-primary" disabled={!editable} checked={deadline.create_task} onChange={e => setDeadline(d => ({ ...d, create_task: e.target.checked }))} />{t(k('create_task'))}</label>
+          <Button className={touch} size="sm" variant="outline" disabled={busy || !deadline.due_on || !editable} onClick={async () => { if (await run('deadline.add', { application_id: a.id, kind: deadline.kind, label: blank(deadline.label), due_on: deadline.due_on, create_task: deadline.create_task }, 'saved')) setDeadline({ kind: 'application', label: '', due_on: '', create_task: false }); }}>{t(k('add_deadline'))}</Button>
+        </div>
+      </Disclosure>}
     </section>
     {automatic ? <section className="space-y-2 border-t border-border pt-4" aria-label={t(k('materials'))}>
       <h4 className="text-sm font-semibold">{t(k('materials'))}</h4>
@@ -236,16 +234,20 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
           </div>}
         </li>;
       })}</ul>
-      <div className="grid gap-3 md:grid-cols-[12rem_1fr_auto] md:items-end">
-        <Field label={t(k('material_kind_label'))}><Select ariaLabel={t(k('material_kind_label'))} disabled={!editable} value={material.kind} onChange={v => setMaterial(m => ({ ...m, kind: v }))} options={MATERIAL_KINDS.map(v => ({ value: v, label: t(k(`material_kind.${v}`)) }))} /></Field>
-        <Field label={t(k('material_label'))}><Input className={touch} disabled={!editable} value={material.label} onChange={e => setMaterial(m => ({ ...m, label: e.target.value }))} /></Field>
-        <Button className={touch} size="sm" variant="outline" disabled={busy || !editable} onClick={async () => { if (await run('material.add', { application_id: a.id, kind: material.kind, label: blank(material.label) }, 'saved')) setMaterial({ kind: 'other', label: '' }); }}>{t(k('add_material'))}</Button>
-      </div>
+      {editable && <Disclosure title={t(k('add_material'))}>
+        <div className="grid gap-3 md:grid-cols-[12rem_1fr_auto] md:items-end">
+          <Field label={t(k('material_kind_label'))}><Select ariaLabel={t(k('material_kind_label'))} disabled={!editable} value={material.kind} onChange={v => setMaterial(m => ({ ...m, kind: v }))} options={MATERIAL_KINDS.map(v => ({ value: v, label: t(k(`material_kind.${v}`)) }))} /></Field>
+          <Field label={t(k('material_label'))}><Input className={touch} disabled={!editable} value={material.label} onChange={e => setMaterial(m => ({ ...m, label: e.target.value }))} /></Field>
+          <Button className={touch} size="sm" variant="outline" disabled={busy || !editable} onClick={async () => { if (await run('material.add', { application_id: a.id, kind: material.kind, label: blank(material.label) }, 'saved')) setMaterial({ kind: 'other', label: '' }); }}>{t(k('add_material'))}</Button>
+        </div>
+      </Disclosure>}
     </section>}
+    <LinkedRecords ctx={ctx} detail={detail} candidates={candidates} target={linkTarget} setTarget={setLinkTarget} busy={busy} onOpen={onOpen}
+      onLink={id => run('funding.link', funding ? { funding_id: a.id, application_id: id } : { funding_id: id, application_id: a.id }, 'saved')}
+      onUnlink={id => run('funding.unlink', funding ? { funding_id: a.id, application_id: id } : { funding_id: id, application_id: a.id }, 'saved')} />
     <RelatedContacts ctx={ctx} applicationId={a.id} onOpen={onOpen} />
     <ApplicationHistory ctx={ctx} events={detail.history} />
-    <section className="space-y-3 border-t border-border pt-4" aria-label={t(k('facts'))}>
-      <h4 className="text-sm font-semibold">{t(k('facts'))}</h4>
+    <Disclosure title={t(k('facts'))}><section className="space-y-3" aria-label={t(k('facts'))}>
       <div className="grid gap-3 md:grid-cols-2">
         <Field label={t(k(funding ? 'funder' : 'institution'))}><Input className={touch} disabled={!editable} value={facts.institution} onChange={e => setFacts(f => ({ ...f, institution: e.target.value }))} /></Field>
         <Field label={t(k(funding ? 'funding_name' : 'program'))}><Input className={touch} disabled={!editable} value={facts.program} onChange={e => setFacts(f => ({ ...f, program: e.target.value }))} /></Field>
@@ -266,7 +268,7 @@ export function ApplicationDetail({ ctx, applicationId, onOpen }: { ctx: Ctx; ap
         }, 'saved')}>{t(k('save'))}</Button>}
         <Button className={touch} size="sm" variant="outline" disabled={busy || !canEdit} onClick={() => void run('application.update', { application_id: a.id, revision: a.revision, archived: !a.archived }, a.archived ? 'restored' : 'archived_done')}>{a.archived ? t(k('restore')) : t(k('archive'))}</Button>
       </div>
-    </section>
+    </section></Disclosure>
   </div>;
 }
 
@@ -314,7 +316,7 @@ function LinkedRecords({ ctx, detail, candidates, target, setTarget, busy, onOpe
 
 /** Contacts involved in this record, kept in the contacts tab (one supervisor may be linked to several applications). */
 function RelatedContacts({ ctx, applicationId, onOpen }: { ctx: Ctx; applicationId: string; onOpen: Open }) {
-  const { Button, Badge, t, formatDay } = ctx.ui;
+  const { Button, t } = ctx.ui;
   const { query } = useOperations(ctx);
   const [items, setItems] = useState<Contact[] | null>(null), [failed, setFailed] = useState(false);
   const [history, setHistory] = useState<string | null>(null);
@@ -326,7 +328,7 @@ function RelatedContacts({ ctx, applicationId, onOpen }: { ctx: Ctx; application
       : <ul className="space-y-2">{items.map(c => <li key={c.id} className="rounded-md border border-border p-3 text-sm"><div className="flex flex-wrap items-center justify-between gap-2">
         <span className="min-w-0 break-words"><span className="font-medium">{c.name}</span> <span className="text-xs text-muted-foreground">{t(k(`role.${c.role}`))}{c.affiliation ? ` · ${c.affiliation}` : ''}</span></span>
         <span className="flex flex-wrap items-center gap-2">
-          {c.last_event ? <Badge variant={c.last_event.response === 'positive' ? 'success' : c.last_event.response === 'negative' ? 'destructive' : c.last_event.response === 'awaiting' ? 'warning' : 'muted'}>{t(k(`response.${c.last_event.response}`))} · {formatDay(c.last_event.occurred_on)}</Badge> : <Badge variant="muted">{t(k('not_contacted'))}</Badge>}
+          <ContactStatus ctx={ctx} contact={c} />
           <Button className={touch} size="sm" variant="ghost" aria-expanded={history === c.id} onClick={() => setHistory(current => current === c.id ? null : c.id)}>{history === c.id ? t(k('hide_history')) : t(k('history'), { count: c.events })}</Button>
           <Button className={touch} size="sm" variant="outline" onClick={() => onOpen('contacts', { id: c.id })}>{t(k('open_contact'))}</Button>
         </span>

@@ -10,6 +10,9 @@ import {sourceGoalError} from './dispatchError.js';
 import {createManagedExecutionPolicy} from '../../policy/managedExecutionPolicy.js';
 import {withQueryableTransaction,HttpError,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {PgRunRepository} from '../../runs/repository.js';
+import {conversationInheritance,persistConversationInheritance,type ConversationInheritance} from '../../runs/contextTaint.js';
+import {isolatingSensitiveReads} from '../../runs/sensitiveRuntimeProfile.js';
+import type {ContentVisibility} from '../../access/contentAccessTypes.js';
 import {PgJobQueueRepository} from '../../jobs/repository.js';
 import {requireGoal,activeGoalIntent} from './access.js';
 const ACTIONS=['source.goal.read','source.goal.sources','source.goal.inspect','source.goal.write_version','source.goal.repair_candidate','source.channel.propose_activation'];
@@ -30,8 +33,8 @@ export async function queueSourceGoalAgent(db:Queryable,config:ServerConfig,iden
   const enabled=await tx.query(`SELECT 1 FROM agents a JOIN agent_runtime_profiles p ON p.agent_id=a.id AND p.space_id=a.space_id WHERE a.id=$1 AND a.space_id=$2 AND a.owner_user_id=$3 AND a.status='active' AND p.id=$4 AND p.enabled=true`,[g.agent_id,g.space_id,g.owner_user_id,g.runtime_profile_id]);if(!enabled.rows[0])throw sourceGoalError(409,'source_goal_execution_setup_required');
   if(g.status==='deleted'||purpose==='repair'&&g.status==='paused')throw sourceGoalError(409,'source_goal_stopped');
   if(chat){const m=(await tx.query<{metadata_json:{source_goal_paused_request?:boolean;source_goal_cycle?:number}|null}>('SELECT metadata_json FROM messages WHERE id=$1 AND session_id=$2',[chat.messageId,chat.sessionId])).rows[0];if(g.status==='paused'&&m?.metadata_json?.source_goal_paused_request!==true)throw sourceGoalError(409,'source_goal_stopped');if(!m || Number(m.metadata_json?.source_goal_cycle??0)!==(g.adjustment_cycle??0))throw sourceGoalError(409,'source_goal_message_superseded');}
-  const pending=await tx.query<{id:string;agent_version_id:string}>(`SELECT id,agent_version_id FROM runs WHERE space_id=$1 AND status IN ('queued','running','waiting_for_review') AND contract_snapshot_json->'workflow_input_json'->'source_goal'->>'goal_id'=$2 AND contract_snapshot_json->'workflow_input_json'->'source_goal'->>'purpose'=$3 AND ($4::text IS NULL OR contract_snapshot_json->'workflow_input_json'->'source_goal'->>'binding_id'=$4) ORDER BY created_at DESC LIMIT 1`,[g.space_id,g.id,purpose,bindingId??null]);
-  if(pending.rows[0]){if(chat)await attachGoalChat(tx,g,pending.rows[0],chat);return {run_id:pending.rows[0].id,status:'queued'};}
+  const pending=await pendingGoalRun(tx,g,purpose,bindingId);
+  if(pending){if(chat)await attachGoalChat(tx,g,pending,chat);return {run_id:pending.id,status:'queued'};}
   if(purpose==='explore'){
    if(g.agent_attempts>=g.budget_json.agent_attempts)throw sourceGoalError(429,'source_goal_exploration_budget_exhausted');
    await tx.query(`UPDATE source_goals SET agent_attempts=agent_attempts+1,status=CASE WHEN status IN ('running','paused') THEN status ELSE 'exploring' END WHERE id=$1`,[g.id]);
@@ -55,16 +58,54 @@ export async function queueSourceGoalAgent(db:Queryable,config:ServerConfig,iden
  return result;
 }
 
+/**
+ * Whether a Run admitted outside a conversation may still be placed in one: unbound, queued, never started and with no
+ * captured execution authority. The bind (`attachGoalChat`) and the view's blocker (`goalChatDispatchBlocker`) ask
+ * this one condition, so the view never reports a refusal the bind would not give.
+ */
+const lateBindable=(alias:string)=>`(${alias}.session_id IS NULL AND ${alias}.status='queued' AND ${alias}.started_at IS NULL
+   AND NOT EXISTS(SELECT 1 FROM execution_control_snapshots c WHERE c.run_id=${alias}.id AND c.space_id=${alias}.space_id))`;
+
+/** The unfinished planning Run a goal message joins instead of starting another. */
+async function pendingGoalRun(db:Queryable,g:{space_id:string;id:string},purpose:'explore'|'repair',bindingId?:string){
+ return (await db.query<{id:string;agent_version_id:string;session_id:string|null;late_bindable:boolean}>(`SELECT id,agent_version_id,session_id,${lateBindable('runs')} AS late_bindable FROM runs WHERE space_id=$1 AND status IN ('queued','running','waiting_for_review') AND contract_snapshot_json->'workflow_input_json'->'source_goal'->>'goal_id'=$2 AND contract_snapshot_json->'workflow_input_json'->'source_goal'->>'purpose'=$3 AND ($4::text IS NULL OR contract_snapshot_json->'workflow_input_json'->'source_goal'->>'binding_id'=$4) ORDER BY created_at DESC LIMIT 1`,[g.space_id,g.id,purpose,bindingId??null])).rows[0];
+}
+
+/** A Run admitted outside a conversation may join it only when the conversation needs no isolated launch the Run lacks. */
+const lateBindRefused=(inherited:ConversationInheritance)=>isolatingSensitiveReads(inherited.reads).length>0;
+
+/**
+ * Why a submitted goal message cannot be dispatched now, read without locks for the goal view: the planning Run it
+ * would join is still late-bindable (`lateBindable`) but was admitted outside its conversation, which needs an
+ * isolated launch — exactly the refusal `attachGoalChat` gives. Resubmitting cannot change that while the Run lasts,
+ * so the view offers the recovery, not a retry. Once the Run starts, ends or the conversation no longer needs an
+ * isolated launch, the read reports nothing and the view offers the resume again.
+ */
+export async function goalChatDispatchBlocker(db:Queryable,g:{space_id:string;id:string},sessionId:string):Promise<'source_goal_isolated_conversation_required'|null>{
+ const pending=await pendingGoalRun(db,g,'explore');
+ if(!pending?.late_bindable)return null;
+ return lateBindRefused(await conversationInheritance(db,g.space_id,sessionId))?'source_goal_isolated_conversation_required':null;
+}
+
 async function attachGoalChat(tx:import('../../routeUtils/common.js').Queryable,g:import('./access.js').GoalRow,run:{id:string;agent_version_id:string},chat:{sessionId:string;messageId:string}){
- const existing=(await tx.query('SELECT model_override_json FROM runs WHERE id=$1',[run.id])).rows[0]?.model_override_json as {chat_turn?:{user_message_id:string}}|null;
+ const prior=(await tx.query<{model_override_json:{chat_turn?:{user_message_id:string}}|null;session_id:string|null;instructed_by_user_id:string|null;visibility:ContentVisibility}>(
+  'SELECT model_override_json,session_id,instructed_by_user_id,visibility FROM runs WHERE id=$1 FOR UPDATE',[run.id])).rows[0];
+ const existing=prior?.model_override_json;
  if(existing?.chat_turn && existing.chat_turn.user_message_id!==chat.messageId)throw new HttpError(409,'Run already belongs to another message');
  const {PgSessionRepository}=await import('../../sessions/repository.js');
  // A recovered headless Run may join this conversation only before execution.
  // Never rewrite the Session once execution authority has been captured.
  const bound=await tx.query(`UPDATE runs SET session_id=$3 WHERE id=$1 AND space_id=$2 AND
-  (session_id=$3 OR (session_id IS NULL AND status='queued' AND started_at IS NULL
-   AND NOT EXISTS(SELECT 1 FROM execution_control_snapshots c WHERE c.run_id=runs.id AND c.space_id=runs.space_id))) RETURNING id`,[run.id,g.space_id,chat.sessionId]);
+  (session_id=$3 OR ${lateBindable('runs')}) RETURNING id`,[run.id,g.space_id,chat.sessionId]);
  if(!bound.rows[0])throw new HttpError(409,'Run conversation scope is already bound');
+ // Joining a conversation inherits what it holds, exactly as a Run created in it does (`PgRunRepository` creation).
+ // A Run admitted without the isolated launch such a conversation requires is not placed in it.
+ if(prior&&prior.session_id===null){
+  const inherited=await conversationInheritance(tx,g.space_id,chat.sessionId);
+  // Stable code: the web shows fixed recovery copy (a new topic), never a retry that cannot change it.
+  if(lateBindRefused(inherited))throw sourceGoalError(409,'source_goal_isolated_conversation_required');
+  await persistConversationInheritance(tx,{runId:run.id,spaceId:g.space_id,instructingUserId:prior.instructed_by_user_id,runVisibility:prior.visibility,inherited});
+ }
  const attached=await new PgSessionRepository(tx).attachRunToUserMessage({space_id:g.space_id,user_id:g.owner_user_id,session_id:chat.sessionId,message_id:chat.messageId,run_id:run.id});
  if(!attached)throw new HttpError(409,'Goal message is no longer available');
  await tx.query(`UPDATE messages SET metadata_json=metadata_json-'source_goal_dispatch_pending'-'source_goal_dispatch_failed'-'source_goal_dispatch_error' WHERE id=$1`,[chat.messageId]);

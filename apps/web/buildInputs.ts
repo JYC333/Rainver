@@ -50,7 +50,7 @@ export function collectBuildInputs(repoRoot: string, webRoot: string, moduleIds:
   }
   const explicit: string[] = []
   walk(join(webRoot, 'public'), explicit)
-  for (const name of ['index.html', 'vite.config.ts', 'buildInputs.ts', 'package.json', 'tsconfig.json']) explicit.push(join(webRoot, name))
+  for (const name of ['index.html', 'vite.config.ts', 'buildInputs.ts', 'release.json', 'package.json', 'tsconfig.json']) explicit.push(join(webRoot, name))
   explicit.push(join(repoRoot, 'pnpm-lock.yaml'))
   for (const path of explicit) if (isFile(path)) paths.add(path)
 

@@ -9,8 +9,16 @@ interface ProviderProxyLeaseInput {
   provider_type?: string | null;
   provider_name_snapshot?: string | null;
   network_profile_id?: string | null;
+  /**
+   * `networkProfileDigest` of that profile when the lease was minted (null without one). A local lease was
+   * judged on the route the transport took under exactly these values; the proxy and a launch's release
+   * refuse it once the Provider's binding names another profile or these values change.
+   */
+  network_profile_digest?: string | null;
   route?: ProviderProxyRoute;
   upstream_base_url: string;
+  launch_id?: string;
+  local_destination?: boolean;
   model?: string | null;
   /**
    * Set on a lease whose destination was judged local for this model: the
@@ -41,7 +49,19 @@ interface ProviderProxyLeaseInput {
    */
   host_id?: string | null;
   invocation_audit_refs?: InvocationAuditRefs | null;
+  /**
+   * What the lease's target was resolved from when it was minted (`buildRemoteProviderBinding`): the model the
+   * Run's binding named (null when the Provider's default or first listed model was taken) and the Provider's
+   * deployment. Each proxied send is admitted only while the Provider, as it stands then, still resolves to the
+   * same endpoint, model, deployment and route (`leaseSendBindingHolds`). A lease minted without it sends nothing.
+   */
+  send_binding?: ProviderProxyLeaseSendBinding | null;
   ttl_ms: number;
+}
+
+export interface ProviderProxyLeaseSendBinding {
+  binding_model: string | null;
+  deployment: "cloud" | "trusted_local";
 }
 
 export type ProviderProxyRoute = "anthropic" | "openai";
@@ -74,6 +94,10 @@ interface ProviderProxyLease {
 }
 
 export interface ResolvedProviderProxyLease {
+  launch_id: string | null;
+  automation_grant_root_run_id: string | null;
+  local_destination: boolean;
+  network_profile_digest: string | null;
   pinned_model: string | null;
   request_policy: ProviderProxyRequestPolicy | null;
   id: string;
@@ -98,6 +122,7 @@ export interface ResolvedProviderProxyLease {
   project_folder_id: string | null;
   trigger_origin: string | null;
   invocation_audit_refs: InvocationAuditRefs | null;
+  send_binding: ProviderProxyLeaseSendBinding | null;
   usage_sequence: number;
   expires_at_ms: number;
 }
@@ -171,6 +196,10 @@ export class ProviderProxyLeaseRegistry {
     const token = randomBytes(32).toString("base64url");
     const record: ResolvedProviderProxyLease = {
       id: randomUUID(),
+      launch_id: input.launch_id ?? null,
+      automation_grant_root_run_id: authorization.automation_grant_root_run_id ?? null,
+      local_destination: input.local_destination === true,
+      network_profile_digest: input.network_profile_digest ?? null,
       token_hash: hashToken(token),
       run_id: input.run_id,
       space_id: input.space_id,
@@ -194,6 +223,7 @@ export class ProviderProxyLeaseRegistry {
       project_folder_id: input.project_folder_id ?? null,
       trigger_origin: input.trigger_origin ?? null,
       invocation_audit_refs: input.invocation_audit_refs ?? null,
+      send_binding: input.send_binding ?? null,
       usage_sequence: 0,
       expires_at_ms: Date.now() + Math.max(input.ttl_ms, 1_000),
     };
@@ -242,6 +272,29 @@ export class ProviderProxyLeaseRegistry {
     return lease;
   }
 
+  /**
+   * Whether this very lease is still live: not revoked (by id, its Run or its Host), not replaced, not expired.
+   * The Proxy asks it again immediately before a send leaves, after the request body and every await of its
+   * admission: a lease resolved when the request arrived is not authority for a send after it was cut off.
+   */
+  isLive(lease: ResolvedProviderProxyLease): boolean {
+    return this.leases.get(lease.id) === lease && lease.expires_at_ms > Date.now();
+  }
+
+  /** The upstream class pinned when this exact launch received its lease. */
+  launchDestination(spaceId: string, runId: string, launchId: string) {
+    this.pruneExpired();
+    for (const lease of this.leases.values()) {
+      if (lease.space_id === spaceId && lease.run_id === runId && lease.launch_id === launchId) {
+        return {
+          id: lease.id, providerId: lease.provider_id, runtimeKey: lease.runtime_key, local: lease.local_destination,
+          upstreamBaseUrl: lease.upstream_base_url, networkProfileId: lease.network_profile_id, networkProfileDigest: lease.network_profile_digest,
+        };
+      }
+    }
+    return null;
+  }
+
   /** Extend an existing live lease without reissuing or reviving it. */
   renew(id: string, ttlMs: number): void {
     const lease = this.leases.get(id);
@@ -286,3 +339,37 @@ export class ProviderProxyLeaseRegistry {
 }
 
 export const providerProxyLeases = new ProviderProxyLeaseRegistry();
+
+/**
+ * The model a lease resolves on a Provider when its binding names none (`bindingModel` null): the Provider's default,
+ * else its first listed model — the list read as the formal writer stores it and the runtimes receive it (each entry
+ * trimmed, blank entries skipped). The one resolution the mint (`providerLeaseTarget`, `effectiveRunProviderModel`)
+ * and each send (`leaseSendBindingHolds`) share, so a Provider unchanged since the mint resolves to the same model.
+ */
+export function providerLeaseModel(
+  bindingModel: string | null, provider: { default_model?: unknown; available_models?: unknown },
+): string | null {
+  const text = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+  const listed = Array.isArray(provider.available_models)
+    ? provider.available_models.flatMap(value => typeof value === "string" && value.trim() ? [value.trim()] : [])[0] ?? null
+    : null;
+  return bindingModel ?? text(provider.default_model) ?? listed;
+}
+
+/**
+ * Whether the Provider as it stands now (as `mapProviderRowToDto` gives it) still resolves to the target this lease
+ * was minted on: the same vendor type (hence the same route for the lease's runtime), deployment, compatible
+ * endpoint for the lease's route and model (`providerLeaseModel`, the mint's own resolution). Any difference (an
+ * endpoint edited, a default model switched, a deployment re-declared) refuses the send: the credential the Provider
+ * holds now is never sent to the endpoint the lease was minted on, or vice versa.
+ */
+export function leaseSendBindingHolds(lease: ResolvedProviderProxyLease, provider: Record<string, unknown>): boolean {
+  const binding = lease.send_binding;
+  if (!binding) return false;
+  const text = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+  const endpoint = text(lease.route === "openai" ? provider.openai_compatible_base_url : provider.claude_compatible_base_url);
+  return !!endpoint && normalizeBaseUrl(endpoint) === lease.upstream_base_url
+    && provider.provider_type === lease.provider_type
+    && provider.deployment === binding.deployment
+    && providerLeaseModel(binding.binding_model, provider) === lease.model;
+}

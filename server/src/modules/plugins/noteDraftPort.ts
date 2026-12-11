@@ -21,8 +21,10 @@ import {invokeCoreOperation} from './corePorts.js';
 import {resolveContentCreationContext} from '../access/creationContext.js';
 import {authorizeJobEffect,lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import {readSpaceRetrievalSettings} from '../retrieval/settings.js';
-import {loadSourceConnectionIdsForTargets,loadSourcePolicySnapshots,loadViewerSpaceRole,sourceEgressPoliciesForSnapshots,sourcePolicyAllowsRead} from '../retrieval/sourcePolicy.js';
-import {providerEgressDestination,retrievalEgressAllowed,type ProviderEgressSubject,type RetrievalEgressDestination,type RetrievalEgressPolicy} from '../retrieval/egress/egressPolicy.js';
+import {loadSourcePolicySnapshots,loadViewerSpaceRole,sourceEgressPoliciesForSnapshots,sourcePolicyAllowsRead} from '../retrieval/sourcePolicy.js';
+import {lineageConnectionsById} from '../retrieval/objectSourceConnections.js';
+import {providerRouteDestination,retrievalEgressAllowed,type ProviderEgressSubject,type RetrievalEgressDestination,type RetrievalEgressPolicy} from '../retrieval/egress/egressPolicy.js';
+import {providerNetworkRoute} from '../networkProfiles/index.js';
 
 /**
  * `notes.draft`: a person's private generated Note draft (OFFICIAL_OPTIONAL_MODULES
@@ -122,7 +124,10 @@ async function draftEgressFacts(db: Queryable, identity: Identity, frozen: Froze
  * the draft, even while the Note's own ACL still lets them read it.
  */
 async function draftSources(db: Queryable, identity: Identity, frozen: FrozenDraft, hold = true) {
-  const sourceIds = await draftSourceIds(db, identity, frozen);
+  const lineage = await draftSourceIds(db, identity, frozen);
+  // An input whose lineage cannot be verified is read as restricted: nothing is readable or sent.
+  if (!lineage) return {sourceIds: [] as string[], snapshots: await loadSourcePolicySnapshots(db, identity.spaceId, []), readable: false};
+  const sourceIds = lineage;
   // Writes and sends hold the Sources until commit; a read-only answer only reads them.
   if (hold && sourceIds.length) await db.query(`SELECT id FROM source_connections WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE`, [identity.spaceId, sourceIds]);
   const snapshots = await loadSourcePolicySnapshots(db, identity.spaceId, sourceIds);
@@ -130,10 +135,11 @@ async function draftSources(db: Queryable, identity: Identity, frozen: FrozenDra
   const readable = sourceIds.every(id => { const snapshot = snapshots.get(id); return !!snapshot && sourcePolicyAllowsRead(snapshot, {viewerUserId: identity.userId, agentId: null, viewerSpaceRole: role}); });
   return {sourceIds, snapshots, readable};
 }
-/** The inputs' live Source lineage and the connections pinned when the draft started. */
-async function draftSourceIds(db: Queryable, identity: Identity, frozen: Pick<FrozenDraft, 'inputs' | 'source_connection_ids'>): Promise<string[]> {
-  const lineage = await loadSourceConnectionIdsForTargets(db, identity.spaceId, 'note', frozen.inputs.map(i => i.note_id));
-  return [...new Set([...[...lineage.values()].flat(), ...(frozen.source_connection_ids ?? [])])].sort();
+/** The inputs' whole live Source lineage and the connections pinned when the draft started; `null` when an input's lineage cannot be verified. */
+async function draftSourceIds(db: Queryable, identity: Identity, frozen: Pick<FrozenDraft, 'inputs' | 'source_connection_ids'>): Promise<string[] | null> {
+  const lineage = await lineageConnectionsById(db, identity.spaceId, 'space_object', frozen.inputs.map(i => i.note_id));
+  if ([...lineage.values()].some(ids => !ids)) return null;
+  return [...new Set([...[...lineage.values()].flatMap(ids => ids ?? []), ...(frozen.source_connection_ids ?? [])])].sort();
 }
 async function draftEgressAllowed(db: Queryable, identity: Identity, frozen: FrozenDraft, destination: RetrievalEgressDestination): Promise<boolean> {
   const facts = await draftEgressFacts(db, identity, frozen);
@@ -142,10 +148,10 @@ async function draftEgressAllowed(db: Queryable, identity: Identity, frozen: Fro
 async function assertDraftEgress(db: Queryable, identity: Identity, frozen: FrozenDraft, destination: RetrievalEgressDestination): Promise<void> {
   if (!await draftEgressAllowed(db, identity, frozen, destination)) throw new HttpError(403, 'A draft input Note may not be sent to this model provider');
 }
-/** Where a send to this Provider and model goes, judged as the invocation judges it. */
+/** Where a send to this Provider and model goes, judged as the invocation judges it (its transport route too). */
 async function providerDestination(db: Queryable, spaceId: string, providerId: string, model: string | null): Promise<RetrievalEgressDestination> {
   const provider = (await db.query<ProviderEgressSubject>('SELECT space_id,provider_type,base_url,config_json,default_model FROM model_providers WHERE id=$1', [providerId])).rows[0];
-  return provider ? providerEgressDestination({...provider, model}, spaceId) : 'external_provider';
+  return provider ? providerRouteDestination({...provider, model}, spaceId, await providerNetworkRoute(db, spaceId, providerId, provider.base_url ?? '')) : 'external_provider';
 }
 
 /**
@@ -259,6 +265,7 @@ export function noteDraftPort(host: <T>(fn: (db: Queryable) => Promise<T>) => Pr
       return host(async db => {
         if (!await inputsReadable(db, identity!, bound!, parsed.data.inputs)) return {outcome: 'unavailable' as const};
         const sourceIds = await draftSourceIds(db, identity!, parsed.data);
+        if (!sourceIds) return {outcome: 'unavailable' as const};
         const frozen: FrozenDraft = sourceIds.length ? {...parsed.data, source_connection_ids: sourceIds} : parsed.data;
         // One person's drafting is bounded like every other bounded generation.
         await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [`note-draft:${identity!.spaceId}:${identity!.userId}`]);

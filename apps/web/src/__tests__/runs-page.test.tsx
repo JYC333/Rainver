@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('../api/client', () => ({
+  ApiRequestError: class ApiRequestError extends Error { status = 0 },
   agentsApi: {
     list: vi.fn().mockResolvedValue([]),
     get: vi.fn(),
@@ -15,7 +16,7 @@ vi.mock('../api/client', () => ({
   },
   runsApi: {
     list: vi.fn().mockResolvedValue([]),
-    stop: vi.fn(),
+    requestStop: vi.fn(),
   },
 }))
 
@@ -59,6 +60,20 @@ describe('RunsPage', () => {
 
     await waitFor(() => expect(runsApi.list).toHaveBeenCalled())
     expect(await screen.findByText('Viewing: Personal Space')).toBeInTheDocument()
+  })
+
+  it('keeps the stopped Run visible when the list refresh fails', async () => {
+    vi.mocked(runsApi.list).mockClear()
+      .mockResolvedValueOnce([run({ status: 'running' })])
+      .mockRejectedValueOnce(new Error('List refresh unavailable'))
+    vi.mocked(runsApi.requestStop).mockResolvedValueOnce({ id: 'run-1', run_id: 'run-1', space_id: 'personal-1', status: 'cancelling' })
+    render(<MemoryRouter future={routerFuture}><RunsPage /></MemoryRouter>)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('List refresh unavailable')
+    expect(await screen.findByText('cancelling')).toBeInTheDocument()
+    expect(runsApi.requestStop).toHaveBeenCalledExactlyOnceWith('run-1')
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
   })
 
   it('filters runs by the agent in the URL', async () => {

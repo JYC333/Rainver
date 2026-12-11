@@ -48,6 +48,7 @@ export function registerRoomDelegationCompletionRetryHandler(
       if (!delegation || (delegation.status !== "succeeded" && delegation.status !== "failed" && delegation.status !== "cancelled")) return;
       const group = await lockGroupLifecycleScope(client, groups, job.space_id, delegation.group_id);
       if (!group?.room_id || !group.session_id) return;
+      if (await groups.hasResumedWithDependency(group.space_id, group.id, childRunId)) return;
       // The continuation charges the container before it claims the turn: a
       // busy turn rolls both back, so a deferred retry charges nothing.
       await client.query("SAVEPOINT delegation_result_retry");

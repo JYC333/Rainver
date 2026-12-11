@@ -16,7 +16,8 @@ import {
 } from "./conversationInput.js";
 import { ConversationInputResourceMessagePartSchema } from "./conversationInputResources.js";
 import { RoomDiscussionNoticeSchema } from "./roomDiscussions.js";
-import { SensitiveReadProvenanceSchema } from "./threadReferences.js";
+import { SensitiveReadProvenanceSchema, SourceFactsProvenanceSchema } from "./threadReferences.js";
+import { TurnOutputRefSchema } from "./turnParts.js";
 
 const JsonObjectSchema = z.record(z.unknown());
 const TraceSafeObjectSchema = TraceSafeJsonSchema.refine(
@@ -32,6 +33,8 @@ export const SessionOutSchema = z
     project_folder_id: IdSchema.nullish(),
     project_id: IdSchema.nullish(),
     room_id: IdSchema.nullish(),
+    /** Direct-conversation list only: the Agent that conversation is held with, if any. */
+    agent_id: IdSchema.nullish(),
     title: z.string().nullish(),
     status: z.string(),
     created_at: ISODateTimeSchema,
@@ -101,6 +104,12 @@ const CommonMessageMetadata = {
   recipient_run_ids: z.array(IdSchema).nullish(),
   /** The producing Run's terminal status, for an Agent reply. */
   status: z.string().nullish(),
+  /**
+   * An Agent reply's producing launch, as the opaque `output_ref` a turn's
+   * text carries (never the launch nonce): its `/__run_output__/` links name
+   * that launch's files. Absent on replies saved before it was recorded.
+   */
+  output_ref: TurnOutputRefSchema.nullish(),
   error_code: z.string().nullish(),
   /** Why a paused turn needs a person: a decision, or an authorization. */
   attention_kind: z.enum(["run_decision", "authorization"]).nullish(),
@@ -133,6 +142,13 @@ export const ConversationMessageMetadataSchema = z.object({
   sensitive_reads: SensitiveReadProvenanceSchema.optional(),
   /** `2`: `sensitive_reads` lists every read with its real owner; shared text without it cannot be verified. */
   sensitive_reads_version: z.literal(2).optional(),
+  /** Shared Gmail text: its source conversation's other source facts, which this conversation's later Runs inherit too. */
+  source_facts: SourceFactsProvenanceSchema.optional(),
+  /**
+   * `2`: `source_facts` is complete; shared text with `1` or without it also counts its sender's private content.
+   * These provenance keys are the server's inheritance record: stored with the text, never returned by a message read.
+   */
+  source_facts_version: z.union([z.literal(1), z.literal(2)]).optional(),
   /** The person's own request, carried from another conversation into this private one by their Gmail check card. */
   gmail_private_read: z.object({ proposal_id: IdSchema }).strict().optional(),
   source_goal_message_key:z.string().max(128).nullish(),
@@ -259,6 +275,8 @@ export const SessionPageSchema = z
     total: z.number().int().nonnegative(),
     limit: z.number().int().nonnegative(),
     offset: z.number().int().nonnegative(),
+    /** Digest of the whole list this page was cut from, read in one snapshot with `total`; pages join only under one version. Null only for an empty list. */
+    list_version: z.string().nullable().optional(),
     ...SecretResponseGuards,
   })
   .passthrough();
@@ -336,6 +354,10 @@ export const ConversationBackendOptionSchema = z.object({
   name: z.string().trim().min(1),
   runtime_key: z.string().trim().min(1),
   model_name: z.string().nullish(),
+  is_default: z.boolean().optional(),
+  runtime_name: z.string().optional(),
+  runtime_installation: z.string().nullish().optional(),
+  workspace_name: z.string().nullish().optional(),
   usable: z.boolean().optional(),
   reason: z.string().nullish().optional(),
   host_bound: z.boolean().optional(),
@@ -367,6 +389,8 @@ export const ConversationSessionConfigSaveSchema = z.object({
 
 export const ConversationBackendCatalogSchema = z.object({
   allow_quota_model_switch: z.boolean().optional(),
+  allow_quota_auto_continue: z.boolean().optional(),
+  project_draft: z.literal(true).optional(),
   options: z.array(ConversationBackendOptionSchema),
   binding: ConversationBackendBindingSchema.nullable(),
   session_config: z.array(RuntimeSessionConfigSelectionSchema).optional(),
@@ -385,6 +409,7 @@ export const AssistantMessageSchema = z
     artifact_refs: z.array(IdSchema).default([]),
     tool_call_refs: z.array(z.string().min(1)).default([]),
     gmail_result: z.literal(true).optional(),
+    output_ref: TurnOutputRefSchema.optional(),
     created_at: ISODateTimeSchema,
     ...SecretResponseGuards,
   })

@@ -79,7 +79,13 @@ export const agentWorkspacesUiZhCN: typeof agentWorkspacesUiEn = {
       parent: '已被父级采用',
       parent_unverified: '已并入父级 · 采用未确认',
     },
+    integration_status: {
+      waiting: '等待合并', preparing: '准备合并', verifying: '验证中', merging: '合并中',
+      merged: '已合并', no_changes: '无新变更', needs_attention: '合并待处理',
+      review_required: '合并等待审核', unmerged: '有未合并的修改',
+    },
     turn_summary: {
+      merge: '合并', merge_target: '合并到 {{target}}',
       title: '改动',
       batches_one: '{{count}} 个批次',
       batches_other: '{{count}} 个批次',

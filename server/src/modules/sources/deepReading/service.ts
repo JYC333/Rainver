@@ -11,7 +11,7 @@ import {readingProjectContext} from '../readingMethods/context.js';
 import {MaterialItemProcessingService,materialItemContext} from '../materialProcessing/items.js';
 import {projectMaterialRowsSql} from '../readingMaterial.js';
 import {sourceItemFullContentReadClause,sourceDerivedArtifactReadableClause} from '../sourceItemAccess.js';
-import {deepReadOf,assertDeepReadingAccess} from './contract.js';
+import {DeepReadPurposeUnavailable,deepReadOf,assertDeepReadingAccess} from './contract.js';
 import {PgRunRepository} from '../../runs/repository.js';
 export async function assertFavoriteMaterial(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string){
  await readingProjectContext(db,identity,projectId);
@@ -38,9 +38,14 @@ export async function favoriteList(db:Pool,identity:SpaceUserIdentity,projectId:
 export async function startDeepReadingIn(db:Queryable,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){
  const input=ProjectDeepReadRequestSchema.parse(raw);
  await lockReadingMutation(db,identity,itemId,projectId,true);
- if(input.following&&!(await db.query("SELECT id FROM source_goals WHERE space_id=$1 AND project_id=$2 AND id=$3 AND active_version_id=$4 AND status='running'",[identity.spaceId,projectId,input.following.goal_id,input.following.version_id])).rows.length)throw new HttpError(409,'Select an active confirmed Following purpose');
+ if(input.following&&!(await db.query("SELECT id FROM source_goals WHERE space_id=$1 AND project_id=$2 AND id=$3 AND active_version_id=$4 AND status='running'",[identity.spaceId,projectId,input.following.goal_id,input.following.version_id])).rows.length)throw new HttpError(409,'Select an active confirmed Following purpose',{code:'deep_read_purpose_changed'});
  await readingProjectContext(db,identity,projectId);
- return MaterialItemProcessingService.startIn(db,identity,itemId,{...input,investigation:true,deep_read:{project_id:projectId,following:input.following,rerun:!!input.rerun_of,rerun_of:input.rerun_of,retry_of:input.retry_of}});
+ try {
+  return await MaterialItemProcessingService.startIn(db,identity,itemId,{...input,investigation:true,deep_read:{project_id:projectId,following:input.following,rerun:!!input.rerun_of,rerun_of:input.rerun_of,retry_of:input.retry_of}});
+ } catch (error) {
+  if (error instanceof DeepReadPurposeUnavailable) throw new HttpError(409,error.message,{code:'deep_read_purpose_changed'});
+  throw error;
+ }
 }
 export async function startDeepReading(db:Pool,_config:ServerConfig,identity:SpaceUserIdentity,projectId:string,itemId:string,raw:unknown){
  return withQueryableTransaction(db,tx=>startDeepReadingIn(tx,identity,projectId,itemId,raw));
@@ -99,11 +104,11 @@ export async function cancelDeepReading(db:Pool,config:ServerConfig,identity:Spa
 }
 
 /** Explicit choices for one authorized material, not private per-member activity. */
-export async function deepReadingPurposes(db:Pool,identity:SpaceUserIdentity,projectId:string,itemId:string){
+export async function deepReadingPurposes(db:Pool,identity:SpaceUserIdentity,projectId:string,itemId:string,exact?:{goal_id:string;version_id:string;connection_id:string}){
  await readingProjectContext(db,identity,projectId);
  const {requireProcessingItem}=await import('../materialProcessing/items.js');const {item}=await requireProcessingItem(db,identity,itemId,false);
  if(item.project_id&&item.project_id!==projectId)throw new HttpError(404,'Project material not found');
- const rows=(await db.query<{goal_id:string;version_id:string;connection_id:string;label:string}>(`SELECT DISTINCT g.id AS goal_id,g.active_version_id AS version_id,i.source_connection_id AS connection_id,left(COALESCE(g.compatibility_json->>'display_title',g.intent_json->>'intent',''),200) AS label FROM source_goals g JOIN source_goal_items i ON i.goal_id=g.id AND i.space_id=g.space_id WHERE g.space_id=$1 AND g.project_id=$2 AND g.status='running' AND g.active_version_id IS NOT NULL AND i.source_item_id=$3 AND i.selection_status<>'not_selected' ORDER BY g.id,i.source_connection_id LIMIT 101`,[identity.spaceId,projectId,itemId])).rows;
+ const rows=(await db.query<{goal_id:string;version_id:string;connection_id:string;label:string}>(`SELECT DISTINCT g.id AS goal_id,g.active_version_id AS version_id,i.source_connection_id AS connection_id,left(COALESCE(g.compatibility_json->>'display_title',g.intent_json->>'intent',''),200) AS label FROM source_goals g JOIN source_goal_items i ON i.goal_id=g.id AND i.space_id=g.space_id WHERE g.space_id=$1 AND g.project_id=$2 AND g.status='running' AND g.active_version_id IS NOT NULL AND i.source_item_id=$3 AND i.selection_status<>'not_selected' AND ($4::varchar IS NULL OR (g.id=$4 AND g.active_version_id=$5 AND i.source_connection_id=$6)) ORDER BY g.id,i.source_connection_id LIMIT 101`,[identity.spaceId,projectId,itemId,exact?.goal_id??null,exact?.version_id??null,exact?.connection_id??null])).rows;
  const {deepReadingContext}=await import('./contract.js');const choices=[];
  for(const row of rows.slice(0,100)){try{await deepReadingContext(db,identity,projectId,itemId,row);choices.push({...row,label:row.label.slice(0,200)})}catch(e){if(!(e instanceof HttpError&&[403,404].includes(e.statusCode)))throw e;}}
  return {choices,truncated:rows.length>100};

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { AMBIENT_PARSER_VERSION, type AmbientRecord, type AmbientSessionSummary, type ImportedSession, type ImportedSessionRecord } from "@rainver/protocol";
-import { ambientRecordHash } from "./records.js";
+import { ambientRecordHash, ambientRecordRawJson } from "./records.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { contentAccessSql } from "../access/contentAccessSql.js";
 
@@ -281,6 +281,27 @@ export class PgImportedSessionRepository {
         continue;
       }
       if (heldHash !== undefined) {
+        // An attachment can become readable later. Require identical message
+        // content and an attachment-free stored payload before enriching it.
+        if (record.images?.length && !record.raw_json
+          && (record.kind === "user_message" || record.kind === "agent_message")) {
+          const withoutImages = { ...record, images: undefined, images_omitted: undefined };
+          const emptyHashes = [ambientRecordHash(withoutImages), ambientRecordHash({ ...withoutImages, images_omitted: true })];
+          if (emptyHashes.includes(heldHash)) {
+            const enriched = await this.db.query(
+              `UPDATE imported_session_records
+                  SET raw_json = $3, content_hash = $4::text,
+                      conflict_hash = CASE WHEN conflict_hash = $4::text THEN NULL ELSE conflict_hash END
+                WHERE imported_session_id = $1 AND record_key = $2 AND content_hash = $5`,
+              [sessionId, record.record_key, ambientRecordRawJson(record), hash, heldHash],
+            );
+            if (enriched.rowCount) {
+              unchanged += 1;
+              continue;
+            }
+            throw new HttpError(409, "That imported record changed while it was being written; try the sync again");
+          }
+        }
         const marked = await this.db.query(
           `UPDATE imported_session_records
               SET conflict_hash = $3
@@ -300,7 +321,7 @@ export class PgImportedSessionRepository {
         [
           randomUUID(), input.spaceId, sessionId, record.record_key, hash, record.kind, record.sequence,
           isoOrNull(record.occurred_at), record.text, record.tool_name, record.tool_status,
-          record.tool_input, record.tool_output, record.raw_json === null ? null : record.raw_json,
+          record.tool_input, record.tool_output, ambientRecordRawJson(record),
           record.truncated, AMBIENT_PARSER_VERSION, now,
         ],
       );

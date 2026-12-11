@@ -901,6 +901,19 @@ export class PgAgentGroupRepository {
     return result.rows.length > 0;
   }
 
+  async hasResumedWithDependency(spaceId: string, groupId: string, dependencyRunId: string): Promise<boolean> {
+    const result = await this.db.query<{ delivered: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM agent_run_messages
+          WHERE space_id=$1 AND group_id=$2 AND message_type='system_event'
+            AND sender_actor_ref_json->>'reason'='agent_wait_for_results_resumed'
+            AND metadata_json->'depends_on_run_ids' ? $3::text
+       ) AS delivered`,
+      [spaceId, groupId, dependencyRunId],
+    );
+    return result.rows[0]?.delivered === true;
+  }
+
   async createDelegation(input: {
     space_id: string;
     group_id: string;

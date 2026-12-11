@@ -1,7 +1,7 @@
 import { ReaderAnnotationRangeUpdateSchema } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { HttpError, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { PgAnnotationRepository, PgReaderRepository, readerFilesOutsideTransaction, type ReaderFilePreparation } from "./repository.js";
+import { PgAnnotationRepository, PgReaderRepository, readerFilesOutsideTransaction, replacementBodyVersion, type ReaderFilePreparation } from "./repository.js";
 import { lockReaderWriteTarget } from "./writeAuthority.js";
 
 /** Document → annotation lock order, like reading-position writes. No label,
@@ -33,10 +33,17 @@ export async function replaceAnnotationRange(db: Queryable, config: ServerConfig
     if (!readable?.quote_text) throw new HttpError(404, "Annotation not found");
     // CAS on the exact prior anchor/quote. Concurrent edits to labels or comment
     // threads remain untouched. A concurrent archive cannot be resurrected.
-    const result = await tx.query(`UPDATE reader_annotations SET quote_text=$4,anchor_json=$5::jsonb,anchor_state='unverified',updated_at=now()
+    // A Source item annotation's body version proof is rewritten with its quote: proven only when the new quote is
+    // the text, at its new range, of the body just read and checked against both hashes (`quoteAtRange`; its extracted
+    // Artifact, the snapshot the Reader fell back to, or the item's excerpt). Any other replacement is kept and records
+    // no proof, so the personal Assistant's model never receives that quote (`reader.documents.annotations`).
+    const bodyVersion = replacementBodyVersion(document, input.anchor_json.text_range, input.quote_text);
+    const result = await tx.query(`UPDATE reader_annotations SET quote_text=$4,anchor_json=$5::jsonb,anchor_state='unverified',updated_at=now(),
+        body_version_json=$8::jsonb
       WHERE space_id=$1 AND id=$2 AND created_by_user_id=$3 AND status='active'
         AND quote_text=$6 AND anchor_json=$7::jsonb RETURNING id`,
-      [identity.spaceId, id, identity.userId, input.quote_text, JSON.stringify(input.anchor_json), input.expected_quote_text, JSON.stringify(input.expected_anchor_json)]);
+      [identity.spaceId, id, identity.userId, input.quote_text, JSON.stringify(input.anchor_json), input.expected_quote_text, JSON.stringify(input.expected_anchor_json),
+        bodyVersion && JSON.stringify(bodyVersion)]);
     if (!result.rowCount) throw new HttpError(409, "The annotation changed. Reload before adjusting its range.");
     // Never claim range verification from hashes alone. The Reader relocates it
     // against the actual text/tree, just like an initially unverified annotation.

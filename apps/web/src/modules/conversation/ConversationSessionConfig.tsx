@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { ChevronDown, SlidersHorizontal, Zap } from 'lucide-react'
 import type { RuntimeSessionConfigOption, RuntimeSessionConfigSelection } from '../../types/api'
 import { Select } from '../../components/ui/select'
@@ -31,11 +31,13 @@ export function ConversationSessionConfig({
   disabled?: boolean
   compact?: boolean
 }) {
+  const { t } = useAppTranslation()
   const ordered = configurableOptions(options)
     .sort((left, right) => categoryOrder(left.category) - categoryOrder(right.category))
   const setValue = (option: RuntimeSessionConfigOption, next: string | boolean) => {
     onChange([
-      ...value.filter(selection => selection.id !== option.id),
+      ...value.filter(selection => selection.id !== option.id
+        && !(option.category === 'model' && selection.category === 'model')),
       { id: option.id, type: option.type, value: next, category: option.category },
     ])
   }
@@ -63,6 +65,8 @@ export function ConversationSessionConfig({
         </button>
       )
     }
+    const modelValue = typeof selected === 'string' ? selected : option.current_value
+    const missingModel = option.category === 'model' && !option.options.some(choice => choice.value === modelValue)
     return (
       <div key={option.id} className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
       <span className={compact ? 'sr-only' : undefined}>{option.name}</span>
@@ -74,12 +78,14 @@ export function ConversationSessionConfig({
         disabled={disabled}
         ariaLabel={option.name}
         className={compact ? 'w-max' : 'max-w-48'}
-        value={typeof selected === 'string' ? selected : option.current_value}
+        value={modelValue}
         onChange={next => setValue(option, next)}
-        options={option.options.map(choice => ({
+        options={[...(missingModel ? [{ value: modelValue, label: modelValue || t('conversation_ui.session_config.choose_model'), disabled: true }] : []), ...option.options.map(choice => ({
           value: choice.value,
-          label: `${choice.group ? `${choice.group} · ` : ''}${choice.name ?? choice.value}`,
-        }))}
+          label: option.category === 'model' && choice.value === 'default'
+            ? t('conversation_ui.model.runtime_default')
+            : `${choice.group ? `${choice.group} · ` : ''}${choice.name ?? choice.value}`,
+        }))]}
       />
       </div>
     )
@@ -164,7 +170,7 @@ export function SavedConversationSessionConfig({ options, value, onChange, onSav
     {(controlledError || error) && <span role="alert" className="text-xs text-destructive">{controlledError || error}</span>}
     {stale.map(selection => (
       <span key={selection.id} role="note" className="basis-full text-xs text-warning">
-        {t('conversation_ui.session_config.stale', { option: selection.category ?? selection.id, value: String(selection.value) })}
+        {t(selection.category === 'model' ? 'conversation_ui.session_config.stale_model' : 'conversation_ui.session_config.stale', { option: selection.category ?? selection.id, value: String(selection.value) })}
       </span>
     ))}
   </div>
@@ -188,9 +194,39 @@ function withdrawnSelections(
   })
 }
 
+export type ConversationQuotaAutoContinue = {
+  sessionId: string
+  enabled: boolean
+  disabled?: boolean
+  onSave: (enabled: boolean) => Promise<void>
+}
+
+function QuotaAutoContinueSetting({ enabled, onSave, disabled }: ConversationQuotaAutoContinue) {
+  const { t } = useAppTranslation()
+  const hintId = useId()
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  return <div className="shrink-0 space-y-1 rounded-lg border border-border p-2">
+    <label className="flex items-center gap-2 text-sm font-medium">
+      <input type="checkbox" className="accent-primary" aria-describedby={hintId} checked={enabled} disabled={disabled || saving}
+        onChange={async event => {
+          setSaving(true)
+          setFailed(false)
+          try { await onSave(event.target.checked) }
+          catch { setFailed(true) }
+          finally { setSaving(false) }
+        }} />
+      {t('conversation_ui.session_config.quota_auto_continue')}
+    </label>
+    <p id={hintId} className="text-xs text-muted-foreground">{t('conversation_ui.session_config.quota_auto_continue_hint')}</p>
+    {saving && <p role="status" className="text-xs text-muted-foreground">{t('conversation_ui.session_config.saving')}</p>}
+    {failed && <p role="alert" className="text-xs text-destructive">{t('conversation_ui.session_config.quota_auto_continue_failed')}</p>}
+  </div>
+}
+
 /** Shared bounded settings surface; preflight remains mounted while this dialog is closed. */
 export function ConversationAgentSessionConfigs({
-  agents, disabled, executionActive, participants, participantCount = agents.length, environment, environmentIssue, open, onOpenChange,
+  agents, disabled, executionActive, participants, participantCount = agents.length, environment, environmentIssue, open, onOpenChange, quotaAutoContinue,
 }: {
   agents: AgentSessionConfiguration[]
   disabled?: boolean
@@ -201,6 +237,7 @@ export function ConversationAgentSessionConfigs({
   participantCount?: number | null
   environment?: ReactNode
   environmentIssue?: string | null
+  quotaAutoContinue?: ConversationQuotaAutoContinue
 }) {
   const { t } = useAppTranslation()
   const [tab, setTab] = useState('agents')
@@ -226,6 +263,7 @@ export function ConversationAgentSessionConfigs({
           {environmentIssue && <Button variant="outline" size="sm" className="h-auto shrink-0 whitespace-normal text-left" onClick={() => setTab('environment')}>{environmentIssue}</Button>}
           {executionActive && agents.some(agent => agent.onSave && agent.options.some(option => option.category === 'model')) && <p role="note" className="text-xs text-muted-foreground">{t('conversation_ui.settings.model_next_work')}</p>}
           {pending && <p role="note" className="text-xs text-warning">{t('conversation_ui.session_config.send_guard')}</p>}
+          {quotaAutoContinue && <QuotaAutoContinueSetting key={quotaAutoContinue.sessionId} {...quotaAutoContinue} />}
           <div className="min-h-0 flex-1">
           {participants ?? <div className="h-full space-y-2 overflow-y-auto overscroll-contain">
             {agents.map(agent => <ConversationAgentConfiguration key={agent.id} agent={agent} disabled={disabled} defaultExpanded={agents.length === 1} />)}
@@ -271,7 +309,7 @@ export function ConversationAgentConfiguration({ agent, disabled, actions, defau
     {agent.status && agent.status !== 'saved' && !agent.modelPending && <span className="text-xs text-warning">{t(`conversation_ui.session_config.${agent.status}`)}</span>}
     {agent.unavailableReason && <p role="note" className="text-xs text-muted-foreground">{agent.unavailableReason}</p>}
     {withdrawnSelections(agent.options, agent.persistedValue ?? []).filter(item => item.category === 'model').map(item =>
-      <p key={item.id} role="note" className="text-xs text-warning">{t('conversation_ui.session_config.stale', {option: item.category, value: String(item.value)})}</p>)}
+      <p key={item.id} role="note" className="text-xs text-warning">{t(item.category === 'model' ? 'conversation_ui.session_config.stale_model' : 'conversation_ui.session_config.stale', {option: item.category, value: String(item.value)})}</p>)}
     {agent.beforeFirstSend && <p className="text-xs text-muted-foreground">{t('conversation_ui.session_config.first_send')}</p>}
     {agent.modelPending && <div className="flex flex-wrap items-center gap-2">
       <span role="status" className="text-xs text-muted-foreground">{t(`conversation_ui.session_config.${agent.status}`)}</span>
@@ -300,19 +338,28 @@ export function mergeSessionConfig(
   options: RuntimeSessionConfigOption[],
   persisted: SessionConfigSelection[],
 ): SessionConfigSelection[] {
-  return defaultSessionConfig(options).map(fallback => {
+  // A temporary catalog read must not erase a stored model.
+  const unlistedModel = persisted.find(selection => selection.category === 'model'
+    && !options.some(option => option.id === selection.id && option.category === 'model'))
+  const merged = defaultSessionConfig(options).flatMap(fallback => {
     const option = options.find(candidate => candidate.id === fallback.id)!
     const saved = persisted.find(candidate => candidate.id === fallback.id
       && candidate.type === fallback.type && candidate.category === fallback.category)
-    if (!saved) return fallback
-    if (option.type === 'boolean') return typeof saved.value === 'boolean' ? saved : fallback
-    return typeof saved.value === 'string' && option.options.some(choice => choice.value === saved.value)
-      ? saved : fallback
+    if (option.category === 'model' && option.type === 'select') {
+      if (saved && typeof saved.value === 'string') return [saved]
+      return !unlistedModel && option.options.some(choice => choice.value === fallback.value) ? [fallback] : []
+    }
+    if (!saved) return [fallback]
+    if (option.type === 'boolean') return [typeof saved.value === 'boolean' ? saved : fallback]
+    return [typeof saved.value === 'string' && option.options.some(choice => choice.value === saved.value)
+      ? saved : fallback]
   })
+  if (unlistedModel && !merged.some(selection => selection.category === 'model')) merged.push(unlistedModel)
+  return merged
 }
 
 function configurableOptions(options: RuntimeSessionConfigOption[]): RuntimeSessionConfigOption[] {
-  return options.filter(option => option.type === 'boolean'
+  return options.filter(option => option.type === 'boolean' || (option.category === 'model' && option.options.length > 0)
     || option.options.some(choice => choice.value === option.current_value))
 }
 

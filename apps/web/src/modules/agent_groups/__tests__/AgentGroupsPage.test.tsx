@@ -1,6 +1,6 @@
-import {AGENT_OPERATION_SCHEMAS} from '@rainver/protocol'
+import {AGENT_OPERATION_SCHEMAS, agentMentionRoute, parseAgentMentions} from '@rainver/protocol'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
+import { MemoryRouter, Route, RouterProvider, Routes, createMemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { flushSync } from 'react-dom'
@@ -56,7 +56,7 @@ function doneTurn(runId: string, parts: TurnPart[]): RunTurn {
 const mockedSpaceContext = vi.hoisted(() => ({ activeSpaceId: 'space-1', userId: 'user-1' }))
 
 vi.mock('../../../api/client', async () => {
-  const { ApiRequestError } = await import('../../../test/apiClientMock')
+  const { ApiRequestError } = await import('../../../api/transport')
   return {
   ApiRequestError,
   conversationInputApi: { imageBlob: vi.fn() },
@@ -125,7 +125,13 @@ vi.mock('../RoomMessageComposer', async () => {
   // The real value shape and route helpers; only the editor is stood in for.
   const actual = await vi.importActual<typeof import('../RoomMessageComposer')>('../RoomMessageComposer')
   type Value = ReturnType<typeof actual.emptyRoomMessageComposerValue>
-  const textValue = (text: string): Value => ({ ...actual.emptyRoomMessageComposerValue(), text })
+  // Typed `@Name` text routes as the editor's mention atoms would.
+  const textValue = (text: string, agents: Array<{ id: string; name: string }> = []): Value => {
+    if (!text.includes('@')) return { ...actual.emptyRoomMessageComposerValue(), text }
+    const { tokens } = parseAgentMentions(text, agents.map(agent => ({ agent_id: agent.id, label: agent.name })))
+    const mentionIds = tokens.flatMap(token => token.type === 'mention' ? [token.id] : [])
+    return { text, mentionIds, mentionRoute: agentMentionRoute(tokens), routeChoice: null }
+  }
   return {
     emptyRoomMessageComposerValue: actual.emptyRoomMessageComposerValue,
     roomMessageRoute: actual.roomMessageRoute,
@@ -133,8 +139,9 @@ vi.mock('../RoomMessageComposer', async () => {
     // Reflects `value` as well as reporting changes: a seeded draft arrives
     // through that prop, so a write-only stand-in could not see one. Clears on
     // a new `resetToken` and fills from `restore`, as the editor does.
-    RoomMessageComposer: ({ value, onChange, resetToken, restore }: {
+    RoomMessageComposer: ({ value, onChange, resetToken, restore, agents }: {
       value: { text: string }
+      agents?: Array<{ id: string; name: string }>
       onChange: (value: Value) => void
       resetToken: number
       restore?: { token: number; text: string } | null
@@ -152,7 +159,7 @@ vi.mock('../RoomMessageComposer', async () => {
         <textarea
           aria-label="Room message"
           value={value.text}
-          onChange={event => onChange(textValue(event.target.value))}
+          onChange={event => onChange(textValue(event.target.value, agents))}
         />
       )
     },
@@ -466,7 +473,7 @@ describe('Rooms page', () => {
   })
 
   it('keeps the person and the history choice when a confirmed invitation does not go through', async () => {
-    const { ApiRequestError } = await import('../../../test/apiClientMock')
+    const { ApiRequestError } = await import('../../../api/transport')
     vi.mocked(projectsApi.readers).mockResolvedValue({
       readers: [{ user_id: 'user-3', display_name: 'Reader', email: null, avatar_url: null }],
     })
@@ -625,6 +632,1428 @@ describe('Rooms page', () => {
     for (let i = 0; i < 3; i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 0)))
     expect(screen.queryByRole('link', { name: 'Configure Critical Reviewer' })).not.toBeInTheDocument()
     expect(roomsApi.get).toHaveBeenLastCalledWith('room-2')
+  })
+
+  /** The Room page at `path` with the address it is showing now. */
+  function roomsWithAddress(path: string) {
+    function Address() { return <output data-testid="address">{useLocation().search}</output> }
+    return render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/rooms" element={<><AgentGroupsPage /><Address /></>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+  }
+
+  it('makes the Agent chosen in the personal Assistant the recipient of the Room composer’s own send, read once from the address', async () => {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    const preflight = await sessionsApi.executionContext('session-1')
+    vi.mocked(sessionsApi.executionContext).mockResolvedValue({ ...preflight, summary: { ...preflight.summary,
+      runtimes: detailWithReviewer.agent_members.map(member => ({ ...preflight.summary.runtime!, agent_id: member.agent_id, runtime_profile_id: `runtime-${member.agent_id}` })) } })
+    vi.mocked(roomsApi.sendMessage).mockResolvedValue({
+      message: { id: 'm-new', session_id: 'session-1', role: 'user', content: 'Review the draft', metadata_json: {} },
+      conversation: initialConversation, task_group_ids: ['group-1'], run_ids: [],
+    } as never)
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1&recipient=agent-2')
+
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    // Opening sends nothing, and the request leaves the address: a reload or a copied link does not choose again.
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-1'))
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Review the draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith('room-1', 'session-1', expect.objectContaining({
+      routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Review the draft' }],
+      // Typed into the composer alone: the server records the text as typed.
+      content: 'Review the draft', text_origin: 'typed',
+    }), expect.any(Object)))
+    expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds the send while the chosen Agent does not take part in the conversation, until the person clears it', async () => {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    vi.mocked(roomsApi.sendMessage).mockResolvedValue({
+      message: { id: 'm-new', session_id: 'session-1', role: 'user', content: 'Hello', metadata_json: {} },
+      conversation: initialConversation, task_group_ids: ['group-1'], run_ids: [],
+    } as never)
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1&recipient=agent-2')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Add this assistant in Conversation settings to send it a message here.')
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Hello' } })
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear recipient' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith('room-1', 'session-1',
+      expect.not.objectContaining({ recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Hello' }] }), expect.any(Object)))
+  })
+
+  /** Both Agents configured for `session-1`, so a direct message to the Reviewer can be sent. */
+  async function reviewerTakesPart() {
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    const preflight = await sessionsApi.executionContext('session-1')
+    vi.mocked(sessionsApi.executionContext).mockResolvedValue({ ...preflight, summary: { ...preflight.summary,
+      runtimes: detailWithReviewer.agent_members.map(member => ({ ...preflight.summary.runtime!, agent_id: member.agent_id, runtime_profile_id: `runtime-${member.agent_id}` })) } })
+    vi.mocked(roomsApi.sendMessage).mockResolvedValue({
+      message: { id: 'm-new', session_id: 'session-1', role: 'user', content: 'Sent', metadata_json: {} },
+      conversation: initialConversation, task_group_ids: ['group-1'], run_ids: [],
+    } as never)
+  }
+  const twoConversations = () => vi.mocked(roomsApi.conversations).mockResolvedValue({
+    items: [{ ...initialConversation, title: 'Evidence review' }, { ...initialConversation, id: 'session-2', title: 'Budget' }],
+    total: 2, limit: 50, offset: 0,
+  })
+
+  it('keeps the chosen Agent’s message ordinary while a discussion is active, and says where it goes when the person joins the discussion', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.messages).mockResolvedValue({
+      items: [{
+        id: 'm-topic', space_id: 'space-1', session_id: 'session-1', user_id: 'user-1', sender_agent_id: null,
+        role: 'user', content: 'Pick a database', discussion_id: 'disc-1', metadata_json: { wave: 0 },
+        created_at: '2026-09-24T10:00:00.000Z',
+      }], task_group_ids: [], limit: 50, offset: 0,
+    })
+    vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [activeDiscussion] })
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1&recipient=agent-2')
+
+    const destination = await screen.findByRole('group', { name: 'Message destination' })
+    // The discussion does not silently take the message the person meant for the Reviewer.
+    expect(within(destination).getByRole('button', { name: 'Ordinary message' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Review the draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[0]![2]).toMatchObject({
+      routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Review the draft' }],
+    })
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[0]![2]).not.toHaveProperty('discussion_id')
+
+    // Choosing the discussion is the person's, and the recipient line follows it.
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue(''))
+    fireEvent.click(within(destination).getByRole('button', { name: 'Current discussion' }))
+    // Joined, a message that names nobody still goes to the manager, as the server dispatches it.
+    expect(screen.getByText('This message joins the current discussion and goes to Space Assistant, not Critical Reviewer. Choose Ordinary message to send it to Critical Reviewer.')).toBeInTheDocument()
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'For everyone' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[1]![2]).toMatchObject({ discussion_id: 'disc-1', content: 'For everyone' })
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[1]![2]).not.toMatchObject({ recipient_segments: [{ recipient_agent_ids: ['agent-2'] }] })
+  })
+
+  it('says both who receives a joined message that opens by naming Agents and the discussion it joins, as the send does', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [discussionTopic], task_group_ids: [], limit: 50, offset: 0 } as never)
+    vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [activeDiscussion] })
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1&recipient=agent-2')
+    const destination = await screen.findByRole('group', { name: 'Message destination' })
+    fireEvent.click(within(destination).getByRole('button', { name: 'Current discussion' }))
+
+    // Naming the chosen Agent: it receives the message directly, and the message joins the discussion.
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: '@Critical Reviewer check this' } })
+    expect(await screen.findByText('This message joins the current discussion and goes to Critical Reviewer.')).toBeInTheDocument()
+    expect(screen.queryByText(/not Critical Reviewer/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[0]![2]).toMatchObject({
+      discussion_id: 'disc-1', routing_mode: 'direct',
+      recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: '@Critical Reviewer check this' }],
+    })
+
+    // Naming another Agent: it goes there instead, still joining the discussion.
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue(''))
+    expect(within(destination).getByRole('button', { name: 'Current discussion' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: '@Space Assistant decide' } })
+    expect(await screen.findByText('This message joins the current discussion and goes to Space Assistant, not Critical Reviewer.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(roomsApi.sendMessage).mock.calls[1]![2]).toMatchObject({
+      discussion_id: 'disc-1', routing_mode: 'direct',
+      recipient_segments: [{ recipient_agent_ids: ['agent-1'], content: '@Space Assistant decide' }],
+    })
+  })
+
+  it('keeps the chosen Agent only for the conversation it was chosen for', async () => {
+    await reviewerTakesPart()
+    twoConversations()
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-1&recipient=agent-2')
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Conversations' })).getByRole('button', { name: 'Budget' }))
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-2'))
+    await waitFor(() => expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument())
+    // Coming back does not revive it: the person left the destination they chose.
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Conversations' })).getByRole('button', { name: 'Evidence review' }))
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-1'))
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('keeps the chosen Agent on the new conversation it was chosen for, not on an existing one', async () => {
+    await reviewerTakesPart()
+    twoConversations()
+    roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&new=1&recipient=agent-2')
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    expect(await screen.findByText(/New messages go to Critical Reviewer|Add this assistant in Conversation settings/)).toBeInTheDocument()
+
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Conversations' })).getByRole('button', { name: 'Budget' }))
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-2'))
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(/New messages go to Critical Reviewer|Add this assistant in Conversation settings/)).not.toBeInTheDocument()
+  })
+
+  /** The Room page at `path`, and a way to navigate it as a link elsewhere in the shell would. */
+  function roomsNavigable(path: string) {
+    let navigate!: ReturnType<typeof useNavigate>
+    function Address() {
+      navigate = useNavigate()
+      return <output data-testid="address">{useLocation().search}</output>
+    }
+    render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/rooms" element={<><AgentGroupsPage /><Address /></>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    return (to: string) => act(() => { navigate(to) })
+  }
+  const roomsPath = '/spaces/space-1/projects/project-1/rooms'
+  const discussionTopic = {
+    id: 'm-topic', space_id: 'space-1', session_id: 'session-1', user_id: 'user-1', sender_agent_id: null,
+    role: 'user', content: 'Pick a database', discussion_id: 'disc-1', metadata_json: { wave: 0 },
+    created_at: '2026-09-24T10:00:00.000Z',
+  }
+
+  it('binds a handoff made while the Room page is open from that navigation’s own address, and the discussion does not take it', async () => {
+    await reviewerTakesPart()
+    twoConversations()
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [discussionTopic], task_group_ids: [], limit: 50, offset: 0 } as never)
+    vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [activeDiscussion] })
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-2`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+
+    // The Assistant's link, followed while this Room is already on screen.
+    await go(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-1'))
+    const ordinary = () => within(screen.getByRole('group', { name: 'Message destination' })).getByRole('button', { name: 'Ordinary message' })
+    await waitFor(() => expect(ordinary()).toHaveAttribute('aria-pressed', 'true'))
+
+    // The person joins the discussion; choosing the same Agent again is a new choice, back on an ordinary message.
+    fireEvent.click(within(screen.getByRole('group', { name: 'Message destination' })).getByRole('button', { name: 'Current discussion' }))
+    expect(screen.getByText(/joins the current discussion and goes to Space Assistant, not Critical Reviewer/)).toBeInTheDocument()
+    await go(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-1'))
+    await waitFor(() => expect(ordinary()).toHaveAttribute('aria-pressed', 'true'))
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'Review the draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
+    const [sentRoom, sentConversation, body] = vi.mocked(roomsApi.sendMessage).mock.calls[0]!
+    expect([sentRoom, sentConversation]).toEqual(['room-1', 'session-1'])
+    expect(body).toMatchObject({ routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Review the draft' }] })
+    expect(body).not.toHaveProperty('discussion_id')
+  })
+
+  it('hands over to a new conversation from an open one with the new draft as its destination', async () => {
+    await reviewerTakesPart()
+    twoConversations()
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('Clear recipient')).not.toBeInTheDocument()
+
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    expect(await screen.findByText(/New messages go to Critical Reviewer|Add this assistant in Conversation settings/)).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('says where a message that names Agents goes, the way the send routes it', async () => {
+    await reviewerTakesPart()
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    const field = screen.getByLabelText('Room message')
+    const send = async (count: number) => {
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+      await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(count))
+      await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue(''))
+      return vi.mocked(roomsApi.sendMessage).mock.calls[count - 1]![2]
+    }
+
+    // Addressing the chosen Agent itself still goes to it.
+    fireEvent.change(field, { target: { value: '@Critical Reviewer check the sources' } })
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(await send(1)).toMatchObject({ routing_mode: 'direct',
+      recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: '@Critical Reviewer check the sources' }] })
+
+    // Addressing someone else goes to them instead.
+    fireEvent.change(field, { target: { value: '@Space Assistant summarize' } })
+    expect(screen.getByText('This message goes to Space Assistant, not Critical Reviewer.')).toBeInTheDocument()
+    fireEvent.change(field, { target: { value: '@Space Assistant @Critical Reviewer compare notes' } })
+    expect(screen.getByText('This message goes to Space Assistant, Critical Reviewer.')).toBeInTheDocument()
+
+    // A mention inside a sentence is the manager's to arrange first.
+    fireEvent.change(field, { target: { value: 'Please ask @Critical Reviewer to check' } })
+    expect(screen.getByText('This message goes to Space Assistant first to arrange the work, not directly to Critical Reviewer.')).toBeInTheDocument()
+    const coordinated = await send(2)
+    expect(coordinated).toMatchObject({ routing_mode: 'agent_coordination', coordination_target_agent_ids: ['agent-2'], recipient_segments: null })
+    // Nothing the person wrote was changed on the way.
+    expect(coordinated).toMatchObject({ content: 'Please ask @Critical Reviewer to check' })
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+  })
+
+  /** A Room whose first conversation page holds `session-1` and whose 101st conversation is on the next page. */
+  function olderConversationPage(older: () => Promise<unknown>) {
+    const firstPage = [{ ...initialConversation, title: 'Evidence review' },
+      ...Array.from({ length: 99 }, (_, index) => ({ ...initialConversation, id: `c-${index}`, title: `Thread ${index}` }))]
+    vi.mocked(roomsApi.conversations).mockImplementation((async (_roomId: string, params?: { offset?: number }) => params?.offset
+      ? older() : { items: firstPage, total: 101, limit: 100, offset: 0 }) as never)
+  }
+  const olderPage = { items: [{ ...initialConversation, id: 'older', title: 'Older conversation' }], total: 101, limit: 100, offset: 100 }
+
+  it('keeps the conversation it opened when the Room’s older conversations fail for the moment, and retries the list alone', async () => {
+    await reviewerTakesPart()
+    let olderFails = true
+    olderConversationPage(async () => {
+      if (olderFails) throw new ApiRequestError('Service unavailable', 503)
+      return olderPage
+    })
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+
+    const notice = (await screen.findByText('Older conversations could not be loaded.')).closest('[role="alert"]') as HTMLElement
+    // What was read and is still authorized stays: the conversation, its composer and the chosen recipient.
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-1')
+
+    olderFails = false
+    fireEvent.click(within(notice).getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('button', { name: 'Older conversation' })).toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByText('Older conversations could not be loaded.')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('drops the Room and its handed-over recipient when the retried list is refused, and they do not come back', async () => {
+    await reviewerTakesPart()
+    let older: 'unavailable' | 'refused' | 'listed' = 'unavailable'
+    olderConversationPage(async () => {
+      if (older === 'unavailable') throw new ApiRequestError('Service unavailable', 503)
+      if (older === 'refused') throw new ApiRequestError('Room not found', 404)
+      return olderPage
+    })
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    const notice = (await screen.findByText('Older conversations could not be loaded.')).closest('[role="alert"]') as HTMLElement
+
+    older = 'refused'
+    fireEvent.click(within(notice).getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument())
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(screen.queryByText('Older conversations could not be loaded.')).not.toBeInTheDocument()
+
+    // Access is back and the person retries: the Room reads afresh, without the earlier handoff.
+    older = 'listed'
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(screen.queryByText('Clear recipient')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  /** A read the test settles by hand. */
+  function heldRead<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((onResolve, onReject) => { resolve = onResolve; reject = onReject })
+    return { promise, resolve, reject }
+  }
+  const settle = async () => { for (let i = 0; i < 3; i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 0))) }
+
+  it.each([
+    ['the Room details fail for the moment first, and its first conversation page is then refused', 'details-503-then-page-404'],
+    ['the Room details are refused while its first conversation page has not answered', 'details-404-page-pending'],
+  ] as const)('drops the editor and the handed-over recipient at once when, on a retry, %s', async (_label, order) => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    const notice = (await screen.findByText('Older conversations could not be loaded.')).closest('[role="alert"]') as HTMLElement
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+
+    const details = heldRead<never>()
+    const firstPage = heldRead<never>()
+    vi.mocked(roomsApi.get).mockReturnValue(details.promise)
+    vi.mocked(roomsApi.conversations).mockReturnValue(firstPage.promise as never)
+    fireEvent.click(within(notice).getByRole('button', { name: 'Try again' }))
+    if (order === 'details-503-then-page-404') {
+      await act(async () => { details.reject(new ApiRequestError('Service unavailable', 503)) })
+      await settle()
+      // The moment's failure alone takes nothing away.
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      await act(async () => { firstPage.reject(new ApiRequestError('Room not found', 404)) })
+    } else {
+      await act(async () => { details.reject(new ApiRequestError('Room not found', 404)) })
+    }
+    await waitFor(() => expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument())
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(await screen.findByText(/Room not found/)).toBeInTheDocument()
+
+    // Access is back: the Room reads afresh, without the earlier handoff.
+    vi.mocked(roomsApi.get).mockResolvedValue(detailWithReviewer)
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('Clear recipient')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('lets a refusal of a Room the person has since left take nothing from the Room now open', async () => {
+    await reviewerTakesPart()
+    const secondRoom = { ...room, id: 'room-2', title: 'Second Room' }
+    const left = heldRead<never>()
+    vi.mocked(roomsApi.get).mockImplementation(async id => (id === 'room-2' ? { ...detailWithReviewer, room: secondRoom } : detailWithReviewer) as never)
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    const notice = (await screen.findByText('Older conversations could not be loaded.')).closest('[role="alert"]') as HTMLElement
+
+    // The retry's first page stays out while the person follows a handoff to another Room.
+    vi.mocked(roomsApi.conversations).mockImplementation((async (roomId: string) => roomId === 'room-2'
+      ? { items: [{ ...initialConversation, id: 'session-9', room_id: 'room-2', title: 'Second thread' }], total: 1, limit: 100, offset: 0 }
+      : left.promise) as never)
+    fireEvent.click(within(notice).getByRole('button', { name: 'Try again' }))
+    await go(`${roomsPath}?room=room-2&conversation=session-9&recipient=agent-2`)
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+
+    await act(async () => { left.reject(new ApiRequestError('Room not found', 404)) })
+    await settle()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(/Room not found/)).not.toBeInTheDocument()
+  })
+
+  it('reads a handed-over conversation the incomplete list has not loaded before calling it unavailable, and opens it with its recipient', async () => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    const olderConversation = { ...initialConversation, id: 'older', title: 'Older conversation' }
+    let target: 'unavailable' | 'readable' = 'unavailable'
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation((async (_roomId: string, sessionId: string) => {
+      if (sessionId === 'gone') throw new ApiRequestError('Conversation not found', 404)
+      if (sessionId !== 'older') return sessionPage
+      if (target === 'unavailable') throw new ApiRequestError('Service unavailable', 503)
+      return { ...sessionPage, conversation: olderConversation }
+    }) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    await screen.findByText('Older conversations could not be loaded.')
+    const conversation = () => screen.getByRole('main', { name: 'Conversation' })
+
+    // Its own read fails for the moment: not loaded yet, never "unavailable", and nothing to write in.
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await within(conversation()).findByText('This conversation couldn’t be loaded this time. Nothing was sent.')).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+
+    // Retried and readable: it opens, with the recipient handed over for it.
+    target = 'readable'
+    fireEvent.click(within(conversation()).getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=older')
+
+    // Another unlisted conversation whose read is refused is unavailable, as before.
+    await go(`${roomsPath}?room=room-1&conversation=gone&recipient=agent-2`)
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  /** `older` is beyond the first conversation page; its own read answers as `target` says at the time. */
+  function olderTarget(target: () => 'readable' | 'unavailable' | 'refused' | Promise<never>) {
+    const olderConversation = { ...initialConversation, id: 'older', title: 'Older conversation' }
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation((async (_roomId: string, sessionId: string) => {
+      if (sessionId !== 'older') return sessionPage
+      const state = target()
+      if (typeof state !== 'string') return state
+      if (state === 'unavailable') throw new ApiRequestError('Service unavailable', 503)
+      if (state === 'refused') throw new ApiRequestError('Conversation not found', 404)
+      return { ...sessionPage, conversation: olderConversation }
+    }) as never)
+  }
+  const ownReadOfOlder = () => vi.mocked(roomsApi.messages).mock.calls.filter(call => call[1] === 'older' && (call[2] as { limit?: number })?.limit === 1)
+  const focusRefresh = () => act(async () => { window.dispatchEvent(new Event('focus')) })
+
+  it.each(['fail for the moment', 'have not answered yet'] as const)('opens an older conversation handed over from the Assistant on first entry once the Room and its first page are authorized, while its older pages %s', async mode => {
+    await reviewerTakesPart()
+    const older = heldRead<typeof olderPage>()
+    olderConversationPage(mode === 'fail for the moment' ? async () => { throw new ApiRequestError('Service unavailable', 503) } : () => older.promise)
+    olderTarget(() => 'readable')
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+
+    // Its own read decides, with the recipient handed over for it; the Room is not reported as failed.
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(ownReadOfOlder()).toHaveLength(1)
+    expect(screen.queryByText(/Room details could not be loaded/)).not.toBeInTheDocument()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=older')
+    if (mode === 'fail for the moment') {
+      expect(await screen.findByText('Older conversations could not be loaded.')).toBeInTheDocument()
+    } else {
+      // The older pages answer later and hold it too: it stays open, with its recipient.
+      await act(async () => { older.resolve(olderPage) })
+      await settle()
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    }
+    expect(screen.queryByText('Older conversations could not be loaded.') !== null).toBe(mode === 'fail for the moment')
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('keeps the recipient of a first-entry target that could not be read this time, and opens with it when a background refresh lists it', async () => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    olderTarget(() => 'unavailable')
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText('This conversation couldn’t be loaded this time. Nothing was sent.')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+
+    // The list recovers in the background: the target opens with the recipient handed over for it.
+    olderConversationPage(async () => olderPage)
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  /** A first conversation page of 100 that holds `session-1`, as one page of a list whose pages name `revision`. */
+  const fullFirstPage = (revision: string) => ({
+    items: [initialConversation, ...Array.from({ length: 99 }, (_, index) => ({ ...initialConversation, id: `c-${index}`, title: `Thread ${index}` }))],
+    total: 101, limit: 100, offset: 0, revision,
+  })
+
+  it.each([
+    ['a whole refresh asked for before its own read', 'whole-before', 'kept'],
+    ['a refresh asked for before its own read whose pages kept disagreeing', 'incomplete-before', 'kept'],
+    ['a whole refresh asked for after its own read', 'whole-after', 'dropped'],
+    ['a refusal of a refresh asked for before its own read', 'refused-before', 'dropped'],
+  ] as const)('judges a handed-over target its own read opened, while its full read is still out, by %s', async (_label, order, outcome) => {
+    await reviewerTakesPart()
+    olderConversationPage(() => new Promise(() => {}))
+    const olderConversation = { ...initialConversation, id: 'older', title: 'Older conversation' }
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    // Its own read answers; the conversation's full read stays out, so nothing else vouches for it.
+    vi.mocked(roomsApi.messages).mockImplementation(((_roomId: string, sessionId: string, params?: { limit?: number }) => sessionId !== 'older'
+      ? Promise.resolve(sessionPage)
+      : params?.limit === 1 ? Promise.resolve({ ...sessionPage, conversation: olderConversation }) : new Promise(() => {})) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+
+    const without = { items: [initialConversation], total: 1, limit: 100, offset: 0, revision: 'without' }
+    const early = heldRead<unknown>()
+    let pagesRead = 0
+    if (order !== 'whole-after') {
+      // Asked for first, answered only once the target has opened.
+      refreshReads(offset => {
+        pagesRead += 1
+        if (pagesRead === 1) return early.promise
+        return offset ? { ...olderPage, revision: 'moved' } : fullFirstPage(`r-${pagesRead}`)
+      })
+      await focusRefresh()
+      await waitFor(() => expect(pagesRead).toBe(1))
+    }
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(ownReadOfOlder().length).toBeGreaterThan(0)
+
+    if (order === 'whole-before') await act(async () => { early.resolve(without) })
+    else if (order === 'incomplete-before') await act(async () => { early.resolve(fullFirstPage('r-1')) })
+    else if (order === 'refused-before') {
+      // The Room is read again after the refusal; access is back by then and the whole list holds it.
+      vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation, olderConversation], total: 2, limit: 100, offset: 0 } as never)
+      await act(async () => { early.reject(new ApiRequestError('Room not found', 404)) })
+    }
+    else {
+      refreshReads(() => without)
+      await focusRefresh()
+    }
+    await settle()
+    if (order === 'incomplete-before') expect(pagesRead).toBe(4)
+
+    if (outcome === 'kept') {
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+      expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+      // A later whole list that holds it changes nothing either.
+      refreshReads(() => ({ items: [initialConversation, olderConversation], total: 2, limit: 100, offset: 0, revision: 'with' }))
+      await focusRefresh()
+      await settle()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+    } else {
+      await waitFor(() => expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument())
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+      if (order === 'whole-after') expect(screen.getByText(/isn’t available here/)).toBeInTheDocument()
+      else expect(screen.getByTestId('address').textContent).toBe('?room=room-1')
+      // Listed again later: the earlier handoff does not come back.
+      refreshReads(() => ({ items: [initialConversation, olderConversation], total: 2, limit: 100, offset: 0, revision: 'with' }))
+      await focusRefresh()
+      await go(`${roomsPath}?room=room-1&conversation=older`)
+      expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    }
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each(['answer', 'fail for the moment'] as const)('drops a first-entry target and its recipient at once when a whole refresh does not hold it while the older pages are still out, and they later %s without bringing it back', async mode => {
+    await reviewerTakesPart()
+    const older = heldRead<typeof olderPage>()
+    olderConversationPage(() => older.promise)
+    olderTarget(() => 'readable')
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    await settle()
+
+    // The whole list, asked for after it was read, does not hold it — though the Room's first load is still out.
+    refreshReads(() => ({ items: [initialConversation], total: 1, limit: 100, offset: 0, revision: 'without' }))
+    await focusRefresh()
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+
+    // A later whole list holds it again: it opens, without the earlier handoff.
+    refreshReads(() => ({ items: [initialConversation, ...olderPage.items], total: 2, limit: 100, offset: 0, revision: 'with' }))
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+
+    // The first load's older pages, asked for before both lists, settle nothing now.
+    await act(async () => { if (mode === 'answer') older.resolve(olderPage); else older.reject(new ApiRequestError('Service unavailable', 503)) })
+    await settle()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    expect(screen.queryByText('Older conversations could not be loaded.')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Room details could not be loaded/)).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('drops the recipient of a first-entry target its own read refuses, and a background refresh that lists it does not bring the recipient back', async () => {
+    await reviewerTakesPart()
+    let target: 'refused' | 'readable' = 'refused'
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    olderTarget(() => target)
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+
+    target = 'readable'
+    olderConversationPage(async () => olderPage)
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('drops the opened target and its recipient at once when the older pages it did not wait for are refused', async () => {
+    await reviewerTakesPart()
+    const older = heldRead<never>()
+    olderConversationPage(() => older.promise)
+    olderTarget(() => 'readable')
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+
+    await act(async () => { older.reject(new ApiRequestError('Room not found', 404)) })
+    await waitFor(() => expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument())
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(await screen.findByText(/Room not found/)).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('lets a late refusal of a first-entry target the person has since left take nothing from the target now open', async () => {
+    await reviewerTakesPart()
+    const left = heldRead<never>()
+    olderConversationPage(() => new Promise(() => {}))
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation((async (_roomId: string, sessionId: string) => {
+      if (sessionId === 'older') return left.promise
+      if (sessionId === 'older-2') return { ...sessionPage, conversation: { ...initialConversation, id: 'older-2', title: 'Second older conversation' } }
+      return sessionPage
+    }) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText('Loading this conversation…')).toBeInTheDocument()
+
+    await go(`${roomsPath}?room=room-1&conversation=older-2&recipient=agent-2`)
+    expect(await screen.findByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    await act(async () => { left.reject(new ApiRequestError('Conversation not found', 404)) })
+    await settle()
+    expect(screen.getByText('New messages go to Critical Reviewer')).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+  })
+
+  it('drops the recipient of a target the Room’s complete list does not hold, and a background refresh that lists it does not bring it back', async () => {
+    await reviewerTakesPart()
+    const later = { ...initialConversation, id: 'later', title: 'Later conversation' }
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=later&recipient=agent-2`)
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(ownReadOfOlder()).toHaveLength(0)
+
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [later, initialConversation], total: 2, limit: 100, offset: 0 } as never)
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  const reviewerRecipient = 'New messages go to Critical Reviewer'
+  /** The background refresh's reads carry its abort signal; the Room's own load does not. */
+  function refreshReads(read: (offset: number, knownRevision?: string) => unknown) {
+    const load = vi.mocked(roomsApi.conversations).getMockImplementation()!
+    vi.mocked(roomsApi.conversations).mockImplementation(((roomId: string, params?: { offset?: number; knownRevision?: string }, scope?: { signal?: AbortSignal }) =>
+      scope?.signal ? Promise.resolve(read(params?.offset ?? 0, params?.knownRevision)) : load(roomId as never, params as never, scope as never)) as never)
+  }
+
+  it('keeps the open conversation and its recipient while the background refresh’s pages disagree, and drops them for good once a whole refresh does not hold it', async () => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => olderPage)
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=session-1&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+
+    // The list changes between every two pages: no coherent list this time, which is not an empty one.
+    let revision = 0
+    refreshReads(offset => offset
+      ? { items: olderPage.items, total: 101, limit: 100, offset: 100, revision: 'moved' }
+      : { items: Array.from({ length: 100 }, (_, index) => ({ ...initialConversation, id: index ? `c-${index}` : 'session-1' })), total: 101, limit: 100, offset: 0, revision: `r-${revision++}` })
+    await focusRefresh()
+    await waitFor(() => expect(revision).toBe(2))
+    await settle()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+
+    // A whole list without it: unavailable at once, with the recipient handed over for it.
+    refreshReads(() => ({ items: olderPage.items, total: 1, limit: 100, offset: 0, revision: 'without' }))
+    await focusRefresh()
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+
+    // Listed again later: it opens, and the earlier handoff does not come back.
+    refreshReads(() => ({ items: [initialConversation, ...olderPage.items], total: 2, limit: 100, offset: 0, revision: 'with' }))
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('drops a target its own read opened, and its recipient, at once when a whole refresh after the older pages failed does not hold it', async () => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    olderTarget(() => 'readable')
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.getByText('Older conversations could not be loaded.')).toBeInTheDocument()
+
+    refreshReads(() => ({ items: [initialConversation], total: 1, limit: 100, offset: 0, revision: 'without' }))
+    await focusRefresh()
+    expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    // The whole list settled it: no notice of an incomplete list, and no second read of its own.
+    expect(screen.queryByText('Older conversations could not be loaded.')).not.toBeInTheDocument()
+    expect(ownReadOfOlder()).toHaveLength(1)
+
+    refreshReads(() => ({ items: [initialConversation, ...olderPage.items], total: 2, limit: 100, offset: 0, revision: 'with' }))
+    await focusRefresh()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['after the person left it', 'left'],
+    ['while it is shown as unavailable', 'stayed'],
+    ['while the earlier read is still out, which then refuses it', 'late'],
+  ] as const)('opens a target handed over again with its recipient %s, not judged by the earlier read', async (_label, order) => {
+    await reviewerTakesPart()
+    olderConversationPage(async () => { throw new ApiRequestError('Service unavailable', 503) })
+    const earlier = heldRead<never>()
+    let target: 'refused' | 'readable' | 'held' = order === 'late' ? 'held' : 'refused'
+    olderTarget(() => target === 'held' ? earlier.promise : target)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    if (order === 'late') {
+      expect(await screen.findByText('Loading this conversation…')).toBeInTheDocument()
+    } else {
+      expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    }
+    if (order === 'left') {
+      await go(`${roomsPath}?room=room-1&conversation=session-1`)
+      expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    }
+
+    // The person chooses it again in the Assistant; this time it is readable.
+    target = 'readable'
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    if (order === 'late') {
+      await act(async () => { earlier.reject(new ApiRequestError('Conversation not found', 404)) })
+      await settle()
+      expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+    }
+    expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'Review the draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
+    const [sentRoom, sentConversation, body] = vi.mocked(roomsApi.sendMessage).mock.calls[0]!
+    expect([sentRoom, sentConversation]).toEqual(['room-1', 'older'])
+    expect(body).toMatchObject({ routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Review the draft' }] })
+  })
+
+  it('keeps a conversation it just created, with its editor and recipient, when a refresh asked before the creation answers after it', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    vi.mocked(roomsApi.createConversation).mockResolvedValue({ ...initialConversation, id: 'session-new', title: 'Fresh thread' } as never)
+    roomsWithAddress(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    const chosen = /New messages go to Critical Reviewer|Add this assistant in Conversation settings/
+    expect(await screen.findByText(chosen)).toBeInTheDocument()
+
+    const early = heldRead<never>()
+    vi.mocked(roomsApi.conversations).mockReturnValue(early.promise as never)
+    await focusRefresh()
+    await configureConversation()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-new'))
+    await act(async () => { early.resolve({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never) })
+    await settle()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+    expect(screen.getByText(chosen)).toBeInTheDocument()
+    expect(within(screen.getByRole('navigation', { name: 'Conversations' })).getByRole('button', { name: 'Fresh thread' })).toBeInTheDocument()
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  /**
+   * The Room page at `path` in a data router, as the app's own browser router
+   * runs it, with its history in memory. `go` follows a link elsewhere in the
+   * shell, or with a number moves through the history as back and forward do.
+   */
+  function roomsInAppRouter(path: string) {
+    function Address() { return <output data-testid="address">{useLocation().search}</output> }
+    const router = createMemoryRouter([{ path: '/spaces/:spaceId/projects/:projectId/rooms', element: <><AgentGroupsPage /><Address /></> }],
+      { initialEntries: [path] })
+    render(<RouterProvider router={router} />)
+    return (to: string | number) => act(async () => { await (typeof to === 'number' ? router.navigate(to) : router.navigate(to)) })
+  }
+  /** Each send is accepted into the conversation it was sent to. */
+  function sendsAccepted() {
+    vi.mocked(roomsApi.sendMessage).mockImplementation((async (_roomId: string, sessionId: string, body: { content: string }) => ({
+      message: { id: `m-${sessionId}`, session_id: sessionId, role: 'user', content: body.content, metadata_json: {} },
+      conversation: { ...initialConversation, id: sessionId }, task_group_ids: ['group-1'], run_ids: [],
+    })) as never)
+  }
+  /** Sets up the open draft from Conversation settings; `count` is the setups started so far, this one included. */
+  async function setUpDraft(count: number) {
+    await openEnvironmentSettings()
+    const configure = screen.getByRole('button', { name: 'Configure conversation' })
+    await waitFor(() => expect(configure).toBeEnabled())
+    fireEvent.click(configure)
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(count))
+  }
+  async function closeSettings() {
+    fireEvent.click(await screen.findByRole('button', { name: 'Close' }))
+  }
+  /** Writes and sends one message by hand; returns the room, conversation and body it was sent with. */
+  async function sendWritten(content: string, count: number) {
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: content } })
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(count))
+    return vi.mocked(roomsApi.sendMessage).mock.calls[count - 1]!
+  }
+  const draftRecipient = /New messages go to Critical Reviewer|Add this assistant in Conversation settings/
+  const toReviewer = (content: string) => ({ routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content }] })
+
+  it('does not hand a new conversation’s recipient to an earlier conversation the person goes back to in history, and their own send there goes the ordinary way', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    vi.mocked(roomsApi.createConversation).mockResolvedValueOnce({ ...initialConversation, id: 'session-first', title: 'First thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1`)
+    // The person's first conversation in this Room, set up from its own draft.
+    await setUpDraft(1)
+    await closeSettings()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-first'))
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+
+    // The Assistant then hands over a new conversation of the same Room, with the Reviewer.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+
+    // Back in the browser's history: the first conversation is not what that draft became.
+    await go(-1)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-first'))
+    await settle()
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+    const [sentRoom, sentConversation, body] = await sendWritten('Back to the first thread', 1)
+    expect([sentRoom, sentConversation]).toEqual(['room-1', 'session-first'])
+    expect(JSON.stringify((body as { recipient_segments?: unknown }).recipient_segments ?? null)).not.toContain('agent-2')
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+  })
+
+  it('hands each new-conversation handoff of the same Room to the conversation its own draft becomes, where the first message written by hand goes to the chosen Agent', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    vi.mocked(roomsApi.createConversation)
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-first', title: 'First thread' } as never)
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-second', title: 'Second thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    await setUpDraft(1)
+    await closeSettings()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-first'))
+    expect(screen.getByText(draftRecipient)).toBeInTheDocument()
+    const first = await sendWritten('Open the review', 1)
+    expect(first.slice(0, 2)).toEqual(['room-1', 'session-first'])
+    expect(first[2]).toMatchObject(toReviewer('Open the review'))
+
+    // The same Room and Agent chosen again for another new conversation: a new handoff, its own draft.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    await setUpDraft(2)
+    await closeSettings()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-second'))
+    expect(screen.getByText(draftRecipient)).toBeInTheDocument()
+    const second = await sendWritten('Second pass', 2)
+    expect(second.slice(0, 2)).toEqual(['room-1', 'session-second'])
+    expect(second[2]).toMatchObject(toReviewer('Second pass'))
+
+    // Going back to the first conversation does not carry the second handoff there.
+    await go(-1)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-first'))
+    await settle()
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+  })
+
+  it('keeps a newer handoff’s draft and recipient when a setup started under the earlier handoff answers late, and does not open that conversation', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    const late = heldRead<unknown>()
+    vi.mocked(roomsApi.createConversation)
+      .mockReturnValueOnce(late.promise as never)
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-second', title: 'Second thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    await setUpDraft(1)
+
+    // While that setup is out, the person hands over a new conversation of the same Room again.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    await act(async () => { late.resolve({ ...initialConversation, id: 'session-late', title: 'Late thread' }) })
+    await settle()
+    // The setup belonged to the draft the person left: it opens nothing here,
+    // and that draft's settings went with it.
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1')
+    expect(screen.queryByRole('button', { name: 'Close' })).not.toBeInTheDocument()
+    expect(screen.getByText(draftRecipient)).toBeInTheDocument()
+
+    // The draft on screen is set up as its own, and becomes the conversation the recipient goes with.
+    await setUpDraft(2)
+    await closeSettings()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=session-second'))
+    expect(screen.getByText(draftRecipient)).toBeInTheDocument()
+    const sent = await sendWritten('Start here', 1)
+    expect(sent.slice(0, 2)).toEqual(['room-1', 'session-second'])
+    expect(sent[2]).toMatchObject(toReviewer('Start here'))
+  })
+
+  /** Where the browser's address now points, as the page shows it. */
+  const addressIs = (search: string) => waitFor(() => expect(screen.getByTestId('address').textContent).toBe(search))
+
+  it('keeps each new-conversation draft of a Room its own across history: back at an earlier draft of the same address, a later handoff’s recipient, text and setup do not follow', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    const late = heldRead<unknown>()
+    vi.mocked(roomsApi.createConversation)
+      .mockReturnValueOnce(late.promise as never)
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-own', title: 'Own thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1`)
+    await screen.findByLabelText('Room message')
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+
+    // A later handoff of the same Room's new conversation, with the Reviewer: once taken up, the same address.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await addressIs('?room=room-1&new=1')
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'For the reviewer' } })
+    await setUpDraft(1)
+
+    // Back to the earlier draft before that setup answers.
+    await go(-1)
+    await addressIs('?room=room-1&new=1')
+    await act(async () => { late.resolve({ ...initialConversation, id: 'session-late', title: 'Late thread' }) })
+    await settle()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1')
+    expect(screen.queryByText(draftRecipient)).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toHaveValue('')
+
+    // Its own setup makes its own conversation, where what is written goes the ordinary way.
+    await setUpDraft(2)
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-own')
+    const [sentRoom, sentConversation, body] = await sendWritten('Mine', 1)
+    expect([sentRoom, sentConversation]).toEqual(['room-1', 'session-own'])
+    expect(JSON.stringify((body as { recipient_segments?: unknown }).recipient_segments ?? null)).not.toContain('agent-2')
+
+    // Forward again: the later draft still holds what was written in it.
+    await go(1)
+    await addressIs('?room=room-1&new=1')
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue('For the reviewer'))
+  })
+
+  it('asks again for a draft’s setup under the same key after its conversation could not be read, so the draft becomes the one conversation made; another draft asks under its own', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    // The server made the conversation, but reading it back failed: the page never learned which it was.
+    vi.mocked(roomsApi.createConversation)
+      .mockRejectedValueOnce(new ApiRequestError('Service unavailable', 503))
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-review', title: 'Review thread' } as never)
+      .mockResolvedValueOnce({ ...initialConversation, id: 'session-other', title: 'Other thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    await setUpDraft(1)
+    const retry = await screen.findByRole('button', { name: 'Configure conversation' })
+    await waitFor(() => expect(retry).toBeEnabled())
+    fireEvent.click(retry)
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledTimes(2))
+    const keyOf = (call: number) => (vi.mocked(roomsApi.createConversation).mock.calls[call]![1] as { idempotencyKey?: string }).idempotencyKey
+    // The same request under the same key: the server answers with the conversation it already made.
+    expect(keyOf(0)).toEqual(expect.any(String))
+    expect(keyOf(1)).toBe(keyOf(0))
+    expect(roomsApi.createConversation).toHaveBeenNthCalledWith(2, 'room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) })
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-review')
+    const sent = await sendWritten('Review this', 1)
+    expect(sent.slice(0, 2)).toEqual(['room-1', 'session-review'])
+    expect(sent[2]).toMatchObject(toReviewer('Review this'))
+
+    // Another new conversation is another draft: its setup is a request of its own.
+    await go(`${roomsPath}?room=room-1&new=1`)
+    await addressIs('?room=room-1&new=1')
+    await setUpDraft(3)
+    expect(keyOf(2)).toEqual(expect.any(String))
+    expect(keyOf(2)).not.toBe(keyOf(0))
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-other')
+  })
+
+  it('sets up a handed-over new conversation as a new one, never an unused conversation the Room already has', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    // As the server answers: unless a new one is asked for, the Room's newest unused set-up conversation comes back.
+    let newestUnused: string | null = null
+    let made = 0
+    vi.mocked(roomsApi.createConversation).mockImplementation((async (_roomId: string, _options: unknown, flags?: { reuseOpenDraft?: boolean }) => {
+      const id = flags?.reuseOpenDraft !== false && newestUnused ? newestUnused : `session-made-${++made}`
+      newestUnused = id
+      return { ...initialConversation, id, title: `Thread ${id}` }
+    }) as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&new=1`)
+    // A conversation set up and left empty.
+    await setUpDraft(1)
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-made-1')
+
+    // The Assistant then hands over a new conversation of the Room, with the Reviewer.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await addressIs('?room=room-1&new=1')
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    await setUpDraft(2)
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-made-2')
+    expect(roomsApi.createConversation).toHaveBeenNthCalledWith(2, 'room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) })
+    expect(screen.getByText(draftRecipient)).toBeInTheDocument()
+    const sent = await sendWritten('Review this', 1)
+    expect(sent.slice(0, 2)).toEqual(['room-1', 'session-made-2'])
+    expect(sent[2]).toMatchObject(toReviewer('Review this'))
+  })
+
+  it('leaves text written in a handed-over draft behind when the person goes back to the Room’s existing conversation, and carries it only into the conversation that draft becomes', async () => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    vi.mocked(roomsApi.createConversation).mockResolvedValueOnce({ ...initialConversation, id: 'session-review', title: 'Review thread' } as never)
+    sendsAccepted()
+    const go = roomsInAppRouter(`${roomsPath}?room=room-1&conversation=session-1`)
+    await screen.findByLabelText('Room message')
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    await addressIs('?room=room-1&new=1')
+    expect(await screen.findByText(draftRecipient)).toBeInTheDocument()
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Draft for the reviewer' } })
+
+    // Back to the existing conversation without sending.
+    await go(-1)
+    await addressIs('?room=room-1&conversation=session-1')
+    await settle()
+    expect(screen.getByLabelText('Room message')).toHaveValue('')
+    const [, sentConversation, body] = await sendWritten('Only this', 1)
+    expect(sentConversation).toBe('session-1')
+    expect(body).toMatchObject({ content: 'Only this' })
+    expect(JSON.stringify((body as { recipient_segments?: unknown }).recipient_segments ?? null)).not.toContain('agent-2')
+
+    // Forward to the draft: its text is its own, and its setup carries it into the conversation it becomes.
+    await go(1)
+    await addressIs('?room=room-1&new=1')
+    await waitFor(() => expect(screen.getByLabelText('Room message')).toHaveValue('Draft for the reviewer'))
+    await setUpDraft(1)
+    await closeSettings()
+    await addressIs('?room=room-1&conversation=session-review')
+    expect(screen.getByLabelText('Room message')).toHaveValue('Draft for the reviewer')
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(2))
+    const promoted = vi.mocked(roomsApi.sendMessage).mock.calls[1]!
+    expect(promoted.slice(0, 2)).toEqual(['room-1', 'session-review'])
+    expect(promoted[2]).toMatchObject({ content: 'Draft for the reviewer' })
+  })
+
+  /**
+   * The Room open at `session-1` while its older pages never answer, so the list is not whole and a
+   * handed-over `older` is judged by its own read, which answers as `target` says.
+   */
+  async function roomWithOlderPagesOut(target: () => Promise<unknown>) {
+    await reviewerTakesPart()
+    olderConversationPage(() => new Promise(() => {}))
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation(((_roomId: string, sessionId: string, params?: { limit?: number }) => sessionId !== 'older'
+      ? Promise.resolve(sessionPage)
+      : params?.limit === 1 ? target().then(conversation => ({ ...sessionPage, conversation })) : new Promise(() => {})) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    return go
+  }
+  const olderConversation = { ...initialConversation, id: 'older', title: 'Older conversation' }
+  const listWithout = { items: [initialConversation], total: 1, limit: 100, offset: 0, revision: 'without' }
+  const listWith = { items: [initialConversation, olderConversation], total: 2, limit: 100, offset: 0, revision: 'with' }
+
+  it.each([
+    ['drops', 'a revision whose list does not hold it', listWithout],
+    ['keeps', 'a revision whose list holds it', listWith],
+  ] as const)('%s a target its own read opened when a later refresh is answered unchanged for %s', async (outcome, _label, earlier) => {
+    const go = await roomWithOlderPagesOut(async () => olderConversation)
+    const early = heldRead<unknown>()
+    const knownRevisions: Array<string | undefined> = []
+    refreshReads((_offset, knownRevision) => {
+      knownRevisions.push(knownRevision)
+      return knownRevisions.length === 1 ? early.promise : { items: [], total: earlier.total, limit: 100, offset: 0, revision: earlier.revision, unchanged: true }
+    })
+    // Asked for before the handoff, answered once its own read has opened the target: that list does not take it back.
+    await focusRefresh()
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    await act(async () => { early.resolve(earlier) })
+    await settle()
+    expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+
+    // Asked for after it, the server answers that the list it last returned still stands — as of this later request.
+    await focusRefresh()
+    await settle()
+    expect(knownRevisions).toEqual(['', earlier.revision])
+    if (outcome === 'drops') {
+      expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+      expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    } else {
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+      expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+    }
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['before', 'keeps'],
+    ['after', 'drops'],
+  ] as const)('a whole refresh asked for %s a handed-over target’s own read was sent, answering first without it, %s the target and its recipient', async (order, outcome) => {
+    const own = heldRead<typeof olderConversation>()
+    const go = await roomWithOlderPagesOut(() => own.promise)
+    const early = heldRead<unknown>()
+    if (order === 'before') {
+      refreshReads(() => early.promise)
+      await focusRefresh()
+    }
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText('Loading this conversation…')).toBeInTheDocument()
+    expect(ownReadOfOlder().length).toBeGreaterThan(0)
+    if (order === 'after') {
+      refreshReads(() => early.promise)
+      await focusRefresh()
+    }
+
+    // The list without it answers while its own read is still out.
+    await act(async () => { early.resolve(listWithout) })
+    await settle()
+    if (outcome === 'keeps') {
+      expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+      expect(screen.getByText('Loading this conversation…')).toBeInTheDocument()
+    } else {
+      expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+    }
+
+    // Its own read then finds it.
+    await act(async () => { own.resolve(olderConversation) })
+    await settle()
+    if (outcome === 'keeps') {
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+    } else {
+      // A read answered by a whole list asked for after it changes nothing.
+      expect(screen.getByText(/isn’t available here/)).toBeInTheDocument()
+      expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+    }
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  /** The person writes `text` and sends it themselves; the one send's Room, conversation and body. */
+  async function sendByHand(text: string) {
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: text } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
+    return vi.mocked(roomsApi.sendMessage).mock.calls[0]!
+  }
+  const sentBy = (conversation: RoomConversation) => vi.mocked(roomsApi.sendMessage).mockResolvedValue({
+    message: { id: 'm-new', session_id: conversation.id, role: 'user', content: 'Sent', metadata_json: {} },
+    conversation, task_group_ids: ['group-1'], run_ids: [],
+  } as never)
+  const ownReadsOf = (id: string) => vi.mocked(roomsApi.messages).mock.calls.filter(call => call[1] === id && (call[2] as { limit?: number })?.limit === 1)
+
+  it.each([
+    ['its own read finds it', 'opens'],
+    ['its own read refuses it', 'refused'],
+    ['a whole refresh asked for after the handoff does not hold it', 'newer list'],
+  ] as const)('asks about a conversation handed over on an open Room whose earlier whole list lacks it, once, and %s', async (_label, outcome) => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    const later = { ...initialConversation, id: 'later', title: 'Later conversation' }
+    const own = heldRead<typeof later>()
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation(((_roomId: string, sessionId: string, params?: { limit?: number }) => sessionId === 'later' && params?.limit === 1
+      ? own.promise.then(conversation => ({ ...sessionPage, conversation })) : Promise.resolve(sessionPage)) as never)
+    sentBy(later)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+
+    // Created elsewhere after that whole list was read, then chosen with an Agent in the Assistant.
+    await go(`${roomsPath}?room=room-1&conversation=later&recipient=agent-2`)
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&conversation=later'))
+    expect(await screen.findByText('Loading this conversation…')).toBeInTheDocument()
+    expect(ownReadsOf('later')).toHaveLength(1)
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+
+    if (outcome === 'newer list') await focusRefresh()
+    else await act(async () => { if (outcome === 'opens') own.resolve(later); else own.reject(new ApiRequestError('Conversation not found', 404)) })
+    await settle()
+    expect(ownReadsOf('later')).toHaveLength(1)
+    if (outcome === 'opens') {
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+      const [sentRoom, sentConversation, body] = await sendByHand('Review the draft')
+      expect([sentRoom, sentConversation]).toEqual(['room-1', 'later'])
+      expect(body).toMatchObject({ routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Review the draft' }] })
+    } else {
+      expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+      expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+      expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each([
+    ['finds it', 'opens'],
+    ['refuses it', 'refused'],
+    ['is still out when a whole refresh asked for after the retry does not hold it', 'newer list'],
+  ] as const)('retries a handed-over target whose own read failed for the moment after an earlier whole list without it answered, and the second read %s', async (_label, outcome) => {
+    await reviewerTakesPart()
+    // The Room's own load: `older` is beyond the first page, and the older pages do not hold it.
+    const olderPages = heldRead<unknown>()
+    const withoutTarget = { items: [{ ...initialConversation, id: 'other', title: 'Other conversation' }], total: 101, limit: 100, offset: 100 }
+    let olderReads = 0
+    olderConversationPage(() => (olderReads += 1) === 1 ? olderPages.promise : Promise.resolve(withoutTarget))
+    const own = [heldRead<typeof olderConversation>(), heldRead<typeof olderConversation>()]
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    let ownReads = 0
+    vi.mocked(roomsApi.messages).mockImplementation(((_roomId: string, sessionId: string, params?: { limit?: number }) => sessionId === 'older' && params?.limit === 1
+      ? own[ownReads++]!.promise.then(conversation => ({ ...sessionPage, conversation })) : Promise.resolve(sessionPage)) as never)
+    sentBy(olderConversation)
+    roomsWithAddress(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    const conversation = () => screen.getByRole('main', { name: 'Conversation' })
+    expect(await screen.findByText('Loading this conversation…')).toBeInTheDocument()
+    await waitFor(() => expect(ownReadsOf('older')).toHaveLength(1))
+
+    // The whole list, asked for before that read was sent, answers first without it: the read decides.
+    await act(async () => { olderPages.resolve(withoutTarget) })
+    await settle()
+    expect(screen.getByText('Loading this conversation…')).toBeInTheDocument()
+    await act(async () => { own[0]!.reject(new ApiRequestError('Service unavailable', 503)) })
+    expect(await within(conversation()).findByText('This conversation couldn’t be loaded this time. Nothing was sent.')).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+
+    // Retrying asks again: the earlier list still does not answer for it.
+    fireEvent.click(within(conversation()).getByRole('button', { name: 'Try again' }))
+    await settle()
+    expect(ownReadsOf('older')).toHaveLength(2)
+    expect(screen.getByText('Loading this conversation…')).toBeInTheDocument()
+
+    if (outcome === 'newer list') await focusRefresh()
+    else await act(async () => { if (outcome === 'opens') own[1]!.resolve(olderConversation); else own[1]!.reject(new ApiRequestError('Conversation not found', 404)) })
+    await settle()
+    expect(ownReadsOf('older')).toHaveLength(2)
+    if (outcome === 'opens') {
+      expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+      expect(screen.getByText(reviewerRecipient)).toBeInTheDocument()
+      const [sentRoom, sentConversation, body] = await sendByHand('Check the sources')
+      expect([sentRoom, sentConversation]).toEqual(['room-1', 'older'])
+      expect(body).toMatchObject({ routing_mode: 'direct', recipient_segments: [{ recipient_agent_ids: ['agent-2'], content: 'Check the sources' }] })
+    } else {
+      expect(await screen.findByText(/isn’t available here/)).toBeInTheDocument()
+      expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+      expect(screen.queryByText(reviewerRecipient)).not.toBeInTheDocument()
+      expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each([
+    ['changed once between its pages, read again at one revision', 'once'],
+    ['kept changing between its pages', 'always'],
+  ] as const)('never takes a first load whose list %s as a whole list without a conversation that moved across pages', async (_label, churn) => {
+    await reviewerTakesPart()
+    // `older` was 101st; once the first page is read an earlier conversation is archived, moving it onto the first page.
+    const before = [initialConversation, ...Array.from({ length: 99 }, (_, index) => ({ ...initialConversation, id: `c-${index}`, title: `Thread ${index}` }))]
+    const after = [...before.slice(0, 99), olderConversation]
+    let reads = 0
+    vi.mocked(roomsApi.conversations).mockImplementation((async (_roomId: string, params?: { offset?: number }) => {
+      reads += 1
+      const offset = params?.offset ?? 0
+      if (churn === 'always' && reads <= 4) {
+        return offset ? { items: [], total: 100, limit: 100, offset, revision: `r-${reads}` } : { items: before, total: 101, limit: 100, offset: 0, revision: `r-${reads - 1}` }
+      }
+      if (reads === 1) return { items: before, total: 101, limit: 100, offset: 0, revision: 'r-1' }
+      return offset ? { items: [], total: 100, limit: 100, offset, revision: 'r-2' } : { items: after, total: 100, limit: 100, offset: 0, revision: 'r-2' }
+    }) as never)
+    // Its own read would refuse it when the list is whole: only that list can open it then.
+    const sessionPage = { items: [], task_group_ids: [], limit: 200, offset: 0 }
+    vi.mocked(roomsApi.messages).mockImplementation((async (_roomId: string, sessionId: string, params?: { limit?: number }) => {
+      if (sessionId !== 'older' || params?.limit !== 1) return sessionPage
+      if (churn === 'once') throw new ApiRequestError('Conversation not found', 404)
+      return { ...sessionPage, conversation: olderConversation }
+    }) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1`)
+    expect(await screen.findByRole('button', { name: /Thread 0/ })).toBeInTheDocument()
+    await settle()
+    expect(reads).toBe(churn === 'once' ? 3 : 4)
+    expect(screen.queryByRole('button', { name: /Older conversation/ }) !== null).toBe(churn === 'once')
+
+    await go(`${roomsPath}?room=room-1&conversation=older&recipient=agent-2`)
+    expect(await screen.findByText(reviewerRecipient)).toBeInTheDocument()
+    expect(screen.getByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.queryByText(/isn’t available here/)).not.toBeInTheDocument()
+    // A list at one revision held it; pages that kept disagreeing left it to its own read.
+    expect(ownReadOfOlder().length > 0).toBe(churn === 'always')
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['refused', 404, 'drops'],
+    ['failing for the moment', 503, 'keeps'],
+  ] as const)('a background list read %s (%i) %s the recipient handed over for a new conversation, and the person can choose it again', async (_label, status, outcome) => {
+    await reviewerTakesPart()
+    vi.mocked(roomsApi.conversations).mockResolvedValue({ items: [initialConversation], total: 1, limit: 100, offset: 0 } as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    const chosen = /New messages go to Critical Reviewer|Add this assistant in Conversation settings/
+    expect(await screen.findByText(chosen)).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+
+    // The Room's list read is refused once; reading the Room again then succeeds.
+    vi.mocked(roomsApi.conversations).mockRejectedValueOnce(new ApiRequestError(status === 404 ? 'Room not found' : 'Service unavailable', status))
+    await focusRefresh()
+    await settle()
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1')
+    if (outcome === 'drops') {
+      expect(roomsApi.get).toHaveBeenCalledTimes(2)
+      expect(screen.queryByText(chosen)).not.toBeInTheDocument()
+      // Later refreshes do not bring it back.
+      await focusRefresh()
+      await settle()
+      expect(screen.queryByText(chosen)).not.toBeInTheDocument()
+    } else {
+      expect(roomsApi.get).toHaveBeenCalledTimes(1)
+      expect(screen.getByText(chosen)).toBeInTheDocument()
+    }
+
+    // The person chooses it again in the Assistant: that is a new handoff.
+    await go(`${roomsPath}?room=room-1&new=1&recipient=agent-2`)
+    expect(await screen.findByText(chosen)).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1&new=1'))
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('does not show a failure of the older conversations of a Room the person has left', async () => {
+    await reviewerTakesPart()
+    const secondRoom = { ...room, id: 'room-2', title: 'Second Room' }
+    vi.mocked(roomsApi.get).mockImplementation(async id => (id === 'room-2' ? { ...detailWithReviewer, room: secondRoom } : detailWithReviewer) as never)
+    let failOlder!: () => void
+    const firstPage = [{ ...initialConversation, title: 'Evidence review' },
+      ...Array.from({ length: 99 }, (_, index) => ({ ...initialConversation, id: `c-${index}`, title: `Thread ${index}` }))]
+    vi.mocked(roomsApi.conversations).mockImplementation((async (roomId: string, params?: { offset?: number }) => {
+      if (roomId === 'room-2') return { items: [{ ...initialConversation, id: 'session-9', room_id: 'room-2', title: 'Second thread' }], total: 1, limit: 50, offset: 0 }
+      if (params?.offset) return new Promise((_resolve, reject) => { failOlder = () => reject(new ApiRequestError('Service unavailable', 503)) })
+      return { items: firstPage, total: 101, limit: 100, offset: 0 }
+    }) as never)
+    const go = roomsNavigable(`${roomsPath}?room=room-1&conversation=session-1`)
+    expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+    await waitFor(() => expect(failOlder).toBeDefined())
+
+    await go(`${roomsPath}?room=room-2&conversation=session-9`)
+    expect((await screen.findAllByText('Second thread')).length).toBeGreaterThan(0)
+    await act(async () => { failOlder() })
+    for (let i = 0; i < 3; i += 1) await act(() => new Promise(resolve => setTimeout(resolve, 0)))
+    expect(screen.queryByText('Older conversations could not be loaded.')).not.toBeInTheDocument()
+    expect(screen.getByTestId('address').textContent).toBe('?room=room-2&conversation=session-9')
+    expect(screen.queryAllByText('Evidence review')).toHaveLength(0)
+  })
+
+  it('shows a chosen conversation that is no longer available instead of a new draft, and sends nothing', async () => {
+    await reviewerTakesPart()
+    for (const items of [[], [{ ...initialConversation, title: 'Evidence review' }]]) {
+      vi.mocked(roomsApi.conversations).mockResolvedValue({ items, total: items.length, limit: 50, offset: 0 })
+      const view = roomsWithAddress('/spaces/space-1/projects/project-1/rooms?room=room-1&conversation=session-gone&recipient=agent-2')
+      expect(await screen.findByRole('alert')).toHaveTextContent('This conversation isn’t available here.')
+      expect(screen.queryByLabelText('Room message')).not.toBeInTheDocument()
+      expect(screen.queryByText('New messages go to Critical Reviewer')).not.toBeInTheDocument()
+      const back = screen.getByRole('link', { name: 'Back to conversations' })
+      expect(back).toHaveAttribute('href', '/spaces/space-1/projects/project-1/rooms?room=room-1')
+      fireEvent.click(back)
+      await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('?room=room-1'))
+      view.unmount()
+    }
+    expect(roomsApi.sendMessage).not.toHaveBeenCalled()
   })
 
   it('does not bind a conversation from the previous Room when its send finishes late', async () => {
@@ -892,7 +2321,7 @@ describe('Rooms page', () => {
     let accept!: () => void
     let failRead!: (error: Error) => void
     vi.mocked(roomsApi.sendMessage).mockImplementationOnce((_room, _session, _body, options) => {
-      accept = () => options?.onAccepted?.()
+      accept = () => options?.onAccepted?.({ runIds: [] })
       return new Promise((_resolve, reject) => { failRead = reject })
     })
     const surface = () => <MemoryRouter><ConversationSurface roomId="room-1" conversationId="session-1"
@@ -1022,6 +2451,19 @@ describe('Rooms page', () => {
     // that was open a moment ago.
     await waitFor(() => expect(screen.getByRole('heading', { level: 3, name: 'New conversation' })).toBeInTheDocument())
     expect(await screen.findByLabelText('Room message')).toBeInTheDocument()
+  })
+
+  it('opens a requested conversation while older Room directory pages are still pending', async () => {
+    const items = [initialConversation, ...Array.from({ length: 99 }, (_, i) => ({ ...initialConversation, id: 'c-' + i }))]
+    let finish!: (page: { items: typeof items; total: number; limit: number; offset: number }) => void
+    vi.mocked(roomsApi.conversations).mockImplementation(async (_id, params) => {
+      if (params?.offset) return new Promise(resolve => { finish = resolve })
+      return { items, total: 101, limit: 100, offset: 0 }
+    })
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+    await waitFor(() => expect(roomsApi.messages).toHaveBeenCalled())
+    await act(async () => finish({ items: [{ ...initialConversation, id: 'last', title: 'Older conversation' }], total: 101, limit: 100, offset: 100 }))
+    expect(await screen.findByRole('button', { name: 'Older conversation' })).toBeInTheDocument()
   })
 
   it('restores a deleted conversation from the Recycle bin', async () => {
@@ -2769,6 +4211,28 @@ describe('Rooms page', () => {
     }), expect.any(Object)))
   })
 
+  it('declares a draft with a short paste kept inline as not typed, and a draft typed after it is sent as typed', async () => {
+    vi.mocked(roomsApi.sendMessage).mockImplementation(async (_room, _session, body) => ({
+      message: { id: crypto.randomUUID(), session_id: 'session-1', role: 'user', content: (body as { content: string }).content },
+      conversation: initialConversation, run_ids: [], task_group_ids: [],
+    }) as never)
+    renderRooms('/rooms?room=room-1&conversation=session-1')
+    const editor = await screen.findByLabelText('Room message')
+    // A short paste stays in the editor (no appended block), but it was not typed: the send says so.
+    fireEvent.paste(editor, { clipboardData: { getData: () => 'Quoted line', files: [] } })
+    fireEvent.change(editor, { target: { value: 'Quoted line' } })
+    expect(screen.queryByRole('button', { name: 'Edit message draft' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenLastCalledWith('room-1', 'session-1',
+      expect.objectContaining({ content: 'Quoted line', text_origin: 'appended' }), expect.any(Object)))
+    // The sent draft is cleared; the next one, typed alone, is declared typed.
+    await waitFor(() => expect((screen.getByLabelText('Room message') as HTMLTextAreaElement).value).toBe(''))
+    fireEvent.change(screen.getByLabelText('Room message'), { target: { value: 'Typed after' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenLastCalledWith('room-1', 'session-1',
+      expect.objectContaining({ content: 'Typed after', text_origin: 'typed' }), expect.any(Object)))
+  })
+
   it('sends the full paste and keeps its transcript preview collapsed until opened', async () => {
     const pasted = 'Example text '.repeat(100).trim()
     const content = `Please summarize this\n\n${pasted}`
@@ -2785,8 +4249,9 @@ describe('Rooms page', () => {
     fireEvent.change(editor, { target: { value: 'Please summarize this' } })
     expect(screen.getByRole('button', { name: 'Edit message draft' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // The long paste is appended to the typed words: the whole text is declared appended, never typed.
     await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledWith('room-1', 'session-1',
-      expect.objectContaining({ content }), expect.any(Object)))
+      expect.objectContaining({ content, text_origin: 'appended' }), expect.any(Object)))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Edit message draft' })).not.toBeInTheDocument())
     const preview = await screen.findByRole('button', { name: 'View full message' })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
@@ -3106,7 +4571,7 @@ describe('Rooms page', () => {
 
     fireEvent.change(composer, { target: { value: 'Picking this up' } })
     await configureConversation()
-    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object)))
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled())
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(roomsApi.attachReferences).toHaveBeenCalledWith('room-1', 'session-new', {
@@ -3191,7 +4656,7 @@ describe('Rooms page', () => {
 
     fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Following up' } })
     await configureConversation()
-    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object)))
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled())
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(roomsApi.attachReferences).toHaveBeenCalledWith('room-1', 'session-new', {
@@ -3293,7 +4758,7 @@ describe('Rooms page', () => {
     fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Next' } })
     vi.mocked(roomsApi.createConversation).mockResolvedValue({ ...initialConversation, id: 'session-new' } as never)
     await configureConversation()
-    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object)))
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled())
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(roomsApi.sendMessage).toHaveBeenCalledTimes(1))
@@ -3409,7 +4874,8 @@ describe('Rooms page', () => {
     const stopped: RoomDiscussion = { ...activeDiscussion, status: 'stopped', updated_at: '2026-09-24T10:01:00.000Z' }
     vi.mocked(roomsApi.stopDiscussion).mockImplementation(async () => {
       vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [stopped] })
-      return stopped
+      vi.mocked(roomsApi.discussion).mockRejectedValueOnce(new Error('Discussion refresh unavailable'))
+      return { id: 'disc-1', room_id: 'room-1', session_id: 'session-1', discussion_id: 'disc-1', space_id: 'space-1' }
     })
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
@@ -3422,9 +4888,15 @@ describe('Rooms page', () => {
     expect(screen.getByText('Before the discussion')).toBeInTheDocument()
     expect(roomsApi.discussions).toHaveBeenCalledWith('room-1', 'session-1', expect.any(Object))
 
-    fireEvent.click(within(group).getByRole('button', { name: 'Stop' }))
-    await waitFor(() => expect(roomsApi.stopDiscussion).toHaveBeenCalledWith('room-1', 'session-1', 'disc-1', expect.any(Object)))
-    expect(await within(group).findByText(/Round 1\/3 · Stopped/)).toBeInTheDocument()
+    const warning = vi.spyOn(toast, 'warning')
+    try {
+      fireEvent.click(within(group).getByRole('button', { name: 'Stop' }))
+      await waitFor(() => expect(roomsApi.stopDiscussion).toHaveBeenCalledWith('room-1', 'session-1', 'disc-1', expect.any(Object)))
+      expect(await within(group).findByText(/Round 1\/3 · Stopped/)).toBeInTheDocument()
+      await waitFor(() => expect(warning).toHaveBeenCalledWith(expect.stringContaining('The discussion change was applied')))
+    } finally {
+      warning.mockRestore()
+    }
   })
 
   it('does not show completed action cards on an older discussion reply', async () => {
@@ -3555,11 +5027,13 @@ describe('Rooms page', () => {
       ],
       task_group_ids: [], limit: 50, offset: 0,
     })
-    vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [held] })
+    vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [] })
+    vi.mocked(roomsApi.discussion).mockResolvedValue({ discussion: held, waves: [], usage: { priced_usd: 0, subscription: [] } } as never)
     const opened: RoomDiscussion = { ...held, kind: 'explicit', status: 'active', round_cap: 4, updated_at: '2026-09-24T10:01:00.000Z' }
     vi.mocked(roomsApi.extendDiscussion).mockImplementation(async () => {
-      vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [opened] })
-      return opened
+      vi.mocked(roomsApi.discussions).mockResolvedValue({ items: [] })
+      vi.mocked(roomsApi.discussion).mockResolvedValue({ discussion: opened, waves: [], usage: { priced_usd: 0, subscription: [] } } as never)
+      return { id: 'disc-1', room_id: 'room-1', session_id: 'session-1', discussion_id: 'disc-1', space_id: 'space-1' }
     })
 
     renderRooms('/rooms?room=room-1&conversation=session-1')
@@ -3567,6 +5041,7 @@ describe('Rooms page', () => {
     const group = await screen.findByTestId('discussion-disc-1')
     // Emergent: no topic of its own, so the person's message names it.
     expect(within(group).getAllByText('Should we cache this?').length).toBeGreaterThan(0)
+    await waitFor(() => expect(roomsApi.discussion).toHaveBeenCalledWith('room-1', 'session-1', 'disc-1', expect.any(Object)))
     const notice = within(group).getByTestId('discussion-notice-m-notice')
     expect(notice).toHaveTextContent('Turn budget reached')
     expect(notice).toHaveTextContent('This turn has used its Agent turns.')
@@ -3985,7 +5460,7 @@ describe('Rooms page', () => {
     renderRooms('/rooms?room=room-1&new=1&reference=1')
     fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'First' } })
     await configureConversation()
-    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object)))
+    await waitFor(() => expect(roomsApi.createConversation).toHaveBeenCalledWith('room-1', expect.any(Object), { reuseOpenDraft: false, onReceipt: expect.any(Function) }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).not.toBeDisabled())
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     await waitFor(() => expect(roomsApi.attachReferences).toHaveBeenCalledWith('room-1', 'session-new', {

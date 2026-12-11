@@ -264,7 +264,12 @@ export const projectResearchApi = {
     const receipt=await commandReceipt('project.corpus.backfill_sources',{project_id:projectId},key)
     return get<ProjectResearchEvidenceMatrixItem[]>(`/projects/${encodeURIComponent(receipt.project_id)}/research/evidence-matrix`,{spaceId:receipt.space_id})
   },
-  reportPage:(project:string,after?:string)=>get<{items:ProjectResearchReport[];next_cursor:string|null}>(`/projects/${encodeURIComponent(project)}/research/report-page${after?`?after_report_id=${encodeURIComponent(after)}`:''}`),
+  reportPage: (project: string, after?: string, workflowId?: string) => {
+    const params = new URLSearchParams()
+    if (after) params.set('after_report_id', after)
+    if (workflowId) params.set('workflow_id', workflowId)
+    return get<{items: ProjectResearchReport[]; next_cursor: string | null}>(`/projects/${encodeURIComponent(project)}/research/report-page${params.size ? `?${params}` : ''}`)
+  },
   reports: (projectId: string) =>
     get<ProjectResearchReport[]>(`/projects/${encodeURIComponent(projectId)}/research/reports`),
   report: (projectId: string, reportId: string) =>
@@ -272,6 +277,9 @@ export const projectResearchApi = {
   runReportIntegrity: (projectId: string, reportId: string, key:string=crypto.randomUUID()) =>
     commandReceipt('research.report.integrity',{project_id:projectId,report_id:reportId},key),
 }
+
+/** One evaluation Job settles once; a few rereads cover that window without looping. */
+const EVALUATION_SETTLING_REREADS = 3
 
 export const researchDiscoveryApi = {
   evaluate: (body: { project_id: string; research_context_version_id: string; providers: ResearchProviderKey[]; candidate_budget: number; execution?: { model_provider_id?: string; model_name?: string }; credentials?: Record<string, string> },key:string=crypto.randomUUID()) =>
@@ -287,10 +295,14 @@ export const researchDiscoveryApi = {
     const requireSpace = () => {
       if (!options.spaceId && spaceId !== _spaceId) throw new ApiRequestError('The session changed while evaluation was running',401,'authentication_required')
     }
+    // Only the server's narrow settling signal rereads this same Job, a bounded number of
+    // times. Refusals, other conflicts and lost reads end the wait; nothing is resent.
+    let settling = 0
     return pollRead({
       signal: options.signal, timeoutMs: 180_000, intervalMs: 1000,
       sessionChanged: 'The session changed while evaluation was running',
       timedOut: () => new Error('Research evaluation is still running; refresh later'),
+      retryRead: error => error instanceof ApiRequestError && error.status === 409 && error.code === 'research_evaluation_settling' && ++settling <= EVALUATION_SETTLING_REREADS,
     }, signal => {
       requireSpace()
       return researchDiscoveryApi.evaluationResult(receipt.job_id, { spaceId, signal })

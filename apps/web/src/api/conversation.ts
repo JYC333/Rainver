@@ -24,7 +24,7 @@ import { readServerSentEvents } from './streams'
 import type { RequestOptions } from './transport'
 import { _spaceId, accountFetch, accountHeaders, ApiRequestError, BASE, del, formatApiErrorMessage, get, noteAccountSwitched, signalAuthRequired, streamRefusal } from './transport'
 import type { ConversationInputFileSearchResponse, ConversationInputMediaOut, OperationInput } from '@rainver/protocol'
-import { ConversationInputMediaOutSchema, TurnStreamErrorSchema } from '@rainver/protocol'
+import { ATTENTION_READING_RECEIPTS_HEADER, ConversationInputMediaOutSchema, TurnOutputRefSchema, TurnStreamErrorSchema } from '@rainver/protocol'
 
 export const conversationInputApi = {
   uploadImage: (file: File, onProgress?: (progress: number) => void, options: RequestOptions = {}): Promise<ConversationInputMediaOut> => {
@@ -100,7 +100,7 @@ function turnStreamUrl(runId: string): string {
 }
 
 function streamHeaders(spaceId?: string): Record<string, string> {
-  const headers: Record<string, string> = { ...accountHeaders() }
+  const headers: Record<string, string> = { ...accountHeaders(), [ATTENTION_READING_RECEIPTS_HEADER]: '1' }
   headers['X-Rainver-Space-Id'] = spaceId ?? _spaceId
   return headers
 }
@@ -128,8 +128,9 @@ function applyTurnFrame(turn: RunTurn | null, frame: TurnStreamFrame): RunTurn |
     return { ...turn, model_selection: frame.model_selection }
   }
   if (frame.type === 'turn.state_changed') {
-    return { ...turn, state: frame.state, blocked_on: frame.blocked_on,
-      ...(frame.queue_wait_reason !== undefined ? {queue_wait_reason:frame.queue_wait_reason} : {}) }
+    return { ...turn, state: frame.state, blocked_on: frame.blocked_on, result_version: frame.result_version,
+      ...(frame.queue_wait_reason !== undefined ? {queue_wait_reason:frame.queue_wait_reason} : {}),
+      ...(frame.outputs !== undefined ? { outputs: frame.outputs } : {}) }
   }
 
   const projected = turn.parts.filter(part => !(part.type === 'text' && part.streamed))
@@ -379,12 +380,14 @@ export async function followTurn(runId: string, options: FollowTurnOptions): Pro
 }
 
 /**
- * A turn the server settled as done whose saved reply this client was refused:
- * the conversation is no longer readable. The turn is not failed — the
- * refusal concerns the read, and says so.
+ * A turn the server settled whose saved reply this client was refused: the
+ * conversation is no longer readable. The refusal concerns the read, not the
+ * turn, so `state` is the server's own verdict — a done turn is not shown as
+ * failed (it would be sent again and run twice), and a failed one (a
+ * verification failure keeps its reply) is not shown as done.
  */
 export class TurnReplyRefusedError extends ApiRequestError {
-  constructor(readonly refusal: Error, readonly runId: string) {
+  constructor(readonly refusal: Error, readonly runId: string, readonly state: 'done' | 'failed' = 'done') {
     const answered = refusal as Partial<ApiRequestError>
     super(refusal.message, answered.status ?? 0, answered.code, answered.payload, answered.requestId)
     this.name = 'TurnReplyRefusedError'
@@ -392,7 +395,8 @@ export class TurnReplyRefusedError extends ApiRequestError {
 }
 
 /**
- * The saved reply of a turn the server has settled as done.
+ * The saved reply of a turn the server has settled (done, or failed with a
+ * reply it kept, as `state` says).
  *
  * The turn's state was already decided on the server; this is only the read
  * of what it wrote, so a failure here must not be reported as the turn
@@ -406,7 +410,7 @@ export class TurnReplyRefusedError extends ApiRequestError {
  * `read` is the caller's read of the conversation's messages, so it carries
  * the caller's own scope and cancellation.
  */
-export async function readTurnReply(read: () => Promise<Message[]>, runId: string, signal?: AbortSignal): Promise<Message | null> {
+export async function readTurnReply(read: () => Promise<Message[]>, runId: string, signal?: AbortSignal, state: 'done' | 'failed' = 'done'): Promise<Message | null> {
   const options = { signal }
   let failures = 0
   let missing = 0
@@ -414,7 +418,8 @@ export async function readTurnReply(read: () => Promise<Message[]>, runId: strin
     try {
       const messages = await read()
       if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
-      const reply = messages.find(message => message.role === 'assistant' && message.run_id === runId)
+      const reply = messages.find(message => message.role === 'assistant' && message.run_id === runId
+        && message.metadata_json?.status !== 'waiting_for_review')
       if (reply) return reply
       missing += 1
       if (missing >= TURN_REPLY_MISSING_READS) return null
@@ -422,12 +427,27 @@ export async function readTurnReply(read: () => Promise<Message[]>, runId: strin
     } catch (error) {
       if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) throw error
       if (!isTurnStreamInterruption(error)) {
-        throw error instanceof Error && answeredStatus(error) !== null ? new TurnReplyRefusedError(error, runId) : error
+        throw error instanceof Error && answeredStatus(error) !== null ? new TurnReplyRefusedError(error, runId, state) : error
       }
       failures += 1
     }
     await recoveryDelay(failures, options.signal)
   }
+}
+
+/** Verification can fail after the runtime has written a usable reply. */
+export function turnMayHaveReply(turn: RunTurn): boolean {
+  return turn.state !== 'failed' || turn.parts.some(part =>
+    (part.type === 'diagnostic' && part.error_code === 'verification_failed')
+    || (part.type === 'text' && !part.streamed && part.text.trim().length > 0))
+}
+
+export function submitChatTurn(
+  agentId: string,
+  body: Omit<OperationInput<'agent.chat.send'>, 'agent_id'>,
+  options: RequestOptions,
+) {
+  return commandReceipt('agent.chat.send', { ...body, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), options)
 }
 
 export async function postChatTurn(
@@ -445,7 +465,7 @@ export async function postChatTurn(
   if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
   const epoch = sessionEpoch()
   const { signal, ...commandOptions } = options
-  const { space_id: _space, ...accepted } = await commandReceipt('agent.chat.send', { ...body, agent_id: agentId }, options.idempotencyKey ?? crypto.randomUUID(), commandOptions)
+  const { space_id: _space, ...accepted } = await submitChatTurn(agentId, body, commandOptions)
   if (sessionEpoch() !== epoch) throw new DOMException('Account changed', 'AbortError')
   options.onAccepted?.(accepted)
   if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
@@ -461,31 +481,29 @@ export async function postChatTurn(
   // The turn is over. Its durable form is the assistant message the Run
   // finalized into — the stream is what the person watched, the message is
   // what the conversation keeps.
-  if (turn.state === 'failed') {
-    const failure = turn.parts.find(
-      (part): part is DiagnosticTurnPart => part.type === 'diagnostic' && part.level === 'error')
-    return {
-      schema_version: 'chat_turn_completion.v1',
-      session_id: accepted.session_id,
-      run_id: accepted.run_id,
-      ok: false,
+  const failed = turn.state === 'failed'
+  const failure = failed ? turn.parts.find(
+    (part): part is DiagnosticTurnPart => part.type === 'diagnostic' && part.level === 'error') : undefined
+  const completion = {
+    schema_version: 'chat_turn_completion.v1' as const,
+    session_id: accepted.session_id,
+    run_id: accepted.run_id,
+    ok: !failed,
+    ...(failed ? {
       error: failure?.text ?? 'The assistant could not complete this turn.',
       error_code: failure?.error_code ?? 'run_failed',
-      assistant_message: null,
-    }
+    } : {}),
   }
-  const assistant = await readTurnReply(
-    () => get<Message[]>(`/sessions/${encodeURIComponent(accepted.session_id)}/messages`, { spaceId: options.spaceId, signal: options.signal }),
+  const assistant = turnMayHaveReply(turn) ? await readTurnReply(
+    () => sessionsApi.messages(accepted.session_id, { spaceId: options.spaceId, signal }, { replyToRun: accepted.run_id }),
     accepted.run_id,
     options.signal,
-  )
+    failed ? 'failed' : 'done',
+  ) : null
   if (!assistant) {
     // Done on the server, with no saved reply found: still a finished turn.
     return {
-      schema_version: 'chat_turn_completion.v1',
-      session_id: accepted.session_id,
-      run_id: accepted.run_id,
-      ok: true,
+      ...completion,
       assistant_message: null,
     }
   }
@@ -495,11 +513,9 @@ export async function postChatTurn(
   const actionPreviews = Array.isArray(assistant.metadata_json?.action_previews)
     ? assistant.metadata_json.action_previews as ChatTurnOut['action_previews']
     : undefined
+  const outputRef = TurnOutputRefSchema.safeParse(assistant.metadata_json?.output_ref)
   return {
-    schema_version: 'chat_turn_completion.v1',
-    session_id: accepted.session_id,
-    run_id: accepted.run_id,
-    ok: true,
+    ...completion,
     reply: assistant.content,
     assistant_message: {
       schema_version: 'assistant_message.v1',
@@ -507,6 +523,7 @@ export async function postChatTurn(
       session_id: accepted.session_id,
       run_id: accepted.run_id,
       content: assistant.content,
+      ...(outputRef.success ? { output_ref: outputRef.data } : {}),
       ...(assistant.metadata_json?.gmail_result === true ? { gmail_result: true as const } : {}),
       artifact_refs: artifactRefs,
       tool_call_refs: actionPreviews?.flatMap(preview =>
@@ -519,14 +536,18 @@ export async function postChatTurn(
 
 // ── Sessions ──────────────────────────────────────────────────────────────
 export const sessionsApi = {
-  list:       (params: Record<string, string> = {}) =>
-    get<Page<Session>>('/sessions?' + new URLSearchParams(params)),
+  list:       (params: Record<string, string> = {}, options?: RequestOptions) =>
+    get<Page<Session>>('/sessions?' + new URLSearchParams(params), options),
   create:     async (data: { title?: string | null; project_id?: string | null; project_folder_id?: string | null; metadata?: Record<string, unknown> | null }, key: string = crypto.randomUUID()) => {
     const receipt = await commandReceipt('session.create', data, key)
     return get<Session>(`/sessions/${encodeURIComponent(receipt.session_id)}`, { spaceId: receipt.space_id })
   },
   get:        (id: string, options: RequestOptions = {})                          => get<Session>(`/sessions/${id}`, options),
-  messages:   (id: string, options: RequestOptions = {})                          => get<Message[]>(`/sessions/${id}/messages`, options),
+  messages:   (id: string, options: RequestOptions = {}, view?: 'workspace_integration' | { replyToRun: string }) => {
+    const query = typeof view === 'object' ? new URLSearchParams({ reply_to_run: view.replyToRun })
+      : new URLSearchParams(view ? { view } : {})
+    return get<Message[]>(`/sessions/${encodeURIComponent(id)}/messages${query.size ? `?${query}` : ''}`, options)
+  },
   addMessage: async (id: string, data: { content: string }, key: string = crypto.randomUUID()) => {
     const receipt = await commandReceipt('session.message.add', { ...data, session_id: id }, key)
     const messages = await get<Message[]>(`/sessions/${encodeURIComponent(receipt.session_id)}/messages`, { spaceId: receipt.space_id })

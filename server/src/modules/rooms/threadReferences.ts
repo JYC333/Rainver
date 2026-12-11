@@ -31,8 +31,7 @@ import { PgSessionRepository } from "../sessions/repository.js";
 import { PgRoomRepository } from "./repository.js";
 import { PgImportedSessionRepository } from "../importedSessions/repository.js";
 import { readImportedSessionForViewer } from "../importedSessions/read.js";
-import { currentImportedHistorySummary } from "../importedSessions/summary.js";
-import { SENSITIVE_READS_VERSION, sensitiveConversationReads } from "../runs/contextTaint.js";
+import { conversationSourceFacts, recordedSourceFacts, SENSITIVE_READS_VERSION, SOURCE_FACTS_VERSION, sensitiveConversationReads } from "../runs/contextTaint.js";
 import type {
   ThreadReferencePick,
   ThreadReferenceProvenance,
@@ -333,6 +332,14 @@ async function resolveConversationPick(
   if (!held.complete) {
     throw new RoomMutationError(409, "Whose private data this conversation holds cannot be fully determined, so it is not copied", { code: "reference_sensitive_reads_unresolved" });
   }
+  // The same holds for the conversation's other source facts (another person's private content, personal plugin
+  // reads, personal Memory grants, whoever brought them in): the copy carries them, so a later Run where it lands is
+  // weighed against them exactly as a later Run of the source would be. A copy that cannot carry them is refused.
+  const { complete: factsComplete, ...facts } = await conversationSourceFacts(db, identity.spaceId, pick.id);
+  if (!factsComplete) {
+    throw new RoomMutationError(409, "Whose private data this conversation holds cannot be fully determined, so it is not copied", { code: "reference_source_facts_unresolved" });
+  }
+  const sourceFacts = { source_facts: recordedSourceFacts(facts), source_facts_version: SOURCE_FACTS_VERSION } as const;
   const sensitiveReads = held.reads;
   const trust: ThreadReferenceProvenance["trust"] =
     sensitiveReads.length > 0 || await conversationHoldsExternalContent(db, identity.spaceId, pick.id)
@@ -361,7 +368,7 @@ async function resolveConversationPick(
     // opposite of the truth while the content travelled on unchanged.
     return {
       content: fenced(`From “${label}” — ${messages.rows.length} message${messages.rows.length === 1 ? "" : "s"}:`, fitted, trust),
-      provenance: { ...provenance(pick.kind, source.id, source.room_id, label, messages.rows.map((m) => m.id), trust, fitted !== body.trim(), identity), ...carried.provenance },
+      provenance: { ...provenance(pick.kind, source.id, source.room_id, label, messages.rows.map((m) => m.id), trust, fitted !== body.trim(), identity), ...carried.provenance, ...sourceFacts },
       sourceAudienceUserIds,
       ...carried.disclosure,
     };
@@ -395,7 +402,7 @@ async function resolveConversationPick(
   // accordingly. Trust follows provenance however many hops back it is.
   return {
     content: fenced(`From “${label}” — summary of the conversation so far:`, fitted, trust),
-    provenance: { ...provenance(pick.kind, source.id, source.room_id, label, [], trust, fitted !== text.trim(), identity), ...carried.provenance },
+    provenance: { ...provenance(pick.kind, source.id, source.room_id, label, [], trust, fitted !== text.trim(), identity), ...carried.provenance, ...sourceFacts },
     sourceAudienceUserIds,
     ...carried.disclosure,
   };
@@ -421,33 +428,13 @@ async function resolveImportedPick(
   assertSameProject(read.session.project_id, targetProjectId);
   const label = read.session.title ?? read.session.cwd ?? "imported session";
   if (!wanted) {
-    // A whole session is carried as its summary — a transcript of thousands
-    // of records has no other bounded form, and truncating one would ship
-    // different semantics under the same name.
-    const summary = await currentImportedHistorySummary(db, identity.spaceId, pick.id);
-    if (!summary) {
-      throw new RoomMutationError(409, "That imported session has no summary yet; reference its records instead", {
-        code: "reference_summary_unavailable",
-        detail: "This session could not be summarized — it may have no readable records. Pick the records you want instead.",
-      } satisfies ThreadReferenceSummaryUnavailable);
-    }
-    const fittedSummary = fitRoomSummaryToBudget(summary.summary_text, budget);
+    const lookup = `Use conversation.search or conversation.read with imported_session_id: ${read.session.id} to look up the original records. Access is checked when reading.\n\n`;
     return {
-      // Says so when it is partial. A summary written from the last few
-      // thousand records of a much longer session is still the right thing to
-      // carry, but presenting it as "the session" would overstate what the
-      // reader — and the agent — is being told.
-      content: fenced(
-        summary.source_truncated
-          ? `From imported session “${label}” — summary of its later part (the session was too long to read whole):`
-          : `From imported session “${label}” — summary of the session:`,
-        fittedSummary,
-        "external_untrusted",
-      ),
+      content: lookup + fenced(`Imported session “${label}”`, "", "external_untrusted"),
       provenance: provenance(
         // An imported session has no Room; its own page is where it is read.
         pick.kind, read.session.id, null, label, [], "external_untrusted",
-        fittedSummary !== summary.summary_text.trim(), identity,
+        false, identity,
       ),
       sourceAudienceUserIds: await importedSessionAudience(db, identity.spaceId, read.session.id),
     };

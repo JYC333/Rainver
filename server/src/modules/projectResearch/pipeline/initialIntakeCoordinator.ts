@@ -1,6 +1,6 @@
 import type { ServerConfig } from "../../../config.js";
 import type { Queryable, SpaceUserIdentity } from "../../routeUtils/common.js";
-import { HttpError, objectValue } from "../../routeUtils/common.js";
+import { HttpError, objectValue, withQueryableTransaction } from "../../routeUtils/common.js";
 import { lockActiveProjectForMutation } from "../../projects/access.js";
 import { ProjectSourceBindingService } from "../../projects/projectSourceBindingService.js";
 import { SourceBackfillPlanningService } from "../../sources/sourceBackfillService.js";
@@ -176,6 +176,7 @@ export class ProjectResearchInitialIntakeCoordinator {
           agent_id: input.agentId,
           input_config_json: {
             ...inputConfig,
+            item_limit: SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize,
             runtime_profile_id: input.runtimeProfileId,
             content_profile: contentProfileForProvider(providerKey),
             summary_goal: input.researchQuestion,
@@ -184,7 +185,6 @@ export class ProjectResearchInitialIntakeCoordinator {
           },
         },
       );
-      await this.ensureProcessingBatchSize(identity, [String(existing.rows[0].id)]);
       const refreshed = await this.db.query<Record<string, unknown>>(
         `SELECT * FROM source_post_processing_rules WHERE space_id=$1 AND id=$2`,
         [identity.spaceId, String(existing.rows[0].id)],
@@ -228,24 +228,30 @@ export class ProjectResearchInitialIntakeCoordinator {
     }));
   }
 
-  async ensureProcessingBatchSize(identity: SpaceUserIdentity, ruleIds: string[]): Promise<void> {
-    const rules = await this.db.query<{ id: string; source_channel_id: string; input_config_json: unknown }>(
-      `SELECT id, source_channel_id, input_config_json
-         FROM source_post_processing_rules
-        WHERE space_id=$1 AND id=ANY($2::text[]) AND project_id IS NOT NULL AND status <> 'archived'`,
-      [identity.spaceId, ruleIds],
-    );
-    const service = new SourcePostProcessingService(this.db, requiredConfig(this.config));
-    for (const rule of rules.rows) {
-      const inputConfig = objectValue(rule.input_config_json);
-      if (inputConfig.item_limit === SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize) continue;
-      await service.updateRule(identity, rule.source_channel_id, rule.id, {
-        input_config_json: {
-          ...inputConfig,
-          item_limit: SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize,
-        },
-      });
-    }
+  async ensureProcessingBatchSize(identity: SpaceUserIdentity, projectId: string, ruleIds: string[]): Promise<void> {
+    const requestedIds = [...new Set(ruleIds)];
+    if (!requestedIds.length) return;
+    await withQueryableTransaction(this.db, async db => {
+      await lockActiveProjectForMutation(db, identity.spaceId, projectId);
+      const rules = await db.query<{ id: string; source_channel_id: string; input_config_json: unknown }>(
+        `SELECT id, source_channel_id, input_config_json
+           FROM source_post_processing_rules
+          WHERE space_id=$1 AND project_id=$2 AND id=ANY($3::text[]) AND status='active'
+          ORDER BY id FOR UPDATE`,
+        [identity.spaceId, projectId, requestedIds],
+      );
+      if (rules.rows.length !== requestedIds.length) {
+        throw new HttpError(409, "Source processing rules changed; refresh the research setup before retrying");
+      }
+      const service = new SourcePostProcessingService(db, requiredConfig(this.config));
+      for (const rule of rules.rows) {
+        const inputConfig = objectValue(rule.input_config_json);
+        if (inputConfig.item_limit === SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize) continue;
+        await service.updateRule(identity, rule.source_channel_id, rule.id, {
+          input_config_json: { ...inputConfig, item_limit: SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize },
+        });
+      }
+    });
   }
 }
 

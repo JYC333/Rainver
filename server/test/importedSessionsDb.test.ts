@@ -12,23 +12,22 @@ import {
   AmbientSyncReportSchema,
   ImportedSessionRecordSchema,
   ImportedSessionSchema,
+  type SystemActionId,
 } from "@rainver/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { waitForLockWaiter } from "./support/lockWait.js";
-import { seedSpaceMember, seedSpaceOwnerProject, seedProjectMainlineRoom } from "./support/domainSeeds.js";
+import { seedConversationMessages, seedRun, seedSpaceMember, seedSpaceOwnerProject, seedProjectMainlineRoom } from "./support/domainSeeds.js";
 import { PgImportedSessionRepository } from "../src/modules/importedSessions/repository.js";
 import { ImportedSessionService } from "../src/modules/importedSessions/service.js";
 import { ambientRecordHash } from "../src/modules/importedSessions/records.js";
 import { readImportedSessionForViewer } from "../src/modules/importedSessions/read.js";
 import { resolveThreadReference } from "../src/modules/rooms/threadReferences.js";
-import {
-  currentImportedHistorySummary,
-  ensureImportedHistorySummary,
-  refreshImportedHistorySummary,
-} from "../src/modules/importedSessions/summary.js";
 import * as invocation from "../src/modules/providers/invocation/invocation.js";
+import type { RunRecord } from "../src/modules/runs/repository.js";
+import type { SystemActionExecutor } from "../src/modules/systemActions/gateway.js";
+import { registerConversationHistoryExecutors } from "../src/modules/sessions/conversationHistorySystemActionExecutors.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { importedSessionAudienceForTest as audienceForTest } from "../src/modules/rooms/threadReferences.js";
@@ -88,25 +87,6 @@ function record(overrides: Partial<AmbientRecord> & Pick<AmbientRecord, "record_
     truncated: false,
     ...overrides,
   };
-}
-
-/**
- * A stored summary, as `refresh` would have written one. `coveredThrough` is
- * the staleness marker; passing the session's own `last_record_at` makes it
- * current, anything else makes it stale, `null` means "never covered".
- */
-async function seedSummary(
-  sessionId: string,
-  input: { text: string; coveredThrough: string | Date | null; count: number },
-): Promise<void> {
-  await db.pool!.query(
-    `INSERT INTO imported_history_summaries (
-       id, space_id, imported_session_id, summary_text, covered_through_record_at,
-       covered_record_count, source_token_estimate, summary_token_estimate,
-       owner_user_id, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, 100, 20, $7, now(), now())`,
-    [randomUUID(), SPACE, sessionId, input.text, input.coveredThrough, input.count, OWNER],
-  );
 }
 
 function reconcileInput(overrides: Partial<Parameters<PgImportedSessionRepository["reconcile"]>[0]> = {}) {
@@ -202,6 +182,36 @@ describe("imported session reconciliation", () => {
     expect((await service.offer(identity, LOCATION)).attention.incomplete_sessions).toBe(1);
     await repository.reconcile(reconcileInput());
     expect((await service.offer(identity, LOCATION)).attention).toMatchObject({ new_sessions: 0, incomplete_sessions: 0, updated_sessions: 0 });
+  });
+
+  it("retains imported images without mixing their encoding into the transcript text", async () => {
+    const image = {
+      mime_type: "image/png" as const,
+      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN8sAAAAASUVORK5CYII=",
+    };
+    const repository = new PgImportedSessionRepository(db.pool);
+    const imported = await repository.reconcile(reconcileInput({
+      records: [record({ record_key: "image", text: "Screenshot", images: [image] })],
+    }));
+    const result = await readImportedSessionForViewer(db.pool, { spaceId: SPACE, userId: OWNER }, imported.session.id);
+    expect(result.records[0]).toMatchObject({ text: "Screenshot", raw_json: { images: [image] } });
+  });
+
+  it("adds images on reimport without replacing the referenced message", async () => {
+    const repository = new PgImportedSessionRepository(db.pool);
+    const original = record({ record_key: "image", kind: "user_message", text: "Screenshot", images_omitted: true });
+    const input = reconcileInput({ records: [original] });
+    const first = await repository.reconcile(input);
+    const read = () => readImportedSessionForViewer(db.pool, { spaceId: SPACE, userId: OWNER }, first.session.id);
+    const id = (await read()).records[0]!.id;
+    const image = {
+      mime_type: "image/png" as const,
+      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN8sAAAAASUVORK5CYII=",
+    };
+    const refresh = { ...input, records: [{ ...original, images: [image], images_omitted: undefined }] };
+    expect(await repository.reconcile(refresh)).toMatchObject({ inserted: 0, conflicted: 0 });
+    expect(await repository.reconcile(refresh)).toMatchObject({ inserted: 0, conflicted: 0 });
+    expect((await read()).records).toMatchObject([{ id, text: "Screenshot", raw_json: { images: [image] } }]);
   });
 
   it("creates the session and its records on a first import", async () => {
@@ -552,53 +562,7 @@ expect((await repository.records(SPACE, first.session.id)).records).toHaveLength
       await expect(importedSessionAudienceForTest(secret.session.id)).resolves.toEqual([OWNER]);
     });
 
-    it("feeds the derived view and the end of a long session to the summarizer", async () => {
-      // Two acceptance conditions in one call, because both are properties of
-      // the payload: the derived activity is present, and the records are the
-      // session's *last* ones. Reading the head and then asking the model
-      // "where was this left" is confidently wrong about the only part that
-      // matters for a continuation.
-      const repository = new PgImportedSessionRepository(db.pool);
-      const records = Array.from({ length: 30 }, (_, index) => record({
-        record_key: `message:m${index}`,
-        sequence: index,
-        text: `turn ${index}`,
-      }));
-      records.push(record({
-        record_key: "tool:t1",
-        sequence: 30,
-        kind: "tool_call",
-        text: null,
-        tool_name: "Edit",
-        tool_input: JSON.stringify({ file_path: "src/app.ts" }),
-      }));
-      const imported = await repository.reconcile(reconcileInput({ records }));
-
-      const readSpy = vi.spyOn(PgImportedSessionRepository.prototype, "records");
-      let payload: Record<string, unknown> = {};
-      vi.spyOn(invocation, "completeProviderText").mockImplementation(async (_store, _space, body) => {
-        payload = JSON.parse((body as { user: string }).user) as Record<string, unknown>;
-        return { text: "A short account.", provider: "test", provider_id: null, model: "test" } as never;
-      });
-
-      await expect(refreshImportedHistorySummary(db.pool, CONFIG, { spaceId: SPACE, userId: OWNER }, (await repository.byId(SPACE, imported.session.id))!)).resolves.toBe(true);
-
-      expect(payload.files_touched).toEqual(["src/app.ts"]);
-      expect(payload.commands_run).toEqual([{ tool: "Edit", status: null }]);
-      const transcript = payload.transcript as Array<{ text: string | null }>;
-      // Asserted on the read itself, not on the content. This fixture is far
-      // under `SOURCE_RECORD_LIMIT`, so `head` and `tail` return the identical
-      // ascending array — an assertion about which records came back would
-      // pass either way and pin nothing.
-      expect(readSpy).toHaveBeenCalledWith(SPACE, imported.session.id, 4_000, "tail");
-      expect(await currentImportedHistorySummary(db.pool, SPACE, imported.session.id))
-        .toMatchObject({ summary_text: "A short account.", covered_record_count: transcript.length });
-    });
-
-    it("refuses an attach its operation would reject before preparing a billed summary", async () => {
-      // The summary preparation runs before the operation's transaction and
-      // bills the session's owner. A request the operation's own schema or
-      // transport-key rule refuses must be refused before that call, not after.
+    it("attaches an original-history reference without a provider call and preserves idempotency", async () => {
       const imported = await new PgImportedSessionRepository(db.pool).reconcile(reconcileInput());
       const provider = vi.spyOn(invocation, "completeProviderText").mockResolvedValue(
         { text: "A short account.", provider: "test", provider_id: null, model: "test" } as never,
@@ -631,53 +595,27 @@ expect((await repository.records(SPACE, first.session.id)).records).toHaveLength
         expect(hidden.statusCode, hidden.body).toBe(404);
         expect(hidden.json().error.code).toBe("operation_not_found");
         expect(provider).not.toHaveBeenCalled();
-        await expect(currentImportedHistorySummary(db.pool, SPACE, imported.session.id)).resolves.toBeNull();
 
-        // An admitted attach prepares once; its replay neither re-bills nor re-attaches.
+        // The admitted attach uses an original-history reference; replay does not copy it again.
         const body = { references: [pick], confirm_disclosure: true };
         const first = await post(body, "attach-once");
         expect(first.statusCode, first.body).toBe(201);
         expect(first.json().data).toMatchObject({ session_id: conversation.id, attached: 1 });
-        expect(provider).toHaveBeenCalledTimes(1);
+        expect(provider).not.toHaveBeenCalled();
         const replay = await post(body, "attach-once");
         expect(replay.statusCode, replay.body).toBe(201);
         expect(replay.json().data).toEqual(first.json().data);
-        expect(provider).toHaveBeenCalledTimes(1);
+        expect(provider).not.toHaveBeenCalled();
         const references = await db.pool.query(
-          `SELECT count(*)::int AS n FROM messages WHERE session_id = $1 AND metadata_json->>'room_display' = 'reference'`, [conversation.id]);
-        expect(references.rows[0].n).toBe(1);
+          `SELECT content FROM messages WHERE session_id = $1 AND metadata_json->>'room_display' = 'reference'`, [conversation.id]);
+        expect(references.rows).toHaveLength(1);
+        expect(references.rows[0].content).toContain(`imported_session_id: ${imported.session.id}`);
       } finally {
         await app.close();
       }
     });
 
-    it("does not spend the owner's budget for a Room the asker cannot reach", async () => {
-      // Generating a summary is a metered call charged to the session's owner.
-      // Reading a session is not licence to spend that budget on behalf of a
-      // Room the asker has no access to — without the destination gate, naming
-      // any Room id would bill one call per pick before the transaction got as
-      // far as its 404.
-      const imported = await new PgImportedSessionRepository(db.pool).reconcile(reconcileInput());
-      const provider = vi.spyOn(invocation, "completeProviderText").mockResolvedValue(
-        { text: "should never run", provider: "test", provider_id: null, model: "test" } as never,
-      );
-      const rooms = new RoomService(CONFIG, db.pool);
-
-      // The pre-transaction preparation is where spending happens; it checks the destination first.
-      await expect(rooms.prepareReferenceSummaries(
-        { spaceId: SPACE, userId: OWNER },
-        randomUUID(),
-        [{ kind: "imported_session", id: imported.session.id }],
-      )).rejects.toMatchObject({ statusCode: 404 });
-      expect(provider).not.toHaveBeenCalled();
-      // And nothing was written on the way to the refusal.
-      await expect(currentImportedHistorySummary(db.pool, SPACE, imported.session.id)).resolves.toBeNull();
-    });
-
-    it("refuses an imported session from another Project before spending anything", async () => {
-      // Containment is checked in the pre-transaction pass, because failing
-      // it inside the transaction would mean the owner had already paid for a
-      // summary the attach could never use.
+    it("refuses an imported session from another Project", async () => {
       const OTHER_PROJECT = "57777777-7777-4777-8777-777777777777";
       await db.pool.query(
         `INSERT INTO projects (id, space_id, owner_user_id, name, status, created_at, updated_at)
@@ -694,9 +632,12 @@ expect((await repository.records(SPACE, first.session.id)).records).toHaveLength
       await expect(resolveThreadReference(db.pool, { spaceId: SPACE, userId: OWNER },
         { kind: "imported_session", id: imported.session.id }, OTHER_PROJECT, 2_000,
       )).rejects.toMatchObject({ statusCode: 422 });
-      await expect(rooms.prepareReferenceSummaries(
-        { spaceId: SPACE, userId: OWNER }, elsewhere.room.id,
-        [{ kind: "imported_session", id: imported.session.id }],
+      const conversation = await new PgSessionRepository(db.pool).createRoomConversation({
+        space_id: SPACE, room_id: elsewhere.room.id, project_id: OTHER_PROJECT, title: "Other",
+      });
+      await expect(rooms.attachConversationReferences(
+        { spaceId: SPACE, userId: OWNER }, elsewhere.room.id, conversation.id,
+        { references: [{ kind: "imported_session", id: imported.session.id }] },
       )).rejects.toMatchObject({ statusCode: 422 });
       expect(provider).not.toHaveBeenCalled();
     });
@@ -766,145 +707,75 @@ expect((await repository.records(SPACE, first.session.id)).records).toHaveLength
       )).rejects.toMatchObject({ statusCode: 404 });
     });
 
-    it("refreshes the summary when records arrive for a session its runtime does not date", async () => {
-      // No vendor timestamp and no dated records: `last_record_at` stays null
-      // however much the session grows, so the instant alone would call the
-      // first summary current forever.
+    it("lets a live Agent search and page referenced originals while the whole audience can read them", async () => {
       const repository = new PgImportedSessionRepository(db.pool);
-      const undated = { session_id: "sess-undated", cwd: "/home/me/project", title: "Undated", updated_at: null };
-      const imported = await repository.reconcile(reconcileInput({ session: undated }));
-      await seedSummary(imported.session.id, { text: "An early account.", coveredThrough: null, count: 1 });
-      await repository.reconcile(reconcileInput({
-        session: undated,
-        records: [record({ record_key: "message:msg-1" }), record({ record_key: "message:msg-2", sequence: 1, text: "and then more" })],
+      const { session: imported } = await repository.reconcile(reconcileInput({
+        records: [
+          record({ record_key: "a", sequence: 0, text: "The first note" }),
+          record({ record_key: "b", sequence: 1, text: "The exact parameter is 75 ms" }),
+        ],
       }));
-      let calls = 0;
-      vi.spyOn(invocation, "completeProviderText").mockImplementation(async () => {
-        calls += 1;
-        return { text: "A fuller account.", provider: "test", provider_id: null, model: "test" } as never;
-      });
-
-      await expect(ensureImportedHistorySummary(db.pool, CONFIG, { spaceId: SPACE, userId: OWNER }, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "A fuller account.", covered_record_count: 2 });
-      expect(calls).toBe(1);
-    });
-
-    it("writes a summary the first time one is asked for, and not again", async () => {
-      // On demand is the whole trigger: nothing is generated at import, so a
-      // session with no summary yet, including one whose Location was
-      // unregistered, is summarized the first time somebody references it
-      // rather than never.
-      const repository = new PgImportedSessionRepository(db.pool);
-      const imported = await repository.reconcile(reconcileInput());
+      const sessionId = randomUUID();
+      const runId = randomUUID();
       await db.pool.query(
-        `UPDATE imported_sessions SET workspace_location_id = NULL WHERE id = $1`,
-        [imported.session.id],
+        `INSERT INTO sessions (id, space_id, room_id, project_id, title, status, created_at, updated_at)
+         SELECT $1, space_id, id, project_id, 'Review', 'active', now(), now()
+         FROM rooms WHERE space_id = $2 AND project_id = $3 AND is_mainline`,
+        [sessionId, SPACE, PROJECT],
       );
-      let calls = 0;
-      vi.spyOn(invocation, "completeProviderText").mockImplementation(async () => {
-        calls += 1;
-        return { text: "A short account.", provider: "test", provider_id: null, model: "test" } as never;
-      });
-      const identity = { spaceId: SPACE, userId: OWNER };
-
-      await expect(ensureImportedHistorySummary(db.pool, CONFIG, identity, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "A short account." });
-      expect(calls).toBe(1);
-
-      // Asked again with the records unmoved: the stored one is returned and
-      // the owner is not billed a second time.
-      await expect(ensureImportedHistorySummary(db.pool, CONFIG, identity, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "A short account." });
-      expect(calls).toBe(1);
-    });
-
-    it("summarizes the end of an oversized session rather than failing, and says it is partial", async () => {
-      // A count is not a budget: one record may be 64 KB, so the record cap
-      // alone permits a payload no model window holds. The oldest records are
-      // dropped, never the newest, and the row records that it happened so a
-      // reference does not present a partial account as the whole session.
-      const repository = new PgImportedSessionRepository(db.pool);
-      const big = "x".repeat(150_000);
-      const imported = await repository.reconcile(reconcileInput({
-        records: [0, 1, 2, 3].map((index) => record({
-          record_key: `message:m${index}`,
-          sequence: index,
-          text: index === 3 ? "the last word" : big,
-        })),
-      }));
-      let payload: Record<string, unknown> = {};
-      vi.spyOn(invocation, "completeProviderText").mockImplementation(async (_store, _space, body) => {
-        payload = JSON.parse((body as { user: string }).user) as Record<string, unknown>;
-        return { text: "Partial account.", provider: "test", provider_id: null, model: "test" } as never;
-      });
-
-      await expect(ensureImportedHistorySummary(db.pool, CONFIG, { spaceId: SPACE, userId: OWNER }, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "Partial account.", source_truncated: true });
-      const transcript = payload.transcript as Array<{ text: string | null }>;
-      expect(transcript).toHaveLength(3);
-      expect(transcript.at(-1)?.text).toBe("the last word");
-      expect(payload.truncated).toBe(true);
-    });
-
-    it("refuses to walk a summary's coverage backwards", async () => {
-      // Two overlapping runs: the slower one read the older record set. If it
-      // lands last unguarded, the row claims less coverage than it has and the
-      // session is re-summarized — and re-billed — forever after.
-      const repository = new PgImportedSessionRepository(db.pool);
-      const imported = await repository.reconcile(reconcileInput());
-      const session = await repository.byId(SPACE, imported.session.id);
-      const newer = new Date(new Date(session!.last_record_at as string | Date).getTime() + 60_000).toISOString();
-      await seedSummary(imported.session.id, { text: "newer", coveredThrough: newer, count: 9 });
-
-      vi.spyOn(invocation, "completeProviderText").mockResolvedValue(
-        { text: "older", provider: "test", provider_id: null, model: "test" } as never,
+      await seedRun(db.pool, { id: runId, space: SPACE, owner: OWNER, agent: randomUUID(), version: randomUUID() });
+      await db.pool.query(
+        "UPDATE runs SET session_id = $2, instructed_by_user_id = $3, status = 'running' WHERE id = $1",
+        [runId, sessionId, OWNER],
       );
-      // The write is declined, and `refresh` reports that rather than claiming
-      // it covered the session.
-      await expect(refreshImportedHistorySummary(db.pool, CONFIG, { spaceId: SPACE, userId: OWNER }, (await repository.byId(SPACE, imported.session.id))!))
-        .resolves.toBe(false);
-      await expect(currentImportedHistorySummary(db.pool, SPACE, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "newer", covered_record_count: 9 });
-    });
+      const executors = new Map<SystemActionId, SystemActionExecutor>();
+      registerConversationHistoryExecutors(executors, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }),
+        { id: runId, space_id: SPACE, session_id: sessionId } as RunRecord);
+      const search = executors.get("conversation.search")!;
+      const read = executors.get("conversation.read")!;
+      const scope = { imported_session_id: imported.id };
+      const query = { ...scope, query: "75 ms", max_results: 10 };
+      await expect(search(query, {} as never)).rejects.toMatchObject({ statusCode: 404 });
 
-    it("does not re-summarize a session whose records have not moved", async () => {
-      // The staleness test compares two `timestamptz` reads, and pg decodes
-      // those to `Date` objects — comparing them with `===` is always false,
-      // which would re-run the summarizer on every reference and bill the
-      // session's owner again each time. Pinned at the entry point that owns
-      // the decision, on the model call itself: not made is the whole claim.
-      const repository = new PgImportedSessionRepository(db.pool);
-      const imported = await repository.reconcile(reconcileInput());
-      const session = await repository.byId(SPACE, imported.session.id);
-      await seedSummary(imported.session.id, { text: "Already summarized.", coveredThrough: session!.last_record_at, count: 2 });
-      const provider = vi.spyOn(invocation, "completeProviderText");
-
-      await expect(ensureImportedHistorySummary(db.pool, CONFIG, { spaceId: SPACE, userId: OWNER }, imported.session.id))
-        .resolves.toMatchObject({ summary_text: "Already summarized." });
-      expect(provider).not.toHaveBeenCalled();
-    });
-
-    it("carries a whole session as its summary, and says so when there is none", async () => {
-      const repository = new PgImportedSessionRepository(db.pool);
-      const imported = await repository.reconcile(reconcileInput());
-      const owner = { spaceId: SPACE, userId: OWNER };
-
-      // Until a summary exists a whole-session reference refuses and points at
-      // the records. Do not return a truncated transcript as a summary.
-      await expect(resolveThreadReferenceForTest(owner, { kind: "imported_session", id: imported.session.id }))
-        .rejects.toMatchObject({ responseBody: { code: "reference_summary_unavailable" } });
-
-      await seedSummary(imported.session.id, { text: "They tried polars and went back to pandas.", coveredThrough: null, count: 2 });
-
-      const resolved = await resolveThreadReferenceForTest(owner, {
-        kind: "imported_session", id: imported.session.id,
+      const referenceId = randomUUID();
+      await seedConversationMessages(db.pool, {
+        space: SPACE, session: sessionId,
+        messages: [{
+          id: referenceId, role: "system", content: "Summary about timing.",
+          metadata: { room_display: "reference", reference: { kind: "imported_records", source_id: imported.id } },
+        }],
       });
-      expect(resolved.content).toContain("went back to pandas");
-      // Fenced, because a vendor transcript is not our record of anything.
-      expect(resolved.content).toContain("never");
-      expect(resolved.provenance).toMatchObject({
-        kind: "imported_session", source_id: imported.session.id, trust: "external_untrusted",
+      await expect(search(query, {} as never)).rejects.toMatchObject({ statusCode: 404 });
+      const roomId = (await db.pool.query<{ room_id: string }>("SELECT room_id FROM sessions WHERE id = $1", [sessionId])).rows[0]!.room_id;
+      await new RoomService(CONFIG, db.pool).attachConversationReferences(
+        { spaceId: SPACE, userId: OWNER }, roomId, sessionId,
+        { references: [{ kind: "imported_session", id: imported.id }] },
+      );
+      await expect(search({ query: "look up the original records", max_results: 10 }, {} as never)).resolves.toMatchObject({
+        modelResult: { hits: [expect.objectContaining(scope)] },
       });
+      await expect(search(query, {} as never)).resolves.toMatchObject({
+        modelResult: { hits: [expect.objectContaining({ excerpt: expect.stringContaining("75 ms") })] },
+      });
+      const page = await read({ ...scope, max_messages: 1 }, {} as never) as { modelResult: { next_after_record_id: string } };
+      expect(page).toMatchObject({ modelResult: {
+        records: [expect.objectContaining({ content: expect.stringContaining("The first note") })],
+        next_after_record_id: expect.any(String), truncated: true,
+      } });
+      await expect(read({ ...scope, after_record_id: page.modelResult.next_after_record_id, max_messages: 1 }, {} as never))
+        .resolves.toMatchObject({ modelResult: {
+          records: [expect.objectContaining({ content: expect.stringContaining("75 ms") })],
+          next_after_record_id: null, truncated: false,
+        } });
+
+      const other = randomUUID();
+      await seedSpaceMember(db.pool, { space: SPACE, user: other, role: "member" });
+      await db.pool.query(
+        `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'member', 'active', now(), now())`, [randomUUID(), SPACE, PROJECT, other],
+      );
+      await db.pool.query("UPDATE imported_sessions SET visibility = 'private' WHERE id = $1", [imported.id]);
+      await expect(search(query, {} as never)).rejects.toMatchObject({ statusCode: 404 });
     });
 
     it("keeps the end of a long session, not its beginning", async () => {

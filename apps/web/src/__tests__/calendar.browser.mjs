@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { after, before, test } from 'node:test'
+import { calendarRangeSchema } from '@rainver/protocol'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
@@ -63,7 +64,7 @@ async function mockCalendar(page, role, faults = {}) {
         const item = events.get(path.split('/').at(-1))
         return item ? route.fulfill({ json: item }) : fail(404)
       }
-      assert.equal(url.searchParams.get('time_zone'), 'Europe/London')
+      assert.equal(url.searchParams.get('time_zone'), faults.timeZone ?? 'Europe/London')
       const start = url.searchParams.get('start_date')
       const end = url.searchParams.get('end_date')
       const offset = Number(url.searchParams.get('offset'))
@@ -86,6 +87,107 @@ async function mockCalendar(page, role, faults = {}) {
   })
   return { writes, events }
 }
+
+test('Day navigation preserves civil dates across a skipped day', async () => {
+  const zone = 'Pacific/Apia'
+  const days = ['2011-12-29', '2011-12-30', '2011-12-31', '2012-01-01']
+  const page = await browser.newPage({ timezoneId: zone, serviceWorkers: 'block' })
+  try {
+    await page.addInitScript(() => localStorage.setItem('rainver:locale', 'en'))
+    await mockCalendar(page, 'member')
+    await page.route('**/api/v1/calendar/events?**', route => {
+      const params = new URL(route.request().url()).searchParams
+      const range = calendarRangeSchema.safeParse({ ...Object.fromEntries(params),
+        limit: Number(params.get('limit')), offset: Number(params.get('offset')) })
+      if (!range.success) return route.fulfill({ status: 422, json: { detail: 'Invalid range' } })
+      const schedule = { kind: 'all_day', start_date: days[1], end_date: days[2] }
+      const items = range.data.start_date < schedule.end_date && range.data.end_date > schedule.start_date
+        ? [event('skipped', 'Skipped day anniversary', 'alex', schedule)] : []
+      return route.fulfill({ json: { items, next_cursor: null, next_offset: null } })
+    })
+    async function navigate(action) {
+      const [response] = await Promise.all([page.waitForResponse(res => res.url().includes('/calendar/events?')), action()])
+      const params = new URL(response.url()).searchParams
+      return [params.get('start_date'), params.get('end_date'), response.status()]
+    }
+    const next = () => page.getByRole('button', { name: 'Next period' }).click()
+    const previous = () => page.getByRole('button', { name: 'Previous period' }).click()
+    const initial = await navigate(() => page.goto(`${baseUrl}/spaces/house/calendar?date=${days[0]}&view=timeGridDay`))
+    const skipped = await navigate(next)
+    const following = await navigate(next)
+    assert.deepEqual([initial, skipped, following], days.slice(0, 3).map((day, i) => [day, days[i + 1], 200]))
+    assert.deepEqual(await navigate(previous), [days[1], days[2], 200])
+    await page.getByText('Skipped day anniversary', { exact: true }).waitFor()
+    assert.equal(new URL(page.url()).searchParams.get('date'), days[1])
+    assert.deepEqual(await navigate(() => page.reload()), skipped)
+    await page.getByText('Skipped day anniversary', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('Week navigation, date picker and all-day clicks preserve a skipped civil date', async t => {
+  const day = '2011-12-30'
+  const timeZone = 'Pacific/Apia'
+  const page = await browser.newPage({ timezoneId: timeZone, serviceWorkers: 'block' })
+  page.setDefaultTimeout(5000)
+  try {
+    await page.addInitScript(() => localStorage.setItem('rainver:locale', 'en'))
+    const { writes } = await mockCalendar(page, 'member', { timeZone })
+    const button = name => page.getByRole('button', { name, exact: true })
+    async function openWeek(date) {
+      await page.goto(`${baseUrl}/spaces/house/calendar?view=timeGridWeek&date=${date}`)
+      await button('New event').waitFor()
+    }
+    async function checkView(view, date) {
+      await page.locator(`[data-calendar-view="${view}"][aria-busy="false"] .fc-col-header-cell[data-date="${date}"]`).waitFor()
+      assert.equal(new URL(page.url()).searchParams.get('view'), view)
+      assert.equal(new URL(page.url()).searchParams.get('date'), date)
+    }
+    await t.test('direct link, day and week switch, refresh and period buttons', async () => {
+      await openWeek(day)
+      await checkView('timeGridWeek', day)
+      await button('Day').click()
+      await checkView('timeGridDay', day)
+      await button('Week').click()
+      await checkView('timeGridWeek', day)
+      await page.reload()
+      await checkView('timeGridWeek', day)
+      await button('Next period').click()
+      await checkView('timeGridWeek', '2012-01-02')
+      await button('Previous period').click()
+      await checkView('timeGridWeek', '2011-12-26')
+    })
+    await t.test('week header opens the selected civil day', async () => {
+      await openWeek('2011-12-29')
+      await page.locator(`.fc-col-header-cell[data-date="${day}"] [data-navlink]`).click()
+      await checkView('timeGridDay', day)
+    })
+    await t.test('picker keyboard selects the missing local date within the same week', async () => {
+      await openWeek('2011-12-29')
+      await button('Go to date').click()
+      const picker = page.getByRole('dialog', { name: 'Go to date' })
+      await picker.locator('[data-date="2011-12-29"]').press('ArrowRight')
+      assert.equal(await page.locator(':focus').getAttribute('data-date'), day)
+      await page.keyboard.press('Enter')
+      await checkView('timeGridWeek', day)
+      await button('Go to date').click()
+      assert.equal(await picker.locator('[aria-pressed="true"]').getAttribute('data-date'), day)
+      await picker.locator('[aria-pressed="true"]').press('Escape')
+    })
+    await t.test('clicking the all-day cell saves its exclusive civil interval', async () => {
+      await openWeek('2011-12-29')
+      await page.locator(`.fc-daygrid-day[data-date="${day}"]`).click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByLabel('Title').fill('Anniversary')
+      await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+      await page.getByText('Anniversary', { exact: true }).waitFor()
+      assert.deepEqual(writes.at(-1).fields.schedule, { kind: 'all_day', start_date: day, end_date: '2011-12-31' })
+    })
+  } finally {
+    await page.close()
+  }
+})
 
 for (const [width, theme, role] of [[1280, 'dark', 'member'], [390, 'light', 'member'], [390, 'light', 'guest']]) {
   test(`Calendar navigation, date and Household views at ${width}px (${role})`, async () => {
@@ -239,6 +341,52 @@ for (const [endpoint, status, alert] of [
     }
   })
 }
+
+test('London rollback keeps both occurrences, elapsed duration and original editor endpoints in Week and Day', async () => {
+  const page = await browser.newPage({ timezoneId: 'Europe/London', serviceWorkers: 'block' })
+  page.setDefaultTimeout(8000)
+  try {
+    await page.addInitScript(() => localStorage.setItem('rainver:locale', 'en'))
+    const { events, writes } = await mockCalendar(page, 'member')
+    const schedule = timed('2026-10-25T00:45:00Z', '2026-10-25T01:15:00Z')
+    events.set('fold', event('fold', 'Fold crossing', 'alex', schedule))
+    events.set('ordinary', event('ordinary', 'Quarter hour', 'alex', timed('2026-10-25T04:00:00Z', '2026-10-25T04:15:00Z')))
+    await page.goto(`${baseUrl}/spaces/house/calendar?view=timeGridWeek&date=2026-10-25`)
+    for (const view of ['Week', 'Day']) {
+      await page.getByRole('button', { name: view, exact: true }).click()
+      const first = page.locator('.fc-timegrid-event').filter({ hasText: 'Start 01:45 GMT+1 · Fold crossing' })
+      const second = page.locator('.fc-timegrid-event').filter({ hasText: 'End 01:15 GMT · Fold crossing' })
+      await first.scrollIntoViewIfNeeded()
+      const slot = await page.locator('.fc-timegrid-slot-lane').first().boundingBox()
+      const a = await first.boundingBox()
+      const b = await second.boundingBox()
+      const quarter = await page.locator('.fc-timegrid-event').filter({ hasText: 'Quarter hour' }).boundingBox()
+      const geometry = JSON.stringify({ a, b, slot, quarter })
+      // Each occurrence covers 15 minutes of the shared half-hour grid.
+      assert.ok(Math.abs(a.height - quarter.height) <= 1, geometry)
+      assert.ok(Math.abs(b.height - quarter.height) <= 1, geometry)
+      assert.ok(Math.abs(a.y - b.y - slot.height * 1.5) <= 2, geometry)
+      if (process.env.CALENDAR_SHOTS) {
+        mkdirSync(process.env.CALENDAR_SHOTS, { recursive: true })
+        await page.screenshot({ path: `${process.env.CALENDAR_SHOTS}/fold-${view}.png` })
+      }
+      await (view === 'Week' ? first : second).click()
+      const dialog = page.getByRole('dialog')
+      assert.equal(await dialog.getByLabel('Start', { exact: true }).inputValue(), '2026-10-25T01:45')
+      assert.equal(await dialog.getByLabel('End', { exact: true }).inputValue(), '2026-10-25T01:15')
+      if (view === 'Day') {
+        await dialog.getByLabel('Title').fill('Edited fold crossing')
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+        await dialog.waitFor({ state: 'hidden' })
+        assert.deepEqual(writes, [{ method: 'PATCH', id: 'fold', fields: { title: 'Edited fold crossing' } }])
+      } else {
+        await dialog.getByRole('button', { name: 'Close', exact: true }).last().click()
+      }
+    }
+  } finally {
+    await page.close()
+  }
+})
 
 test('Calendar recovers a failed write, converts midnight, and verifies a deleted event', async () => {
   const page = await browser.newPage({ timezoneId: 'Europe/London', serviceWorkers: 'block' })

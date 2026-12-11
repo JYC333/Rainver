@@ -1,3 +1,4 @@
+import { gmailConnectorLink } from '../../../sources/gmail/navigation'
 import { useCallback, useEffect, useState } from 'react'
 import { Lock, Trash2 } from 'lucide-react'
 import type { GmailConnection, GmailThreadSelection } from '@rainver/protocol'
@@ -17,7 +18,7 @@ import { GmailThreadReader } from './GmailThreadReader'
 /**
  * The signed-in person's private Gmail in one Project. Gmail V2 retired the
  * manual search and thread selection: new mail is watched by the person's own
- * monitors (Sources → Access and Gmail). What stays here is the person's
+ * monitors (Connectors → Gmail). What stays here is the person's
  * earlier selections for this Project, still readable and removable by them
  * alone. Owner-private: nothing here is shown to other Project members. Every
  * scope (person, Space, Project, connection) is its own mounted instance, so
@@ -33,7 +34,7 @@ function ErrorLine({ kind, onRetry }: { kind: GmailFailure; onRetry?: () => void
   const { t } = useAppTranslation()
   return <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-destructive/40 p-3 text-sm">
     <span>{t(`gmail_ui.errors.${kind}`)}</span>
-    {kind === 'reauth' && <Button size="sm" variant="outline" asChild><SpaceLink to="/sources/access">{t('gmail_ui.project.open_connections')}</SpaceLink></Button>}
+    {kind === 'reauth' && <Button size="sm" variant="outline" asChild><SpaceLink to={gmailConnectorLink()}>{t('gmail_ui.project.open_connections')}</SpaceLink></Button>}
     {onRetry && !GMAIL_CLEARING_FAILURES.has(kind) && <Button size="sm" variant="outline" onClick={onRetry}>{t('gmail_ui.errors.retry')}</Button>}
   </div>
 }
@@ -70,14 +71,14 @@ function ProjectGmailScope({ spaceId, projectId }: { spaceId: string; projectId:
     </div>
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <span>{t('gmail_ui.project.monitoring_hint')}</span>
-      <Button size="sm" variant="outline" asChild><SpaceLink to="/sources/access">{t('gmail_ui.project.open_monitoring')}</SpaceLink></Button>
+      <Button size="sm" variant="outline" asChild><SpaceLink to={gmailConnectorLink(spaceId)}>{t('gmail_ui.project.open_monitoring')}</SpaceLink></Button>
     </div>
     {!connections && !failure && <p role="status" className="text-sm text-muted-foreground">{t('gmail_ui.connections.loading')}</p>}
     {failure && <ErrorLine kind={failure} onRetry={() => void load()} />}
     {connections && !connections.configured && <p role="note" className="text-sm">{t('gmail_ui.connections.not_configured')}</p>}
     {connections && connections.configured && connections.items.length === 0 && <div className="flex flex-wrap items-center gap-2 text-sm">
       <span>{t('gmail_ui.project.no_connection')}</span>
-      <Button size="sm" variant="outline" asChild><SpaceLink to="/sources/access">{t('gmail_ui.project.open_connections')}</SpaceLink></Button>
+      <Button size="sm" variant="outline" asChild><SpaceLink to={gmailConnectorLink()}>{t('gmail_ui.project.open_connections')}</SpaceLink></Button>
     </div>}
     {connections && connections.items.length > 0 && <div className="space-y-1">
       <span className="text-sm font-medium" id="project-gmail-connection">{t('gmail_ui.project.connection')}</span>

@@ -9,7 +9,7 @@
  *
  * Kept apart from `gmailMonitors.ts` so the connection installer can use it
  * without an import cycle. Locks only the sync row, so it composes with any
- * caller already holding the owner + Space mutex.
+ * caller already holding the owner mutex.
  */
 import { PgJobQueueRepository } from "../../jobs/repository.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";

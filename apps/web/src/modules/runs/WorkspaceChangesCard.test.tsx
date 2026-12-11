@@ -9,6 +9,13 @@ vi.mock('../../api/client',()=>({runsApi:{get:vi.fn()},callOperation:vi.fn(),Api
 const change=workspaceChange()
 const run=fixture({id:'workspace-run',status:'succeeded',contract_snapshot_json:{execution_workspace_version:1},workspace_changes:[change]})
 beforeEach(()=>{vi.clearAllMocks();vi.mocked(runsApi.get).mockResolvedValue(run);vi.mocked(callOperation).mockResolvedValue({status:'completed',data:{}} as never)})
+it('shows low host disk space in megabytes',async()=>{
+ const lowDiskRun={...run,workspace_changes:[workspaceChange({inventory:{free_bytes:32*1024**2}})]}
+ vi.mocked(runsApi.get).mockResolvedValue(lowDiskRun)
+ render(<MemoryRouter><WorkspaceChangesCard run={lowDiskRun}/></MemoryRouter>)
+ fireEvent.click(await screen.findByText('Technical details'))
+ expect(screen.getByText('Host disk available: 32 MB')).toBeVisible()
+})
 it('explains an unmatched adoption result instead of silently leaving attention unchanged',async()=>{
  const initial={...run,workspace_changes:[{...change,state:'blocked' as const,integration_id:'integration',integration_revision:9,integration_status:'conflict' as const}]};
  const checked={...initial,workspace_changes:[{...initial.workspace_changes[0],integration_revision:11,integration_detail:{error:'integration_not_yet_adopted'}}]};

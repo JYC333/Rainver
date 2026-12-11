@@ -7,7 +7,7 @@ import {assertProjectWriterForMutation} from '../../projects/access.js';
 import {contentDecisionFromDb} from '../../access/contentAccessQuery.js';
 import {SourceObjectRefusal} from '../sourceObjectErrors.js';
 import {MaterialItemProcessingService} from './items.js';
-import {proposeMaterialStorage} from './consent.js';
+import {proposeMaterialStorage,requireMaterialStorageSource} from './consent.js';
 import {showAgentTextAsMarkdown} from './syntax.js';
 
 const IDS=['source.material.start','source.material.cancel','source.material.request_storage','source.material.show_markdown'] as const;
@@ -15,9 +15,9 @@ const person=(a:OperationActor)=>({spaceId:a.space_id,userId:a.on_behalf_of_user
 type Scope=ResolvedOperation&{project:string|null};
 
 /** The item's stable placement, only for a caller with full content reach. */
-async function itemProject(db:Queryable,a:OperationActor,itemId:string,lock:boolean):Promise<string|null>{
+async function itemProject(db:Queryable,a:OperationActor,itemId:string,lock?:"SHARE"|"UPDATE"):Promise<string|null>{
   if(await contentDecisionFromDb(db,person(a),'source_item',itemId,{includeOversight:false})!=='full')throw hidden();
-  const row=(await db.query<{project_id:string|null}>(`SELECT project_id FROM source_items WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL${lock?' FOR UPDATE':''}`,[itemId,a.space_id])).rows[0];
+  const row=(await db.query<{project_id:string|null}>(`SELECT project_id FROM source_items WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL${lock?` FOR ${lock}`:''}`,[itemId,a.space_id])).rows[0];
   if(!row)throw hidden();
   return row.project_id;
 }
@@ -36,19 +36,23 @@ export function materialProcessingRegistrations(config:ServerConfig,definitions:
     definition:definitions.get(id)!,
     async resolve(db,raw,a){
       const item=(raw as {source_item_id:string}).source_item_id;
-      const project=await itemProject(db,a,item,false);
+      const project=await itemProject(db,a,item);
       return {authority:`source_item:${item}`,targets:{source_item_id:item,project_id:project},resourceType:'source_item',resourceId:item,project} as Scope;
     },
     async authorize(db,raw,a,scope){
       // Project writer authority before the item row lock, then the placement again.
       const project=(scope as Scope).project;
       if(project)await assertProjectWriterForMutation(db,a.space_id,project,a.on_behalf_of_user_id!);
-      if(await itemProject(db,a,(raw as {source_item_id:string}).source_item_id,true)!==project)throw new OperationError('operation_conflict',409);
+      if(await itemProject(db,a,(raw as {source_item_id:string}).source_item_id,id==='source.material.request_storage'?"SHARE":"UPDATE")!==project)throw new OperationError('operation_conflict',409);
     },
     async authorizeResult(db,raw,a){
       const out=raw as {id:string;space_id:string};
       if(out.space_id!==a.space_id)throw hidden();
-      await itemProject(db,a,out.id,false);
+      await itemProject(db,a,out.id,id==='source.material.request_storage'?"SHARE":undefined);
+      if(id==='source.material.request_storage'){
+        const {source_id}=raw as {source_id:string};
+        await requireMaterialStorageSource(db,person(a),out.id,source_id);
+      }
     },
     async execute(db,raw,a){
       const p=person(a);
@@ -62,8 +66,8 @@ export function materialProcessingRegistrations(config:ServerConfig,definitions:
         return {id:source_item_id,space_id:a.space_id,...await MaterialItemProcessingService.cancelIn(db,p,source_item_id)};
       }
       if(id==='source.material.request_storage'){
-        const {source_item_id}=raw as OperationInput<'source.material.request_storage'>;
-        return {id:source_item_id,space_id:a.space_id,...await proposeMaterialStorage(db,p,source_item_id)};
+        const {source_item_id,expected_source_id}=raw as OperationInput<'source.material.request_storage'>;
+        return {id:source_item_id,space_id:a.space_id,...await proposeMaterialStorage(db,p,source_item_id,expected_source_id)};
       }
       const {source_item_id,artifact_id,source_snapshot_id}=raw as OperationInput<'source.material.show_markdown'>;
       const saved=await showAgentTextAsMarkdown(db,config,p,source_item_id,{artifact_id,source_snapshot_id});

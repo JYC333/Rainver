@@ -1,3 +1,5 @@
+import type { NoteQueryRequest, NoteQueryResult } from '@rainver/protocol'
+import type { NoteBlockReference, NoteBlockReferenceRead } from '@rainver/protocol'
 import { sessionEpoch } from '../lib/sessionResidue'
 import type {
   ClaimCandidatePacketCreateRequestInput,
@@ -10,6 +12,7 @@ import type {
   ContentDemotionDisclosure,
   ContentVisibility,
   EntityLink,
+  NoteBlockBacklink,
   FocusArea,
   FocusAreaContents,
   KnowledgeCreateProposalBody,
@@ -38,6 +41,7 @@ import type {
   NotePromoteBody,
   NoteRevision,
   NoteSummary,
+  NoteTreeEntry,
   NoteUpdateBody,
   NotesTreeReorderBody,
   ObjectSchemaExportManifest,
@@ -73,7 +77,7 @@ import { proposalsApi } from './artifacts'
 import { contentRequest } from './jobReads'
 import { callOperation, commandReceipt, noteObjectCall, projectManagementCall, operationAt } from './operations'
 import { pollRead, READ_PENDING } from './pollRead'
-import { get, type RequestOptions } from './transport'
+import { accountFetch, accountHeaders, BASE, get, post, streamRefusal, type RequestOptions } from './transport'
 import type {
   ContentPublication,
   ContentPublicationList,
@@ -228,6 +232,8 @@ export const memoryApi = {
 
 // ── Knowledge ─────────────────────────────────────────────────────────────
 export const knowledgeApi = {
+  getClaim: (id: string, options?: RequestOptions) =>
+    get<{ title: string; claim_text: string | null }>(`/knowledge/claims/${encodeURIComponent(id)}`, options),
   list: (params: {
     knowledge_kind?: string
     status?: string
@@ -286,10 +292,10 @@ export const knowledgeApi = {
     contentRequest<RetrievalDiagnosticsReportResponse>('knowledge.eval.diagnostics.report', data),
   calibrationDecision: (data: RetrievalCalibrationDecisionRequest) =>
     contentRequest<RetrievalCalibrationDecisionResponse>('knowledge.eval.calibration.record', data),
-  maintenanceScan: (data: RetrievalMaintenanceScanRequestInput = {}) =>
-    contentRequest<RetrievalMaintenanceScanResponse>('knowledge.maintenance.scan', data),
-  claimCandidatePacket: (data: ClaimCandidatePacketCreateRequestInput) =>
-    contentRequest<ClaimCandidatePacketCreateResponse>('knowledge.claim.candidate_packet.create', data),
+  maintenanceScan: (data: RetrievalMaintenanceScanRequestInput = {}, options?: RequestOptions) =>
+    contentRequest<RetrievalMaintenanceScanResponse>('knowledge.maintenance.scan', data, undefined, options),
+  claimCandidatePacket: (data: ClaimCandidatePacketCreateRequestInput, options?: RequestOptions) =>
+    contentRequest<ClaimCandidatePacketCreateResponse>('knowledge.claim.candidate_packet.create', data, undefined, options),
   contradictionScan: (data: ClaimContradictionScanRequestInput = {}) =>
     contentRequest<ClaimContradictionScanResponse>('knowledge.claim.contradictions.scan', data),
   relationDiscoveryScan: (data: RelationDiscoveryScanRequestInput = {}) =>
@@ -407,10 +413,17 @@ export const notesCollectionsApi = {
  */
 type NotebookChatReply={session_id:string;run_id:string;ok:boolean;reply?:string;error?:string;notebook_edit?:{note_id:string;version:number;conflict:boolean}|null;daily_limit:number;daily_used:number};
 
+type NotebookChatInput = Omit<OperationInput<'project.notebook.chat'>, 'project_id'>
+
+function submitNotebookChat(projectId: string, body: NotebookChatInput, key: string, options: RequestOptions) {
+  return projectManagementCall('project.notebook.chat', { project_id: projectId, ...body }, key, options)
+}
+
 export const projectNotebookChatApi = {
+  submit: submitNotebookChat,
   send: async(projectId:string,body:{message:string;session_id?:string;source_item_ids?:string[];execution:{model_provider_id:string;model_name?:string}},key:string=crypto.randomUUID()):Promise<NotebookChatReply> => {
     const epoch = sessionEpoch()
-    const receipt=await projectManagementCall('project.notebook.chat',{project_id:projectId,...body},key)
+    const receipt = await submitNotebookChat(projectId, body, key, {})
     return pollRead({
       epoch, timeoutMs: 120_000, intervalMs: 500,
       sessionChanged: 'The session changed while waiting for the notebook reply',
@@ -423,10 +436,23 @@ export const projectNotebookChatApi = {
 }
 
 export const notesTreeApi = {
+  entries: (collectionIds: string[] | null, after?: string, noteId?: string) => {
+    const q = new URLSearchParams({ view: 'tree' })
+    if (collectionIds) q.set('collection_ids', collectionIds.join(','))
+    if (after) q.set('after', after)
+    if (noteId) q.set('note_id', noteId)
+    return get<{ items: NoteTreeEntry[]; next_cursor: string | null }>(`/knowledge/notes?${q}`)
+  },
   reorder: (body:NotesTreeReorderBody,key:string=crypto.randomUUID()) => noteObjectCall('knowledge.note.tree.reorder',body,key),
 }
 
+function updateNoteReceipt(id: string, body: NoteUpdateBody, key: string, options?: RequestOptions) {
+  return noteObjectCall('knowledge.note.update', { note_id: id, changes: body }, key, options)
+}
+
 export const notesApi = {
+  evaluateQuery: (definition: NoteQueryRequest, options: RequestOptions) =>
+    post<NoteQueryResult>('/knowledge/notes/query', definition, options),
   /**
    * `collection_id` selects one folder's contents in the user's manual order;
    * `collection_ids` restricts the result to a *set* of folders — the hoisted
@@ -445,9 +471,10 @@ export const notesApi = {
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<NoteSummary>>('/knowledge/notes?' + new URLSearchParams(q), options)
   },
-  get: (id: string) => get<Note>(`/knowledge/notes/${id}`),
+  get: (id: string, options?: RequestOptions) => get<Note>(`/knowledge/notes/${id}`, options),
   create: async (body:NoteCreateBody,key:string=crypto.randomUUID(),options?:RequestOptions) => currentNote(await noteObjectCall('knowledge.note.create',body,key,options)),
-  update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.update',{note_id:id,changes:body},key)),
+  updateReceipt: updateNoteReceipt,
+  update: async (id:string,body:NoteUpdateBody,key:string=crypto.randomUUID()) => currentNote(await updateNoteReceipt(id,body,key)),
   delete: async (id:string,key:string=crypto.randomUUID()) => {
     const result=await callOperation('knowledge.note.delete',{note_id:id},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Note trash action did not complete');
@@ -468,6 +495,26 @@ export const notesApi = {
   removePlacement: async (id:string,collectionId:string,key:string=crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.placement.remove',{note_id:id,collection_id:collectionId},key)),
   links: (id: string) => get<EntityLink[]>(`/knowledge/notes/${id}/links`),
   backlinks: (id: string) => get<EntityLink[]>(`/knowledge/notes/${id}/backlinks`),
+  readBlockReference: async (pointer: NoteBlockReference, options: { spaceId: string; signal: AbortSignal }, etag?: string) => {
+    const startedIn = sessionEpoch()
+    const query = new URLSearchParams({ block_id: pointer.sourceBlockId })
+    if (pointer.version !== null) query.set('version', String(pointer.version))
+    const response = await accountFetch(`${BASE}/knowledge/notes/${encodeURIComponent(pointer.noteId)}/block-reference?${query}`, {
+      signal: options.signal,
+      cache: 'no-store',
+      headers: { ...accountHeaders(), 'X-Rainver-Space-Id': options.spaceId, ...(etag ? { 'If-None-Match': etag } : {}) },
+    })
+    if (response.status === 304 && etag) return null
+    if (!response.ok) throw await streamRefusal(response, 'Block unavailable', startedIn, options.signal)
+    return { block: await response.json() as NoteBlockReferenceRead, etag: response.headers.get('ETag') ?? undefined }
+  },
+  projectFileBlockBacklinks: (project: string, folder: string, path: string, options: RequestOptions) =>
+    get<NoteBlockBacklink[]>(`/projects/${encodeURIComponent(project)}/folders/${encodeURIComponent(folder)}/file/note-backlinks?${new URLSearchParams({ path })}`, options),
+  objectBlockBacklinks: (kind: 'object' | 'source-item' | 'task' | 'artifact' | 'conversation', id: string, options: RequestOptions) =>
+    get<NoteBlockBacklink[]>(`/knowledge/block-backlinks/${kind}/${encodeURIComponent(id)}`, options),
+  relationGraph: (id: string, options?: RequestOptions) =>
+    get<GraphProjection>(`/knowledge/notes/${encodeURIComponent(id)}/relation-graph`, options),
+  blockBacklinks: (id: string) => get<NoteBlockBacklink[]>(`/knowledge/notes/${id}/block-backlinks`),
   /** Link receipts carry identity only; current links are reread through links/backlinks. */
   createLink: (id: string, body: NoteLinkCreateBody, key: string = crypto.randomUUID()) =>
     noteObjectCall('knowledge.note.link.create', { ...body, note_id: id }, key),
@@ -487,7 +534,8 @@ export const notesApi = {
    * strand a note whenever the link failed. Do not make the connection by
    * hand across a round trip.
    */
-  jot: async (body: NoteJotBody, key: string = crypto.randomUUID()) => currentNote(await noteObjectCall('knowledge.note.jot', body, key)),
+  jot: async (body: NoteJotBody, key: string = crypto.randomUUID(), options?: RequestOptions) =>
+    currentNote(await noteObjectCall('knowledge.note.jot', body, key, options)),
   /** Notes citing a non-note object — the reverse of a jot. */
   linkingTo: (objectId: string) => get<EntityLink[]>(`/knowledge/objects/${objectId}/note-links`),
   /**
@@ -505,6 +553,8 @@ export const notesApi = {
 
 // ── Sources (provenance / evidence layer) ──────────────────────────────────
 export const knowledgeSourcesApi = {
+  get: (id: string, options?: RequestOptions) =>
+    get<KnowledgeSourceSummary & { summary: string | null }>(`/knowledge/sources/${encodeURIComponent(id)}`, options),
   list: (params: { source_type?: string; status?: string; q?: string; limit?: number; offset?: number } = {}) => {
     const q: Record<string, string> = {}
     if (params.source_type !== undefined) q.source_type = params.source_type

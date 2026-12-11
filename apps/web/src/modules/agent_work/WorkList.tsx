@@ -1,12 +1,16 @@
 import type { AgentAttentionPage, AgentAttentionQueryInput, AgentWorkItem } from '@rainver/protocol'
-import { AgentAttentionGroupSchema } from '@rainver/protocol'
+import { AgentAttentionGroupSchema, attentionUnreadBadge } from '@rainver/protocol'
 import { formatDateTime, formatNumber, formatRelativeTime } from '../../i18n/format'
 import { useAppTranslation } from '../../i18n'
 import { useSpace } from '../../contexts/SpaceContext'
 import { cn } from '../../lib/utils'
 import { Badge } from '../../components/ui/badge'
+import { ConversationRowStatus } from '../conversation/ConversationRowStatus'
 import { WorkReasons } from './WorkReasons'
 import { formatWorkDuration } from './formatWorkDuration'
+import { LocalActivityStatus, RowHeading } from './AttentionIndicators'
+import { rowActivity, windowRunKey } from './localActivity'
+import { useLocalActivities, useSettleLocalActivity } from './useLocalActivity'
 
 function elapsedSeconds(item: AgentWorkItem, asOf: string): number | null {
   let start = Infinity
@@ -18,8 +22,8 @@ function elapsedSeconds(item: AgentWorkItem, asOf: string): number | null {
   return start === Infinity ? null : Math.max(0, (end - start) / 1000)
 }
 
-export function WorkList({ page, group: only, selectedKey, onOpen }: {
-  page: AgentAttentionPage; group?: AgentAttentionQueryInput['group']; selectedKey?: string; onOpen: (item: AgentWorkItem) => void
+export function WorkList({ page, group: only, selectedKey, previewReadKey, onOpen }: {
+  page: AgentAttentionPage; group?: AgentAttentionQueryInput['group']; selectedKey?: string; previewReadKey?: string; onOpen: (item: AgentWorkItem, keyboard: boolean) => void
 }) {
   const { t } = useAppTranslation()
   const { spaces } = useSpace()
@@ -31,11 +35,20 @@ export function WorkList({ page, group: only, selectedKey, onOpen }: {
     if (items) items.push(item)
     else itemsByGroup.set(item.group, [item])
   }
+  // This tab's own in-flight commands, on the exact source row: a Session's sends, a Run's decisions and stops.
+  const activities = useLocalActivities()
+  // A send converges once this whole window lists every Run it started, whichever row they are on.
+  const windowRuns = new Set(page.items.flatMap(item => item.runs.map(run => windowRunKey(item.space_id, run.run_id))))
+  const local = new Map(page.items.map(item => [item.work_key, rowActivity(activities, {
+    spaceId: item.space_id, sessionIds: item.identity.kind === 'session' ? [item.identity.source_id] : [], runs: item.runs, reasons: item.reasons,
+    listed: runId => windowRuns.has(windowRunKey(item.space_id, runId)),
+  }, 'for_me')]))
+  useSettleLocalActivity('for_me', [...local.values()].flatMap(activity => activity.converged))
   const filled = groups.filter(group => page.counts[group] > 0 || itemsByGroup.has(group))
   const empty = groups.filter(group => !filled.includes(group))
   return <div>
     {filled.map(group => <section key={group} aria-label={t(`agent_work.groups.${group}`)} className="border-b border-border last:border-b-0">
-      <h2 className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-card px-3 py-2 text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
+      <h2 className="flex md:sticky md:top-0 md:z-10 items-center justify-between gap-2 bg-card px-3 py-2 text-[11px] font-bold uppercase tracking-widest text-muted-foreground">
         {t(`agent_work.groups.${group}`)} <Badge variant={group === 'needs_you' && page.counts[group] > 0 ? 'warning' : 'muted'}>{formatNumber(page.counts[group])}</Badge>
       </h2>
       {itemsByGroup.get(group)?.map(item => {
@@ -61,16 +74,25 @@ export function WorkList({ page, group: only, selectedKey, onOpen }: {
           running.size > 0 && t('agent_work.running_agents', { agents: agentSummary(running) }),
           waiting.size > 0 && t('agent_work.waiting_agents', { agents: agentSummary(waiting) }),
         ].filter((label): label is string => typeof label === 'string')
-        const reasons = item.reasons.filter(reason => reason.kind !== 'resource' || !activity.length)
+        const own = local.get(item.work_key)!
+        const isWorking = item.group === 'working' || running.size > 0 || own.running
+        // A confirmed decision hides only the reason it answered; every other reason stays until the server clears it.
+        const open = item.reasons.filter(reason => !own.resolved(reason))
+        // Reasons on a later page (`runs_next_cursor`) are unread here, so the server's Needs action stands.
+        const needsAction = item.group === 'needs_you' && (open.length > 0 || item.reasons.length === 0 || item.runs_next_cursor !== null)
+        const reasons = open.filter(reason => reason.kind !== 'resource' || !activity.length)
         return <button key={item.work_key} data-work-row={item.work_key} aria-current={selected ? 'true' : undefined}
           className={cn('w-full space-y-1 border-t border-border px-3 py-2.5 text-left transition-colors hover:bg-accent/30',
             'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring', selected && 'bg-accent/40')}
-          onClick={() => onOpen(item)}>
+          onClick={event => onOpen(item, event.detail === 0)}>
           {group === 'needs_you' && <WorkReasons reasons={reasons} />}
-          <div className="flex items-start justify-between gap-2">
-            <span className="break-words text-sm font-medium text-foreground">{item.title}</span>
-            {item.unread && <Badge className="shrink-0">{t('agent_work.unread')}</Badge>}
-          </div>
+          <RowHeading title={item.title} className="text-sm font-medium text-foreground"
+            trailing={<ConversationRowStatus integration={item.workspace_integration_status} running={isWorking} />}>
+            {/* Needing action and having unread results are separate facts; a row can carry both. */}
+            <LocalActivityStatus kind={own.pending} spinner={!isWorking} />
+            {needsAction && <Badge variant="warning" className="shrink-0">{t('agent_work.needs_action')}</Badge>}
+            {attentionUnreadBadge(item) && item.work_key !== previewReadKey && <Badge className="shrink-0">{t('agent_work.unread')}</Badge>}
+          </RowHeading>
           <p className="truncate text-xs text-muted-foreground">{spaces.find(space => space.id === item.space_id)?.name ?? t('agent_work.source_space')}
             {item.project_id && <> · {item.project_name ?? t('agent_work.project_unavailable')}</>}
             {' · '}{t(`agent_work.groups.${item.group}`)}

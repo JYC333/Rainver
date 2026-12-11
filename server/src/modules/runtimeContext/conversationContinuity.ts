@@ -2,6 +2,9 @@ import type { MessageOut, SemanticCheckpoint } from "@rainver/protocol";
 import * as protocol from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { nonSupersededMessageSql, visibleMessagePathSql } from "../sessions/messagePath.js";
+import { historyFilterActive, historyRecordWithheld, messageOutputRef, personalHistoryWithheld, PERSONAL_HISTORY_WITHHELD_TEXT } from "../agents/personalModelSources.js";
+
+// Read at call time, not copied at load: this module and `personalModelSources` import each other.
 
 interface MessageRow {
   id: string;
@@ -13,6 +16,7 @@ interface MessageRow {
   content: string;
   metadata_json: unknown;
   created_at: Date | string;
+  run_id?: string | null;
 }
 
 /** Load the canonical checkpoint + raw message tail at a trigger watermark. */
@@ -75,7 +79,7 @@ export async function loadConversationContinuityThroughMessage(
       // is what keeps the prompt and the transcript telling the same story
       // once a conversation has branched.
       `WITH boundary AS (SELECT path_depth,id FROM messages WHERE id=$1 AND space_id=$2 AND session_id=$3)
-       SELECT * FROM (SELECT m.id,m.session_id,m.space_id,m.user_id,m.sender_agent_id,m.role,m.content,m.metadata_json,m.path_depth,m.created_at
+       SELECT * FROM (SELECT m.id,m.session_id,m.space_id,m.user_id,m.sender_agent_id,m.role,m.content,m.metadata_json,m.path_depth,m.created_at,m.run_id
          FROM messages m CROSS JOIN boundary b WHERE m.space_id=$2 AND m.session_id=$3
           AND ${visibleMessagePathSql({ alias: "m", spaceParam: "$2", sessionParam: "$3" })}
           AND ${nonSupersededMessageSql("m")}
@@ -98,12 +102,45 @@ export async function loadConversationContinuityThroughMessage(
        ORDER BY bounded.path_depth ASC,bounded.id ASC`,
       [input.currentMessageId, input.spaceId, input.sessionId, limit, input.workContextScopeId, coveredCursor],
     );
+  // The personal Assistant's replies written from account or search content
+  // are not replayed to a fresh session (`personalHistoryWithheld`): a
+  // transcript is assembled outside any release transaction, so even a reply
+  // drawing only on the Personal Space is left out here (the history tools
+  // can still give it back under its gate). A checkpoint summarizing such
+  // replies is not used either.
+  const found = roomId ? null : await personalHistoryWithheld(db, input);
+  const withheld = found && { ...found, runs: new Set([...found.runs, ...found.personalRuns]) };
+  const replayable = (row: MessageRow) => !withheld || row.role === "user"
+    || !historyRecordWithheld(withheld, { runId: row.run_id ?? null, outputRef: messageOutputRef(row.metadata_json) });
+  const rows = messagesResult.rows.map(row => replayable(row) ? row : {
+    ...row, content: PERSONAL_HISTORY_WITHHELD_TEXT, metadata_json: { personal_history_withheld: true },
+  });
+  const anyWithheld = !!withheld && (rows.some(row => !replayable(row)) || historyFilterActive(withheld));
   return {
-    messages: messagesResult.rows.map(messageOut),
-    checkpoint: checkpointResult.rows[0]?.checkpoint_json
+    messages: rows.map(messageOut),
+    checkpoint: !anyWithheld && checkpointResult.rows[0]?.checkpoint_json
       ? protocol.SemanticCheckpointSchema.parse(checkpointResult.rows[0].checkpoint_json) as SemanticCheckpoint
       : null,
     room_conversation: Boolean(roomId),
+  };
+}
+
+/**
+ * A recent window of the personal Assistant's Session loaded for a turn with
+ * no message of its own: it carries no Run per reply to judge, so while any
+ * reply drew on account or search content (`personalHistoryWithheld`), every
+ * reply in it is left out and no checkpoint is used.
+ */
+export async function withholdPersonalRecent<T extends { messages: MessageOut[]; checkpoint: SemanticCheckpoint | null }>(
+  db: Queryable, input: { spaceId: string; sessionId: string }, loaded: T,
+): Promise<T> {
+  const found = await personalHistoryWithheld(db, input);
+  if (!found || !historyFilterActive(found)) return loaded;
+  return {
+    ...loaded,
+    messages: loaded.messages.map(message => message.role === "user" ? message
+      : { ...message, content: PERSONAL_HISTORY_WITHHELD_TEXT, metadata_json: { personal_history_withheld: true } }),
+    checkpoint: null,
   };
 }
 

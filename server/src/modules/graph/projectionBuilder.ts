@@ -92,10 +92,8 @@ export class GraphProjectionBuilder {
     identity: SpaceUserIdentity,
     options: BuildProjectionOptions,
   ): Promise<GraphProjection> {
-    const [totalNodeCount, kindCounts] = await Promise.all([
-      this.repository.countVisibleObjects(identity, { nodeKinds: options.nodeKinds, projectId: options.projectId }),
-      this.repository.listKindCounts(identity, { nodeKinds: options.nodeKinds, projectId: options.projectId }),
-    ]);
+    const kindCounts = await this.repository.listKindCounts(identity, { nodeKinds: options.nodeKinds, projectId: options.projectId });
+    const totalNodeCount = kindCounts.reduce((total, row) => total + row.total, 0);
     const allClusterNodes = options.includeClusters
       ? kindCounts.map(clusterNodeFromCount)
       : [];

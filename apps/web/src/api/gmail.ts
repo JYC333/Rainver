@@ -1,10 +1,11 @@
 import {
-  GmailConnectionDisconnectOutputSchema, GmailConnectionForgetOutputSchema, GmailConnectionListSchema, GmailConnectionSetAgentReadOutputSchema, GmailMonitorDeleteOutputSchema,
+  GmailConnectionDisconnectOutputSchema, GmailConnectionForgetOutputSchema, GmailConnectionListSchema, GmailConnectionSetAgentReadOutputSchema, GmailConnectorStateSchema, GmailMonitorDeleteOutputSchema,
   GmailMonitorListSchema, GmailMonitorProposalPayloadSchema, GmailMonitorSetStatusOutputSchema, GmailOAuthStartOutputSchema,
   GmailShareOutputSchema, GmailSharePreviewOutputSchema, GmailDigestListSchema, GmailDigestSetStatusOutputSchema, GmailDigestEndOutputSchema,
   GmailSelectionRemoveOutputSchema, GmailThreadReadOutputSchema, GmailThreadSelectionListSchema, GmailApplicationExecutionOptionsOutputSchema,
+  GmailProjectApplicationUpdatesListOutputSchema, GmailProjectApplicationUpdatesSetStatusOutputSchema,
   PLUGIN_DATA_ACCESS_OPERATION_SCHEMAS, GMAIL_OPERATION_SCHEMAS,
-  type OperationInput, type GmailApplicationExecutionOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorCriteria, type GmailMonitorList, type GmailThreadReadOutput, type GmailThreadSelection,
+  type OperationInput, type GmailApplicationExecutionOptions, type GmailApplicationExecutionSelection, type GmailConnectionList, type GmailMonitorCriteria, type GmailMonitorList, type GmailProjectAccessChange, type GmailThreadReadOutput, type GmailThreadSelection,
 } from '@rainver/protocol'
 import { apiTransport, queryOperation } from './operations'
 import { ApiRequestError } from './transport'
@@ -25,6 +26,23 @@ const request = <T,>(...args: Parameters<typeof apiTransport.request>) => apiTra
 const operationAt = <T,>(...args: Parameters<typeof apiTransport.operationAt>) => apiTransport.operationAt<T>(...args)
 const at = (o: GmailCallOptions) => ({ spaceId: o.spaceId, signal: o.signal })
 const seg = encodeURIComponent
+const connector = '/me/connectors/gmail'
+const account = (signal: AbortSignal) => ({ includeSpaceContext: false, signal })
+
+export const gmailConnectorApi = {
+  state: async (signal: AbortSignal) => GmailConnectorStateSchema.parse(await request('GET', connector, undefined, account(signal))),
+  start: async (connectionId: string | null, signal: AbortSignal) => GmailOAuthStartOutputSchema.parse(await request(
+    'POST', connector + '/oauth/start', connectionId ? { reconnect_connection_id: connectionId } : {}, account(signal),
+  )),
+  changeProjects: (connectionId: string, input: GmailProjectAccessChange, signal: AbortSignal) =>
+    request<void>('PUT', `${connector}/${seg(connectionId)}/projects`, input, account(signal)),
+  disconnect: async (connectionId: string, connectedAt: string, signal: AbortSignal) => GmailConnectionDisconnectOutputSchema.parse(await request(
+    'POST', `${connector}/${seg(connectionId)}/disconnect`, { connected_at: connectedAt }, account(signal),
+  )),
+  forget: (connectionId: string, connectedAt: string, signal: AbortSignal) => request<void>(
+    'DELETE', `${connector}/${seg(connectionId)}`, { connected_at: connectedAt }, account(signal),
+  ),
+}
 
 /** A pending monitor draft an Agent wrote for this person; only they can accept or decline it. */
 export interface GmailMonitorDraft { id: string; created_at: string; connection_id: string; purpose: string; criteria: GmailMonitorCriteria }
@@ -82,6 +100,19 @@ export const gmailApi = {
     const query = o.reviewProjectId ? `?application_review_project_id=${seg(o.reviewProjectId)}` : ''
     return GmailDigestListSchema.parse(await request('GET', `/sources/gmail/digests${query}`, undefined, at(o))).digests
   },
+  /**
+   * ADR 0034 §8: this Project's shared application automations with live Gmail permission, as any Project reader sees
+   * them (content-free), with whether the caller can pause or resume each.
+   */
+  projectApplicationUpdates: async (projectId: string, o: GmailCallOptions) => {
+    const outcome = await queryOperation('source.gmail.application_updates.project_list', { project_id: projectId }, at(o))
+    if (!('status' in outcome) || outcome.status !== 'succeeded') throw new Error('Could not load the Project\'s Gmail application updates')
+    return GmailProjectApplicationUpdatesListOutputSchema.parse(outcome.data).automations
+  },
+  /** A Project editor pauses a shared automation or resumes one paused by hand, under its existing Gmail permission. */
+  setProjectApplicationUpdateStatus: async (projectId: string, digestId: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
+    GmailProjectApplicationUpdatesSetStatusOutputSchema.parse(await operationAt('POST', '/actions/source.gmail.application_updates.project_set_status',
+      { project_id: projectId, digest_id: digestId, status }, key, at(o))),
   setDigestStatus: async (id: string, status: 'active' | 'paused', key: string, o: GmailCallOptions) =>
     GmailDigestSetStatusOutputSchema.parse(await operationAt('POST', `/sources/gmail/digests/${seg(id)}/status`, { status }, key, at(o))),
   setDigestTime: async (id: string, localTime: string, key: string, o: GmailCallOptions) =>

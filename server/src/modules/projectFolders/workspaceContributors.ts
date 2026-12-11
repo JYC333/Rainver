@@ -41,7 +41,11 @@ export function workspaceContributorCtes(changeId:string,spaceId:string):string{
 export function workspaceContributorsReadableSql(changeAlias:string,userExpr:string):string{
  assertSqlIdentifier(changeAlias,'alias');
  return `(NOT EXISTS(${workspaceContributorCtes(`${changeAlias}.id`,`${changeAlias}.space_id`)}
-  SELECT 1 FROM contributor_ids ci LEFT JOIN runs contributor ON contributor.id=ci.id AND contributor.space_id=ci.space_id
+  SELECT 1 FROM contributor_ids ci
+  -- Keep the primary-key lookup inside each lineage, including a missing Run.
+  LEFT JOIN LATERAL (
+    SELECT r.* FROM runs r WHERE r.id=ci.id AND r.space_id=ci.space_id OFFSET 0
+  ) contributor ON true
   WHERE contributor.id IS NULL OR NOT ${runBodyReadableSql('contributor',userExpr)}))`;
 }
 

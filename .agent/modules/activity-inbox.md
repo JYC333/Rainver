@@ -31,23 +31,16 @@ If `ActivityRecord.source_trust` is already set to a valid enum value, that valu
 
 ## Key Model
 
-```
-ActivityRecord:
-  id, space_id, user_id, project_folder_id, agent_id
-  source_kind, source_trust, activity_type, title, content
-  source_run_id, source_task_id, source_session_id, source_url
-  subject_user_id
-  aggregate_key       # nullable idempotency key for pointer/aggregate rows
-  status (raw|processed|proposals_generated|failed|archived)
-  payload_json, occurred_at, created_at, updated_at
-```
+See the [ActivityRecord model](activity.md#key-model). Pointer records with an
+`aggregate_key` are excluded from consolidation. The Inbox and record details
+use the same destination for known pointers.
 
 ## API Routes
 
 ```
 POST   /api/v1/activity                    — ingest
 POST   /api/v1/activity/upload             — keyed multipart upload intent (202; single-attempt Job)
-GET    /api/v1/activity                    — list (filter: source_type, status, project_folder)
+GET    /api/v1/activity                    — list (filters: source_type, status, project_folder_id, project_id; pagination: limit, offset)
 GET    /api/v1/activity/{id}
 PATCH  /api/v1/activity/{id}/review        — mark as reviewed (status-only; no proposals)
 PATCH  /api/v1/activity/{id}/archive
@@ -55,6 +48,9 @@ POST   /api/v1/activity/{id}/consolidate   — run consolidation for this activi
 ```
 
 Batch / explicit ids: `POST /api/v1/memory/consolidation/run` with optional `activity_ids` and `batch_limit`.
+
+The list also accepts `for_user_id` for the authenticated user. A different
+user ID returns 403.
 
 ## Flow
 
@@ -83,7 +79,10 @@ These rows are notification pointers only. `payload_json` carries
 `post_processing_run_ids`, `artifact_ids`, `decision_counts`, and `run_count`;
 `content` states the decision counts and that the briefing is read in
 Library — never digest or run-summary text. A private connection's briefing is
-`private` to its owner. Any other briefing is `selected_users`, granted to the
+`private` to its owner. Older pointers that only name a connection open
+`/library/digests?briefing_date=<local_date>`, which lists readable source run
+briefings for that day under each rule's time zone.
+Any other briefing is `selected_users`, granted to the
 channel's current digest subscribers whom the connection still admits; each
 re-surface re-grants it and revokes it from anyone who has since left, so a
 person who unsubscribed keeps what was delivered but is not told about new
@@ -127,8 +126,8 @@ contains navigation/provenance only, never article or theme text; it opens the
 personal or Project Following page, which re-authorizes access. Review/archive
 clears the notification independently of article/change read state and Run history.
 
-Source recommendation rows are also pointers only: they open
-`/sources?view=pending&connection_id=...`. Reviewing or archiving the pointer
+Source recommendation rows open the pending recommendations on the Sources
+page (`/sources`). Reviewing or archiving the pointer
 does not change `source_channel_user_subscriptions`; Follow, Dismiss, Mute,
 and Unsubscribe are handled by Sources.
 
@@ -234,3 +233,30 @@ identifiers resolve under current access. The server resolves these destinations
 from `source_task_id`, `application_id`, or `batch_id`. Alerts without a currently readable
 destination still open their own Inbox detail. The view uses the server’s
 resolved path.
+
+The Activity list accepts the `operational_alert` filter for system-generated
+rows. The PhD Opportunities area takes one server snapshot of unread batch reminders
+per results visit. Archive requires the batch's announced titles to match
+unambiguously to its observations and have appeared in the foreground viewport.
+At archive time, all matched rows must still be rendered and at least one must
+still be in the viewport. Direct visits match against the
+initial batch and opportunity lists. Filters can reveal those results during
+the visit, while background refreshes cannot add candidates to its snapshot.
+An explicit batch visit only matches that batch. Overview, history, search
+directions, empty results, and position details leave reminders unread.
+
+Project access and visibility are rechecked before archiving each eligible
+reminder. A temporary failure can retry while viewing the results, using the
+same command key. The snapshot boundary is the server's Activity read, so an
+alert saved while that initial request is in flight can be included. Browser
+clock skew does not shift the boundary.
+
+New PhD matches remain private Inbox notifications and also appear in the
+recipient’s Project Updates. The Project event stores only a reference to the
+Inbox item. The Updates reader resolves batch links via current access rules.
+Archived notifications can remain in Updates as history. New-match notices
+are excluded from Needs attention, including notices sent before this change.
+Search pauses and deadline changes still follow the operational alert path.
+
+Activity detail scopes initial reads and post-consolidation refreshes to the current
+record, Space and signed-in session. Changing records also clears generated proposal links.

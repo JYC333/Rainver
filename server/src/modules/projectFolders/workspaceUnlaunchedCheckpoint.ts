@@ -1,4 +1,4 @@
-import {unlaunchedCheckpointSql} from './workspaceCheckpointState.js';
+import {noMaterializedLaunchSql,unlaunchedCheckpointSql} from './workspaceCheckpointState.js';
 import {workspaceCheckpointRunSettledSql} from './workspacePolicy.js';
 import {randomUUID} from 'node:crypto';
 import {withQueryableTransaction,type Queryable} from '../routeUtils/common.js';
@@ -19,7 +19,8 @@ export async function recoverUnlaunchedWorkspaceCheckpoint(db:Queryable,runId:st
  type Snapshot=ExecutionWorkspaceRow&{materialization_epoch:number;head_sequence:number};
  const w=(await db.query<Snapshot>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2',[workspaceId,spaceId])).rows[0];
  if(!w||w.state==='blocked')return false;
- const binding=(await db.query<{change_set_id:string;user_id:string;change_revision:number;change_generation:number;request_id:string;source_commit:string|null;base_commit:string|null}>(`SELECT b.change_set_id,c.source_commit,c.base_commit,c.generation AS change_generation,c.revision AS change_revision,COALESCE(b.checkpoint_recovery_json->>'request_id','') AS request_id,COALESCE(r.instructed_by_user_id,r.owner_user_id) AS user_id
+ const binding=(await db.query<{change_set_id:string;user_id:string;change_revision:number;change_generation:number;request_id:string;source_commit:string|null;base_commit:string|null;no_materialized_launch:boolean}>(`SELECT b.change_set_id,c.source_commit,c.base_commit,c.generation AS change_generation,c.revision AS change_revision,COALESCE(b.checkpoint_recovery_json->>'request_id','') AS request_id,COALESCE(r.instructed_by_user_id,r.owner_user_id) AS user_id,
+   ${noMaterializedLaunchSql('r')} AS no_materialized_launch
    FROM execution_workspace_runs b JOIN runs r ON r.id=b.run_id AND r.space_id=b.space_id
    JOIN workspace_change_sets c ON c.id=b.change_set_id AND c.space_id=b.space_id
    WHERE b.run_id=$1 AND b.workspace_id=$2 AND b.space_id=$3 AND (c.source_commit IS NOT DISTINCT FROM $4::varchar OR c.source_commit IS NULL) AND ${unlaunchedCheckpointSql('b','r')}`,[runId,workspaceId,spaceId,w.head_commit])).rows[0];
@@ -36,7 +37,7 @@ export async function recoverUnlaunchedWorkspaceCheckpoint(db:Queryable,runId:st
    workspace,
    action:'inspect',run_id:runId,operation_id:randomUUID(),...(expected?{expected_commit:expected}:{}),retain_branch:true});
   if(!inspected.ok||inspected.launch_info)return false;
-  const absent=!exit.dispatched&&!expected&&inspected.inventory?.branch===false&&inspected.inventory.worktree===false
+ const absent=binding.no_materialized_launch&&!expected&&inspected.inventory?.branch===false&&inspected.inventory.worktree===false
    &&inspected.inventory.registration===false&&inspected.inventory.run_record===false
    &&inspected.inventory.merge_record===false&&inspected.inventory.quarantined_whole===0&&inspected.inventory.retained_quarantine===0&&inspected.inventory.active===false;
   if(expected?inspected.unchanged_commit!==expected:!absent)return false;
@@ -53,12 +54,13 @@ export async function recoverUnlaunchedWorkspaceCheckpoint(db:Queryable,runId:st
   if(!change||change.revision!==binding.change_revision||change.source_commit!==binding.source_commit
    ||change.generation!==binding.change_generation||change.generation!==current.generation||change.base_commit!==binding.base_commit)return false;
   const saved=await tx.query(`UPDATE execution_workspace_runs b SET checkpoint_state='saved',checkpoint_commit=$4,checkpoint_recovery_json=$9::jsonb
-   WHERE b.run_id=$1 AND b.workspace_id=$2 AND b.space_id=$3 AND b.change_set_id=$11 AND EXISTS(SELECT 1 FROM runs r WHERE r.id=b.run_id AND r.space_id=b.space_id AND ${unlaunchedCheckpointSql('b','r')})
+   WHERE b.run_id=$1 AND b.workspace_id=$2 AND b.space_id=$3 AND b.change_set_id=$11 AND EXISTS(SELECT 1 FROM runs r WHERE r.id=b.run_id AND r.space_id=b.space_id AND ${unlaunchedCheckpointSql('b','r')}
+     AND (NOT $14::boolean OR ${noMaterializedLaunchSql('r')}))
     AND COALESCE(b.checkpoint_recovery_json->>'request_id','')=$7
     AND EXISTS(SELECT 1 FROM workspace_change_sets c WHERE c.id=b.change_set_id AND c.revision=$8 AND c.source_commit IS NOT DISTINCT FROM $10::varchar AND c.generation=$12 AND c.base_commit IS NOT DISTINCT FROM $13::varchar)
     AND (SELECT a.id FROM run_attempts a WHERE a.run_id=b.run_id AND a.space_id=b.space_id ORDER BY a.attempt_number DESC LIMIT 1) IS NOT DISTINCT FROM $5::varchar
     AND (SELECT a.launch_id FROM run_attempts a WHERE a.run_id=b.run_id AND a.space_id=b.space_id ORDER BY a.attempt_number DESC LIMIT 1) IS NOT DISTINCT FROM $6::varchar`,
-   [runId,workspaceId,spaceId,expected,previous?.id??null,previous?.launch_id??null,binding.request_id,binding.change_revision,JSON.stringify({state:'settled',outcome:absent?'not_started':'unchanged'}),binding.source_commit,binding.change_set_id,binding.change_generation,binding.base_commit]);
+   [runId,workspaceId,spaceId,expected,previous?.id??null,previous?.launch_id??null,binding.request_id,binding.change_revision,JSON.stringify({state:'settled',outcome:absent?'not_started':'unchanged'}),binding.source_commit,binding.change_set_id,binding.change_generation,binding.base_commit,absent]);
   if(!saved.rowCount)return false;
   if(!binding.source_commit&&expected)await tx.query('UPDATE workspace_change_sets SET source_commit=$2 WHERE id=$1',[binding.change_set_id,expected]);
   await tx.query(`UPDATE workspace_change_sets SET verification_json=verification_json||jsonb_build_object('unlaunched_checkpoint_recovery',

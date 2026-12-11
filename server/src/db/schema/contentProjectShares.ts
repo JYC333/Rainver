@@ -4,6 +4,7 @@ import {
 	unique,
 	foreignKey,
 	varchar,
+	integer,
 	timestamp,
 	type PgTableExtraConfigValue,
 } from "drizzle-orm/pg-core";
@@ -46,6 +47,13 @@ export const spaceObjectProjectShares = pgTable("space_object_project_shares", {
 	 * of who opened the object to which Project survives the revoke. */
 	revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "string" }),
 	revokedByUserId: varchar("revoked_by_user_id", { length: 36 }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `space_object_project_shares_access_revision` trigger (migration 0044) on any change of its object, Project or revocation (a re-share reuses the row), by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	// The read gate's lookup: "is this object shared into any Project this user
 	// can read". Leads with the object because that is what the predicate binds.

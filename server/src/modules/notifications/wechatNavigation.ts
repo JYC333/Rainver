@@ -1,4 +1,7 @@
-import { contentReadSql, projectReadAccessSql } from "../access/contentAccessSql.js";
+import { listReadableSpaces } from "../access/readableSpaces.js";
+import { listReadableProjects } from "../projects/readableProjects.js";
+import { briefReadableByAll } from "../projects/briefReadability.js";
+import { contentReadSql } from "../access/contentAccessSql.js";
 import { externalConversation, listExternalConversations } from "../rooms/index.js";
 import type { Queryable } from "../routeUtils/common.js";
 
@@ -20,7 +23,7 @@ export type WechatIntent = { kind: "conversations" }
   | { kind: "switch"; query: string; project: boolean; inferred?: boolean }
   | { kind: "task_progress"; query: string; unfinished?: boolean };
 
-export function isWechatGenericNavigation(text: string) {
+function isWechatGenericNavigation(text: string) {
   return /^(?:请\s*)?(?:帮我|我想|带我)?\s*(?:切换到|切到|进入|打开)\s*(?:下一步|上一步|下一阶段|下一页)[？?。！!]*$/u.test(text.trim());
 }
 
@@ -125,32 +128,8 @@ export function wechatChoiceNumber(text: string) {
   return /^[1-9][0-9]*$/u.test(value) ? Number(value) : 0;
 }
 
-async function listWechatProjects(db: Queryable, userId: string, ids: string[] | null = null, limit: number | null = null, spaceId: string | null = null) {
-  return (await db.query<{ id: string; space_id: string; name: string; space_name: string }>(
-    `SELECT p.id,p.space_id,p.name,s.name AS space_name FROM projects p JOIN spaces s ON s.id=p.space_id
-      JOIN space_memberships member ON member.space_id=s.id AND member.user_id=$1 AND member.status='active'
-      JOIN users person ON person.id=member.user_id AND person.status='active'
-      WHERE p.status='active' AND p.deleted_at IS NULL
-        AND ($2::varchar[] IS NULL OR p.id=ANY($2))
-        AND ($4::varchar IS NULL OR s.id=$4)
-        AND ${projectReadAccessSql("p.space_id", "p.id", "$1")}
-      ORDER BY p.updated_at DESC,s.name,p.name,p.id LIMIT $3`, [userId, ids, limit, spaceId],
-  )).rows;
-}
-
-async function listWechatSpaces(db: Queryable, userId: string, ids: string[] | null = null, limit: number | null = null) {
-  return (await db.query<{ id: string; name: string }>(
-    `SELECT s.id,s.name FROM spaces s
-       JOIN space_memberships m ON m.space_id=s.id AND m.user_id=$1 AND m.status='active'
-       JOIN users person ON person.id=m.user_id AND person.status='active'
-       WHERE ($2::varchar[] IS NULL OR s.id=ANY($2))
-       ORDER BY s.name,s.id LIMIT $3`,
-    [userId, ids, limit],
-  )).rows;
-}
-
 export async function canDeliverWechatSpaces(db: Queryable, userId: string, ids: string[]) {
-  return ids.length === 0 || (await listWechatSpaces(db, userId, ids)).length === ids.length;
+  return ids.length === 0 || (await listReadableSpaces(db, userId, ids)).length === ids.length;
 }
 
 export interface WechatTaskProgress {
@@ -172,7 +151,7 @@ async function readWechatTaskProgress(db: Queryable, userId: string, projects: P
     `SELECT t.project_id,t.status,count(*)::int AS total FROM tasks t
        JOIN unnest($1::varchar[],$2::varchar[]) AS project(id,space_id)
          ON project.id=t.project_id AND project.space_id=t.space_id
-       WHERE t.deleted_at IS NULL AND ${contentReadSql("task", "t", "$3")}
+       WHERE t.deleted_at IS NULL AND ${contentReadSql("task", "t", "$3", { includeOversight: false })}
        GROUP BY t.project_id,t.status ORDER BY t.status`,
     [projects.map(project => project.id), projects.map(project => project.space_id), userId],
   )).rows;
@@ -187,11 +166,11 @@ export type Navigation = { taskTargets?: Array<{ sessionId: string; projectId: s
 const projectLabel = (project: { space_name: string; name: string }) =>
   `${compactName(project.space_name)} · ${compactName(project.name)}`;
 
-type Project = Awaited<ReturnType<typeof listWechatProjects>>[number];
+type Project = Awaited<ReturnType<typeof listReadableProjects>>[number];
 const PROJECT_LIMIT = 30;
 
 export async function canDeliverWechatProjects(db: Queryable, userId: string, projectIds: string[], snapshots: WechatTaskProgress[]) {
-  const projects = projectIds.length ? await listWechatProjects(db, userId, projectIds) : [];
+  const projects = projectIds.length ? await listReadableProjects(db, userId, projectIds) : [];
   if (projects.length !== projectIds.length) return false;
   if (!snapshots.length) return true;
   if (snapshots.length !== projects.length) return false;
@@ -210,17 +189,20 @@ async function renderTaskProgress(db: Queryable, userId: string, matches: Projec
     for (const snapshot of progress) {
       const project = shown.find(project => project.id === snapshot.projectId)!;
       const [brief, recent] = await Promise.all([
-        db.query<{ goal: string | null }>(
-          `SELECT b.goal FROM projects p JOIN project_brief_versions b
+        db.query<{ id: string; goal: string | null }>(
+          `SELECT b.id, b.goal FROM projects p JOIN project_brief_versions b
              ON b.id=p.active_brief_version_id AND b.project_id=p.id AND b.space_id=p.space_id
            WHERE p.id=$1 AND p.space_id=$2 AND b.status='published'`, [project.id, project.space_id]),
         db.query<{ title: string }>(
           `SELECT t.title FROM tasks t WHERE t.project_id=$1 AND t.space_id=$2
              AND t.deleted_at IS NULL AND t.status='done' AND t.completed_at IS NOT NULL
-             AND ${contentReadSql("task", "t", "$3")}
+             AND ${contentReadSql("task", "t", "$3", { includeOversight: false })}
            ORDER BY t.completed_at DESC,t.id LIMIT 2`, [project.id, project.space_id, userId]),
       ]);
-      snapshot.overview = { goal: brief.rows[0]?.goal?.trim() ? compactName(brief.rows[0].goal.trim()) : null, recent: recent.rows.map(row => row.title),
+      // The goal restates the Brief's citations: shown only while this person reads its Source lineage.
+      const briefRow = brief.rows[0];
+      const goal = briefRow?.goal?.trim() && await briefReadableByAll(db, project.space_id, briefRow.id, [userId]) ? briefRow.goal.trim() : null;
+      snapshot.overview = { goal: goal ? compactName(goal) : null, recent: recent.rows.map(row => row.title),
         path: `/spaces/${encodeURIComponent(project.space_id)}/projects/${encodeURIComponent(project.id)}` };
     }
   }
@@ -246,17 +228,17 @@ async function renderTaskProgress(db: Queryable, userId: string, matches: Projec
 }
 
 export async function refreshWechatTaskProgress(db: Queryable, userId: string, snapshots: WechatTaskProgress[]) {
-  const projects = await listWechatProjects(db, userId, snapshots.map(snapshot => snapshot.projectId));
+  const projects = await listReadableProjects(db, userId, snapshots.map(snapshot => snapshot.projectId));
   if (projects.length !== snapshots.length) return null;
   return renderTaskProgress(db, userId, projects, Boolean(snapshots[0]?.unfinished), Boolean(snapshots[0]?.overview), snapshots[0]?.focused);
 }
 
-async function addUnfinishedTasks(db: Queryable, userId: string, projects: WechatTaskProgress[]) {
+async function addUnfinishedTasks(db: Queryable, userId: string, projects: Array<Pick<WechatTaskProgress, "projectId" | "unfinished">>) {
   for (const project of projects) {
     const rows = (await db.query<{ title: string }>(
       `SELECT t.title FROM tasks t JOIN projects p ON p.id=t.project_id AND p.space_id=t.space_id
          WHERE p.id=$1 AND t.deleted_at IS NULL AND t.status NOT IN ('done','cancelled')
-           AND ${contentReadSql("task", "t", "$2")}
+           AND ${contentReadSql("task", "t", "$2", { includeOversight: false })}
          ORDER BY t.created_at,t.id LIMIT 11`, [project.projectId, userId],
     )).rows;
     project.unfinished = rows.map(row => row.title);
@@ -269,8 +251,28 @@ function matchProjects(projects: Project[], query: string) {
   return key ? (exact.length ? exact : projects.filter(project => normalized(project.name).includes(key))) : projects;
 }
 
-async function taskProgress(db: Queryable, userId: string, query: string, unfinished = false): Promise<Navigation> {
-  const matches = matchProjects(await listWechatProjects(db, userId, null, query ? null : PROJECT_LIMIT + 1), query);
+async function personalTaskMatches(db: Queryable, userId: string, query: string, spaceId: string | null = null) {
+  return matchProjects(await listReadableProjects(db, userId, null, query ? null : PROJECT_LIMIT + 1, spaceId), query);
+}
+
+/**
+ * The person's readable Projects matching `query`, each with its first unfinished Tasks. `spaceId` confines them to
+ * one Space before they are matched, ordered and cut, so no other Space's Project takes a place among them (the Web
+ * personal Assistant model's own read of the Personal Space). Each row names its Space by id, from the Project read
+ * itself — its source is never inferred from the Space's name.
+ */
+export async function readPersonalTasks(db: Queryable, userId: string, query: string, spaceId: string | null = null) {
+  const matches = (await personalTaskMatches(db, userId, query, spaceId)).slice(0, PROJECT_LIMIT);
+  const progress = matches.map(project => ({ projectId: project.id, unfinished: [] as string[] }));
+  await addUnfinishedTasks(db, userId, progress);
+  return matches.map((project, index) => ({
+    title: project.name, space: project.space_name, space_id: project.space_id,
+    text: (progress[index]?.unfinished ?? []).slice(0, 10).join("\n"),
+  }));
+}
+
+async function personalTaskProgress(db: Queryable, userId: string, query: string, unfinished = false): Promise<Navigation> {
+  const matches = await personalTaskMatches(db, userId, query);
   if (query && matches.length > 1) {
     const shown = matches.slice(0, 10);
     const ids = shown.map(project => project.id);
@@ -284,7 +286,7 @@ const MENU_LIMIT = 10;
 const CHOOSE_NEXT = "请在两分钟内用下一条消息回复编号。";
 
 async function renderProjectList(db: Queryable, userId: string, query = "", space?: { id: string; name: string }): Promise<Navigation> {
-  const projects = matchMenu(await listWechatProjects(db, userId, null, query ? null : MENU_LIMIT + 1, space?.id),
+  const projects = matchMenu(await listReadableProjects(db, userId, null, query ? null : MENU_LIMIT + 1, space?.id),
     query, project => [project.name, `${project.space_name} · ${project.name}`, project.space_name]);
   const shown = projects.slice(0, MENU_LIMIT);
   const ids = shown.map(project => project.id);
@@ -297,7 +299,7 @@ async function renderProjectList(db: Queryable, userId: string, query = "", spac
   };
 }
 
-export async function resolveWechatNavigation(db: Queryable, userId: string, text: string, choices: WechatRoomChoices | null, personal = false, explicitIntent?: WechatIntent, modelDerived = false, focusProject?: string): Promise<Navigation | null> {
+export async function resolveWechatNavigation(db: Queryable, userId: string, text: string, choices: WechatRoomChoices | null, personal = false, explicitIntent?: WechatIntent, focusProject?: string): Promise<Navigation | null> {
   const value = text.trim();
   const intent = explicitIntent ?? (value.length <= 240 ? navigationIntent(value) ?? (personal ? personalIntent(value) : null) : null);
   // A menu grants selection only after delivery and within its expiry window.
@@ -312,7 +314,7 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
   const scoped = personal && focusProject && !chosen && !chosenProject && !chosenSpace
     ? focusedProjectAction(value, intent) : null;
   if (scoped && focusProject) {
-    const projects = await listWechatProjects(db, userId, [focusProject]);
+    const projects = await listReadableProjects(db, userId, [focusProject]);
     if (!projects.length) return { reply: "当前项目已不可查看，请用 /projects 重新选择。", choices: null, focusProject: null };
     if (scoped === "where") return { reply: `当前在微信个人对话中。\n当前查看：${projectLabel(projects[0]!)}。`, choices: null, projects: [focusProject] };
     if (scoped === "rooms") return renderConversationChoices(await listExternalConversations(db, userId, [focusProject], true));
@@ -321,11 +323,11 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
   if (!intent && !chosen && !chosenProject && !chosenSpace) return personal && offered
     ? { reply: "这个编号不在菜单中，请发 /projects 或 /open 重新选择。", choices: null } : null;
   if (chosenSpace) {
-    const [space] = await listWechatSpaces(db, userId, [chosenSpace]);
+    const [space] = await listReadableSpaces(db, userId, [chosenSpace]);
     return space ? renderProjectList(db, userId, "", space) : { reply: "这个空间已不可在微信查看，请回 Rainver 查看。", choices: null };
   }
   if (intent?.kind === "spaces") {
-    const spaces = matchMenu(await listWechatSpaces(db, userId, null, intent.query ? null : MENU_LIMIT + 1),
+    const spaces = matchMenu(await listReadableSpaces(db, userId, null, intent.query ? null : MENU_LIMIT + 1),
       intent.query ?? "", space => [space.name]);
     const shown = spaces.slice(0, MENU_LIMIT);
     const ids = shown.map(space => space.id);
@@ -336,7 +338,7 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
   }
   if (intent?.kind === "space_projects") {
     const key = normalized(intent.query);
-    const spaces = key ? await listWechatSpaces(db, userId) : [];
+    const spaces = key ? await listReadableSpaces(db, userId) : [];
     const exact = spaces.filter(space => normalized(space.name) === key);
     const matches = exact.length ? exact : spaces.filter(space => normalized(space.name).includes(key));
     if (!matches.length) return { reply: "没有找到可在微信查看的空间，请回 Rainver 查看。", choices: null };
@@ -349,12 +351,12 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
       choices: { spaces: ids }, spaces: ids };
   }
   if (chosenProject) {
-    const projects = await listWechatProjects(db, userId, [chosenProject]);
+    const projects = await listReadableProjects(db, userId, [chosenProject]);
     return { ...await renderTaskProgress(db, userId, projects, offered?.unfinished, false, true), focusProject: projects[0]?.id ?? null };
   }
   if (intent?.kind === "task_create" || intent?.kind === "project_request") {
     if (!normalized(intent.query)) return { reply: "请说明要把请求交给哪个项目。", choices: null };
-    const projects = matchProjects(await listWechatProjects(db, userId), intent.query);
+    const projects = matchProjects(await listReadableProjects(db, userId), intent.query);
     const matches = projects.length ? (await listExternalConversations(db, userId, projects.map(project => project.id))) : [];
     const shown = matches.slice(0, 10);
     if (!shown.length) return { reply: "没有找到目标项目中可用且已授权的对话，请在 Rainver 检查项目和对话。", choices: null };
@@ -364,7 +366,7 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
       choices: null, sessions: shown.map(option => option.session_id), projects: [...new Set(shown.map(option => option.project_id))],
       taskTargets: shown.map(option => ({ sessionId: option.session_id, projectId: option.project_id })) };
   }
-  if (intent?.kind === "task_progress") return taskProgress(db, userId, intent.query, intent.unfinished);
+  if (intent?.kind === "task_progress") return personalTaskProgress(db, userId, intent.query, intent.unfinished);
   if (intent?.kind === "projects") return renderProjectList(db, userId, intent.query);
   if (chosen) {
     const selected = await externalConversation(db, userId, chosen);
@@ -385,10 +387,10 @@ export async function resolveWechatNavigation(db: Queryable, userId: string, tex
       return (intent.inferred ? [...projectNames, ...conversationNames] : intent.project ? projectNames : conversationNames).map(normalized);
     };
     const exact = options.filter(option => names(option).includes(query));
-    matches = exact.length || (intent.inferred && !modelDerived) ? exact
+    matches = exact.length || intent.inferred ? exact
       : options.filter(option => query && names(option).some(name => name.includes(query)));
     if (intent.inferred && !matches.length) return null;
-    if (query && exact.length === 1 && !modelDerived) {
+    if (query && exact.length === 1) {
       const selected = exact[0]!;
       return { selected: selected.session_id, reply: `已切换到 ${label(selected)}。`, choices: null, sessions: [selected.session_id] };
     }

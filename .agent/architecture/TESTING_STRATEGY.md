@@ -215,7 +215,7 @@ before writing setup.
 | `promptProvenance` | `joinedInvocation(pool, host, runId)` — matches one Run's canonical current input, persisted Delivery and Invocation Snapshot, and the ACP prompt the synthetic Host received |
 | `testPartition` | `partitionTests(part, parts, routes)` — deals one long `<name>.suite.ts` across `<name>.N.test.ts` entry files |
 | `builtinSkillFixture` | The sample built-in Skill package (test data only) |
-| `lockWait` | Waits until a backend in the file's own database is blocked on a lock, for race tests |
+| `lockWait` | Waits until a backend in the file's own database is blocked on a lock; `startRacing` starts the racing call with its rejection handled at once; `rollBackAndRelease` ends a holder, destroying it if `ROLLBACK` fails. For race tests |
 | `webDist` | `await requireCurrentWebDist()` — first line of a browser case that serves `apps/web/dist` through `vite preview`; refuses a missing build, or one whose `dist/build-inputs.json` (content hashes the web build records, `apps/web/buildInputs.ts`) no longer matches the checkout, before a browser starts (build web first; it never builds; never compares mtimes) |
 | `modernIteration` | `ModernIterationService` — Inquiry iteration service sending the complete current command |
 | `monitoringFixture` | Real-Postgres Project monitoring world (`ProjectMonitoringService` over an arXiv source chain) |

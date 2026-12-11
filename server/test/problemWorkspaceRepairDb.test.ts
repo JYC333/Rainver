@@ -89,6 +89,13 @@ it('roundtrips the returned report page cursor without dropping or duplicating h
  for(let i=0;i<51;i++){const id=randomUUID(),run=randomUUID();await db.pool.query(`INSERT INTO runs SELECT (jsonb_populate_record(null::runs,to_jsonb(r)||jsonb_build_object('id',$2::text))).* FROM runs r WHERE r.id=$1`,[producer,run]);await db.pool.query(`INSERT INTO project_research_reports SELECT (jsonb_populate_record(null::project_research_reports,to_jsonb(r)||jsonb_build_object('id',$2::text,'synthesis_run_id',$3::text))).* FROM project_research_reports r WHERE r.id=$1`,[report,id,run]);}
  const repo=new ProjectResearchReportRepository(db.pool),first=await repo.page(actor(),project);expect(first.items).toHaveLength(50);expect(first.next_cursor).toBeTruthy();
  const next=await repo.page(actor(),project,first.next_cursor);expect(next.items).toHaveLength(2);expect(new Set([...first.items,...next.items].map(r=>r.id)).size).toBe(52);expect(next.next_cursor).toBeNull();
+ const filtered=await repo.page(actor(),project,null,workflow);
+ expect(filtered.items).toEqual(first.items);
+ expect((await repo.page(actor(),project,filtered.next_cursor,workflow)).items).toEqual(next.items);
+ const otherWorkflow=randomUUID();
+ expect(await repo.page(actor(),project,null,otherWorkflow)).toEqual({items:[],next_cursor:null});
+ await expect(repo.page(actor(),project,first.next_cursor,otherWorkflow)).rejects.toMatchObject({statusCode:422});
+
 });
 
 it('initializes from an older legal unbound report while the newest bound report is inaccessible',async()=>{

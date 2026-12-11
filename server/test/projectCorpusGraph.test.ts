@@ -43,7 +43,7 @@ describe("project corpus graph foundation", () => {
     const db = new CapturingDb();
     const repository = new GraphProjectionRepository(db);
 
-    await repository.countVisibleObjects(identity, { projectId: "project-1" });
+    await repository.listKindCounts(identity, { projectId: "project-1" });
 
     expect(db.queries[0]?.sql).toContain("FROM project_corpus_items pci");
     expect(db.queries[0]?.sql).toContain("pci.object_id = so.id");

@@ -91,7 +91,7 @@ import { registerGatewayConventions, registerUnknownApiRoute } from "./appShell.
 
 /** Route annotations are declarations for the exact migration inventory, never authority. */
 declare module 'fastify' {
-  interface FastifyContextConfig { operation?:string; exempt?:string; operationEntry?:boolean }
+  interface FastifyContextConfig { operation?:string; exempt?:string; operationEntry?:boolean; personRead?:string }
 }
 
 /** Dependencies handed to every server-owned module at registration time. */

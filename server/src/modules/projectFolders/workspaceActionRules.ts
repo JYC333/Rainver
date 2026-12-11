@@ -35,6 +35,7 @@ const recovery:Record<string,string>={
  integration_not_retryable:'Read workspace.change.get; retry requires a failed integration on a blocked change.',
  integration_active:'Wait for the integration to settle, then read workspace.change.get.',
  run_active:'Wait for the Run to finish, or obtain explicit cancellation authorization and confirm it has stopped.',
+ run_waiting_for_review:'A Run using these saved changes is waiting for review. Open its Run decision in the conversation before trying to merge again.',
  cleanup_not_retryable:'Read workspace.change.get; this generation has no blocked cleanup request to retry.',
  checkpoint_pending:'Wait for checkpoint recovery to settle; preserve the files.',
  action_not_authorized:'This visible change is outside this action\'s authority. Do not try another id or broaden workspace access.',

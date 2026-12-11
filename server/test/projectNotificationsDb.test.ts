@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig, type ServerConfig } from "../src/config.js";
 import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
+import { agentsModule } from "../src/modules/agents/index.js";
+import { createPersonalAssistantSession } from "../src/modules/agents/personalAssistant.js";
+import { PgSessionRepository } from "../src/modules/sessions/repository.js";
+import { OperationalAlertService } from "../src/modules/notifications/operationalAlerts.js";
 import { notificationsModule } from "../src/modules/notifications/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { ILinkClient } from "../src/modules/notifications/ilink.js";
@@ -99,9 +103,9 @@ describe("project notifications", () => {
     return result.rows.map(row => ({
       id: row.id,
       payload: row.payload_json,
-      run: () => registry.dispatch({
-        job_id: row.id, job_type: row.job_type, payload: row.payload_json, space_id: identity.spaceId,
-        user_id: identity.userId, attempts: 1, max_attempts: 1, worker_id: "test-worker",
+      run: (recipient = identity) => registry.dispatch({
+        job_id: row.id, job_type: row.job_type, payload: row.payload_json, space_id: recipient.spaceId,
+        user_id: recipient.userId, attempts: 1, max_attempts: 1, worker_id: "test-worker",
       }),
     }));
   }
@@ -134,6 +138,108 @@ describe("project notifications", () => {
     const sent = JSON.stringify(outbound[0]?.body);
     expect(sent).toContain("The application window opened.");
     expect(sent).toContain(`/projects/${projectId}/sources?tab=overview&date=2026-01-01`);
+  });
+
+  it("identifies an empty daily digest without inventing a preview", async () => {
+    await bind();
+    await projectNotificationPreferences(db.pool, identity, projectId, true);
+    const digest = randomUUID();
+    await db.pool.query(`INSERT INTO information_digests
+      (id,space_id,digest_type,project_id,digest_date,period_start_utc,period_end_utc,status,generated_at,created_at,updated_at)
+      VALUES($1,$2,'project',$3,'2026-01-01','2026-01-01','2026-01-02','empty',now(),now(),now())`,
+    [digest, identity.spaceId, projectId]);
+    await publish(`daily-digest:${digest}`);
+    const [job] = await jobs();
+    expect(await job.run()).toEqual({ status: "accepted" });
+    const sent = JSON.stringify(outbound[0]?.body);
+    expect(sent).toContain("项目每日简报");
+    expect(sent).toContain("本期简报没有收录新条目");
+    expect(sent).toContain(`/projects/${projectId}/sources?tab=overview&date=2026-01-01`);
+  });
+
+  it("reads the legacy personal session and currently authorized data without a WeChat binding", async () => {
+    const personalSpace = randomUUID();
+    const stranger = { userId: randomUUID(), spaceId: randomUUID() };
+    await seedSpaceOwnerProject(db.pool, { space: stranger.spaceId, owner: stranger.userId, project: randomUUID() });
+    await db.pool.query(
+      "UPDATE spaces SET created_by_user_id=$1 WHERE id=$2", [stranger.userId, stranger.spaceId],
+    );
+    await db.pool.query(
+      "INSERT INTO spaces (id,name,type,created_by_user_id,created_at,updated_at) VALUES ($1,'Personal','personal',$2,now(),now())",
+      [personalSpace, identity.userId],
+    );
+    await db.pool.query(
+      "INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'owner','active',now(),now())",
+      [randomUUID(), personalSpace, identity.userId],
+    );
+    const repo = new PgSessionRepository(db.pool);
+    const session = await createPersonalAssistantSession(db.pool, personalSpace, identity.userId);
+    await repo.addWechatPersonalMessage(personalSpace, identity.userId, session.id, "Existing WeChat history");
+    const roomHistory = await repo.createSession(identity.spaceId, identity.userId, { projectId, title: "Only Project" });
+    await repo.addMessage(identity.spaceId, identity.userId, roomHistory.id, { role: "user", content: "Project history" });
+    await db.pool.query(
+      `INSERT INTO tasks (id,space_id,project_id,title,status,created_by_user_id,owner_user_id,visibility,created_at,updated_at)
+       VALUES ($1,$2,$3,'Authorized task','ready',$4,$4,'space_shared',now(),now())`,
+      [randomUUID(), identity.spaceId, projectId, identity.userId],
+    );
+    await publish("test:unbound-notification");
+    await db.pool.query(
+      `INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at)
+       VALUES ($1,$2,$3,'member','active',now(),now())`,
+      [randomUUID(), identity.spaceId, stranger.userId],
+    );
+    await new OperationalAlertService(db.pool).emit({
+      kind: "briefing_changes", title: "Summary-only alert", message: "Hidden alert body",
+      spaceId: identity.spaceId, userId: stranger.userId, projectId, dedupeKey: "test:summary-alert",
+    });
+    await db.pool.query(
+      `UPDATE activity_records SET visibility='selected_users'
+        WHERE space_id=$1 AND aggregate_key='operational_alert:test:summary-alert'`, [identity.spaceId],
+    );
+    await db.pool.query(
+      `INSERT INTO content_access_grants (id,space_id,resource_type,resource_id,grantee_user_id,
+        granted_by_user_id,access_level,created_at,updated_at)
+       SELECT $1,space_id,'activity',id,$3,$4,'summary',now(),now()
+         FROM activity_records WHERE space_id=$2 AND aggregate_key='operational_alert:test:summary-alert'`,
+      [randomUUID(), identity.spaceId, identity.userId, stranger.userId],
+    );
+    const app = buildModuleServer(config, [agentsModule, notificationsModule]);
+    const base = "/api/v1/me/assistant";
+    const read = (payload: object) => app.inject({ method: "POST", url: base + "/reads", payload });
+    __setAuthIdentityForTests(identity);
+    try {
+      const conversation = await app.inject({ url: base, headers: { "x-space-id": stranger.spaceId } });
+      expect(conversation.statusCode).toBe(200);
+      expect(conversation.headers["cache-control"]).toContain("no-store");
+      expect(conversation.json().messages.map((message: { content: string }) => message.content))
+        .toEqual(["Existing WeChat history"]);
+      expect(await repo.getSession(personalSpace, identity.userId, session.id)).toBeNull();
+      expect((await app.inject({ url: base + "/model" })).json()).toMatchObject({ selection: { mode: "automatic" } });
+      expect((await app.inject({ url: "/api/v1/me/connectors/wechat/model" })).json()).toMatchObject({ availability: "not_connected" });
+      expect((await read({ kind: "tasks", query: "Research" })).body).toContain("Authorized task");
+      const notices = await read({ kind: "notifications" });
+      expect(notices.body).toContain("Briefing updated");
+      expect(notices.body).toContain("Summary-only alert");
+      expect(notices.body).not.toContain("Hidden alert body");
+      expect((await read({ kind: "materials", query: "no such material" })).json()).toEqual({ items: [] });
+      expect((await app.inject({ method: "POST", url: base + "/turns",
+        payload: { text: "Injected target", request_id: randomUUID(), session_id: roomHistory.id },
+      })).statusCode).toBe(422);
+      await db.pool.query("UPDATE space_memberships SET status='inactive' WHERE space_id=$1 AND user_id=$2",
+        [identity.spaceId, stranger.userId]);
+      __setAuthIdentityForTests(stranger);
+      expect((await app.inject({ url: base })).json().messages).toEqual([]);
+      expect((await read({ kind: "tasks", query: "Research" })).body).not.toContain("Authorized task");
+      expect((await read({ kind: "notifications" })).body).not.toContain("Briefing updated");
+      __setAuthIdentityForTests(identity);
+      await db.pool.query("UPDATE space_memberships SET status='inactive' WHERE space_id=$1 AND user_id=$2",
+        [identity.spaceId, identity.userId]);
+      expect((await read({ kind: "tasks", query: "Research" })).json()).toEqual({ items: [] });
+      expect((await read({ kind: "notifications" })).json()).toEqual({ items: [] });
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
   });
 
   it("parses poll, cancel and preference JSON through the real gateway shell", async () => {
@@ -232,7 +338,7 @@ describe("project notifications", () => {
     expect(queue).toHaveLength(1);
     expect(Object.keys(queue[0].payload)).toEqual(["delivery_id"]);
     expect(await queue[0].run()).toEqual({ status: "accepted" });
-    expect(await queue[0].run()).toEqual({ status: "skipped" });
+    expect(await queue[0].run()).toEqual({ status: "accepted" });
     expect(outbound).toHaveLength(1);
     expect(outbound[0]).toMatchObject({
       authorization: "Bearer private-bot-token",
@@ -248,7 +354,7 @@ describe("project notifications", () => {
     sendResponse = { ret: -14 };
     const [failed] = await jobs();
     expect(await failed.run()).toEqual({ status: "failed" });
-    expect(await failed.run()).toEqual({ status: "skipped" });
+    expect(await failed.run()).toEqual({ status: "failed" });
     expect(await connector.state(identity.userId)).toEqual({ status: "disconnected" });
     await publish("after-expiry");
     expect(await jobs()).toHaveLength(1);
@@ -298,7 +404,7 @@ describe("project notifications", () => {
     await db.pool.query("UPDATE jobs SET scheduled_at='2020-01-01T00:00:00Z' WHERE id=$1", [job.id]);
     expect(await worker.processOne()).toEqual({ status: "completed", job_id: job.id });
     expect(await deliveryStatus()).toBe("accepted");
-    expect(await job.run()).toEqual({ status: "skipped" });
+    expect(await job.run()).toEqual({ status: "accepted" });
     expect(outbound).toHaveLength(1);
   });
 
@@ -380,8 +486,12 @@ describe("project notifications", () => {
     )).rows[0]?.status;
     expect(await deliveryStatus()).toBe("attempted");
     expect(outbound).toHaveLength(1);
+    expect(await job.run({ ...identity, userId: randomUUID() })).toEqual({ status: "skipped" });
+    expect(await job.run({ ...identity, spaceId: randomUUID() })).toEqual({ status: "skipped" });
     expect(await worker.processOne()).toEqual({ status: "completed", job_id: job.id });
     expect(await deliveryStatus()).toBe("attempted");
+    expect((await db.pool.query("SELECT status, attempts, result_json FROM jobs WHERE id=$1", [job.id])).rows)
+      .toEqual([{ status: "completed", attempts: 2, result_json: { status: "attempted", outcome: "unknown" } }]);
     expect(outbound).toHaveLength(1);
   });
 

@@ -2,9 +2,7 @@ import {operationRuntime} from '../systemActions/operations/runtime.js';
 import {dispatchRunOperation} from './operationToolDispatch.js';
 import {OperationToolResponse} from '../systemActions/operations/agentResult.js';
 import {loadSystemActionRegistry} from '../systemActions/registry.js';
-import type {
-  CanonicalToolDefinition,
-} from "@rainver/protocol";
+import type { CanonicalToolDefinition } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import {
   SystemActionDispatcher,

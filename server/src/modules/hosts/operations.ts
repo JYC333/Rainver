@@ -118,7 +118,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       if(!hasSubscriptionQuota(runtimeKey))throw refuse(422,`Runtime adapter '${runtimeKey}' reports no subscription quota`);
       // Checked against what the Host reports: an arbitrary copy would spend a probe to learn nothing.
       if(!hostInstallationIds(host.capabilities_json,runtimeKey).includes(installation))throw refuse(422,`Host does not report installation '${installation}' of '${runtimeKey}'`);
-      return {host,scope:{usage:runtimeKey,installation},frozen:{runtime_key:runtimeKey,installation}};
+      return {host,scope:{usage:runtimeKey,installation},frozen:{runtime_key:runtimeKey,installation,...(input.force===false?{force:false}:{})}};
     }
     case 'host.ordinary_tool.install':
     case 'host.ordinary_tool.register':
@@ -195,7 +195,7 @@ async function admission(db:Queryable,config:ServerConfig,id:CommandId,input:Inp
       if(!acpRuntimeProbe(runtimeKey))throw refuse(422,`Unknown runtime adapter ${runtimeKey}`);
       const installation=String(input.installation??'own');
       return {host:target.host,scope:{location:input.location_id,runtime:runtimeKey,installation},frozen:{
-        location_id:input.location_id,runtime_key:runtimeKey,installation,session_ids:input.session_ids??null,visibility:input.visibility??null}};
+        location_id:input.location_id,runtime_key:runtimeKey,installation,session_ids:input.session_ids??null,visibility:input.visibility??null,expected_visibility:input.expected_visibility??null}};
     }
   }
 }

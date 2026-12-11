@@ -6,6 +6,11 @@ import { applicationUpdatesCardSummary } from "../sources/gmail/gmailApplication
 import { GmailDigestProposalPayloadSchema } from "@rainver/protocol";
 import { GMAIL_PRIVATE_READ_PROPOSAL, privateReadCardSummary } from "../sources/gmail/gmailPrivateReadHandoff.js";
 import { GMAIL_PRIVATE_CHECK_PROPOSAL, privateCheckCardSummary } from "../sources/gmail/gmailPrivateCheck.js";
+import { legacyDefinitionCitations } from "../projects/legacyDefinitionRelease.js";
+import { withheldProposalTitle } from "../retrieval/proposalReportDependencies.js";
+
+/** Cited Sources (or citations that cannot be read) a legacy definition Proposal carries. */
+const citesSources = (refs: ReturnType<typeof legacyDefinitionCitations>) => refs === null || (refs !== undefined && refs.length > 0);
 
 interface ProjectChatActionPreview {
   action_id: string;
@@ -116,7 +121,11 @@ export async function loadChatActionPreviewsByRunIds(
       status: row.status === "pending" && !row.expired && !withdrawn ? "proposed" : row.status === "accepted" ? "auto_applied" : row.status === "rejected" ? "rejected" : "failed",
       proposal_id: row.id,
       proposal_type: row.proposal_type,
-      title: row.title,
+      // A card is shared by every reader of the Run. A legacy definition
+      // Proposal citing Sources may repeat an inherited goal in its title, so
+      // the card shows its type label; the Proposal reads gate it per person.
+      title: citesSources(legacyDefinitionCitations(row.proposal_type, row.payload_json))
+        ? withheldProposalTitle(row.proposal_type) : row.title,
       // A Gmail digest's one confirmation card says what accepting allows (owner-only card, never shared).
       summary: row.proposal_type === "gmail_digest_create" ? gmailDigestSummary(row.payload_json)
         : row.proposal_type === GMAIL_PRIVATE_READ_PROPOSAL ? gmailPrivateReadSummary(row.payload_json)
@@ -196,8 +205,8 @@ function gmailDigestSummary(payload: Record<string, unknown>): string | null {
   const binding = parsed.success ? parsed.data.runtime_binding ?? null : null;
   if (kind === "application") {
     return parsed.success && parsed.data.effects ? applicationUpdatesCardSummary({
-      mailbox_email: parsed.data.mailbox_email, effects: parsed.data.effects, binding, audience, include_sent: parsed.data.include_sent,
-      change: !!parsed.data.replaces_digest_id, recover_failed_delivery: parsed.data.recover_failed_delivery,
+      mailbox_email: parsed.data.mailbox_email, effects: parsed.data.effects, binding, audience, include_sent: parsed.data.include_sent, project_contacts: parsed.data.project_contacts,
+      change: !!parsed.data.replaces_digest_id, recover_failed_delivery: parsed.data.recover_failed_delivery, backfill_count: parsed.data.backfill?.message_count,
     }) : null;
   }
   return mailbox && (kind === "rule" || (kind === "daily" && localTime && timeZone)) ? digestCardSummary({

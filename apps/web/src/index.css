@@ -124,6 +124,15 @@ html.theme-light {
   --as-bg-2:  var(--accent);   /* hover surface mirror */
 }
 
+@keyframes assistant-minimize {
+  from { transform: translate(0, 0) scale(1); opacity: 1; }
+  to {
+    transform: translate(var(--assistant-close-x, 0px), var(--assistant-close-y, 0px))
+      scale(var(--assistant-close-scale-x, 1), var(--assistant-close-scale-y, 1));
+    opacity: 0;
+  }
+}
+
 @keyframes as-pulse-ring {
   0%   { opacity: 0.5; transform: scale(1); }
   100% { opacity: 0;   transform: scale(2.2); }
@@ -222,6 +231,28 @@ pre {
    horizontal gutter. */
 .rich-text-page .rich-text-editor-surface {
   padding: 0.25rem 0 4rem;
+}
+
+[data-note-scroll-pane] .rich-text-editor-surface > :is(p, h1, h2, h3, ul, ol, blockquote) {
+  overflow-wrap: anywhere;
+}
+
+[data-note-scroll-pane] .reader-tiptap-root .rich-text-editor-surface > :is(p, h1, h2, h3, ul, ol, blockquote) {
+  max-inline-size: 72ch;
+}
+
+.rich-text-page .rich-text-editor-surface a[href] {
+  color: var(--accent-foreground);
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.rich-text-page .rich-text-editor-surface pre {
+  overflow-x: auto;
+  border-radius: var(--radius);
+  background: var(--muted);
+  padding: 0.75rem;
 }
 
 /* Shared Notes / Files document tabs. The silhouette (rounded top + curved feet)
@@ -897,8 +928,10 @@ html[data-reader-focus] :has(> [data-project-navigation]) { grid-template-column
   .reader-highlight-flash { animation: none; outline: 2px solid var(--reader-annotation-color); }
 }
 
-/* Docked panel boundaries: keyboard focusable; never a mobile drawer handle. */
-.reader-panel-resize { flex: 0 0 6px; cursor: col-resize; touch-action: none; user-select: none; }
+/* Docked panel boundaries (shared PanelResizeHandle): keyboard focusable, dragged without selecting text. */
+.panel-resize { cursor: col-resize; touch-action: none; user-select: none; }
+/* Reader panels: never a mobile drawer handle. */
+.reader-panel-resize { flex: 0 0 6px; }
 .reader-panel-resize:hover, .reader-panel-resize:focus-visible { background: color-mix(in oklch, var(--primary) 30%, transparent); }
 @media (max-width: 768px) { .reader-panel-resize { display: none; } }
 
@@ -949,9 +982,6 @@ html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type
   /* Render the 16px editable text at the app's 14px visual size, in both
      focus states. Expand the layout width before scaling so it still fills
      the composer. Autocomplete is portalled outside this clipping boundary. */
-  [data-conversation-input] .conversation-editor-content :is([contenteditable][role="textbox"], textarea) {
-    min-height: 44px;
-  }
   .conversation-editor-viewport { overflow: clip; }
   .conversation-editor-content {
     --conversation-editor-scale: 0.875;
@@ -992,8 +1022,8 @@ html[data-iphone-pwa] :is(input:not([type=checkbox]):not([type=radio]):not([type
   .project-room-conversation .conversation-card { height: 100%; min-height: 0; border: 0; border-radius: 0; box-shadow: none; }
   .conversation-approvals { max-height: 25dvh; flex-shrink: 0; overflow-y: auto; overscroll-behavior: contain; }
   html[data-mobile-conversation] .project-chat-safe-overlay {
-    top: calc(var(--conversation-visual-top, 0px) + var(--app-content-top)); bottom: auto;
-    height: calc(var(--conversation-visual-height, 100dvh) - var(--app-content-top) - max(0px, calc(var(--app-safe-bottom) - var(--conversation-keyboard-inset, 0px))));
+    top: calc(var(--conversation-visual-top, 0px) + var(--app-content-top) + var(--app-release-height, 0px)); bottom: auto;
+    height: calc(var(--conversation-visual-height, 100dvh) - var(--app-content-top) - var(--app-release-height, 0px) - max(0px, calc(var(--app-safe-bottom) - var(--conversation-keyboard-inset, 0px))));
     left: var(--app-safe-left); right: var(--app-safe-right);
     width: auto; max-width: none; padding-bottom: 0; border: 0; box-shadow: none;
   }

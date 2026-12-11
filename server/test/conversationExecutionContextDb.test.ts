@@ -190,7 +190,7 @@ describe("Conversation execution schema", () => {
       await report(version);
       expect((await service.preflight({spaceId:SPACE,userId:OWNER},SESSION)).summary.can_send).toBe(true);
       const options=await new PgConversationBackendRepository(db.pool).listOptions(SPACE,OWNER,AGENT);
-      expect(options.find(option=>option.runtime_profile_id===RUNTIME)).toMatchObject({usable:true,session_config_options:[expect.objectContaining({id:"model",current_value:version})]});
+      expect(options.find(option=>option.runtime_profile_id===RUNTIME)).toMatchObject({usable:true,session_config_options:[expect.objectContaining({id:"model",current_value:"default",options:[expect.objectContaining({value:"default"}),expect.objectContaining({value:version})]})]});
       expect((await db.pool.query(`SELECT id,runtime_installation,vendor_session_id FROM host_threads WHERE id=$1`,[thread.id])).rows[0])
         .toMatchObject({id:thread.id,runtime_installation:`managed:${version}`,vendor_session_id:"retained-native-session"});
       expect((await route()).runtime_profile_snapshot_json).toMatchObject({runtime_installation:`managed:${version}`,runtime_config_json:{runtime_installation:`managed:${version}`}});
@@ -1237,8 +1237,41 @@ describe('Room conversation participant snapshots (real PostgreSQL)',()=>{
     await backends.saveSessionConfig(SPACE,SESSION,AGENT,config('b'));
     expect((await service.preview(identity,SESSION)).summary.runtimes[0]?.session_config).toEqual(config('b'));
     await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json,'{installations,claude_code,0,options,config_options,0,options}',$2::jsonb,true) WHERE id=$1`,[HOST,JSON.stringify([{value:'a'}])]);
-    expect((await service.preview(identity,SESSION)).summary.runtimes[0]).toMatchObject({session_config:[],session_config_dropped:true});
+    expect((await service.preview(identity,SESSION)).summary.runtimes[0]).toMatchObject({session_config:config('b'),session_config_dropped:false});
     expect(await backends.sessionConfig(SPACE,SESSION,AGENT)).toEqual(config('b'));
+  });
+  it('inherits a Project model per Agent until a Room overrides it',async ctx=>{
+    if(!db.available)return ctx.skip();
+    const {RoomRosterService}=await import('../src/modules/rooms/rosterService.js');
+    const {PgProjectAgentRepository}=await import('../src/modules/projects/projectAgents.js');
+    const room=(await db.pool.query(`SELECT room_id FROM sessions WHERE id=$1`,[SESSION])).rows[0].room_id;
+    const member=await specialist();
+    await db.pool.query(`UPDATE hosts SET capabilities_json=jsonb_set(capabilities_json,'{installations,claude_code}',$2::jsonb,true) WHERE id=$1`,[HOST,JSON.stringify([{id:'managed:1.0.0',version:'1.0.0',logged_in:true,health_check_protocol:'acp',options:{session_available:true,config_options:[{id:'model',name:'Model',category:'model',type:'select',current_value:'a',options:[{value:'a'},{value:'b'}]}]}}])]);
+    const config=(value:string)=>[{id:'model',category:'model' as const,type:'select' as const,value}];
+    const projects=new PgProjectAgentRepository(db.pool),roster=new RoomRosterService(db.pool);
+    const {id}=await projects.upsertActive({spaceId:SPACE,projectId:PROJECT,agentId:member.agent_id,userId:OWNER});
+    await projects.saveConversationDefault(SPACE,id,{runtime_profile_id:member.runtime_profile_id,session_config:config('a')});
+    const saveRoomDefault=async(runtimeId:string|null,sessionConfig:ReturnType<typeof config>)=>{
+      const revision=(await db.pool.query('SELECT roster_revision FROM rooms WHERE id=$1',[room])).rows[0].roster_revision;
+      await roster.saveConversationDefaults(identity,room,[{agent_id:member.agent_id,participating:true,runtime_profile_id:runtimeId,session_config:sessionConfig}],revision);
+    };
+    const service=new ConversationExecutionContextService(db.pool),backends=new PgConversationBackendRepository(db.pool);
+    await saveRoomDefault(null,[]);
+    await service.initialize(identity,SESSION,request);
+    expect(await backends.sessionConfig(SPACE,SESSION,member.agent_id)).toEqual(config('a'));
+
+    const initializeAnother=async()=>{
+      const next=randomUUID();
+      await db.pool.query(`INSERT INTO sessions(id,space_id,room_id,project_id,status,created_at,updated_at)
+        SELECT $1,space_id,room_id,project_id,'active',now(),now() FROM sessions WHERE id=$2`,[next,SESSION]);
+      await service.initialize(identity,next,request);
+      return backends.sessionConfig(SPACE,next,member.agent_id);
+    };
+    await saveRoomDefault(member.runtime_profile_id,config('b'));
+    expect(await initializeAnother()).toEqual(config('b'));
+    await saveRoomDefault(member.runtime_profile_id,[]);
+    expect(await initializeAnother()).toEqual([]);
+    expect(await backends.sessionConfig(SPACE,SESSION,member.agent_id)).toEqual(config('a'));
   });
   it('freezes each running turn, excludes nonparticipants from delegation, and confines Assistant settings to its current conversation',async ctx=>{
     if(!db.available)return ctx.skip();

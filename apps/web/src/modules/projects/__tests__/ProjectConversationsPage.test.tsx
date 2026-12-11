@@ -15,7 +15,7 @@ vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ spaceId: 'space-1', activeSpaceId: 'space-1', userId: 'user-1' }),
 }))
 vi.mock('../../../api/client', () => ({
-  projectsApi: { conversations: vi.fn(), mainlineRoom: vi.fn(), readers: vi.fn() },
+  projectsApi: { conversations: vi.fn(), mainlineRoom: vi.fn(), readers: vi.fn(), streamUpdates: vi.fn().mockResolvedValue(undefined) },
   roomsApi: { create: vi.fn(), inviteUser: vi.fn() },
   spacesApi: { members: vi.fn() },
   ambientSessionsApi: { listForProject: vi.fn(), pendingExtraction: vi.fn(), extract: vi.fn() },
@@ -60,6 +60,16 @@ beforeEach(() => {
 })
 
 describe('Project conversations', () => {
+  it('opens system conversations without waiting for import statistics or loading the imported list', async () => {
+    vi.mocked(ambientSessionsApi.pendingExtraction).mockReturnValue(new Promise(() => {}))
+    vi.mocked(projectsApi.mainlineRoom).mockReturnValue(new Promise(() => {}))
+    renderPage()
+    expect(await screen.findByText('Main thread')).toBeVisible()
+    expect(ambientSessionsApi.listForProject).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('tab', { name: 'Imported conversations' }))
+    expect(await screen.findByText('No imported conversations yet')).toBeVisible()
+  })
+
   it('names a limited group by its audience, and the Project\'s own conversations not at all', async () => {
     renderPage()
     expect(await screen.findByText('Main thread')).toBeInTheDocument()
@@ -180,7 +190,7 @@ describe('Project conversations', () => {
   })
 })
 
-it('lists an imported CLI session beside the Project\'s own conversations, marked read-only', async () => {
+it('shows native and imported conversations in different tabs, with imported rows marked read-only', async () => {
   vi.mocked(ambientSessionsApi.listForProject).mockResolvedValue({
     sessions: [{
       id: 'imported-1', project_id: 'project-1', workspace_location_id: 'loc-1', execution_host_id: 'host-1',
@@ -192,18 +202,24 @@ it('lists an imported CLI session beside the Project\'s own conversations, marke
     }],
   } as never)
   renderPage()
-  expect(await screen.findByText('Branch review')).toBeInTheDocument()
+  expect(await screen.findByText('Main thread')).toBeVisible()
+  expect(screen.queryByText('Branch review')).not.toBeInTheDocument()
+  await userEvent.click(screen.getByRole('tab', { name: 'Imported conversations' }))
+  expect(await screen.findByText('Branch review')).toBeVisible()
+  expect(screen.queryByText('Main thread')).not.toBeInTheDocument()
   // The marker is on the row, not only on the page it opens: the whole risk of
   // showing these beside real conversations is someone expecting to reply.
   expect(screen.getByText('Read-only')).toBeInTheDocument()
 })
 
-it('still shows the empty state when neither source has anything', async () => {
+it('shows an empty state for each tab when neither source has anything', async () => {
   vi.mocked(projectsApi.conversations).mockResolvedValue({
     items: [], total: 0, limit: 100, offset: 0, viewer_can_write: true,
   } as never)
   renderPage()
   expect(await screen.findByText('No conversations yet')).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('tab', { name: 'Imported conversations' }))
+  expect(await screen.findByText('No imported conversations yet')).toBeVisible()
 })
 
 it("offers extraction only when there is unread imported history to read", async () => {

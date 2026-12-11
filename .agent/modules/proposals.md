@@ -364,3 +364,13 @@ decision, dependent request outcomes and receipt commit together. Replay checks
 current rejected-state reach and reviewer authority. Advisory Evolution signals
 run after commit; rejection performs no applier effects or external IO. The
 public operation does not use the Bundle-only rejection override.
+
+The review list keeps the Project, status, type, urgency, expiry and page offset
+in its URL. Opening a Proposal from the list preserves that view for both the
+detail return link and browser Back. A direct detail link returns to the current
+Space's review list. The Memory filter passes create, update, archive and
+`memory_maintenance_packet` types together to the paged list API.
+
+Proposal detail scopes reads to the current Proposal, Space and signed-in session.
+After acceptance, rejection or egress consent succeeds, a failed refresh shows the
+saved-change notice. Retry reads the current Proposal via GET before offering further decisions.

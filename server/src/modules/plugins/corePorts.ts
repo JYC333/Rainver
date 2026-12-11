@@ -11,6 +11,7 @@ import {runOperationWork} from '../../db/operationTransaction.js';
 import {classifyRegisteredError,executeRegistered,registeredPolicyRequest,resolveRegisteredInput} from '../systemActions/operations/registrationSteps.js';
 import {pluginHostWrite} from './operationDb.js';
 import {sensitiveTaintEgressContext} from './egress.js';
+import {hasSensitivePluginRead,readRunContextTaint} from '../runs/contextTaint.js';
 import {actorReaders,referenceReadable,type PluginReference} from './releaseGate.js';
 import {insertArtifactRow} from '../artifacts/reviewArtifactWriter.js';
 import {readNoteRevision} from '../knowledge/noteRevisionService.js';
@@ -55,9 +56,12 @@ export function pluginCorePorts(db: PluginDb, config: ServerConfig, manifest: Pl
       // B10: always a proposal for the person; personal/sensitive plugin data keeps at least that sensitivity.
       if (!actor.on_behalf_of_user_id) throw hidden();
       const {PgMemoryProposalRepository} = await import('../memory/proposalRepository.js');
+      const sensitiveRead = dataClass === 'non_sensitive' && actor.principal.kind === 'agent' && actor.run_id
+        ? hasSensitivePluginRead(await readRunContextTaint(host, actor.space_id, actor.run_id))
+        : false;
       const proposal = await new PgMemoryProposalRepository(host, config).createMemoryProposal(actor.space_id, actor.on_behalf_of_user_id, MemoryProposalCreateCommandSchema.parse({
         operation: 'create', content: input.content, type: 'semantic', title: input.title, visibility: 'private',
-        sensitivity_level: dataClass === 'non_sensitive' && !(actor.principal.kind === 'agent' && (await sensitiveTaintEgressContext(host, actor.space_id, actor.run_id, {id: 'memory.remember', side_effects: 'proposal'})).sensitive_plugin_read_taint) ? 'normal' : 'sensitive', scope: 'user', project_id: null, owner_user_id: actor.on_behalf_of_user_id,
+        sensitivity_level: dataClass === 'non_sensitive' && !sensitiveRead ? 'normal' : 'sensitive', scope: 'user', project_id: null, owner_user_id: actor.on_behalf_of_user_id,
       }), actor.principal.kind === 'agent' && actor.agent_id && actor.run_id ? {agentId: actor.agent_id, runId: actor.run_id, rationale: `Proposed by plugin ${manifest.id}`} : undefined);
       return {proposal_id: proposal.id};
     })}} : {}),

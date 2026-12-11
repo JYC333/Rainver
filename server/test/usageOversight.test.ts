@@ -1,5 +1,11 @@
+import { UsageDashboardResponseSchema } from "@rainver/protocol";
+import { loadConfig } from "../src/config.js";
+import { __setAuthIdentityForTests } from "../src/modules/auth/identity.js";
+import { usageModule } from "../src/modules/usage/index.js";
+import { UsageService } from "../src/modules/usage/service.js";
+import { buildModuleServer } from "./support/moduleServer.js";
 import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { normalizeUsageObservation } from "../src/modules/usage/normalizer.js";
@@ -14,6 +20,8 @@ const OCCURRED_AT = new Date("2026-07-10T12:00:00.000Z");
 
 
 const db = useTestDatabase(import.meta.filename);
+
+afterEach(() => __setAuthIdentityForTests(null));
 
 async function seed(mode: OversightMode): Promise<PgUsageRepository> {
   await resetTables(
@@ -70,6 +78,114 @@ async function seed(mode: OversightMode): Promise<PgUsageRepository> {
 }
 
 describe("usage oversight visibility", () => {
+  it("reads the established instance identity without rewriting it and preserves totals beyond the last group", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const repository = await seed("none");
+    const instance = await repository.getOrCreateInstanceId();
+    const identityVersion = async () => (await db.pool.query("SELECT xmin::text AS version FROM instance_identity WHERE id='local'")).rows[0].version;
+    const version = await identityVersion();
+    expect(await repository.getOrCreateInstanceId()).toBe(instance);
+    expect(await identityVersion()).toBe(version);
+    const filters = { activeSpaceId: SPACE, userId: MEMBER, view: "mine" as const,
+      from: "2026-07-01T00:00:00.000Z", to: "2026-08-01T00:00:00.000Z" };
+    const page = await repository.aggregate({ ...filters, limit: 5, offset: 40 });
+    expect(page).toMatchObject({ items: [], total: 1, totals: { total_tokens: 12 } });
+    const dimensions = await repository.dimensions(filters);
+    expect(dimensions.execution_channels).toEqual([{ execution_channel: "managed_api", total_tokens: 12 }]);
+    expect(dimensions.accuracies).toHaveLength(1);
+    expect((await repository.dimensions({ ...filters, userId: ADMIN })).execution_channels).toEqual([]);
+  });
+
+  it("serves bounded dashboard panels with the same window, totals and disclosure as their individual routes", async ctx => {
+    if (!db.available) return ctx.skip();
+    const repository = await seed("summary");
+    for (let index = 0; index < 26; index++) {
+      await repository.appendEvent(normalizeUsageObservation({
+        space_id: SPACE, event_type: "llm.generation", source_type: "local_run", execution_channel: "managed_api",
+        dimensions: { cohort: `experiment-${index}` }, external_session_id: `session-${index}`,
+        idempotency_key: `dashboard-${index}`, provider_usage: { prompt_tokens: 1, completion_tokens: 2 },
+      }, "instance-1", {
+        owner_user_id: MEMBER, visibility: "private", access_level: "full", source_resource_type: null,
+        source_resource_id: null, project_folder_id: null, project_id: null, grant_snapshots: [],
+      }, OCCURRED_AT));
+    }
+    let statements = 0;
+    const measured = new UsageService(new PgUsageRepository({
+      async query<Row>(sql: string, params?: readonly unknown[]) {
+        statements++;
+        const result = await db.pool.query(sql, [...(params ?? [])]);
+        return { rows: result.rows as Row[], rowCount: result.rowCount };
+      },
+    }), db.pool);
+    const input = { from: "2026-07-01T00:00:00.000Z", to: "2026-08-01T00:00:00.000Z" };
+    await measured.dashboard({spaceId:SPACE,userId:MEMBER}, input);
+    expect(statements).toBe(7);
+    statements = 0;
+    await measured.dashboard({spaceId:SPACE,userId:MEMBER}, {...input,groupBy:"dimension:cohort"}, "cohort");
+    expect(statements).toBe(7);
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [usageModule]);
+    const window = { view: "all_visible", from: "2026-07-01T00:00:00.000Z", to: "2026-08-01T00:00:00.000Z" };
+    const read = async (path: string, options: Record<string,string> = {}) => {
+      const response = await app.inject({ method: "GET", url: `/api/v1/usage/${path}`, query: { ...window, ...options } });
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    try {
+      __setAuthIdentityForTests({ spaceId: SPACE, userId: MEMBER });
+      const grouped = { group_by: "dimension:cohort" };
+      const data = await read("dashboard", { ...grouped, custom_dimension_key: "cohort", limit: "2" });
+      UsageDashboardResponseSchema.parse(data);
+      expect(data.summary).toEqual(await read("summary", { ...grouped, limit: "2" }));
+      expect(data.dimension_summary).toEqual(await read("summary", { ...grouped, limit: "50" }));
+      expect(data.sessions).toEqual(await read("sessions"));
+      expect(data.subjects).toEqual(await read("subjects"));
+      expect(data.events).toEqual((await read("events", { limit: "25" })).items);
+      expect(data.events).toHaveLength(25);
+      expect(data.budget_preview).toEqual(await read("budget-preview", { limit: "8" }));
+      expect(data.timeseries).toEqual(await read("timeseries", grouped));
+      expect(data.dimensions).toEqual(await read("dimensions"));
+      __setAuthIdentityForTests({ spaceId: SPACE, userId: ADMIN });
+      const restricted = (await read("dashboard"));
+      expect(restricted).toMatchObject({ summary: { totals: { event_count: 27 }, items: [{group_key:"summary"}] },
+        events: [], sessions: { total: 0 }, dimensions: { custom_dimension_keys: [] }, budget_preview: { items: [] }, dimension_summary: null });
+      const invalid = await app.inject({ method: "GET", url: "/api/v1/usage/dashboard?custom_dimension_key=not%20valid" });
+      expect(invalid.statusCode).toBe(422);
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+  });
+
+  it("paginates tied usage groups and sessions consistently", async () => {
+    if (!db.available) return;
+    const repository = await seed("none");
+    for (const name of ["session-c", "session-b", "session-a"]) {
+      await repository.appendEvent(normalizeUsageObservation({
+        space_id: SPACE, event_type: "llm.generation", source_type: "local_run", execution_channel: "managed_api",
+        external_session_id: "shared-id", session_name: name, idempotency_key: name,
+        provider_usage: { prompt_tokens: 7, completion_tokens: 5, total_tokens: 12 },
+      }, "instance-1", {
+        owner_user_id: MEMBER, visibility: "private", access_level: "full", source_resource_type: null,
+        source_resource_id: null, project_folder_id: null, project_id: null, grant_snapshots: [],
+      }, OCCURRED_AT));
+    }
+    const filters = {
+      activeSpaceId: SPACE, userId: MEMBER, view: "mine" as const, groupBy: "session" as const,
+      from: "2026-07-01T00:00:00.000Z", to: "2026-08-01T00:00:00.000Z", limit: 2,
+    };
+    const first = await repository.aggregate({ ...filters, offset: 0 });
+    const second = await repository.aggregate({ ...filters, offset: 2 });
+    expect(first.total).toBe(4);
+    expect(first.items.map(row => row.group_label)).toEqual(["session-a", "session-b"]);
+    expect(second.items.map(row => row.group_label)).toEqual(["session-c", "Unknown session"]);
+
+    const firstSessions = await repository.sessions({ ...filters, offset: 0 });
+    const secondSessions = await repository.sessions({ ...filters, offset: 2 });
+    expect(firstSessions.total).toBe(4);
+    expect(firstSessions.items.map(row => row.session_name)).toEqual(["session-a", "session-b"]);
+    expect(secondSessions.items.map(row => row.session_name)).toEqual(["session-c", null]);
+  });
+
   it("counts known model calls separately from legacy and new CLI aggregates", async () => {
     if (!db.available) return;
     const repository = await seed("none");

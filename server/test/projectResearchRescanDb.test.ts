@@ -1,9 +1,11 @@
+import { computeNextCheckAt } from "../src/modules/sources/sourceScanCadence.js";
 import { randomUUID } from "node:crypto";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createQuestionThreadScope, seedArxivSourceChain, seedPendingScreeningGate } from "./support/researchSeeds.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedSpaceOwnerProject, seedAgentWithVersion } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
+import { upsertSourceChannelScanTask } from "../src/modules/sources/sourceConnectionScheduler.js";
 import { loadConfig } from "../src/config.js";
 import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { registerProjectResearchExecutionHandlers } from "../src/modules/projectResearch/executionRegistration.js";
@@ -531,10 +533,55 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
     expect(project.rows[0]?.current_focus).toBeNull();
   });
 
-  it("completes idea review from a durable decision when the decision hook was lost", async () => {
+  it.each([
+    ["baseline", "active", "manual", "missing"],
+    ["historical_backfill", "active", "daily", "missing"],
+    ["incremental", "active", "weekly", "due"],
+    ["incremental", "active", "weekly", "unscheduled"],
+    ["incremental", "active", "weekly", "missing"],
+    ["incremental", "paused", "weekly", "missing"],
+    ["incremental", "archived", "weekly", "missing"],
+  ] as const)("completes %s idea review with a %s %s channel and %s scan task", async (runKind, status, frequency, taskState) => {
     if (!db.available) return;
     await seedOperation("waiting_review", "idea_review", []);
     const now = new Date().toISOString();
+    const liveWatermark = "2026-11-28T00:00:00.000Z";
+    const weeklyRule = { frequency: "weekly", weekday: 1, hour: 9, minute: 0 };
+    await db.pool.query(
+      `UPDATE source_channels SET status=$2,fetch_frequency=$3,schedule_rule_json=$4::jsonb WHERE id=$1`,
+      [CHANNEL, status, frequency, JSON.stringify(frequency === "weekly" ? weeklyRule : null)],
+    );
+    const dueAt = "2025-11-24T09:00:00.000Z";
+    const lastRunAt = "2025-11-17T09:00:00.000Z";
+    if (taskState !== "missing") {
+      await upsertSourceChannelScanTask(db.pool, {
+        channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER, status: taskState === "due" ? "active" : "paused", fetch_frequency: frequency },
+        nextRunAt: taskState === "due" ? dueAt : null,
+        lastRunAt,
+      });
+    }
+    if (runKind === "incremental") {
+      await db.pool.query(
+        `UPDATE project_operations SET progress_json=jsonb_set(progress_json,'{run_kind}',to_jsonb($2::text)) WHERE id=$1`,
+        [OPERATION, runKind],
+      );
+    }
+    if (runKind === "historical_backfill") {
+      await db.pool.query(
+        `UPDATE project_operations SET progress_json=progress_json || $2::jsonb WHERE id=$1`,
+        [OPERATION, JSON.stringify({ run_kind: runKind, watermark: { before: liveWatermark, after: "2026-01-15T00:00:00.000Z", overlap_hours: 48 } })],
+      );
+      await db.pool.query(
+        `UPDATE project_research_workflows SET state_json=state_json || $2::jsonb WHERE object_id=$1`,
+        [WORKFLOW, JSON.stringify({ monitoring: { active: true, watermark_after: liveWatermark } })],
+      );
+      await upsertSourceChannelScanTask(db.pool, {
+        channel: { id: CHANNEL, space_id: SPACE, owner_user_id: OWNER, status: "active", fetch_frequency: "daily" },
+        nextRunAt: now,
+        cursor: { last_published_at: liveWatermark, overlap_hours: 48 },
+        watermark: { value: liveWatermark },
+      });
+    }
     await db.pool.query(
       `INSERT INTO project_research_checkpoints (
          id, space_id, project_id, workflow_id, stage_key, checkpoint_type, status,
@@ -551,5 +598,44 @@ describe("ProjectResearchOrchestrator.rescanEmptyBackfill (real Postgres)", () =
     );
     expect(operation.rows[0]!.status).toBe("completed");
     expect(operation.rows[0]!.progress_json).toMatchObject({ current_stage: "complete", monitoring_active: true });
+    const channel = await db.pool.query(
+      `SELECT status,fetch_frequency,schedule_rule_json,updated_at FROM source_channels WHERE id=$1`, [CHANNEL],
+    );
+    expect(channel.rows[0]).toMatchObject({ status, fetch_frequency: frequency });
+    if (frequency === "weekly") expect(channel.rows[0]?.schedule_rule_json).toEqual(weeklyRule);
+    if (runKind === "incremental" && status === "active") {
+      const task = await db.pool.query(
+        `SELECT status, next_run_at, last_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`,
+        [CHANNEL],
+      );
+      const nextRunAt = taskState === "due" ? dueAt : computeNextCheckAt(frequency, channel.rows[0]!.updated_at, { scheduleRule: weeklyRule });
+      expect(nextRunAt).not.toBeNull();
+      expect(task.rows).toEqual([{
+        status: "active",
+        next_run_at: new Date(nextRunAt!),
+        last_run_at: taskState === "missing" ? null : new Date(lastRunAt),
+      }]);
+    }
+    if (runKind === "baseline") {
+      expect(channel.rows[0]?.schedule_rule_json).toBeNull();
+      const task = await db.pool.query(
+        `SELECT next_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`,
+        [CHANNEL],
+      );
+      expect(task.rows).toEqual([{ next_run_at: null }]);
+    }
+    if (runKind === "historical_backfill") {
+      const workflow = await db.pool.query(
+        `SELECT state_json->'monitoring' AS monitoring FROM project_research_workflows WHERE object_id=$1`, [WORKFLOW],
+      );
+      expect(workflow.rows[0]?.monitoring).toMatchObject({ active: true, watermark_after: liveWatermark });
+      const task = await db.pool.query(
+        `SELECT metadata_json FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1`, [CHANNEL],
+      );
+      expect(task.rows[0]?.metadata_json).toMatchObject({
+        cursor: { last_published_at: liveWatermark, overlap_hours: 48 },
+        watermark: { value: liveWatermark },
+      });
+    }
   });
 });

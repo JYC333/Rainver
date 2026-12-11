@@ -1,5 +1,4 @@
-import { WECHAT_INTENT_INSTRUCTION } from "../runs/wechatReplyStatus.js";
-import {AGENT_CHAT_OPERATION_SCHEMAS,type MessageOut,type OperationActor,type RegisteredSystemActionDefinition,type RuntimeSessionConfigSelection} from '@rainver/protocol';
+import {AGENT_CHAT_OPERATION_SCHEMAS,type MessageOut,type ConversationInputPart,type OperationActor,type RegisteredSystemActionDefinition,type RuntimeSessionConfigSelection} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import type {Queryable} from '../routeUtils/common.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
@@ -8,10 +7,11 @@ import {assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForM
 import {PgSessionRepository} from '../sessions/repository.js';
 import {ConversationBackendError,PgConversationBackendRepository,type ResolvedConversationBackend} from '../sessions/conversationBackendRepository.js';
 import {ConversationTurnInProgressError,PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
-import {ConversationSessionConfigError,pinnedSessionConfig,reconcileSavedSessionConfig,resolveSessionConfig,sessionConfigRunOverride,type ResolvedSessionConfig} from '../sessions/sessionConfig.js';
+import {ConversationSessionConfigError,pinnedSessionConfig,reconcileSavedSessionConfig,resolveSessionConfig,retryConversationSessionConfig,sessionConfigRunOverride,type ResolvedSessionConfig} from '../sessions/sessionConfig.js';
 import {ConversationInputCapabilityError,assertConversationInputCapabilities,assertConversationInputResourceTools} from '../sessions/conversationInputCapabilities.js';
 import {ConversationInputError,ConversationInputService} from '../sessions/conversationInputService.js';
 import {PgConversationExecutionContextRepository} from '../sessions/executionContextRepository.js';
+import {directProjectConversationDefault,isDraftDirectConversation} from '../sessions/conversationDefaults.js';
 import {assertSelectedSkillBindings,assertSelectedSkillsForRecipients} from '../skills/selectedSkills.js';
 import {PgRunRepository,RunCreateValidationError} from '../runs/repository.js';
 import type {RunGitSnapshot} from '../runs/contractSnapshot.js';
@@ -30,7 +30,7 @@ import {COMPLETED_TURN_NOT_RETRIED} from '../runs/turnReadModel.js';
 
 type Id=keyof typeof AGENT_CHAT_OPERATION_SCHEMAS;
 type PreparedHostConversationDispatch=NonNullable<Awaited<ReturnType<typeof prepareHostConversationDispatch>>>;
-type SendInput={agent_id:string;message:string;input_parts:never[];session_id?:string|null;project_id?:string|null;restore_workspace:boolean;backend?:{runtime_profile_id:string};session_config?:RuntimeSessionConfigSelection[]};
+type SendInput={agent_id:string;message:string;input_parts:ConversationInputPart[];session_id?:string|null;project_id?:string|null;restore_workspace:boolean;backend?:{runtime_profile_id:string};session_config?:RuntimeSessionConfigSelection[]};
 type RetryInput={agent_id:string;run_id:string};
 const person=(a:Pick<OperationActor,'space_id'|'on_behalf_of_user_id'>)=>({spaceId:a.space_id,userId:a.on_behalf_of_user_id!});
 
@@ -57,7 +57,7 @@ async function prepareChatRun(db:Queryable,config:ServerConfig,input:{
  unattended?:UnattendedTurn|null;
  /** The Project's own Assistant on an unattended turn (`queuePrivateProjectTurn` admitted it); never a person's own turn. */
  projectAssistant?:boolean;
- wechatAlternatives?:string[];
+ personalAlternatives?:string[];wechatReply?:boolean;
 }):Promise<string>{
  if(input.projectAssistant&&!input.unattended)throw new ChatTurnError(409,'The Project\'s Assistant runs here only on a standing setup');
  // The restore is one Host operation from this turn on, ordered after every archive intent already committed.
@@ -69,7 +69,7 @@ async function prepareChatRun(db:Queryable,config:ServerConfig,input:{
   runtime_profile_id:input.backend.runtime_profile_id,runtime_profile_selection_source:'explicit',session_id:input.sessionId,
   project_folder_id:input.hostDispatch?.project_folder_id??null,workspace_location_id:input.hostDispatch?.host_thread.workspace_location_id??null,
   host_task_thread_id:input.hostDispatch?.host_thread.id??null,project_id:input.projectId??null,visibility:input.visibility,
-  ...((input.projectAssistant&&input.unattended)||input.wechatAlternatives?{allow_system_assistant:true}:{}),
+  ...((input.projectAssistant&&input.unattended)||input.personalAlternatives?{allow_system_assistant:true}:{}),
   contract_snapshot:{
    ...(input.projectId&&input.hostDispatch?.host_thread.workspace_location_id?{execution_workspace_version:1 as const}:{}),
    source:{kind:'direct',id:input.sessionId},project_id:input.projectId??null,git_snapshot:input.hostDispatch?.git_snapshot??unavailableGitSnapshot(),
@@ -77,14 +77,14 @@ async function prepareChatRun(db:Queryable,config:ServerConfig,input:{
   },
   // The same allowance a Room message or a delegation gets in this Project; an unattended turn gets only its own tools.
   ...(unattended?{capabilities_json:[...unattended.tools],scenario_tool_allowance:[...unattended.tools]}
-   :conversationToolGrantInput({project_id:input.projectId??null,has_input_resources:input.hasInputResources})),
+   :conversationToolGrantInput({project_id:input.projectId??null,has_input_resources:input.hasInputResources,personalAssistant:!!input.personalAlternatives&&!input.wechatReply,direct_chat:!input.wechatReply})),
   prompt:input.message,
-  ...(unattended?{instruction:unattended.instruction}:input.wechatAlternatives?{instruction:WECHAT_INTENT_INSTRUCTION}:{}),
+  ...(unattended?{instruction:unattended.instruction}:{}),
   model_override_json:{
    conversation_backend:{schema_version:'conversation_backend.v1',...publicConversationBackend(input.backend)},
    ...(lightweight?{execution_mode:'conversation_lightweight.v1'}:{}),
    ...sessionConfigRunOverride(input.sessionConfig),
-   ...(input.wechatAlternatives?{wechat_reply:true,wechat_personal_reply:true,wechat_model_alternatives:input.wechatAlternatives}:{}),
+   ...(input.personalAlternatives?{...(input.wechatReply?{wechat_reply:true}:{}),wechat_personal_reply:true,wechat_model_alternatives:input.personalAlternatives}:{}),
    chat_turn:{
     schema_version:'chat_turn.v1',
     // What this turn was asked, apart from the assembled prompt that also carries this Agent's persona.
@@ -271,33 +271,33 @@ async function chatAgent(db:Queryable,a:Pick<OperationActor,'space_id'|'on_behal
  return agent;
 }
 
-export async function queueWechatPersonalTurn(db:Queryable,config:ServerConfig,input:{
+export async function queuePersonalAssistantTurn(db:Queryable,config:ServerConfig,input:{
  spaceId:string;userId:string;sessionId:string;agentId:string;message:string;runtimeProfileId:string;
- sessionConfig:RuntimeSessionConfigSelection[];alternatives:string[];providerId:string|null;model:string;
+ sessionConfig:RuntimeSessionConfigSelection[];alternatives:string[];providerId:string|null;model:string;requestId?:string;wechat?:boolean;inputParts?:ConversationInputPart[];inputFingerprint?:string;
 }){
- const agent=await new PgAgentChatRepository(db).getPersonalAssistantForWechat(input.spaceId,input.userId,input.agentId);
+ const agent=await new PgAgentChatRepository(db).getPersonalAssistantForChat(input.spaceId,input.userId,input.agentId);
  if(!agent)throw new ChatTurnError(404,'The personal Assistant is unavailable');
  return sendTurn(db,config,{space_id:input.spaceId,on_behalf_of_user_id:input.userId},{
-  agent_id:input.agentId,session_id:input.sessionId,message:input.message,input_parts:[],restore_workspace:false,
+  agent_id:input.agentId,session_id:input.sessionId,message:input.message,input_parts:input.inputParts??[],restore_workspace:false,
   backend:{runtime_profile_id:input.runtimeProfileId},session_config:input.sessionConfig,
- },{agent,alternatives:input.alternatives,providerId:input.providerId,model:input.model});
+ },{agent,alternatives:input.alternatives,providerId:input.providerId,model:input.model,requestId:input.requestId,inputFingerprint:input.inputFingerprint,wechat:input.wechat});
 }
 
 async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'space_id'|'on_behalf_of_user_id'>,req:SendInput,
- wechat?:{agent:NonNullable<Awaited<ReturnType<PgAgentChatRepository['getAgentForChat']>>>;alternatives:string[];providerId:string|null;model:string}){
- const p=person(a),agent=wechat?.agent??await chatAgent(db,a,req.agent_id);
+ personal?:{agent:NonNullable<Awaited<ReturnType<PgAgentChatRepository['getAgentForChat']>>>;alternatives:string[];providerId:string|null;model:string;requestId?:string;inputFingerprint?:string;wechat?:boolean}){
+ const p=person(a),agent=personal?.agent??await chatAgent(db,a,req.agent_id);
  if(!agent.current_version_id)throw new ChatTurnError(400,`Agent '${req.agent_id}' has no current version`);
  const sessions=new PgSessionRepository(db as never),backends=new PgConversationBackendRepository(db as never);
  // Independent use in Project context starts only with an Agent on that Project's list. The link
  // carries no Room membership, so this conversation sees Project state, never a Room's history.
  if(!req.session_id)await assertProjectAdmission(db,{spaceId:a.space_id,projectId:req.project_id,agentId:agent.id,sessionId:null});
- const session=wechat
+ const session=personal
   ?await sessions.getWechatPersonalSession(a.space_id,p.userId,req.session_id??undefined)
   :req.session_id
    ?await sessions.getSession(a.space_id,p.userId,req.session_id)
    :await sessions.createSession(a.space_id,p.userId,{title:`${agent.name||'Assistant'} chat`,projectId:req.project_id});
  if(!session){
-  if(wechat)throw new ChatTurnError(404,'The WeChat personal conversation is unavailable');
+  if(personal)throw new ChatTurnError(404,'The personal assistant conversation is unavailable');
   throw hidden();
  }
  if((session.project_id??null)!==(req.project_id??null))throw new ChatTurnError(409,'session belongs to a different Project context');
@@ -305,35 +305,45 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
  if(req.session_id)await assertProjectAdmission(db,{spaceId:a.space_id,projectId:session.project_id,agentId:agent.id,sessionId:session.id});
  // A Project conversation's container is its own Session, so there is no earlier one to bring back.
  if(req.restore_workspace&&session.project_id)throw new ChatTurnError(422,'A Project conversation has its own workspace; there is no earlier managed workspace to restore');
- const container=wechat?{kind:'conversation' as const,conversation_id:session.id,direct:true as const,wechatPersonal:true as const}:await directContainer(db,session,p.userId);
+ const container=personal?{kind:'conversation' as const,conversation_id:session.id,direct:true as const,wechatPersonal:true as const}:await directContainer(db,session,p.userId);
  // Neither is there for a conversation that may read private data: the shared one is never brought into it.
  if(req.restore_workspace&&container.kind==='conversation')throw new ChatTurnError(422,'This conversation has its own workspace; there is no earlier managed workspace to restore');
  const bindingInput={space_id:a.space_id,user_id:p.userId,session_id:session.id,agent_id:agent.id};
  const turnClaims=new PgConversationRuntimeSessionRepository(db);
+ if(!personal&&session.project_id&&req.session_id&&!session.room_id)await turnClaims.lockConversation(a.space_id,session.id);
+ const projectDraft=!personal&&!!session.project_id&&(!req.session_id||await isDraftDirectConversation(db,session));
+ const projectId=session.project_id;
+ const defaults=projectDraft&&projectId
+  ?await directProjectConversationDefault(db,a.space_id,projectId,agent.id,profileId=>
+   req.backend&&req.backend.runtime_profile_id!==profileId ? Promise.resolve([])
+    : backends.listOptions(a.space_id,p.userId,agent.id,projectId,undefined,profileId))
+  :null;
  const backend=await (async()=>{
-  if(!wechat)return backends.resolveBinding({...bindingInput,requested:req.backend??null});
+  if(!personal)return backends.resolveBinding({...bindingInput,requested:req.backend??defaults?.option??null});
   if(!req.backend)
-   throw new ChatTurnError(409,'This is no longer the WeChat personal conversation');
+   throw new ChatTurnError(409,'This is no longer the personal assistant conversation');
   await turnClaims.claimTurn(bindingInput);
   const {previous,backend}=await backends.selectWechatPersonalBinding({...bindingInput,requested:req.backend});
-  if(backend.model_provider_id!==wechat.providerId
-    ||(wechat.providerId&&(backend.runtime_key!=='opencode'||backend.model_name!==wechat.model)))
-   throw new ChatTurnError(409,'The selected WeChat provider or model is unavailable');
+  if(backend.model_provider_id!==personal.providerId
+    ||(personal.providerId&&(backend.runtime_key!=='opencode'||backend.model_name!==personal.model)))
+   throw new ChatTurnError(409,'The selected personal assistant provider or model is unavailable');
   await reconcileWechatPersonalRuntime(db,{
-   spaceId:a.space_id,sessionId:session.id,agentId:agent.id,backend,requestedModel:wechat.model,
+   spaceId:a.space_id,sessionId:session.id,agentId:agent.id,backend,requestedModel:personal.model,
    backendChanged:!!previous&&(previous.runtime_profile_id!==backend.runtime_profile_id
     ||previous.model_provider_id!==backend.model_provider_id),
   });
   return backend;
  })();
  // Explicit requests validate against the picker; saved Claude models are checked against the live session.
- const sessionConfig=await resolveSessionConfig(req.session_config,async()=>backends.sessionConfig(a.space_id,session.id,agent.id),backend.session_config_options??[],backend.runtime_key);
- if(!req.session_id&&req.session_config)await backends.saveSessionConfig(a.space_id,session.id,agent.id,sessionConfig.selections);
+ const sessionConfig=await resolveSessionConfig(req.session_config,
+  async()=>defaults?.session_config??backends.sessionConfig(a.space_id,session.id,agent.id),
+  backend.session_config_options??[],backend.runtime_key);
+ if(((!req.session_id||projectDraft)&&req.session_config)||defaults)await backends.saveSessionConfig(a.space_id,session.id,agent.id,sessionConfig.selections);
  try{assertConversationInputCapabilities(req.input_parts,backend.prompt_capabilities);assertConversationInputResourceTools(req.input_parts,backend.runtime_key);}
  catch(error){capabilityRefusal(error,`Agent '${agent.name}' cannot accept this conversation input: `);}
  const hostDispatch=backend.execution_host_id?await prepareHostConversationDispatch({db,backend,container,sessionId:session.id,spaceId:a.space_id,projectId:req.project_id??null,agentId:agent.id,userId:p.userId}):null;
  if(hostDispatch)await ensureDirectHostGitContext(db,{spaceId:a.space_id,userId:p.userId,session:{id:session.id,space_id:session.space_id,project_id:session.project_id??null,room_id:session.room_id??null,project_folder_id:session.project_folder_id??null},backend,hostDispatch});
- if(!wechat)await turnClaims.claimTurn(bindingInput);
+ if(!personal)await turnClaims.claimTurn(bindingInput);
  const inputs=new ConversationInputService(db as never,config);
  let prepared;
  if(req.input_parts.length>0){
@@ -341,18 +351,18 @@ async function sendTurn(db:Queryable,config:ServerConfig,a:Pick<OperationActor,'
   const verifiedSkills=await assertSelectedSkillsForRecipients(db as never,{space_id:a.space_id,project_id:session.project_id??null,user_id:p.userId,session_id:session.id},[agent.id],req.input_parts);
   prepared=await inputs.prepareMessageParts({spaceId:a.space_id,userId:p.userId,sessionId:session.id,parts:req.input_parts,verifiedSkills});
  }
- const userMessage=wechat
-  ?await sessions.addWechatPersonalMessage(a.space_id,p.userId,session.id,req.message)
+ const userMessage=personal
+  ?await sessions.addWechatPersonalMessage(a.space_id,p.userId,session.id,req.message,personal.requestId,personal.inputFingerprint)
   :await sessions.addMessage(a.space_id,p.userId,session.id,{role:'user',content:req.message});
  if(!userMessage){
-  if(wechat)throw new ChatTurnError(409,'The WeChat personal conversation is unavailable');
+  if(personal)throw new ChatTurnError(409,'The personal assistant conversation is unavailable');
   throw hidden();
  }
  if(prepared)await inputs.attachMessageParts({spaceId:a.space_id,userId:p.userId,sessionId:session.id,messageId:userMessage.id,parts:prepared});
  const runId=await prepareChatRun(db,config,{agentId:agent.id,agentVersionId:agent.current_version_id,spaceId:a.space_id,userId:p.userId,sessionId:session.id,message:req.message,currentMessage:userMessage,
   hasInputResources:prepared?.some(part=>part.kind==='input_resource')===true,projectId:req.project_id,visibility:await directTurnVisibility(db,{spaceId:a.space_id,userId:p.userId,sessionId:session.id,projectId:req.project_id??null}),backend,sessionConfig,hostDispatch,
   // Only a managed container had a cwd to archive, which is the same condition its archive used.
-  wechatAlternatives:wechat?.alternatives,restoreManagedWorkspace:req.restore_workspace&&hostDispatch?{include_workspace:hostDispatch.workspace.kind==='managed'}:null});
+  personalAlternatives:personal?.alternatives,wechatReply:personal?.wechat,restoreManagedWorkspace:req.restore_workspace&&hostDispatch?{include_workspace:hostDispatch.workspace.kind==='managed'}:null});
  if(!await sessions.attachRunToUserMessage({space_id:a.space_id,user_id:p.userId,session_id:session.id,message_id:userMessage.id,run_id:runId}))throw new ChatTurnError(500,'The chat turn could not retain its Run recovery reference');
  if(hostDispatch)await recordHostDispatch(new PgHostThreadRepository(db),hostDispatch.host_thread,{lastRunId:runId,sessionId:session.id,dispatchLockId:hostDispatch.dispatch_lock_id});
  await enqueueTurn(db,{run_id:runId,space_id:a.space_id,user_id:p.userId,agent_id:agent.id});
@@ -384,10 +394,13 @@ async function retryTurn(db:Queryable,config:ServerConfig,a:OperationActor,req:R
  const runtimeProfileId=typeof record(originalModel?.conversation_backend)?.runtime_profile_id==='string'?String(record(originalModel?.conversation_backend)!.runtime_profile_id):null;
  if(!runtimeProfileId)throw new ChatTurnError(409,'Retry context needs review: the original backend is missing');
  let backend:ResolvedConversationBackend;
- try{backend=await new PgConversationBackendRepository(db as never).resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:session.id,agent_id:agent.id,requested:{runtime_profile_id:runtimeProfileId}});}
+ const backends=new PgConversationBackendRepository(db);
+ try{backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:session.id,agent_id:agent.id,requested:{runtime_profile_id:runtimeProfileId}});}
  catch(error){if(error instanceof ConversationBackendError)throw new ChatTurnError(409,`Retry context needs review: ${error.message}`);throw error;}
- // A retry replays the original turn's selections.
- const sessionConfig:ResolvedSessionConfig={...reconcileSavedSessionConfig(originalModel?.acp_session_config,backend.session_config_options??[],backend.runtime_key),source:'saved'};
+ const originalSelections=Array.isArray(originalModel?.acp_session_config)
+  ? originalModel.acp_session_config.filter((option):option is RuntimeSessionConfigSelection=>Boolean(option&&typeof option==='object')):[];
+ const selections=await retryConversationSessionConfig(original,originalSelections,()=>backends.sessionConfig(a.space_id,session.id,agent.id));
+ const sessionConfig:ResolvedSessionConfig={...reconcileSavedSessionConfig(selections,backend.session_config_options??[],backend.runtime_key),source:'saved'};
  try{
   assertConversationInputCapabilities(message.input_parts??[],backend.prompt_capabilities);
   assertConversationInputResourceTools(message.input_parts??[],backend.runtime_key);

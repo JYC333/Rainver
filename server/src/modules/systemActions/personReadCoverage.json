@@ -1,0 +1,3446 @@
+[
+  {
+    "entry": "GET",
+    "path": "/api/v1/academic/papers",
+    "classification": "assistant_read",
+    "reason": "person read academic.papers.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/academic/papers/:objectId",
+    "classification": "assistant_read",
+    "reason": "person read academic.papers.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/academic/papers/:objectId/authors",
+    "classification": "assistant_read",
+    "reason": "person read academic.papers.authors"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/academic/papers/:objectId/citations",
+    "classification": "assistant_read",
+    "reason": "person read academic.papers.citations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/academic/papers/:objectId/cited-by",
+    "classification": "assistant_read",
+    "reason": "person read academic.papers.cited_by"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/acp-agents",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/acp-agents/registry",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/activity",
+    "classification": "assistant_read",
+    "reason": "person read activity.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/activity/",
+    "classification": "assistant_read",
+    "reason": "person read activity.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/activity/:activityId",
+    "classification": "assistant_read",
+    "reason": "person read activity.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-groups",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-groups/:groupId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-groups/:groupId/timeline",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-groups/:groupId/trace",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-roles",
+    "classification": "assistant_read",
+    "reason": "person read agent_roles.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-roles/:roleId",
+    "classification": "assistant_read",
+    "reason": "person read agent_roles.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-roles/:roleId/versions",
+    "classification": "assistant_read",
+    "reason": "person read agent_roles.versions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agent-roles/:roleId/versions/:versionId",
+    "classification": "assistant_read",
+    "reason": "person read agent_roles.version"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/conversation-backends",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/current-version",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/proposals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/runs",
+    "classification": "assistant_read",
+    "reason": "person read agents.agent_runs"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/runtime-profiles",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/:agentId/versions/:versionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/default-assistant/settings",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/runs",
+    "classification": "assistant_read",
+    "reason": "person read agents.runs.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/runs/:runId",
+    "classification": "assistant_read",
+    "reason": "person read agents.runs.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/runtime-default",
+    "classification": "assistant_read",
+    "reason": "person read agents.runtime_default"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/agents/system-assistant",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/artifacts",
+    "classification": "assistant_read",
+    "reason": "person read artifacts.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/artifacts/:artifactId",
+    "classification": "assistant_read",
+    "reason": "person read artifacts.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/artifacts/:artifactId/export",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/ask-space/requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/accounts",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/admin/registration-intents",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/admin/users",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/browser-accounts",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/callback/google",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/capabilities",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/config",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/google",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/introspect",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/keys",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/reauth/status",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/auth/sessions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/boards",
+    "classification": "assistant_read",
+    "reason": "person read boards.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/boards/:boardId",
+    "classification": "assistant_read",
+    "reason": "person read boards.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/boards/:boardId/tasks",
+    "classification": "assistant_read",
+    "reason": "person read boards.tasks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/calendar/events",
+    "classification": "assistant_read",
+    "reason": "person read calendar.events.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/calendar/events/:eventId",
+    "classification": "assistant_read",
+    "reason": "person read calendar.events.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/captures/:activityId/relocation",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/content-access/:resourceType/:resourceId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/content-access/:resourceType/:resourceId/access-logs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/content-access/:resourceType/:resourceId/demotion-disclosures/:confirmationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/context-ops/drilldown",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/context-ops/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/conversation-inputs/media/:mediaId",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/conversation-inputs/voice",
+    "classification": "assistant_read",
+    "reason": "person read conversation_inputs.voice"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/daily-capture-report/reports",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/daily-capture-report/settings",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/deployments/jobs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/deployments/jobs/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/deployments/status",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets/:assetId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets/:assetId/evaluation-cases",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets/:assetId/evaluation-runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets/:assetId/pins",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/assets/:assetId/versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/bundles",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/bundles/:bundleId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/experiences",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/proposals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/selector-decisions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/signals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/signals/:signalId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/strategies",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/targets",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/targets/:targetId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/targets/:targetId/signals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/evolution/validation",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/features",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/focus-areas",
+    "classification": "assistant_read",
+    "reason": "person read focus_areas.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/focus-areas/:focusAreaId",
+    "classification": "assistant_read",
+    "reason": "person read focus_areas.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/focus-areas/:focusAreaId/contents",
+    "classification": "assistant_read",
+    "reason": "person read focus_areas.contents"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/graph/projection",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/graph/view-state",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/home/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/commands/:commandId",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/installations/:runtimeKey/:installation/login/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/ordinary-tools",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/ordinary-tools/:toolId/account",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/ordinary-tools/:toolId/account/session/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/runtime-provisioning/opencode",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/tool-operations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/:hostId/usage",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/execution-targets",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/me/workspaces",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/runtime-changes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/runtime-definitions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/hosts/subscription-usage",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/imported-sessions/:sessionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/instance/source-catalog",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/jobs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/jobs/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/jobs/:jobId/events",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/jobs/handlers",
+    "classification": "assistant_read",
+    "reason": "person read jobs.handlers"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/block-backlinks/:kind/:id",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.block_backlinks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/claims",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.claims.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/claims/:claimId",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.claims.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/claims/:claimId/relations",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.claims.relations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/claims/:claimId/sources",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.claims.sources"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/claims/trajectory",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/entity-links",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.entity_links"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/items",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.items.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/items/:itemId",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.items.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/items/:itemId/backlinks",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.items.backlinks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/items/:itemId/relations",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.items.relations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/items/:itemId/sources",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.items.sources"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes",
+    "classification": "assistant_read",
+    "reason": "person read notes.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId",
+    "classification": "assistant_read",
+    "reason": "person read notes.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/backlinks",
+    "classification": "assistant_read",
+    "reason": "person read notes.backlinks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/block-backlinks",
+    "classification": "assistant_read",
+    "reason": "person read notes.block_backlinks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/block-reference",
+    "classification": "assistant_read",
+    "reason": "person read notes.block_reference"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/links",
+    "classification": "assistant_read",
+    "reason": "person read notes.links"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/promoted",
+    "classification": "assistant_read",
+    "reason": "person read notes.promoted"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/relation-graph",
+    "classification": "assistant_read",
+    "reason": "person read notes.relation_graph"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/revisions",
+    "classification": "assistant_read",
+    "reason": "person read notes.revisions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/notes/:noteId/shares",
+    "classification": "assistant_read",
+    "reason": "person read notes.shares"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/object-relations",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.object_relations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/object-schema/export",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/object-schema/profiles",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.object_profiles.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/object-schema/profiles/:profileId",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.object_profiles.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/objects/:objectId/note-links",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.objects.note_links"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/retrieval/requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/sources",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.sources.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/sources/:sourceId",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.sources.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/sources/:sourceId/items",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.sources.items"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/knowledge/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/learning/items",
+    "classification": "assistant_read",
+    "reason": "person read learning.items.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/learning/objectives",
+    "classification": "assistant_read",
+    "reason": "person read learning.objectives.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me",
+    "classification": "side_effect",
+    "reason": "Refreshes or clears browser session cookies while reading the account"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/conversation",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/item",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/item/results",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/snapshot",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agent-attention/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/agents",
+    "classification": "assistant_read",
+    "reason": "person read agents.mine"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/assistant",
+    "classification": "assistant_account",
+    "reason": "The Assistant's own conversation; account results are re-read for its cards"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/assistant/latest-reply",
+    "classification": "technical",
+    "reason": "Unread-reply badge poll of the Assistant conversation"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/assistant/model",
+    "classification": "assistant_account",
+    "reason": "personal.account.read settings: saved model only, not the option list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/connectors/browser",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/connectors/gmail",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/connectors/wechat",
+    "classification": "assistant_account",
+    "reason": "personal.account.read wechat_connector: the person's own WeChat connection status"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/connectors/wechat/model",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/connectors/wechat/results/:id",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/keyboard-shortcuts/voice_record",
+    "classification": "assistant_account",
+    "reason": "personal.account.read settings: voice shortcut binding"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/notifications",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/pending",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/spaces",
+    "classification": "side_effect",
+    "reason": "Validates and refreshes the browser session while reading"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/tasks",
+    "classification": "assistant_read",
+    "reason": "person read tasks.mine"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/tasks/",
+    "classification": "assistant_read",
+    "reason": "person read tasks.mine"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/me/timeline",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/memory",
+    "classification": "assistant_read",
+    "reason": "person read memory.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/memory/:memoryId",
+    "classification": "assistant_read",
+    "reason": "person read memory.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/memory/:memoryId/versions",
+    "classification": "assistant_read",
+    "reason": "person read memory.versions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/memory/maintenance/jobs/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/memory/retrieval/requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/network-profiles",
+    "classification": "assistant_read",
+    "reason": "person read network_profiles.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/network-profiles/:profileId",
+    "classification": "assistant_read",
+    "reason": "person read network_profiles.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/notes/collections",
+    "classification": "assistant_read",
+    "reason": "person read notes.collections"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/personal-memory-grants",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/personal-memory-grants/:grantId/audit",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/plans",
+    "classification": "assistant_read",
+    "reason": "person read plans.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/plans/:planId",
+    "classification": "assistant_read",
+    "reason": "person read plans.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/plugins",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/plugins/:pluginId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/plugins/effective",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects",
+    "classification": "assistant_read",
+    "reason": "person read projects.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId",
+    "classification": "assistant_read",
+    "reason": "person read projects.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agent-candidates",
+    "classification": "assistant_read",
+    "reason": "person read projects.agent_candidates"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agent-workspace-groups",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agent-workspaces",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agent-workspaces/:workspaceId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agents",
+    "classification": "assistant_read",
+    "reason": "person read projects.agents"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agents/:agentId",
+    "classification": "assistant_read",
+    "reason": "person read projects.agent"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/agents/:agentId/default-model",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/attention",
+    "classification": "assistant_read",
+    "reason": "person read projects.attention"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/board",
+    "classification": "assistant_read",
+    "reason": "person read projects.board"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/brief-versions",
+    "classification": "assistant_read",
+    "reason": "person read projects.brief_versions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/brief-versions/active",
+    "classification": "assistant_read",
+    "reason": "person read projects.brief_versions.active"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/conversations",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/corpus",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/decision-cases",
+    "classification": "assistant_read",
+    "reason": "person read decisions.cases.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/decision-cases/:caseId",
+    "classification": "assistant_read",
+    "reason": "person read decisions.cases.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions/:definitionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions/:definitionId/interpretations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions/:definitionId/runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions/:definitionId/runs/:runId/observations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/experiments/definitions/:definitionId/versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folder-io/:intentId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders",
+    "classification": "assistant_read",
+    "reason": "person read projects.folders"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId",
+    "classification": "assistant_read",
+    "reason": "person read projects.folder"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/drafts/quota",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/execution-config",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file/draft",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file/drafts/:draftId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file/note-backlinks",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file/revisions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/file/revisions/:revisionId/preview",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/git/diff",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/git/status",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/locations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/folders/:folderId/tree",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/graph/combined",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/host-execution-targets",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/imported-sessions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/imported-sessions/extraction",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/information-monitoring",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/information-monitoring/runs/:operationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/candidates",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/candidates/:candidateId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/delta-briefs/:briefId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/delta-briefs/latest",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/focus",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.focus"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/graph",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/open-steps",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.open_steps"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/review-packets/:packetId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/search",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/signals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/iterations",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.iterations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/problem",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.problem"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/research-operations",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/revisions",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.revisions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/steps",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.steps"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/tasks",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.tasks"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/tasks/:taskId/result",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.tasks.result"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/threads/:threadId/work-events",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.threads.work_events"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/workspace-access",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.workspace_access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/inquiry/workspace-threads",
+    "classification": "assistant_read",
+    "reason": "person read inquiry.workspace_threads"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/instruction-versions",
+    "classification": "assistant_read",
+    "reason": "person read projects.instruction_versions"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/instruction-versions/active",
+    "classification": "assistant_read",
+    "reason": "person read projects.instruction_versions.active"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/knowledge-candidate-review-packets/:packetId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/knowledge-candidates",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/knowledge-candidates-review-summary",
+    "classification": "assistant_read",
+    "reason": "person read knowledge.candidates.review_summary"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/knowledge-candidates/:candidateId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/learning-items",
+    "classification": "assistant_read",
+    "reason": "person read projects.learning_items"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/learning-objectives",
+    "classification": "assistant_read",
+    "reason": "person read projects.learning_objectives"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/mainline-room",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/members",
+    "classification": "assistant_read",
+    "reason": "person read projects.members"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/notebook-chat/:runId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/notification-preferences",
+    "classification": "assistant_read",
+    "reason": "person read projects.notification_preferences"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/operations",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/operations/:operationId",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/overview",
+    "classification": "assistant_read",
+    "reason": "person read projects.overview"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/public-summary",
+    "classification": "assistant_read",
+    "reason": "person read projects.public_summary"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/public-summary/editor",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/readers",
+    "classification": "assistant_read",
+    "reason": "person read projects.readers"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/area",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/checklist/:itemId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/claims",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/evidence-matrix",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/operations/:operationId/result",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/query-strategies",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/question/assessment",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/question/assessment/confirmations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/question/impact",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/reading-list",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/reading-list/:sourceItemId/card",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/report-page",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/reports",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/reports/:reportId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/scan-summaries",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/screening-criteria",
+    "classification": "assistant_read",
+    "reason": "person read research.screening_criteria"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/standing",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/workflow",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/research/workflow/:workflowId/checkpoints",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/rooms",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/sources/bindings",
+    "classification": "assistant_read",
+    "reason": "person read projects.source_bindings"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/sources/extraction-profiles",
+    "classification": "assistant_read",
+    "reason": "person read projects.source_extraction_profiles"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/sources/health",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/summary",
+    "classification": "assistant_read",
+    "reason": "person read projects.summary"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/updates",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/:projectId/updates/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/projects/public-summaries",
+    "classification": "assistant_read",
+    "reason": "person read projects.public_summaries"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/assets",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/assets/:assetKey",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/assets/:assetKey/deployments",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/assets/:assetKey/versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method/cli-options",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method/entry",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method/generations/:id",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method/samples/:id",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/prompts/reading-method/trials/:id",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/proposals",
+    "classification": "assistant_read",
+    "reason": "person read proposals.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/proposals/:proposalId",
+    "classification": "assistant_read",
+    "reason": "person read proposals.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/:configId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/:configId/credentials",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/:configId/models",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/plan-usage",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/presets",
+    "classification": "assistant_read",
+    "reason": "person read providers.presets"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/subscription-quota-policy",
+    "classification": "assistant_read",
+    "reason": "person read providers.subscription_quota_policy"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/subscriptions/login/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/task-policies",
+    "classification": "assistant_read",
+    "reason": "person read providers.task_policies"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/providers/vendors",
+    "classification": "assistant_read",
+    "reason": "person read providers.vendors"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/publications",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/publications/:publicationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/queries/:opId",
+    "classification": "technical",
+    "reason": "Generic query transport; each operation is classified separately"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/annotations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/annotations/:annotationId/threads",
+    "classification": "assistant_read",
+    "reason": "person read reader.annotations.threads"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/documents/:documentType/:documentId",
+    "classification": "assistant_read",
+    "reason": "person read reader.documents.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/documents/:documentType/:documentId/annotations",
+    "classification": "assistant_read",
+    "reason": "person read reader.documents.annotations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/documents/:documentType/:documentId/note",
+    "classification": "assistant_read",
+    "reason": "person read reader.documents.note"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/documents/:documentType/:documentId/position",
+    "classification": "assistant_read",
+    "reason": "person read reader.documents.position"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/preferences/appearance",
+    "classification": "assistant_account",
+    "reason": "personal.account.read reader_appearance: the person's own Reader appearance"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/records",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/versions",
+    "classification": "assistant_read",
+    "reason": "person read reader.source_versions.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/source-items/:itemId/versions/:snapshotId",
+    "classification": "assistant_read",
+    "reason": "person read reader.source_versions.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/reader/write-requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/:objectId/identities",
+    "classification": "assistant_read",
+    "reason": "person read relations.identities"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/:objectId/notes",
+    "classification": "assistant_read",
+    "reason": "person read relations.notes"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/:objectId/source-links",
+    "classification": "assistant_read",
+    "reason": "person read relations.source_links"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/affiliations",
+    "classification": "assistant_read",
+    "reason": "person read relations.affiliations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/organizations",
+    "classification": "assistant_read",
+    "reason": "person read relations.organizations.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/organizations/:objectId",
+    "classification": "assistant_read",
+    "reason": "person read relations.organizations.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/people",
+    "classification": "assistant_read",
+    "reason": "person read relations.people.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/people/:objectId",
+    "classification": "assistant_read",
+    "reason": "person read relations.people.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/relations/search",
+    "classification": "assistant_read",
+    "reason": "person read relations.search"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/research/query-evaluations/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/research/query-strategies/:strategyId/providers/:providerKey/attempts",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms",
+    "classification": "assistant_read",
+    "reason": "person read rooms.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId",
+    "classification": "assistant_read",
+    "reason": "person read rooms.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/agent-candidates",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/conversations",
+    "classification": "assistant_read",
+    "reason": "person read rooms.conversations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/conversations/:sessionId/discussions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/conversations/:sessionId/discussions/:discussionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/conversations/:sessionId/messages",
+    "classification": "assistant_read",
+    "reason": "person read rooms.conversation_messages"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/conversations/:sessionId/quota",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/:roomId/invitations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/rooms/pending-approvals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs",
+    "classification": "assistant_read",
+    "reason": "person read runs.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId",
+    "classification": "assistant_read",
+    "reason": "person read runs.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/activities",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/artifacts",
+    "classification": "assistant_read",
+    "reason": "person read runs.artifacts"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/attempts",
+    "classification": "assistant_read",
+    "reason": "person read runs.attempts"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/authorization-requests",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/evaluation",
+    "classification": "assistant_read",
+    "reason": "person read runs.evaluation"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/evaluations",
+    "classification": "assistant_read",
+    "reason": "person read runs.evaluations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/file-preview",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/finalization",
+    "classification": "assistant_read",
+    "reason": "person read runs.finalization"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/finalizations",
+    "classification": "assistant_read",
+    "reason": "person read runs.finalizations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/io",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/live-input",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/proposals",
+    "classification": "assistant_read",
+    "reason": "person read runs.proposals"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/route-decision",
+    "classification": "assistant_read",
+    "reason": "person read runs.route_decision"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/status",
+    "classification": "assistant_read",
+    "reason": "person read runs.status"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/trace",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/turn",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/turn/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/verification",
+    "classification": "assistant_read",
+    "reason": "person read runs.verifications"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runs/:runId/verifications",
+    "classification": "assistant_read",
+    "reason": "person read runs.verifications"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/policies/:scopeType/:scopeId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/policies/:scopeType/:scopeId/versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/preview-requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/room-conversations/:sessionId/retrieval",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/work-contexts/:scopeId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/runtime-context/work-contexts/:scopeId/retrieval",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/catalog",
+    "classification": "assistant_read",
+    "reason": "person read catalog.summary"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/catalog/agent-roles",
+    "classification": "assistant_read",
+    "reason": "person read catalog.agent_roles"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/catalog/capabilities",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/features",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/health",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/notifications/webhooks/policy",
+    "classification": "assistant_read",
+    "reason": "person read notifications.webhook_policy"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/server/web-release/stream",
+    "classification": "technical",
+    "reason": "Live stream or long-poll transport, not a single JSON read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions",
+    "classification": "assistant_read",
+    "reason": "person read sessions.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/:sessionId",
+    "classification": "assistant_read",
+    "reason": "person read sessions.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/:sessionId/execution-context",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/:sessionId/input-files",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/:sessionId/messages",
+    "classification": "assistant_read",
+    "reason": "person read sessions.messages"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sessions/:sessionId/workspace-changes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skill-packages",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skill-packages/:skillPackageId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skill-packages/:skillPackageId/bindings",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skill-packages/:skillPackageId/content",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skill-sources/requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skills/:skillPackageId/local-overlay",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skills/available",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/skills/index",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/briefings",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/briefings/:channelId/:date",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/backfill/plans",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/backfill/plans/:planId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/post-processing/backlog",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/post-processing/decisions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/post-processing/rules",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/post-processing/runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/channels/:channelId/source-runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/custom-source",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/handler-runs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/handler-runs/:runId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/handler-versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/handler-versions/:versionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/recipe-versions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/connections/:connectionId/recipe-versions/:versionId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/custom-source-credentials",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/custom-source-settings/instance",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/custom-source-settings/space",
+    "classification": "assistant_read",
+    "reason": "person read sources.custom_source_settings.space"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/evidence",
+    "classification": "assistant_read",
+    "reason": "person read sources.evidence.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/evidence-links",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/evidence/:evidenceId",
+    "classification": "assistant_read",
+    "reason": "person read sources.evidence.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/followed",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/connections",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/digests",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/monitors",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/oauth/callback",
+    "classification": "technical",
+    "reason": "Authentication/session protocol owned by auth, not account content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/read-audit",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/gmail/selections",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goal-setup/agent-search/:profileId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goal-setup/begin/:creationKey",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goal-setup/legacy/:channelId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goals/:goalId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goals/:goalId/bindings/:bindingId/source-confirmation",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goals/:goalId/theme-rounds",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/goals/:goalId/theme-rounds/:roundId/export",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/items",
+    "classification": "assistant_read",
+    "reason": "person read sources.items.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/items/:itemId",
+    "classification": "assistant_read",
+    "reason": "person read sources.items.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/items/:itemId/processing",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/jobs",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/post-processing/decisions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/project-items",
+    "classification": "assistant_read",
+    "reason": "person read sources.project_items"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/project-source-summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/providers",
+    "classification": "assistant_read",
+    "reason": "person read sources.providers"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/recommendations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/retrieval/requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/source-health",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/sources/source-recipes/primitives",
+    "classification": "assistant_read",
+    "reason": "person read sources.recipe_primitives"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId",
+    "classification": "assistant_read",
+    "reason": "person read spaces.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/automations",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/automations/:automationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/automations/:automationId/fire-requests/:jobId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/automations/:automationId/workflow-executions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/automations/autonomy",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/content-egress",
+    "classification": "assistant_read",
+    "reason": "person read spaces.content_egress"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/information-briefings/personal",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/information-briefings/personal/:briefingId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/information-digests/personal",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/interest-profile",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/members",
+    "classification": "assistant_read",
+    "reason": "person read spaces.members"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/information-briefings",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/information-briefings/:briefingId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/information-digests",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading-compositions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading-compositions/:compositionId/export",
+    "classification": "technical",
+    "reason": "Returns file bytes, not a JSON read; the content's own read entry decides access"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading-compositions/analyses/:briefingId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading-compositions/history",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading-preference",
+    "classification": "assistant_read",
+    "reason": "person read reading.preference"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/deep-reads",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/deep-reads/:operationId",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/deep-reads/:operationId/cancel-eligibility",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/favorites",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/items/:itemId/favorite",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/projects/:projectId/reading/items/:itemId/purposes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/reading",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/retrieval-settings",
+    "classification": "side_effect",
+    "reason": "Lazily creates its row on first read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/snapshot-defaults",
+    "classification": "assistant_read",
+    "reason": "person read spaces.snapshot_defaults"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/spaces/:spaceId/source-annotation/episodes",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/status",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/system-resources",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/system-resources/options",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/system/backups",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/system/commands/:commandId",
+    "classification": "side_effect",
+    "reason": "Writes state while reading (projection refresh, stale-intent settlement or grant expiry)"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/system/instance-settings",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks",
+    "classification": "assistant_read",
+    "reason": "person read tasks.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/",
+    "classification": "assistant_read",
+    "reason": "person read tasks.list"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId",
+    "classification": "assistant_read",
+    "reason": "person read tasks.get"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/artifacts",
+    "classification": "assistant_read",
+    "reason": "person read tasks.artifacts"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/evaluations",
+    "classification": "assistant_read",
+    "reason": "person read tasks.evaluations"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/inquiry-threads",
+    "classification": "assistant_read",
+    "reason": "person read tasks.inquiry_threads"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/plan",
+    "classification": "assistant_read",
+    "reason": "person read tasks.plan"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/proposals",
+    "classification": "assistant_read",
+    "reason": "person read tasks.proposals"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/runs",
+    "classification": "assistant_read",
+    "reason": "person read tasks.runs"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/work",
+    "classification": "assistant_read",
+    "reason": "person read tasks.work"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/tasks/:taskId/work-history",
+    "classification": "assistant_read",
+    "reason": "person read tasks.work_history"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/budget-preview",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/dashboard",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/dimensions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/events",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/operations/totals",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/sessions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/subjects",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/summary",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/usage/timeseries",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/workspace-locations/:locationId/ambient-sessions",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/workspace-locations/:locationId/ambient-sessions/candidates",
+    "classification": "side_effect",
+    "reason": "Calls a Host relay or external service on each read"
+  },
+  {
+    "entry": "GET",
+    "path": "/api/v1/workspace-locations/:locationId/ambient-sessions/offer",
+    "classification": "uncovered",
+    "reason": "Person-visible read not yet shared with the Assistant"
+  },
+  {
+    "entry": "GET",
+    "path": "/health",
+    "classification": "technical",
+    "reason": "Instance health/status/capability probe, not person content"
+  },
+  {
+    "entry": "GET",
+    "path": "/internal/deployment/drain",
+    "classification": "technical",
+    "reason": "Internal service or Host transport authenticated without a person session"
+  },
+  {
+    "entry": "GET",
+    "path": "/internal/hosts/ws",
+    "classification": "technical",
+    "reason": "Internal service or Host transport authenticated without a person session"
+  },
+  {
+    "entry": "query",
+    "path": "agent_data_read.list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "briefing.personal.adoption.preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "briefing.personal.follow_up",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "briefing.project.adoption.preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "briefing.project.follow_up",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "conversation.execution.preflight",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "evolution.asset.resolve",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "evolution.workflow.preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "official_plugin.project_binding.list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "plugin_data_grant.list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.diary.entry.get",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.diary.entry.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.diary.entry.on_this_day",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.diary.reflection.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.account.ledger",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.account.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.book.balances",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.book.list",
+    "classification": "plugin_consent_gate",
+    "reason": "personal plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.book.validate",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.commodity.list",
+    "classification": "plugin_consent_gate",
+    "reason": "personal plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.directive.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.import.get",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.import.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.option.list",
+    "classification": "plugin_consent_gate",
+    "reason": "personal plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.finance_ledger.transaction.list",
+    "classification": "plugin_consent_gate",
+    "reason": "sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.application.get",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.application.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.application.summary",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.contact.list",
+    "classification": "plugin_consent_gate",
+    "reason": "personal plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.contact.list_events",
+    "classification": "plugin_consent_gate",
+    "reason": "personal plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.library.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.mail_fact.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.material.get_generation",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.material.read_note",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_schedule.draft",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_schedule.get",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_schedule.preset",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_schedule.readiness",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_search.get",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity_search.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "plugin.phd_application.opportunity.list",
+    "classification": "plugin_consent_gate",
+    "reason": "non_sensitive plugin query; Agents read it only through the owner's plugin grant (ADR 0030)"
+  },
+  {
+    "entry": "query",
+    "path": "prompt.render_preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "prompt.resolve",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "room.collaboration.get",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "room.settings.read",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "runtime_context.policy.resolve",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "source.backfill.preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "source.gmail.application_updates.execution_options",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "source.gmail.application_updates.project_list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "source.gmail.summary.preview",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "system.actions.list",
+    "classification": "technical",
+    "reason": "Enabled public operation metadata only: action ID, version, title and kind"
+  },
+  {
+    "entry": "query",
+    "path": "workspace.change.get",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "workspace.change.list",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  },
+  {
+    "entry": "query",
+    "path": "workspace.integration.verification.get",
+    "classification": "uncovered",
+    "reason": "Person query operation not yet shared with the Assistant"
+  }
+]

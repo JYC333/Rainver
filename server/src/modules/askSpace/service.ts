@@ -1,4 +1,4 @@
-import {createAskSendAuthority} from "./sendAuthority.js";
+import {createRetrievalSendAuthority} from "../retrieval/sendAuthority.js";
 import type {
   AskSpaceClaimTrajectory,
   AskSpaceDomain,
@@ -95,7 +95,7 @@ interface DomainCtx {
   adaptiveReturn: boolean;
   useCache: boolean;
   egressPolicy: RetrievalEgressPolicy;
-  sendAuthority: ReturnType<typeof createAskSendAuthority>;
+  sendAuthority: ReturnType<typeof createRetrievalSendAuthority>;
   store: ReturnType<typeof resolveProviderCommandStore>;
   rerankEnabled: boolean;
   embeddingDimensions: number;
@@ -153,7 +153,7 @@ export class AskSpaceService {
     const mode = input.mode ?? settings.defaultSearchMode;
     const includeTrace = input.includeTrace ?? settings.includeTrace;
     const adaptiveReturn = input.adaptiveReturn ?? settings.rankingConfig.mechanics.autocut.state === "shipped";
-    const sendAuthority = createAskSendAuthority(this.db, {spaceId:input.spaceId,userId:input.userId});
+    const sendAuthority = createRetrievalSendAuthority(this.db, {spaceId:input.spaceId,userId:input.userId});
     const egressPolicy = { externalEgressEnabled: settings.externalEgressEnabled, authorizeSend:sendAuthority.query };
     const store = resolveProviderCommandStore(this.config);
 
@@ -465,7 +465,7 @@ function sessionContributions(sections: readonly AskSpaceDomainSection[]) {
       citations: section.brief?.citations,
       gap_analysis: section.brief?.gap_analysis,
     });
-    return { domain: section.domain, refs: malformed ? null : refs.map((ref) => ({ object_type: ref.object_type, object_id: ref.object_id })) };
+    return { domain: section.domain, refs: malformed ? null : refs };
   });
 }
 

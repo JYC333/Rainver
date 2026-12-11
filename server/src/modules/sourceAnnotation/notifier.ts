@@ -1,7 +1,8 @@
 import type { Queryable } from "../routeUtils/common.js";
-import { OperationalAlertService } from "../notifications/operationalAlerts.js";
+import { OperationalAlertService, storedAlertDedupeKey } from "../notifications/operationalAlerts.js";
 import { PgSourceAnnotationRepository, type AnnotationEpisodeSummary } from "./repository.js";
 import { ANNOTATION_MAX_ATTEMPTS_PER_EPISODE, type AnnotationWaitReason } from "./retryPolicy.js";
+import { RECOVERY_ALERT_KIND, RECOVERY_DEDUPE_PREFIX, recoveryAttribution } from "./recoveryOrigins.js";
 
 /**
  * One Inbox notification per failure episode and responsible person.
@@ -13,6 +14,11 @@ import { ANNOTATION_MAX_ATTEMPTS_PER_EPISODE, type AnnotationWaitReason } from "
  * as the episode moves and retired when the episode clears, so a person sees
  * one evolving notice rather than one per sweep. A private item of another
  * member never appears in it, and neither does its count.
+ *
+ * Its reason and count are drawn from the items' Source connections, which it
+ * names (`connection_ids`) with how many counted items have none
+ * (`attribution`): what a model read of it is attributed to and judged by
+ * (`annotationRecoveryOrigins`).
  */
 export class SourceAnnotationRecoveryNotifier {
   constructor(private readonly db: Queryable) {}
@@ -24,9 +30,9 @@ export class SourceAnnotationRecoveryNotifier {
     for (const summary of summaries) {
       if (!summary.responsible_user_id) continue;
       const key = dedupeKey(summary);
-      live.add(key);
+      live.add(storedAlertDedupeKey(key));
       await alerts.emit({
-        kind: "source_annotation_recovery",
+        kind: RECOVERY_ALERT_KIND,
         title: title(summary.wait_reason),
         message: message(summary),
         dedupeKey: key,
@@ -41,12 +47,13 @@ export class SourceAnnotationRecoveryNotifier {
           affected_count: summary.affected_count,
           next_retry_at: summary.next_retry_at,
           connection_ids: summary.connection_ids,
+          attribution: recoveryAttribution(summary.unconnected_count),
           retry_available: true,
           pointer: { surface: "library", path: "/library" },
         },
       });
     }
-    for (const key of await alerts.liveDedupeKeys(spaceId, "source_annotation:")) {
+    for (const key of await alerts.liveDedupeKeys(spaceId, RECOVERY_DEDUPE_PREFIX)) {
       if (!live.has(key)) await alerts.clear(spaceId, key);
     }
   }
@@ -56,11 +63,9 @@ export class SourceAnnotationRecoveryNotifier {
  * The alert row already carries its Space, so the key names the person, the
  * episode and the reason: one episode can hold items waiting for different
  * reasons, and each gets its own notice instead of overwriting another's.
- * Short enough that the stored aggregate key is never cut, which is what
- * lets a later sync recognize its own live notices.
  */
 function dedupeKey(summary: AnnotationEpisodeSummary): string {
-  return `source_annotation:${summary.responsible_user_id}:${summary.episode_id}:${summary.wait_reason}`;
+  return `${RECOVERY_DEDUPE_PREFIX}${summary.responsible_user_id}:${summary.episode_id}:${summary.wait_reason}`;
 }
 
 function title(reason: AnnotationWaitReason): string {

@@ -1,9 +1,10 @@
+import { contentReadSql } from "../access/contentAccessSql.js";
 import {
   PgSchedulerTaskStore,
   type SchedulerTaskRow,
   type SchedulerTaskStatus,
 } from "../scheduler/taskStore.js";
-import type { Queryable } from "../routeUtils/common.js";
+import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
 import { computeNextCheckAt } from "./sourceScanCadence.js";
 
 export const SOURCE_CHANNEL_SCAN_TASK_TYPE = "source_channel_scan";
@@ -30,6 +31,24 @@ export const CHANNEL_SCAN_RUNNABLE_SQL = `st.status = 'active'
              AND ej.metadata_json->>'source_channel_id' = ch.id
              AND ej.status IN ('pending', 'running')
         )`;
+
+const CHANNEL_SCAN_TASKS_FROM = `FROM scheduler_tasks st
+       JOIN source_channels ch ON ch.id = st.task_key AND ch.space_id = st.space_id
+       JOIN source_connections sc ON sc.id = ch.source_connection_id AND sc.space_id = ch.space_id`;
+
+export async function countDueSourceConnections(db: Queryable, identity: SpaceUserIdentity): Promise<number> {
+  const result = await db.query<{ count: number }>(
+    `SELECT count(DISTINCT sc.id)::int AS count
+       ${CHANNEL_SCAN_TASKS_FROM}
+      WHERE st.space_id = $1
+        AND st.task_type = $2
+        AND st.next_run_at <= now()
+        AND ${CHANNEL_SCAN_RUNNABLE_SQL}
+        AND ${contentReadSql("source_connection", "sc", "$3")}`,
+    [identity.spaceId, SOURCE_CHANNEL_SCAN_TASK_TYPE, identity.userId],
+  );
+  return result.rows[0]?.count ?? 0;
+}
 
 interface SourceChannelScheduleTarget {
   id: string;
@@ -66,9 +85,7 @@ export async function listDueSourceChannelScanTasks(
   const result = await db.query<SchedulerTaskRow>(
     `SELECT st.id, st.task_type, st.task_key, st.scope_type, st.scope_id, st.space_id, st.user_id, st.status,
             st.next_run_at, st.last_run_at, st.state_json, st.metadata_json, st.created_at, st.updated_at
-       FROM scheduler_tasks st
-       JOIN source_channels ch ON ch.id = st.task_key AND ch.space_id = st.space_id
-       JOIN source_connections sc ON sc.id = ch.source_connection_id AND sc.space_id = ch.space_id
+       ${CHANNEL_SCAN_TASKS_FROM}
       WHERE st.task_type = $1
         AND st.next_run_at IS NOT NULL
         AND st.next_run_at <= $2
@@ -93,6 +110,7 @@ export async function upsertSourceChannelScanTask(
   input: {
     channel: SourceChannelScheduleTarget;
     nextRunAt: string | null;
+    keepNextRunAt?: boolean;
     lastRunAt?: string | null;
     cursor?: Record<string, unknown>;
     watermark?: Record<string, unknown>;
@@ -114,6 +132,7 @@ export async function upsertSourceChannelScanTask(
     userId: input.channel.owner_user_id,
     status,
     nextRunAt: status === "archived" ? null : input.nextRunAt,
+    keepNextRunAt: status === "active" && input.keepNextRunAt === true && existing?.next_run_at != null,
     lastRunAt: input.lastRunAt ?? null,
     stateJson: existing?.state_json ?? {},
     metadataJson: metadata,

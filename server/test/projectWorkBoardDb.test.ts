@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
-import { getProjectBoard, getTaskWorkView } from "../src/modules/projectWork/boardReadModel.js";
+import { getProjectBoard, getProjectMovingCards, getTaskWorkView } from "../src/modules/projectWork/boardReadModel.js";
+import { taskCompletionState } from "../src/modules/projectWork/completion.js";
 import { PgTaskRepository } from "../src/modules/tasks/repository.js";
 import { getProjectUpdates } from "../src/modules/projectWork/updatesReadModel.js";
 import { undoProjectUpdate } from "../src/modules/projectWork/updateUndo.js";
@@ -85,14 +86,14 @@ async function makeRunWithEvaluation(
   return runId;
 }
 
-async function attachOutput(taskId: string, artifactType: string): Promise<void> {
+async function attachOutput(taskId: string, artifactType: string, visibility = "space_shared"): Promise<void> {
   const artifactId = randomUUID();
   await db.pool!.query(
     `INSERT INTO artifacts (
        id, space_id, artifact_type, title, export_formats_json, owner_user_id,
        visibility, created_at, updated_at
-     ) VALUES ($1, $2, $3, 'Result', '[]'::jsonb, $4, 'space_shared', now(), now())`,
-    [artifactId, SPACE, artifactType, OWNER],
+     ) VALUES ($1, $2, $3, 'Result', '[]'::jsonb, $4, $5, now(), now())`,
+    [artifactId, SPACE, artifactType, OWNER, visibility],
   );
   await db.pool!.query(
     `INSERT INTO task_artifacts (id, space_id, task_id, artifact_id, role, created_at)
@@ -223,6 +224,20 @@ describe("project board read model", () => {
     const asMember = await getProjectBoard(db.pool!, { spaceId: SPACE, userId: OTHER }, PROJECT);
     expect(asOwner.cards.map((card) => card.title).sort()).toEqual(["Private", "Shared"]);
     expect(asMember.cards.map((card) => card.title)).toEqual(["Shared"]);
+  });
+
+  it("projects the six highest ranked visible moving cards with Board responsibility and Run access", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    for (let i = 0; i < 8; i++) await makeTask({ id: randomUUID(), assignedAgentId: AGENT });
+    await makeTask({ id: randomUUID(), status: "in_progress", visibility: "private" });
+    await makeTask({ id: randomUUID(), status: "done", assignedAgentId: AGENT });
+    for (const identity of [owner, { spaceId: SPACE, userId: OTHER }]) {
+      const board = await getProjectBoard(db.pool!, identity, PROJECT);
+      const moving = board.cards.filter(card => card.status !== "done" && (card.status === "in_progress" || card.responsible.kind === "agent"))
+        .sort((a, b) => b.active_run_count - a.active_run_count).slice(0, 6)
+        .map(({ id, title, responsible, active_run_count }) => ({ id, title, responsible, active_run_count }));
+      expect((await getProjectMovingCards(db.pool!, identity, PROJECT)).cards).toEqual(moving);
+    }
   });
 
   it("hides another member's private Run on a shared Task", async (ctx) => {
@@ -451,6 +466,33 @@ describe("manual close gate", () => {
 });
 
 describe("task work view", () => {
+  it("reads completion inputs once and respects output visibility", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const task = randomUUID();
+    const requiredOutputs = ["report"];
+    await makeTask({ id: task, requiredOutputs });
+    await makeRunWithEvaluation(task, "accept");
+    await attachOutput(task, "report", "private");
+
+    for (const [viewer, missing] of [[owner, []], [
+      { spaceId: SPACE, userId: OTHER }, ["required_output:report"],
+    ]] as const) {
+      const query = vi.spyOn(db.pool!, "query");
+      try {
+        const view = await getTaskWorkView(db.pool!, viewer, task);
+        expect(query).toHaveBeenCalledTimes(6);
+        expect(view.evaluation?.recommendation).toBe("accept");
+        expect(view.present_outputs).toEqual(missing.length ? [] : requiredOutputs);
+        expect(view.completion).toEqual({ ok: missing.length === 0, missing });
+        expect(view.completion).toEqual(await taskCompletionState(
+          db.pool!, SPACE, task, requiredOutputs, viewer.userId,
+        ));
+      } finally {
+        query.mockRestore();
+      }
+    }
+  });
+
   it("keeps historical stage data stored without exposing a second active state", async (ctx) => {
     if (!db.available) return ctx.skip();
     const task = randomUUID();
@@ -547,6 +589,30 @@ describe("cross-Project task lists", () => {
       assignedToMe: false, q: null, limit: 50, offset: 0,
     });
     expect(page.items.map((task) => task.title)).toContain("Listed");
+  });
+
+  it("filters Task fields before counting and paginating", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const older = randomUUID();
+    const later = randomUUID();
+    await makeTask({ id: older, status: "done" });
+    await makeTask({ id: later, status: "done" });
+    await makeTask({ id: randomUUID(), status: "done" });
+    await db.pool!.query(
+      `UPDATE tasks SET priority='high', risk_level='medium', task_type='research',
+         updated_at=CASE WHEN id=$1 THEN now()-interval '2 days' ELSE now()-interval '1 day' END
+       WHERE id IN ($1,$2)`,
+      [older, later],
+    );
+
+    const repository = new PgTaskRepository(db.pool!);
+    const page = await repository.listTasks(owner, {
+      boardId: null, projectFolderId: null, projectId: null, status: "done",
+      priority: "high", riskLevel: "medium", taskType: "research",
+      assignedToMe: false, q: null, limit: 1, offset: 1,
+    });
+    expect(page.total).toBe(2);
+    expect(page.items.map(task => task.id)).toEqual([older]);
   });
 
   it("scopes both list surfaces to the responsible person, not to anyone who touched it", async (ctx) => {

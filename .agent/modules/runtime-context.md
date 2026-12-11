@@ -233,6 +233,40 @@ contracts remain in `acpRuntimeContextPrompt.test.ts`,
 `remoteHostCliAdapter.test.ts`, `conversationInputService.test.ts` and
 `runtimeContextDeliveryDb.test.ts`.
 
+
+A Project Brief restates what its `source_refs` cite, so it is a standing item
+only while its whole Source lineage reaches this Run's recipient
+(`retrieval/lineageRelease.ts`, `lineageRelease`): every connection it carries
+live, readable by the person and this Run's Agent (`allowed_agent_ids`) and
+consenting to the Run's actual model destination under the Space's egress
+setting, and every Note on the way passing its own gate; an unverifiable
+citation withholds it. Acquisition leaves a Brief that may not out of the plan
+(`releasedBriefIds`, the direct Brief and a pinned or one-off Brief version
+alike), and the Delivery gate rechecks the same rule for the final envelope
+(`authorizeExplicitSource`), holding the connections `FOR SHARE`, so a
+withdrawal between planning and delivery refuses the attempt. Every Brief item
+(the direct Brief, a pinned or a one-off reference) carries one canonical text,
+its version's semantic projection serialized (`projectBriefContextText`), never
+its ids, status, project status, reviewers or timestamps; the renderer sends it
+unchanged, and the envelope's Brief text must equal the version's canonical
+text byte for byte (`briefTextMatchesVersion`), or the attempt is refused with
+409. The Delivery's
+destination is classified as the Run's own (`classifyRunDestination`): a vendor
+CLI or ModelProvider by its binding, and a bound `runtime_key` this server does
+not know as external, so it passes the external-egress gate and each Source's
+external consent. A Brief version
+pinned to a Run or Project and since withheld (unreadable to the person or its
+lineage no longer released) is omitted at acquisition — the rest of the
+context still assembles — while a new explicit pin of it is still refused 404
+(`resolveExplicitReferences`, `withheldBrief: "omit"` only on the acquisition
+paths). A resumed native session that already holds a Brief version is checked
+the same way: `assertResumedResourcesAuthorized` re-runs `lineageRelease` for
+each held Brief against the current Agent and destination, and a withheld one
+raises the resume refusal below, so the session is retired and the next turn
+starts fresh without replaying it. The Room's
+internal Project guidance is built once per message for every recipient and is
+not gated per Agent or destination, so it states only whether a goal is
+defined, never the goal itself.
 ## Knowledge retrieval switch
 
 Whether a conversation searches the knowledge base on its own is the person's
@@ -285,7 +319,18 @@ Evidence Matrix Artifact body as the ordinary Artifact detail reader releases
 it (`artifactBodyReleased`: row ACL, Run Room, Source-derived gate, its
 research call and, recursively, every `input_refs` Artifact, Note, Thread and
 Task with their Source policy, including a Project-less input Artifact's
-owning Task through `task_artifacts`), under `lockArtifactReleaseClosure`; Skill
+owning Task through `task_artifacts`), under `lockArtifactReleaseClosure`, and
+only at the version the Run's queue froze — the body's digest and the Source
+connections it names (`evidence_matrix_sha256`,
+`evidence_matrix_source_connection_ids`, `frozenEvidenceMatrix`; the matrix is
+rewritten in place by every later queue), each of those connections still
+released to the person, the Run's Agent and this Delivery's destination
+(`releasedConnectionIds`). Planning (`loadProjectResearchMatrix`) refuses a
+matrix that is no longer that version and a contract that froze none, so a Run
+queued at A is never planned with B. Only Agent Runs plan through this path;
+the queued research stage Runs are ProviderTask Runs whose request is the
+rendered instruction alone (`researchStageTasks.ts`), which carries no matrix
+body; Skill
 package binding and package
 (compared key-order independently, since the stored plan comes back from
 jsonb); Project Brief/Instruction versions; the Run's own AgentVersion
@@ -293,8 +338,9 @@ instruction; retrieval source, Source policy and egress (a trimmed ranked item
 is compared with the canonical trim) — and finally the retrieval release
 closure. Each owner check takes its `FOR SHARE` locks in that transaction, so
 a concurrent revocation either commits first and is seen or waits for the
-release decision. The gate's outer lock order, all `FOR SHARE`, is the
-canonical release-closure order: the Work Context lock → every Project its
+release decision. The gate takes the Work Context lock and the shared Space
+settings fence before the canonical release-closure row locks (`FOR SHARE`):
+every Project its
 checks lock, with its audience, in id order → this person's Space membership
 → Space → the Run's Folder → Rooms and this person's Room member rows → the
 Run → Setup, Agent, Folder, Project, egress and each item's owner check.
@@ -302,8 +348,9 @@ Projects (`discoverEnvelopeProjects`, `runtimeContext/envelopeAuthority.ts`:
 the Run's and control's Project, the Rooms' Projects, the Project of each
 automation whose workflow the Run belongs to, the Agent's content ACL
 Projects (including its mandatory retained access Project for ordinary Agent content authority; Room-only use instead rests on the locked target Room and its grants), briefing reference/version closures, Reading Method authority, each
-Matrix release closure, Brief/Instruction versions, retrieval items and, for a
-preview, its Work Context's Project and its retrieval release closure) come
+Matrix release closure, Brief/Instruction versions, retrieval items, version-bound
+Project summary citations and, for a preview, its Work Context's Project and
+its retrieval release closure) come
 first because Project archive takes the Project `FOR UPDATE` and then cancels
 its workflow Runs `FOR UPDATE`. Rooms (the Run's conversation Room, a
 `room_recipient` scope's Room, each Matrix closure's Rooms) come before the
@@ -346,6 +393,154 @@ references and `input_resource` descriptors reach the turn either way.
   the target Room lock before Delivery; generic content reads retain their ACL.
 - All acquisition is Space- and instructing-user-scoped and revalidated in the
   Delivery transaction.
+- Ranked Project summaries and summaries carried by a Source post-processing
+  instruction share one version check. Ranked items retain the publication ID
+  and draft version returned by search. Planning drops a hit whose canonical
+  version has already changed, and Delivery and stored preview release
+  require that original binding. Delivery locks their Projects before
+  the Run, then locks the direct publications and the publication or draft rows
+  that citation traversal actually resolved. It pins the cited Source
+  connections, items, snapshots and evidence rows before re-reading lineage,
+  so a concurrent ownership change waits or invalidates the Delivery. A cited
+  Knowledge Source names its connections in its `sources` row: Delivery and
+  stored preview release also pin that Source's root after the evidence rows
+  and then its `sources` row, the order the Source update writer takes them.
+  Every Claim those lineages walk is pinned the same way: its root with the
+  Source roots, then its `claims` row, then its `claim_sources` rows, the order
+  the formal Claim update applier takes them before replacing the edges.
+  Each walked lineage records every Claim's canonical edge tuples as read
+  (`ObjectSourceLineage.claimEdges`, sorted, de-duplicated, no row ids), so
+  every locked re-read here (summaries, Briefs, ranked candidates, a stored
+  preview's Notes) and the physical send recheck refuse a writer that only
+  moved one Claim's edge between targets the Claim set already reaches. A
+  summary citation union resolved in several lineage batches keeps every
+  distinct edge set it read for one Claim, so a writer between batches leaves
+  evidence the locked re-read never matches. Report and read-only release
+  closures do not compare these edges, and the managed tool reply pins the
+  ownership rows without comparing them (`pinSourceOwnership` without
+  `compareClaimEdges`); Delivery and preview keep their own locked comparison.
+  Send admission, the managed tool reply, Delivery and stored preview release
+  also pin every Artifact a walked lineage read metadata from (its owning
+  Project with the lock-only Projects before the Run, its `artifacts` row
+  after the roots and before the `claims`/`sources` rows, or in a Delivery's
+  Note group release closure; an Artifact the Reader Artifact plan already
+  covers keeps that plan's earlier Source content-phase lock, where `artifact`
+  refs sort before `run` refs of the same plan: before its producing Run and,
+  for send admission and the managed reply, the calling Run they pass to that
+  plan; Delivery has already locked the calling Run (`FOR SHARE OF run`) when
+  its Note group closure reaches that phase, so there the Reader Artifact
+  follows the calling Run and precedes only the producing Run),
+  and compare its owner once held with the one snapshot
+  (`discoverArtifactOwnership`) taken before the Project phase: a Delivery's
+  Note group release closure receives that snapshot as `artifacts`, never
+  re-reading owners after the Run as its baseline, so an owner moved to `NULL`
+  or to another Project the reader already holds is a 409 ("Cited Artifact
+  ownership changed"). No product writer changes `artifacts.project_id` (the
+  matrix writers update content and metadata under their `project_id` filter,
+  and the FK's `ON DELETE SET NULL` needs a hard Project delete no server path
+  issues), so that regression moves the owner by a synthetic row update while
+  the reader waits at the Run. Report and read-only release closures do
+  not compare the walked Artifact ids. The formal in-place synthesis requeue
+  (`ProjectResearchSynthesisCoordinator.queue` through `advanceOperation`:
+  research Project `FOR UPDATE`, then the Operation row, then the matrix
+  rewrite of its `source_connection_ids`) therefore waits at that Project for a
+  reader holding its share, or holds it first, so the reader waits in its
+  Project phase before the Run and rediscovers the committed rewrite
+  (Delivery 409, preview withheld, a reply's summary withheld). The regressions
+  assert that waiting statement is the audience share `lockProjectAudience`
+  takes (`SELECT owner_user_id FROM projects … FOR SHARE`), that the Run is
+  still free, and the refusal reason in each order separately. Requeue
+  first: the current read request, which waited in its Project phase,
+  rediscovers the committed rewrite under its locks and is refused "Invocation
+  Delivery Project summary changed after planning" by the Delivery authorizer,
+  or by the preview's `authorizePreviewRelease` beneath its public
+  `{result:null, withheld:1}`. Reader first: that read is delivered and
+  commits, the requeue then commits, and a new read request reusing the
+  original planned envelope is refused "Invocation Delivery retrieval source
+  policy lineage changed after planning" (its recorded
+  `source_connection_ids` no longer match the summary's current ones), again
+  with the preview withheld. The owning
+  Project never counts as isolated Room content. Protected by real-PostgreSQL
+  concurrency regressions over synthetic fixtures through the formal requeue
+  in both orders for each entry: Delivery with and without a Note group and
+  preview (`runtimeContextPreviewReleaseDb.test.ts`); the managed reply (reader
+  first through the reply guard or a Brief reply already holding the cited
+  row; requeue first, a lexical Search reply with no Provider stage and a
+  Brief reply whose admitted synthesis request is parked in flight, each
+  waiting at that audience share with no Space egress advisory lock, then
+  withholding the rewritten summary, with the Brief's answer, and keeping the
+  rest of the page); and physical send admission (admission first; requeue
+  first, a Brief's synthesis admission waiting at the same audience share
+  after the Space egress advisory lock, then sending nothing)
+  (`managedRetrievalSendDb.test.ts`). Row-level cases
+  there call `ensureEvidenceMatrix` alone, without the Project lock every
+  formal caller takes first: they prove the reader's `artifacts` row share and
+  the locked recheck, never the formal order. `askSendFenceDb.test.ts` covers a
+  same-connection Artifact move ignored by a read-only closure and refused by
+  the pinning closures; the preview file also covers the isolated-Room content
+  check.
+  When a Delivery has a Note group (`noteGroups`, formed only with a Delivery
+  viewer, from exactly three inputs: each ranked Note; each Note an
+  instruction-bound summary binding records in `source_note_ids`; and each
+  Note cited by the walked lineage of a ranked or instruction-bound summary,
+  an envelope or resumed Brief, or a ranked Note), the roots and rows join
+  that group's single release closure
+  instead, and their Projects are discovered with the other lock-only Projects
+  before the Run. Any other ranked candidate (Knowledge item, Source, Claim,
+  Inquiry Thread, Memory entry, Source item or Evidence) whose walked lineage
+  reaches a Note does not add that Note to the group, so it never forms a
+  Note group by itself; its walk joins the ordered plan below. A stored
+  preview walks the ranked Note's full lineage the
+  same way (`prepareProjectSourceDelivery` without a Delivery viewer): its
+  connections, Source rows, Knowledge Source roots and `sources` rows and
+  Claim anchors join the preview's own retrieval release closure as lock-only
+  pins (`RetrievalReleaseOptions.lineagePins`), even when the Note is the only
+  path to that Source. The Note lineage is the same walk as every ranked
+  candidate's below, so its connections, Source rows, roots,
+  `claims`/`sources` rows and Claim edges are already taken in the first
+  ordered lock plan with a summary's or Brief's; the closure only holds them
+  again. A Note-only Claim A that sorts before a summary's Claim B is
+  therefore never taken after B. Their Projects are taken before the Run and never count
+  as isolated Room content. Once the closure is held, the Note lineage is read
+  again; drift is a 409 and the preview is withheld. Every ranked
+  candidate's per-item gate locks its own root and reads its whole walked
+  lineage (a ranked Claim A citing Claim B through `claim_sources` reads B's
+  edges). Before the first content root lock, Delivery and stored preview walk
+  those lineages too: the connections and Source item/snapshot/evidence rows
+  they reach (a ranked Source item or Evidence itself included) join the
+  summary and Brief Source rows, every Space object they reach (the
+  candidate's own Knowledge root, cited Claims and their evidence objects)
+  joins the one sorted root order with the summary, Brief and Note anchors,
+  and each walked Claim and Knowledge Source adds its `claims` or `sources`
+  row and Claim edges as above. Every stored preview, ranked Notes included,
+  and every Delivery with no Note group take the plan directly in `pin`
+  (connections → items → snapshots → evidence → roots → `artifacts` →
+  `claims` → `sources` → `claim_sources`), whose root lock covers only `space_objects` rows (Knowledge
+  Source and Claim anchors and the Space objects ranked lineages reach); a
+  Delivery with a Note group passes its Source rows to that group's release
+  closure (`additional`), whose Projects are found before the Run. A
+  reader therefore never holds one root while waiting for another the formal
+  Claim applier (roots `FOR UPDATE` sorted by id) takes first, and never
+  holds a Knowledge Source's `sources` row while waiting for a Source item the
+  formal document merge took `FOR UPDATE` before updating that row (a ranked
+  Evidence's gate locks the Evidence before its item, but the plan already
+  holds both). The ranked lineages are read again under the locks; drift is a 409
+  after resumed-Brief refusal and before the summary and isolation checks.
+  These roots are lock-only. It refuses changed or unresolved
+  lineage on the locked read. The post-processing gate also checks current
+  Source policy for the person, Agent and model destination. Projects needed
+  only to lock cited summary versions, Knowledge Source roots or Claim anchors do not change
+  isolated Room eligibility.
+- Project Briefs in the envelope and Briefs already held by a resumed vendor
+  session join the same Source ownership lock phase, including cited Knowledge
+  Source roots and `sources` rows and walked Claim anchors. Delivery checks the held
+  Brief set again under the Run lock and authorizes from the re-read lineage.
+  A Brief's citations can reach already-bound summary versions through a
+  stored retrieval Artifact. Delivery locks those publication dependencies
+  in the same order as ranked and post-processing summaries.
+  A concurrent ownership change requests a fresh read. A Brief whose current
+  policy refuses delivery still blocks resume and retires the session, even
+  when the new envelope also carries that Brief or a stale ranked summary.
 - Retrieval injection is audited before the items are returned: cross-person
   rows go to B11's `content_access_logs`; in execution mode the executing Run is
   passed so the person's own injected rows are attributed in the owner's
@@ -464,7 +659,9 @@ target, parked session, or reported outcome. An interleaved launch on the same
 thread belongs to the session it requested or reported. Every autonomous
 resource exposed by those Deliveries must still be authorized by the current
 Delivery. Withdrawal, removal, an unavailable previously delivered Data Pack,
-or egress refusal blocks native resume with 409. A historical explicit
+or egress refusal blocks native resume with 409; so does a held Project Brief
+version whose Source lineage no longer reaches this Agent and destination. A
+historical explicit
 selection is rechecked against the original message, its author’s effective
 binding and package hash in the current scope. It need not be selected again.
 When explicit and autonomous use share a package, the snapshot records both
@@ -488,3 +685,9 @@ selections; plugin disable, unbind, Room removal and a Run outside its Project
 in acquisition, preview and both gates), `roleSystemResources.test.ts` (pack
 hashes, allowlists, Role/resource agreement across the catalog, declaration
 limits, the Skill and Role evidence rules).
+
+
+Isolated retrieval evaluates a batch of candidate IDs together before ranking and checks the
+returned items again at delivery. Each item keeps its own Project set, including active shares,
+its Folder and an evidence item's source item, snapshot and source object. A candidate with
+no Project or with any Project outside the selected scope is excluded.

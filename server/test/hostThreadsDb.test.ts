@@ -931,6 +931,15 @@ describe("host_threads owner constraints", () => {
     await expect(events.append(thread.id, runId, [{ event_type: "status", status: "timed_out" }], 1)).resolves.toEqual([]);
     const current = await events.append(thread.id, runId, [{ event_type: "status", status: "run_started" }], 2);
     expect(current).toEqual([expect.objectContaining({ attempt_number: 2, status: "run_started" })]);
+    // Each event names the launch writing it: a resumed attempt's next launch is its own.
+    const [launchA, launchB] = [randomUUID(), randomUUID()];
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE run_id = $1 AND attempt_number = 2`, [runId, launchA]);
+    await events.append(thread.id, runId, [{ event_type: "assistant_text", text: "A" }], 2);
+    await db.pool.query(`UPDATE run_attempts SET launch_id = $2 WHERE run_id = $1 AND attempt_number = 2`, [runId, launchB]);
+    await events.append(thread.id, runId, [{ event_type: "assistant_text", text: "B" }], 2);
+    const launches = await db.pool.query<{ text: string | null; launch_id: string | null }>(
+      `SELECT text, launch_id FROM host_thread_events WHERE run_id = $1 ORDER BY event_index`, [runId]);
+    expect(launches.rows).toEqual([{ text: null, launch_id: null }, { text: "A", launch_id: launchA }, { text: "B", launch_id: launchB }]);
 
     const runs = new PgRunRepository(db.pool);
     await expect(runs.appendRunEvent({ run_id: runId, space_id: SPACE, attempt_number: 1, event_type: "tool_call_started", status: "running" }))
@@ -1938,6 +1947,256 @@ describe('durable workspace integration',()=>{
   const mergeId=(await enqueueWorkspaceIntegration(db.pool,w.changeSetId,SPACE,OWNER))!;
   return {run,w,mergeId};
  }
+ it.for(['publishes','exits','recovers'] as const)('queues a saved batch from a human click without a chat turn: Agent %s',async (mode,ctx)=>{
+  if(!db.available)return ctx.skip();
+  const {run,w,mergeId}=await integration();
+  await db.pool.query('DELETE FROM jobs WHERE payload_json->>\'merge_id\'=$1',[mergeId]);
+  await db.pool.query('DELETE FROM task_merges WHERE id=$1',[mergeId]);
+  await db.pool.query(`UPDATE hosts SET last_heartbeat_at=now(),capabilities_json=capabilities_json||'{"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
+  await new PgRoomRepository(db.pool).addAgentMember({space_id:SPACE,room_id:roomId,agent_id:AGENT,role:'member'});
+  await db.pool.query(`INSERT INTO agent_runtime_profiles (id,space_id,agent_id,name,runtime_key,backend_mode,execution_host_id,
+   workspace_location_id,workspace_mode,runtime_installation,runtime_config_json,runtime_policy_json,enabled,is_default,created_at,updated_at)
+   VALUES ($1,$2,$3,'Conversation backend','claude_code','runtime_native',$4,$5,'location','own','{}','{}',true,false,now(),now())`,[DISPATCH_PROFILE,SPACE,AGENT,HOST,LOCATION]);
+  const grants=['workspace.change.get','workspace.change.complete','workspace.integration.retry'];
+  await db.pool.query(`UPDATE runs SET status='succeeded',ended_at=now(),runtime_key='claude_code',runtime_profile_id=$2,requested_runtime_profile_id=$2,
+   permission_snapshot_json=$3::jsonb WHERE id=$1`,[run.id,DISPATCH_PROFILE,JSON.stringify({tool_grants:grants.map(action_id=>({action_id}))})]);
+  const {revision}=(await db.pool.query("UPDATE workspace_change_sets SET state='open',completion_basis=NULL WHERE id=$1 RETURNING revision",[w.changeSetId])).rows[0]!;
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
+  const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
+  const {sessionActor,runActor}=await import('../src/modules/systemActions/operations/actor.js');
+  const {advanceWorkspaceIntegration}=await import('../src/modules/hosts/workspaceIntegrations.js');
+  const engine=await operationRuntime(config),actor=sessionActor({spaceId:SPACE,userId:OWNER}),key=randomUUID();
+  const input={change_set_id:w.changeSetId,expected_revision:revision,summary:'Merge saved changes',background:true};
+  const click=(idempotencyKey=key)=>engine.execute('workspace.change.complete',input,actor,randomUUID(),idempotencyKey);
+  await db.pool.query("UPDATE runs SET status='waiting_for_review' WHERE id=$1",[run.id]);
+  expect(await click(randomUUID())).toMatchObject({http_status:409,body:{error:{metadata:{code:'run_waiting_for_review'}}}});
+  await db.pool.query("UPDATE runs SET status='running' WHERE id=$1",[run.id]);
+  expect(await click(randomUUID())).toMatchObject({http_status:409,body:{error:{metadata:{code:'run_active'}}}});
+  await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1",[run.id]);
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='pending' WHERE run_id=$1",[run.id]);
+  expect(await click(randomUUID())).toMatchObject({http_status:409,body:{error:{metadata:{code:'checkpoint_pending'}}}});
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved' WHERE run_id=$1",[run.id]);
+  const receipt=await click();expect(receipt.http_status,JSON.stringify(receipt.body)).toBe(200);
+  expect((await click()).replayed).toBe(true);
+  expect((await click(randomUUID())).http_status).toBe(409);
+  const merge=(await db.pool.query('SELECT * FROM task_merges WHERE change_set_id=$1',[w.changeSetId])).rows[0]!;
+  expect(merge).toMatchObject({status:'queued',source_commit:'b'.repeat(40),base_commit:'a'.repeat(40),target_ref:'refs/heads/dev',
+   detail_json:{background_merge_run_id:expect.any(String),publication_plan:{strategy:'rebase'}}});
+  const continuation=merge.detail_json.background_merge_run_id;
+  expect(await new PgRunRepository(db.pool).getRun(SPACE,continuation)).toMatchObject({
+   status:'queued',session_id:CONVERSATION,execution_kind:'agent',agent_id:AGENT,instructed_by_user_id:OWNER,
+  });
+  expect((await db.pool.query('SELECT id FROM runs WHERE cause_run_id=$1',[run.id])).rows).toEqual([{id:continuation}]);
+  expect((await db.pool.query('SELECT role FROM messages WHERE session_id=$1',[CONVERSATION])).rows).toEqual([]);
+  await expect(advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).rejects.toThrow('integration_background_agent_running');
+  if(mode!=='exits'){
+   const {ensureExecutionWorkspace}=await import('../src/modules/projectFolders/executionWorkspaces.js');
+   const {processNativeWorkspaceRequest}=await import('../src/modules/hosts/workspaceNativeIntegration.js');
+   const {sharedHostConnectionRegistry:hosts}=await import('../src/modules/hosts/connectionRegistry.js');
+   const {PgRouteDecisionRepository}=await import('../src/modules/routing/repository.js');
+   const runs=new PgRunRepository(db.pool);
+   const queued=(await runs.getAgentRun(SPACE,continuation))!;
+   const routed=await new PgRouteDecisionRepository(db.pool).routeRun(queued);
+   expect(routed.runtime_profile_id).toBe(DISPATCH_PROFILE);
+   const claim=await runs.claimRunExecution({space_id:SPACE,run_id:continuation,started_at:new Date().toISOString()});
+   expect(claim,JSON.stringify(claim)).toMatchObject({outcome:'started'});
+   const live=(await runs.getRun(SPACE,continuation))!;
+   const binding=await ensureExecutionWorkspace(db.pool,live,HOST,LOCATION);
+   expect(binding.workspace.id).toBe(w.workspace.id);
+   expect(binding.changeSetId).not.toBe(w.changeSetId);
+   const base='b'.repeat(40),candidate='c'.repeat(40),onto='d'.repeat(40);
+   await db.pool.query('UPDATE execution_workspace_runs SET launch_sequence=1 WHERE run_id=$1',[continuation]);
+   await db.pool.query('UPDATE workspace_change_sets SET base_commit=$2 WHERE id=$1',[binding.changeSetId,base]);
+   const originalRequest=hosts.requestTaskBranch,originalCommand=hosts.runHostCommand;
+   hosts.requestTaskBranch=async(_host,type,raw):Promise<any>=>{
+    const f=raw as any;
+    if(type==='execution_workspace_command')return {ok:true,commit:base,launch_info:{...binding.ref,
+     branch:'rainver/workspace',start_commit:base,target_ref:'refs/heads/dev',workspace_location_id:LOCATION,launch_sequence:1}};
+    if(f.action==='native_prepare'){
+     expect(f).toMatchObject({publication_strategy:'rebase',submitted_commit:base,submitted_base:'a'.repeat(40),base_commit:base});
+     return {ok:true,outcome:'rebased',source_commit:candidate,base_commit:onto,
+      publication:{strategy:'rebase',chain_tip:candidate,chain_length:1},candidate_commit:candidate,onto_commit:onto,conflicted_files:[]};
+    }
+    expect(f).toMatchObject({action:'native_publish',target_ref:'refs/heads/dev',verified_commit:candidate,publication_chain_tip:candidate});
+    return {ok:true,outcome:'merged',candidate_commit:candidate,onto_commit:onto,conflicted_files:[]};
+   };
+   hosts.runHostCommand=async()=>({ok:true,exit_code:0,timed_out:false,stdout:'',stderr:'',error:null}) as any;
+   try{
+    const agent=await runActor(db.pool,live);
+    const denied=await engine.execute('workspace.change.complete',{change_set_id:binding.changeSetId,
+     expected_revision:binding.changeRevision,summary:'Outside the selected batch',action:'prepare'},agent,randomUUID(),randomUUID());
+    expect(denied.http_status).toBe(404);
+    const complete=async(action:'prepare'|'publish')=>{
+     const {revision}=await db.pool.query('SELECT revision FROM workspace_change_sets WHERE id=$1',[w.changeSetId]).then(r=>r.rows[0]!);
+     const result=await engine.execute('workspace.change.complete',{change_set_id:w.changeSetId,expected_revision:revision,
+      action,summary:'Merge saved changes',...(action==='publish'?{verification:{commit:candidate,checks:[{command:'pnpm test',summary:'Passed'}],note:'Checked the candidate'}}:{})},
+      agent,randomUUID(),randomUUID());
+     expect(result.http_status,JSON.stringify(result.body)).toBe(200);
+     await processNativeWorkspaceRequest(db.pool,config,w.changeSetId,SPACE,(result.body as any).data.progress.request_id,hosts);
+    };
+    await complete('prepare');
+    expect(await row(merge.id)).toMatchObject({status:'verifying',task_commit:candidate});
+    expect((await db.pool.query('SELECT role FROM messages WHERE session_id=$1',[CONVERSATION])).rows).toEqual([]);
+    if(mode==='recovers'){
+     const now=new Date().toISOString();
+     const ended=(await runs.publishRunTerminal({space_id:SPACE,run_id:continuation,status:'failed',
+      error_json:{error_code:'run_timed_out'},completed_at:now}))!;
+     const {PgRunSupervisor}=await import('../src/modules/runs/supervisor.js');
+     expect(await new PgRunSupervisor(db.pool).supervise({run:ended,attempt_number:1,
+      evaluation:{outcome_status:'failed',failure_reason_code:'run_timed_out'}})).toBeNull();
+     // A prior release can already have parked the exact same ended attempt.
+     expect(await runs.holdRunForSupervisorReview({space_id:SPACE,run_id:continuation,updated_at:now,
+      reason_code:'run_timed_out',message:'Legacy generic review'})).toMatchObject({status:'waiting_for_review'});
+     await expect(advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).rejects.toThrow('integration_background_agent_running');
+     expect(await row(merge.id)).toMatchObject({status:'verifying',task_commit:candidate});
+     expect(await runs.getRun(SPACE,continuation)).toMatchObject({status:'failed'});
+     await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved',checkpoint_commit=$2 WHERE run_id=$1",[continuation,candidate]);
+     await expect(advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).rejects.toThrow('integration_background_agent_running');
+     const recovered=(await row(merge.id))!;
+     const next=recovered.detail_json.background_merge_run_id;
+     expect(next).not.toBe(continuation);
+     expect(recovered).toMatchObject({status:'queued',source_commit:candidate,base_commit:onto,target_ref:'refs/heads/dev',
+      detail_json:{background_merge_retries:1,publication_plan:{strategy:'rebase'}}});
+     expect(await runs.getRun(SPACE,continuation)).toMatchObject({status:'failed'});
+     expect((await new PgRouteDecisionRepository(db.pool).routeRun((await runs.getAgentRun(SPACE,next))!)).runtime_profile_id).toBe(DISPATCH_PROFILE);
+     await expect(advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).rejects.toThrow('integration_background_agent_running');
+     expect((await row(merge.id))!.detail_json.background_merge_run_id).toBe(next);
+     await db.pool.query("UPDATE runs SET status='failed',ended_at=now(),error_json='{\"error_code\":\"run_timed_out\"}'::jsonb WHERE id=$1",[next]);
+     await advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE);
+     expect(await row(merge.id)).toMatchObject({status:'failed',detail_json:{error:'integration_retry_exhausted'}});
+     return;
+    }
+    await complete('publish');
+    expect(await row(merge.id)).toMatchObject({status:'merged',merged_commit:candidate});
+    expect(await advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE)).toEqual({skipped:true});
+    expect((await db.pool.query('SELECT role,metadata_json FROM messages WHERE session_id=$1',[CONVERSATION])).rows)
+     .toEqual([{role:'system',metadata_json:expect.objectContaining({execution_details:expect.objectContaining({outcome:'integrated',run_id:continuation,checks_passed:1})})}]);
+   }finally{hosts.requestTaskBranch=originalRequest;hosts.runHostCommand=originalCommand;}
+   return;
+  }
+  await db.pool.query("UPDATE runs SET status='failed',ended_at=now() WHERE id=$1",[continuation]);
+  await advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE);
+  await advanceWorkspaceIntegration(db.pool,config,merge.id,SPACE);
+  expect((await db.pool.query('SELECT state,source_commit FROM workspace_change_sets WHERE id=$1',[w.changeSetId])).rows[0])
+   .toMatchObject({state:'blocked',source_commit:'b'.repeat(40)});
+  const messages=(await db.pool.query('SELECT role,metadata_json FROM messages WHERE session_id=$1',[CONVERSATION])).rows;
+  expect(messages).toEqual([{role:'system',metadata_json:expect.objectContaining({execution_details:expect.objectContaining({
+   outcome:'failed',reason:'integration_current_run_ended',run_id:continuation,
+  })})}]);
+ });
+ it('projects and enforces a later unsettled Run sharing a finished turn\'s saved batch',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const {run,w,mergeId}=await integration();
+  await db.pool.query('DELETE FROM jobs WHERE payload_json->>\'merge_id\'=$1',[mergeId]);
+  await db.pool.query('DELETE FROM task_merges WHERE id=$1',[mergeId]);
+  await db.pool.query(`UPDATE hosts SET last_heartbeat_at=now(),capabilities_json=capabilities_json||'{"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
+  await new PgRoomRepository(db.pool).addAgentMember({space_id:SPACE,room_id:roomId,agent_id:AGENT,role:'member'});
+  await db.pool.query(`UPDATE runs SET status='succeeded',ended_at=now(),permission_snapshot_json=$2::jsonb WHERE id=$1`,
+   [run.id,JSON.stringify({tool_grants:['workspace.change.get','workspace.change.complete'].map(action_id=>({action_id}))})]);
+  const {revision}=(await db.pool.query("UPDATE workspace_change_sets SET state='open',completion_basis=NULL WHERE id=$1 RETURNING revision",[w.changeSetId])).rows[0]!;
+  // A later turn's Run continues the same open batch.
+  const later=randomUUID();await seedRun(db.pool,{id:later,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
+  await db.pool.query(`UPDATE runs SET project_id=$2,session_id=$3,workspace_location_id=$4,instructed_by_user_id=$5,contract_snapshot_json='{"execution_workspace_version":1}' WHERE id=$1`,[later,PROJECT,CONVERSATION,LOCATION,OWNER]);
+  await db.pool.query(`INSERT INTO execution_workspace_runs (run_id,workspace_id,space_id,change_set_id,start_commit,checkpoint_state) VALUES ($1,$2,$3,$4,$5,'saved')`,[later,w.workspace.id,SPACE,w.changeSetId,'b'.repeat(40)]);
+  const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
+  const {operationRuntime}=await import('../src/modules/systemActions/operations/runtime.js');
+  const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
+  const {workspaceChangesForRun}=await import('../src/modules/projectFolders/workspaceReadModel.js');
+  const engine=await operationRuntime(config),actor=sessionActor({spaceId:SPACE,userId:OWNER});
+  const click=()=>engine.execute('workspace.change.complete',{change_set_id:w.changeSetId,expected_revision:revision,summary:'Merge saved changes',background:true},actor,randomUUID(),randomUUID());
+  // The finished turn reads the batch through its own Run, which has settled.
+  const readThroughFinished=async()=>(await workspaceChangesForRun(db.pool,run,OWNER)).find(change=>change.change_set_id===w.changeSetId)?.merge_blocker;
+  for(const [status,checkpoint,code] of [['running','saved','run_active'],['waiting_for_review','saved','run_waiting_for_review'],['succeeded','pending','checkpoint_pending']] as const){
+   await db.pool.query('UPDATE runs SET status=$2 WHERE id=$1',[later,status]);
+   await db.pool.query('UPDATE execution_workspace_runs SET checkpoint_state=$2 WHERE run_id=$1',[later,checkpoint]);
+   expect(await readThroughFinished(),status).toBe(code);
+   expect(await click(),status).toMatchObject({http_status:409,body:{error:{metadata:{code}}}});
+  }
+  await db.pool.query("UPDATE execution_workspace_runs SET checkpoint_state='saved' WHERE run_id=$1",[later]);
+  expect(await readThroughFinished()).toBeNull();
+  expect((await db.pool.query('SELECT state,revision FROM workspace_change_sets WHERE id=$1',[w.changeSetId])).rows[0]).toEqual({state:'open',revision});
+ });
+ it('shares target integration status across conversation lists independently of finished Runs', async ctx => {
+  if (!db.available) return ctx.skip();
+  const { run, w, mergeId } = await integration();
+  const { loadWorks } = await import('../src/modules/agentAttention/readStateService.js');
+  const { RoomService } = await import('../src/modules/rooms/service.js');
+  const rooms = new RoomService(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), db.pool);
+  await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1", [run.id]);
+  async function expectLists(status: string | undefined, group: string) {
+    const [works, conversations] = await Promise.all([
+      loadWorks(db.pool, OWNER),
+      rooms.listProjectConversations({ spaceId: SPACE, userId: OWNER }, PROJECT, { limit: 20, offset: 0 }),
+    ]);
+    expect(works.find(item => item.identity.source_id === CONVERSATION)).toMatchObject({
+      group,
+    });
+    expect(works.find(item => item.identity.source_id === CONVERSATION)?.workspace_integration_status).toBe(status);
+    expect(conversations.items.find(item => item.id === CONVERSATION)?.workspace_integration_status).toBe(status);
+  }
+  await expectLists('waiting', 'working');
+  const target = { space_id: SPACE, identity: { kind: 'session' as const, source_id: CONVERSATION } };
+  const [display] = await loadWorks(db.pool, OWNER, undefined, target);
+  const [receipt] = await loadWorks(db.pool, OWNER, undefined, target, 'read_state');
+  expect(receipt!.identity).toEqual(display!.identity);
+  expect(receipt!.read_states).toEqual(display!.read_states);
+  expect(display!.workspace_integration_status).toBe('waiting');
+  expect(receipt!.workspace_integration_status).toBeUndefined();
+  await db.pool.query("UPDATE workspace_change_sets SET state='integrating' WHERE id=$1", [w.changeSetId]);
+  await db.pool.query(`UPDATE task_merges SET status='verifying',detail_json='{"verification":{"status":"passed"}}' WHERE id=$1`, [mergeId]);
+  await expectLists('verifying', 'working');
+  await db.pool.query(`UPDATE workspace_change_sets SET verification_json='{"native_progress":{"action":"prepare","status":"pending"}}' WHERE id=$1`, [w.changeSetId]);
+  await expectLists('preparing', 'working');
+  await db.pool.query(`UPDATE workspace_change_sets SET verification_json='{"native_progress":{"action":"prepare","status":"prepared"}}' WHERE id=$1`, [w.changeSetId]);
+  await expectLists('needs_attention', 'idle');
+  await db.pool.query("UPDATE runs SET status='waiting_for_review',ended_at=now(),error_json='{\"error_code\":\"run_timed_out\",\"supervisor_review\":true}' WHERE id=$1",[run.id]);
+  await expectLists('review_required', 'needs_you');
+  const reviewing = await rooms.listProjectConversations({ spaceId:SPACE,userId:OWNER }, PROJECT, { limit:20,offset:0 });
+  expect(reviewing.items.find(item => item.id === CONVERSATION)?.is_running).toBe(false);
+  const { workspaceChangesForRun } = await import('../src/modules/projectFolders/workspaceReadModel.js');
+  expect(await workspaceChangesForRun(db.pool,run,OWNER)).toEqual([expect.objectContaining({state:'integrating',integration_detail:expect.objectContaining({verification_pause:'review_required'})})]);
+  const { operationRuntime } = await import('../src/modules/systemActions/operations/runtime.js');
+  const { sessionActor } = await import('../src/modules/systemActions/operations/actor.js');
+  const engine=await operationRuntime(loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+  const pausedReceipt=await engine.execute('workspace.change.get',{change_set_id:w.changeSetId},sessionActor({spaceId:SPACE,userId:OWNER}),randomUUID(),undefined);
+  expect(pausedReceipt).toMatchObject({http_status:200,body:{data:{verification_pause:'review_required',can_retry:false}}});
+  await db.pool.query("UPDATE runs SET status='running',ended_at=NULL,error_json=NULL WHERE id=$1",[run.id]);
+  await expectLists('verifying', 'working');
+  await db.pool.query("UPDATE runs SET status='succeeded',ended_at=now() WHERE id=$1",[run.id]);
+  await db.pool.query(`UPDATE workspace_change_sets SET verification_json='{"native_progress":{"action":"publish","status":"pending"}}' WHERE id=$1`, [w.changeSetId]);
+  await expectLists('merging', 'working');
+
+  const previous = randomUUID();
+  await db.pool.query(`INSERT INTO workspace_change_sets
+    (id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,state)
+    VALUES ($1,$2,$3,1,2,$4,$4,'blocked')`, [previous, w.workspace.id, SPACE, run.id]);
+  await expectLists('needs_attention', 'working');
+  await db.pool.query("UPDATE workspace_change_sets SET state='integrated' WHERE id=$1", [w.changeSetId]);
+  await db.pool.query("UPDATE task_merges SET status='merged',merged_commit=$2,completed_at=now() WHERE id=$1", [mergeId, 'c'.repeat(40)]);
+  await expectLists('needs_attention', 'idle');
+  await db.pool.query("UPDATE workspace_change_sets SET state='abandoned' WHERE id=$1", [previous]);
+  await expectLists('merged', 'idle');
+  await db.pool.query(`UPDATE workspace_change_sets SET state='open',base_commit=$2,
+    source_commit=$2,updated_at=now() WHERE id=$1`, [previous, 'c'.repeat(40)]);
+  await expectLists('merged', 'idle');
+  const message=randomUUID();
+  await db.pool.query(`INSERT INTO messages(id,space_id,session_id,user_id,role,content,path_depth,branch_path,metadata_json,created_at)
+    VALUES($1,$2,$3,$4,'user','A later turn',0,'/','{"room_display":"internal"}',clock_timestamp())`,[message,SPACE,CONVERSATION,OWNER]);
+  await db.pool.query('UPDATE sessions SET head_message_id=$2 WHERE id=$1',[CONVERSATION,message]);
+  await expectLists('merged', 'idle');
+  await db.pool.query("UPDATE messages SET metadata_json='{}' WHERE id=$1",[message]);
+  await expectLists(undefined, 'idle');
+  await db.pool.query("UPDATE workspace_change_sets SET source_commit=$2 WHERE id=$1", [previous, 'd'.repeat(40)]);
+  await expectLists('unmerged', 'idle');
+  await db.pool.query("UPDATE workspace_change_sets SET state='abandoned' WHERE id=$1", [previous]);
+  await db.pool.query("UPDATE workspace_change_sets SET state='no_changes' WHERE id=$1", [w.changeSetId]);
+  await db.pool.query("UPDATE task_merges SET status='no_changes',merged_commit=NULL,completed_at=now() WHERE id=$1", [mergeId]);
+  await expectLists('no_changes', 'idle');
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1", [w.changeSetId]);
+  await db.pool.query("UPDATE task_merges SET status='verification_failed',merged_commit=NULL WHERE id=$1", [mergeId]);
+  await expectLists('needs_attention', 'idle');
+ });
+
  it.for(['confirmed','unconfirmed','live_controller'] as const)('recovers the physical launch of a stranded parked parent before checkpointing: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w}=await integration(),group=randomUUID(),launch=randomUUID(),message=randomUUID(),calls:string[]=[];
@@ -2638,6 +2897,35 @@ describe('durable workspace integration',()=>{
    const next=await ensureExecutionWorkspace(db.pool,(await new PgRunRepository(db.pool).getRun(SPACE,nextId))!,HOST,LOCATION);expect(next.changeSetId).not.toBe(w.changeSetId);expect(next.workspace.id).toBe(w.workspace.id);
   });
  });
+ it("keeps terminal tool output after folding a long history of progress snapshots", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  const { run } = await integration();
+  const thread = await new PgHostThreadRepository(db.pool).getOrCreateForConversationAgent({
+   executionHostId: HOST, workspaceMode: "location", workspaceLocationId: LOCATION,
+   spaceId: SPACE, sessionId: CONVERSATION, agentId: AGENT, runtimeKey: "claude_code", createdByUserId: OWNER,
+  });
+  await db.pool.query("UPDATE runs SET host_task_thread_id=$2,status='running' WHERE id=$1", [run.id, thread.id]);
+  await db.pool.query(
+   `INSERT INTO host_thread_events (
+      id, host_task_thread_id, run_id, event_index, event_type, tool_call_id, tool_name, tool_result_summary, status, created_at
+    )
+    SELECT gen_random_uuid()::text, $1, $2, n, 'tool_activity_finished', 'build', 'Build project',
+      'output ' || n, 'in_progress', now()
+    FROM generate_series(0, 2004) AS n`, [thread.id, run.id],
+  );
+  const { loadRunTurn } = await import("../src/modules/runs/turnReadModel.js");
+  const read = () => loadRunTurn(db.pool, { spaceId: SPACE, runId: run.id });
+  expect((await read())?.parts).toMatchObject([
+   { type: "tool_call", name: "Build project", status: "running", output: "output 2004" },
+  ]);
+  await new PgHostThreadEventRepository(db.pool).append(thread.id, run.id, [
+   { event_type: "tool_activity_finished", tool_call_id: "build", status: "succeeded", tool_result_summary: "Build passed" },
+  ]);
+  expect((await read())?.parts).toMatchObject([
+   { type: "tool_call", name: "Build project", status: "succeeded", output: "Build passed" },
+  ]);
+ });
+
  it.for(['tool', 'plan'] as const)('streams workspace progress before execution ends while gating the final reply: %s', async (boundary, ctx) => {
   if (!db.available) return ctx.skip();
   const { run } = await integration();
@@ -2691,7 +2979,7 @@ describe('durable workspace integration',()=>{
   expect(results).toHaveLength(1);expect(results[0]).toMatchObject({verifier_type:'output_schema',status:'failed'});
  });
 
- it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
+ it.for(['normal','conflict','target_moved','cancelled','tainted','old_retry','historical_retry','historical_superseded','ended_prepared','private_checkpoint','frozen_chain','lost_receipt','transient_inspect','busy_target','busy_target_no_session','busy_target_moved','busy_target_cancelled','busy_target_tree_changed','busy_target_moved_at_finish','busy_target_moved_retry_admitted','busy_target_conflict'] as const)('finishes native integration through unified operations in the active session: %s',async(mode,ctx)=>{
   if(!db.available)return ctx.skip();
   const {run,w,mergeId}=await integration(),config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
   await db.pool.query(`UPDATE hosts SET capabilities_json=capabilities_json || '{"execution_workspaces":{"version":2},"native_workspace_integration":true,"native_workspace_rebase":true}'::jsonb WHERE id=$1`,[HOST]);
@@ -2699,7 +2987,8 @@ describe('durable workspace integration',()=>{
   await db.pool.query("UPDATE execution_workspace_runs SET launch_sequence=1,checkpoint_state='pending' WHERE run_id=$1",[run.id]);
   // A historical batch of the same workspace: blocked, not bound to this Run,
   // with a recorded delta that this Run's own publication may or may not carry.
-  const historical=mode.startsWith('historical')?{changeId:randomUUID(),mergeId:randomUUID(),source:(mode==='historical_superseded'?'b':'d').repeat(40)}:null;
+  // Force the historical batch to win a descending UUID tie-break.
+  const historical=mode.startsWith('historical')?{changeId:'ffffffff-ffff-ffff-ffff-ffffffffffff',mergeId:randomUUID(),source:(mode==='historical_superseded'?'b':'d').repeat(40)}:null;
   if(historical){
    await db.pool.query(`INSERT INTO workspace_change_sets(id,workspace_id,space_id,generation,sequence,revision,state,originating_run_id,root_run_id,base_commit,source_commit,completion_basis,summary,source_sequence,verification_json,created_at,updated_at) SELECT $2,workspace_id,space_id,generation,sequence+1000,1,'blocked',originating_run_id,root_run_id,base_commit,$3,NULL,'Historical batch',source_sequence,'{}'::jsonb,now()-interval '1 hour',now() FROM workspace_change_sets WHERE id=$1`,[w.changeSetId,historical.changeId,historical.source]);
    await db.pool.query(`INSERT INTO task_merges(id,space_id,workspace_id,change_set_id,workspace_location_id,basis,generation,attempt_id,source_commit,base_commit,target_ref,status,requested_by_user_id,detail_json,created_at,updated_at) SELECT $2,space_id,workspace_id,$3,workspace_location_id,$3,generation,$4,$5,base_commit,target_ref,'failed',requested_by_user_id,'{"error":"verification_unconfigured"}'::jsonb,now(),now() FROM task_merges WHERE id=$1`,[mergeId,historical.mergeId,historical.changeId,randomUUID(),historical.source]);
@@ -2873,12 +3162,20 @@ describe('durable workspace integration',()=>{
     const {PgJobQueueRepository}=await import('../src/modules/jobs/repository.js');
     const verify=vi.fn(async()=>({status:'passed' as const,checks:[]}));
     const registry=new JobHandlerRegistry();
-    registerTaskMergeHandler(registry,config,{hosts,verify});
+    const continuationId=randomUUID();
+    const repair=vi.fn(async()=>{
+     await seedRun(db.pool,{id:continuationId,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
+     await db.pool.query("UPDATE runs SET status='queued' WHERE id=$1",[continuationId]);
+     return continuationId;
+    });
+    registerTaskMergeHandler(registry,config,{hosts,verify,repair});
     const worker=new JobWorker(new PgJobQueueRepository(db.pool),registry,'test-native-handoff',['task_merge']);
     const due=()=>db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE id=$1",[jobId]);
     const jobState=async()=>(await db.pool.query('SELECT status,attempts FROM jobs WHERE id=$1',[jobId])).rows[0];
 
-    const moved=mode==='busy_target_moved',cancelled=mode==='busy_target_cancelled',changedTree=mode==='busy_target_tree_changed';
+    const prepareConflict=mode==='busy_target_conflict';
+    const retryAdmitted=mode==='busy_target_moved_retry_admitted';
+    const moved=mode==='busy_target_moved'||retryAdmitted,cancelled=mode==='busy_target_cancelled',changedTree=mode==='busy_target_tree_changed';
     const onto=(moved?'f':'a').repeat(40),prepared='e'.repeat(40);
     const controlled:string[]=[];
     let checkoutBusy=true;
@@ -2887,6 +3184,7 @@ describe('durable workspace integration',()=>{
      if(!('action' in raw)||typeof raw.action!=='string')throw new Error('Expected an integration action');
      const {action}=raw;controlled.push(action);
      expect(['prepare','seal','finish','preserve']).toContain(action);
+     if(action==='prepare'&&prepareConflict)return {ok:true,outcome:'conflict',candidate_commit:null,onto_commit:onto,conflicted_files:['a.ts'],error:null};
      if(action==='finish'){
       expect(raw).toMatchObject({onto_commit:onto,candidate_commit:prepared,publication_strategy:'rebase',publication_chain_tip:candidate});
       if(checkoutBusy)return {ok:false,outcome:null,candidate_commit:null,onto_commit:null,conflicted_files:[],error:'location_busy'};
@@ -2914,24 +3212,46 @@ describe('durable workspace integration',()=>{
     }
 
     await due();await worker.processOne();
-    if(!moved&&!cancelled&&!changedTree){
+    if(!moved&&!cancelled&&!changedTree&&!prepareConflict){
      expect(await jobState()).toEqual({status:'pending',attempts:0});
      expect(controlled).toEqual(['prepare','seal','finish']);
      expect(await row(m.id)).toMatchObject({status:'verifying',merged_commit:null});
      checkoutBusy=false;await due();await worker.processOne();
      expect(controlled.filter(action=>action==='prepare')).toHaveLength(1);
     }
+    if(moved||prepareConflict||mode==='busy_target_moved_at_finish'){
+     expect(await jobState()).toEqual({status:'pending',attempts:0});
+     await due();await worker.processOne();
+     expect(await jobState()).toEqual({status:'pending',attempts:0});
+     const retryStatus=mode==='busy_target_moved_at_finish'||prepareConflict?'succeeded':'failed';
+     if(retryAdmitted){
+      // Mirror native retry admission taking ownership of this attempt.
+      await db.pool.query(`UPDATE task_merges SET status='verifying',detail_json=detail_json||'{"native_integration":true}'::jsonb WHERE id=$1`,[m.id]);
+     }else await db.pool.query("UPDATE runs SET status=$2 WHERE id=$1",[continuationId,retryStatus]);
+     await due();await worker.processOne();
+     const notices=(await db.pool.query(`SELECT content,metadata_json->'execution_details'->>'repair_status' AS repair_status
+      FROM messages WHERE space_id=$1 AND metadata_json->>'execution_event_key'=$2`,
+      [SPACE,`${m.id}:${m.attempt_id}:${prepareConflict?'conflict':'failed'}`])).rows;
+     expect(notices).toEqual(retryAdmitted?[]:[{repair_status:'failed',content:expect.stringContaining('The automatic retry ended before publishing')}]);
+     if(!retryAdmitted)expect(notices[0].content).not.toContain('finished successfully');
+    }
     expect((await jobState()).status).toBe('completed');
     expect(verify).not.toHaveBeenCalled();
     if(cancelled)expect(controlled).toEqual([]);
-    if(moved||changedTree)expect(controlled).not.toContain('finish');
-    expect(readTree).toHaveBeenCalledTimes(cancelled||moved?0:changedTree?1:2);
-    const failure=cancelled?'integration_current_run_ended':changedTree?'native_publication_checked_tree_changed':moved||mode==='busy_target_moved_at_finish'?'native_publication_fast_forward_target_moved':null;
+    if(moved||changedTree||prepareConflict)expect(controlled).not.toContain('finish');
+    expect(readTree).toHaveBeenCalledTimes(cancelled||moved||prepareConflict?0:changedTree?1:2);
+    const failure=cancelled?'integration_current_run_ended':changedTree?'native_publication_checked_tree_changed':moved||prepareConflict||mode==='busy_target_moved_at_finish'?'native_publication_fast_forward_target_moved':null;
     const {sessionActor}=await import('../src/modules/systemActions/operations/actor.js');
     const final=await engine.execute('workspace.change.get',{change_set_id:w.changeSetId},sessionActor({spaceId:SPACE,userId:OWNER}),randomUUID(),undefined);
     expect(final.http_status,JSON.stringify(final.body)).toBe(200);
     expect(final.body).toMatchObject({data:{state:failure?'blocked':'integrated',progress:{status:failure?'failed':'merged',commit:candidate,error:failure}}});
     expect(await row(m.id)).toMatchObject({merged_commit:failure?null:candidate});
+    if(moved||prepareConflict||mode==='busy_target_moved_at_finish'){
+     expect(repair).toHaveBeenCalledExactlyOnceWith(expect.anything(),expect.anything(),config,
+      expect.objectContaining({id:m.id}),expect.objectContaining({id:w.workspace.id}),
+      expect.objectContaining({id:run.id,session_id:CONVERSATION}),[],true);
+     expect(await row(m.id)).toMatchObject({detail_json:{native_target_retry_used:true,native_target_retry_run_id:continuationId}});
+    }else expect(repair).not.toHaveBeenCalled();
     const inbox=async()=>(await db.pool.query(
      "SELECT title,content,visibility,owner_user_id,source_run_id,status,occurred_at,updated_at FROM activity_records WHERE space_id=$1 AND payload_json->>'alert_kind'='workspace_integration_completed'",
      [SPACE],
@@ -2956,6 +3276,16 @@ describe('durable workspace integration',()=>{
     // The same recorded delta published by the bound batch adopts the historical one; a different one stays a reported failure.
     const adopted=mode==='historical_superseded';
     expect((await row(historical.mergeId)).status).toBe(adopted?'no_changes':'failed');
+    if(adopted){
+     const {rows:[settlement]}=await db.pool.query(`SELECT adopted.completed_at=published.completed_at AS same_time,
+       adopted.change_set_id>published.change_set_id AS adopted_sorts_first
+       FROM task_merges adopted JOIN task_merges published ON published.change_set_id=$2
+       WHERE adopted.id=$1`,[historical.mergeId,w.changeSetId]);
+     expect(settlement).toEqual({same_time:true,adopted_sorts_first:true});
+     const {conversationIntegrationSummaries,integrationSessionKey}=await import('../src/modules/projectFolders/workspaceIntegrationSummary.js');
+     const summaries=await conversationIntegrationSummaries(db.pool,OWNER,[[SPACE,CONVERSATION]]);
+     expect(summaries.get(integrationSessionKey(SPACE,CONVERSATION))).toMatchObject({status:'merged',active:false});
+    }
     expect((await db.pool.query("SELECT state,verification_json->'native_progress'->>'status' AS status FROM workspace_change_sets WHERE id=$1",[historical.changeId])).rows[0]).toEqual(adopted?{state:'no_changes',status:'no_changes'}:{state:'blocked',status:'failed'});
    }expect((await db.pool.query('SELECT id FROM project_folder_execution_configs')).rowCount).toBe(0);
    expect(await new PgRunRepository(db.pool).listVerificationResults(SPACE,run.id)).toEqual(expect.arrayContaining([expect.objectContaining({verifier_type:'workspace_native',status:'passed'})]));

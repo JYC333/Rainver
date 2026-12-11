@@ -1,3 +1,5 @@
+import { withTransaction } from "../../db/tx.js";
+import { PgKnowledgeRepository } from "../knowledge/repository.js";
 import { registerProjectFolderIoRoutes } from './ioOperationRoutes.js';
 import { registerProjectFolderOperationRoutes } from './operationRoutes.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -7,7 +9,6 @@ import {
   HttpError,
   dbPool,
   params,
-  parsePage,
   query,
   resolveIdentity,
   sendRouteError,
@@ -15,6 +16,8 @@ import {
 } from "../routeUtils/common.js";
 import { assertProjectReadable } from "../projects/access.js";
 import { PgProjectFolderRepository } from "./repository.js";
+import { projectFolderPersonReads } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { AgentWorkspaceGroupListQuerySchema, AgentWorkspaceListQuerySchema, WorkspaceChangePageQuerySchema } from "@rainver/protocol";
 import { agentWorkspaceDetail, listAgentWorkspaces } from "./workspaceOverview.js";
 import { listAgentWorkspaceGroups } from "./workspaceOverviewGroups.js";
@@ -153,33 +156,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/projects/:projectId/folders", async (request, reply) => {
-    try {
-      const id = await identity(context, request, reply);
-      if (!id) return reply;
-      const q = query(request);
-      const page = parsePage(q);
-      return reply.send(await services(context).repository.list(id, projectId(request), {
-        status: q.status ?? null,
-        limit: page.limit,
-        offset: page.offset,
-      }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/projects/:projectId/folders/:folderId", async (request, reply) => {
-    try {
-      const id = await identity(context, request, reply);
-      if (!id) return reply;
-      const folder = await services(context).repository.get(id, projectId(request), folderId(request));
-      if (!folder) return reply.code(404).send({ detail: "Project Folder not found" });
-      return reply.send(folder);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`projects.folders`, `projects.folder`): the same reads, bodies and refusals.
+  for (const entry of [projectFolderPersonReads.list, projectFolderPersonReads.get]) {
+    registerPersonReadRoute(app, entry, (request, reply) => identity(context, request, reply), () => services(context).repository);
+  }
 
   app.get("/api/v1/projects/:projectId/folders/:folderId/locations", async (request, reply) => {
     try {
@@ -230,6 +210,34 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         requestedPath,
         { includeUtf16Preview: query(request).convert === "utf8",workspaceLocationId:query(request).workspace_location_id },
       ));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
+
+  app.get("/api/v1/projects/:projectId/folders/:folderId/file/note-backlinks", async (request, reply) => {
+    if (!stateChangingReadAllowed(request, context.config.frontendUrl)) {
+      return reply.code(403).send({ detail: "Cross-site request refused" });
+    }
+    try {
+      const viewer = await identity(context, request, reply);
+      if (!viewer) return reply;
+      const project = projectId(request);
+      const folder = folderId(request);
+      const path = query(request).path;
+      if (!path || path.length > 4096) throw new HttpError(422, "Invalid file path");
+      // Reuse the file permission, active location and path checks outside the
+      // snapshot: reading a local or remote host can perform external I/O.
+      await services(context).repository.getFile(viewer, project, folder, path);
+      const rows = await withTransaction(dbPool(context.config), async client => {
+        await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+        const current = await new PgProjectFolderRepository(client, context.config).get(viewer, project, folder);
+        if (current?.status !== "active") throw new HttpError(404, "File not found");
+        return new PgKnowledgeRepository(client).projectFileBlockBacklinks(
+          viewer, project, folder, path, context.config.frontendUrl,
+        );
+      });
+      return reply.header("Cache-Control", "private, no-store").send(rows);
     } catch (error) {
       return sendRouteError(reply, error);
     }

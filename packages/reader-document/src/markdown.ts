@@ -1,5 +1,5 @@
 import MarkdownIt from "markdown-it";
-import { normalizeReaderDocument, type ReaderDocument, type ReaderMark, type ReaderNode } from "./document.js";
+import { normalizeReaderDocumentBounded, type ReaderDocument, type ReaderMark, type ReaderNode } from "./document.js";
 
 /**
  * Converts Markdown into the Reader document tree with markdown-it — the one
@@ -13,16 +13,21 @@ import { normalizeReaderDocument, type ReaderDocument, type ReaderMark, type Rea
  * (`html: false`): it stays visible text, never markup. Images are block nodes
  * in the Reader, so an image inside a paragraph splits it. Code keeps every
  * character, indentation included. The result passes through
- * `normalizeReaderDocument`, so anything unexpected degrades to text.
+ * the shared bounded normalizer, so anything unexpected degrades to text.
  */
 const parser = new MarkdownIt("default", { html: false, linkify: false, breaks: false });
 
 type Token = ReturnType<typeof parser.parse>[number];
-interface Cursor { index: number }
+type ResolveUrl = (value: string | null) => string | null;
+interface Cursor { index: number; resolveUrl: ResolveUrl }
 
 export function markdownToReaderDocument(markdown: string): ReaderDocument {
+  return markdownToReaderDocumentBounded(markdown).document;
+}
+
+export function markdownToReaderDocumentBounded(markdown: string, resolveUrl: ResolveUrl = value => value) {
   const tokens = parser.parse(markdown ?? "", {});
-  return normalizeReaderDocument({ type: "doc", content: blocksFromTokens(tokens, { index: 0 }, null) });
+  return normalizeReaderDocumentBounded({ type: "doc", content: blocksFromTokens(tokens, { index: 0, resolveUrl }, null) });
 }
 
 function blocksFromTokens(tokens: Token[], cursor: Cursor, stopType: string | null): ReaderNode[] {
@@ -47,12 +52,12 @@ function blockNodesFromToken(tokens: Token[], cursor: Cursor): ReaderNode[] | nu
       const level = Number(token.tag.replace("h", "")) || 1;
       const inline = tokens[cursor.index + 1];
       cursor.index += 3; // heading_open, inline, heading_close
-      return splitAroundImages("heading", inlineFromToken(inline), { level: Math.min(6, Math.max(1, level)) });
+      return splitAroundImages("heading", inlineFromToken(inline, cursor.resolveUrl), { level: Math.min(6, Math.max(1, level)) });
     }
     case "paragraph_open": {
       const inline = tokens[cursor.index + 1];
       cursor.index += 3; // paragraph_open, inline, paragraph_close
-      return splitAroundImages("paragraph", inlineFromToken(inline));
+      return splitAroundImages("paragraph", inlineFromToken(inline, cursor.resolveUrl));
     }
     case "bullet_list_open": {
       cursor.index += 1;
@@ -150,7 +155,7 @@ function tableCellsFromTokens(tokens: Token[], cursor: Cursor): ReaderNode[] {
     if (token.type === "th_open" || token.type === "td_open") {
       const inline = tokens[cursor.index + 1];
       cursor.index += 3; // open, inline, close
-      cells.push({ type: token.type === "th_open" ? "tableHeader" : "tableCell", content: splitAroundImages("paragraph", inlineFromToken(inline)) });
+      cells.push({ type: token.type === "th_open" ? "tableHeader" : "tableCell", content: splitAroundImages("paragraph", inlineFromToken(inline, cursor.resolveUrl)) });
       continue;
     }
     cursor.index += 1;
@@ -158,7 +163,7 @@ function tableCellsFromTokens(tokens: Token[], cursor: Cursor): ReaderNode[] {
   return cells;
 }
 
-function inlineFromToken(token: Token | undefined): ReaderNode[] {
+function inlineFromToken(token: Token | undefined, resolveUrl: ResolveUrl): ReaderNode[] {
   if (!token?.children) return [];
   const nodes: ReaderNode[] = [];
   const marks: ReaderMark[] = [];
@@ -183,11 +188,14 @@ function inlineFromToken(token: Token | undefined): ReaderNode[] {
       case "s_open": marks.push({ type: "strike" }); break;
       case "s_close": pop("strike"); break;
       case "code_inline": pushText(child.content, { type: "code" }); break;
-      case "link_open": marks.push({ type: "link", attrs: { href: child.attrGet("href") ?? "" } }); break;
+      case "link_open": marks.push({ type: "link", attrs: { href: resolveUrl(child.attrGet("href")) } }); break;
       case "link_close": pop("link"); break;
-      case "image":
-        nodes.push({ type: "image", attrs: { src: child.attrGet("src") ?? "", alt: child.content || "", title: child.attrGet("title") ?? null } });
+      case "image": {
+        const src = resolveUrl(child.attrGet("src"));
+        if (src === null) break;
+        nodes.push({ type: "image", attrs: { src, alt: child.content || "", title: child.attrGet("title") ?? null } });
         break;
+      }
       default:
         // html_inline cannot occur with html:false; anything else keeps its text.
         if (child.content) pushText(child.content);

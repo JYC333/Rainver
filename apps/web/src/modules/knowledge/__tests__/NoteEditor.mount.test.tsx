@@ -21,7 +21,7 @@ vi.mock('../../../api/client', () => {
     notesApi: {
       get: vi.fn(),
       list: vi.fn().mockResolvedValue(emptyPage),
-      update: vi.fn(),
+      updateReceipt: vi.fn(),
       links: vi.fn().mockResolvedValue([]),
       backlinks: vi.fn().mockResolvedValue([]),
       shares: vi.fn().mockResolvedValue([]),
@@ -48,7 +48,9 @@ vi.mock('../../../components/editor', async () => {
       ref: React.ForwardedRef<{ getSnapshot: () => Record<string, unknown>; focus: () => void }>,
     ) {
       React.useImperativeHandle(ref, () => ({ getSnapshot: () => ({}), focus: vi.fn() }))
-      return React.createElement('div', { 'data-testid': 'rich-text-editor' })
+      return React.createElement('div', { 'data-testid': 'rich-text-editor', className: 'rich-text-editor-surface' },
+        React.createElement('p', null, 'A selected question?'),
+        React.createElement('div', { contentEditable: false }, 'Another note’s live excerpt'))
     }),
     emptyRichTextDocument: vi.fn(() => ({ type: 'doc', content: [] })),
     normalizeNoteDocument: vi.fn(() => ({ type: 'doc', content: [] })),
@@ -59,6 +61,7 @@ vi.mock('../../../components/editor', async () => {
   }
 })
 
+import { setSpaceContext } from '../../../api/transport'
 import NoteEditor from '../NoteEditor'
 import { ApiRequestError, inquiryApi, focusAreasApi, notesApi } from '../../../api/client'
 import { publishNoteChanged } from '../../../core/noteEvents'
@@ -96,6 +99,10 @@ function makeNote(overrides: Partial<Note> = {}): Note {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  vi.mocked(notesApi.get).mockReset()
+  vi.mocked(notesApi.updateReceipt).mockReset()
+  setSpaceContext('personal-1')
+  sessionStorage.clear()
   vi.mocked(focusAreasApi.list).mockResolvedValue([])
 })
 
@@ -134,9 +141,8 @@ describe('NoteEditor is route-agnostic', () => {
       </MemoryRouter>,
     )
 
-    const selector = await screen.findByRole('button', { name: 'Domain' })
-    await waitFor(() => expect(selector).toHaveTextContent('Work'))
-    expect(selector).toBeDisabled()
+    expect(await screen.findByText('Work')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Domain' })).not.toBeInTheDocument()
     expect(focusAreasApi.setForObject).not.toHaveBeenCalled()
   })
   it('renders from props with no route params and no Outlet context', async () => {
@@ -150,7 +156,7 @@ describe('NoteEditor is route-agnostic', () => {
     )
 
     expect(await screen.findByDisplayValue('Portable note')).toBeInTheDocument()
-    expect(notesApi.get).toHaveBeenCalledWith('note-1')
+    expect(notesApi.get).toHaveBeenCalledWith('note-1', { spaceId: 'personal-1' })
     await waitFor(() => expect(onNoteResolved).toHaveBeenCalledWith(expect.objectContaining({ id: 'note-1' })))
   })
 
@@ -253,6 +259,8 @@ describe('NoteEditor picks up an external write', () => {
 })
 
 describe('NoteEditor keeps one save and one note in flight', () => {
+  const receipt = (version: number) => ({ id: 'note-1', space_id: 'personal-1', version, project_ids: [] })
+
   function renderEditor(noteId: string) {
     return (
       <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
@@ -262,39 +270,44 @@ describe('NoteEditor keeps one save and one note in flight', () => {
   }
 
   it('sends a save made while another is in flight after it, on the version it produced', async () => {
-    vi.mocked(notesApi.get).mockResolvedValue(makeNote())
-    let finishFirst: (note: Note) => void = () => {}
-    vi.mocked(notesApi.update)
-      .mockImplementationOnce(() => new Promise<Note>(resolve => { finishFirst = resolve }))
-      .mockImplementationOnce(async () => makeNote({ title: 'Second', version: 3 }))
+    vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote())
+      .mockResolvedValueOnce(makeNote({ title: 'First', version: 2 }))
+      .mockResolvedValueOnce(makeNote({ title: 'Second', version: 3 }))
+    let finishFirst = () => {}
+    vi.mocked(notesApi.updateReceipt)
+      .mockImplementationOnce(() => new Promise(resolve => { finishFirst = () => resolve(receipt(2)) }))
+      .mockResolvedValueOnce(receipt(3))
     render(renderEditor('note-1'))
     const title = await screen.findByDisplayValue('Portable note')
 
     fireEvent.change(title, { target: { value: 'First' } })
     fireEvent.keyDown(document, { key: 's', ctrlKey: true })
+    await waitFor(() => expect(notesApi.updateReceipt).toHaveBeenCalledTimes(1))
     fireEvent.change(title, { target: { value: 'Second' } })
     fireEvent.keyDown(document, { key: 's', ctrlKey: true })
-    await waitFor(() => expect(notesApi.update).toHaveBeenCalledTimes(1))
-    expect(notesApi.update).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'First', expect_version: 1 }),expect.any(String))
+    expect(notesApi.updateReceipt).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'First', expect_version: 1 }), expect.any(String), { spaceId: 'personal-1' })
 
-    finishFirst(makeNote({ title: 'First', version: 2 }))
-    await waitFor(() => expect(notesApi.update).toHaveBeenCalledTimes(2))
-    expect(notesApi.update).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'Second', expect_version: 2 }),expect.any(String))
+    finishFirst()
+    await waitFor(() => expect(notesApi.updateReceipt).toHaveBeenCalledTimes(2))
+    expect(notesApi.updateReceipt).toHaveBeenLastCalledWith('note-1', expect.objectContaining({ title: 'Second', expect_version: 2 }), expect.any(String), { spaceId: 'personal-1' })
   })
 
   it('reuses a failed save key only for explicit retry of the same snapshot; changed input gets a new key',async()=>{
-    vi.mocked(notesApi.get).mockResolvedValue(makeNote())
-    vi.mocked(notesApi.update).mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(makeNote({title:'Retried',version:2})).mockResolvedValueOnce(makeNote({title:'Changed',version:3}))
+    vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote())
+      .mockResolvedValueOnce(makeNote({ title: 'Retried', version: 2 }))
+      .mockResolvedValueOnce(makeNote({ title: 'Changed', version: 3 }))
+    vi.mocked(notesApi.updateReceipt).mockRejectedValueOnce(new Error('response lost'))
+      .mockResolvedValueOnce(receipt(2)).mockResolvedValueOnce(receipt(3))
     render(renderEditor('note-1'))
     const title=await screen.findByDisplayValue('Portable note')
     fireEvent.change(title,{target:{value:'Retried'}});fireEvent.keyDown(document,{key:'s',ctrlKey:true})
     const retry=await screen.findByRole('button',{name:'Retry'})
-    expect(notesApi.update).toHaveBeenCalledTimes(1)
-    fireEvent.click(retry);await waitFor(()=>expect(notesApi.update).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(notesApi.update).mock.calls[1][2]).toBe(vi.mocked(notesApi.update).mock.calls[0][2])
+    expect(notesApi.updateReceipt).toHaveBeenCalledTimes(1)
+    fireEvent.click(retry);await waitFor(()=>expect(notesApi.updateReceipt).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(notesApi.updateReceipt).mock.calls[1][2]).toBe(vi.mocked(notesApi.updateReceipt).mock.calls[0][2])
     fireEvent.change(title,{target:{value:'Changed'}});fireEvent.keyDown(document,{key:'s',ctrlKey:true})
-    await waitFor(()=>expect(notesApi.update).toHaveBeenCalledTimes(3))
-    expect(vi.mocked(notesApi.update).mock.calls[2][2]).not.toBe(vi.mocked(notesApi.update).mock.calls[1][2])
+    await waitFor(()=>expect(notesApi.updateReceipt).toHaveBeenCalledTimes(3))
+    expect(vi.mocked(notesApi.updateReceipt).mock.calls[2][2]).not.toBe(vi.mocked(notesApi.updateReceipt).mock.calls[1][2])
   })
   it('keeps the note switched to when an earlier note read answers late', async () => {
     let finishA: (note: Note) => void = () => {}
@@ -305,7 +318,7 @@ describe('NoteEditor keeps one save and one note in flight', () => {
     expect(await screen.findByDisplayValue('Note note-b')).toBeInTheDocument()
 
     rerender(renderEditor('note-a'))
-    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-a'))
+    await waitFor(() => expect(notesApi.get).toHaveBeenCalledWith('note-a', { spaceId: 'personal-1' }))
     rerender(renderEditor('note-b'))
     expect(await screen.findByDisplayValue('Note note-b')).toBeInTheDocument()
 
@@ -317,15 +330,91 @@ describe('NoteEditor keeps one save and one note in flight', () => {
   })
 })
 
-it('routes a Project Note selection through the Inquiry action from its parent editor',async()=>{
-  vi.mocked(notesApi.get).mockResolvedValue(makeNote({primary_project_id:'project-1'}));
-  vi.mocked(inquiryApi.raiseFromNote).mockResolvedValue({id:'thread-1'} as never);
-  const selection=vi.spyOn(window,'getSelection').mockReturnValue({toString:()=> 'A selected question?'} as Selection);
-  try{
-    render(<MemoryRouter future={{v7_relativeSplatPath:true,v7_startTransition:true}}><NoteEditor noteId="note-1" onNoteResolved={vi.fn()} /></MemoryRouter>);
-    await screen.findByDisplayValue('Portable note');fireEvent(document,new Event('selectionchange'));
-    fireEvent.click(await screen.findByRole('button',{name:'Raise as a question'}));
-    await waitFor(()=>expect(inquiryApi.raiseFromNote).toHaveBeenCalledWith('project-1',{note_object_id:'note-1',statement:'A selected question?'}));
-    expect(notesApi.update).not.toHaveBeenCalled();expect(notesApi.promote).not.toHaveBeenCalled();
-  }finally{selection.mockRestore();}
-});
+it('offers Project Note selection actions only for a passage from its own body', async () => {
+  vi.mocked(notesApi.get).mockResolvedValue(makeNote({ primary_project_id: 'project-1' }))
+  vi.mocked(inquiryApi.raiseFromNote).mockResolvedValue({ id: 'thread-1' } as never)
+  render(<MemoryRouter><p>Outside this note</p><NoteEditor noteId="note-1" onNoteResolved={vi.fn()} /></MemoryRouter>)
+  await screen.findByDisplayValue('Portable note')
+  const question = { name: 'Raise as a question' }
+  const authored = screen.getByText('A selected question?')
+  const embedded = screen.getByText('Another note’s live excerpt')
+  const outside = screen.getByText('Outside this note')
+  function select(start: Element, end: Element = start) {
+    const range = document.createRange()
+    range.selectNodeContents(start)
+    if (start !== end) range.setEndAfter(end)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    fireEvent(document, new Event('selectionchange'))
+  }
+  select(authored)
+  expect(screen.getByRole('button', question)).toBeVisible()
+  for (const [start, end] of [[outside, outside], [outside, authored], [authored, embedded], [embedded, embedded]]) {
+    select(start, end)
+    expect(screen.queryByRole('button', question)).toBeNull()
+  }
+  select(authored)
+  fireEvent.click(screen.getByRole('button', question))
+  await waitFor(() => expect(inquiryApi.raiseFromNote).toHaveBeenCalledWith('project-1', {
+    note_object_id: 'note-1', statement: 'A selected question?',
+  }))
+  expect(notesApi.updateReceipt).not.toHaveBeenCalled()
+  expect(notesApi.promote).not.toHaveBeenCalled()
+})
+
+it('searches beyond the first page of note link targets and retries failures', async () => {
+  vi.mocked(notesApi.get).mockResolvedValue(makeNote())
+  vi.mocked(notesApi.list).mockImplementation(async params => {
+    if (params?.q) throw new Error('offline')
+    return { items: [] } as never
+  })
+  render(<MemoryRouter><NoteEditor noteId="note-1" onNoteResolved={vi.fn()} /></MemoryRouter>)
+  await screen.findByDisplayValue('Portable note')
+  fireEvent.click(screen.getByRole('button', { name: /Links/ }))
+  fireEvent.change(screen.getByLabelText('Search notes'), { target: { value: 'Distant note' } })
+  const retry = await screen.findByRole('button', { name: 'Try again' })
+  vi.mocked(notesApi.list).mockResolvedValueOnce({ items: [{ id: 'distant', title: 'Distant note' }] } as never)
+  fireEvent.click(retry)
+  fireEvent.click(await screen.findByRole('button', { name: 'Select…' }))
+  expect(await screen.findByRole('option', { name: 'Distant note' })).toBeVisible()
+  expect(notesApi.list).toHaveBeenLastCalledWith({ status: 'active', limit: 20, q: 'Distant note' })
+})
+
+it('renders authorized link titles outside the initial options without reading each object', async () => {
+  vi.mocked(notesApi.get).mockResolvedValue(makeNote())
+  const noteLink = {
+    id: 'link-1', source_type: 'note', source_id: 'note-1',
+    target_type: 'note', target_id: 'distant', target_title: 'Distant linked note', relation_type: 'related',
+  }
+  vi.mocked(notesApi.links).mockResolvedValueOnce([
+    noteLink,
+    { ...noteLink, id: 'link-2', target_type: 'source', target_id: 'source-1', target_title: 'Linked source' },
+  ] as never)
+  render(<MemoryRouter><NoteEditor noteId="note-1" onNoteResolved={vi.fn()} /></MemoryRouter>)
+
+  await screen.findByDisplayValue('Portable note')
+  fireEvent.click(screen.getByRole('button', { name: /Links/ }))
+  expect(await screen.findByRole('link', { name: 'Distant linked note' }))
+    .toHaveAttribute('href', '/spaces/personal-1/knowledge/notes/distant')
+  expect(screen.getByText('Linked source')).toBeVisible()
+  expect(notesApi.get).not.toHaveBeenCalledWith('distant')
+})
+
+it('prevents adding an identical outgoing link', async () => {
+  vi.mocked(notesApi.get).mockResolvedValue(makeNote())
+  vi.mocked(notesApi.list).mockResolvedValue({ items: [{ id: 'linked', title: 'Already linked' }] } as never)
+  vi.mocked(notesApi.links).mockResolvedValueOnce([{
+    id: 'link', source_type: 'note', source_id: 'note-1',
+    target_type: 'note', target_id: 'linked', link_type: 'related_to',
+  }] as never)
+  render(<MemoryRouter><NoteEditor noteId="note-1" onNoteResolved={vi.fn()} /></MemoryRouter>)
+
+  await screen.findByDisplayValue('Portable note')
+  fireEvent.click(screen.getByRole('button', { name: /Links/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Select…' }))
+  fireEvent.click(screen.getByRole('option', { name: 'Already linked' }))
+
+  expect(screen.getByRole('button', { name: 'Add link' })).toBeDisabled()
+  expect(screen.getByText('This link already exists.')).toBeVisible()
+})

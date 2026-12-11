@@ -1,3 +1,4 @@
+import { objectSourceConnections } from "../../retrieval/objectSourceConnections.js";
 import type { BriefingCoverage, BriefingDeltaClass } from "@rainver/protocol";
 import type { Queryable } from "../../routeUtils/common.js";
 import {
@@ -166,7 +167,21 @@ export async function buildManifest(
     return egress.get(connectionId)!;
   };
 
-  const contextEntries = await adapter.context(db);
+  // A Brief restates its citations: it frames this run only while every
+  // connection its lineage carries consents to this execution's model (the
+  // dispatch guard rechecks it with the Agent, `briefReachesExecution`).
+  const contextEntries = [];
+  for (const entry of await adapter.context(db)) {
+    if (entry.source.type === "brief_version") {
+      const lineage = (await objectSourceConnections(db, adapter.scope.spaceId, [{ resource_type: "project_brief_version", id: entry.source.id }]))
+        .get(`project_brief_version:${entry.source.id}`);
+      if (!lineage) continue;
+      let consented = true;
+      for (const connectionId of lineage) if (!(await allows(connectionId))) { consented = false; break; }
+      if (!consented) continue;
+    }
+    contextEntries.push(entry);
+  }
   const context = contextEntries.map((entry, index) => ({ ...entry, key: `C${index + 1}` }));
   const contextHash = sha256(context.filter(entry=>!(adapter.retainedEgress&&entry.kind==="following_coverage")).map((entry) => [entry.key, entry.kind, entry.source, entry.text]));
   const contextChanged = Boolean(previous && previous.context_hash !== contextHash);

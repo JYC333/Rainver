@@ -10,7 +10,7 @@ import {NoteLinkRefusal} from './noteLinkErrors.js';
 
 type Id=keyof typeof NOTE_LINK_SCHEMAS;
 const person=(actor:OperationActor)=>({spaceId:actor.space_id,userId:actor.on_behalf_of_user_id!});
-type Bound={note:string|null;notePrimaryProject:string|null;project:string|null;target:string|null};
+type Bound={note:string|null;notePrimaryProject:string|null;project:string|null;target:string|null;readerItem:string|null};
 type Scope=ResolvedOperation&{bound:Bound};
 
 async function discover(db:Queryable,raw:Record<string,unknown>,actor:OperationActor):Promise<Bound>{
@@ -19,7 +19,8 @@ async function discover(db:Queryable,raw:Record<string,unknown>,actor:OperationA
   if(note&&!row)throw hidden();
   const target=typeof raw.target_id==='string'?raw.target_id:null;
   if(target)await new PgKnowledgeRepository(db).requireVisibleObject(person(actor),target);
-  return {note,notePrimaryProject:row?.primary_project_id??null,project:typeof raw.project_id==='string'?raw.project_id:null,target};
+  const excerpt=raw.reader_excerpt as {item_id:string;artifact_id:string}|undefined;
+  return {readerItem:excerpt?.item_id??null,note,notePrimaryProject:row?.primary_project_id??null,project:typeof raw.project_id==='string'?raw.project_id:null,target};
 }
 /** Note controls own their Project-before-root lock order and recheck; a drift is a conflict. */
 async function noteControl(db:Queryable,actor:OperationActor,noteId:string,incomingSource:string|null){
@@ -38,7 +39,7 @@ export function noteLinkRegistrations(definitions:ReadonlyMap<string,RegisteredS
     successStatus:id==='knowledge.note.link.delete'?200:201,
     async resolve(db,raw,actor){
       const bound=await discover(db,raw as Record<string,unknown>,actor);
-      const authority=bound.note?`note:${bound.note}`:bound.target?`note_jot:${bound.project??'unbound'}:${bound.target}`:`note_inbox:${bound.project}`;
+      const authority=bound.note?`note:${bound.note}`:bound.readerItem?`note_excerpt:${bound.project}:${bound.readerItem}`:bound.target?`note_jot:${bound.project??'unbound'}:${bound.target}`:`note_inbox:${bound.project}`;
       return {authority,targets:bound,resourceType:'note',resourceId:bound.note,bound} as Scope;
     },
     async authorize(db,raw,actor,scope){
@@ -65,6 +66,10 @@ export function noteLinkRegistrations(definitions:ReadonlyMap<string,RegisteredS
         return {id:input.link_id,space_id:actor.space_id,note_id:input.note_id};
       }
       const input=raw as OperationInput<'knowledge.note.jot'>;
+      if(input.reader_excerpt){
+        const id=await repo.captureReaderExcerpt(p,input.project_id!,input.reader_excerpt,input.text);
+        return {id,space_id:actor.space_id};
+      }
       const note=await repo.jotNoteForObject(p,{text:input.text,target_id:input.target_id??undefined,note_id:input.note_id??undefined,project_id:input.project_id??undefined,collection_id:input.collection_id??undefined,link_type:input.link_type});
       return {id:String(note.id),space_id:actor.space_id};
     },

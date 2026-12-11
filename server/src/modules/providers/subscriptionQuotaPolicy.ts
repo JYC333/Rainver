@@ -2,7 +2,8 @@ import type { FastifyInstance } from "fastify";
 import * as protocol from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
-import { HttpError, resolveIdentity, sendRouteError, type Queryable } from "../routeUtils/common.js";
+import { HttpError, resolveIdentity, type Queryable } from "../routeUtils/common.js";
+import { personReadEntry, pointerAt, registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { defineScopedSetting, ScopedSettingsStore, settingsRecord } from "../settings/scopedSettings.js";
 
 /**
@@ -52,19 +53,32 @@ export async function readSubscriptionQuotaPolicy(db: Queryable, spaceId: string
  * it as a provider id.
  */
 export function registerSubscriptionQuotaPolicyRoutes(app: FastifyInstance, config: ServerConfig): void {
-  const path = "/api/v1/providers/subscription-quota-policy";
-  app.get(path, async (request, reply) => {
-    const identity = await resolveIdentity(config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(protocol.SubscriptionQuotaPolicySchema.parse(
-        await readSubscriptionQuotaPolicy(pool(config), identity.spaceId),
-      ));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`providers.subscription_quota_policy`): the same function, body and refusals.
+  registerPersonReadRoute(app, subscriptionQuotaPolicyPersonRead, (request, reply) => resolveIdentity(config, request, reply),
+    () => pool(config));
 }
+
+/** The Space the policy belongs to, beside the body for its pointer alone: neither the browser nor the model receives it. */
+const POLICY_SPACE = "policy_space_id";
+const withoutSpace = (body: unknown) => {
+  const { [POLICY_SPACE]: _space, ...policy } = (body ?? {}) as Record<string, unknown>;
+  return policy;
+};
+
+/**
+ * The Space's subscription quota lines (`warn_pct`, `reserve_pct`), which every member reads: a setting of the Space —
+ * no credential, no usage, no Source content. Attributed to the Space.
+ */
+export const subscriptionQuotaPolicyPersonRead = personReadEntry({
+  id: "providers.subscription_quota_policy", resource: "space", url: "/api/v1/providers/subscription-quota-policy",
+  deps: (db: Queryable) => db,
+  pointers: row => [pointerAt("space", row, POLICY_SPACE)],
+  browserBody: withoutSpace, modelRow: withoutSpace,
+  read: async (db, identity) => ({
+    ...protocol.SubscriptionQuotaPolicySchema.parse(await readSubscriptionQuotaPolicy(db, identity.spaceId)),
+    [POLICY_SPACE]: identity.spaceId,
+  }),
+});
 
 function pool(config: ServerConfig) {
   if (!config.databaseUrl) throw new HttpError(502, "SERVER_DATABASE_URL is required");

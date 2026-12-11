@@ -1,5 +1,5 @@
 import {workspaceContributorCtes} from './workspaceContributors.js';
-import {parseRunContextTaint} from '../runs/contextTaint.js';
+import {holdsRestrictedOrdinarySource, parseRunContextTaint} from '../runs/contextTaint.js';
 import type {Queryable} from '../routeUtils/common.js';
 
 /** Assess code contributors to this frozen change, not every past conversation
@@ -18,6 +18,6 @@ export async function workspacePublicationNeedsReview(db:Queryable,input:{spaceI
   // A legacy boolean alone is not proof that the requester owns its inputs.
   const arrays=['input_owner_user_ids','non_instructing_owner_user_ids','personal_memory_grant_ids'];
   if(!taint||!raw||!arrays.every(key=>Array.isArray(raw[key])&&(raw[key] as unknown[]).every(v=>typeof v==='string'&&v.length>0)))return true;
-  return row.responsible_user!==input.requesterId||taint.non_instructing_owner_user_ids.length>0||taint.personal_memory_grant_ids.length>0;
+  return row.responsible_user!==input.requesterId||holdsRestrictedOrdinarySource(taint,row.responsible_user);
  });
 }

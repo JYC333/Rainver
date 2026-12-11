@@ -1,12 +1,16 @@
+import { runtimeChoiceOptions } from '../conversation/runtimeChoiceLabels'
+import { fitDirectChatViewport } from '../conversation/mobile/useMobileConversation'
+import { spacePath } from '../../core/navigation'
 import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { useConversationSettings } from '../conversation/useConversationSettings'
 import { useAttentionViewing } from '../agent_work/AgentAttentionProvider'
+import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 import { ConversationScope, useConversationScope } from '../conversation/ConversationScope'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { ConversationLink as Link } from '../conversation/ConversationScope'
 import { agentsApi, hostsApi, runsApi, sessionsApi } from '../../api/client'
-import { isCommandOutcomeUnknown, isTurnStreamInterruption, readTurnReply, TurnReplyRefusedError } from '../../api/conversation'
+import { isCommandOutcomeUnknown, isTurnStreamInterruption, readTurnReply, submitChatTurn, turnMayHaveReply, TurnReplyRefusedError } from '../../api/conversation'
 import type {
   AgentOut,
   ChatActionPreview,
@@ -22,7 +26,7 @@ import {
   mergeSessionConfig,
   type SessionConfigSelection,
 } from '../conversation/ConversationSessionConfig'
-import { readBackTurnState, settledTurn } from '../conversation/settledTurn'
+import { messageOutputRef, readBackTurnState, refusedReplySettlement, settledTurn } from '../conversation/settledTurn'
 import { GmailSummaryShare } from '../sources/gmail/GmailSummaryShare'
 import { ActionPreviewCards } from '../conversation/ActionPreviewCard'
 import { errMsg } from '../../lib/utils'
@@ -88,8 +92,9 @@ function unrepliedRunIds(rows: readonly Message[]): string[] {
 const holdsWhile = (turn: RunTurn | null) => !(turn?.state === 'blocked' && turn.blocked_on === 'quota')
 
 /** A saved reply's cards and produced files, as the message shows them. */
-function replyExtras(reply: Message): Pick<ChatMessage, 'actionPreviews' | 'artifactRefs' | 'gmailResult'> {
+function replyExtras(reply: Message): Pick<ChatMessage, 'actionPreviews' | 'artifactRefs' | 'gmailResult' | 'outputRef'> {
   return {
+    outputRef: messageOutputRef(reply.metadata_json) ?? undefined,
     gmailResult: reply.metadata_json?.gmail_result === true,
     actionPreviews: Array.isArray(reply.metadata_json?.action_previews) ? reply.metadata_json.action_previews as ChatActionPreview[] : undefined,
     artifactRefs: Array.isArray(reply.metadata_json?.artifact_refs) ? reply.metadata_json.artifact_refs.filter((value): value is string => typeof value === 'string') : undefined,
@@ -108,6 +113,7 @@ interface ChatMessage {
   actionPreviews?: ChatActionPreview[]
   artifactRefs?: string[]
   runId?: string
+  outputRef?: string
   runIds?: string[]
   inputParts?: ConversationInputPart[]
   gmailResult?: boolean
@@ -184,7 +190,7 @@ function ChatPanelContent({
   const { t } = useAppTranslation()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   /** Read back on opening: Runs of person messages whose turn failed with no reply. */
-  const [unrepliedFailedRunIds, setUnrepliedFailedRunIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [unrepliedFailedTurns, setUnrepliedFailedTurns] = useState<RunTurn[]>([])
   const [sessionId, setSessionId] = useState<string | undefined>(initialSessionId ?? undefined)
   const draftDestination = `direct:${agent.id}:${projectId ?? ''}:${sessionId ?? 'new'}`
   const {
@@ -205,22 +211,30 @@ function ChatPanelContent({
     flushOnUnmount: true,
   })
   const [sending, setSending] = useState(false)
+  const [awaitingReceipt, setAwaitingReceipt] = useState(false)
+  // The source Space and conversation's Agent Work row shows a send until the server answers it.
+  const reportActivity = useLocalActivityReporter()
   const [savingSettings, setSavingSettings] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(Boolean(initialSessionId))
   // A streaming placeholder has a client-only id; the stored reply reports itself once it arrives.
   useAttentionViewing(agent.space_id, sessionId, {
     messages: messages.flatMap(message => message.id && !isStreamPlaceholderId(message.id) ? [{ id: message.id, content: message.content }] : []),
+    results: [...unrepliedFailedTurns, ...messages.flatMap(message => message.turn ? [message.turn] : [])]
+      .flatMap(turn => turn.result_version ? [{ run_id: turn.run_id, ...turn.result_version }] : []),
     ready: !loadingHistory,
   })
   useEffect(() => {
-    if (!loadingHistory && messages.length) onMessagesDisplayed?.(messages.flatMap(message => message.id ? [message.id] : []))
+    if (!loadingHistory) onMessagesDisplayed?.(messages.flatMap(message => message.id ? [message.id] : []))
   }, [loadingHistory, messages, onMessagesDisplayed])
   const readErrorRef = useRef(onReadError)
   readErrorRef.current = onReadError
   const [backendOptions, setBackendOptions] = useState<ConversationBackendOption[]>([])
   const [backend, setBackend] = useState<ConversationBackendBinding | null>(null)
   const [loadingBackends, setLoadingBackends] = useState(true)
+  const [projectDraft, setProjectDraft] = useState(false)
+  const beforeFirstSend = !sessionId || projectDraft
   const [allowQuotaModelSwitch, setAllowQuotaModelSwitch] = useState(false)
+  const [allowQuotaAutoContinue, setAllowQuotaAutoContinue] = useState(false)
   const [savedSessionConfig, setSavedSessionConfig] = useState<SessionConfigSelection[]>([])
   const settingsDraft = useConversationSettings(scope)
   const [sessionConfig, setSessionConfig] = useState<SessionConfigSelection[]>([])
@@ -246,9 +260,11 @@ function ChatPanelContent({
         const selected = catalogBackend(catalog.options, catalog.binding)
         setBackendOptions(catalog.options)
         setBackend(selected)
+        setProjectDraft(catalog.project_draft === true)
         const option = catalog.options.find(candidate => candidate.runtime_profile_id === selected?.runtime_profile_id)
         setSavedSessionConfig(catalog.session_config ?? [])
         setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
+        setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
         setSessionConfig(mergeSessionConfig(option?.session_config_options ?? [], catalog.session_config ?? []))
       })
       .catch(error => {
@@ -284,6 +300,7 @@ function ChatPanelContent({
     }
     let cancelled = false
     setLoadingHistory(true)
+    setUnrepliedFailedTurns([])
     sessionsApi.messages(id, scope)
       .then(async (rows: Message[]) => {
         if (cancelled) return
@@ -292,39 +309,25 @@ function ChatPanelContent({
         // reply is one `loadRunTurn` — a long conversation would otherwise
         // fan out one uncapped request per reply on every reload.
         const foldFrom = Math.max(0, rows.length - HISTORY_TURN_READS)
-        const history = await Promise.all(rows.map(async (m, index) => ({
+        const history: ChatMessage[] = rows.map(m => ({
           id: m.id,
           role: m.role,
           content: m.content,
-          systemMessage:m.role==='system'?m as RoomMessage:undefined,
+          systemMessage: m.role === 'system' ? m as RoomMessage : undefined,
           inputParts: m.input_parts,
           ...replyExtras(m),
           runId: m.run_id ?? undefined,
           runIds: uniqueRunIds(m.run_id, m.metadata_json?.retry_run_ids),
-          // The turn behind a saved reply, so the fold survives a reload
-          // rather than existing only in the session that watched it stream.
-          //
-          // Through `settledTurn` like every other settle: the turn supplies
-          // the work, the saved message supplies the prose. Rendering the
-          // read-back turn as-is would show whatever text the projection
-          // holds — for a managed Run, nothing, because its prose is streamed
-          // and never persisted in the log — and the reply would vanish.
-          //
-          // The state is the turn's own, not an assumption that a saved reply
-          // means a finished turn: the server writes a reply at the pause too,
-          // and a turn read back as `blocked` has to keep saying so — that is
-          // the approval link, and without it a paused conversation looks
-          // merely finished.
-          //
-          // A turn that cannot be read (reaped events, a Run gone) — or one
-          // further back than the tail — leaves the reply as prose, which is
-          // what it was before.
-          turn: m.role === 'assistant' && m.run_id && index >= foldFrom
-            ? await runsApi.turn(m.run_id, scope)
-              .then(read => settledTurn(read, readBackTurnState(read.state, read.blocked_on), m.content))
-              .catch(() => null)
-            : null,
-        })))
+        }))
+        setSessionId(id)
+        setMessages(history)
+        // Saved prose is already readable. Sending still waits for the live
+        // decision state, including paused turns that have a saved reply.
+        const replies = Promise.all(history.slice(foldFrom).map(async message => {
+          if (message.role !== 'assistant' || !message.runId) return null
+          const turn = await runsApi.turn(message.runId, scope).catch(() => null)
+          return turn ? [message.id, settledTurn(turn, readBackTurnState(turn.state, turn.blocked_on), message.content, message.outputRef)] as const : null
+        }))
         // A person's message with no reply yet: its turn may still be running,
         // and nothing else on this page would show it or its reply. What the
         // server says about each candidate decides, read for the newest few:
@@ -332,18 +335,21 @@ function ChatPanelContent({
         // and anything else is followed. A read that only broke is followed
         // too — the stream reads the turn again — while a refused one is not
         // this viewer's to follow.
-        const candidates = (await Promise.all(unrepliedRunIds(rows).slice(0, HISTORY_TURN_READS).map(runId =>
+        const pending = Promise.all(unrepliedRunIds(rows).slice(0, HISTORY_TURN_READS).map(runId =>
           runsApi.turn(runId, scope)
             .then(turn => ({ runId, turn: turn as RunTurn | null }))
             .catch(error => isTurnStreamInterruption(error) ? { runId, turn: null } : null),
-        ))).flatMap(target => target ? [target] : [])
+        ))
+        const [readReplies, pendingRuns] = await Promise.all([replies, pending])
+        const candidates = pendingRuns.flatMap(target => target ? [target] : [])
         const unsettled = candidates.filter(target => target.turn?.state !== 'failed')
         if (cancelled) return
-        setSessionId(id)
-        setMessages(history)
+        const turns = new Map(readReplies.flatMap(reply => reply ? [reply] : []))
+        if (turns.size) setMessages(current => current.map(message =>
+          turns.has(message.id) ? { ...message, turn: turns.get(message.id) } : message))
         // A failed turn without a reply has nothing to show it but its Run's
         // controls, which say why a completed Run is not retried.
-        setUnrepliedFailedRunIds(new Set(candidates.flatMap(target => target.turn?.state === 'failed' ? [target.runId] : [])))
+        setUnrepliedFailedTurns(candidates.flatMap(target => target.turn?.state === 'failed' ? [target.turn] : []))
         // Oldest first, so their replies arrive in the order they were asked
         // for. Each call takes the composer before it returns, so there is no
         // render in between in which a second turn could be sent.
@@ -367,7 +373,7 @@ function ChatPanelContent({
     const id=sessionId
     if(!id||scope.signal?.aborted)return
     try{
-      const rows=await sessionsApi.messages(id,{...scope,signal:mergeAbortSignals(scope.signal,signal)})
+      const rows=await sessionsApi.messages(id,{...scope,signal:mergeAbortSignals(scope.signal,signal)},'workspace_integration')
       if(signal.aborted||scope.signal?.aborted||noticeSession.current!==id)return
       const notices=rows.filter(row=>isWorkspaceIntegrationNotice(row as RoomMessage))
       setMessages(current=>{
@@ -395,7 +401,7 @@ function ChatPanelContent({
    * A turn's request, from send until it resolves — including while it is
    * blocked, which is a stop rather than an end.
    *
-   * `sending` says the same thing and drives the spinner and the composer.
+   * `sending` tracks the turn hold separately from its admission receipt.
    * `send` reads this ref synchronously, before a
    * state update could have landed.
    */
@@ -454,7 +460,7 @@ function ChatPanelContent({
   // person's message: they are matched by Run ID, so a completed Run whose reply
   // was not delivered says why it is not retried.
   const failedTurnRunIds = new Set([
-    ...unrepliedFailedRunIds,
+    ...unrepliedFailedTurns.map(turn => turn.run_id),
     ...messages.flatMap(message => {
       // A failure with nothing streamed settles without a turn and is marked as an error.
       const failed = message.role !== 'user' && (message.turn ? message.turn.state === 'failed' : message.error === true)
@@ -482,14 +488,14 @@ function ChatPanelContent({
     let body = resend
     if (!body) {
       if (loadingBackends || !backend || selectedBackendOption?.usable === false) return
-      if (sessionId && !settingsDraft.beforeSend()) return
+      if (!beforeFirstSend && !settingsDraft.beforeSend()) return
       body = {
         message,
         ...(parts.length > 0 ? { input_parts: parts } : {}),
         session_id: sessionId,
         ...(projectId ? { project_id: projectId } : {}),
         backend: { runtime_profile_id: backend.runtime_profile_id },
-        ...(!sessionId && sessionConfig.length ? { session_config: sessionConfig } : {}),
+        ...(beforeFirstSend && sessionConfig.length ? { session_config: sessionConfig } : {}),
         ...(restoreWorkspace ? { restore_workspace: true } : {}),
       }
     }
@@ -522,6 +528,8 @@ function ChatPanelContent({
     }
     const hold = `send:${crypto.randomUUID()}`
     holdTurn(hold, true)
+    setAwaitingReceipt(true)
+    const activity = reportActivity({ kind: 'sending', spaceId: agent.space_id, sessionId: body.session_id ?? null })
     setHostError(null)
     // The same submission sent again replaces what its earlier attempt left.
     setMessages(m => [...m.filter(item => item.submission !== idempotencyKey), { role: 'user', content: message, inputParts: parts, submission: idempotencyKey }])
@@ -545,10 +553,12 @@ function ChatPanelContent({
           onAccepted: accepted => {
             // The server recorded this submission: its key is spent.
             acceptedRunId = accepted.run_id
+            setAwaitingReceipt(false)
+            activity.confirm({ sessionId: accepted.session_id, runIds: [accepted.run_id] })
             answered()
             submission.accept(`direct:${agent.id}:${projectId ?? ''}:${accepted.session_id}`)
             if (scope.signal?.aborted) return
-            if (!body.session_id) { setSavedSessionConfig(body.session_config ?? []); acceptedSettings = true }
+            if (beforeFirstSend) { setSavedSessionConfig(body.session_config ?? []); setProjectDraft(false); acceptedSettings = true }
             setSessionId(accepted.session_id)
             onSessionChange?.(accepted.session_id)
             setMessages(current => {
@@ -593,7 +603,10 @@ function ChatPanelContent({
         },
       )
       if (scope.signal?.aborted) return
-      if (!body.session_id && !acceptedSettings) setSavedSessionConfig(body.session_config ?? [])
+      if (beforeFirstSend && !acceptedSettings) {
+        setSavedSessionConfig(body.session_config ?? [])
+        setProjectDraft(false)
+      }
       setSessionId(res.session_id)
       setRestoreWorkspace(false)
       onSessionChange?.(res.session_id)
@@ -606,7 +619,8 @@ function ChatPanelContent({
             id: res.assistant_message?.id,
             role: 'assistant',
             content: reply,
-            turn: settledTurn(streamed?.turn, 'done', reply),
+            turn: settledTurn(streamed?.turn, 'done', reply, res.assistant_message?.output_ref),
+            outputRef: res.assistant_message?.output_ref,
             actionPreviews: res.action_previews,
             artifactRefs: res.assistant_message?.artifact_refs,
             gmailResult: res.assistant_message?.gmail_result,
@@ -629,8 +643,10 @@ function ChatPanelContent({
             error: true,
             // The steps stay on a failure, as much as on a success — when
             // something went wrong they are the explanation.
-            turn: settledTurn(streamed?.turn, 'failed', content),
+            turn: settledTurn(streamed?.turn, 'failed', content, res.assistant_message?.output_ref),
+            outputRef: res.assistant_message?.output_ref,
             actionPreviews: res.action_previews,
+            artifactRefs: res.assistant_message?.artifact_refs,
             runId: res.run_id,
             runIds: [res.run_id],
           }
@@ -649,7 +665,7 @@ function ChatPanelContent({
         toast.error(errMsg(e))
         readErrorRef.current?.(e.refusal)
         setMessages(current => current.map(item => item.id === streamingMessageId
-          ? { ...item, id: undefined, runId: e.runId, runIds: [e.runId], turn: settledTurn(item.turn, 'done', item.content) }
+          ? { ...item, id: undefined, runId: e.runId, runIds: [e.runId], ...refusedReplySettlement(item, e.state, t('conversation_ui.chat.turn_failed')) }
           : item))
         return
       }
@@ -691,10 +707,12 @@ function ChatPanelContent({
           : [...current, failed]
       })
     } finally {
+      activity.end()
+      if (!acceptedRunId) setAwaitingReceipt(false)
       submission.finish()
       holdTurn(hold, null)
     }
-  }, [agent.id, agent.space_id, awaitingDecision, backend, beginSubmission, holdTurn, inputParts, interrupted, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings, syncUnconfirmed, t])
+  }, [reportActivity, agent.id, agent.space_id, awaitingDecision, backend, beforeFirstSend, beginSubmission, holdTurn, inputParts, interrupted, loadingBackends, loadingHistory, onSessionChange, projectId, restoreWorkspace, selectedBackendOption?.usable, sessionConfig, sessionId, scope, savingSettings, syncUnconfirmed, t])
   /** Sends the unconfirmed first message again exactly as it was, under its key; the composer keeps its draft. */
   const resendFirstMessage = useCallback(() => {
     const request = [...unconfirmedSubmissions.current.values()].find(entry => entry.firstMessage)?.request
@@ -722,6 +740,8 @@ function ChatPanelContent({
     holdTurn(hold, holdsWhile(initial))
     const streamingMessageId = `${RETRY_STREAM_PLACEHOLDER_PREFIX}${crypto.randomUUID()}`
     let streamedTurn: RunTurn | null = initial
+    /** The server's settled turn, once the follow returns: its state and failure reason outrank the last frame. */
+    let settledResult: RunTurn | null = null
     /** Settles the placeholder; its client-only id goes with it, however the turn ended. */
     const settle = (entry: (message: ChatMessage) => ChatMessage | null) =>
       setMessages(current => current.flatMap(message => {
@@ -750,9 +770,15 @@ function ChatPanelContent({
         },
       })
       if (scope.signal?.aborted) return
+      settledResult = settled
       const finalTurn = (streamedTurn ?? settled) as RunTurn | null
-      if (settled.state === 'failed') {
-        // A failed turn wrote no reply. Its steps stay, with what went wrong.
+      const reply = turnMayHaveReply(settled)
+        ? await readTurnReply(() => sessionsApi.messages(replySessionId, scope, { replyToRun: runId }), runId, scope.signal, settled.state === 'failed' ? 'failed' : 'done')
+        : null
+      if (scope.signal?.aborted) return
+      const failed = settled.state === 'failed'
+      if (failed && !reply) {
+        // With no saved reply, keep the streamed steps and the reason it failed.
         const failure = settled.parts.find(part => part.type === 'diagnostic' && part.level === 'error')
         const note = failure?.type === 'diagnostic' ? failure.text : t('conversation_ui.chat.turn_failed')
         settle(message => {
@@ -761,8 +787,6 @@ function ChatPanelContent({
         })
         return
       }
-      const reply = await readTurnReply(() => sessionsApi.messages(replySessionId, scope), runId, scope.signal)
-      if (scope.signal?.aborted) return
       settle(message => {
         // Finished, with neither a saved reply nor anything streamed: there is nothing to show.
         if (!reply && !message.content) return null
@@ -771,7 +795,8 @@ function ChatPanelContent({
           ...message,
           id: reply?.id,
           content,
-          turn: settledTurn(finalTurn, 'done', content),
+          error: failed,
+          turn: settledTurn(finalTurn, failed ? 'failed' : 'done', content, reply ? messageOutputRef(reply.metadata_json) : null),
           ...(reply ? replyExtras(reply) : {}),
         }
       })
@@ -781,7 +806,7 @@ function ChatPanelContent({
         // Finished on the server; only the read of its reply was refused.
         toast.error(errMsg(error))
         readErrorRef.current?.(error.refusal)
-        settle(message => ({ ...message, turn: settledTurn(streamedTurn, 'done', message.content) }))
+        settle(message => ({ ...message, ...refusedReplySettlement({ ...message, turn: (settledResult ?? streamedTurn ?? message.turn) as RunTurn | null }, error.state, t('conversation_ui.chat.turn_failed')) }))
         return
       }
       const note = errMsg(error)
@@ -856,7 +881,7 @@ function ChatPanelContent({
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col pb-14 md:pb-0">
+    <div ref={fitDirectChatViewport} className="flex h-full min-h-0 flex-col pb-28 data-[keyboard-visible]:pb-0 md:pb-0">
       <ConfirmDialog
         open={resetConfirmOpen}
         onOpenChange={setResetConfirmOpen}
@@ -942,6 +967,7 @@ function ChatPanelContent({
             content: m.content,
             systemMessage:m.systemMessage,
             runId: m.runId,
+            outputRef: m.outputRef,
             inputParts: m.inputParts,
             turn: m.turn ?? null,
             error: m.error,
@@ -959,7 +985,7 @@ function ChatPanelContent({
             // Only the newest Run of a message can be retried: an earlier one
             // was already replaced by a retry, and running it again would
             // repeat an instruction that has since been carried out.
-            runControls: runIds.length > 0 ? runIds.map(runId => <ConversationRunControls
+            runControls: !loadingHistory && runIds.length > 0 ? runIds.map(runId => <ConversationRunControls
               key={runId}
               runId={runId}
               projectId={projectId}
@@ -969,12 +995,29 @@ function ChatPanelContent({
           }
         })}
         sending={sending}
+        awaitingReceipt={awaitingReceipt}
         loadingHistory={loadingHistory}
         input={input}
         onInputChange={changeInput}
         pastedText={pastedText}
         onPastedTextChange={setPastedText}
         onSend={() => void send(input, inputParts, pastedText)}
+        voiceDestination={sessionId && backend && !awaitingDecision && !loadingHistory ? {
+          title: agent.name,
+          href: spacePath(agent.space_id, `${projectId ? `/projects/${encodeURIComponent(projectId)}` : ''}/agents/${encodeURIComponent(agent.id)}/chat?session=${encodeURIComponent(sessionId)}`),
+          spaceId: agent.space_id,
+          draftKey: draftDestination,
+          verifyWritable: async signal => {
+            await sessionsApi.get(sessionId, { spaceId: agent.space_id, signal })
+            return true
+          },
+          send: (message, key, signal) => submitChatTurn(agent.id, {
+            session_id: sessionId, message,
+            ...(projectId ? { project_id: projectId } : {}),
+            backend: { runtime_profile_id: backend.runtime_profile_id },
+            ...(restoreWorkspace ? { restore_workspace: true } : {}),
+          }, { spaceId: agent.space_id, signal, idempotencyKey: key }),
+        } : undefined}
         onVoiceSend={text => void send(withPastedText(input, text), inputParts, pastedText)}
         runHref={entry => (entry.turn ? `/runs/${entry.turn.run_id}` : undefined)}
         placeholder={t('conversation_ui.chat.placeholder')}
@@ -985,12 +1028,20 @@ function ChatPanelContent({
         composerControls={(
           <ConversationAgentSessionConfigs key={`${agent.space_id}:${agent.id}:${sessionId}:${selectedBackendOption?.runtime_profile_id}`}
             open={settingsDraft.open} onOpenChange={settingsDraft.onOpenChange}
+            quotaAutoContinue={!beforeFirstSend && sessionId && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? {
+              sessionId, enabled: allowQuotaAutoContinue,
+              disabled: loadingBackends || hostBlocked,
+              onSave: async enabled => {
+                await agentsApi.saveConversationQuotaAutoContinue(agent.id, sessionId, enabled, scope)
+                if (!scope.signal?.aborted) setAllowQuotaAutoContinue(enabled)
+              },
+            } : undefined}
             agents={settingsDraft.configure([{
               id: agent.id, name: agent.name,
               unavailableReason: selectedBackendOption?.usable === false ? selectedBackendOption.reason ?? t('conversation_ui.chat.unavailable') : undefined,
               options: selectedBackendOption?.session_config_options ?? [],
               value: sessionConfig,
-              beforeFirstSend: !sessionId,
+              beforeFirstSend,
               persistedValue: savedSessionConfig,
               allowQuotaModelSwitch,
               quotaModelSwitchAvailable: allowQuotaModelSwitch || (selectedBackendOption?.session_config_options ?? []).some(option => option.category === 'model' && option.type === 'select' && option.options.length > 1),
@@ -999,11 +1050,12 @@ function ChatPanelContent({
                 if (scope.signal?.aborted) throw new DOMException('Conversation scope changed', 'AbortError')
                 setSavedSessionConfig(catalog.session_config ?? [])
                 setAllowQuotaModelSwitch(catalog.allow_quota_model_switch ?? false)
+                setAllowQuotaAutoContinue(catalog.allow_quota_auto_continue ?? false)
                 setSessionConfig(mergeSessionConfig(selectedBackendOption?.session_config_options ?? [], catalog.session_config ?? []))
                 return mergeSessionConfig(selectedBackendOption?.session_config_options ?? [], catalog.session_config ?? [])
               },
               onChange: setSessionConfig,
-              onSave: sessionId && backend && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (value, allowSwitch?: boolean) => {
+              onSave: !beforeFirstSend && sessionId && backend && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? async (value, allowSwitch?: boolean) => {
                 setSavingSettings(true)
                 try {
                   const saved = await agentsApi.saveConversationSessionConfig(agent.id, {
@@ -1015,13 +1067,13 @@ function ChatPanelContent({
               } : undefined,
             }])}
             executionActive={sending}
-            disabled={(!sessionId && sending) || loadingBackends || hostBlocked || scope.actionRole === 'worker' || scope.actionRole === 'viewer'}
+            disabled={(beforeFirstSend && sending) || loadingBackends || hostBlocked || scope.actionRole === 'worker' || scope.actionRole === 'viewer'}
           />
         )}
         composerNote={firstMessageUnconfirmed ? <span className="inline-flex flex-wrap items-center gap-2">
           <span>{t('conversation_ui.chat.first_send_unconfirmed')}</span>
           <Button type="button" size="sm" variant="outline" className="h-7" disabled={sending} onClick={resendFirstMessage}>{t('conversation_ui.chat.resend_first_message')}</Button>
-        </span> : !sessionId ? t('conversation_ui.session_config.first_send') : awaitingDecision
+        </span> : beforeFirstSend ? t('conversation_ui.session_config.first_send') : awaitingDecision
           ? t('conversation_ui.chat.awaiting_decision')
           : undefined}
         inputParts={inputParts}
@@ -1042,14 +1094,15 @@ function ChatPanelContent({
  * choice per credential profile.
  */
 function flattenBackendChoices(options: ConversationBackendOption[]): BackendChoice[] {
-  return options.map<BackendChoice>(option => {
+  const choices = runtimeChoiceOptions(options)
+  return options.map<BackendChoice>((option, index) => {
     const backend: ConversationBackendBinding = {
       runtime_profile_id: option.runtime_profile_id,
       runtime_key: option.runtime_key,
     }
     return {
       key: backendKey(backend),
-      label: `${option.name} · ${option.model_name ?? option.runtime_key}`,
+      label: choices[index]!.label,
       backend,
       usable: option.usable !== false,
       reason: option.reason,

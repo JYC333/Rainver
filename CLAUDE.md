@@ -48,6 +48,8 @@ and the constraints affecting the work in a progress update.
   context; follow links only for task dependencies. For a stale path, search
   the relevant area and report what remains unresolved; ask only if it blocks
   a material decision. Do not silently skip necessary constraints.
+- For new scheduled automation, follow the
+  [scheduled execution standard](.agent/modules/automations.md#scheduled-execution-standard).
 
 ## Source Of Truth
 

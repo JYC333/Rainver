@@ -14,6 +14,7 @@ import {providersDbPortIn} from './dbReader.js';
 import {disconnectManagedSubscriptionIn} from './subscriptionOAuth.js';
 import {writeSubscriptionQuotaPolicyIn} from './subscriptionQuotaPolicy.js';
 import {assertPlanUsageProviderIn} from './planUsage/service.js';
+import {holdNetworkProfileReferences} from '../networkProfiles/index.js';
 
 /**
  * Provider block of the settings operations (`SYSTEM_ACTIONS.md` "System
@@ -36,11 +37,34 @@ const SPACE_POLICY=new Set<string>(['provider.task_policy.set','provider.task_po
 const SECRET_FIELDS=['api_key'] as const;
 const json=<T>(value:T):T=>JSON.parse(JSON.stringify(value)) as T;
 
-/** The person's own Provider row, share-locked for the transaction; anyone else gets the hidden 404. */
-async function lockOwnedProvider(db:Queryable,providerId:string,userId:string):Promise<{space_id:string}>{
-  const row=(await db.query<{space_id:string}>('SELECT space_id FROM model_providers WHERE id=$1 AND owner_user_id=$2 FOR SHARE',[providerId,userId])).rows[0];
+/**
+ * The person's own Provider row, locked for the transaction; anyone else gets the hidden 404. A writer of the
+ * Provider row (or of its default grant: `WRITES_PROVIDER`) takes it `FOR NO KEY UPDATE` — the strength its own
+ * `UPDATE` needs — at admission, before the profile keys, the Space's default lock and the grants: two writers of
+ * the same Provider then queue on its row first. With only a share here, `update` (holding the Space's default
+ * lock, about to write the row) and `grant.set` (holding the share, waiting for that lock) would wait on each other.
+ */
+async function lockOwnedProvider(db:Queryable,providerId:string,userId:string,write=false):Promise<{space_id:string}>{
+  const row=(await db.query<{space_id:string}>(`SELECT space_id FROM model_providers WHERE id=$1 AND owner_user_id=$2 FOR ${write?'NO KEY UPDATE':'SHARE'}`,[providerId,userId])).rows[0];
   if(!row)throw hidden();
   return row;
+}
+/** The direct operations that write the Provider row, or switch the Space's default through its grant. */
+const WRITES_PROVIDER=new Set<DirectId>(['provider.update','provider.delete','provider.credential.add','provider.credential.remove','provider.pool_config.update','provider.grant.set']);
+/**
+ * `provider.update` / `provider.grant.set` admission: the person's Provider row (`lockOwnedProvider`, for write), then
+ * the reference keys of every NetworkProfile the write may attach or replace — the requested one, the one
+ * the Provider names and the one its grant in the target Space names — before any grant row is touched.
+ * The profile delete takes the same order (the Providers naming it, then its key, then its grants), so an
+ * update or grant beside a delete waits on it or is waited on, never in a cycle, whether it keeps, switches
+ * or attaches a profile.
+ */
+async function lockOwnedProviderWithProfiles(db:Queryable,providerId:string,userId:string,targetSpaceId:string,requested:unknown):Promise<void>{
+  await lockOwnedProvider(db,providerId,userId,true);
+  const named=(await db.query<{provider_profile:string|null;grant_profile:string|null}>(
+    `SELECT p.network_profile_id AS provider_profile,g.network_profile_id AS grant_profile FROM model_providers p
+       LEFT JOIN model_provider_space_grants g ON g.provider_id=p.id AND g.space_id=$2 WHERE p.id=$1`,[providerId,targetSpaceId])).rows[0];
+  await holdNetworkProfileReferences(db,[typeof requested==='string'?requested.trim():null,named?.provider_profile,named?.grant_profile]);
 }
 /**
  * A managed subscription the instance admin owns in this Space (`credentials.md`).
@@ -101,7 +125,11 @@ export function providerOperationRegistrations(definitions:ReadonlyMap<string,Re
       if(SPACE_POLICY.has(id)){if(!await isSpaceOwnerOrAdminIn(db,a.space_id,user(a)))throw hidden();return;}
       if(id==='provider.subscription.disconnect'){await lockManagedSubscriptionProvider(db,config,a.space_id,String(i.provider_id),user(a),{connected:false});return;}
       if(id==='provider.grant.revoke'){await assertGrantRevokerIn(db,String(i.provider_id),String(i.target_space_id??''),user(a));return;}
-      if(typeof i.provider_id==='string')await lockOwnedProvider(db,i.provider_id,user(a));
+      if((id==='provider.update'||id==='provider.grant.set')&&typeof i.provider_id==='string'){
+        await lockOwnedProviderWithProfiles(db,i.provider_id,user(a),id==='provider.grant.set'&&typeof i.space_id==='string'&&i.space_id?i.space_id:a.space_id,i.network_profile_id);
+        return;
+      }
+      if(typeof i.provider_id==='string')await lockOwnedProvider(db,i.provider_id,user(a),WRITES_PROVIDER.has(id));
     },
     async authorizeResult(db,raw,a){
       const out=raw as Input&{provider?:Input};

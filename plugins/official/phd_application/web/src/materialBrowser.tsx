@@ -75,7 +75,9 @@ function ProjectFileBrowser({ ctx }: { ctx: Ctx }) {
       const path = await documents.uploadText(folder, directory, upload);
       setSaved({ folder, path }); setUpload(null); refresh(value => value + 1);
     } catch (error) {
-      setWriteError(error instanceof Error && error.message === 'unsupported_file' ? 'unsupported_upload' : 'upload_failed');
+      if ((error as {status?: number})?.status === 409) setWriteError('upload_conflict');
+      else if (error instanceof Error && error.message === 'upload_in_progress') setWriteError('upload_in_progress');
+      else setWriteError(error instanceof Error && error.message === 'unsupported_file' ? 'unsupported_upload' : 'upload_failed');
     } finally { setBusy(false); }
   };
   return <div className="space-y-3">
@@ -90,7 +92,9 @@ function ProjectFileBrowser({ ctx }: { ctx: Ctx }) {
           {moreFolders && <Button size="sm" variant="outline" className={touch} disabled={busy} onClick={() => navigateFolders(folderOffset + folders.length)}>{t(k('next_page'))}</Button>}
         </div>
         {directory !== '.' && <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="outline" className={touch} disabled={busy} onClick={() => goTo(directory.split('/').slice(0, -1).join('/') || '.')}>{t(k('parent_folder'))}</Button>
+          <Button size="icon" variant="ghost" className="max-md:size-11" disabled={busy}
+            aria-label={t(k('parent_folder'))} title={t(k('parent_folder'))}
+            onClick={() => goTo(directory.split('/').slice(0, -1).join('/') || '.')}><span aria-hidden="true">↑</span></Button>
           <span className="min-w-0 break-all text-sm text-muted-foreground">{directory}</span>
         </div>}
         {treeFailed ? <div className="space-y-2"><Notice text={t(k('load_failed'))} tone="alert" /><Button size="sm" variant="outline" className={touch} onClick={() => refresh(v => v + 1)}>{t(k('retry'))}</Button></div>

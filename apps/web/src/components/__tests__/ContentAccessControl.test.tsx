@@ -112,6 +112,11 @@ describe('ContentAccessControl', () => {
     expect(screen.getByRole('button', { name: 'Save access' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: 'Whole Space' })).toBeNull()
     expect(updatePolicy).not.toHaveBeenCalled()
+    expect(await screen.findByRole('alert')).toHaveTextContent('offline')
+    getPolicy.mockResolvedValueOnce(policy)
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Only me')).toBeInTheDocument()
+
   })
 
   it('does not render an admin-only read bypass for an ordinary non-owner', () => {

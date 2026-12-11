@@ -1,4 +1,4 @@
-import {reportReleasePlans} from "./reportReleasePlan.js";
+import {getReportReleasePlan} from "./reportReleasePlan.js";
 import {pinReportReleaseBatch} from "./reportReleaseBatch.js";
 import {AsyncLocalStorage} from 'node:async_hooks';
 import type {RetrievalObjectType} from '@rainver/protocol';
@@ -7,7 +7,7 @@ import {isSpaceOwnerOrAdminIn} from '../routeUtils/access.js';
 import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
 import type {JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
 import type {RetrievalRegistry} from './registry.js';
-import {withheldReleaseRefs,type ReleaseGroup,type ReleaseRef} from './releaseClosure.js';
+import {projectSummaryPublication,releaseRefKey,withheldReleaseRefs,type ReleaseGroup,type ReleaseRef,type RetrievalReleaseOptions} from './releaseClosure.js';
 import {REPORT_DEPENDENCY_CLOSURE_VERSION,schemaSuggestionFindingsClosed} from './reportClosureContract.js';
 
 type Ref=ReleaseRef;
@@ -58,6 +58,20 @@ function aggregateReportClosed(type:string,metadata:Record<string,unknown>):bool
  if(type==='object_schema_suggestion_report')return stampedClosure(metadata)&&schemaSuggestionFindingsClosed(metadata.findings);
  return true;
 }
+/** The objects a stored context report's body names, as its release closure
+ * rechecks them (`contextReportReferences` over its metadata, its own id
+ * excluded), for every reader that judges an Artifact by its Source lineage
+ * (`objectSourceLineage`). Null when the stored report cannot be checked (not
+ * a context report, its findings or dependency closure malformed), exactly
+ * where `contextReportArtifactWithheld` fails closed. */
+export function contextReportLineageRefs(artifact:{id:string;artifact_type:string;metadata_json:unknown},references:(value:unknown)=>ReadonlyArray<{type:string;id:string}>):Array<{resource_type:string;id:string}>|null{
+ if(!Object.hasOwn(CONTEXT_REPORT_ARTIFACT_OPERATIONS,artifact.artifact_type))return null;
+ const metadata=record(artifact.metadata_json);
+ if(!metadata)return null;
+ if(MAINTENANCE_REPORT_TYPES.has(artifact.artifact_type)&&!maintenanceFindingsWellFormed(metadata))return null;
+ if(!aggregateReportClosed(artifact.artifact_type,metadata))return null;
+ return references(metadata).filter(r=>r.type!=='artifact'||r.id!==artifact.id).map(r=>({resource_type:r.type,id:r.id}));
+}
 async function contextReportArtifactWithheld(db:Queryable,identity:SpaceUserIdentity,artifact:{id?:string;artifact_type:string;metadata_json:unknown},auditReason:string|null):Promise<boolean>{
  const metadata=record(artifact.metadata_json);
  if(!metadata)return true;
@@ -85,7 +99,7 @@ async function registries(){
 /** Refs owned by one registry, checked by the shared release closure
  * (`releaseClosure.ts`) in the caller's transaction. Returns the number of
  * refs that are not releasable now. */
-export async function withheldRetrievalRefs(tx:Queryable,identity:SpaceUserIdentity,registry:RetrievalRegistry,refs:readonly Ref[],auditReason:string|null,options:{rawMemory?:boolean}={}):Promise<number>{
+export async function withheldRetrievalRefs(tx:Queryable,identity:SpaceUserIdentity,registry:RetrievalRegistry,refs:readonly Ref[],auditReason:string|null,options:RetrievalReleaseOptions={}):Promise<number>{
  return withheldReleaseRefs(tx,identity,[{registry,refs}],auditReason,options);
 }
 
@@ -93,14 +107,26 @@ export async function withheldRetrievalRefs(tx:Queryable,identity:SpaceUserIdent
  * stale/thin and LLM gap refs, and an Explain target. */
 export function retrievalContributingRefs(metadata:Record<string,unknown>):{refs:Ref[];malformed:boolean}{
  const refs:Ref[]=[];let malformed=false;
- const take=(value:unknown)=>{
-  if(!value||typeof value!=='object')return;
+ const publications=new Map<string,Ref>();
+ const take=(value:unknown,item=false)=>{
+  if(!value||typeof value!=='object'){malformed=true;return;}
   const v=value as Record<string,unknown>;
-  if(typeof v.object_type==='string'&&typeof v.object_id==='string')refs.push({object_type:v.object_type as RetrievalObjectType,object_id:v.object_id});
-  else malformed=true;
+  if(typeof v.object_type!=='string'||typeof v.object_id!=='string'){malformed=true;return;}
+  const ref:Ref={object_type:v.object_type as RetrievalObjectType,object_id:v.object_id};
+  if(ref.object_type!=='project_public_summary'){refs.push(ref);return;}
+  const existing=publications.get(ref.object_id);
+  if(item||v.publication_id!==undefined||v.source_draft_version!==undefined){
+   const binding=projectSummaryPublication(v);
+   if(!binding){malformed=true;return;}
+   Object.assign(ref,binding);
+   if(item&&!existing){publications.set(ref.object_id,ref);refs.push(ref);return;}
+   if(!existing||releaseRefKey(ref)!==releaseRefKey(existing)){malformed=true;return;}
+  }
+  if(existing)refs.push(existing);else malformed=true;
  };
- const list=(value:unknown)=>{if(value===undefined||value===null)return;if(!Array.isArray(value)){malformed=true;return;}value.forEach(take);};
- list(metadata.item_refs);list(metadata.citations);
+ // A listed entry that is not a ref (a bare id, a number, null) cannot be checked: the list is malformed.
+ const list=(value:unknown,item=false)=>{if(value===undefined||value===null)return;if(!Array.isArray(value)){malformed=true;return;}for(const v of value){if(v&&typeof v==='object'&&!Array.isArray(v))take(v,item);else malformed=true;}};
+ list(metadata.item_refs,true);list(metadata.citations);
  const gaps=metadata.gap_analysis;
  // stale/thin are ref lists; LLM gap findings (strings or free-form records)
  // contribute only the refs they carry, never by being unparseable.
@@ -108,7 +134,7 @@ export function retrievalContributingRefs(metadata:Record<string,unknown>):{refs
   const g=gaps as Record<string,unknown>;list(g.stale);list(g.thin);
   for(const [key,value] of Object.entries(g))if(key!=='stale'&&key!=='thin'&&Array.isArray(value))for(const v of value)if(v&&typeof v==='object'&&typeof (v as Record<string,unknown>).object_type==='string'&&typeof (v as Record<string,unknown>).object_id==='string')take(v);
  }
- if(metadata.target!==undefined)take(metadata.target);
+ if(metadata.target&&typeof metadata.target==='object')take(metadata.target);
  return {refs,malformed};
 }
 
@@ -116,9 +142,11 @@ type Registries=Awaited<ReturnType<typeof registries>>;
 const record=(v:unknown)=>v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:null;
 
 /** The single-registry closure of a Brief or Explain report. */
-function briefGroups(r:Registries,artifactType:string,metadata:Record<string,unknown>):ReleaseGroup[]|null{
+async function briefGroups(artifactType:string,metadata:Record<string,unknown>):Promise<ReleaseGroup[]|null>{
  const {refs,malformed}=retrievalContributingRefs(metadata);
  if(malformed)return null;
+ if(!refs.length)return [];
+ const r=await registries();
  const all=Object.values(r);
  const owners=new Set(refs.map(ref=>all.find(registry=>registry.objectTypes().includes(ref.object_type))));
  if(owners.has(undefined)||owners.size>1)return null;
@@ -141,11 +169,24 @@ async function sessionGroups(tx:Queryable,identity:SpaceUserIdentity,r:Registrie
   const e=record(entry),registry=e&&typeof e.domain==='string'?domains[e.domain]:undefined;
   if(!e||!registry||!Array.isArray(e.refs))return null;
   const refs=byDomain.get(e.domain as string)??new Map<string,Ref>();
-  for(const value of e.refs){const v=record(value);if(!v||typeof v.object_type!=='string'||typeof v.object_id!=='string'||!registry.objectTypes().includes(v.object_type as RetrievalObjectType))return null;refs.set(v.object_type+':'+v.object_id,{object_type:v.object_type as RetrievalObjectType,object_id:v.object_id});}
+  for(const value of e.refs){
+   const v=record(value);
+   if(!v||typeof v.object_type!=='string'||typeof v.object_id!=='string'||!registry.objectTypes().includes(v.object_type as RetrievalObjectType))return null;
+   const ref:Ref={object_type:v.object_type as RetrievalObjectType,object_id:v.object_id};
+   if(ref.object_type==='project_public_summary'){
+    const binding=projectSummaryPublication(v);
+    if(!binding)return null;
+    Object.assign(ref,binding);
+   }
+   const key=ref.object_type+':'+ref.object_id;
+   const existing=refs.get(key);
+   if(existing&&releaseRefKey(existing)!==releaseRefKey(ref))return null;
+   refs.set(key,ref);
+  }
   byDomain.set(e.domain as string,refs);
  }
- const inside=(domain:unknown,ref:{object_type:unknown;object_id:unknown})=>typeof domain==='string'&&Boolean(byDomain.get(domain)?.has(String(ref.object_type)+':'+String(ref.object_id)));
- for(const value of Array.isArray(metadata.provenance)?metadata.provenance:metadata.provenance===undefined?[]:[null]){const v=record(value);if(!v||!inside(v.domain,v as {object_type:unknown;object_id:unknown}))return null;}
+ const recorded=(domain:unknown,ref:{object_type:unknown;object_id:unknown})=>typeof domain==='string'?byDomain.get(domain)?.get(String(ref.object_type)+':'+String(ref.object_id)):undefined;
+ for(const value of Array.isArray(metadata.provenance)?metadata.provenance:metadata.provenance===undefined?[]:[null]){const v=record(value);if(!v||!recorded(v.domain,v as {object_type:unknown;object_id:unknown}))return null;}
  const nested=metadata.brief_artifact_refs===undefined?[]:metadata.brief_artifact_refs;
  if(!Array.isArray(nested))return null;
  for(const value of nested){
@@ -153,7 +194,10 @@ async function sessionGroups(tx:Queryable,identity:SpaceUserIdentity,r:Registrie
   const brief=(await tx.query<{metadata_json:unknown}>("SELECT metadata_json FROM artifacts WHERE space_id=$1 AND id=$2 AND artifact_type='retrieval_brief' AND owner_user_id=$3",[identity.spaceId,v.artifact_id,identity.userId])).rows[0];
   const m=record(brief?.metadata_json);if(!m)return null;
   const {refs,malformed}=retrievalContributingRefs(m);
-  if(malformed||refs.some(ref=>!inside(v.domain,ref)))return null;
+  if(malformed||refs.some(ref=>{
+   const contribution=recorded(v.domain,ref);
+   return !contribution||releaseRefKey(contribution)!==releaseRefKey(ref);
+  }))return null;
  }
  const groups=new Map<RetrievalRegistry,Ref[]>();
  for(const [domain,refs] of byDomain){
@@ -180,7 +224,7 @@ async function sessionGroups(tx:Queryable,identity:SpaceUserIdentity,r:Registrie
  * Artifact types are unaffected. A changed lineage while waiting fails
  * closed. */
 export async function retrievalArtifactWithheld(db:Queryable,identity:SpaceUserIdentity,artifact:{id?:string;artifact_type:string;metadata_json:unknown},auditReason:string|null):Promise<boolean>{
- if(reportReleasePlans.has(db))await pinReportReleaseBatch(db,identity,[artifact]);
+ if(getReportReleasePlan(db))await pinReportReleaseBatch(db,identity,[artifact]);
  if(artifact.artifact_type==='cross_space_source_summary'||artifact.artifact_type==='cross_space_fused_conclusion'){
   if(!artifact.id)return true;
   const {CrossSpaceRetrievalService}=await import('../crossSpaceRetrieval/service.js');
@@ -204,11 +248,12 @@ export async function retrievalArtifactWithheld(db:Queryable,identity:SpaceUserI
  if(!(RETRIEVAL_DERIVED_ARTIFACT_TYPES as readonly string[]).includes(artifact.artifact_type))return false;
  const metadata=record(artifact.metadata_json);
  if(!metadata)return true;
- const r=await registries();
  const explain=artifact.artifact_type==='retrieval_explain_report';
  try{
   return await withQueryableTransaction(db,async tx=>{
-   const groups=artifact.artifact_type==='ask_space_session'?await sessionGroups(tx,identity,r,metadata):briefGroups(r,artifact.artifact_type,metadata);
+   const groups=artifact.artifact_type==='ask_space_session'
+    ?await sessionGroups(tx,identity,await registries(),metadata)
+    :await briefGroups(artifact.artifact_type,metadata);
    if(!groups)return true;
    if(groups.length&&await withheldReleaseRefs(tx,identity,groups,auditReason)>0)return true;
    // Role after the release closure: membership follows audience locks.

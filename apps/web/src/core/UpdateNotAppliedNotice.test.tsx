@@ -23,7 +23,7 @@ describe('update not applied after reload', () => {
     render(<UpdateNotAppliedNotice />)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     act(() => version.set(true))
-    expect(screen.getByRole('alert')).toHaveTextContent('still on its previous version')
+    expect(screen.getByRole('alert')).toHaveTextContent('The latest version could not be confirmed after reloading')
     expect(version.reloadLatestBuild).not.toHaveBeenCalled()
     version.reloadLatestBuild.mockRejectedValueOnce(new Error('Update timed out'))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Update and reload' })) })

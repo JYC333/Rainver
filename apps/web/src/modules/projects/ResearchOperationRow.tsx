@@ -6,8 +6,8 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import {
   researchOperationDetail, researchOperationNextStep, researchOperationPercent, researchOperationSteps,
-} from './FocusResearchWorkbench'
-import { researchFailurePresentation } from './researchResultState'
+} from './researchOperationProgress'
+import { researchFailurePresentation } from './researchFailurePresentation'
 import { isResearchHumanReviewCheckpoint } from './researchReviewAttention'
 import { ResearchCheckpointReview } from './ResearchCheckpointReview'
 

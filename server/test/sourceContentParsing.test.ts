@@ -1,3 +1,4 @@
+import { READER_MAX_NODES } from "@rainver/reader-document";
 import { describe, expect, it } from "vitest";
 import {
   agentReaderContentJson,
@@ -208,6 +209,21 @@ describe("extractStructuredReaderContent", () => {
     expect(result.plain_text).not.toContain("共创");
   });
 
+  it("keeps a nested table inside its own cell and reads its text once", () => {
+    const result = extractStructuredReaderContent(
+      "<table><tbody><tr><td>Outer<table><thead><tr><th>Inner</th></tr></thead></table></td></tr></tbody></table>",
+      null,
+    );
+    const paragraph = (text: string) => ({ type: "paragraph", content: [{ type: "text", text }] });
+    const inner = { type: "table", content: [
+      { type: "tableRow", content: [{ type: "tableHeader", content: [paragraph("Inner")] }] },
+    ] };
+    expect(result.content_json.content).toEqual([{ type: "table", content: [
+      { type: "tableRow", content: [{ type: "tableCell", content: [paragraph("Outer"), inner] }] },
+    ] }]);
+    expect(result.plain_text).toBe("Outer Inner");
+  });
+
   it("preserves readable table structure for the reader document", () => {
     const result = extractStructuredReaderContent(
       `<article>
@@ -296,6 +312,17 @@ describe("stored documents with unsupported content", () => {
 });
 
 describe("declared syntax", () => {
+  it.each([
+    ["text/plain", "x\n\n"],
+    ["text/markdown", "x\n\n"],
+    ["text/html", "<p>x</p>"],
+  ])("rejects a valid %s body exceeding the Reader node budget", (mediaType, paragraph) => {
+    // Each paragraph contributes a block and a text node. A final paragraph is over budget.
+    const source = paragraph.repeat(READER_MAX_NODES / 2) + "tail";
+    expect(() => readerContentFromFetchedText(source, mediaType, "https://example.test/original"))
+      .toThrowError(expect.objectContaining({ statusCode: 413, message: "Fetched source exceeds Reader document node limit" }));
+  });
+
   it("routes fetched text by its media type, never by its contents", () => {
     expect(fetchedTextSyntax("text/markdown; charset=utf-8", "https://example.test/a")).toBe("markdown");
     expect(fetchedTextSyntax("text/plain", "https://example.test/README.md")).toBe("plain");
@@ -312,6 +339,29 @@ describe("declared syntax", () => {
     const plain = readerContentFromFetchedText("# Not a heading\n\n**literal**", "text/plain", "https://example.test/a.txt");
     expect(plain.extraction_method).toBe("plain_text_v1");
     expect(plain.content_json.content.map(textOf)).toEqual(["# Not a heading", "**literal**"]);
+  });
+
+  it.each([
+    ["next.md", "img/chart.png", "https://example.test/guide/"],
+    ["/next.md", "/img/chart.png", "https://example.test/"],
+  ])("resolves fetched Markdown destinations %s and %s", (href, src, prefix) => {
+    const result = readerContentFromFetchedText(`[Next](${href}) ![Chart](${src})`, "text/markdown", "https://example.test/guide/page.md");
+    expect(result.image_policy).toBe("remote_reference");
+    expect(result.image_count).toBe(1);
+    expect(result.content_json.content[0]?.content?.[0]?.marks).toEqual([{ type: "link", attrs: { href: prefix + "next.md" } }]);
+    expect(result.content_json.content[1]).toMatchObject({ type: "image", attrs: { src: prefix + "img/chart.png", alt: "Chart" } });
+  });
+
+  it("applies the fetched URL policy to Markdown links and images", () => {
+    const result = readerContentFromFetchedText("[Mail](mailto:a@example.test) ![Local](ftp://example.test/a)", "text/markdown", "https://example.test/page.md");
+    expect(result.content_json.content[0]?.content?.[0]).toEqual({ type: "text", text: "Mail" });
+    expect(result.image_count).toBe(0);
+  });
+
+  it("keeps relative Markdown destinations for Agent text without a source base", () => {
+    const doc = agentReaderContentJson("[Next](next.md) ![Chart](/img/chart.png)", "markdown");
+    expect(doc.content[0]?.content?.[0]?.marks).toEqual([{ type: "link", attrs: { href: "next.md" } }]);
+    expect(doc.content[1]).toMatchObject({ type: "image", attrs: { src: "/img/chart.png" } });
   });
 
   it("converts Agent text only when the Agent declared Markdown", () => {

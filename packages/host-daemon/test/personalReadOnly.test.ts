@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink, link } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
 import { saveConfig } from '../src/config.js';
@@ -255,6 +256,11 @@ read gate || true
         import { readFileSync, appendFileSync } from "node:fs";
         import { join } from "node:path";
         const file = join(process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json");
+        if (!process.env.RAINVER_STRICT_SANDBOX) {
+          if (JSON.parse(readFileSync(file)).claudeAiOauth.accessToken !== "expired") process.exit(12);
+          console.log("NATIVE_OWNS_RENEWAL");
+          process.exit(0);
+        }
         if (JSON.parse(readFileSync(file)).claudeAiOauth.accessToken !== "updated") process.exit(10);
         try { appendFileSync(file, "bad"); process.exit(11); }
         catch (error) { if (error.code !== "EROFS") throw error; }
@@ -266,6 +272,7 @@ if [ "$1" = '--version' ]; then echo '2.1.332 (Claude Code)'; exit; fi
 test "$5 $6 $7" = 'auth status --json'
 test ! -e file
 login="$CLAUDE_SECURESTORAGE_CONFIG_DIR/.credentials.json"
+echo renew >> "$CLAUDE_SECURESTORAGE_CONFIG_DIR/renewals"
 printf '%s' '{"claudeAiOauth":{"accessToken":"updated","expiresAt":${Date.now() + 28_800_000}}}' > "$login.tmp"
 mv "$login.tmp" "$login"
 `, { mode: 0o700 });
@@ -297,6 +304,22 @@ mv "$login.tmp" "$login"
         expect(messages.some(f => f.type === 'output' && f.run_id === 'claude-renew-then-mount'
           && f.chunk.includes('REFRESHED_LOGIN_BOUND_READ_ONLY'))).toBe(true);
         expect(JSON.parse(await readFile(credential, 'utf8')).claudeAiOauth.accessToken).toBe('updated');
+
+        await writeFile(credential, '{"claudeAiOauth":{"accessToken":"expired","refreshToken":"fixture","expiresAt":1}}');
+        const nativeRuns = ['native-claude-first', 'native-claude-second'];
+        await Promise.all(nativeRuns.map(id => handleLaunch({
+          ...claudeLaunch, run_id: id, launch_id: id, workspace_location_id: undefined,
+          provider_binding: {
+            ...claudeLaunch.provider_binding, profile_key: `agents/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/conversation/${randomUUID()}/claude_code/ambient`,
+          },
+          isolation: { sandbox_mode: 'read_write', egress_profile: 'default' },
+        }, send, () => {})));
+        for (const id of nativeRuns) {
+          const completed = await wait(f => f.type === 'complete' && f.run_id === id);
+          expect(completed, JSON.stringify(completed)).toMatchObject({ exit_code: 0 });
+          expect(messages.some(f => f.type === 'output' && f.run_id === id && f.chunk.includes('NATIVE_OWNS_RENEWAL'))).toBe(true);
+        }
+        expect(await readFile(join(loginHome, '.claude', 'renewals'), 'utf8')).toBe('renew\n');
       } finally {
         vi.unstubAllEnvs();
       }

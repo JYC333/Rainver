@@ -181,7 +181,20 @@ export async function writeProvenanceLinks(
       now,
     );
   }
-  await db.query(`INSERT INTO provenance_links (${cols}) VALUES ${groups.join(", ")}`, params);
+  // A polymorphic provenance insert alone cannot conflict with a reader of
+  // the target's old snapshot. Version the target tuple in the same statement
+  // so a release that share-locks it either precedes this insert or retries.
+  // Existing-object writers already take the root before their extension.
+  const targetTable = input.targetType === TARGET_MEMORY ? "memory_entries"
+    : input.targetType === "note" || input.targetType === "knowledge" ? "space_objects" : null;
+  const touchTarget = targetTable
+    ? `WITH target AS (
+         UPDATE ${targetTable} SET updated_at=updated_at
+          WHERE space_id=$${params.length + 1} AND id=$${params.length + 2}
+       ) `
+    : "";
+  if (targetTable) params.push(input.spaceId, input.targetId);
+  await db.query(`${touchTarget}INSERT INTO provenance_links (${cols}) VALUES ${groups.join(", ")}`, params);
   return valid.length;
 }
 

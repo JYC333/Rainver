@@ -210,7 +210,9 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
   const [channels, setChannels] = useState<SourceChannel[]>([])
   const [sourceItems, setSourceItems] = useState<SourceItem[]>([])
   const [itemTotal, setItemTotal] = useState(0)
-  const [itemOffset, setItemOffset] = useState(0)
+  const [pageRequest, setPageRequest] = useState({ filter: '', offset: 0 })
+  const [loadedItemOffset, setLoadedItemOffset] = useState(0)
+  const [pageError, setPageError] = useState<string | null>(null)
   const [itemFilter, setItemFilter] = useState<ItemFilter>('open')
   const [itemQuery, setItemQuery] = useState('')
   const [channelFilter, setChannelFilter] = useState('')
@@ -238,7 +240,20 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
     [channelFilter, channels],
   )
 
+  const searchQuery = itemQuery.trim()
+  const filterKey = JSON.stringify([activeSpaceId, itemFilter, searchQuery, channelFilter, libraryType, selectedConnectionId])
+  if (pageRequest.filter !== filterKey) setPageRequest({ filter: filterKey, offset: 0 })
+  const requestedOffset = pageRequest.offset
+  const changePage = useCallback((offset: number) => setPageRequest({ filter: filterKey, offset }), [filterKey])
+  const activeFilter = useRef<string | undefined>(undefined)
   const load = useCallback(async () => {
+    setPageError(null)
+    if (activeFilter.current !== filterKey) {
+      activeFilter.current = filterKey
+      setSourceItems([])
+      setItemTotal(0)
+      setLoadedItemOffset(0)
+    }
     if (!activeSpaceId) {
       setChannels([])
       setSourceItems([])
@@ -255,39 +270,38 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
         sourcesApi.items({
           library_status: itemStatus,
           connection_id: selectedConnectionId,
-          q: itemQuery.trim() || undefined,
+          q: searchQuery || undefined,
           library_type: libraryType,
           limit: ITEM_PAGE_SIZE,
-          offset: itemOffset,
+          offset: requestedOffset,
         }),
       ])
       if (request !== listRequest.current) return
       setChannels(channelRows)
       setSourceItems(itemPage.items)
       setItemTotal(itemPage.total)
+      setLoadedItemOffset(requestedOffset)
     } catch (e) {
       if (request !== listRequest.current) return
+      setPageError(errMsg(e))
       toast.error(errMsg(e))
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [activeSpaceId, itemFilter, itemQuery, channelFilter, libraryType, itemOffset, selectedConnectionId])
+  }, [filterKey, activeSpaceId, itemFilter, searchQuery, channelFilter, libraryType, pageRequest, requestedOffset, selectedConnectionId])
 
   useEffect(() => { void load(); return () => { listRequest.current++ } }, [load])
 
   function changeItemFilter(value: string) {
     setItemFilter(value as ItemFilter)
-    setItemOffset(0)
   }
 
   function changeItemQuery(value: string) {
     setItemQuery(value)
-    setItemOffset(0)
   }
 
   function changeChannelFilter(value: string) {
     setChannelFilter(value)
-    setItemOffset(0)
   }
 
   async function itemAction(item: SourceItem, action: Parameters<typeof sourcesApi.itemAction>[1]) {
@@ -299,8 +313,9 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
   const firstLoad = loading && sourceItems.length === 0
   const copy = libraryType ? TYPE_VIEW_COPY[libraryType] : null
   const title = copy?.title ?? 'All Items'
-  const emptyTitle = copy?.emptyTitle ?? 'No library items'
-  const emptyDescription = copy?.emptyDescription ?? 'New items appear here after a source scans or a URL is saved.'
+  const filtered = Boolean(searchQuery || channelFilter || itemFilter !== 'open')
+  const emptyTitle = filtered ? t('monitoring.noMatchingLibraryItems') : copy?.emptyTitle ?? 'No library items'
+  const emptyDescription = filtered ? undefined : copy?.emptyDescription ?? 'New items appear here after a source scans or a URL is saved.'
 
   return (
     <section className="space-y-3">
@@ -349,7 +364,7 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
           <Skeleton className="h-24 w-full" />
         </div>
       ) : sourceItems.length === 0 ? (
-        <EmptyState title={emptyTitle} description={emptyDescription} />
+        pageError ? null : <EmptyState title={emptyTitle} description={emptyDescription} />
       ) : (
         <div className="grid gap-3">
           {sourceItems.map(item => (
@@ -364,16 +379,20 @@ function LibraryItemsRoute({ libraryType }: { libraryType?: LibraryItemTypeFilte
         </div>
       )}
 
-      <Pagination total={itemTotal} limit={ITEM_PAGE_SIZE} offset={itemOffset} onChange={setItemOffset} />
+      {pageError && <div className="space-y-2"><p role="alert">{pageError}</p><Button variant="outline" size="sm" onClick={() => changePage(requestedOffset)}>{t('core_ui.error_boundary.retry')}</Button></div>}
+      <Pagination total={itemTotal} limit={ITEM_PAGE_SIZE} offset={loadedItemOffset} onChange={changePage} />
     </section>
   )
 }
 
 export function LibraryDigestsPage() {
   const { activeSpaceId } = useSpace()
-  return <ScopedLibraryDigestsPage key={activeSpaceId} />
+  const [params] = useSearchParams()
+  const requested = params.get('briefing_date')
+  const briefingDay = requested && /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : null
+  return <ScopedLibraryDigestsPage key={JSON.stringify([activeSpaceId, briefingDay])} briefingDay={briefingDay} />
 }
-function ScopedLibraryDigestsPage() {
+function ScopedLibraryDigestsPage({ briefingDay }: { briefingDay: string | null }) {
   const [params, setParams] = useSearchParams()
   const { activeSpaceId } = useSpace()
   const [briefings, setBriefings] = useState<SourcePostProcessingBriefingDaySummary[]>([])
@@ -382,11 +401,13 @@ function ScopedLibraryDigestsPage() {
   // Only the daily edition's read: Refresh, Retry and backfill never wait on the history.
   const [loading, setLoading] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
   const { t } = useAppTranslation()
   // The shown day; null asks for the latest complete day of the digest's timezone.
   const day = /^\d{4}-\d{2}-\d{2}$/.test(params.get('date') ?? '') ? params.get('date') : null
   const setDay = (value: string) => { const next = new URLSearchParams(params); next.set('date', value); setParams(next) }
   const [latestDay, setLatestDay] = useState<string | null>(null)
+  const latestDayRef = useRef<string | null>(null)
   const [dailyError, setDailyError] = useState<unknown>(null)
   // What is on screen, with the day it answers. It stays while another day is
   // fetched, so the page keeps its frame, but it is that earlier day's until
@@ -405,41 +426,33 @@ function ScopedLibraryDigestsPage() {
   // Fast prev/next fires overlapping loads: only the latest of this login may
   // land, so the day shown is always the day asked for.
   const loadRequest = useRef(0)
+  const historyRequest = useRef(0)
   const epoch = useRef(sessionEpoch())
   // Kept content must not outlive the session it was read in.
-  useEffect(() => registerInMemoryResidue(() => { setLoaded(null); setFrame(null) }), [])
-  const load = useCallback(async () => {
+  useEffect(() => registerInMemoryResidue(() => { setLoaded(null); setFrame(null); setBriefings([]); setBriefingTotal(0); latestDayRef.current = null; setLatestDay(null) }), [])
+  const load = useCallback(async (refreshLatest = false) => {
     const request = ++loadRequest.current
     const live = () => request === loadRequest.current && sessionEpoch() === epoch.current
     if (!activeSpaceId) {
-      setBriefings([])
-      setBriefingTotal(0)
       setProjects([])
       setLoading(false)
-      setHistoryLoading(false)
       return
     }
     setLoading(true)
-    setHistoryLoading(true)
     setDailyError(null)
     // Each read lands alone: a slow one holds up none of the others, and the
     // daily edition answers on its own. All of them answer to the same guard.
     const land = <T,>(read: Promise<T>, done: (value: T) => void, failed: (error: unknown) => void) =>
       read.then(value => { if (live()) done(value) }).catch(error => { if (live()) failed(error) })
     await Promise.all([
-      land(sourcesApi.briefings({ limit: BRIEF_PAGE_SIZE, offset: briefingOffset }), value => {
-        setBriefings(value.items)
-        setBriefingTotal(value.total)
-      }, error => {
-        setBriefings([])
-        setBriefingTotal(0)
-        toast.error(errMsg(error))
-      }).finally(() => { if (live()) setHistoryLoading(false) }),
       land(informationDigestsApi.personal(activeSpaceId, day ?? undefined), lookup => {
         const answered = lookup.status === 'available' ? lookup.digest : lookup
         setLoaded({ day, lookup })
         setFrame({ date: answered.digest_date, timezone: answered.timezone })
-        if (day === null) setLatestDay(answered.digest_date)
+        if (day === null) {
+          latestDayRef.current = answered.digest_date
+          setLatestDay(answered.digest_date)
+        }
       }, error => {
         // The day could not be read: say so rather than keep showing the
         // previous day under the newly selected one.
@@ -447,14 +460,94 @@ function ScopedLibraryDigestsPage() {
         setDailyError(error)
         toast.error(errMsg(error))
       }).finally(() => { if (live()) setLoading(false) }),
+      ...(day !== null && (refreshLatest || latestDayRef.current === null) ? [
+        land(informationDigestsApi.personal(activeSpaceId, undefined), lookup => {
+          const latest = lookup.status === 'available' ? lookup.digest : lookup
+          latestDayRef.current = latest.digest_date
+          setLatestDay(latest.digest_date)
+          setFrame(current => current ?? { date: latest.digest_date, timezone: latest.timezone })
+        }, () => {}),
+      ] : []),
       land(informationDigestsApi.profile(activeSpaceId), setProfile, () => {}),
       land(projectsApi.list({ status: 'active', limit: 200 }), value => setProjects(value.items), () => setProjects([])),
     ])
-  }, [activeSpaceId, briefingOffset, day])
+  }, [activeSpaceId, day])
 
-  useEffect(() => { void load(); return () => { loadRequest.current++ } }, [load])
+  const loadHistory = useCallback(async () => {
+    if (!activeSpaceId) return
+    const request = ++historyRequest.current
+    const live = () => request === historyRequest.current && sessionEpoch() === epoch.current
+    setHistoryLoading(true)
+    try {
+      const result = await sourcesApi.briefings({ limit: BRIEF_PAGE_SIZE, offset: briefingOffset, ...(briefingDay ? { date: briefingDay } : {}) })
+      if (live()) {
+        setBriefings(result.items)
+        setBriefingTotal(result.total)
+        setHistoryError(null)
+      }
+    } catch (error) {
+      if (live()) {
+        setBriefings([])
+        setHistoryError(errMsg(error))
+      }
+    } finally {
+      if (live()) setHistoryLoading(false)
+    }
+  }, [activeSpaceId, briefingDay, briefingOffset])
+
+  useEffect(() => { if (!briefingDay) void load(); return () => { loadRequest.current++ } }, [briefingDay, load])
+
+  useEffect(() => { void loadHistory(); return () => { historyRequest.current++ } }, [briefingDay ?? day, loadHistory])
+
+  const refresh = async () => { await Promise.all([load(true), loadHistory()]) }
 
   const firstLoad = historyLoading && briefings.length === 0
+
+  const history = (<>
+      {historyError ? (
+        <div className="space-y-2">
+          <p role="alert">{t('reading.briefingHistoryError', { error: historyError })}</p>
+          <Button size="sm" variant="outline" disabled={historyLoading} onClick={() => void loadHistory()}>{t('reading.retry')}</Button>
+          {briefingOffset > 0 && (
+            <Button size="sm" variant="outline" disabled={historyLoading} onClick={() => setBriefingOffset(Math.max(0, briefingOffset - BRIEF_PAGE_SIZE))}>
+              {t('core_ui.pagination.previous')}
+            </Button>
+          )}
+        </div>
+      ) : firstLoad ? (
+        <div className="space-y-3">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      ) : briefings.length === 0 ? (
+        <EmptyState
+          title={briefingDay ? t('reading.briefingDateEmpty') : 'No digests'}
+          description={briefingDay ? t('reading.briefingDateEmptyHint') : 'Digests appear here after a source post-processing rule finishes a run.'}
+        />
+      ) : (
+        <div className="space-y-3">
+          {briefings.map(item => (
+            <BriefingCard key={`${item.source_channel_id}:${item.date}`} item={item} />
+          ))}
+        </div>
+      )}
+
+      {!historyError && <Pagination total={briefingTotal} limit={BRIEF_PAGE_SIZE} offset={briefingOffset} onChange={setBriefingOffset} busy={historyLoading} />}
+  </>)
+
+  if (briefingDay) {
+    return <section className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">{t('reading.briefingDateTitle', { date: briefingDay })}</h2>
+          <p className="text-sm text-muted-foreground">{t('reading.briefingDateHint')}</p>
+        </div>
+        <Button variant="outline" size="sm" asChild><Link to="/library/digests">{t('reading.allBriefingDates')}</Link></Button>
+      </div>
+      {history}
+    </section>
+  }
 
   return (
     <section className="space-y-6">
@@ -464,7 +557,7 @@ function ScopedLibraryDigestsPage() {
             {t('reading.historyHint')}
           </p>
         </div>
-        <Button variant="outline" onClick={load} disabled={loading} type="button">
+        <Button variant="outline" onClick={refresh} disabled={loading} type="button">
           <RefreshCw className="size-4" />
           {t('reading.refresh')}
         </Button>
@@ -473,7 +566,7 @@ function ScopedLibraryDigestsPage() {
 
 
       <Link className="text-sm underline" to="/library/reading">{t('reading.mine')}</Link>
-      {dailyError != null && <DigestDayError date={navDay} error={dailyError} onRetry={load} />}
+      {dailyError != null && <DigestDayError date={navDay} error={dailyError} onRetry={refresh} />}
       {navDay && frame && (
         <DigestDayNav
           date={navDay}
@@ -535,35 +628,17 @@ function ScopedLibraryDigestsPage() {
       <details className="rounded-lg border border-border bg-card p-4"><summary className="cursor-pointer text-sm font-medium">{t('monitoring.readingPreferences')}</summary><div className="mt-4 space-y-4">
         {activeSpaceId && <ReadingMethodEntry scopeHint readerHref="/library/reading?settings=reading"/>}
         {activeSpaceId && <AnnotationRecoveryNotice spaceId={activeSpaceId} />}
-        {activeSpaceId && profile && <InterestProfileControls spaceId={activeSpaceId} profile={profile} onChanged={load} />}
+        {activeSpaceId && profile && <InterestProfileControls spaceId={activeSpaceId} profile={profile} onChanged={refresh} />}
       </div></details>
 
-      <details className="rounded-lg border border-border bg-card p-4"><summary className="cursor-pointer text-sm font-medium">{t('monitoring.sourceProcessingHistory')}</summary><div className="mt-4 space-y-3">
-        <div>
+      <details className="rounded-lg border border-border bg-card p-4">
+        <summary className="cursor-pointer text-sm font-medium">{t('monitoring.sourceProcessingHistory')}</summary>
+        <div className="mt-4 space-y-3">
           <h3 className="text-sm font-semibold">Source run briefings</h3>
-          <p className="text-xs text-muted-foreground">{briefingTotal} digests from individual processing rules</p>
+          {!historyError && <p className="text-xs text-muted-foreground">{briefingTotal} digests from individual processing rules</p>}
+          {history}
         </div>
-      {firstLoad ? (
-        <div className="space-y-3">
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
-        </div>
-      ) : briefings.length === 0 ? (
-        <EmptyState
-          title="No digests"
-          description="Digests appear here after a source post-processing rule finishes a run."
-        />
-      ) : (
-        <div className="space-y-3">
-          {briefings.map(item => (
-            <BriefingCard key={`${item.source_channel_id}:${item.date}`} item={item} />
-          ))}
-        </div>
-      )}
-
-      <Pagination total={briefingTotal} limit={BRIEF_PAGE_SIZE} offset={briefingOffset} onChange={setBriefingOffset} />
-      </div></details>
+      </details>
     </section>
   )
 }

@@ -1,4 +1,4 @@
-import { conversationModelSwitchAllowed } from "../sessions/conversationQuotaPolicy.js";
+import { conversationAutoContinueAllowed, conversationModelSwitchAllowed } from "../sessions/conversationQuotaPolicy.js";
 import { RoomMutationError } from "./roomMutationError.js";
 import { applyQuotaModelSwitch, quotaModelAlternative } from "./quotaModelSwitch.js";
 import { QuotaRecoverySchema, type QuotaRecovery } from "@rainver/protocol";
@@ -43,7 +43,10 @@ export async function prepareQuotaRecovery(db: Queryable, run: RunRecord, nextAt
   const settingsConsent = Boolean(run.session_id && run.agent_id && await conversationModelSwitchAllowed(db,
     run.space_id, run.session_id, run.agent_id, user, run.runtime_profile_id ?? null, run.runtime_key ?? null));
   const switchedModel = settingsConsent && alternative ? await applyQuotaModelSwitch(db, run, alternative) : null;
-  const auto = Boolean(settingsConsent || await recoveryTaskId(db, run));
+  const taskIntent = !settingsConsent && Boolean(await recoveryTaskId(db, run));
+  const settingsContinue = !settingsConsent && !taskIntent && Boolean(run.session_id &&
+    await conversationAutoContinueAllowed(db, run.space_id, run.session_id, user));
+  const auto = settingsConsent || taskIntent || settingsContinue;
   return {
     window: reading.window?.kind ?? "session", resets_at: reset, utilization: 100,
     account_label: accountLabel(login), login, held_at: now.toISOString(),
@@ -52,6 +55,7 @@ export async function prepareQuotaRecovery(db: Queryable, run: RunRecord, nextAt
     recovery: {
       can_switch_model: !switchedModel && Boolean(alternative),
       ...(settingsConsent ? { settings_model_switch: true } : {}),
+      ...(settingsContinue ? { settings_auto_continue: true } : {}),
       ...(switchedModel ? { switched_model: switchedModel } : {}),
       auto_continue: auto, refused_at: now.toISOString(), intent_at: now.toISOString(),
       next_check_at: switchedModel ? now.toISOString() : reset ?? new Date(now.getTime() + RECHECK_MS).toISOString(),
@@ -107,6 +111,8 @@ export async function quotaRecoveryPauseReason(db: Queryable, run: RunRecord, re
   if (!user) return "authority_changed";
   if (recovery.settings_model_switch && (!run.session_id || !run.agent_id || !await conversationModelSwitchAllowed(
     db, run.space_id, run.session_id, run.agent_id, user, run.runtime_profile_id ?? null, run.runtime_key ?? null))) return "user";
+  if (recovery.settings_auto_continue && (!run.session_id || !await conversationAutoContinueAllowed(
+    db, run.space_id, run.session_id, user))) return "user";
   const membership = await db.query(
     `SELECT 1 FROM space_memberships WHERE space_id = $1 AND user_id = $2 AND status = 'active'`, [run.space_id, user],
   );
@@ -161,7 +167,9 @@ export async function updateQuotaRecovery(db: Queryable, spaceId: string, runId:
     switchedModel = await applyQuotaModelSwitch(db, run, alternative);
   }
   const recovery: QuotaRecovery = {
-    ...parsed.data, ...(automatic && parsed.data.settings_model_switch ? { settings_model_switch: false } : {}), ...(switchedModel ? { switched_model: switchedModel, can_switch_model: false } : {}), auto_continue: automatic, pause_reason: automatic ? null : "user",
+    ...parsed.data, ...(automatic && parsed.data.settings_model_switch ? { settings_model_switch: false } : {}),
+    ...(automatic && parsed.data.settings_auto_continue ? { settings_auto_continue: false } : {}),
+    ...(switchedModel ? { switched_model: switchedModel, can_switch_model: false } : {}), auto_continue: automatic, pause_reason: automatic ? null : "user",
     ...(automatic ? { intent_at: now.toISOString(), expires_at: new Date(now.getTime() + MAX_WAIT_MS).toISOString() } : {}),
   };
   // A known reset remains the earliest scheduled retry. Unknown resets are

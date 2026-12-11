@@ -1,6 +1,7 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 import type { ServerResponse } from "node:http";
 import type { RunTurn, TurnPart, TurnStreamError, TurnStreamFrame } from "@rainver/protocol";
+import { ATTENTION_READING_RECEIPTS_HEADER } from "@rainver/protocol";
 import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
@@ -9,7 +10,7 @@ import { resolveIdentity } from "../routeUtils/common.js";
 import { introspectIdentity } from "../auth/identity.js";
 import { bodyWithheld } from "../access/contentAccessTypes.js";
 import { PgRunRepository } from "../runs/repository.js";
-import { loadRunTurn } from "../runs/turnReadModel.js";
+import { loadRunTurn, TurnEventCursor } from "../runs/turnReadModel.js";
 import { MAX_BUFFERED_CHARACTERS, subscribeChatTextDeltas } from "./conversationDeltaBus.js";
 import { sseResponseHeaders } from "../../gateway/sse.js";
 
@@ -73,7 +74,10 @@ export async function streamRunTurn(
     return sendErrorEnvelope(reply, 404, errorEnvelope("run_not_found", "Run not found", requestId));
   }
 
-  const snapshot = await loadRunTurn(db, { spaceId: identity.spaceId, runId, viewerUserId: identity.userId });
+  const cursorReader = new TurnEventCursor(config.runEventStreamPageLimit);
+  const includeResultVersion = request.headers[ATTENTION_READING_RECEIPTS_HEADER] === "1";
+  const readTurn = () => loadRunTurn(db, { spaceId: identity.spaceId, runId, viewerUserId: identity.userId, includeResultVersion }, undefined, cursorReader);
+  const snapshot = await readTurn();
   if (!snapshot) {
     return sendErrorEnvelope(reply, 404, errorEnvelope("run_not_found", "Run not found", requestId));
   }
@@ -111,9 +115,10 @@ export async function streamRunTurn(
   // Everything the snapshot already showed, so the poll below only reports
   // what is new. `emitted` is keyed by part index because a part changes in
   // place — a tool call finishing does not append a second one.
-  let emitted = snapshot.parts.map(fingerprint);
+  let emitted = snapshot.parts.map(fingerprintPart);
   let state = snapshot.state;
   let queueWait = snapshot.queue_wait_reason ?? null;
+  let outputs = JSON.stringify(snapshot.outputs ?? []);
   let cursor = snapshot.cursor;
 
   // A managed Run's prose exists only here: its log never holds the text, so
@@ -143,13 +148,13 @@ export async function streamRunTurn(
   let sentText = "";
   let liveTextWithdrawn = false;
   let nextDeltaIndex = 0;
-  const unsubscribe = subscribeChatTextDeltas(runId, (event) => {
+  const unsubscribe = snapshot.source === "host_thread_events" ? () => {} : subscribeChatTextDeltas(runId, (event) => {
     if (!event.delta || closed || liveTextWithdrawn) return;
     if (event.delta_index !== nextDeltaIndex || liveText.length + event.delta.length > MAX_BUFFERED_CHARACTERS) {
       liveTextWithdrawn = true;
       liveText = "";
     } else {
-      nextDeltaIndex = event.delta_index + 1;
+      nextDeltaIndex = event.last_delta_index + 1;
       liveText += event.delta;
     }
     wake?.();
@@ -160,6 +165,7 @@ export async function streamRunTurn(
   let nextPollAt = Date.now() + pollMs;
   // The opening read above is the first check.
   let lastCheckAt = Date.now();
+  let waitingForDrainSince: number | undefined;
   const unavailable = () => {
     if (!closed) send(raw, STREAM_ERROR_EVENT, {
       error: "turn_stream_unavailable",
@@ -169,7 +175,7 @@ export async function streamRunTurn(
 
   try {
     while (!closed && !raw.destroyed) {
-      const until = liveText !== sentText ? Math.min(nextPollAt, lastCheckAt + flushMs) : nextPollAt;
+      const until = liveText !== sentText && !raw.writableNeedDrain ? Math.min(nextPollAt, lastCheckAt + flushMs) : nextPollAt;
       const wait = until - Date.now();
       if (wait > 0) {
         await new Promise<void>((resolve) => {
@@ -185,11 +191,12 @@ export async function streamRunTurn(
       // viewer read the Run in full; a revocation committed before a check
       // starts stops every later byte, including text already buffered.
       const polling = Date.now() >= nextPollAt;
+      const skipProjection = raw.writableNeedDrain;
       let turn: RunTurn | null = null;
       if (polling) {
         nextPollAt = Date.now() + pollMs;
         try {
-          turn = await loadRunTurn(db, { spaceId: identity.spaceId, runId, viewerUserId: identity.userId });
+          if (!skipProjection) turn = await readTurn();
         } catch {
           unavailable();
           break;
@@ -227,7 +234,17 @@ export async function streamRunTurn(
       // A long command or an approval wait can leave the turn unchanged for
       // minutes. SSE comments keep intermediaries from timing out an idle
       // response without inventing a turn update or changing its cursor.
+      if (raw.writableNeedDrain) {
+        waitingForDrainSince ??= Date.now();
+        if (Date.now() - waitingForDrainSince >= 30_000) {
+          raw.destroy();
+          break;
+        }
+        continue;
+      }
+      waitingForDrainSince = undefined;
       raw.write(": keepalive\n\n");
+      if (skipProjection) continue;
       if (!turn) break;
       cursor = turn.cursor;
       const nextModel = JSON.stringify(turn.model_selection);
@@ -238,10 +255,13 @@ export async function streamRunTurn(
         } satisfies TurnStreamFrame);
       }
 
-      for (const frame of turnDiffFrames(emitted, turn, runId, cursor)) {
+      const { frames, next } = turnDiffFrames(emitted, turn, runId, cursor);
+      for (const frame of frames) {
         send(raw, frameEvent(frame), frame);
+        if (raw.destroyed) break;
       }
-      emitted = turn.parts.map(fingerprint);
+      if (raw.destroyed) break;
+      emitted = next;
 
       // The persisted prose has arrived, so the live copy is now a duplicate
       // of it. Stop sending it and tell the client to drop what it holds —
@@ -255,14 +275,21 @@ export async function streamRunTurn(
       }
 
       const nextQueueWait = turn.queue_wait_reason ?? null;
-      if (turn.state !== state || nextQueueWait !== queueWait) {
+      // A launch's upload lands at its exit, during a park as well as before
+      // the turn ends: the links it enables are sent as they become openable.
+      const nextOutputs = JSON.stringify(turn.outputs ?? []);
+      if (turn.state !== state || nextQueueWait !== queueWait || nextOutputs !== outputs) {
         const includeQueueWait = queueWait !== null || nextQueueWait !== null;
+        const includeOutputs = nextOutputs !== outputs;
         state = turn.state;
         queueWait = nextQueueWait;
+        outputs = nextOutputs;
         send(raw, STATE_EVENT, {
           type: "turn.state_changed", run_id: runId, state,
           blocked_on: turn.blocked_on,
           ...(includeQueueWait ? { queue_wait_reason: queueWait } : {}),
+          ...(includeOutputs ? { outputs: turn.outputs ?? [] } : {}),
+          ...(turn.result_version ? { result_version: turn.result_version } : {}),
         } satisfies TurnStreamFrame);
       }
       // A finished turn has nothing further to say. The client keeps the
@@ -339,22 +366,24 @@ function sendLiveText(raw: ServerResponse, runId: string, cursor: number, text: 
  * A part that changed *type* at its index means the list was reindexed rather
  * than extended — Proposals are appended after the projection, so a tool call
  * arriving later pushes them along. Sending that as per-part updates asks a
- * client to reconstruct an order it cannot see; another snapshot is smaller
+ * client to reconstruct an order it cannot see. A shorter turn also needs a
+ * snapshot to remove stale trailing parts. Another snapshot is smaller
  * to reason about and correct by construction.
  */
 export function turnDiffFrames(
-  seen: readonly string[],
+  seen: readonly PartFingerprint[],
   turn: RunTurn,
   runId: string,
   cursor: number,
-): TurnStreamFrame[] {
-  const reindexed = turn.parts.some((part, index) =>
-    seen[index] !== undefined && partType(seen[index]!) !== part.type);
-  if (reindexed) return [{ type: "turn.snapshot", turn }];
+): { frames: TurnStreamFrame[]; next: PartFingerprint[] } {
+  const next = turn.parts.map((part, index) => seen[index]?.part === part ? seen[index]! : fingerprintPart(part));
+  const reindexed = next.length < seen.length || turn.parts.some((part, index) =>
+    seen[index] !== undefined && seen[index]!.type !== part.type);
+  if (reindexed) return { frames: [{ type: "turn.snapshot", turn }], next };
   const frames: TurnStreamFrame[] = [];
   for (const [index, part] of turn.parts.entries()) {
     const before = seen[index];
-    if (before === fingerprint(part)) continue;
+    if (before?.printed === next[index]!.printed) continue;
     frames.push({
       type: before === undefined ? "turn.part_appended" : "turn.part_updated",
       run_id: runId,
@@ -362,7 +391,7 @@ export function turnDiffFrames(
       part,
     });
   }
-  return frames;
+  return { frames, next };
 }
 
 /** The SSE event name a frame is sent under. */
@@ -376,26 +405,11 @@ function frameEvent(frame: TurnStreamFrame): string {
   }
 }
 
-/** The fingerprint of a part, for `turnDiffFrames`. */
-export function fingerprintPart(part: TurnPart): string {
-  return fingerprint(part);
-}
+type PartFingerprint = { part: TurnPart; type: TurnPart["type"]; printed: string };
 
-/**
- * What "this part changed" means.
- *
- * Serializing the whole part is the honest comparison: a tool call's status,
- * its output, a plan's entries and a text part's length all matter, and a
- * cheaper key would miss one of them the first time a backend starts
- * reporting it.
- */
-function fingerprint(part: TurnPart): string {
-  return JSON.stringify(part);
-}
-
-/** The `type` of a fingerprinted part, without parsing the whole thing. */
-function partType(printed: string): string {
-  return (JSON.parse(printed) as TurnPart).type;
+/** Compare the whole part so changes to output, status or other fields are visible. */
+export function fingerprintPart(part: TurnPart): PartFingerprint {
+  return { part, type: part.type, printed: JSON.stringify(part) };
 }
 
 function startSse(reply: FastifyReply, requestId: string): ServerResponse {
@@ -406,7 +420,6 @@ function startSse(reply: FastifyReply, requestId: string): ServerResponse {
 }
 
 function send(raw: ServerResponse, event: string, data: unknown): void {
-  if (raw.destroyed) return;
-  raw.write(`event: ${event}\n`);
-  raw.write(`data: ${JSON.stringify(data)}\n\n`);
+  if (raw.destroyed || raw.writableEnded) return;
+  raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 }

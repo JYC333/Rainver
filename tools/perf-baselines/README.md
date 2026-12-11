@@ -22,7 +22,7 @@ node ../../tools/perf-baselines/closure.mjs /tmp/pb-dist.chunks.json /tmp/pb-dis
 ```
 
 Fixture: `/spaces/space-pwa/projects/project-pwa`, signed in, synthetic APIs
-including a mainline Room with one conversation. "Heading" is the first animation
+including a mainline Room with one conversation, a successful Board/Pulse read and a ready Project event stream. Set `DENY_PROJECT_STREAM=1` to measure the refused-stream fallback, or `TIMELINE=1` to list completed requests. "Heading" is the first animation
 frame with the Project title; "sidecar" is the panel composer present. `DETAIL`
 lists each JS request before/after the heading with its largest packages.
 
@@ -337,3 +337,29 @@ WebKit installed through it (15 entries) and reopened sign-in from the worker
 with the container stopped. No real deployment, reverse proxy or device was
 measured; Playwright's WebKit offline emulation still fails navigation in
 both builds.
+
+## Room polling and signed-in bundles (2026-12-01)
+
+The Room sample used the real `RoomService` with PostgreSQL 18.6, JIT off,
+Node 24.22.2 and one connection. A Room held 300 conversations and 600 messages.
+The first page requested 100 conversations. Each path had three warmups,
+followed by 21 interleaved measurements including the permission check.
+
+| Conditional list read | Median | P90 | Full visible-list hashes per call |
+|---|---:|---:|---:|
+| Build the viewer's stamp and first page | 12.62 ms | 16.71 ms | 1 |
+| Existing revision, recompute the visible list | 9.45 ms | 12.99 ms | 1 |
+| Existing revision, warm scoped stamp | 1.94 ms | 2.82 ms | 0 |
+
+The warm path issued two application queries and three transaction-control
+statements. On the write side, the Room triggers took a median 0.070 ms of a
+0.234 ms single-message update and 3.988 ms of a 15.824 ms update of 300
+conversations. Write timings came from `EXPLAIN ANALYZE` in rolled-back
+transactions and exclude commit latency.
+
+In the mobile Project cold-load fixture (`MOBILE=1 THROTTLE=1 SAMPLES=3`
+with `project-load.mjs`), JavaScript requested fell from 599,150 to 521,336
+gzip bytes across 65 and 68 requests respectively. In the graph browser
+fixture, an empty graph fell from 928 kB to about 412 kB gzip. Loading a populated
+Canvas graph brought the total to about 624 kB. These browser fixtures use
+synthetic API responses.

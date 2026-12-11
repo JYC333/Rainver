@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { readBackTurnState, settledTurn } from '../settledTurn'
+import { readBackTurnState, refusedReplySettlement, settledTurn } from '../settledTurn'
 import type { RunTurn } from '../../../types/api'
 
 describe('readBackTurnState', () => {
@@ -43,6 +43,17 @@ describe('settledTurn', () => {
     }
   })
 
+  it('does not borrow an output reference from identical streamed prose', () => {
+    const text = '[Report](/__run_output__/report.txt)'
+    const trace: RunTurn = { ...hostTurn, parts: [
+      { type: 'text', index: 0, text, output_ref: 'b'.repeat(32) },
+    ] }
+    expect(settledTurn(trace, 'done', text)!.parts).toEqual([{ type: 'text', index: 0, text }])
+    expect(settledTurn(trace, 'done', text, 'a'.repeat(32))!.parts).toEqual([
+      { type: 'text', index: 0, text, output_ref: 'a'.repeat(32) },
+    ])
+  })
+
   it('drops a transient duplicate without discarding the complete Host segments', () => {
     const streamed: RunTurn = { ...hostTurn, parts: [...hostTurn.parts,
       { type: 'text', index: Number.MAX_SAFE_INTEGER, text: 'Checking.Done.', streamed: true },
@@ -82,3 +93,23 @@ it('keeps progress in work history when the saved message contains only the fina
  const turn:RunTurn={schema_version:'run_turn.v1',run_id:'r',state:'working',source:'host_thread_events',blocked_on:null,cursor:2,updated_at:null,parts:[{type:'text',index:0,text:'Checking.'},{type:'text',index:1,text:'Done.'}]};
  expect(settledTurn(turn,'done','Done.')!.parts).toEqual(turn.parts);
 });
+
+describe('refusedReplySettlement', () => {
+  const failedTurn: RunTurn = {
+    schema_version: 'run_turn.v1', run_id: 'run-v', state: 'failed', source: 'run_events', blocked_on: null, cursor: 2, updated_at: null,
+    parts: [{ type: 'diagnostic', index: 0, level: 'error', text: 'Checks failed.', error_code: 'verification_failed' }],
+  }
+
+  it('keeps a failed turn failed, with its own reason, when the saved reply is refused', () => {
+    const settled = refusedReplySettlement({ content: 'Report written', turn: failedTurn }, 'failed', 'Could not complete')
+    expect(settled).toMatchObject({ error: true, content: 'Report written\n\nChecks failed.', turn: { state: 'failed' } })
+    expect(refusedReplySettlement({ content: '', turn: null }, 'failed', 'Could not complete'))
+      .toEqual({ content: 'Could not complete', error: true, turn: null })
+  })
+
+  it('keeps a done turn done with what streamed', () => {
+    const settled = refusedReplySettlement({ content: 'Streamed', turn: { ...failedTurn, state: 'working', parts: [] } }, 'done', 'unused')
+    expect(settled.error).toBeUndefined()
+    expect(settled).toMatchObject({ content: 'Streamed', turn: { state: 'done' } })
+  })
+})

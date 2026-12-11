@@ -1,5 +1,5 @@
 import QuotaOverview from './QuotaOverview'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '../../components/ui/tabs'
 import {
@@ -356,7 +356,7 @@ export default function UsagePage() {
       <TabsTrigger value="history">{t('subscription_usage.history')}</TabsTrigger>
     </TabsList>
     <TabsContent value="quotas" className="space-y-8 p-6"><QuotaOverview /></TabsContent>
-    <TabsContent value="history"><TokenUsageDashboard /></TabsContent>
+    <TabsContent value="history"><TokenUsageDashboard key={activeSpaceId} /></TabsContent>
   </Tabs>
 }
 
@@ -378,6 +378,11 @@ function TokenUsageDashboard() {
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>({ kind: 'all' })
   const [dimensionFilterKey, setDimensionFilterKey] = useState('')
   const [dimensionFilterValue, setDimensionFilterValue] = useState('')
+  const [appliedDimensionValue, setAppliedDimensionValue] = useState('')
+  useEffect(() => {
+    const timer = window.setTimeout(() => setAppliedDimensionValue(dimensionFilterValue.trim()), 250)
+    return () => window.clearTimeout(timer)
+  }, [dimensionFilterValue])
   const [includeImported, setIncludeImported] = useState(true)
   const [data, setData] = useState<DashboardData>({
     summary: null,
@@ -393,9 +398,8 @@ function TokenUsageDashboard() {
   })
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  // Every filter change starts eight requests; only the latest set may
-  // become the dashboard, or a slow earlier window answers over a fast one.
-  const dashboardRequest = useRef(0)
+  // Abort the outstanding dashboard read when a later filter or refresh replaces it.
+  const dashboardRequest = useRef<AbortController | null>(null)
 
   const resolvedGroupBy = groupBy === 'custom_dimension'
     ? (customDimensionKey ? `dimension:${customDimensionKey}` : 'provider')
@@ -421,7 +425,7 @@ function TokenUsageDashboard() {
       task: task === 'all' ? undefined : task,
       include_imported: includeImported,
       dimension_key: dimensionFilterKey || undefined,
-      dimension_value: dimensionFilterValue.trim() || undefined,
+      dimension_value: dimensionFilterKey ? appliedDimensionValue || undefined : undefined,
       limit: 100,
       ...subject,
       ...session,
@@ -430,7 +434,7 @@ function TokenUsageDashboard() {
     accuracy,
     channel,
     dimensionFilterKey,
-    dimensionFilterValue,
+    appliedDimensionValue,
     fromDate,
     includeImported,
     model,
@@ -447,71 +451,48 @@ function TokenUsageDashboard() {
   // The group table pages through every matched group. Every summary read
   // names its offset, page 1 included; a reload (new query or Refresh) starts
   // again from the first page, and only the latest group read may land.
-  const [groupOffset, setGroupOffset] = useState(0)
-  const groupRequest = useRef(0)
-  function loadGroupPage(offset: number) {
+  const groupRequest = useRef<AbortController | null>(null)
+  const loadGroupPage = useCallback((offset: number) => {
     if (!activeSpaceId) return
-    setGroupOffset(offset)
-    const request = ++groupRequest.current
-    usageApi.summary({ ...query, offset })
-      .then(summary => { if (request === groupRequest.current) setData(current => ({ ...current, summary })) })
-      .catch(error => { if (request === groupRequest.current) toast.error(errMsg(error)) })
-  }
+    groupRequest.current?.abort()
+    const controller = new AbortController()
+    groupRequest.current = controller
+    usageApi.summary({ ...query, offset }, { signal: controller.signal, spaceId: activeSpaceId })
+      .then(summary => { if (!controller.signal.aborted) setData(current => ({ ...current, summary })) })
+      .catch(error => { if (!controller.signal.aborted) toast.error(errMsg(error)) })
+  }, [activeSpaceId, query])
 
-  async function loadDashboard(nextQuery: UsageApiQuery = query) {
-    if (!activeSpaceId) {
-      setData({
-        summary: null,
-        timeseries: null,
-        dimensions: null,
-        subjects: [],
-        sessions: [],
-        sessionTotal: 0,
-        sessionTotals: EMPTY_TOTALS,
-        events: [],
-        dimensionSummary: null,
-        budgetPreview: null,
-      })
-      setLoading(false)
-      return
-    }
-    const request = ++dashboardRequest.current
-    const summaryRequest = ++groupRequest.current
-    setGroupOffset(0)
+  async function loadDashboard(nextQuery: UsageApiQuery) {
+    if (!activeSpaceId) return
+    dashboardRequest.current?.abort()
+    groupRequest.current?.abort()
+    groupRequest.current = null
+    const controller = new AbortController()
+    dashboardRequest.current = controller
     setRefreshing(true)
     if (!data.summary) setLoading(true)
     try {
-      const dimensionSummaryQuery = customDimensionKey
-        ? usageApi.summary({ ...nextQuery, group_by: `dimension:${customDimensionKey}`, limit: 50 })
-        : Promise.resolve(null)
-      const [summary, timeseries, dimensions, subjects, sessions, events, dimensionSummary, budgetPreview] = await Promise.all([
-        usageApi.summary({ ...nextQuery, offset: 0 }),
-        usageApi.timeseries({ ...nextQuery, granularity: 'day', limit: 20 }),
-        usageApi.dimensions(nextQuery),
-        usageApi.subjects({ ...nextQuery, limit: 100 }),
-        usageApi.sessions({ ...nextQuery, limit: 100 }),
-        usageApi.events({ ...nextQuery, limit: 25, offset: 0 }),
-        dimensionSummaryQuery,
-        usageApi.budgetPreview({ ...nextQuery, projection_window_days: 30, limit: 8 }),
-      ])
-      if (request !== dashboardRequest.current) return
+      const { summary, timeseries, dimensions, subjects, sessions, events, dimension_summary, budget_preview } =
+        await usageApi.dashboard({ ...nextQuery, offset: 0, custom_dimension_key: customDimensionKey || undefined },
+          { signal: controller.signal, spaceId: activeSpaceId })
+      if (controller.signal.aborted) return
       setData(current => ({
-        summary: summaryRequest === groupRequest.current ? summary : current.summary,
+        summary: groupRequest.current ? current.summary : summary,
         timeseries,
         dimensions,
         subjects: safeItems(subjects.items),
         sessions: safeItems(sessions.items),
         sessionTotal: sessions.total,
         sessionTotals: sessions.totals,
-        events: safeItems(events.items),
-        dimensionSummary,
-        budgetPreview,
+        events: safeItems(events),
+        dimensionSummary: dimension_summary,
+        budgetPreview: budget_preview,
       }))
     } catch (error) {
-      if (request !== dashboardRequest.current) return
+      if (controller.signal.aborted) return
       toast.error(errMsg(error))
     } finally {
-      if (request === dashboardRequest.current) {
+      if (!controller.signal.aborted) {
         setLoading(false)
         setRefreshing(false)
       }
@@ -520,6 +501,7 @@ function TokenUsageDashboard() {
 
   useEffect(() => {
     void loadDashboard(query)
+    return () => { dashboardRequest.current?.abort(); groupRequest.current?.abort() }
     // queryKey stands in for query, so an equal query in a new object does not reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSpaceId, queryKey, customDimensionKey])
@@ -798,7 +780,6 @@ function TokenUsageDashboard() {
                   <Badge variant="secondary">{labelForGroupBy(data.summary?.group_by ?? resolvedGroupBy)}</Badge>
                 </div>
                 {data.summary?.items.length ? (
-                  <>
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -826,10 +807,11 @@ function TokenUsageDashboard() {
                       ))}
                     </TableBody>
                   </Table>
-                  <Pagination className="mt-3" total={data.summary.total} limit={data.summary.limit} offset={groupOffset} onChange={loadGroupPage} />
-                  </>
                 ) : (
                   <EmptyState title={t('workspace_ui.usage.empty.grouped')} />
+                )}
+                {data.summary && (
+                  <Pagination className="mt-3" total={data.summary.total} limit={data.summary.limit} offset={data.summary.offset} onChange={loadGroupPage} />
                 )}
               </Card>
 

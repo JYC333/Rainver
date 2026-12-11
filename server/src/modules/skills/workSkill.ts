@@ -53,6 +53,8 @@ export interface WorkSkillOptions {
   conversation?: boolean;
   /** Whether the Run was granted the Room delegation action. */
   canDelegate?: boolean;
+  /** Account reads granted to the signed-in person's Web personal Assistant. */
+  personalAccountReads?: boolean;
   /** Exact grants for a headless domain Run without Task/Artifact reporting. */
   domainActions?: readonly string[];
   materialProcessing?: boolean;
@@ -88,6 +90,13 @@ $RAINVER_CLI call artifact.submit '{"task_id":"<from task.list>","path":"report.
 - Declaring does not upload. The file is collected from disk after you exit,
   so leave it in place.
 `;
+
+const PERSONAL_PROJECT_READS = [
+  "When asked to summarize a Rainver Project, look it up in this personal conversation before asking the person for its exact name or to switch conversations.",
+  "Call `personal.account.read` with `{\"kind\":\"projects\",\"status\":\"active\"}`. Match the person's description against the returned Projects, including partial names and earlier references.",
+  "For a clear match, use the returned Project id and space_id with `personal.account.read` kind `entry`: pass `params.projectId` and read `projects.overview`, then the relevant `projects.board` or `inquiry.threads.list` for progress, blockers or discussion. Use kind `catalog` for other reads.",
+  "Summarize the results in this conversation. If several visible Projects match, ask which one; if none is returned, say you could not find a match in the results you received. If a read is withheld, report the tool's reason. Being outside a Project conversation does not by itself prevent this lookup.",
+].join("\n");
 
 export function renderWorkSkill(options: WorkSkillOptions = { deliverOutputs: true }): string {
   if(options.materialProcessing&&!options.domainActions?.includes('source.material.submit'))return `---
@@ -155,7 +164,9 @@ description: How to read the work you were given and report back to Rainver.
 
 # Working for Rainver
 
-${options.conversation
+${options.personalAccountReads
+  ? "Your reply is the message the person reads in their personal Assistant conversation."
+  : options.conversation
   ? `You are talking with a person inside a Rainver Project.
 Your reply is the message they read. Rainver also holds the Project's record
 — its goal, Tasks, questions and proposals — and only the commands below write
@@ -216,7 +227,11 @@ not available to you in this run, whatever this document mentions. Run
 \`describe\` before the first call of any action rather than guessing its
 fields.
 
-${options.conversation
+${options.personalAccountReads
+  ? `## Reading the person's account
+
+${PERSONAL_PROJECT_READS}`
+  : options.conversation
   ? `## What to do
 
 1. \`list\` first. Read the Project's state before recommending anything:
@@ -348,7 +363,7 @@ export function workSkillPromptPointer(
       "When asked to consult another Room Agent, use `agent.delegate` through `$RAINVER_CLI` if listed. Use `workspace_access: \"read\"` for independent research or review.",
       "If delegation is unavailable or refused, report the reason. Do not launch a vendor CLI to stand in for the Room Agent.",
     ] : []),
-    ...(resumed ? [] : options.domainActions
+    ...(options.personalAccountReads ? ["", PERSONAL_PROJECT_READS] : resumed ? [] : options.domainActions
       ? ["Use only this Run’s listed domain actions; finish through the bound domain write.","Do not call Task, artifact or delegation actions that are absent from list."]
       : options.conversation
       ? [

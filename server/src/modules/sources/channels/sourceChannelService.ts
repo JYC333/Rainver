@@ -14,6 +14,7 @@ import { PgProposalApplyService } from "../../proposals/applyService.js";
 import { CustomSourceCredentialService } from "../customSources/customSourceCredentialService.js";
 import type { ResearchCompiledQuery, ResearchProviderKey } from "@rainver/protocol";
 import { ResearchProviderCompiler } from "../../research/queryPlanning/providerCompiler.js";
+import { PgSourcesRepository, SourceChannelScanInProgress } from "../repository.js";
 import { closeSubscriptionWindow, openSubscriptionWindow } from "./subscriptionWindows.js";
 
 interface SourceChannelProposalActor {
@@ -49,6 +50,7 @@ interface SourceChannelRow {
   connector_key?: string;
   connector_mapping_id?: string;
   connection_status?: string;
+  native_draft?: boolean;
   capture_policy?: string;
   scan_status?: string | null;
   scan_metadata_json?: unknown;
@@ -82,9 +84,15 @@ export class SourceChannelService {
     this.catalog = new SourceProviderCatalogService(db);
   }
 
-  async list(identity: SpaceUserIdentity, filters: { status?: string | null; providerKey?: string | null }) {
+  async list(identity: SpaceUserIdentity, filters: { status?: string | null; providerKey?: string | null; connectionId?: string | null }) {
     const params: unknown[] = [identity.spaceId, identity.userId];
     const clauses = ["ch.space_id = $1", "ch.created_by_user_id = $2"];
+    if (filters.connectionId) {
+      params.push(filters.connectionId);
+      clauses.push(`ch.source_connection_id = $${params.length}`, "sc.deleted_at IS NULL");
+    } else {
+      clauses.push("NOT (sc.status IN ('paused','archived') AND COALESCE(sc.config_json @> '{\"native_draft\":true}'::jsonb, false))");
+    }
     if (filters.status) { params.push(filters.status); clauses.push(`ch.status = $${params.length}`); }
     if (filters.providerKey) { params.push(filters.providerKey); clauses.push(`p.provider_key = $${params.length}`); }
     const result = await this.db.query<SourceChannelRow>(
@@ -241,7 +249,20 @@ export class SourceChannelService {
     });
   }
 
-  private async createLocked(identity: SpaceUserIdentity, body: Record<string, unknown>, nativeDraft=false) {
+  async createActivationDraft(identity: SpaceUserIdentity, body: Record<string, unknown>) {
+    return withQueryableTransaction(this.db, async (db) => {
+      await lockMonitorCreation(db, identity);
+      return new SourceChannelService(db, this.config).createActivationDraftLocked(identity, body);
+    });
+  }
+
+  private createActivationDraftLocked(identity: SpaceUserIdentity, body: Record<string, unknown>) {
+    return this.createLocked(identity, {
+      ...body, source_connection_id: null, status: "paused", _initial_status: "paused", _force_create: true,
+    }, false, true);
+  }
+
+  private async createLocked(identity: SpaceUserIdentity, body: Record<string, unknown>, nativeDraft=false, activationDraft=false) {
     const providerKey = requiredString(body.provider_key, "provider_key");
     const provider = await this.catalog.resolve(providerKey);
     const credentialId = optionalString(body.credential_id);
@@ -260,7 +281,10 @@ export class SourceChannelService {
       ? { query: compiledResearch.query, providerQuery: compiledResearch.query, endpointUrl: null }
       : normalizeNonSearchChannel(provider.connector_key, input);
     const fingerprint = provider.connector_key==='agent_native_search'?createHash('sha256').update(JSON.stringify(compiled.query)).digest('hex'):compiledResearch?.fingerprint ?? genericChannelFingerprint(providerKey, provider.connector_key, compiled.endpointUrl);
-    const sourceName = optionalString(body.source_name) ?? provider.provider_display_name;
+    const requestedSourceName = optionalString(body.source_name) ?? provider.provider_display_name;
+    const sourceName = activationDraft || (nativeDraft && !body.source_connection_id)
+      ? await this.availableConnectionName(identity, provider.mapping_id, optionalString(body.project_id), requestedSourceName)
+      : requestedSourceName;
     const name = optionalString(body.name) ?? this.defaultName(providerKey, compiled.providerQuery);
     const frequency = optionalString(body.fetch_frequency) ?? "daily";
     if (!["manual", "hourly", "daily", "weekly"].includes(frequency)) {
@@ -275,7 +299,7 @@ export class SourceChannelService {
     // another Source of the same provider.
     const targetConnectionId = optionalString(body.source_connection_id);
     const targetConnection = targetConnectionId
-      ? await this.requireOwnConnection(identity, targetConnectionId, provider.mapping_id)
+      ? await this.requireOwnConnection(identity, targetConnectionId, provider.mapping_id, nativeDraft)
       : null;
     if(targetConnection){
       if(projectId&&projectId!==targetConnection.project_id)throw new SourceMonitorScopeConflict();
@@ -287,10 +311,28 @@ export class SourceChannelService {
       `${this.selectSql()} WHERE ch.space_id = $1 AND ch.created_by_user_id = $2
          AND CASE WHEN ch.channel_type='search' THEN ss.query_fingerprint ELSE ch.query_fingerprint END = $3
          AND ${targetConnection ? "ch.source_connection_id = $4" : "sc.project_id IS NOT DISTINCT FROM $4"}
-         AND ch.status <> 'archived' AND sc.deleted_at IS NULL LIMIT 1`,
-      [identity.spaceId, identity.userId, fingerprint, targetConnection ? targetConnection.id : projectId],
+         AND ch.status <> 'archived' AND sc.deleted_at IS NULL
+         AND (sc.status='active' OR ($5::boolean AND sc.status='paused' AND sc.config_json @> '{"native_draft":true}'::jsonb))
+         LIMIT 1`,
+      [identity.spaceId, identity.userId, fingerprint, targetConnection ? targetConnection.id : projectId, Boolean(targetConnection && nativeDraft)],
     );
-    if (existing.rows[0]) return this.channelOut(existing.rows[0]);
+    const reused = existing.rows[0];
+    if (reused) {
+      if (!nativeDraft || targetConnection?.status !== "paused" || reused.connection_status !== "paused") {
+        return this.channelOut(reused);
+      }
+      const draftName = await this.availableConnectionName(identity, provider.mapping_id, projectId, requestedSourceName, targetConnection.id);
+      const channelName = name.slice(0, 512);
+      if (draftName === reused.source_name && channelName === reused.name) return this.channelOut(reused);
+      const now = new Date().toISOString();
+      await this.db.query("UPDATE source_connections SET name=$3,updated_at=$4 WHERE id=$1 AND space_id=$2", [
+        targetConnection.id, identity.spaceId, draftName, now,
+      ]);
+      await this.db.query("UPDATE source_channels SET name=$3,updated_at=$4 WHERE id=$1 AND space_id=$2", [
+        reused.id, identity.spaceId, channelName, now,
+      ]);
+      return this.channelOut({ ...reused, name: channelName, source_name: draftName, updated_at: now });
+    }
 
     const now = new Date().toISOString();
     const governance = normalizeSourceConnectionCreateGovernance(identity, {
@@ -427,41 +469,53 @@ export class SourceChannelService {
   }
 
   async proposeActivation(identity: SpaceUserIdentity, body: Record<string, unknown>, actor: SourceChannelProposalActor = {}) {
-    const channel = await this.create(identity, { ...body, status: "paused", _initial_status: "paused" });
-    const channelId = requiredString(channel.id, "source_channel_id");
-    const existing = actor.runId && actor.idempotencyKey
-      ? await this.db.query<{ id: string; status: string }>(
-        `SELECT id, status FROM proposals
-          WHERE space_id=$1 AND created_by_run_id=$2
-            AND proposal_type='source_channel_activation'
-            AND action_idempotency_key=$3`,
-        [identity.spaceId, actor.runId, actor.idempotencyKey],
-      )
-      : { rows: [] as Array<{ id: string; status: string }> };
-    if (existing.rows[0]) {
-      return { channel, proposal: existing.rows[0], auto_applied: existing.rows[0].status === "accepted" };
-    }
-    const proposal = await insertProposalRow(this.db, {
-      spaceId: identity.spaceId,
-      proposalType: "source_channel_activation",
-      title: `Activate Source Channel: ${String(channel.name ?? "channel")}`,
-      payload: {
-        proposal_type: "source_channel_activation",
-        action_id: "source.channel.propose_activation",
-        source_channel_id: channelId,
-        draft_updated_at: channel.updated_at instanceof Date ? channel.updated_at.toISOString() : requiredString(channel.updated_at, "draft_updated_at"),
-        ...(actor.idempotencyKey ? { idempotency_key: actor.idempotencyKey } : {}),
-      },
-      rationale: "Activate a reviewed Source Channel and its underlying governed connection.",
-      createdByUserId: actor.agentId ? null : identity.userId,
-      createdByAgentId: actor.agentId ?? null,
-      createdByRunId: actor.runId ?? null,
-      actionIdempotencyKey: actor.idempotencyKey ?? null,
-      projectId: actor.projectId ?? null,
-      visibility: "space_shared",
-      riskLevel: "medium",
-      requiredApproverRole: "owner",
+    const { channel, proposal, replay } = await withQueryableTransaction(this.db, async (db) => {
+      const service = new SourceChannelService(db, this.config);
+      const root = typeof (this.db as {connect?: unknown}).connect === "function"
+        && typeof (this.db as {release?: unknown}).release !== "function";
+      await lockMonitorCreation(db, identity, root);
+      const existing = actor.runId && actor.idempotencyKey
+        ? await db.query<{ id: string; status: string; payload_json: unknown }>(
+          `SELECT id, status, payload_json FROM proposals
+            WHERE space_id=$1 AND created_by_run_id=$2
+              AND proposal_type='source_channel_activation'
+              AND action_idempotency_key=$3`,
+          [identity.spaceId, actor.runId, actor.idempotencyKey],
+        )
+        : { rows: [] as Array<{ id: string; status: string; payload_json: unknown }> };
+      if (existing.rows[0]) {
+        const { id, status, payload_json } = existing.rows[0];
+        const channel = await service.get(identity, requiredString(objectValue(payload_json).source_channel_id, "source_channel_id"));
+        if (!channel) throw new HttpError(404, "Source channel not found");
+        return { channel, proposal: { id, status }, replay: true };
+      }
+      const channel = await service.createActivationDraftLocked(identity, body);
+      const channelId = requiredString(channel.id, "source_channel_id");
+      const proposal = await insertProposalRow(db, {
+        spaceId: identity.spaceId,
+        proposalType: "source_channel_activation",
+        title: `Activate Source Channel: ${String(channel.name ?? "channel")}`,
+        payload: {
+          proposal_type: "source_channel_activation",
+          action_id: "source.channel.propose_activation",
+          source_channel_id: channelId,
+          draft_updated_at: channel.updated_at instanceof Date ? channel.updated_at.toISOString() : requiredString(channel.updated_at, "draft_updated_at"),
+          ...(actor.idempotencyKey ? { idempotency_key: actor.idempotencyKey } : {}),
+        },
+        rationale: "Activate a reviewed Source Channel and its underlying governed connection.",
+        createdByUserId: actor.agentId ? null : identity.userId,
+        createdByAgentId: actor.agentId ?? null,
+        createdByRunId: actor.runId ?? null,
+        actionIdempotencyKey: actor.idempotencyKey ?? null,
+        projectId: actor.projectId ?? null,
+        visibility: "space_shared",
+        riskLevel: "medium",
+        requiredApproverRole: "owner",
+      });
+      return { channel, proposal, replay: false };
     });
+    if (replay) return { channel, proposal, auto_applied: proposal.status === "accepted" };
+    const channelId = requiredString(channel.id, "source_channel_id");
     const autoApplied = actor.agentId && !actor.forceReview
       ? await PgProposalApplyService.fromConfig(this.config).acceptAgentProposalIfGranted(proposal.id, {
         actionId: "source.channel.propose_activation",
@@ -492,6 +546,10 @@ export class SourceChannelService {
     await this.requireCreator(identity,channelId);
     const current = await this.getRaw(identity, channelId);
     if (!current) throw new HttpError(404, "Source channel not found");
+    this.assertNotNativeDraft(current);
+    if (current.connection_status === "paused" || current.connection_status === "archived") {
+      throw new SourceChannelMutationError(409, "Source connection must be active to update its monitor");
+    }
     await assertLegacySourceOwner(this.db,identity.spaceId,channelId);
     const frequency = optionalString(body.fetch_frequency) ?? current.fetch_frequency;
     if (!["manual", "hourly", "daily", "weekly"].includes(frequency)) throw new SourceChannelMutationError(422, "Invalid fetch_frequency");
@@ -537,27 +595,44 @@ export class SourceChannelService {
   async scan(identity: SpaceUserIdentity, channelId: string) {
     return withQueryableTransaction(this.db,db=>new SourceChannelService(db,this.config).scanLocked(identity,channelId));
   }
-  private async scanLocked(identity: SpaceUserIdentity, channelId: string) {
-    await this.requireCreator(identity,channelId);
-    const channel = await this.getRaw(identity, channelId);
-    if (!channel) throw new HttpError(404, "Source channel not found");
-    await assertLegacySourceOwner(this.db,identity.spaceId,channelId);
-    const result = await this.db.query(
-      `INSERT INTO extraction_jobs (id, space_id, connection_id, source_item_id, job_type, status, metadata_json, created_at)
-       VALUES ($1,$2,$3,NULL,'connection_scan','pending',$4::jsonb,$5)
-       RETURNING id, space_id, connection_id, job_type, status, metadata_json, created_at`,
-      [randomUUID(), identity.spaceId, channel.source_connection_id, JSON.stringify({ source_channel_id: channelId, created_by: "manual_scan" }), new Date().toISOString()],
-    );
-    const row=result.rows[0]!;
-    return {...row,created_at:row.created_at instanceof Date?row.created_at.toISOString():row.created_at};
+  async ensureScan(identity: SpaceUserIdentity, channelId: string): Promise<void> {
+    try {
+      await withQueryableTransaction(this.db, db =>
+        new SourceChannelService(db, this.config).scanLocked(identity, channelId, { regularScanOnly: true }),
+      );
+    } catch (error) {
+      if (!(error instanceof SourceChannelScanInProgress)) throw error;
+    }
   }
 
-  private async requireOwnConnection(identity: SpaceUserIdentity, connectionId: string, providerMappingId: string) {
+  private async scanLocked(identity: SpaceUserIdentity, channelId: string, options?: { regularScanOnly?: boolean }) {
+    const current = await this.requireCreator(identity, channelId);
+    this.assertNotNativeDraft(current);
+    const job = await new PgSourcesRepository(this.db, this.config).scanChannel(identity, channelId, options);
+    return {
+      id: job.id,
+      space_id: job.space_id,
+      connection_id: job.connection_id,
+      job_type: job.job_type,
+      status: job.status,
+      metadata_json: { source_channel_id: channelId, created_by: "manual_scan" },
+      created_at: job.created_at,
+    };
+  }
+
+  private assertNotNativeDraft(channel: SourceChannelRow) {
+    if (channel.native_draft && (channel.connection_status === "paused" || channel.connection_status === "archived")) {
+      throw new SourceChannelMutationError(409, "Manage this search draft from its Goal");
+    }
+  }
+
+  private async requireOwnConnection(identity: SpaceUserIdentity, connectionId: string, providerMappingId: string, nativeDraft: boolean) {
     const result = await this.db.query<{ id: string; status: string; provider_connector_id: string }>(
       `SELECT id, status, provider_connector_id FROM source_connections
         WHERE id=$1 AND space_id=$2 AND owner_user_id=$3
-          AND deleted_at IS NULL AND status <> 'archived'`,
-      [connectionId, identity.spaceId, identity.userId],
+          AND deleted_at IS NULL
+          AND (status='active' OR ($4::boolean AND status='paused' AND config_json @> '{"native_draft":true}'::jsonb))`,
+      [connectionId, identity.spaceId, identity.userId, nativeDraft],
     );
     const connection = result.rows[0];
     if (!connection) throw new HttpError(404, "Source not found");
@@ -569,6 +644,23 @@ export class SourceChannelService {
     return { id: connection.id, status: connection.status,project_id:parent.project_id };
   }
 
+  private async availableConnectionName(identity: SpaceUserIdentity, mappingId: string, projectId: string | null, name: string, excludeId: string | null = null) {
+    const { rows } = await this.db.query<{ name: string }>(
+      `SELECT name FROM source_connections
+        WHERE space_id=$1 AND owner_user_id=$2 AND provider_connector_id=$3
+          AND project_id IS NOT DISTINCT FROM $4 AND deleted_at IS NULL AND status <> 'archived'
+          AND id IS DISTINCT FROM $5`,
+      [identity.spaceId, identity.userId, mappingId, projectId, excludeId],
+    );
+    const names = new Set(rows.map((row) => row.name));
+    let candidate = name.slice(0, 512);
+    for (let number = 2; names.has(candidate); number++) {
+      const suffix = ` (${number})`;
+      candidate = name.slice(0, 512 - suffix.length) + suffix;
+    }
+    return candidate;
+  }
+
   private async ensureConnection(identity: SpaceUserIdentity, provider: ResolvedSourceProviderConnector, name: string, governance: ReturnType<typeof normalizeSourceConnectionCreateGovernance>, body: Record<string, unknown>) {
     const projectId = optionalString(body.project_id);
     const visibility = optionalString(body.visibility) ?? "private";
@@ -578,11 +670,14 @@ export class SourceChannelService {
       `SELECT id, status FROM source_connections
         WHERE space_id=$1 AND owner_user_id=$2 AND provider_connector_id=$3
           AND project_id IS NOT DISTINCT FROM $4
-          AND deleted_at IS NULL AND status <> 'archived'
+          AND deleted_at IS NULL AND status = 'active'
         ORDER BY updated_at DESC LIMIT 1`,
       [identity.spaceId, identity.userId, provider.mapping_id, projectId],
     );
     if (existing.rows[0]) return existing.rows[0];
+    const connectionName = body._force_create === true
+      ? name
+      : await this.availableConnectionName(identity, provider.mapping_id, projectId, name);
     const now = new Date().toISOString();
     const result = await this.db.query<{ id: string; status: string }>(
       `INSERT INTO source_connections (
@@ -593,7 +688,7 @@ export class SourceChannelService {
        ON CONFLICT DO NOTHING
        RETURNING id, status`,
       [
-        randomUUID(), identity.spaceId, projectId, provider.mapping_id, identity.userId, optionalString(body.credential_id), visibility, name,
+        randomUUID(), identity.spaceId, projectId, provider.mapping_id, identity.userId, optionalString(body.credential_id), visibility, connectionName,
         body._initial_status === "paused" ? "paused" : "active", governance.capturePolicy, governance.trustLevel,
         JSON.stringify(Array.isArray(body.topic_hints) ? body.topic_hints : []), JSON.stringify(governance.consent), JSON.stringify(governance.policy), JSON.stringify(objectValue(body.transport_config ?? body.config)), now,
       ],
@@ -606,7 +701,7 @@ export class SourceChannelService {
       `SELECT id, status FROM source_connections
         WHERE space_id=$1 AND owner_user_id=$2 AND provider_connector_id=$3
           AND project_id IS NOT DISTINCT FROM $4
-          AND deleted_at IS NULL AND status <> 'archived'
+          AND deleted_at IS NULL AND status = 'active'
         ORDER BY updated_at DESC LIMIT 1`,
       [identity.spaceId, identity.userId, provider.mapping_id, projectId],
     );
@@ -624,7 +719,18 @@ export class SourceChannelService {
   private selectSql() {
     return `SELECT ch.*, p.provider_key, p.display_name AS provider_display_name, c.connector_key,
                    spc.id AS connector_mapping_id, sc.name AS source_name, sc.status AS connection_status,
-                   (SELECT g.id FROM source_goals g JOIN source_goal_bindings b ON b.goal_id=g.id AND b.space_id=g.space_id WHERE g.space_id=ch.space_id AND b.spec_json->>'source_channel_id'=ch.id AND g.active_version_id IS NOT NULL AND g.status<>'deleted' LIMIT 1) AS goal_id, sc.capture_policy, sc.project_id, sc.owner_user_id AS source_owner_user_id, sc.visibility AS connection_visibility,
+                   sc.config_json @> '{"native_draft":true}'::jsonb AS native_draft,
+                   COALESCE(
+                     (SELECT g.id FROM source_goals g JOIN source_goal_bindings b ON b.goal_id=g.id AND b.space_id=g.space_id
+                       WHERE g.space_id=ch.space_id AND b.spec_json->>'source_channel_id'=ch.id
+                         AND g.active_version_id IS NOT NULL AND g.status<>'deleted' LIMIT 1),
+                     (SELECT g.id FROM source_goals g
+                       WHERE sc.status='paused' AND sc.config_json @> '{"native_draft":true}'::jsonb
+                         AND c.connector_key='agent_native_search'
+                         AND g.id=ch.query_json->>'goal_id' AND g.space_id=ch.space_id
+                         AND g.owner_user_id=ch.created_by_user_id AND g.owner_user_id=sc.owner_user_id
+                         AND g.project_id IS NOT DISTINCT FROM sc.project_id AND g.status<>'deleted')
+                   ) AS goal_id, sc.capture_policy, sc.project_id, sc.owner_user_id AS source_owner_user_id, sc.visibility AS connection_visibility,
                    st.status AS scan_status, st.metadata_json AS scan_metadata_json,
                    st.next_run_at AS scan_next_run_at, st.last_run_at AS scan_last_run_at,
                    ss.compiled_provider_query_json AS search_spec_provider_query_json,
@@ -731,12 +837,12 @@ function genericChannelFingerprint(providerKey: string, connectorKey: string, en
  * Only a manual frequency drops the rule. A paused or archived channel keeps
  * its rule without a next run, so resuming it returns to the user's time.
  */
-function resolveChannelSchedule(body: Record<string, unknown>, frequency: string, status: string, existingRule?: unknown): { nextRunAt: string | null; rule: SourceScheduleRule | null } {
+export function resolveChannelSchedule(body: Record<string, unknown>, frequency: string, status: string, existingRule?: unknown): { nextRunAt: string | null; rule: SourceScheduleRule | null } {
   if (frequency === "manual") return { nextRunAt: null, rule: null };
   const raw = body.schedule_rule && typeof body.schedule_rule === "object" ? body.schedule_rule as Record<string, unknown> : null;
   const rule: SourceScheduleRule = raw
     ? normalizeRule(raw, frequency)
-    : existingRule && typeof existingRule === "object"
+    : objectValue(existingRule).frequency === frequency
       ? normalizeRule(existingRule as Record<string, unknown>, frequency)
       : frequency === "hourly"
         ? { frequency: "hourly", minute: 0 }

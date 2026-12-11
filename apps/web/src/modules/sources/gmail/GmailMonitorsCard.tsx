@@ -21,10 +21,10 @@ type Loaded = { scope: string; monitors: GmailMonitorList; drafts: GmailMonitorD
  * matches as Gmail links only. No subject, sender or text is ever shown here,
  * because none is stored; the reminder itself is a private Inbox pointer.
  */
-export function GmailMonitorsCard() {
+export function GmailMonitorsCard({ spaceId: selectedSpace }: { spaceId?: string }) {
   const { activeSpaceId, userId } = useSpace()
   const { t } = useAppTranslation()
-  const spaceId = activeSpaceId ?? ''
+  const spaceId = selectedSpace ?? activeSpaceId ?? ''
   const scopeKey = `${userId}|${spaceId}`
   const { run, invalidate, keyFor, settle, exclusive } = useGmailScope(scopeKey)
   const [loaded, setLoaded] = useState<Loaded | null>(null)
@@ -78,7 +78,7 @@ export function GmailMonitorsCard() {
   const mailbox = (connectionId: string) => data?.connections.find(c => c.id === connectionId)?.mailbox_email ?? null
   const syncOf = (connectionId: string) => data?.monitors.sync.find(s => s.connection_id === connectionId) ?? null
   const watched = data ? [...new Set(data.monitors.monitors.map(m => m.connection_id))] : []
-  return <Card className="m-4 max-w-xl space-y-4 p-6" aria-labelledby="gmail-monitors-title">
+  return <Card className="space-y-4 p-4" aria-labelledby="gmail-monitors-title">
     <div className="space-y-1">
       <h2 id="gmail-monitors-title" className="flex items-center gap-2 text-base font-semibold"><BellRing className="size-4" aria-hidden="true" />{t('gmail_ui.monitors.title')}</h2>
       <p className="text-sm text-muted-foreground">{t('gmail_ui.monitors.intro')}</p>

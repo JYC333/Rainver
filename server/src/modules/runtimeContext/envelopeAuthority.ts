@@ -1,9 +1,9 @@
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import type { ContextItem, ExecutionControlSnapshot, RetrievalObjectType, RuntimeContextEnvelope } from "@rainver/protocol";
-import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { contentAclProjects, retrievalProjectsByItem } from "./retrievalProjects.js";
+export { contentAclProjects } from "./retrievalProjects.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import type { RunRecord } from "../runs/repository.js";
-import type { ReleaseGroup } from "../retrieval/releaseClosure.js";
 import { isVendorCliAdapter } from "../runtimeAdapters/specs.js";
 import { isRoomConversation } from "./productionAcquisition.js";
 import { isExplicitReferenceType } from "./workContextService.js";
@@ -33,7 +33,10 @@ export async function discoverEnvelopeProjects(
   items: readonly ContextItem[],
   run: EnvelopeRun,
   roomIds: readonly string[],
-  extra: { retrievalGroups?: readonly ReleaseGroup[]; workContextProject?: string | null } = {},
+  extra: {
+    retrieval?: { projects: readonly string[]; summaryDependencyProjects: readonly string[] };
+    workContextProject?: string | null;
+  } = {},
 ): Promise<string[]> {
   const { spaceId } = input;
   const projects = new Set<string | null | undefined>([control.project_id, run.project_id, extra.workContextProject]);
@@ -92,12 +95,14 @@ export async function discoverEnvelopeProjects(
     const full = await new PgRunRepository(db).getRun(spaceId, input.invocationId);
     if (full) add(await readingRunProjects(db, full));
   }
+  const retrievalItems = items.filter(item => item.acquisition === "retrieval").map(item => ({
+    objectType: item.source_ref.type as RetrievalObjectType, objectId: item.source_ref.id,
+  }));
+  for (const projectIds of (await retrievalProjectsByItem(db, spaceId, retrievalItems)).values()) add(projectIds);
   for (const item of items) {
     if (item.acquisition === "direct" && item.source_ref.type === "project_research_evidence_matrix") {
       const { artifactReleaseAuthority } = await import("../contentAccess/demotionReleaseClosure.js");
       add((await artifactReleaseAuthority(db, spaceId, [item.source_ref.id])).projects);
-    } else if (item.acquisition === "retrieval") {
-      add(await retrievalItemProjects(db, spaceId, item.source_ref.type as RetrievalObjectType, item.source_ref.id));
     } else if (item.acquisition === "explicit" || (item.acquisition === "direct" && isExplicitReferenceType(item.source_ref.type))) {
       const table = item.source_ref.type === "project_brief_version" ? "project_brief_versions"
         : item.source_ref.type === "project_instruction_version" ? "project_instruction_versions" : null;
@@ -108,15 +113,13 @@ export async function discoverEnvelopeProjects(
       }
     }
   }
-  if (extra.retrievalGroups?.length) {
-    const { retrievalReleaseProjects } = await import("../retrieval/releaseClosure.js");
-    add(await retrievalReleaseProjects(db, spaceId, extra.retrievalGroups));
-  }
+  if (extra.retrieval) add(extra.retrieval.projects);
   if (roomUsage && await usesIsolatedAgentContext(db, spaceId, control.agent_id, control.project_id)) {
     if ([...projects].some(project => project && project !== control.project_id)) {
       throw new HttpError(409, "Isolated Room execution cannot receive another Project's context");
     }
   }
+  if (extra.retrieval) add(extra.retrieval.summaryDependencyProjects);
   return [...projects].filter((id): id is string => typeof id === "string" && id.length > 0).sort();
 }
 
@@ -131,78 +134,6 @@ export interface EnvelopeRun {
   instruction: string | null;
   contract_snapshot_json: unknown;
   root_run_id: string | null;
-}
-
-/**
- * The Projects `lockContentAclDependencies` may lock for one content row: its
- * own Project, its mandatory retained access Project, every Project it is shared to (only consulted when it has a
- * Project of its own), and its Folder's Project.
- */
-export async function contentAclProjects(db: Queryable, spaceId: string, resourceType: string, resourceId: string): Promise<string[]> {
-  const definition = contentResourceDefinition(resourceType);
-  if (!definition) return [];
-  const row = (await db.query<{ project_id: string | null; access_project_id: string | null; project_folder_id: string | null }>(
-    `SELECT ${definition.projectColumn ? `${definition.projectColumn} AS project_id` : "NULL::varchar AS project_id"},
-            ${definition.accessProjectColumn ? `${definition.accessProjectColumn} AS access_project_id` : "NULL::varchar AS access_project_id"},
-            ${definition.projectFolderColumn ? `${definition.projectFolderColumn} AS project_folder_id` : "NULL::varchar AS project_folder_id"}
-       FROM ${definition.tableName} WHERE space_id=$1 AND id=$2`,
-    [spaceId, resourceId],
-  )).rows[0];
-  if (!row) return [];
-  const out: string[] = row.access_project_id ? [row.access_project_id] : [];
-  if (row.project_id) {
-    out.push(row.project_id);
-    if (definition.projectShare) {
-      out.push(...(await db.query<{ project_id: string }>(
-        `SELECT ${definition.projectShare.projectColumn} AS project_id FROM ${definition.projectShare.tableName}
-          WHERE space_id=$1 AND ${definition.projectShare.resourceColumn}=$2 AND ${definition.projectShare.revokedColumn} IS NULL`,
-        [spaceId, resourceId],
-      )).rows.map((share) => share.project_id));
-    }
-  }
-  if (row.project_folder_id) {
-    const folder = (await db.query<{ project_id: string | null }>(
-      `SELECT project_id FROM project_folders WHERE space_id=$1 AND id=$2`, [spaceId, row.project_folder_id],
-    )).rows[0];
-    if (folder?.project_id) out.push(folder.project_id);
-  }
-  return out;
-}
-
-const RETRIEVAL_CONTENT_TYPES: Partial<Record<RetrievalObjectType, string>> = {
-  knowledge_item: "space_object", note: "space_object", source: "space_object", claim: "space_object",
-  memory_entry: "memory", source_item: "source_item", extracted_evidence: "extracted_evidence",
-};
-
-/** The Projects the retrieval owner check locks for one ranked item. */
-export async function retrievalItemProjects(db: Queryable, spaceId: string, objectType: RetrievalObjectType, objectId: string): Promise<string[]> {
-  const out: string[] = [];
-  if (objectType === "project_public_summary") out.push(objectId);
-  const contentType = RETRIEVAL_CONTENT_TYPES[objectType];
-  if (contentType) out.push(...await contentAclProjects(db, spaceId, contentType, objectId));
-  const own = objectType === "inquiry_thread"
-    ? "SELECT project_id FROM inquiry_threads WHERE space_id=$1 AND object_id=$2"
-    : objectType === "memory_entry" ? "SELECT project_id FROM memory_entries WHERE space_id=$1 AND id=$2"
-    : objectType === "source_item" ? "SELECT project_id FROM source_items WHERE space_id=$1 AND id=$2"
-    : objectType === "extracted_evidence" ? "SELECT project_id FROM extracted_evidence WHERE space_id=$1 AND id=$2"
-    : contentType === "space_object"
-      ? "SELECT folder.project_id FROM space_objects object LEFT JOIN project_folders folder ON folder.id=object.project_folder_id AND folder.space_id=object.space_id WHERE object.space_id=$1 AND object.id=$2"
-      : null;
-  if (own) {
-    const projectId = (await db.query<{ project_id: string | null }>(own, [spaceId, objectId])).rows[0]?.project_id;
-    if (projectId) out.push(projectId);
-  }
-  if (objectType === "extracted_evidence") {
-    const evidence = (await db.query<{ source_item_id: string | null; source_snapshot_id: string | null; source_object_id: string | null }>(
-      `SELECT COALESCE(source_item_id,origin_source_item_id) AS source_item_id,source_snapshot_id,source_object_id
-         FROM extracted_evidence WHERE space_id=$1 AND id=$2`,
-      [spaceId, objectId],
-    )).rows[0];
-    if (evidence?.source_item_id) out.push(...await contentAclProjects(db, spaceId, "source_item", evidence.source_item_id));
-    if (evidence?.source_snapshot_id) out.push(...await contentAclProjects(db, spaceId, "source_snapshot", evidence.source_snapshot_id));
-    if (evidence?.source_object_id) out.push(...await contentAclProjects(db, spaceId, "space_object", evidence.source_object_id));
-  }
-  return out;
 }
 
 /**

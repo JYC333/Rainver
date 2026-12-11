@@ -28,23 +28,35 @@ function weekdayNames(locale: string): string[] {
   return Array.from({ length: 7 }, (_, index) => format.format(new Date(2024, 0, 1 + index)))
 }
 
-function pad(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
+// A picker value is a civil date. UTC markers keep even a day skipped by
+// the browser's time zone available for formatting and keyboard navigation.
 function toIsoDate(date: Date): string {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return date.toISOString().slice(0, 10)
 }
 
 function parseIsoDate(value: string): Date | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
-  if (!match) return null
-  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null
+  const date = new Date(`${value}T00:00:00Z`)
   return Number.isNaN(date.getTime()) || toIsoDate(date) !== value ? null : date
 }
 
-function startOfMonth(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth(), 1)
+function localToday(): Date {
+  const now = new Date()
+  const date = new Date(0)
+  date.setUTCFullYear(now.getFullYear(), now.getMonth(), now.getDate())
+  return date
+}
+
+function dayOfMonth(date: Date, day: number): Date {
+  const result = new Date(date)
+  result.setUTCDate(day)
+  return result
+}
+
+function startOfMonth(date: Date, offset = 0): Date {
+  const result = new Date(date)
+  result.setUTCMonth(date.getUTCMonth() + offset, 1)
+  return result
 }
 
 function formatDate(value: string, locale: string): string {
@@ -54,6 +66,7 @@ function formatDate(value: string, locale: string): string {
     day: '2-digit',
     month: 'short',
     year: 'numeric',
+    timeZone: 'UTC',
   }).format(date)
 }
 
@@ -61,6 +74,7 @@ function formatMonth(date: Date, locale: string): string {
   return new Intl.DateTimeFormat(locale, {
     month: 'long',
     year: 'numeric',
+    timeZone: 'UTC',
   }).format(date)
 }
 
@@ -88,7 +102,7 @@ export function DatePicker({
   const pendingFocus = useRef<string | null>(null)
   const [open, setOpen] = useState(false)
   const [dropUp, setDropUp] = useState(false)
-  const [viewDate, setViewDate] = useState(() => startOfMonth(parseIsoDate(value) ?? new Date()))
+  const [viewDate, setViewDate] = useState(() => startOfMonth(parseIsoDate(value) ?? localToday()))
   const isOpen = open && !disabled
 
   useEffect(() => {
@@ -131,13 +145,13 @@ export function DatePicker({
     return () => window.removeEventListener('keydown', closeOnEscape, true)
   })
 
-  const firstDay = (viewDate.getDay() + 6) % 7
-  const daysInMonth = new Date(viewDate.getFullYear(), viewDate.getMonth() + 1, 0).getDate()
+  const firstDay = (viewDate.getUTCDay() + 6) % 7
+  const daysInMonth = dayOfMonth(startOfMonth(viewDate, 1), 0).getUTCDate()
   const days = Array.from({ length: firstDay + daysInMonth }, (_, index) => {
     if (index < firstDay) return null
-    return new Date(viewDate.getFullYear(), viewDate.getMonth(), index - firstDay + 1)
+    return dayOfMonth(viewDate, index - firstDay + 1)
   })
-  const today = toIsoDate(new Date())
+  const today = toIsoDate(localToday())
 
   function focusPendingDate() {
     if (!pendingFocus.current || !dialogRef.current) return
@@ -163,7 +177,7 @@ export function DatePicker({
   function openCalendar() {
     const preferred = value || today
     const initial = min && preferred < min ? min : max && preferred > max ? max : preferred
-    const date = parseIsoDate(initial) ?? new Date()
+    const date = parseIsoDate(initial) ?? localToday()
     pendingFocus.current = toIsoDate(date)
     setViewDate(startOfMonth(date))
     setOpen(true)
@@ -174,7 +188,7 @@ export function DatePicker({
     const offset = offsets[event.key]
     if (offset === undefined) return
     event.preventDefault()
-    const next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset)
+    const next = dayOfMonth(date, date.getUTCDate() + offset)
     const nextValue = toIsoDate(next)
     if (isDateOutsideRange(nextValue, min, max)) return
     pendingFocus.current = nextValue
@@ -182,7 +196,7 @@ export function DatePicker({
   }
 
   function changeMonth(offset: number) {
-    setViewDate(current => new Date(current.getFullYear(), current.getMonth() + offset, 1))
+    setViewDate(current => startOfMonth(current, offset))
   }
 
   function selectDate(date: Date) {
@@ -239,7 +253,7 @@ export function DatePicker({
             key={dateValue}
             type="button"
             disabled={disabledDate}
-            aria-label={new Intl.DateTimeFormat(locale, { dateStyle: 'long' }).format(date)}
+            aria-label={new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeZone: 'UTC' }).format(date)}
             aria-pressed={selected}
             data-date={dateValue}
             onKeyDown={event => moveDateFocus(event, date)}
@@ -254,7 +268,7 @@ export function DatePicker({
               disabledDate && 'cursor-not-allowed opacity-30 hover:bg-transparent',
             )}
           >
-            {date.getDate()}
+            {date.getUTCDate()}
           </button>
         )
       })}
@@ -264,7 +278,7 @@ export function DatePicker({
       <button
         type="button"
         className="text-xs text-accent-foreground hover:underline focus:outline-none focus:ring-1 focus:ring-ring"
-        onClick={() => selectDate(new Date())}
+        onClick={() => selectDate(localToday())}
         disabled={isDateOutsideRange(today, min, max)}
       >
         {t('core_ui.date_picker.today')}

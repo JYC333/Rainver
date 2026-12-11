@@ -1,12 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectUpdatesPage from '../ProjectUpdatesPage'
 import { projectsApi } from '../../../api/client'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ spaceId: 'space-1', userId: 'user-1' }),
+  useSpace: () => ({ activeSpaceId: 'space-1', userId: 'user-1' }),
 }))
 vi.mock('../../../api/client', () => ({
   projectsApi: { updates: vi.fn(), postUpdate: vi.fn(), undoUpdate: vi.fn() },
@@ -29,10 +29,16 @@ function page(overrides: Record<string, unknown> = {}) {
   }
 }
 
+function TaskDestination() {
+  const navigate = useNavigate()
+  return <button onClick={() => navigate(-1)}>Browser back</button>
+}
+
 function renderUpdates() {
   return render(
-    <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/updates']}>
+    <MemoryRouter initialEntries={[{ pathname: '/spaces/space-1/projects/project-1/updates', key: crypto.randomUUID() }]}>
       <Routes>
+        <Route path="/spaces/:spaceId/projects/:projectId/tasks/:taskId" element={<TaskDestination />} />
         <Route path="/spaces/:spaceId/projects/:projectId/updates" element={<ProjectUpdatesPage />} />
       </Routes>
     </MemoryRouter>,
@@ -49,7 +55,37 @@ describe('Project updates', () => {
     renderUpdates()
     expect(await screen.findByText('Repaired the depth estimate')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Run the depth repair' }))
-      .toHaveAttribute('href', '/projects/project-1/tasks/task-1')
+      .toHaveAttribute('href', '/spaces/space-1/projects/project-1/tasks/task-1')
+  })
+
+  it('reads the previously loaded range again on browser back from a Task', async () => {
+    const recent = page({ next_cursor: 'older' })
+    const older = page({ items: [{ ...recent.items[0], id: 'older-event', summary: 'Older update',
+      subject: { type: 'task', id: 'older-task', title: 'Older Task' } }] })
+    vi.mocked(projectsApi.updates)
+      .mockResolvedValueOnce(recent as never).mockResolvedValueOnce(older as never)
+      .mockResolvedValueOnce(page({ next_cursor: 'fresh-cursor' }) as never).mockResolvedValueOnce(older as never)
+    renderUpdates()
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    fireEvent.click(await screen.findByRole('link', { name: 'Older Task' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Browser back' }))
+    expect(await screen.findByText('Older update')).toBeVisible()
+    expect(screen.getByText('Repaired the depth estimate')).toBeVisible()
+    expect(projectsApi.updates).toHaveBeenLastCalledWith('project-1', { cursor: 'fresh-cursor' })
+  })
+
+  it('shows an informational PhD match with a link to the batch', async () => {
+    const target = '/projects/project-1/plugins/phd_application/opportunities?batch=batch-1'
+    const fixture = page()
+    vi.mocked(projectsApi.updates).mockResolvedValue(page({items: [{
+      ...fixture.items[0], event_kind: 'opportunity.matched', summary: 'New PhD opportunities (1)',
+      outcome: null, subject: {type: 'activity', id: 'notice-1', title: ''}, target_path: target,
+    }]}) as never)
+    renderUpdates()
+    const update = await screen.findByTestId('update-event-1')
+    expect(within(update).getByText('New PhD opportunities (1)')).toBeInTheDocument()
+    expect(within(update).getByRole('link', {name: 'View opportunities'})).toHaveAttribute('href', `/spaces/space-1${target}`)
+    expect(within(update).queryByRole('button')).not.toBeInTheDocument()
   })
 
   it('expands one turn\'s decomposition and undoes a single member of it', async () => {

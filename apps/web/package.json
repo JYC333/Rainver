@@ -12,7 +12,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:browser": "node --test --test-reporter=spec src/__tests__/pwa-lifecycle.browser.mjs src/__tests__/browser-accounts.browser.mjs src/__tests__/browser-account-signout.browser.mjs src/__tests__/project-notifications.browser.mjs",
+    "test:browser": "node --test --test-reporter=spec src/__tests__/pwa-lifecycle.browser.mjs src/__tests__/browser-accounts.browser.mjs src/__tests__/browser-account-signout.browser.mjs src/__tests__/project-notifications.browser.mjs src/__tests__/personal-assistant.browser.mjs src/__tests__/room-handoff.browser.mjs",
     "test:layout": "node --test src/__tests__/conversation-layout.browser.mjs src/__tests__/reader-layout.browser.mjs src/__tests__/reader-journeys.browser.mjs src/__tests__/cli-tools-layout.browser.mjs src/__tests__/runtime-recovery.browser.mjs src/__tests__/project-collaboration.browser.mjs src/__tests__/gmail-sources.browser.mjs src/__tests__/calendar.browser.mjs",
     "test:watch": "vitest",
     "tauri": "tauri"

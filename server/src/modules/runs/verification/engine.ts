@@ -1,3 +1,4 @@
+import { isRunOutputCheck, KNOWN_VERIFIER_TYPES } from "./requiredOutputs.js";
 import {redactEvidenceText} from '../evidenceRedaction.js';
 import {verificationCommandArgv} from './commandArgv.js';
 import { basename, isAbsolute, } from "node:path";
@@ -25,23 +26,6 @@ import { HostCommandVerificationExecutor } from "./hostCommandExecutor.js";
 const MAX_COMMAND_TIMEOUT_SECONDS = 300;
 /** The verifiers whose answer comes from the workspace's git state. */
 const GIT_BACKED_VERIFIERS = new Set(["file_changed", "diff_scope", "no_forbidden_change"]);
-const KNOWN_VERIFIER_TYPES = new Set<string>([
-  "command",
-  "test",
-  "lint",
-  "typecheck",
-  "file_exists",
-  "file_changed",
-  "diff_scope",
-  "artifact_exists",
-  "artifact_schema",
-  "output_schema",
-  "proposal_created",
-  "no_forbidden_change",
-  "recipe_ref",
-  "manual_review",
-  "model_judge",
-]);
 const POST_MATERIALIZATION_VERIFIER_TYPES = new Set([
   "artifact_exists",
   "proposal_created",
@@ -217,7 +201,7 @@ export function buildVerificationDeclarations(
   }
   addRequiredCheckList(declarations, plan.required_checks);
   addCheckList(declarations, plan.artifact_expectations);
-  addCheckList(declarations, runRequiredOutputs(contract.required_outputs_json));
+  addCheckList(declarations, runRequiredOutputs(contract));
   for (const recipeRef of plan.missing_recipe_refs ?? []) {
     addDeclaration(declarations, "recipe_ref", `recipe_ref:${recipeRef}`, {
       recipe_ref: recipeRef,
@@ -251,7 +235,7 @@ export function hasDeclaredVerificationChecks(
   addCheckList(declarations, contract.acceptance_criteria_json);
   addCheckList(declarations, acceptance.checks ?? acceptance.verifiers ?? acceptance.validation);
   addCheckList(declarations, routeHints.verification ?? routeHints.verifications);
-  addCheckList(declarations, runRequiredOutputs(contract.required_outputs_json));
+  addCheckList(declarations, runRequiredOutputs(contract));
   return declarations.length > 0
     || stringArray(routeHints.verification_recipe_refs).length > 0
     || hasCollectedPatchInOutput(run.output_json);
@@ -466,13 +450,15 @@ function addDeclaration(
   declarations.push({ verifier_type: type as VerifierType, key, config });
 }
 
-function runRequiredOutputs(value: unknown): unknown[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => {
-    if (typeof item !== "string") return item;
-    if (item.startsWith("file:")) return { type: "file_exists", path: item.slice(5) };
-    if (item.startsWith("proposal:")) return { type: "proposal_created", proposal_type: item.slice(9) };
-    return { type: "artifact_exists", title: item };
+function runRequiredOutputs(contract: Record<string, unknown>): unknown[] {
+  const outputs = arrayValue(contract.required_outputs_json);
+  const fromTask = recordValue(contract.source).kind === "task";
+  return outputs.flatMap<unknown>((item) => {
+    if (fromTask && !isRunOutputCheck(item)) return [];
+    if (typeof item !== "string") return [item];
+    if (item.startsWith("file:")) return [{ type: "file_exists", path: item.slice(5) }];
+    if (item.startsWith("proposal:")) return [{ type: "proposal_created", proposal_type: item.slice(9) }];
+    return [{ type: "artifact_exists", title: item }];
   });
 }
 

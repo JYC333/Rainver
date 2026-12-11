@@ -2,6 +2,7 @@ import {
   check,
   foreignKey,
   index,
+  jsonb,
   pgTable,
   timestamp,
   unique,
@@ -34,6 +35,7 @@ export const projectAgentLinks = pgTable("project_agent_links", {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
   removedAt: timestamp("removed_at", { withTimezone: true, mode: "string" }),
+  conversationDefaultJson: jsonb("conversation_default_json"),
 }, (table): PgTableExtraConfigValue[] => [
   unique("uq_project_agent_links_project_agent").on(table.spaceId, table.projectId, table.agentId),
   index("ix_project_agent_links_agent").on(table.spaceId, table.agentId, table.status),

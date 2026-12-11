@@ -18,13 +18,13 @@ import { clearSessionResidue } from '../../../lib/sessionResidue'
 
 const entry = (id: string, over: Partial<SequenceEntry> = {}): SequenceEntry => ({ source_item_id: id, key: `key-${id}`, reader_origin: 'library', full: true, topic_change_id: null, unread: true, ...over })
 const sequence = (entries: SequenceEntry[], next_cursor: string | null = null): ReadingSequence => ({
-  spaceId: 'space-a', projectId: null, returnTo: '/library/reading?sort=oldest', query: { view: 'pending', sort: 'oldest' }, entries, next_cursor,
+  userId: 'reader-user', spaceId: 'space-a', projectId: null, returnTo: '/library/reading?sort=oldest', query: { view: 'pending', sort: 'oldest' }, entries, next_cursor,
 })
 const readingItem = (id: string) => ({ key: `key-${id}`, source_item_id: id, source_item_ids: [id], title: id, source_uri: null, occurred_at: null, summary: null, access_level: 'full', reader_origin: 'library', read_status: 'unread', dismissed: false, available_at: '2026-10-01T00:00:00.000Z', contributions: [], topics: [], material_links: [] })
 
 function Where() { const location = useLocation(); return <p data-testid="where">{location.pathname}{location.search}</p> }
 function nav(itemId: string, changeId: string | null = null) {
-  return render(<MemoryRouter initialEntries={[`/library/items/${itemId}`]}><Routes><Route path="/library/items/:id" element={<><ReadingSequenceNav spaceId="space-a" itemId={itemId} changeId={changeId} returnTo="/library/reading?sort=oldest" /><Where /></>} /></Routes></MemoryRouter>)
+  return render(<MemoryRouter initialEntries={[`/library/items/${itemId}`]}><Routes><Route path="/library/items/:id" element={<><ReadingSequenceNav userId="reader-user" spaceId="space-a" itemId={itemId} changeId={changeId} returnTo="/library/reading?sort=oldest" /><Where /></>} /></Routes></MemoryRouter>)
 }
 const at = (itemId: string, changeId: string | null = null) => ({ itemId, changeId })
 
@@ -45,20 +45,35 @@ describe('the kept Reading list', () => {
 
   it('belongs to its Space and list address only', () => {
     saveReadingSequence(sequence([entry('a'), entry('b')]))
-    expect(readingSequenceFor('space-a', '/library/reading?sort=oldest', at('b'))).not.toBeNull()
-    expect(readingSequenceFor('space-b', '/library/reading?sort=oldest', at('b'))).toBeNull()
-    expect(readingSequenceFor('space-a', '/library/reading', at('b'))).toBeNull()
-    expect(readingSequenceFor('space-a', '/library/reading?sort=oldest', at('z'))).toBeNull()
+    expect(readingSequenceFor('reader-user', 'space-a', '/library/reading?sort=oldest', at('b'))).not.toBeNull()
+    expect(readingSequenceFor('reader-user', 'space-b', '/library/reading?sort=oldest', at('b'))).toBeNull()
+    expect(readingSequenceFor('reader-user', 'space-a', '/library/reading', at('b'))).toBeNull()
+    expect(readingSequenceFor('reader-user', 'space-a', '/library/reading?sort=oldest', at('z'))).toBeNull()
+  })
+
+  it('ignores another user’s sequence and return point, including legacy records without a user', () => {
+    const list = sequence([entry('a'), entry('b')])
+    saveReadingSequence(list)
+    saveReadingReturn({ userId: 'reader-user', spaceId: list.spaceId, returnTo: list.returnTo, key: 'key-b', loaded: 2 })
+    expect(readingSequenceFor('reader-user', list.spaceId, list.returnTo, at('b'))).not.toBeNull()
+    expect(readingReturnFor('reader-user', list.spaceId, list.returnTo)).toMatchObject({ key: 'key-b' })
+    expect(readingSequenceFor('another-user', list.spaceId, list.returnTo, at('b'))).toBeNull()
+    expect(readingReturnFor('another-user', list.spaceId, list.returnTo)).toBeNull()
+
+    window.sessionStorage.setItem('rainver:reading-sequence', JSON.stringify({ ...list, userId: undefined }))
+    window.sessionStorage.setItem('rainver:reading-return', JSON.stringify({ spaceId: list.spaceId, returnTo: list.returnTo, key: 'key-b', loaded: 2, at: Date.now() }))
+    expect(readingSequenceFor('reader-user', list.spaceId, list.returnTo, at('b'))).toBeNull()
+    expect(readingReturnFor('reader-user', list.spaceId, list.returnTo)).toBeNull()
   })
 
   it('remembers where the list was left for a while, not for ever', () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
-      saveReadingReturn({ spaceId: 'space-a', returnTo: '/library/reading', key: 'key-a', loaded: 60 })
-      expect(readingReturnFor('space-a', '/library/reading')).toMatchObject({ key: 'key-a', loaded: 60 })
-      expect(readingReturnFor('space-b', '/library/reading')).toBeNull()
+      saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: 'key-a', loaded: 60 })
+      expect(readingReturnFor('reader-user', 'space-a', '/library/reading')).toMatchObject({ key: 'key-a', loaded: 60 })
+      expect(readingReturnFor('reader-user', 'space-b', '/library/reading')).toBeNull()
       vi.advanceTimersByTime(31 * 60_000)
-      expect(readingReturnFor('space-a', '/library/reading')).toBeNull()
+      expect(readingReturnFor('reader-user', 'space-a', '/library/reading')).toBeNull()
     } finally { vi.useRealTimers() }
   })
 
@@ -97,6 +112,40 @@ describe('previous and next in the Reader', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
     await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/library/items/b'))
     expect(informationDigestsApi.reading).toHaveBeenCalledWith('space-a', { view: 'pending', sort: 'oldest', cursor: 'cursor-1', limit: 30 }, undefined)
+  })
+
+  it('offers return-to-list guidance when the stored window omits later rows', () => {
+    const entries = Array.from({ length: 330 }, (_, index) => entry(String(index + 1)))
+    const kept = saveReadingSequence(sequence(entries, 'cursor-1'), '6')
+    expect(kept.next_cursor).toBeNull()
+    nav(kept.entries.at(-1)!.source_item_id)
+    expect(screen.getByRole('button', { name: 'Return to the reading list to continue' })).toBeDisabled()
+  })
+
+  it('retains navigation across the 300-row storage limit', async () => {
+    const entries = Array.from({ length: 300 }, (_, index) => entry(String(index + 1)))
+    saveReadingSequence(sequence(entries, 'cursor-1'))
+    vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce({
+      items: [readingItem('301')], next_cursor: 'cursor-2', total: 400,
+    } as never)
+    nav('300')
+    fireEvent.click(screen.getByRole('button', { name: 'Next item' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/library/items/301'))
+    const kept = readingSequenceFor('reader-user', 'space-a', '/library/reading?sort=oldest', at('301'))
+    expect(kept?.entries).toHaveLength(300)
+    expect(kept?.next_cursor).toBe('cursor-2')
+    expect(neighbours(kept!, at('301')).previous?.source_item_id).toBe('300')
+  })
+
+  it('keeps the current item marked read after fetching the next page', async () => {
+    saveReadingSequence(sequence([entry('a')], 'cursor-1'))
+    vi.mocked(informationDigestsApi.readingState).mockResolvedValueOnce({ updated: 1 })
+    vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce({ items: [readingItem('b')], next_cursor: null, total: 2 } as never)
+    nav('a')
+    fireEvent.click(screen.getByRole('button', { name: 'Mark read and next' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/library/items/b'))
+    expect(readingSequenceFor('reader-user', 'space-a', '/library/reading?sort=oldest', at('a'))?.entries[0]?.unread).toBe(false)
+    expect(screen.queryByRole('button', { name: 'Mark read and next' })).not.toBeInTheDocument()
   })
 
   it('stays put when the list changed and its cursor is refused', async () => {
@@ -175,7 +224,7 @@ describe('previous and next in the Reader', () => {
     let answer: (value: unknown) => void = () => {}
     vi.mocked(informationDigestsApi.reading).mockReturnValueOnce(new Promise(resolve => { answer = resolve }) as never)
     function Switching({ itemId }: { itemId: string }) {
-      return <><ReadingSequenceNav spaceId="space-a" itemId={itemId} changeId={null} returnTo="/library/reading?sort=oldest" /><Where /></>
+      return <><ReadingSequenceNav userId="reader-user" spaceId="space-a" itemId={itemId} changeId={null} returnTo="/library/reading?sort=oldest" /><Where /></>
     }
     const view = (itemId: string) => <MemoryRouter initialEntries={['/library/items/a']}><Routes><Route path="/library/items/:id" element={<Switching itemId={itemId} />} /></Routes></MemoryRouter>
     const rendered = render(view('a'))
@@ -206,7 +255,7 @@ describe('optional article swipes', () => {
   it('is opt-in, ignores tables and vertical scrolling, and only follows actual list neighbours', async () => {
     saveReadingSequence(sequence([entry('a'), entry('b')]))
     render(<MemoryRouter initialEntries={['/library/items/a']}><div className="reader-workspace">
-      <ReadingSequenceNav spaceId="space-a" itemId="a" changeId={null} returnTo="/library/reading?sort=oldest" />
+      <ReadingSequenceNav userId="reader-user" spaceId="space-a" itemId="a" changeId={null} returnTo="/library/reading?sort=oldest" />
       <main className="reader-document-shell"><div className="reader-surface"><p>Ordinary text</p><table><tbody><tr><td>Wide table</td></tr></tbody></table></div></main><Where />
     </div></MemoryRouter>)
     const paragraph = screen.getByText('Ordinary text'), table = screen.getByText('Wide table')

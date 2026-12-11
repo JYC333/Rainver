@@ -68,6 +68,7 @@ export interface TaskRow {
   definition_of_done?: string | null;
   required_outputs_json?: unknown;
   due_at: unknown;
+  due_date_only: boolean;
   start_after: unknown;
   completed_at: unknown;
   cancelled_at: unknown;
@@ -127,6 +128,7 @@ export interface TaskArtifactRow {
   mime_type: string | null;
   visibility: string;
   artifact_created_at: unknown;
+  artifact_exportable: boolean;
 }
 
 export interface TaskProposalRow {
@@ -166,7 +168,7 @@ export const TASK_COLUMNS = `
   task_role, title, description, task_type, status, priority, risk_level, owner_user_id, visibility, access_level,
   created_by_user_id, created_by_agent_id, assigned_user_id, assigned_agent_id,
   claimed_by_user_id, claimed_by_agent_id, source_activity_id, source_run_id,
-  source_proposal_id, source_artifact_id, due_at, start_after, completed_at,
+  source_proposal_id, source_artifact_id, due_at, due_date_only, start_after, completed_at,
   cancelled_at, blocked_reason, acceptance_criteria_json, definition_of_done,
   required_outputs_json, max_runs, max_cost, max_duration_seconds, policy_json, metadata_json, tags,
   created_at, updated_at, deleted_at

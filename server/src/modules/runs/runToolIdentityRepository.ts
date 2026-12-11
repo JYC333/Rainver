@@ -111,6 +111,16 @@ export class PgRunToolIdentityRepository implements RunToolIdentityPort {
     return result.rows[0] ?? null;
   }
 
+  /** Pin the identity previously verified by the transport until model release commits. */
+  async lockActiveLaunch(spaceId: string, runId: string, launchId: string): Promise<Date | null> {
+    return (await this.db.query<{ expires_at: Date }>(
+      `SELECT expires_at FROM run_tool_identities
+        WHERE space_id=$1 AND run_id=$2 AND launch_id=$3
+          AND revoked_at IS NULL AND expires_at>clock_timestamp() FOR SHARE`,
+      [spaceId, runId, launchId],
+    )).rows[0]?.expires_at ?? null;
+  }
+
   /**
    * The content hash of the Work Skill this Run's latest attempt was given,
    * or null when it was never dispatched with a work surface.

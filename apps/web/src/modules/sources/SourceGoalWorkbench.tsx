@@ -1,3 +1,5 @@
+import {spacePath} from '../../core/navigation'
+import {topicTitle} from './topics/topicTitle'
 import {RefreshCw} from 'lucide-react'
 import {useEffect,useRef,useState} from 'react'
 import {RuntimeSessionConfigSelectionSchema,SourceGoalSafeTextSchema,type SourceGoalDetail} from '@rainver/protocol'
@@ -11,13 +13,13 @@ import {ActionPreviewCards} from '../conversation/ActionPreviewCard'
 import {ConversationView} from '../conversation/ConversationView'
 import {useConversationDraft} from '../conversation/useConversationDraft'
 import {SourceGoalPreviewResult} from './SourceGoalPreviewResult'
-import {sourceGoalErrorKind} from './sourceGoalErrors'
+import {pendingDispatchState,sourceGoalErrorKind} from './sourceGoalErrors'
 
 const ACTIVE_RUN=['queued','running','waiting_for_review','waiting_for_dependency','cancelling']
 /** The topic's plan with its Agent: adjustment conversation, plan details, an
  * optional trial sample and optional manual save. None of it is required to
  * follow; collection progress lives in the topic status, not in this chat. */
-export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,setError,act,reload}:{spaceId:string;userId:string|null;detail:SourceGoalDetail;canManage:boolean;busy:boolean;error:unknown;setError:(e:unknown)=>void;act:(action:()=>Promise<unknown>)=>Promise<void>;reload:()=>Promise<void>}){
+export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,setError,act,reload}:{spaceId:string;userId:string|null;detail:SourceGoalDetail;canManage:boolean;busy:boolean;error:unknown;setError:(e:unknown)=>void;act:(action:()=>Promise<unknown>,about?:{messageKey:string})=>Promise<void>;reload:()=>Promise<void>}){
  const {t}=useAppTranslation();const text=(k:string)=>t(`sourceGoals.${k}`)
  const goal=detail.goal;const id=goal.id
  const requestKey=useRef<string>(crypto.randomUUID())
@@ -30,7 +32,8 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
  const unbound=!goal.agent_id
  const chosenProfile=execution.runtime_profile_id||(typeof goal.runtime_profile_id==='string'?goal.runtime_profile_id:undefined)
  useEffect(()=>{setNativeAvailable(false);if(!chosenProfile)return;const c=new AbortController();void sourceGoalsApi.nativeAvailability(chosenProfile,{spaceId,signal:c.signal}).then(v=>{if(!c.signal.aborted)setNativeAvailable(v.supported)}).catch(()=>{});return()=>c.abort()},[chosenProfile,spaceId])
- const draft=useConversationDraft({flushOnUnmount:true,isTextPersistable:value=>SourceGoalSafeTextSchema.safeParse(value).success,destination:`source-goal:${spaceId}:${id}:${goal.project_id??''}`,initialValue:()=>'',textOf:x=>x,withText:(_x:string,v:string)=>v,sessionId:goal.session_id})
+ const draftKey=`source-goal:${spaceId}:${id}:${goal.project_id??''}`
+ const draft=useConversationDraft({flushOnUnmount:true,isTextPersistable:value=>SourceGoalSafeTextSchema.safeParse(value).success,destination:draftKey,initialValue:()=>'',textOf:x=>x,withText:(_x:string,v:string)=>v,sessionId:goal.session_id})
  // Keep the canonical stream until chat_completed, not merely Run success.
  const active=detail.agent_runs.find(r=>ACTIVE_RUN.includes(r.status)||(['succeeded','degraded'].includes(r.status)&&r.chat_completed===false))
  const messages = detail.messages ?? []
@@ -45,34 +48,43 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
      break
    }
  }
+ // A refusal that resubmitting cannot change while it lasts, as the topic read reports it on the submitted message:
+ // the message stays as it is and only the recovery copy is offered, never a resume that repeats it. The read decides,
+ // so once a fresh read stops reporting it (the planning Run started or ended) the resume is offered again.
+ const dispatchRefusal = pendingDispatchState(messages).refusal
+ const dispatchBlocked = !!pendingDispatch && dispatchRefusal !== null
  async function resumeDispatch() {
    const metadata = pendingDispatch?.metadata_json
    const key = metadata?.source_goal_message_key
-   if (!canManage || busy || active || !pendingDispatch || typeof key !== 'string' || !key) return
+   if (!canManage || busy || active || dispatchBlocked || !pendingDispatch || typeof key !== 'string' || !key) return
    const searchPath = metadata?.source_goal_search_path
    const config = RuntimeSessionConfigSelectionSchema.array().safeParse(metadata?.source_goal_session_config)
    await act(() => sourceGoalsApi.message(id, pendingDispatch.content, key, { spaceId }, {
      ...(searchPath === 'agent' || searchPath === 'api' ? { search_path: searchPath } : {}),
      ...(config.success ? { session_config: config.data } : {}),
-   }))
+   }), { messageKey: key })
  }
  useEffect(() => {
-   if (latestUser && !latestUser.run_id && latestUser.metadata_json?.source_goal_dispatch_failed) {
+   // The lasting refusal is derived from each read by the topic page; any other reported failure is shown once.
+   if (latestUser && !latestUser.run_id && latestUser.metadata_json?.source_goal_dispatch_failed && dispatchRefusal === null) {
      setError({ code: latestUser.metadata_json.source_goal_dispatch_error ?? 'source_goal_dispatch_failed' })
    }
- }, [detail.messages, latestUser])
+ }, [detail.messages, latestUser, dispatchRefusal])
  useEffect(()=>{if(!active)return;const c=new AbortController();setStreamDisconnected(false);void runsApi.streamTurn(active.id,{spaceId,signal:c.signal,onTurn:next=>{if(!c.signal.aborted)setTurn(next)}}).then(()=>reload()).catch(()=>{if(!c.signal.aborted){setStreamDisconnected(true);void reload().catch(e=>{if(!c.signal.aborted)setError(e)})}});return()=>c.abort()},[active?.id,spaceId,reload])
+ function submitMessage(content: string, key: string, signal?: AbortSignal) {
+   return sourceGoalsApi.message(id, content, key, {spaceId, signal}, {
+     ...(execution.agent_id && execution.runtime_profile_id ? execution : {}), search_path: searchPath,
+   })
+ }
  async function send(transcript?:string){const value=[draft.value.trim(),transcript].filter(Boolean).join('\n\n');if(pendingDispatch||!value||(unbound&&(!execution.agent_id||!execution.runtime_profile_id)))return;if(!SourceGoalSafeTextSchema.safeParse(value).success){setError({status:422,code:'source_goal_use_credential_channel'});return}if(searchPath==='agent'&&!nativeAvailable){setError({status:409,code:'source_goal_execution_setup_required'});return}
   const submission = draft.beginSubmission(draft.draftRef.current)
   const key = transcript ? crypto.randomUUID() : requestKey.current
   try {
     await act(async () => {
-      await sourceGoalsApi.message(id, value, key, { spaceId }, {
-        ...(execution.agent_id && execution.runtime_profile_id ? execution : {}), search_path: searchPath,
-      })
+      await submitMessage(value, key)
       submission.accept()
       if (requestKey.current === key) requestKey.current = crypto.randomUUID()
-    })
+    }, { messageKey: key })
   } finally {
     submission.finish()
   }
@@ -96,6 +108,20 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
  }
  if(error!=null&&['apiDecision','apiPathDecision'].includes(sourceGoalErrorKind(error)))entries.push({id:'api-question',role:'assistant',content:text(sourceGoalErrorKind(error)),runId:undefined,turn:undefined,extra:<></>})
  const composerBlocked=(unbound&&(!execution.agent_id||!execution.runtime_profile_id))||!canManage||busy||!!active||!!pendingDispatch||sourceGoalErrorKind(error)==='errorStopped'
+ const voiceDestination = !composerBlocked && (searchPath !== 'agent' || nativeAvailable) ? {
+  title: topicTitle(goal, t('conversation_ui.voice.open_original')),
+  href: spacePath(spaceId, goal.project_id
+    ? `/projects/${encodeURIComponent(goal.project_id)}/sources/goals/${encodeURIComponent(id)}`
+    : `/library/reading/goals/${encodeURIComponent(id)}`),
+  spaceId,
+  draftKey,
+  isDraftTextAllowed: (value: string) => SourceGoalSafeTextSchema.safeParse(value).success,
+  verifyWritable: async (signal: AbortSignal) => {
+    const current = await sourceGoalsApi.read(id, {spaceId, signal})
+    return current.goal.owner_user_id === userId && current.can_manage !== false
+  },
+  send: submitMessage,
+ } : undefined
  const nativeRun=detail.native_runs?.[0]
  return <div className="flex min-h-0 flex-1 flex-col gap-3">
   <details className="max-h-[45%] shrink-0 overflow-y-auto rounded-md border border-border p-3"><summary className="cursor-pointer text-sm font-medium">{t('topics.planningTools')}</summary><div className="mt-3 space-y-4">
@@ -127,8 +153,10 @@ export function SourceGoalWorkbench({spaceId,userId,detail,canManage,busy,error,
     {canManage&&nativeRun&&<SpaceLink className="text-sm underline" to={'/runs/'+nativeRun.id}>{t('topics.runDetails')}</SpaceLink>}
    </div>
   </div></details>
-   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} pendingControls={pendingDispatch && canManage && !active &&
-       <Button variant="outline" size="sm" disabled={busy} onClick={() => void resumeDispatch()}>{text('resumeDispatch')}</Button>}
-       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??goal.intent_json.intent??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
+   <section aria-label={text('conversation')} className="flex min-h-0 flex-1 flex-col"><ConversationView inputAttachmentsEnabled={false} entries={entries} pendingControls={pendingDispatch && canManage && (dispatchBlocked
+       // Inside the adjustment dialog the page's alert sits behind the modal: the recovery is stated here too.
+       ? <p role="alert" className="text-sm text-muted-foreground">{text('errorIsolatedConversation')}</p>
+       : !active && <Button variant="outline" size="sm" disabled={busy} onClick={() => void resumeDispatch()}>{text('resumeDispatch')}</Button>)}
+       sending={busy||!!active} loadingHistory={false} input={draft.value} onInputChange={value=>{if(value!==draft.value)requestKey.current=crypto.randomUUID();draft.setValue(value)}} onSend={()=>void send()} voiceDestination={voiceDestination} onVoiceSend={text=>void send(text)} placeholder={text('placeholder')} emptyTitle={text('adjust')} emptyDescription={String(detail.versions.find(v=>v.id===goal.active_version_id)?.plan_json.summary??goal.intent_json.intent??'').slice(0,240)} composerDisabled={composerBlocked} composerNote={text('noSecrets')+' '+t('sourceGoals.cycleAgreement',{count:goal.budget_json.agent_attempts??2})} projectId={goal.project_id}/></section>
  </div>
 }

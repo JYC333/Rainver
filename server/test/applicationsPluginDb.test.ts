@@ -1,3 +1,5 @@
+import {READER_MAX_NODES} from "@rainver/reader-document";
+import {originalPluginMigrations} from '../src/modules/plugins/migrationSql.js';
 import {persistRunContextTaint} from '../src/modules/runs/contextTaint.js';
 import {outboundGuard} from '../src/modules/sources/outboundUrlSafety.js';
 import {SourceExtractionWorker} from '../src/modules/sources/extractionWorker.js';
@@ -9,7 +11,7 @@ import {activityModule} from '../src/modules/activity/index.js';
 import { runTool as callRunTool } from "./support/runTool.js";
 import {randomUUID} from 'node:crypto';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
-import type {RainverPlugin} from '@rainver/protocol';
+import {BROWSER_PAGE_READ,type RainverPlugin} from '@rainver/protocol';
 import {BUILT_IN_PLUGINS} from '../src/modules/plugins/builtInPlugins.js';
 import {PluginHost} from '../src/modules/plugins/host/index.js';
 import {migrateOperationPlugin} from '../src/modules/plugins/operationMigrations.js';
@@ -21,6 +23,7 @@ import {useTestDatabase} from './support/testDatabase.js';
 import {seedAgentWithVersion, seedRun, seedSpaceOwnerProject} from './support/domainSeeds.js';
 import {seedTestModelProvider} from './support/providerTaskFixture.js';
 import {PgProjectAgentRepository} from '../src/modules/projects/projectAgents.js';
+import {getProjectUpdates} from '../src/modules/projectWork/updatesReadModel.js';
 import {ProjectOverviewService} from '../src/modules/projects/overviewService.js';
 import {registerAutomationsProjectIntegration} from '../src/modules/automations/projectIntegration.js';
 import {contentDecisionFromDb} from '../src/modules/access/contentAccessQuery.js';
@@ -338,14 +341,30 @@ describe('PhD Application package (PhD track)', () => {
       last_success: {at: expect.any(String), new_count: null, coverage_gaps: 0},
     });
     expect((await db.pool.query("SELECT user_id,title FROM activity_records WHERE project_id=$1 AND payload_json->>'alert_kind'='phd_opportunity_update'", [projectId])).rows)
-      .toEqual([{user_id: owner, title: 'New verified PhD matches (1)'}]);
+      .toEqual([{user_id: owner, title: 'New PhD opportunities (1)'}]);
     expect((await db.pool.query('SELECT user_id FROM project_notification_deliveries WHERE project_id=$1', [projectId])).rows)
       .toEqual([{user_id: owner}]);
     const inbox = await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectId}`});
     expect(inbox.json()).toEqual(expect.arrayContaining([expect.objectContaining({
-      title: 'New verified PhD matches (1)',
+      title: 'New PhD opportunities (1)',
       target_path: expect.stringMatching(/opportunities\?batch=[a-z0-9-]+$/),
     })]));
+
+    const updates = await getProjectUpdates(db.pool, {spaceId: space, userId: owner}, projectId, null, undefined, config);
+    expect(updates.items).toEqual(expect.arrayContaining([expect.objectContaining({
+      event_kind: 'opportunity.matched', summary: 'New PhD opportunities (1)', undo: null,
+      target_path: expect.stringMatching(/opportunities\?batch=[a-z0-9-]+$/),
+    })]));
+    await db.pool.query(`INSERT INTO project_members
+      (id,space_id,project_id,user_id,role,status,created_at,updated_at)
+      VALUES ($1,$2,$3,$4,'viewer','active',now(),now())`, [randomUUID(), space, projectId, viewer]);
+    const viewerUpdates = await getProjectUpdates(db.pool, {spaceId: space, userId: viewer}, projectId, null);
+    expect(viewerUpdates.items.some(item => item.event_kind === 'opportunity.matched')).toBe(false);
+    registerAutomationsProjectIntegration();
+    const overview = await ProjectOverviewService.fromConfig(config).getOverview(
+      {spaceId: space, userId: owner}, projectId, 'personal',
+    );
+    expect(JSON.stringify(overview)).not.toContain('New PhD opportunities (1)');
 
     const busyCheck = new Date(+busySlot + 60_000);
     await Promise.all([scanPhdSearchSchedules(config, busyCheck), scanPhdSearchSchedules(config, busyCheck)]);
@@ -761,6 +780,14 @@ describe('PhD Application package (PhD track)', () => {
       {user_id: owner, title: 'Project task due'},
       {user_id: writer, title: 'Project task due'},
     ]);
+    const taskNotices = await db.pool.query(
+      "SELECT user_id, content FROM activity_records WHERE project_id=$1 AND title='Project task due' ORDER BY user_id=$2 DESC",
+      [projectA, owner],
+    );
+    expect(taskNotices.rows).toEqual([
+      {user_id: owner, content: expect.stringMatching(new RegExp(` · ${due}$`))},
+      {user_id: writer, content: `Due on the Board · ${dueAt}`},
+    ]);
     const inbox = await app.inject({method: 'GET', url: `/api/v1/activity?project_id=${projectA}`});
     expect(inbox.statusCode, inbox.body).toBe(200);
     expect(inbox.json()).toEqual(expect.arrayContaining([
@@ -830,9 +857,9 @@ describe('PhD Application package (PhD track)', () => {
     const pulse = await ProjectOverviewService.fromConfig(config).getOverview(identity, projectA, "personal");
     expect(pulse.attention).toEqual(expect.arrayContaining([
       expect.objectContaining({title: notices[0].title, summary: notices[0].message}),
-      expect.objectContaining({title: notices[1].title, summary: notices[1].message, href: batchPath}),
       expect.objectContaining({href: boardPath}),
     ]));
+    expect(pulse.attention).not.toEqual(expect.arrayContaining([expect.objectContaining({title: notices[1].title})]));
     await withTransaction(db.pool, async client => {
       const roomOverview = await new ProjectOverviewService(client, config).getOverview(identity, projectA, "shared");
       expect(roomOverview.attention).toEqual([expect.objectContaining({title: 'Shared automation alert'})]);
@@ -1013,7 +1040,7 @@ describe('PhD Application package (PhD track)', () => {
       .toEqual(['position 18', 'position 17', 'position 17']);
   });
 
-  it('reads public originals through a manual zero-Sources Run and counts final URLs even without declared sources', async () => {
+  it('reads and saves public-original evidence after a browser tab read in a manual zero-Sources Run', async () => {
     const created = await action('project.create', {name: 'Manual PhD search', setup: 'phd_application'});
     expect(created.statusCode, created.body).toBe(201);
     const project = created.json().data.id as string;
@@ -1043,6 +1070,11 @@ describe('PhD Application package (PhD track)', () => {
     const runs = new PgRunRepository(db.pool, config);
     await new PgRouteDecisionRepository(db.pool).routeRun((await runs.getAgentRun(space, run))!);
     expect((await runs.claimRunExecution({run_id: run, space_id: space, started_at: new Date().toISOString()})).outcome).toBe('started');
+    await withTransaction(db.pool, tx => persistRunContextTaint(tx, {
+      runId: run, spaceId: space, instructingUserId: owner, runVisibility: 'selected_users',
+      items: [{ownerUserId: owner, visibility: 'private'}],
+      pluginReads: [{plugin_id: BROWSER_PAGE_READ, owner_user_id: owner, data_class: 'sensitive'}],
+    }));
     const source = 'https://example.edu/vacancy?jobId=12';
     const entry = 'https://jobs.example.edu/apply?job=12';
     const prefix = 'Applications for this vacancy have closed. [REDACTED_SECRET] ';
@@ -1063,6 +1095,11 @@ describe('PhD Application package (PhD track)', () => {
       const unaligned = (await call('project.reading.read_public', {url: source, offset: 12000})).json();
       expect(unaligned).toMatchObject({ok: true, text: ' confirmed.'});
       await expectPublicReceipt(run, unaligned);
+      page.mockResolvedValueOnce(new Response('x\n\n'.repeat(READER_MAX_NODES / 2) + 'tail', {headers: {'content-type': 'text/plain'}}));
+      const oversized = (await call('project.reading.read_public', {url: source})).json();
+      expect(oversized).toMatchObject({ok: false, error: 'Fetched source exceeds Reader document node limit'});
+      expect(oversized).not.toHaveProperty('original_evidence');
+      expect(oversized).not.toHaveProperty('text');
       await db.pool.query(`ALTER TABLE run_events ADD CONSTRAINT fixture_refuse_public_receipt
         CHECK (NOT metadata_json ? 'public_original_read') NOT VALID`);
       try {
@@ -1470,6 +1507,7 @@ describe('PhD Application package (PhD track)', () => {
       materials: [{kind: 'outreach_email', status: 'todo'}],
     });
     expect((await ok(read('opportunity.list'))).items[0]).toMatchObject({application_id});
+    expect((await ok(read('opportunity.list', {unstarted_only: true}))).items).toEqual([]);
     expect((await ok(read('opportunity_search.get', {batch_id: saved.batch_id}))).results[0]).toEqual({...original, application_id});
     expect((await command('application.update_status', {application_id, status: 'interview'})).statusCode).toBe(404);
     as(writer);
@@ -1528,6 +1566,51 @@ describe('PhD Application package (PhD track)', () => {
     await ok(action('proposal.accept', {proposal_id: accept.json().proposal_id}));
     const reverted = await command('application.update_status', {application_id: created.application_id, status: 'preparing'});
     expect(reverted.json().error).toMatchObject({code: 'operation_conflict', metadata: {reason: 'status_decided'}});
+  });
+
+  it('projects elapsed deadlines and required materials while keeping private applications out of a member Overview', async () => {
+    await bind(projectA);
+    const {application_id} = await ok(command('application.create', {
+      ...phd, deadlines: [{kind: 'application', due_on: future(-2)}, {kind: 'references', due_on: future(3)}], create_tasks: true,
+    }));
+    const privateRecord = await ok(command('application.create', {...phd, program: 'Private programme'}));
+    await db.pool.query('UPDATE plugin_phd_application.applications SET project_shared=false WHERE id=$1', [privateRecord.application_id]);
+    const overview = () => ok(read('application.summary', {include_overview: true}));
+    expect((await overview()).overview.records).toHaveLength(2);
+    as(viewer);
+    const result = await overview();
+    expect(result.upcoming.map((d: {kind: string}) => d.kind)).toEqual(['references']);
+    expect(result.overview.records).toMatchObject([{
+      id: application_id, status: 'planning', pending_materials: 4,
+      deadlines: [
+        {kind: 'application', due_on: future(-2), task_id: expect.any(String)},
+        {kind: 'references', due_on: future(3), task_id: expect.any(String)},
+      ],
+    }]);
+    expect((await ok(read('application.summary'))).overview).toBeUndefined();
+
+    // A linked Task's closed state comes through the Core reference gate, so the Overview can
+    // settle a deadline whose Task the Board omits (cancelled) instead of reviving it.
+    as(owner);
+    const [submit, references] = result.overview.records[0].deadlines as {id: string; task_id: string}[];
+    await ok(action('task.set_status', {task_id: submit.task_id, status: 'done'}));
+    await ok(action('task.set_status', {task_id: references.task_id, status: 'cancelled'}));
+    const closedState = async () => (await overview()).overview.records.find((r: {id: string}) => r.id === application_id).deadlines;
+    expect(await closedState()).toMatchObject([
+      {id: submit.id, task_id: submit.task_id, task_status: 'done'},
+      {id: references.id, task_id: references.task_id, task_status: 'cancelled'},
+    ]);
+    await ok(action('task.set_status', {task_id: submit.task_id, status: 'ready'}));
+    expect((await closedState())[0]).not.toHaveProperty('task_status');
+    // A Task the reader cannot reach through the reference gate releases neither its id nor its state.
+    const other = await action('task.create', {project_id: projectB, title: 'Other Project task'});
+    expect(other.statusCode, other.body).toBe(201);
+    const elsewhere = other.json().data.task_id as string;
+    await ok(action('task.set_status', {task_id: elsewhere, status: 'cancelled'}));
+    await db.pool.query('UPDATE plugin_phd_application.application_deadlines SET task_id=$1 WHERE id=$2', [elsewhere, references.id]);
+    const unreachable = (await closedState())[1];
+    expect(unreachable).toMatchObject({id: references.id, task_id: null});
+    expect(unreachable).not.toHaveProperty('task_status');
   });
 
   it('records application changes once and reads them under live Project and record permissions', async () => {
@@ -2049,6 +2132,59 @@ describe('PhD Application package (PhD track)', () => {
     expect((await rows('application_materials')).find(m => m.id === material)).toMatchObject({ref_type: null, ref_id: null});
   });
 
+  it('migrates clearly labelled legacy meetings without changing attendance, tasks or application stage', async () => {
+    await bind(projectA);
+    const due_on = future(-2);
+    const {application_id} = await ok(command('application.create', {...phd, deadlines: [
+      {kind: 'other', label: 'Gareth Williams 课题会谈 | 英国 09:00', due_on},
+      {kind: 'supervisor_contact', label: 'Supervisor meeting', due_on},
+      {kind: 'other', label: 'Prepare for the supervisor meeting', due_on},
+      {kind: 'other', label: '会议纪要', due_on},
+      {kind: 'supervisor_contact', label: 'Email the supervisor', due_on},
+      {kind: 'application', label: 'Submit meeting notes', due_on},
+      {kind: 'interview', label: 'Formal interview', due_on},
+    ], create_tasks: true}));
+    const get = () => ok(read('application.get', {application_id}));
+    const before = (await get()).deadlines;
+    const formal = before.find((d: {label: string}) => d.label === 'Formal interview');
+    await ok(command('deadline.confirm_attendance', {deadline_id: formal.id, due_on}));
+    const merged = plugin.migrations!.find(step => step.id === '0005_meeting_attendance')!;
+    const {sql} = originalPluginMigrations(merged.sql)!.find(step => step.id === '0006_normalize_meetings')!;
+    await db.pool.query(sql);
+    await db.pool.query(sql);
+    const after = await get();
+    expect(after.application.status).toBe('planning');
+    expect(after.deadlines).toEqual(before.map((d: {id: string; label: string}) =>
+      d.id === formal.id ? {...d, attended: true}
+        : /课题会谈|^Supervisor meeting$/.test(d.label) ? {...d, kind: 'meeting'} : d));
+    const meeting = after.deadlines.find((d: {kind: string}) => d.kind === 'meeting');
+    await ok(command('deadline.confirm_attendance', {deadline_id: meeting.id, due_on}));
+    expect((await get()).deadlines.find((d: {id: string}) => d.id === meeting.id)).toMatchObject({attended: true, task_id: meeting.task_id});
+  });
+
+  it('records attendance only for the current elapsed interview and clears it when rescheduled', async () => {
+    await bind(projectA);
+    const {application_id} = await ok(command('application.create', {...phd, deadlines: [
+      {kind: 'interview', due_on: future(-2)}, {kind: 'application', due_on: future(-1)},
+    ]}));
+    const get = () => ok(read('application.get', {application_id}));
+    const [interview, submission] = (await get()).deadlines;
+    const confirm = (deadline_id: string, due_on: string) => command('deadline.confirm_attendance', {deadline_id, due_on});
+    expect(reason(await confirm(submission.id, submission.due_on))).toBe('attendance_date_changed');
+    as(viewer);
+    expect((await confirm(interview.id, interview.due_on)).statusCode).toBeGreaterThanOrEqual(400);
+    as(owner);
+    await ok(confirm(interview.id, interview.due_on));
+    await ok(confirm(interview.id, interview.due_on));
+    expect((await get()).deadlines[0]).toMatchObject({attended: true});
+    await ok(command('deadline.update', {deadline_id: interview.id, label: 'Completed interview', due_on: interview.due_on}));
+    expect((await get()).deadlines[0]).toMatchObject({attended: true});
+    await ok(command('deadline.update', {deadline_id: interview.id, due_on: future(5)}));
+    expect((await get()).deadlines.find((d: {id: string}) => d.id === interview.id).attended).toBeUndefined();
+    expect(reason(await confirm(interview.id, interview.due_on))).toBe('attendance_date_changed');
+    expect(reason(await confirm(interview.id, future(5)))).toBe('attendance_date_changed');
+  });
+
   it('edits a deadline without touching its Board Task', async () => {
     await bind(projectA);
     const {application_id, task_ids} = await ok(command('application.create', {...phd, deadlines: [{kind: 'application', due_on: future(20)}], create_tasks: true}));
@@ -2058,6 +2194,64 @@ describe('PhD Application package (PhD track)', () => {
     expect((await ok(read('application.get', {application_id}))).deadlines).toEqual([{id: deadline.id, kind: 'interview', label: 'Panel interview', due_on: future(25), task_id: task_ids[0]}]);
     expect((await db.pool.query('SELECT title,due_at FROM tasks WHERE id=$1', [task_ids[0]])).rows[0]).toEqual(before);
     expect(reason(await command('deadline.update', {deadline_id: randomUUID(), label: 'x'}))).toBe('deadline_not_found');
+  });
+
+  it('merges duplicate contacts into the chosen card while preserving history and unique application links', async () => {
+    await bind(projectA);
+    await bind(projectB);
+    const first = (await ok(command('application.create', {institution: 'First university', program: 'PhD'}))).application_id;
+    const second = (await ok(command('application.create', {institution: 'Second university', program: 'PhD'}))).application_id;
+    const target = (await ok(command('contact.create', {name: 'Prof. Ada', role: 'supervisor', application_ids: [first], note: 'Target note'}))).contact_id;
+    const privateCard = (await ok(command('contact.create', {name: 'Private Ada', role: 'supervisor'}))).contact_id;
+    await db.pool.query('UPDATE plugin_phd_application.application_contacts SET project_shared=false WHERE id=$1', [privateCard]);
+    const otherProject = (await ok(command('contact.create', {name: 'Other Ada', role: 'supervisor'}, projectB))).contact_id;
+    as(writer);
+    const source = (await ok(command('contact.create', {
+      name: 'Duplicate Ada', role: 'other', email: 'ada@example.edu', application_ids: [first, second], note: 'Source note',
+    }))).contact_id;
+    const event = {occurred_on: future(0), channel: 'email', direction: 'inbound', response: 'positive'};
+    const original = await ok(command('contact.log_event', {contact_id: target, ...event, summary: 'Original reply'}));
+    const moved = await ok(command('contact.log_event', {contact_id: source, ...event, summary: 'Duplicate card reply'}));
+    const merge = (destination: string) => command('contact.merge', {contact_id: source, target_contact_id: destination});
+    as(viewer);
+    expect((await merge(target)).statusCode).toBe(404);
+    as(owner);
+    expect((await merge(otherProject)).statusCode).toBeGreaterThanOrEqual(400);
+    expect((await merge(privateCard)).statusCode).toBe(409);
+    expect((await merge(source)).statusCode).toBeGreaterThanOrEqual(400);
+    as(writer);
+    expect((await command('contact.delete', {contact_id: source})).statusCode).toBe(409);
+    expect(await ok(merge(target))).toEqual({contact_id: target});
+    const list = await ok(read('contact.list'));
+    expect(list.items).toEqual([expect.objectContaining({
+      id: target, name: 'Prof. Ada', role: 'supervisor', email: 'ada@example.edu', note: 'Target note\n\nSource note', events: 2,
+      application_ids: expect.arrayContaining([first, second]),
+    })]);
+    expect(list.items[0].application_ids).toHaveLength(2);
+    expect((await ok(read('contact.list_events', {contact_id: target}))).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({id: original.event_id, summary: 'Original reply'}),
+      expect.objectContaining({id: moved.event_id, summary: 'Duplicate card reply'}),
+    ]));
+  });
+
+  it('deletes only unused contacts and preserves records when deletion is refused', async () => {
+    await bind(projectA);
+    const create = async (name: string, application_ids?: string[]) =>
+      (await ok(command('contact.create', {name, role: 'other', application_ids}))).contact_id;
+    const empty = await create('Unused');
+    const withHistory = await create('Has history');
+    const app = (await ok(command('application.create', {institution: 'Example', program: 'PhD'}))).application_id;
+    const withLink = await create('Has link', [app]);
+    await ok(command('contact.log_event', {contact_id: withHistory, occurred_on: future(0), channel: 'email',
+      direction: 'inbound', response: 'positive', summary: 'Keep this'}));
+    const remove = (contact_id: string) => command('contact.delete', {contact_id});
+    as(viewer);
+    expect((await remove(empty)).statusCode).toBe(404);
+    as(writer);
+    expect((await remove(withHistory)).statusCode).toBe(409);
+    expect((await remove(withLink)).statusCode).toBe(409);
+    expect(await ok(remove(empty))).toEqual({contact_id: empty});
+    expect((await ok(read('contact.list'))).items.map((card: {id: string}) => card.id)).toEqual([withHistory, withLink]);
   });
 
   it('Project-level contacts and relinking; a contact of only archived applications is read-only until linked elsewhere or made Project-level', async () => {
@@ -2111,7 +2305,7 @@ describe('PhD Application package (PhD track)', () => {
     expect((await agentCall(run, 'application.list', {project_id: projectB})).httpStatus).toBe(404);
   });
 
-  it('allows a verified owner Gmail read to feed a shared application and explains blocked status and contact writes', async () => {
+  it('allows a verified owner Gmail read to feed a shared application and explains blocked progress and contact writes', async () => {
     await bind(projectA);
     await bind(projectB);
     const [credential, connection, grant] = [randomUUID(), randomUUID(), randomUUID()];
@@ -2128,10 +2322,14 @@ describe('PhD Application package (PhD track)', () => {
     const input = {...phd, project_id: projectA};
     await setReads([gmailRead]);
     expect((await agentCall(run, 'application.create', {...input, project_id: projectB})).httpStatus).toBe(404);
+    // Project write authority passed, so the refusal is public and names only why: a read attributed to someone
+    // whose grant this Project does not record, or one whose source the server cannot verify.
+    const restricted = (reason: string) => ({httpStatus: 409, body: {error: {code: 'operation_conflict', metadata: {code: 'phd_application_restricted_context', reason}}}});
     await setReads([{...gmailRead, owner_user_id: writer}]);
-    expect((await agentCall(run, 'application.create', input)).httpStatus).toBe(404);
+    expect(await agentCall(run, 'application.create', input)).toMatchObject(restricted('gmail_share_required'));
     await setReads([gmailRead, {...gmailRead, gmail_scope: undefined}]);
-    expect((await agentCall(run, 'application.create', input)).httpStatus).toBe(404);
+    expect(await agentCall(run, 'application.create', {...input, source: {label: 'Public admissions page', url: 'https://example.edu/phd'}}))
+      .toMatchObject(restricted('restricted_source'));
     await setReads([gmailRead]);
     const result = await agentCall(run, 'application.create', {...input, create_tasks: true, deadlines: [{kind: 'application', due_on: future(7)}]});
     expect(result.httpStatus, JSON.stringify(result.body)).toBe(200);
@@ -2156,6 +2354,10 @@ describe('PhD Application package (PhD track)', () => {
     const submission = await agentCall(run, 'application.record_submission', {...owned, evidence: 'Verified portal receipt'});
     expect(submission.httpStatus, JSON.stringify(submission.body)).toBe(200);
     expect((await agentCall(run, 'application.update_status', {...owned, status: 'interview'})).httpStatus).toBe(200);
+    expect(await agentCall(run, 'application.record_submission', {...owned, evidence: 'Verified portal receipt'})).toMatchObject({
+      httpStatus: 409, body: {error: {metadata: {reason: 'status_decided', code: 'status_decided'}}},
+      summary: {error_message: expect.stringContaining('preserve it')},
+    });
     const deadline = {...owned, kind: 'interview', due_on: future(3)};
     const added = await agentCall(run, 'deadline.add', {...deadline, create_task: true});
     expect(added.httpStatus, JSON.stringify(added.body)).toBe(200);
@@ -2195,16 +2397,17 @@ describe('PhD Application package (PhD track)', () => {
     expect(approved.application.status).toBe('accepted');
     expect(approved.history).toEqual(afterManual.history);
 
-    const peer = await agentRun(writer, projectA, ['application.update_status', 'contact.log_event'], session);
+    const peer = await agentRun(writer, projectA, ['application.update_status', 'application.record_submission', 'contact.log_event'], session);
     await setReads([gmailRead], peer);
     const statusInput = {...owned, status: 'rejected'};
     const statusBlocked = await agentCall(peer, 'application.update_status', statusInput);
     const contactBlocked = await agentCall(peer, 'contact.log_event', correspondence);
-    for (const refusal of [statusBlocked, contactBlocked]) {
+    const submissionBlocked = await agentCall(peer, 'application.record_submission', {...owned, evidence: 'Verified portal receipt'});
+    for (const refusal of [statusBlocked, contactBlocked, submissionBlocked]) {
       expect(refusal).toMatchObject({
         httpStatus: 409,
         body: {error: {code: 'operation_conflict', metadata: {code: 'phd_application_restricted_context'}, retryable: false}},
-        summary: {error_message: expect.stringMatching(/restricted data.*mailbox owner.*same mailbox and Project.*this conversation.*Project editor/)},
+        summary: {error_message: expect.stringMatching(/restricted data.*live grant for the same Project.*shared with the whole Project.*Project editor/)},
       });
       expect(JSON.stringify(refusal)).not.toMatch(/me@example\.test|Sent research interests/);
     }
@@ -2221,11 +2424,12 @@ describe('PhD Application package (PhD track)', () => {
     });
     expect(await rows('application_contact_events')).toHaveLength(1);
     expect((await ok(read('application.get', {application_id}))).application.status).toBe('accepted');
-    expect((await agentCall(run, 'application.create', input)).httpStatus).toBe(404);
-    expect((await agentCall(run, 'contact.create', contact)).httpStatus).toBe(404);
+    expect(await agentCall(run, 'application.create', input)).toMatchObject(restricted('gmail_share_required'));
+    expect(await agentCall(run, 'contact.create', contact)).toMatchObject(restricted('gmail_share_required'));
     expect(await rows('applications')).toHaveLength(1);
     expect((await agentCall(run, 'knowledge.note.create', {title: 'After revocation'})).httpStatus).toBe(404);
-    expect((await agentCall(run, 'task.update', {task_id: taskId, title: 'After revocation'})).httpStatus).toBe(404);
+    expect(await agentCall(run, 'task.update', {task_id: taskId, title: 'After revocation'})).toMatchObject({httpStatus: 409,
+      body: {error: {metadata: {code: 'task_restricted_context', reason: 'gmail_share_required'}}}});
   });
 
   it('disable and unbind stop every entry, keep plugin data and leave core objects useful', async () => {

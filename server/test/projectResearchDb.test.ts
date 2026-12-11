@@ -141,6 +141,12 @@ describe("ProjectResearchRepository (real Postgres)", () => {
         watermark: { before: null, after: "2026-07-17T00:00:00.000Z", overlap_hours: 48 },
       }), now],
     );
+    await db.pool.query(
+      `INSERT INTO extraction_jobs (id, space_id, job_type, status, metadata_json, created_at)
+       VALUES ('unrelated-backfill', $1, 'connection_scan', 'pending',
+         '{"source_channel_id":"channel-1","source_backfill_plan_id":"another-plan"}', now())`,
+      [SPACE],
+    );
     await new ProjectResearchOrchestrator(db.pool, CONFIG).onSourceScanCompleted({
       spaceId: SPACE, sourceChannelId: "channel-1", scanJobId: "scan-job-1",
       scannedAt: "2026-07-18T08:00:00.000Z", scanWindowStart: "2026-07-17T00:00:00.000Z",

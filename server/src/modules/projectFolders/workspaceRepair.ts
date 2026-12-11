@@ -1,3 +1,4 @@
+import {OperationError} from '../systemActions/operations/errors.js';
 import type {ServerConfig} from '../../config.js';
 import type {Pool} from '../../db/pool.js';
 import type {Queryable} from '../routeUtils/common.js';
@@ -12,6 +13,8 @@ import type {RunContractSnapshotInput} from '../runs/contractSnapshot.js';
 import {bodyWithheld} from '../access/contentAccessTypes.js';
 import {runActor,assertCurrentActor,assertOperationGrant} from '../systemActions/operations/actor.js';
 import {authorizedWorkspaceChange} from './workspaceOperations.js';
+import {PgConversationBackendRepository} from '../sessions/conversationBackendRepository.js';
+import {resolveSessionConfig,sessionConfigRunOverride} from '../sessions/sessionConfig.js';
 
 /** A durable repair request keeps the requesting Run's runtime and lineage.
  * Recheck live authority even if that chat Run has already finished. */
@@ -29,36 +32,65 @@ export async function requestedWorkspaceRepairOrigin(db:Queryable,m:WorkspaceInt
 }
 
 /** Internal creator; ordinary Run admission, budgets, quota and finalization. */
-export async function dispatchWorkspaceRepair(db:Queryable,pool:Pool,_config:ServerConfig,m:WorkspaceIntegrationRow,w:ExecutionWorkspaceRow,origin:RunRecord,files:string[]):Promise<string|null>{
+export async function dispatchWorkspaceRepair(db:Queryable,pool:Pool|null,_config:ServerConfig,m:WorkspaceIntegrationRow,w:ExecutionWorkspaceRow,origin:RunRecord,files:string[],nativeRetry:boolean|'start'=false,backgroundRecovery?:{reason:string;maxCost:number}):Promise<string|null>{
  if((origin.contract_snapshot_json as {workspace_access?:string}|null)?.workspace_access==='read')return null;
  const verificationSetup=m.detail_json.repair_kind==='verification_setup';
  if(!verificationSetup&&Number(m.detail_json.repair_kind==='verification'?m.detail_json.verification_repairs??0:m.detail_json.automatic_repairs??0)>=limits.automaticRepairs)return null;
- if(!origin.agent_id||files.length===0||files.length>500||m.resolution_run_id||limits.automaticRepairs<1)return null;
- const verificationTools=verificationSetup||m.detail_json.repair_kind==='verification'?['workspace.integration.verification.get','workspace.integration.verification.configure']:[];
+ if(!origin.agent_id||!nativeRetry&&files.length===0||files.length>500||m.resolution_run_id||limits.automaticRepairs<1)return null;
+ if(nativeRetry){
+  if(!origin.session_id||w.owner_kind!=='conversation'||w.parent_workspace_id||w.session_id!==origin.session_id)return null;
+  try{
+   const actor=await runActor(db,origin);
+   if(actor.on_behalf_of_user_id!==m.requested_by_user_id)return null;
+   await assertCurrentActor(db,actor,false,true);
+   for(const action of ['workspace.change.get','workspace.integration.retry','workspace.change.complete']){
+    await assertOperationGrant(db,actor,action);
+   }
+  }catch(error){
+   if(error instanceof OperationError&&[403,404].includes(error.httpStatus))return null;
+   throw error;
+  }
+ }
+ const verificationTools=nativeRetry?['workspace.change.get','workspace.integration.retry','workspace.change.complete']:verificationSetup||m.detail_json.repair_kind==='verification'?['workspace.integration.verification.get','workspace.integration.verification.configure']:[];
  const contract=origin.contract_snapshot_json as RunContractSnapshotInput;
  const profile=origin.runtime_profile_id??origin.requested_runtime_profile_id;
  if(!profile)return null;
  const binding=(await db.query<{runtime_key:string;runtime_installation:string}>(`SELECT runtime_key,runtime_installation FROM agent_runtime_profiles WHERE id=$1 AND space_id=$2 AND agent_id=$3 AND enabled=true AND execution_host_id=$4`,[profile,m.space_id,origin.agent_id,w.execution_host_id])).rows[0];
  if(!binding||binding.runtime_key!==origin.runtime_key)return null;
+ let options={};
+ if(nativeRetry&&origin.session_id){
+  const backends=new PgConversationBackendRepository(db);
+  const backend=(await backends.listOptions(m.space_id,m.requested_by_user_id,origin.agent_id)).find(option=>option.runtime_profile_id===profile);
+  options=sessionConfigRunOverride(await resolveSessionConfig(undefined,
+   ()=>backends.sessionConfig(m.space_id,origin.session_id!,origin.agent_id!),backend?.session_config_options??[],binding.runtime_key));
+ }
  const thread=await new PgHostThreadRepository(db).create({executionHostId:w.execution_host_id,workspaceLocationId:w.workspace_location_id,runtimeKey:binding.runtime_key,runtimeInstallation:binding.runtime_installation,createdByUserId:m.requested_by_user_id});
  // A later chat can have a wider audience than the frozen source. Explicit
  // repair logs stay requester-private rather than inheriting that audience.
- const explicitRepair=Boolean(m.detail_json.agent_repair||m.detail_json.verification_request);
+ const explicitRepair=nativeRetry||Boolean(m.detail_json.agent_repair||m.detail_json.verification_request);
  const grants=explicitRepair?[]:(await db.query<{grantee_user_id:string}>("SELECT grantee_user_id FROM content_access_grants WHERE space_id=$1 AND resource_type='run' AND resource_id=$2",[m.space_id,origin.id])).rows.map(r=>r.grantee_user_id);
- const prompt=workspaceRepairPrompt(m,origin,files);
+ const prompt=nativeRetry?[
+  backgroundRecovery?`Continue the already authorized merge after the previous execution ended (${backgroundRecovery.reason}). Inspect the saved state and any existing candidate before repeating work.`
+   :nativeRetry==='start'?'The person clicked Merge on the saved changes in this conversation. Carry out that authorized merge.'
+   :'Continue the already authorized merge in this conversation. The target advanced while publication was waiting.',
+  nativeRetry==='start'?`Read workspace.change.get for ${m.change_set_id}, then use workspace.change.complete with action=prepare and the current change revision for that exact batch.`
+   :`Read workspace.change.get for ${m.change_set_id}, then use workspace.integration.retry with the current integration revision.`,
+  'Retain the saved target and publication strategy. If preparation reports conflicts, resolve them in this workspace and resume prepare. Run applicable checks on the new exact candidate, then publish with that evidence. Report the actual outcome. Ask the person only if resolving a conflict requires a decision about their intended behavior.',
+  'Fix relevant verification failures in this workspace and check the corrected candidate. If the target moves, prepare and check again. If publication returns waiting_for_target, finish so the worker can continue; it will report the actual result.',
+ ].join('\n'):workspaceRepairPrompt(m,origin,files);
  const run=await new PgRunRepository(db).createQueuedRunWithBudgetAdmission({execution_kind:'agent',agent_id:origin.agent_id,space_id:m.space_id,user_id:m.requested_by_user_id,
-  mode:'live',run_type:'agent',trigger_origin:'system',session_id:origin.session_id,project_id:w.project_id,project_folder_id:origin.project_folder_id,
+  mode:'live',run_type:'agent',trigger_origin:nativeRetry?'continuation':'system',...(nativeRetry?{cause_run_id:origin.id}:{}),session_id:origin.session_id,project_id:w.project_id,project_folder_id:origin.project_folder_id,
   workspace_location_id:w.workspace_location_id,trust_mode:origin.trust_mode==='trusted_host'?'trusted_host':'sandboxed',host_task_thread_id:thread.id,
   parent_run_id:origin.id,root_run_id:origin.root_run_id??origin.id,runtime_profile_id:profile,runtime_profile_selection_source:'explicit',
   prompt,instruction:prompt,scenario_tool_allowance:verificationTools,capabilities_json:verificationTools,visibility:explicitRepair?'private':origin.visibility==='selected_users'?'selected_users':origin.visibility==='space_shared'?'space_shared':'private',
   grantee_user_ids:grants,allow_system_assistant:Boolean(origin.session_id),
-  model_override_json:{host_thread:{schema_version:'host_thread.v1',thread_id:thread.id,runtime_session_id:null}},
+  model_override_json:{...options,host_thread:{schema_version:'host_thread.v1',thread_id:thread.id,runtime_session_id:null}},
   contract_snapshot:{source:contract.source??{kind:'direct',id:null},project_id:w.project_id,project_folder_id:origin.project_folder_id,
    budget_sources:contract.budget_sources,acceptance_criteria_json:[],required_outputs_json:[],
-   max_attempts:1,max_cost:Math.min(contract.max_cost??limits.repairMaxCost,limits.repairMaxCost),
-   max_duration_seconds:Math.min(contract.max_duration_seconds??limits.repairMaxSeconds,limits.repairMaxSeconds),
+   max_attempts:1,max_cost:Math.min(contract.max_cost??limits.repairMaxCost,backgroundRecovery?.maxCost??limits.repairMaxCost),
+   max_duration_seconds:Math.min(contract.max_duration_seconds??Infinity,nativeRetry==='start'?limits.backgroundMergeMaxSeconds:limits.repairMaxSeconds),
    workspace_access:'write',execution_workspace_version:1,
-   workspace_integration_id:m.id,workspace_integration_attempt_id:m.attempt_id},
+   ...(nativeRetry?{workspace_merge_change_set_id:m.change_set_id}:{workspace_integration_id:m.id,workspace_integration_attempt_id:m.attempt_id})},
  });
  await admitAgentOriginRun(db,{spaceId:m.space_id,runId:run.id,job:{user_id:m.requested_by_user_id,agent_id:origin.agent_id,project_folder_id:origin.project_folder_id,payload:{run_id:run.id}},source:liveQuotaSource(pool)});
  return run.id;

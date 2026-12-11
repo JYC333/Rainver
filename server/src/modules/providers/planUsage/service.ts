@@ -5,6 +5,11 @@ import { fetchWithNetworkProfile, resolveNetworkProfileRepository } from "../../
 import { resolveProviderCommandStore } from "../commands/store.js";
 import { collectPlanUsage, planUsageSource, type PlanUsageSource } from "./collectors.js";
 
+let planUsageFetchForTests: typeof fetch | null = null;
+export function __setPlanUsageFetchForTests(fetcher: typeof fetch | null): void {
+  planUsageFetchForTests = fetcher;
+}
+
 type Provider = { id: string; name: string; base_url: string; home_space_id: string; credential_id: string; credential_revision: string; provider_revision: string; network_profile_id: string | null; network_profile_revision: string | null };
 async function ownedProviders(config: ServerConfig, spaceId: string, userId: string): Promise<Provider[]> {
   return ownedProvidersIn(dbPool(config), spaceId, userId);
@@ -76,7 +81,7 @@ async function queryPlanUsage(config: ServerConfig, spaceId: string, userId: str
   try {
     const apiKey = await resolveProviderCommandStore(config).resolveCredentialApiKey(provider.home_space_id, provider.credential_id);
     const profile = await resolveNetworkProfileRepository(config).resolve(spaceId, provider.network_profile_id);
-    const windows = await collectPlanUsage(source, apiKey, fetchWithNetworkProfile(profile));
+    const windows = await collectPlanUsage(source, apiKey, planUsageFetchForTests ?? fetchWithNetworkProfile(profile));
     // Reauthorize after the network wait; a revoked grant must not release the snapshot.
     // Every profile edit (proxy, bypass list, enabled) moves its updated_at, so
     // the revision catches a profile changed or disabled in place, not only a swapped id.

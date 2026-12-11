@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
-import { resolveRetrievalToolBinding, retrievalToolDomainsForChoice } from "../src/modules/runs/managedRetrievalTools.js";
+import { resolveRetrievalToolBinding, RetrievalToolInputError, retrievalToolDomainsForChoice, validateRetrievalToolInput } from "../src/modules/runs/managedRetrievalTools.js";
 import { SystemActionDispatcher } from "../src/modules/systemActions/systemActionDispatcher.js";
 import type { AgentRunRecord } from "../src/modules/runs/repository.js";
 
@@ -185,6 +185,26 @@ describe("retrieval tool exposure by domain", () => {
     // decision record: an audit trail full of rows for calls that were never
     // decided is an audit trail nobody reads.
     expect(await policyRecords()).toEqual([]);
+  });
+});
+
+describe("retrieval search mode input", () => {
+  it("refuses the personal Assistant a mode it does not run or one of another type by field, and keeps every other Agent's contract", () => {
+    const personal = (mode: unknown) => () => validateRetrievalToolInput("retrieval.search", { query: "plan", mode }, true);
+    for (const mode of ["exact", "lexical", undefined]) expect(personal(mode)).not.toThrow();
+    for (const [mode, code] of [["hybrid", "invalid_enum_value"], ["semantic", "invalid_enum_value"], [3, "invalid_type"], [null, "invalid_type"], [["exact"], "invalid_type"]] as const) {
+      let error: unknown;
+      try { personal(mode)(); } catch (caught) { error = caught; }
+      expect(error, JSON.stringify(mode)).toBeInstanceOf(RetrievalToolInputError);
+      expect(error).toMatchObject({ field: "mode", code, modes: ["exact", "lexical"] });
+    }
+    // Every other Agent: any search mode it runs, a non-string mode read as none, an unknown string a plain input error.
+    const other = (mode: unknown) => () => validateRetrievalToolInput("retrieval.search", { query: "plan", mode });
+    for (const mode of ["exact", "lexical", "hybrid", "hybrid_rerank", 3, null, ["exact"]]) expect(other(mode)).not.toThrow();
+    let error: unknown;
+    try { other("fuzzy")(); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(RetrievalToolInputError);
   });
 });
 

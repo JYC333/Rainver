@@ -1,3 +1,4 @@
+import type { BriefingEgress } from "./execution.js";
 import { createHash } from "node:crypto";
 import type { Queryable } from "../../routeUtils/common.js";
 
@@ -123,7 +124,8 @@ export interface BriefingScopeAdapter {
    */
   signalState(db: Queryable, signals: BriefingSignalDep[]): Promise<Map<string, string>>;
   /** Of these context sources, those still shared with the audience; and those no longer current. */
-  contextState(db: Queryable, sources: BriefingContextEntry["source"][]): Promise<{ allowed: Set<string>; outdated: boolean }>;
+  /** With `egress`, a context source restating Source content must also still reach that model. */
+  contextState(db: Queryable, sources: BriefingContextEntry["source"][], options?: { egress?: BriefingEgress }): Promise<{ allowed: Set<string>; outdated: boolean }>;
 }
 
 /** Bounded inputs. Defaults are starting values to be tuned on a fixed corpus, not measured optima. */

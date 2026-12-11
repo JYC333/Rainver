@@ -125,13 +125,28 @@ describe("probing one copy on this host", () => {
     await writeFile(join(home, ".claude", ".credentials.json"), JSON.stringify(credentials));
   }
 
-  it("reports usage waiting for renewal when Claude's access token expired but the login can renew", async () => {
-    await installClaude({ claudeAiOauth: { accessToken: "expired", expiresAt: 1, refreshToken: "fixture" } });
-    const fetchMock = vi.fn();
+  it("holds a rejected expired token until an explicit check or native rotation", async () => {
+    const frame = { runtime_key: "claude_code", installation: "managed:1.0.0", login: null, timeout_seconds: 3 };
+    const save = (token: string) => installClaude({ claudeAiOauth: { accessToken: token, expiresAt: 1, refreshToken: "fixture" } });
+    await save("first");
+    const fetchMock = vi.fn(async () => new Response(null, { status: 401 }));
     vi.stubGlobal("fetch", fetchMock);
+    const waiting = { available: false, error: "Claude usage updates the next time Claude runs." };
+    await expect(probeUsage(frame)).resolves.toMatchObject(waiting);
+    await expect(probeUsage(frame)).resolves.toMatchObject(waiting);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await expect(probeUsage({ ...frame, force: true })).resolves.toMatchObject(waiting);
+    await save("second");
+    fetchMock.mockImplementationOnce(async () => Response.json({ error: { message: "Access revoked" } }, { status: 401 }));
+    await expect(probeUsage(frame)).resolves.toMatchObject({ error: expect.stringContaining("log in again") });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("distinguishes a temporarily unreadable Claude store from a missing login", async () => {
+    await installClaude({});
+    await writeFile(join(managedToolHome("claude_code"), ".claude", ".credentials.json"), "{private malformed data");
     await expect(probeUsage({ runtime_key: "claude_code", installation: "managed:1.0.0", login: null, timeout_seconds: 3 }))
-      .resolves.toMatchObject({ available: false, error: "Claude usage will be available after Claude Code renews this login on the host." });
-    expect(fetchMock).not.toHaveBeenCalled();
+      .resolves.toMatchObject({ available: false, error: "Claude credentials could not be read. Retry in a moment." });
   });
 
   describe.runIf(process.platform === "linux")("Cursor's selected Linux CLI login", () => {
@@ -356,16 +371,16 @@ describe("probing one copy on this host", () => {
     expect(result.error).toContain("login changed");
   });
 
-  it("says the login expired instead of spending a dead token", async () => {
+  it("requires sign-in when the provider rejects access and the login cannot renew", async () => {
     await installClaude({ claudeAiOauth: { accessToken: "stale", expiresAt: Date.now() - 1_000, scopes: [] } });
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 401 }));
     vi.stubGlobal("fetch", fetchMock);
 
     const quota = await probeUsage({ runtime_key: "claude_code", installation: "managed:1.0.0", login: null, timeout_seconds: 10 });
 
     expect(quota).toMatchObject({ available: false });
     expect(quota.error).toMatch(/expired/);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("refuses a copy this host does not have rather than falling back to the machine's own", async () => {

@@ -9,14 +9,19 @@ type EventChanges = Omit<OperationInput<'calendar.event.update'>, 'event_id'>
 
 export const calendarApi = {
   get: (spaceId: string, id: string, signal: AbortSignal) => get<CalendarEvent>(eventPath(id), { spaceId, signal }),
-  async list(spaceId: string, range: Omit<CalendarRange, 'limit' | 'offset'>, signal: AbortSignal): Promise<CalendarEvent[]> {
+  async list(spaceId: string, range: Omit<CalendarRange, 'limit' | 'offset' | 'cursor'>, signal: AbortSignal): Promise<CalendarEvent[]> {
     const items = new Map<string, CalendarEvent>()
-    let offset: number | null = 0
-    while (offset !== null) {
-      const params = new URLSearchParams({ ...range, limit: '200', offset: String(offset) })
+    const params = new URLSearchParams({ ...range, limit: '200', cursor: '' })
+    while (true) {
       const page: CalendarList = await get(`${collection}?${params}`, { spaceId, signal })
       for (const event of page.items) items.set(event.id, event)
-      offset = page.next_offset
+      if (page.next_cursor) {
+        params.set('cursor', page.next_cursor)
+      } else if (page.next_cursor === undefined && page.next_offset !== null) {
+        // Servers predating cursor support return only next_offset.
+        params.delete('cursor')
+        params.set('offset', String(page.next_offset))
+      } else break
     }
     return [...items.values()]
   },

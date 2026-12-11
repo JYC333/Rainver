@@ -3,6 +3,7 @@ import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
 import type { JobEnvelopeForHandler, JobHandlerRegistry } from "../../jobs/handlerRegistry.js";
 import type { JobHandlerResult } from "../../jobs/handlerRegistry.js";
+import { BoundSourceRuleChangedError } from "./commandErrors.js";
 import { SourcePostProcessingService, type SourceOneOffIntent } from "./service.js";
 import { ProjectResearchPipelineService } from "../../projectResearch/index.js";
 import {
@@ -53,7 +54,9 @@ async function handleSourcePostProcessingJob(
       if(job.payload.phase==='manual_decision'){
         const decision=stringValue(job.payload.decision_id),mode=job.payload.mode;
         if(!decision||(mode!=='rerun_item'&&mode!=='deep_analysis'))throw new Error('Invalid decision dispatch');
-        return service.executeDecisionDispatch(identity,decision,mode,String(job.payload.expected_config_sha256),job.job_id);
+        const executionFingerprint = stringValue(job.payload.expected_rule_fingerprint);
+        if (job.payload.expected_rule_fingerprint != null && !executionFingerprint) throw new Error("Invalid decision dispatch fingerprint");
+        return service.executeDecisionDispatch(identity,decision,mode,String(job.payload.expected_config_sha256),job.job_id,executionFingerprint ?? undefined);
       }
       const run=await service.runOneOff(identity,job.payload.request as SourceOneOffIntent);
       // Identity and status only: the run's summary stays behind the Source run reader.
@@ -63,20 +66,27 @@ async function handleSourcePostProcessingJob(
   const phase = stringValue(job.payload.phase);
   const triggerType = stringValue(job.payload.trigger_type) as SourcePostProcessingTriggerType | null;
   const ruleId = stringValue(job.payload.rule_id);
-  if (phase === "research_recovery" && ruleId) {
+  if (phase === "research_recovery") {
     const orchestrator = new ProjectResearchPipelineService(db, config);
     const operationId = stringValue(job.payload.recovery_for_operation_id);
+    const channelId = stringValue(job.payload.source_channel_id);
+    if (!operationId || !ruleId || !channelId) throw new Error("Incomplete research source recovery request");
+    // The original operation is the Project authority for both existing and new jobs.
+    const { rows: [operation] } = await db.query<{ project_id: string }>(
+      `SELECT project_id FROM project_operations WHERE space_id=$1 AND id=$2 AND kind='research'`,
+      [job.space_id, operationId],
+    );
+    if (!operation) return { status: "skipped", source_post_processing_run_id: null, rule_id: ruleId, phase };
     try {
-      if (operationId) {
-        await orchestrator.onPostProcessingRecoveryStarted({
-          spaceId: job.space_id,
-          operationId,
-        });
-      }
+      await orchestrator.onPostProcessingRecoveryStarted({ spaceId: job.space_id, operationId });
       const run = await service.runRuleForItems({
         spaceId: job.space_id,
         ruleId,
         itemIds: arrayValue(job.payload.source_item_ids),
+        recoveryScope: { projectId: operation.project_id, channelId },
+      }).catch(error => {
+        if (error instanceof BoundSourceRuleChangedError) return null;
+        throw error;
       });
       if (run?.status === "succeeded") {
         await orchestrator.onPostProcessingSucceeded({
@@ -94,7 +104,7 @@ async function handleSourcePostProcessingJob(
         throw new Error(
           `Transient source post-processing failure (${code}); retrying attempt ${job.attempts + 1} of ${job.max_attempts}`,
         );
-      } else if (operationId) {
+      } else {
         await orchestrator.onPostProcessingRecoveryFinished({
           spaceId: job.space_id,
           operationId,
@@ -107,7 +117,7 @@ async function handleSourcePostProcessingJob(
         phase,
       };
     } catch (error) {
-      if (operationId && job.attempts >= job.max_attempts) {
+      if (job.attempts >= job.max_attempts) {
         await orchestrator.onPostProcessingRecoveryFinished({
           spaceId: job.space_id,
           operationId,
@@ -116,15 +126,24 @@ async function handleSourcePostProcessingJob(
       throw error;
     }
   }
-  if (phase === "deep_analysis" && ruleId) {
+  if (phase === "deep_analysis") {
+    const sourceRunId = stringValue(job.payload.source_post_processing_run_id);
+    const channelId = stringValue(job.payload.source_channel_id);
+    const fingerprint = stringValue(job.payload.expected_rule_fingerprint);
+    if (!ruleId || !sourceRunId || !channelId || (job.payload.expected_rule_fingerprint != null && !fingerprint)) {
+      return { source_post_processing_run_id: null, status: "skipped", rule_id: ruleId, phase };
+    }
     const itemIds = arrayValue(job.payload.source_item_ids);
     const run = await service.runDeepAnalysisForItems({
       spaceId: job.space_id,
       ruleId,
       itemIds,
       actorUserId: job.user_id,
-      sourceRunId: stringValue(job.payload.source_post_processing_run_id),
-      triggerType: deepAnalysisTriggerType(job.payload.trigger_type),
+      sourceRunId,
+      followup: { channelId, fingerprint, queuedTrigger: job.payload.trigger_type },
+    }).catch(error => {
+      if (error instanceof BoundSourceRuleChangedError) return null;
+      throw error;
     });
     return {
       source_post_processing_run_id: run?.id ?? null,
@@ -138,7 +157,7 @@ async function handleSourcePostProcessingJob(
     const rule = await repo.getRule(job.space_id, ruleId);
     if (!rule) throw new Error("source_post_processing_event schedule payload references missing rule");
     const run = await service.fireScheduledRule(rule);
-    if (!run) return { source_post_processing_run_id: null, status: "skipped", rule_id: rule.id, reason: "run_in_flight" };
+    if (!run) return { source_post_processing_run_id: null, status: "skipped", rule_id: rule.id, reason: "schedule_not_runnable" };
     if (run.status === "succeeded") {
       await new ProjectResearchPipelineService(db, config).onPostProcessingSucceeded({
         spaceId: job.space_id,
@@ -185,14 +204,4 @@ function arrayValue(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     : [];
-}
-
-/**
- * The trigger of the run that queued a deep-analysis follow-up. Refused
- * rather than defaulted: guessing `manual` would let unattended work spend as
- * if a person had asked.
- */
-function deepAnalysisTriggerType(value: unknown): "items_materialized" | "schedule" | "manual" {
-  if (value === "items_materialized" || value === "schedule" || value === "manual") return value;
-  throw new Error("deep_analysis follow-up has no trigger_type from the run that queued it");
 }

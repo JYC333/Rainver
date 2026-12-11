@@ -21,6 +21,6 @@ describe('graph dependency boundary', () => {
       .map(([file]) => file.replace('../../../', ''))
       .sort()
 
-    expect(matches).toEqual(['../core/createGraphRenderer.ts'])
+    expect(matches).toEqual(['../core/createGraphRenderer.ts', '../core/graphEngine.ts'])
   })
 })

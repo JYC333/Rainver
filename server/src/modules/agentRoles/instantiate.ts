@@ -2,7 +2,7 @@ import type {ServerConfig} from '../../config.js';
 import {HttpError,optionalObject,optionalString,type Queryable} from '../routeUtils/common.js';
 import {PgAgentRepository} from '../agents/repository.js';
 import {parseExecutionConstraints,rejectRetiredAgentDeploymentFields,verbatimBodyText} from '../agents/agentRouteInputs.js';
-import {findSpec,roleVersionToOut} from './routes.js';
+import {findSpec,roleVersionToOut} from './specs.js';
 import {AgentMutationError} from '../agents/agentMutationError.js';
 import {pluginOfAgentRole} from '../plugins/agentRoleAdmission.js';
 

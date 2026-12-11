@@ -100,6 +100,27 @@ async function insertHandlerVersion(
 }
 
 describe("PgCustomSourceHandlerRepository (real Postgres)", () => {
+  it("orders runs with the same creation time consistently across pages", async () => {
+    if (!db.available || !repo) return;
+    const connectionId = randomUUID();
+    const versionId = randomUUID();
+    await insertMembership(SPACE_A, "user-1", "owner");
+    await insertConnection(SPACE_A, connectionId);
+    await insertHandlerVersion(SPACE_A, connectionId, versionId, 1, "draft");
+    await db.pool.query(
+      `INSERT INTO source_handler_runs (id, space_id, source_connection_id, handler_version_id, status, created_at)
+       SELECT id, $1, $2, $3, 'succeeded', now() FROM unnest($4::varchar[]) AS runs(id)`,
+      [SPACE_A, connectionId, versionId, ["run-1", "run-2", "run-3"]],
+    );
+
+    const identity = { spaceId: SPACE_A, userId: "user-1" };
+    const first = await repo.listHandlerRuns(identity, connectionId, { limit: 2, offset: 0 });
+    const second = await repo.listHandlerRuns(identity, connectionId, { limit: 2, offset: 2 });
+    expect(first.total).toBe(3);
+    expect(first.items.map(run => run.id)).toEqual(["run-3", "run-2"]);
+    expect(second.items.map(run => run.id)).toEqual(["run-1"]);
+  });
+
   it("requireConnection gates by space — a connection in space B is invisible to space A", async () => {
     if (!db.available || !repo) return;
     const connId = randomUUID();

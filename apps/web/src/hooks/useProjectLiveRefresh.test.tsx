@@ -63,3 +63,18 @@ it('aborts subscriptions on logout and cannot deliver an old session event',asyn
  await act(async()=>{clearSessionResidue();emit({type:'changed'});await vi.advanceTimersByTimeAsync(150)})
  expect(signal?.aborted).toBe(true);expect(read).not.toHaveBeenCalled()
 })
+
+it('uses the first ready frame for the initial snapshot and catches up after a delayed handshake', async () => {
+ const initial=vi.fn(),refresh=vi.fn()
+ function Initial(){useProjectLiveRefresh('p',refresh,true,initial);return null}
+ const view=render(<MemoryRouter><Initial/></MemoryRouter>)
+ expect(initial).not.toHaveBeenCalled()
+ await act(async()=>{emit({type:'ready'});await vi.advanceTimersByTimeAsync(500)})
+ expect(initial).toHaveBeenCalledTimes(1);expect(refresh).not.toHaveBeenCalled()
+ view.unmount()
+ render(<MemoryRouter><Initial/></MemoryRouter>)
+ await act(()=>vi.advanceTimersByTimeAsync(260))
+ expect(initial).toHaveBeenCalledTimes(2)
+ await act(async()=>{emit({type:'ready'});await vi.advanceTimersByTimeAsync(150)})
+ expect(refresh).toHaveBeenCalledTimes(1)
+})

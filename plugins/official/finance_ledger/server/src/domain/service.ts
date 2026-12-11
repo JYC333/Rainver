@@ -556,17 +556,10 @@ export class FinanceLedgerService {
     viewerUserId: string,
   ): Promise<ValidateBookResult> {
     const errors: FinanceValidationError[] = [];
-    const transactions = await this.repository.listTransactions(db, spaceId, bookId, viewerUserId);
-    for (const transaction of transactions) {
-      if (transaction.directive.status !== "posted") continue;
-      errors.push(
-        ...(await this.validateTransactionBalance(
-          db,
-          spaceId,
-          bookId,
-          transaction.directive_id,
-        )),
-      );
+    const posted = await this.repository.listTransactions(db, spaceId, bookId, viewerUserId, true);
+    const groups = await this.repository.postingsByTransaction(db, spaceId, bookId, posted.map(t => t.directive_id), viewerUserId);
+    for (const transaction of posted) {
+      errors.push(...this.balanceErrors(transaction.directive_id, groups.get(transaction.directive_id) ?? []));
     }
     return { errors };
   }
@@ -755,6 +748,10 @@ export class FinanceLedgerService {
     directiveId: string,
   ): Promise<FinanceValidationError[]> {
     const postings = await this.repository.getTransactionPostings(db, spaceId, bookId, directiveId);
+    return this.balanceErrors(directiveId, postings);
+  }
+
+  private balanceErrors(directiveId: string, postings: FinancePostingRow[]): FinanceValidationError[] {
     if (postings.length < 2) {
       return [
         {

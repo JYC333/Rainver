@@ -11,13 +11,13 @@ import {ArrowLeft,Settings2} from 'lucide-react'
 import {useCallback,useEffect,useRef,useState} from 'react'
 import {useSearchParams} from 'react-router-dom'
 import type {SourceGoalDetail} from '@rainver/protocol'
-import {sourceGoalsApi} from '../../../api/client'
+import {runsApi,sourceGoalsApi} from '../../../api/client'
 import {pollRead} from '../../../api/pollRead'
 import {Button} from '../../../components/ui/button'
 import {Card} from '../../../components/ui/card'
 import {SpaceLink,type useSpaceNavigate} from '../../../core/spaceNav'
 import {useAppTranslation} from '../../../i18n'
-import {sourceGoalErrorKind} from '../sourceGoalErrors'
+import {pendingDispatchState,refusalSuperseded,sourceGoalErrorKind} from '../sourceGoalErrors'
 import {readingGoalsPath} from '../sourceGoalNavigation'
 import {choiceFromBudget,followRequest,type FollowChoice} from './followOptions'
 import {TopicChanges} from './TopicChanges'
@@ -41,13 +41,17 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
  const [adjustOpen,setAdjustOpen]=useState(false)
  const adjustTrigger=useRef<HTMLButtonElement>(null)
  const [detail,setDetail]=useState<SourceGoalDetail|null>(null)
- const [error,setError]=useState<unknown>(null)
+ const [error,setErrorState]=useState<unknown>(null)
+ // The submitted message a returned refusal answered, so a fresh read of that message can supersede it.
+ const [refusedMessageKey,setRefusedMessageKey]=useState<string|null>(null)
+ const setError=useCallback((e:unknown)=>{setErrorState(e);setRefusedMessageKey(null)},[])
  const [busy,setBusy]=useState(false)
  const lock=useRef(false);const lifetime=useRef<AbortController|null>(null);const followKey=useRef(crypto.randomUUID())
  const [analysis,setAnalysis]=useState<ProjectThemeAnalysisSelection|undefined>()
  const [choice,setChoice]=useState<FollowChoice|null>(null)
  const currentRead=useRef<AbortController|null>(null)
  const automaticReadsBlocked=useRef(false)
+ const [collectionStop,setCollectionStop]=useState<{runId:string;state:'pending'|'confirmed'|'failed'}|null>(null)
  const [readFailure,setReadFailure]=useState<{error:unknown}|null>(null)
  const reload=useCallback(async()=>{
   const scope=lifetime.current
@@ -66,11 +70,13 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
    if(request.signal.aborted)return
    automaticReadsBlocked.current=false
    setDetail(next)
+   setCollectionStop(current => current && activeCollectionRun(next)?.id === current.runId ? current : null)
    setReadFailure(null)
   }catch(e){
    if(request.signal.aborted)return
    if(requiresFreshAuthority(e)){
     automaticReadsBlocked.current=true
+    setCollectionStop(null)
     setDetail(null)
    }
    setReadFailure({error:e})
@@ -102,13 +108,13 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
  },[working,reloadAutomatically])
  const goal=readFailure?undefined:detail?.goal
  const state=goal?.follow_state
- async function act(action?:()=>Promise<unknown>){
+ async function act(action?:()=>Promise<unknown>,about?:{messageKey:string}){
   if(lock.current)return;lock.current=true;setBusy(true);setError(null)
   try{await action?.();await reload().catch(()=>{})}catch(e){
    // A refused operation does not prove the readable goal was revoked. Hide
    // cached content while checking; only a fresh authorized read restores it.
    if(requiresFreshAuthority(e)){setDetail(null);try{await reload()}catch{/* reload owns read errors */}}
-   setError(e)
+   setErrorState(e);setRefusedMessageKey(about?.messageKey??null)
   }finally{lock.current=false;setBusy(false)}
  }
  const projectId=goal?.project_id??null
@@ -118,8 +124,24 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
  // Unfollowed topics and manual-save-only topics offer the one follow confirmation.
  const needsConfirm=!!goal&&canManage&&(state?.intent==='unconfirmed'||manual)
  const collection=detail&&canManage?activeCollectionRun(detail):undefined
+ async function stopCollection(runId:string){
+  if(collectionStop?.runId===runId&&collectionStop.state!=='failed')return
+  setCollectionStop({runId,state:'pending'})
+  try{
+   await runsApi.requestStop(runId,{spaceId})
+  }catch{
+   setCollectionStop(current=>current?.runId===runId?{runId,state:'failed'}:current)
+   return
+  }
+  setCollectionStop(current=>current?.runId===runId?{runId,state:'confirmed'}:current)
+  void reloadAutomatically().catch(()=>{})
+ }
+ // A lasting dispatch refusal comes from each fresh read, so it shows after a refresh without opening the dialog. A
+ // read that shows the refused message bound to a Run, or the pending message without the refusal, supersedes it.
+ const dispatch=detail&&!readFailure?pendingDispatchState(detail.messages):{pending:false,refusal:null}
+ const staleRefusal=!!detail&&!readFailure&&refusalSuperseded(error,detail.messages,refusedMessageKey)
  const title=goal?topicTitle(goal,t('topics.untitled')):''
- const visibleError=readFailure?.error??error
+ const visibleError=readFailure?.error??(staleRefusal?null:error)??(dispatch.refusal?{code:dispatch.refusal}:null)
  const kind=visibleError==null?null:sourceGoalErrorKind(visibleError)
  const confirmation=goal&&detail&&<>
      {canManage&&projectId&&userId&&goal.current_version_id&&(needsConfirm||!!state?.pending_adjustment)&&<ThemeConsentFields key={goal.current_version_id} space={spaceId} user={userId} value={analysis} onChange={setAnalysis} disabled={busy}/>}
@@ -132,10 +154,13 @@ export function TopicDetail({spaceId,userId,id,navigate}:{spaceId:string;userId:
    {goal?<div className="flex flex-wrap items-center justify-between gap-3"><h1 title={title} className="min-w-0 line-clamp-2 break-words text-xl font-semibold tracking-tight">{title}</h1>{canManage&&<Button ref={adjustTrigger} size="sm" onClick={()=>setAdjustOpen(true)}>{t('topics.adjust')}</Button>}</div>:!error&&!readFailure&&<p role="status">{t('sourceGoals.loading')}</p>}
   </header>
   {kind&&!['apiDecision','apiPathDecision'].includes(kind)&&<Card role="alert" className="space-y-2 p-4"><p>{t(`sourceGoals.${kind}`)}</p><div className="flex flex-wrap gap-2">{['errorHint','errorConflict','errorAccess','errorSetup'].includes(kind)&&<Button variant="outline" size="sm" onClick={()=>void act()}>{t('sourceGoals.retry')}</Button>}{['errorCredentials','errorSetup'].includes(kind)&&<Button variant="outline" size="sm" asChild><SpaceLink to="/sources/access"><Settings2 className="size-4"/>{t('sourceGoals.credentials')}</SpaceLink></Button>}</div></Card>}
+  {readFailure&&detail&&collectionStop&&(collectionStop.state==='failed'
+   ?<p role="alert" className="text-destructive">{t('topics.collectionProgress.stopError')}</p>
+   :<p role="status">{t('topics.collectionProgress.stopping')}</p>)}
   {goal&&detail&&<>
    <Card className="mb-0 min-w-0 space-y-4 p-4">
     {state?<TopicStatus state={state} refreshing={busy} onRefresh={()=>void act()} actions={canManage&&<TopicCheckButton compact key={`${spaceId}:${goal.id}:${goal.active_version_id}`} goal={goal} spaceId={spaceId} busy={busy} act={act}/>}/>:canManage&&<TopicCheckButton goal={goal} spaceId={spaceId} busy={busy} act={act}/>}
-    {collection&&<TopicCollectionProgress key={`${spaceId}:${collection.id}`} run={collection} spaceId={spaceId} onReload={reloadAutomatically}/>}
+    {collection&&<TopicCollectionProgress key={`${spaceId}:${collection.id}`} run={collection} spaceId={spaceId} onReload={reloadAutomatically} stopState={collectionStop?.runId===collection.id?collectionStop.state:undefined} onStop={()=>void stopCollection(collection.id)}/>}
    </Card>
    {!adjustOpen&&confirmation}
    <Card className="mb-0 min-w-0 p-4"><TopicDirection detail={detail}/></Card>

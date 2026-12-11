@@ -17,7 +17,7 @@ function conversationDraft(search: string) {
   }
 }
 
-export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch, 'criteria' | 'scope_kind'>}) {
+export function SearchSchedule({ctx, batch, compact = false}: {ctx: Ctx; compact?: boolean; batch?: Pick<SearchBatch, 'criteria' | 'scope_kind'>}) {
   const {Button, Card, CardTitle, CardContent, EntryLink, Input, Select, Textarea, t, formatInstant, navigateEntry} = ctx.ui;
   const {command, query, reason} = useOperations(ctx);
   const draft = conversationDraft(ctx.ui.entrySearch);
@@ -30,6 +30,7 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
   const [editing, setEditing] = useState<'current' | 'history' | 'conversation' | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [readFailed, setReadFailed] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [expectedRevision, setExpectedRevision] = useState<string | null>(null);
 
@@ -47,13 +48,16 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
   useEffect(() => {
     let mounted = true;
     void query<Schedule | null>('opportunity_schedule.get', {}).then(value => {
-      if (mounted) setSchedule(value);
-    }).catch(() => { if (mounted) setError(t(k('overview_load_failed'))); });
-    void query<PhdSearchReadiness>('opportunity_schedule.readiness', {}).then(value => {
+      if (mounted) {
+        setSchedule(value);
+        setReadFailed(false);
+      }
+    }).catch(() => { if (mounted) setReadFailed(true); });
+    if (!compact) void query<PhdSearchReadiness>('opportunity_schedule.readiness', {}).then(value => {
       if (mounted) setReadiness(value);
     }).catch(() => { if (mounted) setReadiness(undefined); });
     return () => { mounted = false; };
-  }, [ctx.projectRevision, entrySearch, query, refresh, t]);
+  }, [compact, ctx.projectRevision, query, refresh]);
   const [openedDraft, setOpenedDraft] = useState('');
   useEffect(() => {
     const direction = conversationDraft(entrySearch);
@@ -83,7 +87,7 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
       if ('status' in result && result.status === 'succeeded') {
         setSchedule(result.data);
         setEditing(null);
-        if (draft) navigateEntry('opportunities', '');
+        if (draft) navigateEntry('opportunities', '?view=search');
       } else setError(t(k('errors.generic')));
     } catch (err) {
       setError(reason(err));
@@ -107,11 +111,19 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
   const criteriaChanged = direction.success && JSON.stringify(direction.data.criteria) !== JSON.stringify(schedule?.criteria);
   const instant = (value: string) => <time dateTime={value}>{formatInstant(value, {timeZone: schedule?.timezone})}</time>;
 
+  if (compact) return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground" aria-live="polite">
+    {schedule ? <span>
+      {t(k('search_schedule_' + schedule.status))} · {t(k('search_schedule_' + schedule.frequency))}
+      {pending && <> · {t(k('search_schedule_queued'))}</>}
+    </span> : schedule === null && <span>{t(k('search_not_scheduled'))}</span>}
+    {(schedule?.failure_reason || readFailed) && <EntryLink entry="opportunities" search="?view=search">{t(k('search_attention'))}</EntryLink>}
+  </div>;
+
   return <Card><CardContent className="space-y-3">
     <CardTitle>{t(k('search_schedule'))}</CardTitle>
     <div className="space-y-2">
       <Notice text={t(k(readiness ? 'search_readiness_' + readiness : 'search_readiness_unknown'))} />
-      {readiness !== 'ready' && <Button size="sm" className={touch} variant="outline" disabled={busy} onClick={() => {
+      {(readiness !== 'ready' || readFailed) && <Button size="sm" className={touch} variant="outline" disabled={busy} onClick={() => {
         setError('');
         setRefresh(value => value + 1);
       }}>{t(k('search_refresh_readiness'))}</Button>}
@@ -182,7 +194,7 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
         <Button size="sm" className={touch} variant="outline" type="button" disabled={busy} onClick={() => {
           setEditing(null);
           setError('');
-          if (draft) navigateEntry('opportunities', '');
+          if (draft) navigateEntry('opportunities', '?view=search');
         }}>{t(k('cancel'))}</Button>
       </div>
     </form> : <div className="flex flex-wrap gap-2">
@@ -196,6 +208,7 @@ export function SearchSchedule({ctx, batch}: {ctx: Ctx; batch?: Pick<SearchBatch
       </>}
       {schedule?.status === 'paused' && <Button size="sm" className={touch} variant="outline" disabled={busy || readiness !== 'ready'} onClick={() => control('resume')}>{t(k('search_resume'))}</Button>}
     </div>}
+    {readFailed && <Notice tone="alert" text={t(k('overview_load_failed'))} />}
     <Notice tone="alert" text={error} />
   </CardContent></Card>;
 }

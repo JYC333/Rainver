@@ -16,36 +16,57 @@
  * idle, so no enqueue continuation can run in between.
  */
 
-type Waiter = (outcome: JobWakeOutcome) => void;
-
 type JobWakeOutcome = "signalled" | "timeout";
-
+interface Waiter {
+  accepts(type: string): boolean;
+  finish(outcome: JobWakeOutcome): void;
+  group?: string | symbol;
+  pool?: symbol;
+  timeoutMs: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
 const waiters = new Set<Waiter>();
+const probes = new Map<string | symbol, Waiter>();
 
-/** Wake every waiting worker loop in this process. Cheap when none is waiting. */
-export function wakeJobWorkers(): void {
-  if (waiters.size === 0) return;
-  for (const waiter of [...waiters]) waiter("signalled");
+function arm(waiter: Waiter) {
+  if (waiter.group !== undefined) probes.set(waiter.group, waiter);
+  waiter.timer = setTimeout(() => waiter.finish("timeout"), waiter.timeoutMs);
+  waiter.timer.unref?.();
 }
 
-/**
- * Resolve as soon as `wakeJobWorkers` is called, or after `timeoutMs` — which
- * of the two is the return value, so a caller can tell a real wake from an
- * ordinary poll tick.
- */
-export function waitForJobWake(timeoutMs: number): Promise<JobWakeOutcome> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (outcome: JobWakeOutcome): void => {
-      if (settled) return;
-      settled = true;
-      waiters.delete(waiter);
-      clearTimeout(timer);
-      resolve(outcome);
+/** One matching idle lane per pool and enqueue. Wakes without a type also cover recovery and shutdown. */
+export function wakeJobWorkers(jobType?: string, pool?: symbol): void {
+  const notified = new Set<symbol | undefined>();
+  for (const waiter of [...waiters]) {
+    if (pool !== undefined && waiter.pool !== pool) continue;
+    if (jobType !== undefined && (notified.has(waiter.pool) || !waiter.accepts(jobType))) continue;
+    waiter.finish("signalled");
+    if (jobType !== undefined) notified.add(waiter.pool);
+  }
+}
+
+/** Each pool of interchangeable idle lanes has one fallback probe, even when its previous probe starts long work. */
+export function waitForJobWake(timeoutMs: number, group?: string | symbol, accepts: (type: string) => boolean = () => true, pool?: symbol): Promise<JobWakeOutcome> {
+  return new Promise(resolve => {
+    const waiter: Waiter = {
+      group, pool, accepts, timeoutMs,
+      finish(outcome) {
+        if (!waiters.delete(waiter)) return;
+        clearTimeout(waiter.timer);
+        if (group !== undefined && probes.get(group) === waiter) {
+          probes.delete(group);
+          const next = [...waiters].find(candidate => candidate.group === group);
+          if (next) arm(next);
+        }
+        resolve(outcome);
+      },
     };
-    const waiter: Waiter = finish;
-    const timer = setTimeout(() => finish("timeout"), timeoutMs);
-    timer.unref?.();
     waiters.add(waiter);
+    if (group === undefined || !probes.has(group)) arm(waiter);
+    else if (timeoutMs < probes.get(group)!.timeoutMs) {
+      // An enqueue may have preceded its transaction commit. Preserve the short retry.
+      clearTimeout(probes.get(group)!.timer);
+      arm(waiter);
+    }
   });
 }

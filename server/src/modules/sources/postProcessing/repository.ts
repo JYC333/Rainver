@@ -1,7 +1,7 @@
 import { ORDINARY_EXTRACTION_JOB_SQL } from "../extractionJobScope.js";
 import { parseStructuredReaderContent } from "../contentParsing.js";
 import { excerptHead } from "../../../text.js";
-import {SourceProcessingInputError} from './commandErrors.js';
+import {BoundSourceRuleChangedError, ScheduledSourceRuleChangedError, SourceProcessingInputError} from './commandErrors.js';
 import { randomUUID, createHash } from "node:crypto";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { HttpError, bestEffortStep, page, countFromRow, type Queryable, withQueryableTransaction } from "../../routeUtils/common.js";
@@ -11,7 +11,8 @@ import { computeNextRunAt, InvalidScheduleError } from "../../automations/schedu
 import type { SourceConnectionRow, SourceItemRow, EvidenceRow } from "../sourceRepositoryRows.js";
 import { ITEM_COLUMNS, evidenceColumnsForAlias } from "../sourceRepositoryRows.js";
 import { inheritContentAccessGrants } from "../../access/contentAccessInheritance.js";
-import { artifactReadSql, contentAccessLevelSql, contentReadSql } from "../../access/contentAccessSql.js";
+import { artifactReadSql, contentAccessLevelSql, contentReadSql, projectReadAccessSql } from "../../access/contentAccessSql.js";
+import { artifactBodyReleased } from "../../artifacts/repository.js";
 import { contentResourceDefinition } from "../../access/contentAccessRegistry.js";
 import { bodyWithheld, type WithAccessLevel } from "../../access/contentAccessTypes.js";
 import {
@@ -24,7 +25,8 @@ import {
 import { SOURCE_POST_PROCESSING_LIMITS } from "./config.js";
 import { upsertCanonicalEvidence } from "../evidenceIdentity.js";
 import { lockActiveProjectForMutation } from "../../projects/access.js";
-import { evidenceProvenanceReadableClause, sourceConnectionLiveSubscriberClause, sourceItemFullContentReadClause, sourceItemReadableClause } from "../sourceItemAccess.js";
+import { connectionAdmitsReaderClause, evidenceProvenanceReadableClause, sourceConnectionLiveSubscriberClause, sourceItemFullContentReadClause, sourceItemReadableClause } from "../sourceItemAccess.js";
+import { dailyBriefingAggregateKey } from "./briefingOrigins.js";
 
 const POST_PROCESSING_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 const POST_PROCESSING_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
@@ -382,6 +384,16 @@ const RUN_COLUMNS = `
   retrieval_context_json, item_decisions_json, started_at, completed_at, created_at
 `;
 
+const RUN_STATUS_COLUMNS = `
+  id, space_id, rule_id, source_channel_id, agent_id, project_id,
+  triggered_by_user_id, trigger_type, status, started_at, completed_at, created_at
+`;
+
+type RunStatusRow = Pick<SourcePostProcessingRunRow,
+  "id" | "space_id" | "rule_id" | "source_channel_id" | "agent_id" | "project_id"
+  | "triggered_by_user_id" | "trigger_type" | "status" | "started_at" | "completed_at" | "created_at"
+>;
+
 const DECISION_COLUMNS = `
   d.id, d.space_id, d.source_channel_id, d.rule_id, d.run_id, d.project_id,
   d.source_item_id, d.research_question_version, d.relevance, d.confidence, d.reason,
@@ -415,6 +427,26 @@ const DECISION_COLUMNS_WITH_USER_STATE = `
 /** Bounded recency window for the briefing list's in-app grouping — see
  *  listBriefings' doc comment for why this isn't an exact SQL GROUP BY. */
 const BRIEFING_LIST_WINDOW_RUNS = 500;
+const BRIEFING_LOCAL_DAY = "(pr.created_at AT TIME ZONE COALESCE(r.input_config_json->>'timezone', 'UTC'))::date::text";
+
+function briefingSourceReadable(user: '$2' | '$4'): string {
+  return `sch.status <> 'archived' AND ${connectionAdmitsReaderClause("sc", user)}
+    AND (pr.project_id IS NULL OR ${projectReadAccessSql("pr.space_id", "pr.project_id", user)})`;
+}
+
+function channelAdmitsReader(row: string, user: string): string {
+  return `EXISTS (
+    SELECT 1 FROM source_channels channel
+    JOIN source_connections connection
+      ON connection.space_id = channel.space_id AND connection.id = channel.source_connection_id
+    WHERE channel.space_id = ${row}.space_id AND channel.id = ${row}.source_channel_id
+      AND channel.status <> 'archived' AND ${connectionAdmitsReaderClause("connection", user)}
+  )`;
+}
+
+function processingProjectReadable(row: string, user: string): string {
+  return `(${row}.project_id IS NULL OR ${projectReadAccessSql(`${row}.space_id`, `${row}.project_id`, user)})`;
+}
 
 interface BriefingRunRow {
   run_id: string;
@@ -431,7 +463,6 @@ interface BriefingRunDetailRow {
   connection_name: string;
   project_id: string | null;
   status: SourcePostProcessingRunStatus;
-  summary: string | null;
   output_artifact_ids_json: unknown;
   created_at: unknown;
 }
@@ -531,10 +562,6 @@ function digestPreviewFromMarkdown(markdown: string, maxLen = 220): string {
   return stripped.length > maxLen ? `${stripped.slice(0, maxLen).trimEnd()}…` : stripped;
 }
 
-function dailyBriefingAggregateKey(sourceChannelId: string, date: string): string {
-  return `source:briefing:${sourceChannelId}:${date}`;
-}
-
 function truncateText(value: string, maxLen: number): string {
   return value.length > maxLen ? `${value.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...` : value;
 }
@@ -595,13 +622,15 @@ export class PgSourcePostProcessingRepository {
     return result.rows[0] ? this.withSchedule(result.rows[0]) : null;
   }
 
-  async listRules(spaceId: string, connectionId: string): Promise<SourcePostProcessingRuleOut[]> {
+  async listRules(spaceId: string, connectionId: string, userId: string): Promise<SourcePostProcessingRuleOut[]> {
     const result = await this.db.query<SourcePostProcessingRuleRow>(
       `SELECT ${RULE_COLUMNS}
          FROM source_post_processing_rules
         WHERE space_id = $1 AND source_channel_id = $2
+          AND ${channelAdmitsReader("source_post_processing_rules", "$3")}
+          AND ${processingProjectReadable("source_post_processing_rules", "$3")}
         ORDER BY created_at DESC, id DESC`,
-      [spaceId, connectionId],
+      [spaceId, connectionId, userId],
     );
     const tasks = await this.scheduler.getByKeys(SOURCE_POST_PROCESSING_TASK_TYPE, result.rows.map(row => row.id));
     return result.rows.map(row => ruleOut({ ...row, next_run_at: tasks.get(row.id)?.next_run_at ?? null }));
@@ -628,42 +657,43 @@ export class PgSourcePostProcessingRepository {
   async listRuns(
     spaceId: string,
     connectionId: string,
+    userId: string,
     limit: number,
     offset: number,
   ): Promise<{ items: SourcePostProcessingRunOut[]; total: number; limit: number; offset: number }> {
+    const where = `space_id = $1 AND source_channel_id = $2
+      AND ${channelAdmitsReader("source_post_processing_runs", "$3")}
+      AND ${processingProjectReadable("source_post_processing_runs", "$3")}`;
     const total = await this.db.query<{ total: string }>(
-      `SELECT count(*)::text AS total
-         FROM source_post_processing_runs
-        WHERE space_id = $1 AND source_channel_id = $2`,
-      [spaceId, connectionId],
+      `SELECT count(*)::text AS total FROM source_post_processing_runs WHERE ${where}`,
+      [spaceId, connectionId, userId],
     );
-    const result = await this.db.query<SourcePostProcessingRunRow>(
-      `SELECT ${RUN_COLUMNS}
-         FROM source_post_processing_runs
-        WHERE space_id = $1 AND source_channel_id = $2
-        ORDER BY created_at DESC, id DESC
-        LIMIT $3 OFFSET $4`,
-      [spaceId, connectionId, limit, offset],
+    const result = await this.db.query<RunStatusRow>(
+      `SELECT ${RUN_STATUS_COLUMNS} FROM source_post_processing_runs WHERE ${where}
+        ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5`,
+      [spaceId, connectionId, userId, limit, offset],
     );
-    return page(result.rows.map(runOut), countFromRow(total.rows[0]), limit, offset);
+    return page(result.rows.map(runStatusOut), countFromRow(total.rows[0]), limit, offset);
   }
 
-  async backlog(spaceId: string, connectionId: string): Promise<SourcePostProcessingBacklogOut> {
+  async backlog(spaceId: string, connectionId: string, userId: string): Promise<SourcePostProcessingBacklogOut> {
     const rulesResult = await this.db.query<SourcePostProcessingRuleRow>(
       `SELECT ${RULE_COLUMNS}
          FROM source_post_processing_rules
         WHERE space_id = $1
           AND source_channel_id = $2
           AND status <> 'archived'
+          AND ${channelAdmitsReader("source_post_processing_rules", "$3")}
+          AND ${processingProjectReadable("source_post_processing_rules", "$3")}
         ORDER BY created_at ASC, id ASC`,
-      [spaceId, connectionId],
+      [spaceId, connectionId, userId],
     );
     const rules: SourcePostProcessingBacklogRuleOut[] = [];
     for (const rule of rulesResult.rows) {
       const inputConfig = normalizeInputConfig(rule.input_config_json);
       const [pendingItemCount, recentRuns] = await Promise.all([
-        this.countPendingItemsForRule(rule),
-        this.recentRunsForRule(spaceId, rule.id),
+        this.countPendingItemsForRule(rule, userId),
+        this.recentRunsForRule(spaceId, rule.id, userId),
       ]);
       rules.push({
         rule_id: rule.id,
@@ -673,7 +703,7 @@ export class PgSourcePostProcessingRepository {
         pending_item_count: pendingItemCount,
         batch_size: inputConfig.item_limit,
         max_batches_per_event: inputConfig.max_batches_per_event,
-        cursor_json: recordValue(rule.cursor_json),
+        cursor_json: null,
         last_fired_at: timestampString(rule.last_fired_at),
         last_run: recentRuns[0] ?? null,
         last_success_run: recentRuns.find((run) => run.status === "succeeded") ?? null,
@@ -690,6 +720,7 @@ export class PgSourcePostProcessingRepository {
     projectId?: string | null;
     ruleId?: string | null;
     relevance?: SourcePostProcessingItemRelevance | null;
+    excludeNotRelevant?: boolean;
     reviewStatus?: SourcePostProcessingDecisionReviewStatus | null;
     limit: number;
     offset: number;
@@ -721,7 +752,8 @@ export class PgSourcePostProcessingRepository {
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, input.limit, input.offset],
     );
-    return page(result.rows.map(decisionOut), countFromRow(total.rows[0]), input.limit, input.offset);
+    const items = await this.readDecisionContext(input.spaceId, input.userId, result.rows);
+    return page(items, countFromRow(total.rows[0]), input.limit, input.offset);
   }
 
   async getDecision(spaceId: string, userId: string, decisionId: string): Promise<SourcePostProcessingItemDecisionOut | null> {
@@ -739,10 +771,12 @@ export class PgSourcePostProcessingRepository {
           AND pr.id = d.run_id
         WHERE d.space_id = $1 AND d.id = $3
           AND ${sourceItemReadableClause("ii", "$2", false)}
+          AND ${processingProjectReadable("d", "$2")}
+          AND ${channelAdmitsReader("d", "$2")}
         LIMIT 1`,
       [spaceId, userId, decisionId],
     );
-    return result.rows[0] ? decisionOut(result.rows[0]) : null;
+    return (await this.readDecisionContext(spaceId, userId, result.rows))[0] ?? null;
   }
 
   /**
@@ -763,11 +797,12 @@ export class PgSourcePostProcessingRepository {
     userId: string;
     connectionId?: string | null;
     projectId?: string | null;
+    date?: string | null;
     limit: number;
     offset: number;
   }): Promise<{ items: SourcePostProcessingBriefingDaySummaryOut[]; total: number; limit: number; offset: number }> {
     const params: unknown[] = [input.spaceId, input.userId];
-    const clauses = ["pr.space_id = $1", "pr.status = 'succeeded'", "scus.status = 'subscribed'", "scus.digest_enabled = true"];
+    const clauses = ["pr.space_id = $1", "pr.status = 'succeeded'", "scus.status = 'subscribed'", "scus.digest_enabled = true", briefingSourceReadable("$2")];
     if (input.connectionId) {
       params.push(input.connectionId);
       clauses.push(`pr.source_channel_id = $${params.length}`);
@@ -776,11 +811,15 @@ export class PgSourcePostProcessingRepository {
       params.push(input.projectId);
       clauses.push(`pr.project_id = $${params.length}`);
     }
+    if (input.date) {
+      params.push(input.date);
+      clauses.push(`${BRIEFING_LOCAL_DAY} = $${params.length}`);
+    }
     params.push(BRIEFING_LIST_WINDOW_RUNS);
     const result = await this.db.query<BriefingRunRow>(
       `SELECT pr.id AS run_id, pr.source_channel_id, sc.name AS connection_name,
               pr.project_id, pr.output_artifact_ids_json, pr.created_at,
-              (pr.created_at AT TIME ZONE COALESCE(r.input_config_json->>'timezone', 'UTC'))::date::text AS local_date
+              ${BRIEFING_LOCAL_DAY} AS local_date
          FROM source_post_processing_runs pr
          JOIN source_channels sch
            ON sch.space_id = pr.space_id AND sch.id = pr.source_channel_id
@@ -814,7 +853,7 @@ export class PgSourcePostProcessingRepository {
   }): Promise<SourcePostProcessingBriefingDetailOut | null> {
     const runsResult = await this.db.query<BriefingRunDetailRow>(
       `SELECT pr.id AS run_id, sc.name AS connection_name, pr.project_id,
-              pr.status, pr.summary, pr.output_artifact_ids_json, pr.created_at
+              pr.status, pr.output_artifact_ids_json, pr.created_at
          FROM source_post_processing_runs pr
          JOIN source_channels sch
            ON sch.space_id = pr.space_id AND sch.id = pr.source_channel_id
@@ -831,28 +870,16 @@ export class PgSourcePostProcessingRepository {
           AND pr.status = 'succeeded'
           AND scus.status = 'subscribed'
           AND scus.digest_enabled = true
-          AND (pr.created_at AT TIME ZONE COALESCE(r.input_config_json->>'timezone', 'UTC'))::date::text = $3
+          AND ${briefingSourceReadable("$4")}
+          AND ${BRIEFING_LOCAL_DAY} = $3
         ORDER BY pr.created_at DESC`,
       [input.spaceId, input.connectionId, input.date, input.userId],
     );
     if (runsResult.rows.length === 0) return null;
 
     const artifactIds = uniqueStrings(runsResult.rows.flatMap((row) => stringArray(row.output_artifact_ids_json)));
-    const artifacts = artifactIds.length
-      ? await this.db.query<BriefingArtifactRow>(
-          // A briefing run is reached through the reader's own subscription,
-          // but its output artifacts are ordinary content: one may be private
-          // to whoever the run produced it for, and returning the body here
-          // would answer what `GET /artifacts/:id` refuses.
-          `SELECT a.id, a.title, a.content, a.metadata_json
-             FROM artifacts a
-            WHERE a.space_id = $1 AND a.id = ANY($2::text[])
-              AND ${artifactReadSql("$3")}`,
-          [input.spaceId, artifactIds, input.userId],
-        )
-      : { rows: [] };
-
-    const readableArtifactIds = new Set(artifacts.rows.map((row) => row.id));
+    const artifacts = await this.readBriefingArtifacts(input.spaceId, input.userId, artifactIds);
+    const digestsById = new Map(artifacts.filter(row => recordValue(row.metadata_json)?.action === "batch_digest").map(row => [row.id, row]));
 
     // artifacts.run_id is the underlying agent run id, not
     // source_post_processing_runs.id — map each artifact back to the
@@ -867,7 +894,7 @@ export class PgSourcePostProcessingRepository {
 
     const digests: SourcePostProcessingBriefingDetailOut["digests"] = [];
     const itemSummaries: SourcePostProcessingBriefingDetailOut["item_summaries"] = [];
-    for (const row of artifacts.rows) {
+    for (const row of artifacts) {
       const metadata = recordValue(row.metadata_json);
       const action = stringValue(metadata?.action);
       const runId = postProcessingRunIdByArtifact.get(row.id) ?? "";
@@ -909,21 +936,91 @@ export class PgSourcePostProcessingRepository {
       project_id: first.project_id,
       date: input.date,
       runs: runsResult.rows.map((row) => {
-        // A successful run's summary is the start of its digest, so it is
-        // shown only to a reader who can read one of the run's outputs.
-        const outputs = stringArray(row.output_artifact_ids_json);
-        const readable = outputs.some((id) => readableArtifactIds.has(id));
+        // Derive the read-side summary from a body this reader actually
+        // received. The stored Run summary can contain other outputs.
+        const digest = firstBriefingArtifact(stringArray(row.output_artifact_ids_json), digestsById);
         return {
           run_id: row.run_id,
           status: row.status,
           created_at: timestampString(row.created_at) ?? "",
-          summary: readable ? row.summary : null,
+          summary: digest?.content ? excerptHead(digest.content, 1000) : null,
         };
       }),
       digests,
       item_summaries: itemSummaries,
-      item_decisions: decisionsResult.rows.map(decisionOut),
+      item_decisions: await this.readDecisionContext(input.spaceId, input.userId, decisionsResult.rows, artifacts),
     };
+  }
+
+  private async readDecisionContext(
+    spaceId: string,
+    userId: string,
+    rows: WithAccessLevel<SourcePostProcessingItemDecisionRow>[],
+    releasedArtifacts?: BriefingArtifactRow[],
+  ): Promise<SourcePostProcessingItemDecisionOut[]> {
+    if (rows.length === 0) return [];
+    const runIds = uniqueStrings(rows.map(row => row.run_id));
+    const runs = await this.db.query<{ id: string; output_artifact_ids_json: unknown }>(
+      `SELECT pr.id, pr.output_artifact_ids_json
+         FROM source_post_processing_runs pr
+        WHERE pr.space_id = $1 AND pr.id = ANY($2::text[])
+          AND (pr.project_id IS NULL OR ${projectReadAccessSql("pr.space_id", "pr.project_id", "$3")})`,
+      [spaceId, runIds, userId],
+    );
+    const outputs = new Map(runs.rows.map(run => [run.id, new Set(stringArray(run.output_artifact_ids_json))]));
+    const artifacts = releasedArtifacts ?? await this.readBriefingArtifacts(spaceId, userId, uniqueStrings(runs.rows.flatMap(run => stringArray(run.output_artifact_ids_json))));
+    const verifiedContextByRun = new Map<string, Set<string>>();
+    for (const artifact of artifacts) {
+      const metadata = recordValue(artifact.metadata_json);
+      const runId = stringValue(metadata?.source_post_processing_run_id);
+      if (runId && outputs.get(runId)?.has(artifact.id)
+        && metadata?.generated_by === "source_post_processing"
+        && Array.isArray(metadata.input_item_ids) && Array.isArray(metadata.input_evidence_ids)
+        && Array.isArray(metadata.retrieval_context_refs)) {
+        verifiedContextByRun.set(runId, new Set(stringArray(metadata.retrieval_context_refs)));
+      }
+    }
+    return rows.map(row => {
+      const decision = decisionOut(row);
+      const verified = verifiedContextByRun.get(row.run_id);
+      const refs = decision.matched_context_refs.map(entry => ({ ...entry, ref: stringValue(entry.ref)?.trim() }));
+      const readable = verified && !bodyWithheld(row.effective_access_level)
+        && refs.every(entry => entry.ref && verified.has(entry.ref));
+      return readable ? { ...decision, matched_context_refs: refs } : { ...decision, reason: null, matched_context_refs: [] };
+    });
+  }
+
+  private async readBriefingArtifacts(spaceId: string, userId: string, ids: string[], previewGroups?: string[][]): Promise<BriefingArtifactRow[]> {
+    if (ids.length === 0) return [];
+    const candidates = await this.db.query<Omit<BriefingArtifactRow, "content">>(
+      `SELECT a.id, a.title, a.metadata_json
+         FROM artifacts a
+        WHERE a.space_id = $1 AND a.id = ANY($2::text[])
+          AND ${artifactReadSql("$3")}
+          AND (a.metadata_json->>'action' = 'batch_digest'
+            OR (NOT $4::boolean AND a.metadata_json->>'action' = 'per_item_summary'))`,
+      [spaceId, ids, userId, Boolean(previewGroups)],
+    );
+    const candidatesById = new Map(candidates.rows.map(row => [row.id, row]));
+    const checked = new Map<string, BriefingArtifactRow | null>();
+    const groups = previewGroups ?? [candidates.rows.map(row => row.id)];
+    for (const group of groups) {
+      for (const id of group) {
+        const candidate = candidatesById.get(id);
+        if (!candidate) continue;
+        if (!checked.has(id)) {
+          try {
+            const body = await artifactBodyReleased(this.db, { spaceId, userId }, id);
+            checked.set(id, body === null ? null : { ...candidate, content: body });
+          } catch (error) {
+            if (!(error instanceof HttpError && [404, 409].includes(error.statusCode))) throw error;
+            checked.set(id, null);
+          }
+        }
+        if (previewGroups && checked.get(id)) break;
+      }
+    }
+    return [...checked.values()].filter((row): row is BriefingArtifactRow => row !== null);
   }
 
   private async hydrateBriefingSummaries(
@@ -937,23 +1034,15 @@ export class PgSourcePostProcessingRepository {
 
     const [decisionCounts, digestArtifacts] = await Promise.all([
       this.db.query<{ run_id: string; relevance: SourcePostProcessingItemRelevance; count: string }>(
-        `SELECT run_id, relevance, count(*)::text AS count
-           FROM source_post_processing_item_decisions
-          WHERE space_id = $1 AND run_id = ANY($2::text[])
-          GROUP BY run_id, relevance`,
-        [spaceId, runIds],
+        `SELECT d.run_id, d.relevance, count(*)::text AS count
+           FROM source_post_processing_item_decisions d
+           JOIN source_items ii ON ii.space_id = d.space_id AND ii.id = d.source_item_id
+          WHERE d.space_id = $1 AND d.run_id = ANY($2::text[])
+            AND ${sourceItemReadableClause("ii", "$3", false)}
+          GROUP BY d.run_id, d.relevance`,
+        [spaceId, runIds, userId],
       ),
-      artifactIds.length
-        ? this.db.query<BriefingArtifactRow>(
-            // The preview is the digest's body: the same read gate as getBriefing.
-            `SELECT a.id, a.title, a.content, a.metadata_json
-               FROM artifacts a
-              WHERE a.space_id = $1 AND a.id = ANY($2::text[])
-                AND a.metadata_json->>'action' = 'batch_digest'
-                AND ${artifactReadSql("$3")}`,
-            [spaceId, artifactIds, userId],
-          )
-        : Promise.resolve({ rows: [] as BriefingArtifactRow[] }),
+      this.readBriefingArtifacts(spaceId, userId, artifactIds, buckets.map(bucket => bucket.artifact_ids)),
     ]);
 
     const countsByRun = new Map<string, { relevant: number; maybe: number; not_relevant: number }>();
@@ -967,7 +1056,7 @@ export class PgSourcePostProcessingRepository {
     // against bucket.run_ids directly. Membership in the bucket's own collected
     // output_artifact_ids_json is the correct (and only) link back to a bucket.
     const digestById = new Map<string, BriefingArtifactRow>();
-    for (const row of digestArtifacts.rows) {
+    for (const row of digestArtifacts) {
       digestById.set(row.id, row);
     }
 
@@ -1118,6 +1207,14 @@ export class PgSourcePostProcessingRepository {
     return ruleOut({ ...row, next_run_at: task?.next_run_at ?? null });
   }
 
+  async getDeepAnalysisParent(spaceId: string, runId: string): Promise<Pick<SourcePostProcessingRunRow, "rule_id" | "source_channel_id" | "project_id" | "trigger_type" | "triggered_by_user_id"> | null> {
+    const { rows } = await this.db.query<Pick<SourcePostProcessingRunRow, "rule_id" | "source_channel_id" | "project_id" | "trigger_type" | "triggered_by_user_id">>(
+      `SELECT rule_id, source_channel_id, project_id, trigger_type, triggered_by_user_id FROM source_post_processing_runs WHERE space_id=$1 AND id=$2`,
+      [spaceId, runId],
+    );
+    return rows[0] ?? null;
+  }
+
   async createRun(input: {
     spaceId: string;
     ruleId: string | null;
@@ -1130,11 +1227,53 @@ export class PgSourcePostProcessingRepository {
     inputEvidenceIds: string[];
     cursorBefore: SourceWatermark | null;
     cursorAfter: SourceWatermark | null;
+    expectedRuleFingerprint?: string;
+    expectedBoundProjectId?: string | null;
   }): Promise<SourcePostProcessingRunRow> {
     return withQueryableTransaction(this.db, async (db) => {
-      if (input.projectId) await lockActiveProjectForMutation(db, input.spaceId, input.projectId);
-      return new PgSourcePostProcessingRepository(db).createRunLocked(input);
+      const repo = new PgSourcePostProcessingRepository(db);
+      if (input.expectedBoundProjectId !== undefined) {
+        if (!input.ruleId || input.projectId !== input.expectedBoundProjectId) throw new BoundSourceRuleChangedError();
+        await repo.lockActiveBoundRule(input.spaceId, input.expectedBoundProjectId, input.ruleId, input.sourceChannelId, input.expectedRuleFingerprint);
+      } else if (input.projectId) {
+        await lockActiveProjectForMutation(db, input.spaceId, input.projectId);
+      }
+      if (input.expectedRuleFingerprint && input.expectedBoundProjectId === undefined) {
+        const result = await db.query<SourcePostProcessingRuleRow>(
+          `SELECT ${RULE_COLUMNS} FROM source_post_processing_rules
+            WHERE space_id = $1 AND id = $2 AND source_channel_id = $3
+            FOR SHARE`,
+          [input.spaceId, input.ruleId, input.sourceChannelId],
+        );
+        const rule = result.rows[0];
+        if (!rule || sourceRuleExecutionFingerprint(rule) !== input.expectedRuleFingerprint) {
+          throw new ScheduledSourceRuleChangedError();
+        }
+      }
+      return repo.createRunLocked(input);
     });
+  }
+
+  /** Called in the Run creation or output transaction, before any rule-dependent write. */
+  async lockActiveBoundRule(spaceId: string, projectId: string | null, ruleId: string, channelId: string, expectedFingerprint?: string, lock: "SHARE" | "NO KEY UPDATE" = "SHARE"): Promise<void> {
+    if (projectId) await lockActiveProjectForMutation(this.db, spaceId, projectId, { allowForeignKeyChecks: true });
+    const result = await this.db.query<SourcePostProcessingRuleRow>(
+      `SELECT ${RULE_COLUMNS} FROM source_post_processing_rules
+        WHERE space_id = $1 AND project_id IS NOT DISTINCT FROM $2 AND id = $3 AND source_channel_id = $4 AND status = 'active'
+        FOR ${lock}`,
+      [spaceId, projectId, ruleId, channelId],
+    );
+    const rule = result.rows[0];
+    if (!rule || (expectedFingerprint && sourceRuleExecutionFingerprint(rule) !== expectedFingerprint)) {
+      throw new BoundSourceRuleChangedError();
+    }
+  }
+
+  async lockProcessingRuleForCursor(spaceId: string, ruleId: string): Promise<void> {
+    await this.db.query(
+      `SELECT id FROM source_post_processing_rules WHERE space_id=$1 AND id=$2 FOR NO KEY UPDATE`,
+      [spaceId, ruleId],
+    );
   }
 
   private async createRunLocked(input: {
@@ -1470,12 +1609,19 @@ export class PgSourcePostProcessingRepository {
     return result.rows[0]!.id;
   }
 
-  async updateRunAgentRunId(spaceId: string, postProcessingRunId: string, agentRunId: string): Promise<void> {
+  /**
+   * Links the Agent Run, recording with it the retrieval context its
+   * instruction was rendered from: Delivery rechecks the Project summary
+   * versions that context bound before the instruction is sent.
+   */
+  async updateRunAgentRunId(
+    spaceId: string, postProcessingRunId: string, agentRunId: string, retrievalContext: Record<string, unknown> | null = null,
+  ): Promise<void> {
     await this.db.query(
       `UPDATE source_post_processing_runs
-          SET agent_run_id = $3
+          SET agent_run_id = $3, retrieval_context_json = COALESCE($4::jsonb, retrieval_context_json)
         WHERE space_id = $1 AND id = $2`,
-      [spaceId, postProcessingRunId, agentRunId],
+      [spaceId, postProcessingRunId, agentRunId, retrievalContext ? JSON.stringify(retrievalContext) : null],
     );
   }
 
@@ -1577,7 +1723,7 @@ export class PgSourcePostProcessingRepository {
     );
     const row = result.rows[0];
     if (!row) throw new HttpError(404, "Post-processing decision not found");
-    return decisionOut(row);
+    return (await this.readDecisionContext(input.spaceId, input.userId, [row]))[0]!;
   }
 
   async advanceRuleCursor(input: {
@@ -1845,9 +1991,21 @@ export class PgSourcePostProcessingRepository {
   }
 
   async loadExtractedTextSnippets(spaceId: string, itemIds: string[], maxChars: number): Promise<Map<string, string>> {
-    if (!itemIds.length) return new Map();
-    const result = await this.db.query<{ id: string; content: string; canonical_format: string | null }>(
-      `SELECT ii.id, a.content, a.canonical_format
+    return (await this.loadExtractedTextInputs(spaceId, itemIds, maxChars)).snippets;
+  }
+
+  /**
+   * The extracted text of each item, with the Artifact it was read from and that content's digest (`sha256` of its
+   * UTF-8 text) read in the same statement: what a post-processing Run is given, as its contract freezes it.
+   */
+  async loadExtractedTextInputs(spaceId: string, itemIds: string[], maxChars: number): Promise<{
+    snippets: Map<string, string>;
+    sources: Array<{ item: string; artifact: string; sha256: string }>;
+  }> {
+    if (!itemIds.length) return { snippets: new Map(), sources: [] };
+    const result = await this.db.query<{ id: string; artifact_id: string; sha256: string; content: string; canonical_format: string | null }>(
+      `SELECT ii.id, a.id AS artifact_id, encode(sha256(convert_to(a.content, 'UTF8')), 'hex') AS sha256,
+              a.content, a.canonical_format
          FROM source_items ii
          JOIN artifacts a
            ON a.space_id = ii.space_id
@@ -1860,14 +2018,18 @@ export class PgSourcePostProcessingRepository {
       [spaceId, itemIds],
     );
     const snippets = new Map<string, string>();
+    const sources: Array<{ item: string; artifact: string; sha256: string }> = [];
     for (const row of result.rows) {
       const content = row.canonical_format === "reader_document_json"
         ? parseStructuredReaderContent(row.content)?.plain_text
         : row.content;
       const text = content?.trim();
-      if (text) snippets.set(row.id, excerptHead(text, maxChars));
+      if (text) {
+        snippets.set(row.id, excerptHead(text, maxChars));
+        sources.push({ item: row.id, artifact: row.artifact_id, sha256: row.sha256 });
+      }
     }
-    return snippets;
+    return { snippets, sources };
   }
 
   async queueFullTextExtractionForItems(
@@ -2102,19 +2264,21 @@ export class PgSourcePostProcessingRepository {
     return { ...row, next_run_at: task?.next_run_at ?? null };
   }
 
-  private async recentRunsForRule(spaceId: string, ruleId: string): Promise<SourcePostProcessingRunOut[]> {
-    const result = await this.db.query<SourcePostProcessingRunRow>(
-      `SELECT ${RUN_COLUMNS}
+  private async recentRunsForRule(spaceId: string, ruleId: string, userId: string): Promise<SourcePostProcessingRunOut[]> {
+    const result = await this.db.query<RunStatusRow>(
+      `SELECT ${RUN_STATUS_COLUMNS}
          FROM source_post_processing_runs
         WHERE space_id = $1 AND rule_id = $2
+          AND ${channelAdmitsReader("source_post_processing_runs", "$3")}
+          AND ${processingProjectReadable("source_post_processing_runs", "$3")}
         ORDER BY created_at DESC, id DESC
         LIMIT 20`,
-      [spaceId, ruleId],
+      [spaceId, ruleId, userId],
     );
-    return result.rows.map(runOut);
+    return result.rows.map(runStatusOut);
   }
 
-  private async countPendingItemsForRule(rule: SourcePostProcessingRuleRow): Promise<number> {
+  private async countPendingItemsForRule(rule: SourcePostProcessingRuleRow, userId: string): Promise<number> {
     const inputConfig = normalizeInputConfig(rule.input_config_json);
     if (inputConfig.window === "explicit") return 0;
     const { clauses, params } = itemWindowWhere({
@@ -2123,6 +2287,8 @@ export class PgSourcePostProcessingRepository {
       inputConfig,
       cursor: cursorWatermark(rule.cursor_json),
     });
+    params.push(userId);
+    clauses.push(sourceItemFullContentReadClause("source_items", `$${params.length}`));
     const result = await this.db.query<{ total: string }>(
       `SELECT count(*)::text AS total
          FROM source_items
@@ -2303,6 +2469,28 @@ export function runOut(row: SourcePostProcessingRunRow): SourcePostProcessingRun
     started_at: timestampString(row.started_at),
     completed_at: timestampString(row.completed_at),
     created_at: timestampString(row.created_at) ?? "",
+  };
+}
+
+/** Reader-facing operational status. Derived content is served by the owning reader. */
+function runStatusOut(row: RunStatusRow): SourcePostProcessingRunOut {
+  return {
+    ...row,
+    started_at: timestampString(row.started_at),
+    completed_at: timestampString(row.completed_at),
+    created_at: timestampString(row.created_at) ?? "",
+    agent_run_id: null,
+    input_item_ids: [],
+    input_evidence_ids: [],
+    output_artifact_ids: [],
+    output_proposal_ids: [],
+    output_job_ids: [],
+    cursor_before_json: null,
+    cursor_after_json: null,
+    retrieval_context_json: {},
+    item_decisions_json: [],
+    summary: null,
+    error_json: null,
   };
 }
 
@@ -2834,10 +3022,12 @@ function decisionListWhere(input: {
   projectId?: string | null;
   ruleId?: string | null;
   relevance?: SourcePostProcessingItemRelevance | null;
+  excludeNotRelevant?: boolean;
   reviewStatus?: SourcePostProcessingDecisionReviewStatus | null;
 }): { where: string; params: unknown[] } {
   const params: unknown[] = [input.spaceId, input.userId];
-  const clauses = ["d.space_id = $1", sourceItemReadableClause("ii", "$2", false)];
+  const clauses = ["d.space_id = $1", sourceItemReadableClause("ii", "$2", false),
+    processingProjectReadable("d", "$2"), channelAdmitsReader("d", "$2")];
   if (input.connectionId) {
     params.push(input.connectionId);
     clauses.push(`d.source_channel_id = $${params.length}`);
@@ -2850,6 +3040,7 @@ function decisionListWhere(input: {
     params.push(input.ruleId);
     clauses.push(`d.rule_id = $${params.length}`);
   }
+  if (input.excludeNotRelevant) clauses.push("d.relevance <> 'not_relevant'");
   if (input.relevance) {
     params.push(input.relevance);
     clauses.push(`d.relevance = $${params.length}`);
@@ -2877,4 +3068,12 @@ export function localDayRange(timezone: string, now = new Date()): { start: stri
 /** Configuration admission excludes mutable cursor/fire progress. */
 export function sourceProcessingRuleFingerprint(rule:SourcePostProcessingRuleRow):string{
  return createHash('sha256').update(JSON.stringify([rule.agent_id,rule.project_id,rule.status,rule.trigger_type,rule.trigger_config_json,rule.input_config_json,rule.actions_json])).digest('hex');
+}
+
+export function sourceRuleExecutionFingerprint(rule: SourcePostProcessingRuleRow): string {
+  return JSON.stringify([sourceProcessingRuleFingerprint(rule), rule.project_id !== null && isAutoResearchRuleName(rule.name)]);
+}
+
+export function isAutoResearchRuleName(name: string): boolean {
+  return name.startsWith("Auto Research:");
 }

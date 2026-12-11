@@ -92,7 +92,10 @@ export default function KnowledgeSectionHeader({
   const Icon = def.icon
 
   return (
-    <div className="flex items-start gap-4 pb-4 border-b border-border">
+    <div className={cn(
+      'flex items-start gap-4 border-b border-border pb-4',
+      section === 'notes' && 'flex-wrap sm:flex-nowrap',
+    )}>
       <div
         className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0"
         style={{
@@ -145,7 +148,7 @@ export default function KnowledgeSectionHeader({
           Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}
         </p>
       </div>
-      {actions && <div className="shrink-0">{actions}</div>}
+      {actions && <div className={cn('shrink-0', section === 'notes' && 'basis-full sm:basis-auto')}>{actions}</div>}
     </div>
   )
 }

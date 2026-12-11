@@ -156,6 +156,8 @@ export interface CanonicalObject {
   text: string;
   /** Source connection ids resolved by the domain adapter at projection time. */
   sourceConnectionIds: string[];
+  /** Publication version read alongside this canonical Project summary. */
+  summaryPublication?: RevalidatedObject["summaryPublication"];
   /**
    * The CANONICAL object's last-update time (ISO), projected into
    * `retrieval_objects.source_updated_at`. This is real content freshness — used
@@ -174,4 +176,16 @@ export interface CanonicalObject {
 export interface RevalidatedObject {
   title: string;
   text: string | null;
+  /** Version read with the text of a Project public summary. */
+  summaryPublication?: Required<Pick<RetrievalSearchResult, "publication_id" | "source_draft_version">>;
+  /** Live aliases when a domain validates exact-match evidence against its current fields. */
+  exactAliases?: readonly string[];
+  /**
+   * The object's Source connections resolved live at revalidation (its
+   * lineage now), when the adapter resolves them. Every later gate — the
+   * Source read policy, the reranker's egress and the delivered result —
+   * uses these over the candidate's projected connections, so a projection
+   * written before the lineage changed never decides a release.
+   */
+  sourceConnectionIds?: string[];
 }

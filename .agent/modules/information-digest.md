@@ -388,7 +388,16 @@ evidence map and the limits of real-model, remote-Host and cost verification.
     egress authority uses). The live runtime Profile no longer counts: a
     canonical edit may have changed it since. Only before binding is the
     candidate Profile checked;
-  - unchanged revisions and context (`briefing_inputs_changed`).
+  - unchanged revisions and context (`briefing_inputs_changed`). A Project
+    Brief version counts as context only when the whole audience may read it
+    (`briefReadableByAll`) and, once the egress is known, its Source lineage
+    is released to each audience member for the briefing's Agent and that
+    destination (`briefReachesExecution`, `lineageRelease`); the version
+    manifest keeps a Brief entry only when every lineage connection passes the
+    same egress check. Project research question refinement drops the Brief
+    goal unless it reaches the refinement's model provider, and a Reading run
+    with a Project refuses 403 when the active Brief's lineage does not reach
+    the run's destination for every audience member.
 
   The last check is the Delivery of the Run's request. The Invocation gateway
   locks the version's whole closure, the same closure as a briefing
@@ -748,7 +757,10 @@ Counts are computed only after current authorization and grouping.
 `{show_in_my_reading:boolean}`. The typed `reading.projects` ScopedSettingsStore
 descriptor uses `space_user`, defaults off, and serializes concurrent edits with
 a transaction lock. A Project viewer can change only their own preference; it
-never mutates shared monitoring configuration, subscriptions or schedules.
+never mutates shared monitoring configuration, subscriptions or schedules. The
+`GET` is shared with the personal Assistant as `reading.preference`
+(`informationDigest/personReads.ts`): the same body and refusals, attributed to
+the Project its path names.
 
 `PATCH .../reading/items/:itemId/state` accepts `read_status` and/or `dismissed`
 and returns `{updated}`. Sources resolves the current authorized equivalent

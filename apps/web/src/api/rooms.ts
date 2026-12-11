@@ -19,7 +19,6 @@ import type {
   RoomConversation,
   RoomConversationQuota,
   RoomDetail,
-  RoomDiscussion,
   RoomDiscussionDetail,
   RoomDiscussionListResponse,
   RoomInvitation,
@@ -36,6 +35,16 @@ import { commandReceipt, operationAt, queryOperation } from './operations'
 import type { RequestOptions } from './transport'
 import { ApiRequestError, get, pageQuery } from './transport'
 import { ROOM_LIVE_INPUT_CHOICE_REQUIRED, ROOM_LIVE_INPUT_TARGET_UNAVAILABLE, type ConversationInputPart, type OperationOutput, type RunLiveInputResult } from '@rainver/protocol'
+
+export function roomSendWasRefused(error: unknown): boolean {
+  if (!(error instanceof ApiRequestError)) return false
+  // Only refusals that establish the command wrote nothing let the next attempt start fresh.
+  return error.status === 422 && error.code === 'operation_invalid_input'
+    || error.status === 429 && error.code === 'operation_limit_exceeded'
+    || error.status === 409 && (error.code === 'operation_conflict'
+      || error.code === ROOM_LIVE_INPUT_CHOICE_REQUIRED || error.code === ROOM_LIVE_INPUT_TARGET_UNAVAILABLE
+      || error.code === 'reference_disclosure_confirmation_required')
+}
 
 /** A live input's recorded outcome is read back briefly; past that it is reported as still pending. */
 async function roomDetailAfter(receipt:{room_id:string;space_id:string},options:RequestOptions={}):Promise<RoomDetail>{
@@ -64,6 +73,22 @@ function turnFrom(page:{items:RoomMessage[];conversation?:RoomConversation},mess
   const message=page.items.find(item=>item.id===messageId)
   if(!message||!page.conversation)throw new Error('Room message no longer available')
   return {message,conversation:page.conversation}
+}
+
+/** What `room.conversation.create` answered: the conversation it created (or already had for that key). */
+export interface CreatedConversationReceipt { space_id: string; room_id: string; session_id: string }
+
+/**
+ * The create command succeeded, but the person's read of the conversation it
+ * made failed — refused, missing or failing for the moment. The conversation
+ * exists; asking again reads this receipt rather than creating another, and
+ * nothing of it is shown until a read authorizes it.
+ */
+export class CreatedConversationReadError extends Error {
+  constructor(readonly receipt: CreatedConversationReceipt, readonly readFailure: unknown) {
+    super(readFailure instanceof Error ? readFailure.message : String(readFailure))
+    this.name = 'CreatedConversationReadError'
+  }
 }
 
 /** An ordinary send that went into an active Run through its live input. */
@@ -96,7 +121,6 @@ export const roomsApi = {
     sessionId: string,
     body: { references: ThreadReferencePick[]; confirm_disclosure?: boolean | string[] }, options: RequestOptions = {},
   ) => {
-    // The retained URL, not the generic entry: it prepares owner-funded imported-session summaries before the command.
     const receipt = await operationAt<OperationOutput<'room.conversation.attach_references'>>('POST', `/rooms/${encodeURIComponent(roomId)}/conversations/${encodeURIComponent(sessionId)}/references`, body, options.idempotencyKey ?? crypto.randomUUID(), options)
     const page = await roomsApi.messages(receipt.room_id, receipt.session_id, { limit: 50 }, { ...options, spaceId: receipt.space_id })
     return { items: page.items, task_group_ids: page.task_group_ids, conversation: page.conversation ?? null, limit: page.limit, offset: page.offset }
@@ -141,12 +165,13 @@ export const roomsApi = {
     roomMutationAfter(await commandReceipt('room.agent.summarize_context', { room_id: roomId, agent_id: agentId }, key)),
   restartFromSummary: async (roomId: string, agentId: string, key: string = crypto.randomUUID()): Promise<RoomAgentMutationResponse> =>
     roomMutationAfter(await commandReceipt('room.agent.restart_from_summary', { room_id: roomId, agent_id: agentId }, key)),
-  conversations: (roomId: string, params: { limit?: number; offset?: number; status?: 'archived' | 'deleted' } = {}, options: RequestOptions = {}) => {
+  conversations: (roomId: string, params: { limit?: number; offset?: number; status?: 'archived' | 'deleted'; knownRevision?: string } = {}, options: RequestOptions = {}) => {
     const q = new URLSearchParams()
     if (params.limit !== undefined) q.set('limit', String(params.limit))
     if (params.offset !== undefined) q.set('offset', String(params.offset))
     if (params.status) q.set('status', params.status)
-    return get<Page<RoomConversation>>(`/rooms/${roomId}/conversations?${q}`, options)
+    if (params.knownRevision !== undefined) q.set('known_revision', params.knownRevision)
+    return get<Page<RoomConversation> & { revision?: string; unchanged?: boolean }>(`/rooms/${roomId}/conversations?${q}`, options)
   },
   conversationDefaults: async (roomId: string, options: RequestOptions = {}) => {
     const result = await queryOperation('room.settings.read', {room_id:roomId}, options)
@@ -168,20 +193,53 @@ export const roomsApi = {
     await commandReceipt('room.conversation.delete', { room_id: roomId, session_id: sessionId }, options.idempotencyKey ?? crypto.randomUUID(), options)
     invalidateConversationPages({ roomId, conversationId: sessionId })
   },
-  createConversation: async (roomId: string, options: RequestOptions = {}): Promise<RoomConversation> => {
-    const receipt = await commandReceipt('room.conversation.create', { room_id: roomId }, options.idempotencyKey ?? crypto.randomUUID(), options)
-    const page = await roomsApi.messages(receipt.room_id, receipt.session_id, { limit: 1 }, { ...options, spaceId: receipt.space_id })
-    if (!page.conversation) throw new Error('Room conversation no longer available')
-    return page.conversation
+  /**
+   * Opens a Room conversation for execution setup. `reuseOpenDraft: false` is
+   * the person explicitly starting a new conversation: the server always
+   * creates one rather than returning an older unused draft of the Room.
+   * A caller asking again for the same draft passes the same
+   * `idempotencyKey`: the server then answers with the conversation it
+   * already made, and only the read below runs again.
+   *
+   * Two steps: the command that creates it, then the person's read of what it
+   * created. Once the command has answered, a failed read (refused, 404, a
+   * 5xx, a lost connection) throws `CreatedConversationReadError` with that
+   * receipt; a caller passing it back as `created` only reads that
+   * conversation again and never asks to create one. `onReceipt` hears the
+   * command's answer as soon as it arrives, before the read, so a caller can
+   * keep it whatever the read, or the caller's own later steps, then do.
+   */
+  createConversation: async (roomId: string, options: RequestOptions = {}, { reuseOpenDraft, created, onReceipt }: {
+    reuseOpenDraft?: boolean
+    created?: CreatedConversationReceipt
+    onReceipt?: (receipt: CreatedConversationReceipt) => void
+  } = {}): Promise<RoomConversation> => {
+    let receipt: CreatedConversationReceipt
+    if (created) receipt = created
+    else {
+      const answer = await commandReceipt('room.conversation.create', { room_id: roomId, ...(reuseOpenDraft === false ? { reuse_open_draft: false } : {}) },
+        options.idempotencyKey ?? crypto.randomUUID(), options)
+      receipt = { space_id: answer.space_id, room_id: answer.room_id, session_id: answer.session_id }
+      onReceipt?.(receipt)
+    }
+    try {
+      // A read, not part of the command: it carries no idempotency key.
+      const page = await roomsApi.messages(receipt.room_id, receipt.session_id, { limit: 1 }, { ...options, idempotencyKey: undefined, spaceId: receipt.space_id })
+      if (!page.conversation) throw new Error('Room conversation no longer available')
+      return page.conversation
+    } catch (cause) {
+      throw new CreatedConversationReadError({ space_id: receipt.space_id, room_id: receipt.room_id, session_id: receipt.session_id }, cause)
+    }
   },
   messages: (
     roomId: string,
     sessionId: string,
-    params: { limit?: number; offset?: number } = {}, options: RequestOptions = {},
+    params: { limit?: number; offset?: number; messageId?: string } = {}, options: RequestOptions = {},
   ) => {
     const q = new URLSearchParams()
     if (params.limit !== undefined) q.set('limit', String(params.limit))
     if (params.offset !== undefined) q.set('offset', String(params.offset))
+    if (params.messageId !== undefined) q.set('message_id', params.messageId)
     return (
     get<{
       items: RoomMessage[]
@@ -199,7 +257,13 @@ export const roomsApi = {
   sendMessage: async (
     roomId: string,
     sessionId: string,
-    body: Omit<SendRoomMessageRequest, 'input_parts' | 'queue'> & { input_parts?: ConversationInputPart[]; queue?: boolean }, options: RequestOptions & { onAccepted?: () => void } = {},
+    body: Omit<SendRoomMessageRequest, 'input_parts' | 'queue'> & { input_parts?: ConversationInputPart[]; queue?: boolean },
+    /**
+     * `onAccepted` is called as soon as the server records the message, with the
+     * Runs its receipt names, before the message is read back: a failed reread
+     * cannot hide that it was sent or what it started.
+     */
+    options: RequestOptions & { onAccepted?: (accepted: { runIds: string[] }) => void } = {},
   ): Promise<{ message: RoomMessage; conversation: RoomConversation; task_group_ids: string[]; run_ids: string[] } | QueuedRoomMessageResponse | { queued: null } | RoomLiveInputSent> => {
     if (options.signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
     const epoch = sessionEpoch()
@@ -215,7 +279,7 @@ export const roomsApi = {
         throw error
       })
     if (sessionEpoch() !== epoch) throw new DOMException('Account changed', 'AbortError')
-    onAccepted?.()
+    onAccepted?.({ runIds: receipt.status === 'live_input' ? [receipt.run_id] : receipt.status === 'queued' ? [] : receipt.run_ids })
     if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
     try {
       if (receipt.status === 'live_input') {
@@ -262,15 +326,11 @@ export const roomsApi = {
   discussion: (roomId: string, sessionId: string, discussionId: string, options: RequestOptions = {}) =>
     get<RoomDiscussionDetail>(`/rooms/${roomId}/conversations/${sessionId}/discussions/${discussionId}`, options),
   /** No further waves; the Manager then writes the conclusion. */
-  stopDiscussion: async (roomId: string, sessionId: string, discussionId: string, options: RequestOptions = {}): Promise<RoomDiscussion> => {
-    const receipt = await commandReceipt('room.discussion.stop', { room_id: roomId, session_id: sessionId, discussion_id: discussionId }, options.idempotencyKey ?? crypto.randomUUID(), options)
-    return (await roomsApi.discussion(receipt.room_id, receipt.session_id, receipt.discussion_id, { ...options, spaceId: receipt.space_id })).discussion
-  },
+  stopDiscussion: (roomId: string, sessionId: string, discussionId: string, options: RequestOptions = {}) =>
+    commandReceipt('room.discussion.stop', { room_id: roomId, session_id: sessionId, discussion_id: discussionId }, options.idempotencyKey ?? crypto.randomUUID(), options),
   /** Adds rounds; on an emergent discussion held at its cap this also opens it. */
-  extendDiscussion: async (roomId: string, sessionId: string, discussionId: string, body: ExtendRoomDiscussionRequest, options: RequestOptions = {}): Promise<RoomDiscussion> => {
-    const receipt = await commandReceipt('room.discussion.extend', { ...body, room_id: roomId, session_id: sessionId, discussion_id: discussionId }, options.idempotencyKey ?? crypto.randomUUID(), options)
-    return (await roomsApi.discussion(receipt.room_id, receipt.session_id, receipt.discussion_id, { ...options, spaceId: receipt.space_id })).discussion
-  },
+  extendDiscussion: (roomId: string, sessionId: string, discussionId: string, body: ExtendRoomDiscussionRequest, options: RequestOptions = {}) =>
+    commandReceipt('room.discussion.extend', { ...body, room_id: roomId, session_id: sessionId, discussion_id: discussionId }, options.idempotencyKey ?? crypto.randomUUID(), options),
   /** The Space's quota lines, the windows of the logins this conversation's Agents use, and what is held. */
   conversationQuota: (roomId: string, sessionId: string, options: RequestOptions = {}) =>
     get<RoomConversationQuota>(`/rooms/${roomId}/conversations/${sessionId}/quota`, options),

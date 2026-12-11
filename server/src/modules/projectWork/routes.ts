@@ -1,16 +1,17 @@
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { projectWorkPersonReads } from "./personReads.js";
 import {registerProjectManagementOperationRoutes} from '../projects/managementOperationRoutes.js';
 import { introspectIdentity } from '../auth/identity.js';
 import {resolveRequestId} from '../../gateway/requestContext.js';
 import {sessionActor} from '../systemActions/operations/actor.js';
 import {operationRuntime} from '../systemActions/operations/runtime.js';
 import {OperationError} from '../systemActions/operations/errors.js';
-import { readTaskHistory } from "./taskHistory.js";
+import { taskPersonReads } from "../tasks/personReads.js";
 import type { FastifyInstance } from "fastify";
 import type { ServerConfig } from "../../config.js";
 import {
-  dbPool, jsonBody, params, query, optionalString, requiredString, resolveIdentity, sendRouteError,
+  dbPool, jsonBody, params, query, requiredString, resolveIdentity, sendRouteError,
 } from "../routeUtils/common.js";
-import { getProjectBoard, getTaskWorkView } from "./boardReadModel.js";
 import { getProjectUpdates } from "./updatesReadModel.js";
 
 /**
@@ -24,16 +25,7 @@ export function registerRoutes(app: FastifyInstance, context: { config: ServerCo
   registerProjectManagementOperationRoutes(app,context,'projectWork');
   const pool = () => dbPool(context.config);
 
-  app.get("/api/v1/projects/:projectId/board", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await getProjectBoard(pool(), identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectWorkPersonReads.board, (request, reply) => resolveIdentity(context.config, request, reply), pool);
 
   for(const [method,url,id] of [
     ['PUT','/api/v1/projects/:projectId/board/columns','board.configure'],
@@ -50,20 +42,8 @@ export function registerRoutes(app: FastifyInstance, context: { config: ServerCo
     return reply.code(result.http_status).send(result.body);
   }});
 
-  app.get("/api/v1/tasks/:taskId/work-history",async(request,reply)=>{
-    const identity=await resolveIdentity(context.config,request,reply);if(!identity)return reply;
-    try{return reply.send(await readTaskHistory(pool(),identity,requiredString(params(request).taskId,"task_id"),optionalString(query(request).before_seq)??undefined));}catch(error){return sendRouteError(reply,error);}
-  });
-  app.get("/api/v1/tasks/:taskId/work", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const taskId = requiredString(params(request).taskId, "task_id");
-      return reply.send(await getTaskWorkView(pool(), identity, taskId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, taskPersonReads.workHistory, (request, reply) => resolveIdentity(context.config, request, reply), pool);
+  registerPersonReadRoute(app, taskPersonReads.work, (request, reply) => resolveIdentity(context.config, request, reply), pool);
 
   app.get("/api/v1/projects/:projectId/updates", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -78,6 +58,7 @@ export function registerRoutes(app: FastifyInstance, context: { config: ServerCo
         projectId,
         typeof cursor === "string" && cursor ? cursor : null,
         Number.isFinite(limit) && limit > 0 ? limit : undefined,
+        context.config,
       ));
     } catch (error) {
       return sendRouteError(reply, error);

@@ -1,15 +1,16 @@
 import {goalPresentation} from './presentation.js';
 import {goalTransaction,lockGoal} from './transaction.js';
-import {goalCollectionReadableSql,goalItemReadableSql} from './itemVisibility.js';
+import {goalCollectionReadableSql,goalItemReadableSql,goalVisibleSql} from './itemVisibility.js';
 import {activateGoalVersion,markSupersededCollectionsIn,stopCancellingGoalRuns} from './activation.js';
 import {goalFollowState} from './followState.js';
+import {goalFollowFacts} from './followFacts.js';
 import {ownerExclusion} from './topicJudgment.js';
 import {bindNativeSource,NativeSearchPending} from './nativeSearch.js';
 import {reconcileNativeSearch} from './nativeSearchResults.js';
 import {preflightGoalSource} from './preflight.js';
 import {actionPreviewsForViewer,loadProjectChatActionPreviews} from '../../agents/projectChatActionPreviews.js';
 import {goalExecutionProgress,goalWithProgress} from './progress.js';
-import {canWriteProject} from '../../projects/access.js';
+import {canWriteProject,writableProjectIds} from '../../projects/access.js';
 import {sourceGoalError} from './dispatchError.js';
 import {assertSafeGoalMessage} from './messageSafety.js';
 import {setLegacyGoalPaused,legacyGoalView} from './compatibility.js';
@@ -19,11 +20,11 @@ import {publicGoalContribution,publicGoalValidation,publicGoalRunResult} from '.
 import {randomUUID} from 'node:crypto';
 import {SourceGoalFeedbackRequestSchema,SourceGoalBindingSpecSchema,SourceGoalBudgetSchema,SourceGoalCreateSchema,SourceGoalFollowRequestSchema,SourceGoalVersionWriteSchema,SourceGoalPlanSchema,SourceGoalSaveSampleSchema,type SourceGoalBindingSpec,type SourceGoalFollow} from '@rainver/protocol';
 import type {ServerConfig} from '../../../config.js';
-import {HttpError,type Pool,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
+import {HttpError,withQueryableTransaction,type Pool,type Queryable,type SpaceUserIdentity} from '../../routeUtils/common.js';
 import {PgRunRepository} from '../../runs/repository.js';
 import {resolveContentCreationContext} from '../../access/creationContext.js';
 import {PgSchedulerTaskStore} from '../../scheduler/taskStore.js';
-import {activeGoalIntent,requireGoal,requireLegacyGoalSource,requireGoalSource,requireAuthorRun,goalSourceFingerprint,type GoalRow} from './access.js';
+import {activeGoalIntent,readableGoalSources,requireGoal,requireLegacyGoalSource,requireGoalSource,requireAuthorRun,goalSourceFingerprint,type GoalSourceRow,type GoalRow} from './access.js';
 import {validateGoalSample} from './validation.js';
 export interface GoalExecutionResult {/** Already-persisted SourceItems in this bounded result (membership only, never rewritten). */memberItemIds?:string[];/** Collecting Agent's per-material topic signals (judgment, change evidence). */topicSignals?:import('./topicJudgment.js').TopicSignals|null;selection?:{observed_count:number;filtered_count:number;selected_count:number;remaining_count:number};output:unknown;fixture:unknown;source_kind:string;cursor:Record<string,unknown>;cleanup:()=>Promise<void>;filesRoot:string;envelope:unknown;}
 export interface GoalExecutionPort {execute(identity:SpaceUserIdentity,g:GoalRow,spec:SourceGoalBindingSpec,cursor:Record<string,unknown>,signal:AbortSignal,fixture?:unknown,inspectOnly?:boolean):Promise<GoalExecutionResult>;}
@@ -36,16 +37,66 @@ export class SourceGoalService {
   if(!profile.rows[0])throw new HttpError(403,'Owned enabled Agent/Profile required');
   const r=await this.db.query(`INSERT INTO source_goals(id,space_id,owner_user_id,project_id,agent_id,runtime_profile_id,intent_json,budget_json,creation_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(space_id,owner_user_id,creation_key) DO NOTHING RETURNING *`,[randomUUID(),scope.spaceId,identity.userId,scope.projectId,input.agent_id,input.runtime_profile_id,{intent:input.intent,includes:input.includes,excludes:input.excludes},input.budget,input.creation_key??null]);if(r.rows[0])return r.rows[0];const existing=(await this.db.query('SELECT * FROM source_goals WHERE space_id=$1 AND owner_user_id=$2 AND creation_key=$3',[scope.spaceId,identity.userId,input.creation_key])).rows[0];if(!existing || existing.intent_json.intent!==input.intent || existing.project_id!==scope.projectId || existing.agent_id!==input.agent_id || existing.runtime_profile_id!==input.runtime_profile_id)throw new HttpError(409,'Goal creation key changed');return existing;
  }
- async list(identity:SpaceUserIdentity){
-  const ids=await this.db.query<{id:string}>(`SELECT g.id FROM source_goals g JOIN space_memberships m ON m.space_id=g.space_id AND m.user_id=$2 AND m.status='active' WHERE g.space_id=$1 AND g.status<>'deleted' AND (g.owner_user_id=$2 OR g.project_id IS NOT NULL) ORDER BY g.created_at DESC LIMIT 50`,[identity.spaceId,identity.userId]);
-  // A topic the viewer may manage stays listed even when a bound or historical
-  // Source is deleted or no longer readable; only authorization refusals of
-  // the goal itself skip it, and database faults propagate.
-  const result=[];for(const row of ids.rows){let g:GoalRow;try{g=await requireGoal(this.db,identity,row.id);await requireLegacyGoalSource(this.db,this.config,identity,g);}catch(error){if(isAccessRefusal(error))continue;throw error;}
-   const versions=await this.db.query<{id:string;plan_json:unknown}>('SELECT id,plan_json FROM source_goal_versions WHERE goal_id=$1',[g.id]);const bindings=await this.db.query<{spec_json:SourceGoalBindingSpec}>('SELECT spec_json FROM source_goal_bindings WHERE goal_id=$1',[g.id]);
-   const unavailable=await this.unavailableSources(identity,g,[...bindings.rows.map(b=>b.spec_json),...versions.rows.flatMap(v=>SourceGoalPlanSchema.parse(v.plan_json).sources)]);
-   result.push({...await goalWithFollowState(this.db,g,unavailable,identity.userId),display:goalPresentation(g,versions.rows)});}
-  return {goals:result};
+ async list(identity: SpaceUserIdentity, projectId?: string | null) {
+  return withQueryableTransaction(this.db, async db => {
+   await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+   const result = [];
+   const pageSize = 50;
+   // A legacy goal with a revoked Source must not consume one of the 50 slots.
+   let cursor: { at: string; id: string } | null = null;
+   while (result.length < pageSize) {
+    type Candidate = GoalRow & { sort_at: string; versions: {id: string; plan_json: unknown}[]; specs: SourceGoalBindingSpec[] };
+    const page: Candidate[] = (await db.query<Candidate>(`
+     WITH candidates AS MATERIALIZED (
+      SELECT g.* FROM source_goals g
+      JOIN users owner ON owner.id=g.owner_user_id AND owner.status='active'
+      JOIN space_memberships member ON member.space_id=g.space_id AND member.user_id=$2 AND member.status='active'
+      WHERE g.space_id=$1 AND ${goalVisibleSql('g','$2')}
+        AND (NOT $3::boolean OR g.project_id IS NOT DISTINCT FROM $4::varchar)
+        AND ($5::timestamptz IS NULL OR (g.created_at,g.id)<($5::timestamptz,$6::varchar))
+      ORDER BY g.created_at DESC,g.id DESC LIMIT $7
+     )
+     SELECT g.*,g.created_at::text AS sort_at,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('id',v.id,'plan_json',v.plan_json))
+                FROM source_goal_versions v WHERE v.goal_id=g.id AND v.space_id=g.space_id),'[]') AS versions,
+      COALESCE((SELECT jsonb_agg(b.spec_json) FROM source_goal_bindings b
+                WHERE b.goal_id=g.id AND b.space_id=g.space_id),'[]') AS specs
+     FROM candidates g ORDER BY g.created_at DESC,g.id DESC`,
+     [identity.spaceId,identity.userId,projectId !== undefined,projectId ?? null,cursor?.at ?? null,cursor?.id ?? null,pageSize])).rows;
+    const candidates=page.map(({sort_at,versions,specs,...goal})=>({
+     goal,sort_at,versions,sources:[...specs,...versions.flatMap(version=>SourceGoalPlanSchema.parse(version.plan_json).sources)],
+    }));
+    const channels=await readableGoalSources(db,identity,candidates.flatMap(({goal,sources})=>[
+     ...sources.map(spec=>spec.source_channel_id),...(goal.legacy_channel_id?[goal.legacy_channel_id]:[]),
+    ]));
+    const visible = [];
+    for (const { sort_at, versions, sources, goal } of candidates) {
+     cursor = { at: sort_at, id: goal.id };
+     const belongs=(row: GoalSourceRow|undefined)=>row&&row.owner_user_id===goal.owner_user_id&&row.project_id===goal.project_id;
+     if(goal.legacy_channel_id&&!belongs(channels.get(goal.legacy_channel_id))) continue;
+     const unavailable=new Set<string>();
+     for(const spec of sources) {
+      const source=channels.get(spec.source_channel_id);
+      if(!belongs(source)||source?.id!==spec.source_connection_id) unavailable.add(spec.source_connection_id);
+     }
+     visible.push({goal,versions,unavailable});
+     if (visible.length + result.length === pageSize) break;
+    }
+    const progress = await goalExecutionProgress(db,identity.spaceId,visible.map(({goal}) => goal.id));
+    const facts = await goalFollowFacts(db,identity.spaceId,visible.map(({goal,unavailable}) => ({id:goal.id,unavailable:[...unavailable]})),identity.userId);
+    const writable = await writableProjectIds(db,identity.spaceId,identity.userId,visible.flatMap(({goal}) =>
+     goal.project_id && goal.owner_user_id === identity.userId && goal.status === 'running' ? [goal.project_id] : []));
+    for (const {goal,versions,unavailable} of visible) {
+     const execution=progress.get(goal.id)??null;
+     const follow=await goalFollowState(db,goal,execution,unavailable,identity.userId,{
+      facts:facts.get(goal.id), sources:channels, canWrite:!goal.project_id||writable.has(goal.project_id),
+     });
+     result.push({...goalWithProgress(goal,execution),follow_state:follow,display:goalPresentation(goal,versions)});
+    }
+    if (page.length < pageSize) break;
+   }
+   return {goals:result};
+  });
  }
  async resume(identity:SpaceUserIdentity,id:string,versionId:string){
   const result=await this.resumeIn(this.db,identity,id,versionId);
@@ -107,6 +158,13 @@ export class SourceGoalService {
   // A completed chat marker is committed after its message. Read history after
   // the marker snapshot so a successful Run cannot hide the final reply.
   const messages=goal.session_id?await new (await import('../../sessions/repository.js')).PgSessionRepository(this.db).listMessages(identity.spaceId,identity.userId,goal.session_id,200,0):[];
+  // A submitted message whose dispatch is refused for as long as the current state lasts reads as that refusal, so
+  // a reload shows the recovery again and never offers the resubmission that would only repeat it.
+  const undispatched=(messages??[]).filter(m=>m.role==='user'&&!m.run_id&&(m.metadata_json as Record<string,unknown>|null|undefined)?.source_goal_dispatch_pending===true);
+  if(goal.session_id&&undispatched.length&&goal.owner_user_id===identity.userId){
+   const blocker=await (await import('./agent.js')).goalChatDispatchBlocker(this.db,goal,goal.session_id);
+   if(blocker)for(const m of undispatched)m.metadata_json={...m.metadata_json,source_goal_dispatch_failed:true,source_goal_dispatch_error:blocker} as typeof m.metadata_json;
+  }
   const actionPreviews=agentRuns.rows[0]?actionPreviewsForViewer(await loadProjectChatActionPreviews(this.db,identity.spaceId,agentRuns.rows[0].id),identity.userId).filter(p=>p.proposal_type==='source_channel_activation'&&p.status==='proposed'):[];
   const schedule=await new PgSchedulerTaskStore(this.db).get('source_goal_tick',id);
   // Recent cited changes per material (history for the topic view); changes of
@@ -365,10 +423,36 @@ export class SourceGoalService {
   * cancellation intent here; the process stop follows the commit
   * (stopCancellingGoalRuns), and the Run sweep finishes an interrupted one. */
  async stopIn(outer:Queryable,identity:SpaceUserIdentity,id:string,deleted=false){
-  return goalTransaction(outer,async db=>{await lockGoal(db,id,'update',identity.spaceId);await requireGoal(db,identity,id,true);await setLegacyGoalPaused(db,identity,id,true,this.config);
+  return goalTransaction(outer,async db=>{await lockGoal(db,id,'update',identity.spaceId);const goal=await requireGoal(db,identity,id,true);await setLegacyGoalPaused(db,identity,id,true,this.config);
    await db.query('UPDATE source_goals SET status=$2,updated_at=now() WHERE id=$1',[id,deleted?'deleted':'paused']);
    await db.query("UPDATE source_goal_runs SET result_json=result_json||'{\"goal_stopped\":true}'::jsonb WHERE goal_id=$1 AND status='queued' AND result_json ? 'native_run_id'",[id]);
-   if(deleted)await cleanGoalSamples(db,this.config,id,true);
+   if (deleted) {
+    await cleanGoalSamples(db,this.config,id,true);
+    await db.query(
+     `WITH archived_sources AS (
+        UPDATE source_connections sc SET status='archived',updated_at=now()
+         WHERE sc.space_id=$1 AND sc.owner_user_id=$2 AND sc.project_id IS NOT DISTINCT FROM $3
+           AND sc.status='paused' AND sc.deleted_at IS NULL AND sc.config_json @> '{"native_draft":true}'::jsonb
+           AND EXISTS (
+             SELECT 1 FROM source_channels ch WHERE ch.source_connection_id=sc.id AND ch.space_id=sc.space_id
+               AND ch.created_by_user_id=$2 AND ch.query_json->>'goal_id'=$4
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM source_channels ch WHERE ch.source_connection_id=sc.id AND ch.space_id=sc.space_id
+               AND (ch.created_by_user_id IS DISTINCT FROM $2 OR ch.query_json->>'goal_id' IS DISTINCT FROM $4)
+           )
+         RETURNING sc.id,sc.space_id
+      ), archived_channels AS (
+        UPDATE source_channels ch SET status='archived',updated_at=now() FROM archived_sources sc
+         WHERE ch.source_connection_id=sc.id AND ch.space_id=sc.space_id
+         RETURNING ch.id,ch.space_id
+      )
+      UPDATE scheduler_tasks task SET status='archived',next_run_at=NULL,updated_at=now()
+        FROM archived_channels ch
+       WHERE task.task_type='source_channel_scan' AND task.task_key=ch.id AND task.space_id=ch.space_id`,
+     [identity.spaceId,goal.owner_user_id,goal.project_id,id],
+    );
+   }
    await db.query(`UPDATE scheduler_tasks SET status=$2,next_run_at=NULL WHERE task_type='source_goal_tick' AND task_key=$1`,[id,deleted?'archived':'paused']);
    const runs=await db.query<{id:string}>(`SELECT id FROM runs WHERE space_id=$1 AND contract_snapshot_json->'workflow_input_json'->'source_goal'->>'goal_id'=$2 AND status IN ('queued','running','waiting_for_review','waiting_for_dependency','cancelling') ORDER BY id`,[identity.spaceId,id]);
    const repository=new PgRunRepository(db);
@@ -378,5 +462,8 @@ export class SourceGoalService {
  }
 }
 
-async function goalWithFollowState(db:Pool,g:GoalRow,unavailable:ReadonlySet<string>=new Set(),viewerId=g.owner_user_id){const execution=await goalExecutionProgress(db,g);return {...goalWithProgress(g,execution),follow_state:await goalFollowState(db,g,execution,unavailable,viewerId)};}
+async function goalWithFollowState(db: Queryable, g: GoalRow, unavailable: ReadonlySet<string>, viewerId: string) {
+ const execution = (await goalExecutionProgress(db,g.space_id,[g.id])).get(g.id) ?? null;
+ return {...goalWithProgress(g,execution),follow_state:await goalFollowState(db,g,execution,unavailable,viewerId)};
+}
 function isAccessRefusal(error:unknown){return error instanceof HttpError&&[403,404].includes(error.statusCode);}

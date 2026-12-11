@@ -96,9 +96,9 @@ export async function gmailAgentReadConsentLive(db: Queryable, input: { spaceId:
  */
 export async function gmailApplicationWriteConsents(db: Queryable, input: {
   spaceId: string; ownerUserId: string; projectId: string; grantIds: readonly string[];
-}): Promise<{ renewed: boolean }[]> {
-  return (await db.query<{ renewed: boolean }>(
-    `SELECT g.id <> original.id AS renewed
+}): Promise<{ original_id: string; renewed: boolean }[]> {
+  return (await db.query<{ original_id: string; renewed: boolean }>(
+    `SELECT original.id AS original_id,g.id <> original.id AS renewed
        FROM gmail_connections c
        JOIN plugin_data_grants g ON g.connection_id=c.id AND g.space_id=c.space_id AND g.data_owner_user_id=c.owner_user_id
        JOIN plugin_data_grants original
@@ -184,16 +184,20 @@ export async function lockGmailConsentConnection(db: Queryable, input: { spaceId
  * reads and digests alike, and with them the digests — and every pending request that would have written one, inside the caller's connection writer transaction.
  * History rows stay; an ended request is never approved later (`endPendingCoreConsentRequests`).
  */
-export async function endGmailAgentReadGrants(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string }): Promise<void> {
+export async function endGmailAgentReadGrants(db: Queryable, input: {
+  spaceId: string; ownerUserId: string; connectionId: string; projectId?: string; reason?: "gmail_reauth_required";
+}): Promise<void> {
   await db.query(
     `UPDATE plugin_data_grants SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,updated_at=now()
-      WHERE space_id=$1 AND data_owner_user_id=$2 AND connection_id=$3 AND plugin_id=ANY($4::varchar[]) AND status='active'`,
-    [input.spaceId, input.ownerUserId, input.connectionId, [...GMAIL_CONSENT_IDS]],
+      WHERE space_id=$1 AND data_owner_user_id=$2 AND connection_id=$3 AND plugin_id=ANY($4::varchar[]) AND status='active'
+        AND ($5::varchar IS NULL OR project_id=$5)`,
+    [input.spaceId, input.ownerUserId, input.connectionId, [...GMAIL_CONSENT_IDS], input.projectId ?? null],
   );
   // Their digests stop with them (a digest's authority is its consent); history stays.
-  await db.query(`UPDATE gmail_digests SET status='ended',ended_at=now(),next_run_at=NULL,last_error_code='gmail_digest_consent_ended',updated_at=now()
-      WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status<>'ended'`, [input.spaceId, input.ownerUserId, input.connectionId]);
-  await endPendingCoreConsentRequests(db, { spaceId: input.spaceId, ownerUserId: input.ownerUserId, connectionId: input.connectionId });
+  await db.query(`UPDATE gmail_digests SET status='ended',ended_at=now(),next_run_at=NULL,retry_not_before=NULL,mail_recovery_after=NULL,last_error_code=$4,updated_at=now()
+      WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status<>'ended' AND ($5::varchar IS NULL OR project_id=$5)`,
+    [input.spaceId, input.ownerUserId, input.connectionId, input.reason ?? "gmail_digest_consent_ended", input.projectId ?? null]);
+  await endPendingCoreConsentRequests(db, input);
   // Read delegations of this mailbox end with them (ADR 0035 §4); nothing revives them.
   const { endGmailConnectionDelegations } = await import("./gmailDelegations.js");
   await endGmailConnectionDelegations(db, input);

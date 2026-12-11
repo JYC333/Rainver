@@ -1,4 +1,4 @@
-import {publicWorkspaceLaunchError,workspaceScopedCwd} from './workspaceScope.js';
+import {publicWorkspaceError,publicWorkspaceLaunchError,workspaceScopedCwd} from './workspaceScope.js';
 import {prepareWorkspaceAttachments,attachmentReports,attachmentGitBinds,type PreparedAttachment} from './workspaceAttachments.js';
 import { prepareExecutionWorkspace,prepareExecutionWorkspaceResolution } from "./executionWorkspace.js";
 import { workspaceRunKey,workspaceWorktreeKey } from "./worktreeIdentity.js";
@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { configDir, requireConfig, workspacesRoot } from "./config.js";
 import { buildStrictNamespaceCommand, type StrictBind } from "./strictNamespace.js";
 import { uploadRunDiff, uploadRunOutputs } from "./api.js";
+import { deliverWithRetry, diffConfirmed, listOutputFiles, recoveryRoot as deliveryRecoveryRoot, recoveryVerdict, unconfirmedFiles } from "./deliveryRecovery.js";
 import { captureGitHead, captureWorkspaceDiff, captureWorkspaceTree } from "./gitDiff.js";
 import { repositoryLeaseKey } from "./repositoryGate.js";
 import { admitRepositories, REPOSITORY_RECOVERY_REQUIRED } from "./branchAlignState.js";
@@ -37,8 +38,9 @@ import { probeVersion } from "./capabilities.js";
 import { egressProxyEnv, proxyBypassHosts, type EgressProfile, type EgressProxyHandle } from "./egressProxy.js";
 import { startModelChannel, type ModelChannelHandle } from "./modelChannel.js";
 import { ensureCodexStrictSandboxConfig } from "./codexStrictSandbox.js";
-import { prepareClaudeLogin } from "./claudeLogin.js";
+import { claudeLoginStorage, prepareClaudeLogin } from "./claudeLogin.js";
 import { startLocalToolBridge, type LocalToolBridge } from "@rainver/agent-cli/local-bridge";
+import { runToolImageFiles } from "./runToolImages.js";
 import type { RunToolChannel } from "./runToolChannel.js";
 
 export interface LaunchWorkspace {
@@ -1480,6 +1482,8 @@ async function launchRun(
         launch_id: frame.launch_id,
         exit_code: 1,
         timed_out: false,
+        ...(executionRef&&!mergeId&&publicWorkspaceError(error)==='workspace_checkout_symlink_unsupported'
+          ? {workspace_checkout_refusal:'workspace_checkout_symlink_unsupported' as const}:{}),
         error: executionRef?publicWorkspaceLaunchError(error):`Could not prepare this Task's worktree: ${error instanceof Error ? error.message : String(error)}`,
       });
       return;
@@ -1672,18 +1676,25 @@ async function launchRun(
   const strict = config.trust === "strict" || personalNamespace;
   const claudeExecutable = launch.env.CLAUDE_CODE_EXECUTABLE;
   const login = frame.provider_binding?.login_link;
-  // Every isolated Claude login mount is read-only, even for a writable
-  // workspace on the built-in Host. Prepare the canonical native store before
-  // constructing that mount. Helper inputs come from the installed copy.
-  if (strict && (frame.isolation ?? DEFAULT_STRICT_ISOLATION).egress_profile !== "none"
-    && frame.runtime_key === "claude_code" && frame.provider_binding?.credential_source === "host_login"
-    && claudeExecutable && loginHome && login?.home_subdir === ".claude"
-    && login.credential_file === ".credentials.json" && login.shared_credential_env === "CLAUDE_SECURESTORAGE_CONFIG_DIR") {
+  const claudeStorage = frame.runtime_key === "claude_code" && frame.provider_binding?.credential_source === "host_login"
+    && loginHome && login?.shared_credential_env === "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+    ? claudeLoginStorage(loginHome, login) : null;
+  const egressProfile = frame.isolation?.egress_profile ?? (strict ? DEFAULT_STRICT_ISOLATION.egress_profile : "default");
+  // The native Claude process owns rotation in its writable store. Only a
+  // namespace with a read-only credential mount needs preparation on the Host.
+  if (strict && process.platform === "linux" && egressProfile !== "none" && claudeStorage && claudeExecutable) {
     if (stoppedLaunches.has(frame.launch_id)) {
       sendStoppedBeforeStart(frame, send);
       return;
     }
-    const readiness = await prepareClaudeLogin(join(loginHome, ".claude"), claudeExecutable);
+    const readiness = await prepareClaudeLogin(claudeStorage, claudeExecutable, check => {
+      log(`claude_oauth_preflight ${JSON.stringify({
+        installation: frame.installation ?? OWN_INSTALLATION,
+        run_id: frame.run_id,
+        launch_id: frame.launch_id,
+        ...check,
+      })}`);
+    });
     if (stoppedLaunches.has(frame.launch_id)) {
       sendStoppedBeforeStart(frame, send);
       return;
@@ -1712,7 +1723,7 @@ async function launchRun(
       if (!runTools) throw new Error("The Host tool channel is unavailable");
       const launch = { run_id: frame.run_id, launch_id: frame.launch_id, token: toolToken };
       hold.toolBridge = await startLocalToolBridge(runDir(frame.run_id),
-        (request, signal) => runTools.invoke(launch, request, signal));
+        (request, signal) => runTools.invoke(launch, request, signal), { transform: runToolImageFiles() });
       workSurfaceEnv.RAINVER_TOOL_BRIDGE = hold.toolBridge.endpoint;
     } catch (error) {
       send({ type: "complete", run_id: frame.run_id, launch_id: frame.launch_id, exit_code: 1, timed_out: false,
@@ -2053,6 +2064,9 @@ async function launchRun(
       let deliveryFailed = false;
       let failedDiff: Parameters<typeof uploadRunDiff>[3] | null = null;
       let outputFailed = false;
+      let unconfirmedDiff = false;
+      let unconfirmedOutputs: string[] = [];
+      let outputFileCount = 0;
       let outputFiles: Awaited<ReturnType<typeof collectOutputFiles>> | null = null;
       try {
         if ((!reviewRef || namespaceReady) && (diff !== null || gitAfter)) {
@@ -2065,8 +2079,16 @@ async function launchRun(
             // The version a review read: the whole directory as it started.
             ...(!taskWorktree && baselineTree && /^[0-9a-f]{40,64}$/.test(baselineTree) ? { workspace_tree_before: baselineTree } : {}),
           };
-          await uploadRunDiff(config.server_url, config.token, frame.run_id, failedDiff);
-          failedDiff = null;
+          const diffUpload = failedDiff;
+          const outcome = await deliverWithRetry(() => uploadRunDiff(config.server_url, config.token, frame.run_id, diffUpload));
+          if (outcome.kind !== "delivered") throw new Error(outcome.kind === "refused" ? `refused (${outcome.reason})` : outcome.error);
+          // Landed, but kept here until its receipt says the whole diff was
+          // stored (a truncated or unconfirmed diff is still only here).
+          if (diffConfirmed(diffUpload, outcome.receipt)) failedDiff = null;
+          else {
+            unconfirmedDiff = true;
+            log(`run ${frame.run_id}: diff upload landed without confirming the whole diff was kept; keeping a recovery copy`);
+          }
         }
       } catch (error) {
         deliveryFailed = true;
@@ -2074,7 +2096,21 @@ async function launchRun(
       }
       try {
         outputFiles = await collectOutputFiles(outputsDir);
-        await uploadRunOutputs(config.server_url, config.token, frame.run_id, { launch_id: frame.launch_id, files: outputFiles });
+        const files = outputFiles;
+        // Retried here, while the attempt is still open, for a transient
+        // failure only (`deliveryRecovery.ts`).
+        const outcome = await deliverWithRetry(() => uploadRunOutputs(config.server_url, config.token, frame.run_id, { launch_id: frame.launch_id, files }));
+        if (outcome.kind !== "delivered") throw new Error(outcome.kind === "refused" ? `refused (${outcome.reason})` : outcome.error);
+        // Every file the directory holds, not just what was collected: the
+        // collector leaves out what it cannot send, and the control plane may
+        // skip some. Those, and everything without a receipt naming it, are
+        // still only here.
+        // Each is compared by its exact path and current bytes with the
+        // digest the control plane computed from what it stored.
+        const keptFiles = await listOutputFiles(outputsDir);
+        outputFileCount = keptFiles.length;
+        unconfirmedOutputs = await unconfirmedFiles(keptFiles, outcome.receipt);
+        if (unconfirmedOutputs.length > 0) log(`run ${frame.run_id}: ${unconfirmedOutputs.length} output file(s) not confirmed kept; keeping a recovery copy`);
       } catch (error) {
         deliveryFailed = outputFailed = true;
         log(`run ${frame.run_id}: output upload failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -2088,19 +2124,26 @@ async function launchRun(
       const superseded = activeRuns.has(frame.run_id) || isLaunching(frame.run_id);
       const keptForRecovery = runKeptForRecovery(frame.run_id);
       let recoveryFailed = false;
-      if (deliveryFailed) {
+      const keepOutputs = outputFailed || unconfirmedOutputs.length > 0;
+      if (deliveryFailed || unconfirmedDiff || keepOutputs) {
         try {
-          const recoveryRoot = join(configDir(), "run-delivery-recovery");
+          const recoveryRoot = deliveryRecoveryRoot();
           await mkdir(recoveryRoot, { recursive: true, mode: 0o700 });
           const recovery = await mkdtemp(join(recoveryRoot, "attempt-"));
           await writeJsonDurable(join(recovery, "receipt.json"), { run_id: frame.run_id, launch_id: frame.launch_id, diff: failedDiff, files: outputFailed ? outputFiles : null });
-          if (outputFailed && !activeRuns.has(frame.run_id) && !isLaunching(frame.run_id)) {
+          if (keepOutputs && !activeRuns.has(frame.run_id) && !isLaunching(frame.run_id)) {
             await rename(outputsDir, join(recovery, "outputs")).catch((error: NodeJS.ErrnoException) => {
               if (error.code !== "ENOENT") throw error;
             });
             await fsyncDirectory(recovery);
             await fsyncDirectory(runDir(frame.run_id));
           }
+          // Everything that failed is delivered again by the recovery pass.
+          // What landed unconfirmed would only be answered the same way, so
+          // it is judged now and kept, not retried.
+          const verdict = deliveryFailed ? null : recoveryVerdict({ state: "unconfirmed", reasons: ["not_confirmed"],
+            pendingDiff: unconfirmedDiff, pendingFiles: unconfirmedOutputs, outputFiles: outputFileCount, now: Date.now() });
+          if (verdict) await writeJsonDurable(join(recovery, "verdict.json"), verdict);
           log(`run ${frame.run_id}: delivery recovery data saved in ${recovery}`);
         } catch (error) {
           recoveryFailed = true;

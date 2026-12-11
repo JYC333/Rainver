@@ -9,6 +9,7 @@ import type {
   ResearchSemanticQuery,
 } from "@rainver/protocol";
 import {
+  isUniqueViolation,
   HttpError,
   type Queryable,
   type SpaceUserIdentity,
@@ -639,8 +640,4 @@ function recordValue(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "23505");
 }

@@ -1,7 +1,7 @@
 /** UI copy: the Sources pages' followed-sources list and source loading states. */
 export const sourcesUiEn = {
   sources_ui: {
-    dispatch: {"queued":'Monitor scan queued',"ended":'Monitor scan has already ended',"queued_help": "Queued means accepted, not completed. View status and results in", "results_link": "Job Queue", "unknown_help": "If a task fails after starting, its result may be unknown and it will not be retried automatically. Check the task and source history before starting a new action.", "unknown_result": "The result may be unknown: external effects may have occurred. This task will not automatically run again. Inspect its logs and source results before submitting a new action."},
+    dispatch: {failed: 'Monitor scan failed',"queued":'Monitor scan queued',"ended":'Monitor scan has already ended',"queued_help": "Queued means accepted, not completed. View status and results in", "results_link": "Job Queue", "unknown_help": "If a task fails after starting, its result may be unknown and it will not be retried automatically. Check the task and source history before starting a new action.", "unknown_result": "The result may be unknown: external effects may have occurred. This task will not automatically run again. Inspect its logs and source results before submitting a new action."},
     followed: {
       region: 'Followed sources',
       title: 'Sources you follow',
@@ -13,6 +13,23 @@ export const sourcesUiEn = {
       left_toast: 'Left the source. What it already delivered stays readable in your Library.',
       rejoined_toast: 'Following the source again',
       load_failed: 'Sources you follow could not be loaded. {{message}}',
+    },
+    list: { load_failed: 'Could not load source settings. {{message}}' },
+    configuration_refresh_failed: 'Could not refresh source settings. The displayed settings may be out of date.',
+    unavailable_selection: 'The selected source is no longer available. Choose another source.',
+    recommendations: {
+      refreshing: 'Refreshing recommendations…',
+      load_failed: 'Could not load source recommendations. {{message}}',
+      region: 'Source recommendations',
+      title: 'Sources to broaden your coverage',
+      description: 'These remain suggestions until you choose to follow them.',
+      fallback: 'Recommended from outside your current subscriptions.',
+      follow: 'Follow',
+      dismiss: 'Not now',
+      mute: 'Mute',
+      subscribed: 'Source followed',
+      muted: 'Source recommendation muted',
+      dismissed: 'Recommendation dismissed',
     },
     detail: {
       load_failed_title: 'Could not load this source',

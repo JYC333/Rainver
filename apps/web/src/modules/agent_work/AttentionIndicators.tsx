@@ -1,4 +1,8 @@
+import { Loader2 } from 'lucide-react'
+import { Children, type ReactNode } from 'react'
+import { cn } from '../../lib/utils'
 import { useAppTranslation } from '../../i18n'
+import type { LocalActivityKind } from './localActivity'
 import { formatNumber } from '../../i18n/format'
 import { Badge, type BadgeProps } from '../../components/ui/badge'
 import { useAttention, useAttentionState, useOptionalAttention } from './AgentAttentionProvider'
@@ -38,4 +42,31 @@ export function AttentionControls({ status = true }: { status?: boolean }) {
     {soundPending && <span>{t('agent_work.sound_pending')}</span>}
     <span>{t('agent_work.background_limit')}</span>
   </div>
+}
+/** A command this tab has in flight for the row; shown beside the row's own state, never instead of it. */
+export function LocalActivityStatus({ kind, spinner = true }: { kind: LocalActivityKind | null; spinner?: boolean }) {
+  const { t } = useAppTranslation()
+  if (!kind) return null
+  return <span role="status" data-local-activity={kind} className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-muted-foreground">
+    {spinner && <Loader2 aria-hidden="true" className="size-3 shrink-0 animate-spin" />}{t(`agent_work.local_activity.${kind}`)}
+  </span>
+}
+/**
+ * A list row's title line with its status cluster. The title keeps a readable
+ * minimum width; when the statuses do not fit beside it they move under it as
+ * one group and wrap among themselves, so a narrow column never squeezes the
+ * title to nothing or pushes a status out of the row. `trailing` (the row's
+ * running/merge status) stays attached to the last status instead of wrapping
+ * onto a line of its own.
+ */
+export function RowHeading({ title, className, children, trailing }: { title: string; className?: string; children?: ReactNode; trailing?: ReactNode }) {
+  const parts = Children.toArray(children)
+  const last = parts.pop()
+  return <span data-row-heading="" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+    <span className={cn('min-w-[min(100%,8rem)] flex-1 truncate', className)} title={title}>{title}</span>
+    <span data-row-statuses="" className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 empty:hidden">
+      {parts}
+      {last && trailing ? <span className="inline-flex min-w-0 items-center gap-2">{last}{trailing}</span> : <>{last}{trailing}</>}
+    </span>
+  </span>
 }

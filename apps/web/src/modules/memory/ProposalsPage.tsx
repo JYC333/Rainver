@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useCallback, useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { FileCheck, FolderKanban, X } from 'lucide-react'
@@ -6,6 +6,7 @@ import { toast } from 'sonner'
 import { proposalsApi } from '../../api/client'
 import { notifyReviewAttentionChanged } from '../../core/reviewAttention'
 import { useSpace } from '../../contexts/SpaceContext'
+import { sessionEpoch } from '../../lib/sessionResidue'
 import { cn, errMsg } from '../../lib/utils'
 import type { Proposal, ProposalAcceptOut } from '../../types/api'
 import { Card } from '../../components/ui/card'
@@ -22,12 +23,11 @@ import {
   TYPE_FILTERS,
   apiTypesForFilter,
   proposalMatchesTypeFilter,
-  type ProposalTypeFilter,
 } from './proposalFilters'
 import { useAppTranslation } from '../../i18n'
+import { formatDateTime } from '../../i18n/format'
 import { proposalTitle } from './proposalTitle'
 
-function fmt(dt: string | null | undefined) { return dt ? new Date(dt).toLocaleString() : '—' }
 const PAGE_SIZE = 80
 
 const RISK_VARIANT: Record<string, 'default' | 'secondary' | 'muted' | 'destructive'> = {
@@ -59,11 +59,11 @@ export default function ProposalsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
 
-  const [filterStatus, setFilterStatus]       = useState('pending')
-  const [filterUrgency, setFilterUrgency]     = useState('')
-  const [filterExpired, setFilterExpired]     = useState<string>('')
+  const filterStatus = searchParams.get('status') ?? 'pending'
+  const filterUrgency = searchParams.get('urgency') ?? ''
+  const filterExpired = searchParams.get('expired') ?? ''
   const [approvingId, setApprovingId] = useState<string | null>(null)
-  const [position, setPosition] = useState({ filterKey: '', offset: 0 })
+  const detailState = { proposalList: { activeSpaceId, userId, epoch: sessionEpoch(), search: searchParams.toString() } }
   const [revision, refresh] = useState(0)
   const [result, setResult] = useState<{ key: string; items: Proposal[]; total: number; failed?: boolean }>()
 
@@ -72,27 +72,29 @@ export default function ProposalsPage() {
   const rawUrlType = searchParams.get('type') ?? ''
   const urlType = rawUrlType === 'task_create' ? 'follow_up_task' : rawUrlType
   const filterKey = JSON.stringify([activeSpaceId, userId, filterStatus, urlType, filterUrgency, filterExpired, projectFilter])
-  const offset = position.filterKey === filterKey ? position.offset : 0
+  const requestedOffset = Number(searchParams.get('offset'))
+  const offset = Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 && requestedOffset % PAGE_SIZE === 0 ? requestedOffset : 0
   const requestKey = JSON.stringify([filterKey, offset, revision])
   const current = result?.key === requestKey ? result : undefined
   const proposals = current?.items ?? []
   const reload = () => refresh(value => value + 1)
 
-  function setTypeFilter(type: ProposalTypeFilter) {
+  const changeQuery = useCallback((key: string, value: string | null) => {
     setSearchParams(prev => {
       const next = new URLSearchParams(prev)
-      if (type) next.set('type', type)
-      else next.delete('type')
+      next.delete('offset')
+      if (value !== null) next.set(key, value)
+      else next.delete(key)
       return next
-    })
-  }
+    }, { replace: true })
+  }, [setSearchParams])
 
   useEffect(() => {
     if (!activeSpaceId) return
     const controller = new AbortController()
     const types = apiTypesForFilter(urlType)
     void proposalsApi.list({
-      status: filterStatus || 'all',
+      status: filterStatus,
       ...(types.length > 1 ? { types } : { type: types[0] }),
       urgency: filterUrgency || undefined,
       expired: filterExpired === '' ? undefined : filterExpired === 'true',
@@ -102,7 +104,7 @@ export default function ProposalsPage() {
     }, { spaceId: activeSpaceId, signal: controller.signal }).then(page => {
       if (controller.signal.aborted) return
       if (offset > 0 && offset >= page.total) {
-        setPosition({ filterKey, offset: Math.max(0, Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE) })
+        changeQuery('offset', String(Math.max(0, Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE)))
         return
       }
       setResult({ key: requestKey, items: page.items, total: page.total })
@@ -112,7 +114,7 @@ export default function ProposalsPage() {
       toast.error(errMsg(error))
     })
     return () => controller.abort()
-  }, [activeSpaceId, filterExpired, filterKey, filterStatus, filterUrgency, offset, projectFilter, requestKey, urlType])
+  }, [activeSpaceId, changeQuery, filterExpired, filterKey, filterStatus, filterUrgency, offset, projectFilter, requestKey, urlType])
 
   async function decide(id: string, action: 'accept' | 'reject') {
     try {
@@ -211,7 +213,7 @@ export default function ProposalsPage() {
               <span className="inline-flex items-center gap-1 mt-0.5 px-2 py-0.5 rounded-full bg-accent/40 text-xs text-accent-foreground">
                 <FolderKanban className="size-3" />
                 Filtered by project
-                <button onClick={() => setSearchParams(p => { p.delete('project_id'); return p })} className="ml-0.5 hover:text-foreground" aria-label="Clear project filter">
+                <button onClick={() => changeQuery('project_id', null)} className="ml-0.5 hover:text-foreground" aria-label="Clear project filter">
                   <X className="size-3" />
                 </button>
               </span>
@@ -227,9 +229,9 @@ export default function ProposalsPage() {
                 { value: 'pending', label: 'pending' },
                 { value: 'accepted', label: 'accepted' },
                 { value: 'rejected', label: 'rejected' },
-                { value: '', label: 'all statuses' },
+                { value: 'all', label: 'all statuses' },
               ]}
-              onChange={setFilterStatus}
+              onChange={value => changeQuery('status', value)}
             />
           </div>
           <div className="min-w-[120px]">
@@ -243,7 +245,7 @@ export default function ProposalsPage() {
                 { value: 'high', label: 'high' },
                 { value: 'critical', label: 'critical' },
               ]}
-              onChange={setFilterUrgency}
+              onChange={value => changeQuery('urgency', value || null)}
             />
           </div>
           <div className="min-w-[100px]">
@@ -255,7 +257,7 @@ export default function ProposalsPage() {
                 { value: 'true', label: 'true' },
                 { value: 'false', label: 'false' },
               ]}
-              onChange={setFilterExpired}
+              onChange={value => changeQuery('expired', value || null)}
             />
           </div>
         </div>
@@ -264,16 +266,14 @@ export default function ProposalsPage() {
       <div className="flex flex-wrap gap-1 rounded-md border border-border bg-card p-1 w-fit max-w-full">
         {TYPE_FILTERS.map(filter => {
           const active = urlType === filter.value || (
-            filter.value === 'memory' && urlType.startsWith('memory_')
-          ) || (
-            filter.value === 'knowledge' && proposalMatchesTypeFilter({ proposal_type: urlType }, 'knowledge')
+            filter.value !== '' && proposalMatchesTypeFilter({ proposal_type: urlType }, filter.value)
           )
           return (
             <button
               key={filter.label}
               type="button"
               aria-pressed={active}
-              onClick={() => setTypeFilter(filter.value)}
+              onClick={() => changeQuery('type', filter.value || null)}
               className={cn(
                 'h-8 rounded px-3 text-xs font-medium transition-colors',
                 active
@@ -298,16 +298,16 @@ export default function ProposalsPage() {
         : proposals.map(p => (
           <Card key={p.id}>
             <div className="flex items-start justify-between gap-4 mb-3 flex-wrap">
-              <Link to={`/proposals/${p.id}`} className="font-medium text-sm text-accent-foreground hover:underline">
+              <Link to={`/proposals/${p.id}`} state={detailState} className="font-medium text-sm text-accent-foreground hover:underline">
                 {proposalTitle(p.proposed_title, p.title_parts)}
               </Link>
               {canDecide(p) && (
                 <div className="flex gap-1.5 shrink-0">
                   {awaitingRevision(p)
-                    ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`}>{t('knowledge_ui.memory_revision.revise_link')}</Link></Button>
+                    ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t('knowledge_ui.memory_revision.revise_link')}</Link></Button>
                     // Its Agent and model are chosen on the card (ADR 0036): accepted where the choice is shown.
                     : p.chosen_on_card
-                      ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`}>{t('gmail_ui.execution.choose_link')}</Link></Button>
+                      ? <Button size="sm" variant="outline" asChild><Link to={`/proposals/${p.id}`} state={detailState}>{t('gmail_ui.execution.choose_link')}</Link></Button>
                       : <Button size="sm" variant="success" onClick={() => decide(p.id, 'accept')}>Accept</Button>}
                   <Button size="sm" variant="destructive" onClick={() => decide(p.id, 'reject')}>Reject</Button>
                 </div>
@@ -325,15 +325,15 @@ export default function ProposalsPage() {
               <UrgencyBadge urgency={p.urgency} />
               <ScopeBadge visibility={p.visibility} omitShared />
               {p.preview && <PreviewBadge />}
-              {p.expired && <Badge variant="destructive">EXPIRED</Badge>}
+              {p.expired && <Badge variant="destructive">{t('knowledge_ui.proposal_card.expired')}</Badge>}
               {p.created_by_run_id && (
                 <Link to={`/runs/${p.created_by_run_id}`} className="text-xs text-accent-foreground hover:underline">
-                  from run
+                  {t('knowledge_ui.proposal_card.from_run')}
                 </Link>
               )}
             </div>
             <p className="text-xs text-muted-foreground mb-2">
-              review_deadline {fmt(p.review_deadline)} · expires_at {fmt(p.expires_at)}
+              {t('knowledge_ui.proposal_card.review_deadline', { time: formatDateTime(p.review_deadline) })} · {t('knowledge_ui.proposal_card.expires_at', { time: formatDateTime(p.expires_at) })}
             </p>
             <EgressReviewNotice
               proposal={p}
@@ -345,17 +345,17 @@ export default function ProposalsPage() {
             />
             <SourceActionReviewDetails proposal={p} />
             <p className="text-sm mb-2">{p.proposed_content}</p>
-            <p className="text-xs text-muted-foreground italic">Rationale: {p.rationale}</p>
+            <p className="text-xs text-muted-foreground italic">{t('knowledge_ui.proposal_card.rationale', { reason: p.rationale })}</p>
             <p className="text-xs text-muted-foreground mt-2">
-              {fmt(p.created_at)}
-              {p.decided_at && ` · decided ${fmt(p.decided_at)}`}
+              {formatDateTime(p.created_at)}
+              {p.decided_at && ` · ${t('knowledge_ui.proposal_card.decided', { time: formatDateTime(p.decided_at) })}`}
             </p>
           </Card>
         ))}
       {current && (offset > 0 || offset + PAGE_SIZE < current.total) && (
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setPosition({ filterKey, offset: offset - PAGE_SIZE })}>{t('pagination.previous')}</Button>
-          <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= current.total} onClick={() => setPosition({ filterKey, offset: offset + PAGE_SIZE })}>{t('pagination.next')}</Button>
+          <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => changeQuery('offset', offset === PAGE_SIZE ? null : String(offset - PAGE_SIZE))}>{t('pagination.previous')}</Button>
+          <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= current.total} onClick={() => changeQuery('offset', String(offset + PAGE_SIZE))}>{t('pagination.next')}</Button>
         </div>
       )}
     </div>

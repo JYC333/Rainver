@@ -2,9 +2,8 @@ import type {
   RetrievalBrief,
   RetrievalCitation,
   RetrievalGapAnalysis,
-  RetrievalObjectType,
 } from "@rainver/protocol";
-import type { RetrievalEgressPolicy } from "./egress/egressPolicy.js";
+import type { RetrievalEgressPolicy, RetrievalSendCandidate } from "./egress/egressPolicy.js";
 import { candidateKey } from "./searchInternals.js";
 import type { RevalidatedObject, ScoredCandidate } from "./types.js";
 
@@ -32,9 +31,7 @@ import type { RevalidatedObject, ScoredCandidate } from "./types.js";
  * The engine owns the access-safe seam + the deterministic assembly; the provider
  * call, prompt, and audit live in the app layer (`modules/retrieval/synthesisProvider`).
  */
-export interface BriefCandidate {
-  objectType: RetrievalObjectType;
-  objectId: string;
+export interface BriefCandidate extends RetrievalSendCandidate {
   objectProfile?: string | null;
   objectProfileLabel?: string | null;
   /** Live-revalidated title (authoritative, viewer-readable). */
@@ -112,8 +109,10 @@ export function buildBriefCandidates(
       objectProfileLabel: candidate.objectProfileLabel ?? null,
       title: revalidated.title,
       text: revalidated.text,
+      ...(revalidated.summaryPublication ? { summaryPublication: revalidated.summaryPublication } : {}),
       updatedAt: candidate.updatedAt,
-      sourceConnectionIds: candidate.sourceConnectionIds,
+      // The synthesis egress is judged by the live lineage revalidation resolved, as the result is.
+      sourceConnectionIds: revalidated.sourceConnectionIds ?? candidate.sourceConnectionIds,
     });
     if (out.length >= limit) break;
   }

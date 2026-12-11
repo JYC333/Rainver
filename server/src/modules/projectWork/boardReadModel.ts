@@ -8,12 +8,15 @@ import {
 import { dateIso, HttpError, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import {
   artifactReadSql,
+  contentAccessLevelSql,
   contentReadSql,
   runInheritedReadSql,
   runReadSql,
 } from "../access/contentAccessSql.js";
+import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
+import { artifactReadLevel } from "../artifacts/repository.js";
 import { assertProjectReadable, canWriteProject } from "../projects/access.js";
-import { completionFrom, taskCompletionState } from "./completion.js";
+import { completionFrom } from "./completion.js";
 import { declaredRequiredOutputs } from "./settlement.js";
 import { PERSON_ONLY_STATUSES, responsibleActorOf, responsibleAgentSql, responsibleUserSql } from "./responsibility.js";
 import { readProjectColumns, columnForTask, UNASSIGNED_COLUMN } from "../tasks/boardColumns.js";
@@ -36,6 +39,8 @@ interface BoardCardRow {
   priority: string;
   risk_level: string;
   due_at: string | null;
+  due_date_only: boolean;
+  start_after: string | null;
   updated_at: string;
   completed_at: string | null;
   blocked_reason: string | null;
@@ -63,17 +68,7 @@ export const ARCHIVED_CARD_STATUSES = ["cancelled"];
  */
 export const COLUMN_FOR_STATUS: Record<string, string> = { blocked: "in_progress" };
 
-const CARD_SELECT = `
-  SELECT t.id, t.title, t.column_id, t.status, t.priority, t.risk_level, t.due_at, t.updated_at, t.completed_at,
-         t.blocked_reason, t.required_outputs_json,
-         ${responsibleUserSql("t", "p")} AS responsible_user_id,
-         ${responsibleAgentSql("t")} AS responsible_agent_id,
-         ru.display_name AS responsible_user_name,
-         ra.name AS responsible_agent_name,
-         COALESCE(active.total, 0) AS active_run_count,
-         latest.status AS latest_run_status,
-         ev.recommendation AS evaluation_recommendation,
-         COALESCE(outputs.present, '{}') AS present_outputs
+const CARD_ACTORS_AND_ACTIVE_RUNS = `
     FROM tasks t
     JOIN projects p ON p.id = t.project_id AND p.space_id = t.space_id
     LEFT JOIN users ru ON ru.id = ${responsibleUserSql("t", "p")}
@@ -86,6 +81,20 @@ const CARD_SELECT = `
          AND ${runReadSql("$3")}
          AND r.status NOT IN ('succeeded', 'failed', 'degraded', 'cancelled', 'orphaned', 'waiting_for_review')
     ) active ON true
+`;
+
+const CARD_SELECT = `
+  SELECT t.id, t.title, t.column_id, t.status, t.priority, t.risk_level, t.due_at, t.due_date_only, t.start_after, t.updated_at, t.completed_at,
+         t.blocked_reason, t.required_outputs_json,
+         ${responsibleUserSql("t", "p")} AS responsible_user_id,
+         ${responsibleAgentSql("t")} AS responsible_agent_id,
+         ru.display_name AS responsible_user_name,
+         ra.name AS responsible_agent_name,
+         COALESCE(active.total, 0) AS active_run_count,
+         latest.status AS latest_run_status,
+         ev.recommendation AS evaluation_recommendation,
+         COALESCE(outputs.present, '{}') AS present_outputs
+${CARD_ACTORS_AND_ACTIVE_RUNS}
     LEFT JOIN LATERAL (
       SELECT r.id, r.status
         FROM task_runs tr
@@ -111,6 +120,27 @@ const CARD_SELECT = `
          AND ${artifactReadSql("$3")}
     ) outputs ON true
 `;
+
+export async function getProjectMovingCards(db: Queryable, identity: SpaceUserIdentity, projectId: string) {
+  await assertProjectReadable(db, identity.spaceId, projectId, identity.userId);
+  const rows = await db.query<Pick<BoardCardRow, "id" | "title" | "responsible_agent_id" | "responsible_user_id"
+    | "responsible_agent_name" | "responsible_user_name" | "active_run_count">>(
+    `SELECT t.id, t.title, ${responsibleUserSql("t", "p")} AS responsible_user_id,
+            ${responsibleAgentSql("t")} AS responsible_agent_id,
+            ru.display_name AS responsible_user_name, ra.name AS responsible_agent_name,
+            active.total AS active_run_count
+       ${CARD_ACTORS_AND_ACTIVE_RUNS}
+      WHERE t.space_id = $1 AND t.project_id = $2 AND t.deleted_at IS NULL
+        AND t.status NOT IN ('done', 'cancelled')
+        AND (t.status = 'in_progress' OR (${responsibleAgentSql("t")}) IS NOT NULL)
+        AND ${contentReadSql("task", "t", "$3")}
+      ORDER BY active.total DESC, t.updated_at DESC, t.id DESC LIMIT 6`,
+    [identity.spaceId, projectId, identity.userId],
+  );
+  return { cards: rows.rows.map(row => ({
+    id: row.id, title: row.title, active_run_count: Number(row.active_run_count), responsible: responsibleActorOf(row),
+  })) };
+}
 
 export async function getProjectBoard(
   db: Queryable,
@@ -150,6 +180,8 @@ export async function getProjectBoard(
       priority: row.priority,
       risk_level: row.risk_level,
       due_at: dateIso(row.due_at),
+      due_date_only: row.due_date_only,
+      start_after: dateIso(row.start_after),
       updated_at: dateIso(row.updated_at)!,
       completed_at: dateIso(row.completed_at),
       responsible: responsibleActorOf(row),
@@ -193,13 +225,47 @@ export async function getProjectBoard(
 }
 
 const WORK_VIEW_EVENT_LIMIT = 50;
+const RUN_ACCESS = contentResourceDefinition("run")!;
 const WORK_VIEW_RUN_LIMIT = 5;
 
-export async function getTaskWorkView(
+/** A Task's work view as its browser route serves it (`readTaskWorkView` with the default reach). */
+export async function getTaskWorkView(db: Queryable, identity: SpaceUserIdentity, taskId: string): Promise<TaskWorkViewResponse> {
+  return (await readTaskWorkView(db, identity, taskId)).view;
+}
+
+/**
+ * The objects a work view's evaluation and output types rest on (`readTaskWorkView`): the Run its evaluation is of
+ * (`evaluationRun`, null with no evaluation) and, for each present output type, the one Artifact that supplies it
+ * (`outputArtifacts`, the newest readable output of that type).
+ */
+export interface TaskWorkSupport { evaluationRun: string | null; outputArtifacts: string[] }
+
+/**
+ * A Task's work view with what supports it. `includeOversight: false` reads the whole view as the person alone — the
+ * Task, its latest execution Run's evaluation, its Runs, its present outputs and recent events, and the completion
+ * judged from exactly those — never widened by the Space's oversight (the personal Assistant's model copy,
+ * `tasks.work`). Read so, the evaluation is given only while the person reads its Run in full in their own right (it
+ * carries what was said of that Run's work), and an output counts only while its Artifact passes its own detail gate
+ * (`artifactReadLevel` as the person alone: its Room, research and retrieval origins, and a Source-derived body's Source
+ * item or snapshot origin without oversight): each is what a release pins through that object's own
+ * gate (`TaskWorkSupport`). The browser view keeps the default reach.
+ */
+export async function readTaskWorkView(
   db: Queryable,
   identity: SpaceUserIdentity,
   taskId: string,
-): Promise<TaskWorkViewResponse> {
+  options: {
+    includeOversight?: boolean;
+    /**
+     * Read as the person alone: the output Artifacts among these that may supply their type, in place of each one's own
+     * detail gate (the personal Assistant's model copy judges each by its release, `tasks.work`). One it leaves out
+     * supplies nothing, and an older readable output of its type may supply it instead.
+     */
+    admitsOutputs?: (artifactIds: readonly string[]) => Promise<ReadonlySet<string>>;
+  } = {},
+): Promise<{ view: TaskWorkViewResponse; support: TaskWorkSupport }> {
+  const own = options.includeOversight === false;
+  const reach = own ? { includeOversight: false } : undefined;
   const taskResult = await db.query<{
     id: string;
     project_id: string | null;
@@ -224,7 +290,7 @@ export async function getTaskWorkView(
        LEFT JOIN users ru ON ru.id = ${responsibleUserSql("t", "p")}
        LEFT JOIN agents ra ON ra.id = ${responsibleAgentSql("t")}
       WHERE t.space_id = $1 AND t.id = $2 AND t.deleted_at IS NULL
-        AND ${contentReadSql("task", "t", "$3")}`,
+        AND ${contentReadSql("task", "t", "$3", reach)}`,
     [identity.spaceId, taskId, identity.userId],
   );
   const task = taskResult.rows[0];
@@ -232,13 +298,13 @@ export async function getTaskWorkView(
 
   const declared = declaredRequiredOutputs(task.required_outputs_json);
 
-  const [evaluation, events, runs, presentOutputs, completion, links] = await Promise.all([
+  const [evaluation, events, runs, presentOutputs, links] = await Promise.all([
     // The evaluation of the latest **execution** Run — the same one completion
     // is judged against. Showing the Task's newest evaluation instead let a
     // planning Run's verdict render as "accept" directly above "no evaluation
     // has accepted the result".
-    db.query<{ id: string; recommendation: string | null; summary: string | null; created_at: string }>(
-      `SELECT e.id, e.recommendation, e.summary, e.created_at
+    db.query<{ id: string; run_id: string; recommendation: string | null; summary: string | null; created_at: string }>(
+      `SELECT e.id, e.run_id, e.recommendation, e.summary, e.created_at
          FROM task_evaluations e
         WHERE e.space_id = $1 AND e.task_id = $2
           AND e.run_id = (
@@ -247,10 +313,12 @@ export async function getTaskWorkView(
               JOIN runs r ON r.id = tr.run_id AND r.space_id = tr.space_id
              WHERE tr.task_id = $2 AND tr.space_id = $1
                AND tr.role NOT IN ('planning', 'review', 'merge')
-               AND ${runReadSql("$3")}
+               AND ${runReadSql("$3", "r", reach)}
              ORDER BY r.created_at DESC, r.id DESC
              LIMIT 1
           )
+          ${own ? `AND EXISTS (SELECT 1 FROM runs evaluated WHERE evaluated.id = e.run_id AND evaluated.space_id = e.space_id
+            AND ${contentAccessLevelSql({ definition: RUN_ACCESS, alias: "evaluated", userExpr: "$3", includeOversight: false })} = 'full')` : ""}
         ORDER BY e.created_at DESC, e.id DESC LIMIT 1`,
       [identity.spaceId, taskId, identity.userId],
     ),
@@ -268,8 +336,8 @@ export async function getTaskWorkView(
          LEFT JOIN users au ON au.id = a.user_id
          LEFT JOIN agents ag ON ag.id = a.agent_id
         WHERE e.space_id = $1 AND e.subject_type = 'task' AND e.subject_id = $2
-          AND ${runInheritedReadSql("e.data_json->>'run_id'", "e.space_id", "$3")}
-          AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(e.data_json->'reference_refs','[]'::jsonb)) work_ref WHERE NOT COALESCE(${referenceReadableSql("work_ref","$3","e.space_id","e.project_id")},false))
+          AND ${runInheritedReadSql("e.data_json->>'run_id'", "e.space_id", "$3", reach)}
+          AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(e.data_json->'reference_refs','[]'::jsonb)) work_ref WHERE NOT COALESCE(${referenceReadableSql("work_ref","$3","e.space_id","e.project_id",reach)},false))
         -- seq, not id: two events of one advancement chain are written in the
         -- same transaction and share a millisecond, and a v4 UUID tiebreak
         -- would order them at random, so the tab could call the earlier one
@@ -283,23 +351,21 @@ export async function getTaskWorkView(
          FROM task_runs tr
          JOIN runs r ON r.id = tr.run_id AND r.space_id = tr.space_id
         WHERE tr.space_id = $1 AND tr.task_id = $2
-          AND ${runReadSql("$3")}
+          AND ${runReadSql("$3", "r", reach)}
         ORDER BY r.created_at DESC, r.id DESC
         LIMIT ${WORK_VIEW_RUN_LIMIT}`,
       [identity.spaceId, taskId, identity.userId],
     ),
-    db.query<{ artifact_type: string }>(
-      `SELECT DISTINCT lower(a.artifact_type) AS artifact_type
+    // Newest first, so the first readable Artifact of a type is the one that supplies it.
+    db.query<{ id: string; artifact_type: string }>(
+      `SELECT DISTINCT a.id, lower(a.artifact_type) AS artifact_type, a.created_at
          FROM task_artifacts ta
          JOIN artifacts a ON a.id = ta.artifact_id AND a.space_id = ta.space_id
         WHERE ta.space_id = $1 AND ta.task_id = $2 AND ta.role = 'output'
-          AND ${artifactReadSql("$3")}`,
+          AND ${artifactReadSql("$3", "a", reach)}
+        ORDER BY a.created_at DESC, a.id DESC`,
       [identity.spaceId, taskId, identity.userId],
     ),
-    // The same rule the Board card and the manual-close gate use. Do not
-    // ask a different question. The tab would say a Task was ready while
-    // the write path refused to close it.
-    taskCompletionState(db, identity.spaceId, taskId, task.required_outputs_json, identity.userId),
     db.query<{ entity_type: string; entity_id: string; role: string }>(
       `SELECT entity_type, entity_id, role
          FROM task_entity_links l
@@ -311,7 +377,16 @@ export async function getTaskWorkView(
   ]);
 
   const evaluationRow = evaluation.rows[0];
-  return {
+  // The supplying Artifact of each type, by type. Read as the person alone, one its own detail gate refuses supplies none.
+  const supplying = new Map<string, string>();
+  const admitted = own && options.admitsOutputs ? await options.admitsOutputs(presentOutputs.rows.map(row => row.id)) : null;
+  for (const row of presentOutputs.rows) {
+    if (supplying.has(row.artifact_type)) continue;
+    if (admitted ? !admitted.has(row.id) : own && await artifactReadLevel(db, identity, row.id, { includeOversight: false }) === "deny") continue;
+    supplying.set(row.artifact_type, row.id);
+  }
+  const presentOutputTypes = new Set([...supplying.keys()].sort());
+  const view: TaskWorkViewResponse = {
     task: {
       id: task.id,
       project_id: task.project_id,
@@ -322,7 +397,11 @@ export async function getTaskWorkView(
       completed_at: dateIso(task.completed_at),
     },
     responsible: responsibleActorOf(task),
-    completion,
+    completion: completionFrom(
+      evaluationRow?.recommendation ?? null,
+      evaluationRow !== undefined,
+      declared.filter((token) => !presentOutputTypes.has(token)),
+    ),
     evaluation: evaluationRow
       ? {
         id: evaluationRow.id,
@@ -331,7 +410,7 @@ export async function getTaskWorkView(
         created_at: dateIso(evaluationRow.created_at)!,
       }
       : null,
-    present_outputs: presentOutputs.rows.map((row) => row.artifact_type),
+    present_outputs: [...presentOutputTypes],
     links: links.rows.map((row) => ({
       entity_type: row.entity_type,
       entity_id: row.entity_id,
@@ -354,5 +433,9 @@ export async function getTaskWorkView(
       role: row.role,
       created_at: dateIso(row.created_at)!,
     })),
+  };
+  return {
+    view,
+    support: { evaluationRun: evaluationRow?.run_id ?? null, outputArtifacts: [...presentOutputTypes].map(type => supplying.get(type)!) },
   };
 }

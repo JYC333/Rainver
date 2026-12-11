@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createThreadEventNormalizer } from "../src/modules/hosts/threadEventNormalization.js";
 import { createVendorEventNormalizer } from "../src/modules/runs/runtimeEventNormalization.js";
 import { projectRunEventTurn } from "../src/modules/runs/turnProjection.js";
@@ -60,6 +60,27 @@ describe("repeated ACP progress", () => {
     expect(events).toHaveLength(3);
     expect(events.at(-1)).toMatchObject({ status: "succeeded", tool_result_summary: "42 passed" });
     expect(normalizer.pushAcpProtocolEvent(progress)).toHaveLength(0); // late progress cannot reopen a completed call
+  });
+
+  it("throttles changing output with repeated in-progress status and persists completion immediately", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    try {
+      const normalizer = createThreadEventNormalizer();
+      const events = normalizer.pushAcpProtocolEvent(frame("tool_call", { status: "pending", rawOutput: "starting" }));
+      for (let index = 0; index < 1000; index++) {
+        events.push(...normalizer.pushAcpProtocolEvent(frame("tool_call_update", {
+          status: "in_progress", rawOutput: `output ${index}`,
+        })));
+      }
+      expect(events).toMatchObject([
+        { status: "pending" }, { status: "in_progress", tool_result_summary: "output 0" },
+      ]);
+      expect(normalizer.pushAcpProtocolEvent(frame("tool_call_update", { status: "completed" })))
+        .toMatchObject([{ status: "succeeded", tool_result_summary: "output 999" }]);
+      expect(normalizer.finish()).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("publishes each terminal semantic transition once even when the runtime repeats it", () => {

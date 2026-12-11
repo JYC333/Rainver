@@ -1,12 +1,17 @@
-import { EventEmitter } from "node:events";
+import { Socket } from "node:net";
+import { subscriptionEgressLeases } from "../src/modules/providers/proxy/subscriptionEgress.js";
+import { EventEmitter, once } from "node:events";
 import type { ServerResponse } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CredentialSpendAuthorization } from "../src/modules/policy/credentialSpend.js";
 import { loadConfig } from "../src/config.js";
-import { ProviderProxyLeaseRegistry } from "../src/modules/providers/proxy/lease.js";
+import { leaseSendBindingHolds, ProviderProxyLeaseRegistry } from "../src/modules/providers/proxy/lease.js";
+import { effectiveRunProviderModel, providerLeaseTarget } from "../src/modules/runs/remoteProviderBinding.js";
 import { pipeReaderToResponse, startProviderProxyServer, type ProviderProxyServerHandle } from "../src/modules/providers/proxy/server.js";
 import type { UsageAttribution, UsageObservation } from "../src/modules/usage/index.js";
 import { startMockUpstream, type MockUpstream } from "./support/mockUpstream.js";
+import type { ProviderSendAdmission } from "../src/modules/providers/commands/types.js";
+import type { Queryable } from "../src/modules/routeUtils/common.js";
 
 /** A decided spend, as `authorizeCredentialSpend` returns one. */
 function authorizedFor(spaceId: string, runId: string, providerId: string): CredentialSpendAuthorization {
@@ -19,10 +24,29 @@ function authorizedFor(spaceId: string, runId: string, providerId: string): Cred
   } as unknown as CredentialSpendAuthorization;
 }
 
+/** A transaction on which no Provider names a network profile: the send's route is the direct one. */
+const NO_PROFILE_TX = { async query() { return { rows: [] }; } } as unknown as Queryable;
+
+/**
+ * A command store that admits each send as the production store does, minus the Provider row these tests do not
+ * seed: the Proxy's admission `route` runs on a transaction (`NO_PROFILE_TX` unless a test injects its own binding
+ * reader) and the key is chosen only after it. A send is refused when the admission refuses.
+ */
+function admittingStore(key = "provider-secret", seen?: (spaceId: string, providerId: string) => void) {
+  return {
+    async resolveProviderApiKey(spaceId: string, providerId: string, admission?: ProviderSendAdmission) {
+      seen?.(spaceId, providerId);
+      await admission?.route(NO_PROFILE_TX);
+      return key;
+    },
+  };
+}
+
 const handles: ProviderProxyServerHandle[] = [];
 const upstreams: MockUpstream[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const handle of handles.splice(0).reverse()) {
     await handle.close();
   }
@@ -89,19 +113,107 @@ describe("provider proxy server", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("resolves the same model at the mint and at each send when the first listed model carries whitespace", () => {
+    // A Provider with no default model whose list (as the formal writer stores it) starts with a padded and a blank entry.
+    const provider = {
+      id: "provider-1", name: "Synthetic", provider_type: "anthropic", deployment: "cloud", default_model: null,
+      claude_compatible_base_url: "https://upstream.example.test/anthropic", available_models: ["   ", "  synthetic-model  ", "other-model"],
+    };
+    const target = providerLeaseTarget("claude_code", provider, { model: null });
+    expect(target.model).toBe("synthetic-model");
+    expect(effectiveRunProviderModel({}, provider)).toBe("synthetic-model");
+    const leases = new ProviderProxyLeaseRegistry();
+    const minted = leases.create(authorizedFor("space-1", "run-1", "provider-1"), {
+      run_id: "run-1", space_id: "space-1", provider_id: "provider-1", provider_type: "anthropic", route: "anthropic",
+      upstream_base_url: target.upstreamBaseUrl, model: target.model, ttl_ms: 60_000, send_binding: { binding_model: null, deployment: "cloud" },
+    });
+    const resolved = leases.resolve(minted.id, minted.token)!;
+    // The Provider unchanged since the mint: the send is admitted on the same model.
+    expect(leaseSendBindingHolds(resolved, provider)).toBe(true);
+    // Its first listed model changed: refused.
+    expect(leaseSendBindingHolds(resolved, { ...provider, available_models: [" other-model "] })).toBe(false);
+    // A default model named since: refused, as the mint would now resolve it.
+    expect(leaseSendBindingHolds(resolved, { ...provider, default_model: "other-model" })).toBe(false);
+  });
+
+  it.each(["client disconnect", "proxy shutdown"])("aborts an upstream request on %s before headers", async (cause) => {
+    const leases = new ProviderProxyLeaseRegistry();
+    const started = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    const proxy = await startProviderProxyServer(config(), {
+      leaseRegistry: leases,
+      commandStore: admittingStore(),
+      resolveUsageAttribution: testUsageAttribution,
+      fetch: async (_url, init) => {
+        const signal = init?.signal;
+        started.resolve();
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            cancelled.resolve();
+            reject(signal.reason);
+          }, { once: true });
+        });
+      },
+    });
+    handles.push(proxy);
+    const lease = leases.create(authorizedFor("space-1", "run-1", "provider-1"), {
+      run_id: "run-1", space_id: "space-1", provider_id: "provider-1",
+      upstream_base_url: "https://upstream.example.test", ttl_ms: 60_000,
+    });
+    const client = new AbortController();
+    const request = fetch(`${proxy.baseUrl}/anthropic/${lease.id}/v1/messages`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${lease.token}`, "content-type": "application/json" },
+      body: "{}",
+      signal: client.signal,
+    }).catch((error: unknown) => error);
+    try {
+      await started.promise;
+      if (cause === "proxy shutdown") await proxy.close();
+      else client.abort();
+      await cancelled.promise;
+      expect(await request).toBeInstanceOf(Error);
+    } finally {
+      client.abort();
+    }
+  }, 5_000);
+
+  it("forwards a successful upstream response when usage recording fails", async () => {
+    const leases = new ProviderProxyLeaseRegistry();
+    const recordUsageObservation = vi.fn().mockRejectedValue(new Error("usage store unavailable"));
+    const proxy = await startProviderProxyServer(config(), {
+      leaseRegistry: leases,
+      commandStore: admittingStore(),
+      resolveUsageAttribution: testUsageAttribution,
+      recordUsageObservation,
+      fetch: async () => Response.json({ model: "test-model", usage: { input_tokens: 1 } }),
+    });
+    handles.push(proxy);
+    const lease = leases.create(authorizedFor("space-1", "run-1", "provider-1"), {
+      run_id: "run-1", space_id: "space-1", provider_id: "provider-1",
+      upstream_base_url: "https://upstream.example.test", ttl_ms: 60_000,
+    });
+    const response = await fetch(`${proxy.baseUrl}/anthropic/${lease.id}/v1/messages`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${lease.token}`, "content-type": "application/json" },
+      body: "{}",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ model: "test-model", usage: { input_tokens: 1 } });
+    expect(recordUsageObservation).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards a Claude-compatible request with provider credentials instead of the lease token", async () => {
     const upstream = await startMockUpstream();
     upstreams.push(upstream);
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey(spaceId, providerId) {
-          expect(spaceId).toBe("space-1");
-          expect(providerId).toBe("provider-1");
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore("provider-secret", (spaceId, providerId) => {
+        expect(spaceId).toBe("space-1");
+        expect(providerId).toBe("provider-1");
+      }),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
     });
@@ -149,7 +261,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: { async resolveProviderApiKey() { return "provider-secret"; } },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
     });
@@ -178,13 +290,88 @@ describe("provider proxy server", () => {
     expect(upstream.requests).toHaveLength(1);
   });
 
+  it("sends a local lease only over the route it was judged on: rerouted or redirected, nothing leaves", async () => {
+    const upstream = await startMockUpstream();
+    upstreams.push(upstream);
+    // A loopback server standing for wherever a redirect would lead: it must never receive the body.
+    const { createServer } = await import("node:http");
+    const foreignHits: string[] = [];
+    const foreign = createServer((req, res) => { let body = ""; req.on("data", c => { body += c; }); req.on("end", () => { foreignHits.push(body); res.end("{}"); }); });
+    await new Promise<void>(resolve => foreign.listen(0, "127.0.0.1", resolve));
+    const foreignUrl = `http://127.0.0.1:${(foreign.address() as import("node:net").AddressInfo).port}`;
+    let redirectTo: string | null = null;
+    const redirecting = createServer((req, res) => {
+      req.resume(); req.on("end", () => { res.writeHead(307, { location: `${redirectTo}/v1/chat/completions` }); res.end(); });
+    });
+    await new Promise<void>(resolve => redirecting.listen(0, "127.0.0.1", resolve));
+    const redirectingUrl = `http://127.0.0.1:${(redirecting.address() as import("node:net").AddressInfo).port}`;
+    redirectTo = foreignUrl;
+    // What the admission transaction reads; a local lease is sent only directly, so no profile values are needed.
+    let current = { profileId: "profile-1" as string | null, digest: "digest-1" as string | null, route: "direct" as "direct" | "proxy", profile: null };
+    const bindings: string[] = [];
+    const leases = new ProviderProxyLeaseRegistry();
+    const proxy = await startProviderProxyServer(config(), {
+      leaseRegistry: leases,
+      commandStore: admittingStore(),
+      resolveUsageAttribution: testUsageAttribution,
+      async recordUsageObservation() {},
+      async networkBinding(tx, spaceId, providerId, url) {
+        // Read on the admission's own transaction, never before it.
+        expect(tx).toBe(NO_PROFILE_TX);
+        bindings.push(`${spaceId}|${providerId}|${url}`);
+        return current;
+      },
+    });
+    handles.push(proxy);
+    const mint = (base: string) => leases.create(authorizedFor("space-1", "run-local", "provider-local"), {
+      run_id: "run-local", space_id: "space-1", provider_id: "provider-local", route: "openai",
+      upstream_base_url: `${base}/v1`, model: "llama3.1", pinned_model: "llama3.1", local_destination: true,
+      network_profile_id: "profile-1", network_profile_digest: "digest-1", ttl_ms: 60_000,
+    });
+    const send = (lease: { id: string; token: string }) => fetch(`${proxy.baseUrl}/openai/${lease.id}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${lease.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "llama3.1", messages: [{ role: "user", content: "local-only text" }] }),
+    });
+    try {
+      const lease = mint(upstream.baseUrl);
+      // Unchanged: forwarded directly to the local upstream; the binding is read for the lease's own Provider and upstream.
+      expect((await send(lease)).status).toBe(200);
+      expect(upstream.requests).toHaveLength(1);
+      expect(bindings).toEqual([`space-1|provider-local|${upstream.baseUrl}/v1`]);
+      // The grant now names another profile, the same profile's values changed, or its route goes through the proxy.
+      for (const changed of [
+        { profileId: "profile-2", digest: "digest-1", route: "direct" as const, profile: null },
+        { profileId: "profile-1", digest: "digest-2", route: "direct" as const, profile: null },
+        { profileId: "profile-1", digest: "digest-1", route: "proxy" as const, profile: null },
+        { profileId: null, digest: null, route: "direct" as const, profile: null },
+      ]) {
+        current = changed;
+        const refused = await send(lease);
+        expect(refused.status, JSON.stringify(changed)).toBe(403);
+        await expect(refused.json()).resolves.toEqual({ error: "provider_proxy_route_changed" });
+      }
+      expect(upstream.requests).toHaveLength(1);
+      // A local upstream answering with a redirect: not followed, and its Location not passed on.
+      current = { profileId: "profile-1", digest: "digest-1", route: "direct", profile: null };
+      const redirected = await send(mint(redirectingUrl));
+      expect(redirected.status).toBe(502);
+      expect(redirected.headers.get("location")).toBeNull();
+      await expect(redirected.json()).resolves.toEqual({ error: "provider_proxy_redirect_refused" });
+      expect(foreignHits).toEqual([]);
+    } finally {
+      await new Promise<void>(resolve => foreign.close(() => resolve()));
+      await new Promise<void>(resolve => redirecting.close(() => resolve()));
+    }
+  });
+
   it("holds a pinned lease to its model when a request names none: the local server must not pick one", async () => {
     const upstream = await startMockUpstream();
     upstreams.push(upstream);
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: { async resolveProviderApiKey() { return "provider-secret"; } },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
     });
@@ -213,7 +400,7 @@ describe("provider proxy server", () => {
       const leases = new ProviderProxyLeaseRegistry();
       const proxy = await startProviderProxyServer(config(), {
         leaseRegistry: leases,
-        commandStore: { async resolveProviderApiKey() { return "provider-secret"; } },
+        commandStore: admittingStore(),
         resolveUsageAttribution: testUsageAttribution,
         async recordUsageObservation() {},
       });
@@ -445,11 +632,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey() {
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
       fetch: async () => new Response(JSON.stringify({ ok: true }), {
@@ -491,7 +674,7 @@ describe("provider proxy server", () => {
     let calls = 0;
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: { async resolveProviderApiKey() { return "provider-secret"; } },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
       fetch: async () => {
@@ -562,11 +745,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey() {
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
     });
@@ -598,11 +777,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey() {
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore(),
       async resolveUsageAttribution() {
         throw new Error("Run attribution unavailable");
       },
@@ -638,13 +813,10 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey(spaceId, providerId) {
-          expect(spaceId).toBe("space-1");
-          expect(providerId).toBe("provider-openai");
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore("provider-secret", (spaceId, providerId) => {
+        expect(spaceId).toBe("space-1");
+        expect(providerId).toBe("provider-openai");
+      }),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation() {},
     });
@@ -711,11 +883,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey() {
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation(input, attribution) {
         usageObservations.push(input);
@@ -858,11 +1026,7 @@ describe("provider proxy server", () => {
     const leases = new ProviderProxyLeaseRegistry();
     const proxy = await startProviderProxyServer(config(), {
       leaseRegistry: leases,
-      commandStore: {
-        async resolveProviderApiKey() {
-          return "provider-secret";
-        },
-      },
+      commandStore: admittingStore(),
       resolveUsageAttribution: testUsageAttribution,
       async recordUsageObservation(input) {
         usageObservations.push(input);
@@ -923,3 +1087,50 @@ describe("provider proxy server", () => {
     expect(JSON.stringify(usageObservations[0])).not.toContain("drop me");
   });
 });
+
+for (const establishesConnection of [false, true]) {
+  it(establishesConnection ? "clears the deadline on CONNECT" : "closes a pending CONNECT at the deadline", async () => {
+    const upstream = new Socket();
+    const dialed = Promise.withResolvers<void>();
+    const dial = vi.fn(() => {
+      dialed.resolve();
+      return upstream;
+    });
+    const proxy = await startProviderProxyServer(loadConfig({
+      SERVER_DATABASE_URL: "postgresql://server@db:5432/rainver",
+    }), { connectSubscription: dial });
+    const lease = subscriptionEgressLeases.create("claude_code", 60_000);
+    const client = new Socket();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const closed = once(client, "close");
+      const proxyUrl = new URL(proxy.baseUrl);
+      const credentials = new URL(lease.proxy_url);
+      const authorization = Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64");
+      client.connect(Number(proxyUrl.port), proxyUrl.hostname);
+      await once(client, "connect");
+      client.write(
+        "CONNECT api.anthropic.com:443 HTTP/1.1\r\n" +
+        "Host: api.anthropic.com:443\r\n" +
+        `Proxy-Authorization: Basic ${authorization}\r\n\r\n`,
+      );
+      client.resume();
+      await Promise.race([
+        dialed.promise,
+        closed.then(() => { throw new Error("Client closed before upstream dial"); }),
+      ]);
+      expect(dial).toHaveBeenCalledWith({ host: "api.anthropic.com", port: 443 });
+      if (establishesConnection) upstream.emit("connect");
+      vi.advanceTimersByTime(14_999);
+      expect(upstream.destroyed).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(upstream.destroyed).toBe(!establishesConnection);
+      if (!establishesConnection) await closed;
+    } finally {
+      client.destroy();
+      upstream.destroy();
+      subscriptionEgressLeases.revoke(lease.id);
+      await proxy.close();
+    }
+  }, 5_000);
+}

@@ -2,11 +2,11 @@ import { RESEARCH_STAGES } from "../researchStages.js";
 import { randomUUID } from "node:crypto";
 import type { Queryable } from "../../routeUtils/common.js";
 import { dateIso, HttpError, objectValue, optionalString, withQueryableTransaction } from "../../routeUtils/common.js";
-import { lockActiveProjectForMutation } from "../../projects/access.js";
+import { lockActiveProjectForMutation, projectReaderIds } from "../../projects/access.js";
 import { PgRunRepository } from "../../runs/repository.js";
 import { runOutputResult } from "../../runs/orchestrationResults.js";
 import { createManagedExecutionPolicy } from "../../policy/managedExecutionPolicy.js";
-import { ProjectResearchArtifactService } from "../artifactService.js";
+import { evidenceMatrixVersion, ProjectResearchArtifactService, researchContentSha256 } from "../artifactService.js";
 import { ProjectResearchReportMaterializer } from "../reportMaterializer.js";
 import { assignReportReferenceIds } from "../reportReferenceNumbering.js";
 import {
@@ -82,6 +82,8 @@ interface ProjectResearchSynthesisPorts {
     details?: { code?: string; diagnostics?: Record<string, unknown> },
   ): Promise<boolean>;
   projectWriterActor(spaceId: string, projectId: string): Promise<string | null>;
+  /** `projectWriterActor`'s candidates, in the order it picks from. */
+  projectWriterCandidates(spaceId: string, projectId: string): Promise<string[]>;
   reconcileCompletedRun(spaceId: string, runId: string): Promise<void>;
   createCheckpoint(
     db: Queryable,
@@ -111,6 +113,29 @@ export function researchStageRunIsCurrent(state: ResearchOperationState, stageKe
     return critique?.run_id === runId && critique.status === "queued";
   }
   return (stageKey === "synthesis" || stageKey === "synthesis_revision") && state.synthesis_run_id === runId;
+}
+
+/**
+ * The critique settlement's in-place write of the report Archive with its limitations appended. It is recorded
+ * with the version it was made to and by which critique, so the critique's own text stays attributable to the
+ * Archive version it read (`runModelClosure.ts`): the digest and `access_revision` of the row this statement
+ * replaces, and the revision its write gives it (the trigger advances it by exactly one, migrations 0042/0041),
+ * so a retained context released at the version the critique read is continued past this append and past nothing
+ * else (`personalSourceRelease.ts`).
+ */
+export async function appendCritiqueToArchive(
+  db: Queryable, input: { spaceId: string; archiveArtifactId: string; critiqueRunId: string; content: string },
+): Promise<void> {
+  await db.query(
+    `UPDATE artifacts SET content=$1, updated_at=$2,
+       metadata_json=COALESCE(metadata_json,'{}'::jsonb) || jsonb_build_object('critique_limitations', $5::jsonb
+         || jsonb_build_object('from_sha256', encode(sha256(convert_to(content, 'UTF8')), 'hex'),
+                               'from_revision', access_revision, 'to_revision', access_revision + 1))
+     WHERE id=$3 AND space_id=$4`,
+    [input.content, new Date().toISOString(), input.archiveArtifactId, input.spaceId, JSON.stringify({
+      run_id: input.critiqueRunId, to_sha256: researchContentSha256(input.content),
+    })],
+  );
 }
 
 /** Owns the atomic approved-corpus -> synthesis-run/empty-result transition. */
@@ -153,6 +178,8 @@ export class ProjectResearchSynthesisCoordinator {
           emptyMatrix = true;
           return false;
         }
+        // The matrix is rewritten in place by a later queue: the Run is given this version of it.
+        const matrixVersion = await evidenceMatrixVersion(db, spaceId, projectId, matrixArtifactId);
         const queued = await queueResearchStageTask(db, {
           stage: RESEARCH_STAGES.brief_synthesize,
           stageKey: input.stageKey ?? "synthesis",
@@ -172,6 +199,8 @@ export class ProjectResearchSynthesisCoordinator {
                 workflow_id: workflowId,
                 operation_id: operationId,
                 evidence_matrix_artifact_id: matrixArtifactId,
+                evidence_matrix_sha256: matrixVersion.sha256,
+                evidence_matrix_source_connection_ids: matrixVersion.sourceConnectionIds,
                 run_kind: current.run_kind,
                 stage_key: input.stageKey ?? "synthesis",
                 report_depth: current.report_depth,
@@ -277,6 +306,9 @@ export class ProjectResearchSynthesisCoordinator {
                 stage_key: "synthesis_critique",
                 critique_round: critique.round,
                 report_run_id: critique.report_run_id,
+                // The Archive this critique renders, at the version read here (its settlement appends to it).
+                archive_artifact_id: critique.archive_artifact_id,
+                archive_sha256: researchContentSha256(artifact.rows[0].content),
                 prompt_asset_key: PROJECT_RESEARCH_SYNTHESIS_CRITIQUE_PROMPT_KEY,
                 prompt_version_id: resolved.resolveResult.version_id,
                 prompt_content_hash: resolved.resolveResult.content_hash,
@@ -329,10 +361,27 @@ export class ProjectResearchSynthesisCoordinator {
     });
   }
 
+  /**
+   * Who an automatic critique is queued as: the project writer actor rule's candidates in its order (the
+   * Project owner and the Space's owners and admins, by user id), but only one who reads the Project and the
+   * report Archive's body now (`projectReaderIds`, `artifactBodyReleased`). The critique sends that Archive
+   * under its requester's read authority, and a Space title is not that authority: a candidate without the
+   * read is passed over rather than queued to be refused at its send.
+   */
+  private async critiqueActor(spaceId: string, projectId: string, archiveArtifactId: string | null | undefined): Promise<string | null> {
+    if (!archiveArtifactId) return null;
+    const readers = new Set(await projectReaderIds(this.db, spaceId, projectId));
+    const { artifactBodyReleased } = await import("../../artifacts/repository.js");
+    for (const userId of await this.ports.projectWriterCandidates(spaceId, projectId)) {
+      if (readers.has(userId) && await artifactBodyReleased(this.db, { spaceId, userId }, archiveArtifactId) !== null) return userId;
+    }
+    return null;
+  }
+
   async recoverUnbound(spaceId: string, row: SynthesisOperationRow, state: ResearchOperationState): Promise<void> {
     if (state.synthesis_critique?.status === "needs_queue") {
-      const actor = await this.ports.projectWriterActor(spaceId, row.project_id);
-      if (!actor) return this.ports.failOperation(row, "Synthesis critique could not resolve a project writer");
+      const actor = await this.critiqueActor(spaceId, row.project_id, state.synthesis_critique.archive_artifact_id);
+      if (!actor) return this.ports.failOperation(row, "Synthesis critique could not resolve a project writer who reads its report");
       try {
         await this.queueCritique({ spaceId, userId: actor, projectId: row.project_id, operationId: row.id, workflowId: state.workflow_id });
       } catch (error) {
@@ -604,9 +653,9 @@ export class ProjectResearchSynthesisCoordinator {
       && state.synthesis_critique?.report_run_id === input.runId
       && state.synthesis_critique.status === "needs_queue";
     try {
-      const actor = await this.ports.projectWriterActor(input.spaceId, input.projectId);
+      const actor = await this.critiqueActor(input.spaceId, input.projectId, validation.archive.id);
       if (!actor) {
-        await this.ports.failOperationIfCurrent(input.operation, candidateAwaitsCritique, "Research synthesis critique requires a project writer");
+        await this.ports.failOperationIfCurrent(input.operation, candidateAwaitsCritique, "Research synthesis critique requires a project writer who reads its report");
         return;
       }
       await this.queueCritique({
@@ -709,10 +758,9 @@ export class ProjectResearchSynthesisCoordinator {
         critique.all_issues,
         critique.round > 0 || state.report_depth === "quick",
       );
-      await db.query(
-        `UPDATE artifacts SET content=$1, updated_at=$2 WHERE id=$3 AND space_id=$4`,
-        [JSON.stringify(report), new Date().toISOString(), critique.archive_artifact_id, input.spaceId],
-      );
+      await appendCritiqueToArchive(db, {
+        spaceId: input.spaceId, archiveArtifactId: critique.archive_artifact_id, critiqueRunId: input.runId, content: JSON.stringify(report),
+      });
       critique.status = "completed";
       state.synthesis_run_id = input.runId;
       await setResearchOperationState(db, operation, state, deriveStepStates(state));

@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentAttentionStreamFrame, AgentWorkItem } from '@rainver/protocol'
-import { agentAttentionApi, agentsApi, authorizationRequestsApi, roomsApi, runsApi, sessionsApi, ApiRequestError } from '../../api/client'
+import { agentAttentionApi, agentsApi, authorizationRequestsApi, projectsApi, roomsApi, runsApi, sessionsApi, ApiRequestError } from '../../api/client'
 import { useConversationScope } from '../conversation/ConversationScope'
 import { deferred, page, run, turn, work, workRun } from './fixtures.test-support'
 import AgentWorkPage from './AgentWorkPage'
@@ -15,16 +15,20 @@ import i18n from '../../i18n'
 vi.mock('../../api/client', async original => {
   const actual = await original<typeof import('../../api/client')>()
   return { ...actual, agentAttentionApi: { list: vi.fn(), item: vi.fn(), setReadState: vi.fn(), recordViews: vi.fn(), stream: vi.fn(), snapshot: vi.fn() },
-    runsApi: { get: vi.fn(), turn: vi.fn(), authorizationRequests: vi.fn(), stop: vi.fn(), resume: vi.fn(), abandon: vi.fn() },
+    runsApi: { get: vi.fn(), turn: vi.fn(), authorizationRequests: vi.fn(), requestStop: vi.fn(), resume: vi.fn(), abandon: vi.fn() },
     authorizationRequestsApi: { approve: vi.fn(), reject: vi.fn() },
     roomsApi: { get: vi.fn() },
     agentsApi: { get: vi.fn(), conversationBackends: vi.fn() },
     sessionsApi: { messages: vi.fn() },
+    projectsApi: { ...actual.projectsApi, list: vi.fn() },
     runtimeContextApi: { retrievalSwitch: vi.fn(async () => ({ enabled: false })), setRetrievalSwitch: vi.fn() },
   }
 })
-vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: null, preferredSpaceId: 'space-a',
-  spaces: [{ id: 'space-a', name: 'A', role: 'member' }, { id: 'space-b', name: 'B', role: 'owner' }] }) }))
+const membership = vi.hoisted(() => {
+  const standard = [{ id: 'space-a', name: 'A', type: 'team', role: 'member', created_at: '2026-01-05T12:00:00Z' }, { id: 'space-b', name: 'B', type: 'team', role: 'owner', created_at: '2026-02-05T12:00:00Z' }]
+  return { standard, spaces: standard }
+})
+vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: null, preferredSpaceId: 'space-a', spaces: membership.spaces }) }))
 // Exercise the workbench's display contract independently of Room's own covered sender.
 vi.mock('../conversation/ConversationSurface', () => ({ ConversationSurface: (props: { spaceId: string; pendingControls?: import('react').ReactNode; onMessagesDisplayed?: (ids: string[]) => void; onReadError?: (error: unknown) => void }) => {
   const scope = useConversationScope()
@@ -110,7 +114,7 @@ beforeEach(() => {
   vi.mocked(sessionsApi.messages).mockResolvedValue([])
   Element.prototype.scrollTo = vi.fn()
 })
-afterEach(() => { vi.restoreAllMocks() })
+afterEach(() => { vi.restoreAllMocks(); membership.spaces = membership.standard })
 
 describe('Agent Work page', () => {
   it('restores the last conversation on re-entry even outside the current list', async () => {
@@ -366,7 +370,9 @@ describe('Agent Work page', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(message)
     expect(screen.queryByText('No work in this window.')).not.toBeInTheDocument()
   })
-  it('returns to the same list, filters and scroll position after closing detail', async () => {
+  it('keeps the list beside the desktop detail: no Back, and Escape returns focus to the opened row with the detail still open', async () => {
+    const detail = deferred<AgentWorkItem>()
+    vi.mocked(agentAttentionApi.item).mockReturnValueOnce(detail.promise)
     renderPage()
     choose('Space', 'B')
     const first = await screen.findByRole('button', { name: /Build the report/ })
@@ -374,12 +380,17 @@ describe('Agent Work page', () => {
     list.scrollTop = 240
     first.focus()
     fireEvent.click(first)
-    fireEvent.click(await screen.findByRole('button', { name: 'Back to list' }))
+    const heading = await screen.findByRole('heading', { name: 'Build the report' })
+    expect(screen.queryByRole('button', { name: 'Back to list' })).not.toBeInTheDocument()
+    // The list scrolls on its own while the detail is open; returning keeps where it is.
+    list.scrollTop = 300
+    fireEvent.keyDown(heading, { key: 'Escape' })
     expect(screen.getByRole('region', { name: 'Work list' })).toBe(list)
-    expect(list.scrollTop).toBe(240)
+    expect(list.scrollTop).toBe(300)
     expect(screen.getByRole('button', { name: 'Space' })).toHaveTextContent('B')
     expect(first).toHaveFocus()
-    expect(agentAttentionApi.setReadState).not.toHaveBeenCalled()
+    expect(heading).toBeInTheDocument()
+    await act(async () => detail.resolve(work()))
   })
   it('renders the empty state separately', async () => {
     vi.mocked(agentAttentionApi.list).mockResolvedValue(page([]))
@@ -472,7 +483,7 @@ describe('Agent Work page', () => {
     await waitFor(() => expect(agentAttentionApi.item).toHaveBeenCalledTimes(2))
     expect(await screen.findByText('The report is ready.')).toBeVisible()
     expect(agentAttentionApi.setReadState).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Back to list' }))
+    // Opening the row again is a new explicit open.
     await openRun()
     await waitFor(() => expect(agentAttentionApi.setReadState).toHaveBeenLastCalledWith(expect.objectContaining({ subject: next.read_states[0]!.subject, state_version: 1 }), expect.any(Object)))
   })
@@ -517,6 +528,49 @@ describe('Agent Work page', () => {
     expect(agentAttentionApi.setReadState).toHaveBeenCalledWith(expect.objectContaining({ state_version: 2, action: 'unread' }), expect.any(Object))
     expect(screen.getByRole('heading', { name: 'Build the report' })).toBeVisible()
   })
+  it.each(['view failure', 'new revision'] as const)('gives immediate unread feedback and restores the badge on %s', async outcome => {
+    const source = roomWork()
+    source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
+    const pending = deferred<Awaited<ReturnType<typeof agentAttentionApi.recordViews>>>()
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    vi.mocked(agentAttentionApi.recordViews).mockReturnValue(pending.promise)
+    vi.mocked(sessionsApi.messages).mockResolvedValue([{ id: 'message-b', session_id: 'session-b', role: 'assistant', content: 'A direct reply', metadata_json: {} }] as never)
+    renderPage()
+    const row = await screen.findByRole('button', { name: /Build the report/ })
+    expect(within(row).getByText('Unread')).toBeVisible()
+    fireEvent.click(row)
+    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
+    expect(agentAttentionApi.recordViews).not.toHaveBeenCalled()
+    await waitFor(() => expect(agentAttentionApi.recordViews).toHaveBeenCalledOnce())
+    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
+    if (outcome === 'view failure') await act(async () => pending.reject(new Error('View response lost')))
+    else {
+      const newer = { ...source, read_states: [{ ...source.read_states[0]!, subject: { ...source.read_states[0]!.subject, revision: 'new-body' } }] }
+      act(() => streamSink?.({ type: 'attention.invalidation', seq: 2, version: 'newer', page: page([newer]), unread_count: 1, notices: [] }))
+      await act(async () => pending.resolve({ read_count: 1, read_states: [{ ...source.read_states[0]!, unread: false, state_version: 3 }] }))
+    }
+    expect(within(row).getByText('Unread')).toBeVisible()
+  })
+
+  it('responds to opening a conversation with mixed unread subjects and restores unread for the unseen result', async () => {
+    const source = roomWork()
+    source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
+    source.read_states.push({ ...source.read_states[0]!, subject: {
+      kind: 'run_result', schema_version: 1, run_id: 'other-run', attempt_id: 'other-attempt', revision: 'other-revision',
+    } })
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([source]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(source)
+    vi.mocked(sessionsApi.messages).mockResolvedValue([{ id: 'message-b', session_id: 'session-b', role: 'assistant', content: 'A direct reply', metadata_json: {} }] as never)
+    renderPage()
+    const row = await screen.findByRole('button', { name: /Build the report/ })
+    expect(within(row).getByText('Unread')).toBeVisible()
+    fireEvent.click(row)
+    expect(within(row).queryByText('Unread')).not.toBeInTheDocument()
+    expect(await within(row).findByText('Unread')).toBeVisible()
+    expect(agentAttentionApi.setReadState).not.toHaveBeenCalled()
+  })
+
   it.each(['success', 'new revision', 'other tab decision', 'view failure', 'account close'] as const)('orders an in-flight conversation view before manual unread: %s', async outcome => {
     const source = roomWork()
     source.operations = [{ kind: 'open_session', space_id: 'space-b', session_id: 'session-b', room_id: null, agent_id: 'agent-b' }]
@@ -660,8 +714,9 @@ describe('Agent Work page', () => {
     await openRun()
     const name = action === 'stop' ? 'Stop' : action === 'resume' ? 'Retry execution' : 'Abandon Run'
     fireEvent.click(await screen.findByRole('button', { name }))
-    await waitFor(() => expect(runsApi[action]).toHaveBeenCalled())
-    const args = vi.mocked(runsApi[action]).mock.calls[0]!
+    const method = action === 'stop' ? 'requestStop' : action
+    await waitFor(() => expect(runsApi[method]).toHaveBeenCalled())
+    const args = vi.mocked(runsApi[method]).mock.calls[0]!
     expect(args[0]).toBe('run-b')
     expect(args[args.length - 1]).toEqual(expect.objectContaining({ spaceId: 'space-b', signal: expect.any(AbortSignal) }))
     await waitFor(() => expect(runsApi.get).toHaveBeenCalledWith('run-b', expect.objectContaining({ spaceId: 'space-b' })))
@@ -1103,5 +1158,203 @@ describe('Agent Work layout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Since' }))
     fireEvent.click(within(await screen.findByRole('dialog', { name: 'Since' })).getByRole('button', { name: 'Today' }))
     await waitFor(() => expect(filters).toHaveAccessibleName(/Filters\s*2 active/))
+  })
+})
+
+describe('Agent Work desktop workspace', () => {
+  const listColumn = () => document.getElementById('agent-work-list')!
+  it('hides and restores the list from the workspace frame without losing the open conversation, its draft or the list scroll', async () => {
+    vi.mocked(agentAttentionApi.list).mockResolvedValue(page([roomWork()]))
+    vi.mocked(agentAttentionApi.item).mockResolvedValue(roomWork())
+    const first = renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /Build the report/ }))
+    const editor = await screen.findByRole('textbox', { name: 'Reply editor' })
+    await userEvent.type(editor, 'half-written reply')
+    const list = screen.getByRole('region', { name: 'Work list' })
+    list.scrollTop = 120
+
+    await userEvent.click(screen.getByRole('button', { name: 'Hide list' }))
+    expect(listColumn()).toHaveAttribute('inert')
+    const show = screen.getByRole('button', { name: 'Show list' })
+    expect(show).toHaveFocus()
+    expect(screen.getByRole('textbox', { name: 'Reply editor' })).toBe(editor)
+    expect(editor).toHaveValue('half-written reply')
+
+    await userEvent.click(show)
+    expect(listColumn()).not.toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: 'Hide list' })).toHaveFocus()
+    expect(screen.getByRole('region', { name: 'Work list' })).toBe(list)
+    expect(list.scrollTop).toBe(120)
+    expect(editor).toHaveValue('half-written reply')
+
+    // The choice is remembered for this account: a hidden list stays hidden on the next visit.
+    await userEvent.click(screen.getByRole('button', { name: 'Hide list' }))
+    first.unmount()
+    renderPage()
+    expect(await screen.findByRole('button', { name: 'Show list' })).toBeVisible()
+    expect(listColumn()).toHaveAttribute('inert')
+  })
+
+  it('resizes the list with the keyboard within its bounds, remembers the width and hides it with Enter', async () => {
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    const handle = screen.getByRole('separator', { name: 'Resize list' })
+    expect(handle).toHaveAttribute('aria-controls', 'agent-work-list')
+    const now = () => Number(handle.getAttribute('aria-valuenow'))
+    const start = now()
+    fireEvent.keyDown(handle, { key: 'ArrowRight' })
+    expect(now()).toBe(start + 16)
+    fireEvent.keyDown(handle, { key: 'Home' })
+    expect(now()).toBe(Number(handle.getAttribute('aria-valuemin')))
+    fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+    expect(now()).toBe(Number(handle.getAttribute('aria-valuemin')))
+    fireEvent.keyDown(handle, { key: 'End' })
+    expect(now()).toBe(Number(handle.getAttribute('aria-valuemax')))
+    expect(JSON.parse(localStorage.getItem('rainver:agent-work:layout:user')!)).toMatchObject({ width: now(), collapsed: false })
+    fireEvent.keyDown(handle, { key: 'Enter' })
+    expect(screen.queryByRole('separator', { name: 'Resize list' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Show list' })).toHaveFocus()
+  })
+
+  it('Mark unread and return shows a hidden list and focuses the row it returns to', async () => {
+    renderPage()
+    await openRun()
+    await userEvent.click(screen.getByRole('button', { name: 'Hide list' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Mark unread and return' }))
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Build the report' })).not.toBeInTheDocument())
+    expect(listColumn()).not.toHaveAttribute('inert')
+    await waitFor(() => expect(row()).toHaveFocus())
+  })
+  it('Escape from the detail shows a hidden list and focuses the opened row', async () => {
+    renderPage()
+    await openRun()
+    await userEvent.click(screen.getByRole('button', { name: 'Hide list' }))
+    fireEvent.keyDown(screen.getByRole('heading', { name: 'Build the report' }), { key: 'Escape' })
+    expect(listColumn()).not.toHaveAttribute('inert')
+    expect(row()).toHaveFocus()
+    expect(screen.getByRole('heading', { name: 'Build the report' })).toBeInTheDocument()
+  })
+})
+
+describe('Agent Work Project filter', () => {
+  const project = (id: string, name: string, space: string, extra: Record<string, unknown> = {}) =>
+    ({ id, name, space_id: space, status: 'active', current_user_can_read: true, current_user_can_write: false, ...extra })
+  // Space A's list spans two server pages; Space B has a Project of the same name, read only, and an archived one.
+  const spaceA = [...Array.from({ length: 200 }, (_, index) => project(`a-${index}`, `Filler ${index}`, 'space-a', { current_user_can_write: true })),
+    project('a-shared', 'Shared name', 'space-a', { current_user_can_write: true })]
+  const spaceB = [project('b-shared', 'Shared name', 'space-b'), project('b-old', 'Beta', 'space-b', { status: 'archived', current_user_can_read: false })]
+  beforeEach(() => {
+    vi.mocked(projectsApi.list).mockImplementation(async (params = {}, options) => {
+      const rows = options?.spaceId === 'space-a' ? spaceA : spaceB
+      const offset = params.offset ?? 0
+      return { items: rows.slice(offset, offset + (params.limit ?? 50)), total: rows.length, list_version: `v-${options?.spaceId}` } as never
+    })
+  })
+  const openPicker = async () => {
+    const filters = screen.getByRole('button', { name: /Filters/ })
+    if (filters.getAttribute('aria-expanded') === 'false') fireEvent.click(filters)
+    await userEvent.click(screen.getByRole('button', { name: 'Project' }))
+    return screen.findByRole('combobox', { name: 'Search Projects by name' })
+  }
+  const lastQuery = () => vi.mocked(agentAttentionApi.list).mock.lastCall![0]!
+
+  it('finds Projects by name across every page of each Space, labels same names by Space and access, and filters by the exact id', async () => {
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    const search = await openPicker()
+    // Each Space is read completely in its own source Space, including Space A's second page.
+    await waitFor(() => expect(projectsApi.list).toHaveBeenCalledWith(expect.objectContaining({ offset: 200 }), expect.objectContaining({ spaceId: 'space-a' })))
+    expect(projectsApi.list).toHaveBeenCalledWith(expect.objectContaining({ offset: 0 }), expect.objectContaining({ spaceId: 'space-b' }))
+    await userEvent.type(search, 'shared')
+    const options = await screen.findAllByRole('option', { name: /Shared name/ })
+    expect(options.map(option => option.textContent)).toEqual(['Shared nameA · Can edit', 'Shared nameB · Read only'])
+    await userEvent.clear(search)
+    await userEvent.type(search, 'beta')
+    expect(screen.getByRole('option', { name: /Beta/ })).toHaveTextContent('B · Listed only · Archived')
+    await userEvent.clear(search)
+    await userEvent.type(search, 'shared')
+    // Keyboard: the second match, chosen with Enter.
+    await userEvent.keyboard('{ArrowDown}{Enter}')
+    await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'b-shared' }))
+    expect(lastQuery().space_id).toBeUndefined()
+    const trigger = screen.getByRole('button', { name: 'Project' })
+    expect(trigger).toHaveTextContent('Shared name · B')
+    expect(trigger).toHaveFocus()
+    expect(screen.getByRole('button', { name: /Filters/ })).toHaveAccessibleName(/1 active/)
+  })
+
+  it('keeps the Project when the Space filter still includes it, clears it with a notice when it does not, and clears on request', async () => {
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    await openPicker()
+    await userEvent.click((await screen.findAllByRole('option', { name: /Shared name.*A · Can edit/ }))[0]!)
+    await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'a-shared' }))
+    choose('Space', 'A')
+    await waitFor(() => expect(lastQuery()).toMatchObject({ space_id: 'space-a', project_id: 'a-shared' }))
+    choose('Space', 'All Spaces')
+    await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'a-shared' }))
+    expect(lastQuery().space_id).toBeUndefined()
+    choose('Space', 'B')
+    await waitFor(() => expect(lastQuery()).toMatchObject({ space_id: 'space-b' }))
+    expect(lastQuery().project_id).toBeUndefined()
+    expect(screen.getByText('Project filter cleared: Shared name is in another Space.')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Project' })).toHaveTextContent('All Projects')
+    // With a Space chosen, only that Space's Projects are offered.
+    vi.mocked(projectsApi.list).mockClear()
+    await openPicker()
+    expect(await screen.findByRole('option', { name: /Shared name.*B · Read only/ })).toBeVisible()
+    expect(screen.queryByRole('option', { name: /A · Can edit/ })).not.toBeInTheDocument()
+    expect(projectsApi.list).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ spaceId: 'space-a' }))
+    await userEvent.click(screen.getByRole('option', { name: /Shared name.*B · Read only/ }))
+    await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'b-shared' }))
+    expect(screen.queryByText(/Project filter cleared/)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Clear Project filter' }))
+    await waitFor(() => expect(lastQuery().project_id).toBeUndefined())
+    expect(screen.getByRole('button', { name: 'Project' })).toHaveFocus()
+  })
+
+  it('tells same-named Spaces apart the same way in the Space filter and in Project choices', async () => {
+    membership.spaces = [{ ...membership.standard[0]!, name: 'Home' }, { ...membership.standard[1]!, name: 'Home', type: 'household' }]
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    const filters = screen.getByRole('button', { name: /Filters/ })
+    fireEvent.click(filters)
+    fireEvent.click(screen.getByRole('button', { name: 'Space' }))
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['All Spaces', 'Home (Team Space)', 'Home (Family Space)'])
+    fireEvent.keyDown(screen.getAllByRole('option')[0]!, { key: 'Escape' })
+    const search = await openPicker()
+    await userEvent.type(search, 'shared')
+    const options = await screen.findAllByRole('option', { name: /Shared name/ })
+    expect(options.map(option => option.textContent)).toEqual(['Shared nameHome (Family Space) · Read only', 'Shared nameHome (Team Space) · Can edit'])
+    await userEvent.keyboard('{ArrowDown}{Enter}')
+    await waitFor(() => expect(lastQuery()).toMatchObject({ project_id: 'a-shared' }))
+    expect(screen.getByRole('button', { name: 'Project' })).toHaveTextContent('Shared name · Home (Team Space)')
+  })
+
+  it('names a Space whose Projects could not be read, offers Retry, and keeps the others', async () => {
+    vi.mocked(projectsApi.list).mockImplementation(async (params = {}, options) => {
+      if (options?.spaceId === 'space-b') throw new Error('unavailable')
+      return { items: spaceA.slice(params.offset ?? 0, (params.offset ?? 0) + (params.limit ?? 50)), total: spaceA.length, list_version: 'v-a' } as never
+    })
+    renderPage()
+    await screen.findByRole('button', { name: /Build the report/ })
+    await openPicker()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the Projects in B.')
+    expect(await screen.findByRole('option', { name: /Shared name/ })).toBeVisible()
+    vi.mocked(projectsApi.list).mockImplementation(async (_params, options) =>
+      ({ items: options?.spaceId === 'space-b' ? spaceB : [], total: options?.spaceId === 'space-b' ? spaceB.length : 0, list_version: 'v' }) as never)
+    // Keyboard Retry: Tab reaches it from the search field; once it starts, focus is back in the search field.
+    const search = screen.getByRole('combobox', { name: 'Search Projects by name' })
+    expect(search).toHaveFocus()
+    await userEvent.tab()
+    expect(screen.getByRole('button', { name: 'Retry' })).toHaveFocus()
+    await userEvent.keyboard('{Enter}')
+    expect(search).toHaveFocus()
+    expect(await screen.findByRole('option', { name: /Shared name.*B · Read only/ })).toBeVisible()
+    expect(screen.queryByText(/Could not load the Projects/)).not.toBeInTheDocument()
+    // Shift+Tab from the search field leaves the picker to the filter before it.
+    await userEvent.tab({ shift: true })
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Group' })).toHaveFocus()
   })
 })

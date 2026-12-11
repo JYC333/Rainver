@@ -1,7 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom'
+
+import { setSpaceContext } from '../../../api/transport'
+import type { NoteMove } from '../notes-tree/model'
+
+let dropNotes: ((moves: NoteMove[]) => void) | undefined
+vi.mock('../notes-tree/NotesTree', async importOriginal => {
+  const { default: Tree } = await importOriginal<typeof import('../notes-tree/NotesTree')>()
+  return { default: (props: React.ComponentProps<typeof Tree>) => {
+    dropNotes = props.onDropNotes
+    return <Tree {...props} />
+  } }
+})
 
 // ── Mocks (hoisted by vitest above the imports below) ──────────────────────
 vi.mock('../../../contexts/SpaceContext', () => ({
@@ -72,6 +84,10 @@ vi.mock('../../../api/client', () => {
       delete: vi.fn(),
     },
     notesTreeApi: {
+      entries: vi.fn(async (ids: string[] | null) => {
+        const page = await notesApi.list({ status: 'active', ...(ids ? { collection_ids: ids } : {}) })
+        return { items: page.items, next_cursor: null }
+      }),
       reorder: vi.fn().mockResolvedValue({ kind: 'notes', updated: 0 }),
     },
     notesApi: {
@@ -79,6 +95,7 @@ vi.mock('../../../api/client', () => {
       get: vi.fn().mockResolvedValue(null),
       create: vi.fn(),
       update: vi.fn(),
+      updateReceipt: vi.fn(),
       delete: vi.fn(),
       purgeDeleted: vi.fn(),
       links: vi.fn().mockResolvedValue([]),
@@ -157,7 +174,7 @@ import { KNOWLEDGE_SECTIONS } from '../KnowledgeSectionHeader'
 import { readLastKnowledgeSection, rememberKnowledgeSection } from '../utils'
 import { MODULE_REGISTRY } from '../../registry'
 import { RAIL_ITEMS } from '../../../core/navigation'
-import { ApiRequestError, notesApi, notesCollectionsApi } from '../../../api/client'
+import { ApiRequestError, notesApi, notesCollectionsApi, notesTreeApi } from '../../../api/client'
 import type { EntityLink, Note } from '../../../types/api'
 import i18n from '../../../i18n'
 import { fmt } from '../utils'
@@ -228,6 +245,8 @@ function makeLink(overrides: Partial<EntityLink> = {}): EntityLink {
 }
 
 beforeEach(() => {
+  setSpaceContext('personal-1')
+  sessionStorage.clear()
   sessionStorage.clear()
   vi.clearAllMocks()
 })
@@ -339,6 +358,52 @@ describe('Knowledge routing', () => {
     expect(within(tree).getByText('Archive')).toBeInTheDocument()
     expect(tree).not.toHaveTextContent('system_role')
     expect(screen.getByLabelText('Switch Knowledge section')).toBeInTheDocument()
+  })
+
+  it('reveals the optimistic list when its older read finishes before the move', async () => {
+    const note = makeNote({ id: 'moving', title: 'Moving note', placements: [{ collection_id: 'col-inbox', sort_order: 0 }] })
+    type Page = Awaited<ReturnType<typeof notesApi.list>>
+    const empty = { items: [], total: 0, limit: 200, offset: 0 }
+    let finishList!: (page: Page) => void
+    let finishMove!: () => void
+    const staleList = new Promise<Page>(resolve => { finishList = resolve })
+    vi.mocked(notesTreeApi.reorder).mockImplementationOnce(() => new Promise(resolve => {
+      finishMove = () => resolve({ kind: 'notes', updated: 1 })
+    }))
+    vi.mocked(notesApi.list).mockImplementation(async params => {
+      if (params?.collection_id === 'col-custom') return staleList
+      return { ...empty, items: [note], total: 1 }
+    })
+    try {
+      renderAt('/spaces/personal-1/knowledge/notes')
+      const tree = await screen.findByLabelText('Notes organization')
+      await within(tree).findByRole('button', { name: 'Moving note' })
+      fireEvent.click(within(tree).getByRole('button', { name: 'Client Research' }))
+      await waitFor(() => expect(notesApi.list).toHaveBeenCalledWith(expect.objectContaining({ collection_id: 'col-custom' })))
+      act(() => dropNotes?.([{ noteId: 'moving', fromCollectionId: 'col-inbox', collectionId: 'col-custom', sortOrder: 0 }]))
+      await waitFor(() => expect(notesTreeApi.reorder).toHaveBeenCalled())
+      await act(async () => finishList(empty))
+      expect(screen.getByRole('heading', { name: 'Moving note' })).toBeInTheDocument()
+    } finally {
+      vi.mocked(notesApi.list).mockResolvedValue(empty)
+      await act(async () => finishMove?.())
+    }
+  })
+
+  it('loads active notes past the first tree page', async () => {
+    const firstPage = Array.from({ length: 200 }, (_, index) => makeNote({ id: `recent-${index}` }))
+    const older = makeNote({ id: 'older-note', title: 'Older tree note', placements: [{ collection_id: 'col-inbox', sort_order: 0 }] })
+    vi.mocked(notesTreeApi.entries)
+      .mockResolvedValueOnce({ items: firstPage, next_cursor: 'next' })
+      .mockResolvedValueOnce({ items: [older], next_cursor: null })
+    try {
+      renderAt('/spaces/personal-1/knowledge/notes')
+      await waitFor(() => expect(notesTreeApi.entries).toHaveBeenCalledWith(null, 'next'))
+      const tree = await screen.findByLabelText('Notes organization')
+      expect(await within(tree).findByRole('button', { name: 'Older tree note' })).toBeInTheDocument()
+    } finally {
+      vi.mocked(notesApi.list).mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0 })
+    }
   })
 
   it('creates a normal folder without exposing system metadata in the request', async () => {
@@ -800,9 +865,14 @@ describe('Knowledge routing', () => {
 
       const gammaTreeItem = within(tree).getByRole('button', { name: 'Gamma note' })
       fireEvent.click(gammaTreeItem, { shiftKey: true })
+      vi.mocked(notesApi.list).mockClear()
+      vi.mocked(notesApi.list).mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0 })
       fireEvent.keyDown(gammaTreeItem, { key: 'Delete' })
 
       await waitFor(() => expect(notesApi.delete).toHaveBeenCalledTimes(3))
+      await waitFor(() => expect(notesApi.list).toHaveBeenCalledWith(expect.objectContaining({
+        collection_id: 'col-inbox', status: 'active', offset: 0,
+      })))
       expect(confirmSpy).not.toHaveBeenCalled()
       expect(notesApi.delete).toHaveBeenCalledWith('note-alpha')
       expect(notesApi.delete).toHaveBeenCalledWith('note-beta')
@@ -868,10 +938,11 @@ describe('Knowledge routing', () => {
       plain_text: 'Markdown body',
       status: 'active',
     }))
-    vi.mocked(notesApi.update).mockResolvedValueOnce(makeNote({
-      id: 'note-markdown',
-      title: 'Markdown note edited',
-      status: 'active',
+    vi.mocked(notesApi.updateReceipt).mockResolvedValueOnce({
+      id: 'note-markdown', space_id: 'personal-1', version: 2, project_ids: [],
+    })
+    vi.mocked(notesApi.get).mockResolvedValueOnce(makeNote({
+      id: 'note-markdown', title: 'Markdown note edited', version: 2,
     }))
 
     renderAt('/spaces/personal-1/knowledge/notes/note-markdown')
@@ -884,14 +955,14 @@ describe('Knowledge routing', () => {
 
     await waitFor(
       () =>
-        expect(notesApi.update).toHaveBeenCalledWith('note-markdown', expect.objectContaining({
+        expect(notesApi.updateReceipt).toHaveBeenCalledWith('note-markdown', expect.objectContaining({
           title: 'Markdown note edited',
           content_format: 'prosemirror_json',
           content_schema_version: 1,
-        }),expect.any(String)),
+        }), expect.any(String), { spaceId: 'personal-1' }),
       { timeout: 2000 },
     )
-    const payload = vi.mocked(notesApi.update).mock.calls[0][1]
+    const payload = vi.mocked(notesApi.updateReceipt).mock.calls[0][1]
     expect(payload).toHaveProperty('content_json')
     expect(payload).not.toHaveProperty('status')
     expect(payload).not.toHaveProperty('plain_text')

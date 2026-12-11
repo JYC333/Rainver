@@ -1,4 +1,5 @@
 import type { RunSettlementReason } from "@rainver/protocol";
+import { isRunOutputCheck } from "../runs/verification/requiredOutputs.js";
 import { artifactReadSql } from "../access/contentAccessSql.js";
 import { withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { resolveServiceActorId } from "../../db/actorResolver.js";
@@ -70,16 +71,12 @@ export function declaredRequiredOutputs(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const tokens: string[] = [];
   for (const entry of value) {
-    const raw = typeof entry === "string"
-      ? entry
-      : entry && typeof entry === "object"
-        ? String(
-            (entry as Record<string, unknown>).artifact_type
-              ?? (entry as Record<string, unknown>).type
-              ?? (entry as Record<string, unknown>).name
-              ?? "",
-          )
-        : "";
+    const fields = entry && typeof entry === "object"
+      ? entry as Record<string, unknown>
+      : undefined;
+    const raw = String(fields?.artifact_type ?? (isRunOutputCheck(entry)
+      ? ""
+      : typeof entry === "string" ? entry : fields?.type ?? fields?.name ?? ""));
     const token = raw.trim().toLowerCase();
     if (token) tokens.push(token);
   }

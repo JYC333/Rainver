@@ -7,7 +7,7 @@ not store a fourth. Do not conflate them.
 |---|---|---|---|
 | **ModelProvider API key** | API keys for in-process LLM calls (OpenAI, Anthropic, …) | AES-256-GCM ciphertext in a DB `Credential` row | this doc |
 | **Managed subscription OAuth** | Instance-admin Claude Pro/Max and OpenAI Codex subscription credentials for in-process calls | AES-256-GCM OAuth envelope in a DB `Credential` row | this doc |
-| **Gmail OAuth (personal, read-only)** | A person's Gmail `gmail.readonly` refresh/access token pair for their own connection | AES-256-GCM in the same `credentials` table, `credential_type="gmail_oauth"`, `secret_ref` prefix `gmail_oauth:v1:`, AAD bound to credential and connection id; deleted on disconnect, never sent to Google's revoke endpoint | [modules/sources.md](../modules/sources.md) "Personal Gmail connections" |
+| **Gmail OAuth (personal, read-only)** | A person's Gmail `gmail.readonly` refresh/access token pair for their own connection | AES-256-GCM in the same `credentials` table, `credential_type="gmail_oauth"`, `secret_ref` prefix `gmail_oauth:v1:`, AAD bound to credential and its original connection ID; one unscoped credential per owner and Gmail account, shared by the owner’s Space bindings; deleted on disconnect, never sent to Google's revoke endpoint | [modules/sources.md](../modules/sources.md) "Personal Gmail connections" |
 | **Custom Source fetch credential** | Header-based credential (API key / bearer token) for an Sources Custom Source's outbound fetches | AES-256-GCM ciphertext in the same DB `credentials` table, distinct `credential_type` and `secret_ref` prefix | [modules/sources.md](../modules/sources.md), [architecture/SOURCE_CUSTOM_SOURCE_HANDLERS.md](SOURCE_CUSTOM_SOURCE_HANDLERS.md) |
 
 A vendor CLI's login is the one Rainver does **not** hold. A CLI runs only on
@@ -86,7 +86,7 @@ The plaintext API key is **never** stored. The encrypted material lives in:
 | Table | Field | Holds |
 |---|---|---|
 | `model_providers` | `owner_user_id`, `credential_id` (FK) | user-owned provider resource and pointer to the **primary** Credential row. `config_json` does **not** contain the key (any `encrypted_key` is popped before persist). |
-| `credentials` | `owner_user_id`, `secret_ref`, `metadata_json` | user-owned encrypted material. API keys use `model_provider_api_key:v1:…` with `credential_type="api_key"`. Managed subscriptions use `model_provider_oauth:v1:…` with `credential_type="subscription_oauth"`; only secret-free quota snapshots live in metadata. |
+| `credentials` | `owner_user_id`, `secret_ref`, `metadata_json` | user-owned encrypted material. API keys use `model_provider_api_key:v1:…` with `credential_type="api_key"`. Managed subscriptions use `model_provider_oauth:v1:…` with `credential_type="subscription_oauth"`; only secret-free quota snapshots live in provider metadata. |
 | `model_provider_space_grants` | grant metadata | explicit provider-to-space grants. Grant rows carry active-space `enabled`, `is_default`, and `network_profile_id` semantics. |
 | `model_provider_credentials` | pool membership | 1→N credential **pool** per provider: position, enabled, rotation health (`healthy`, `cooldown_until`, `last_failure_class`, request/failure counters). Holds **no secret material** — only FKs to `credentials`. The primary credential is lazily enrolled as the position-0 member. |
 | `provider_task_policies` | per-task chains | one ordered provider/model chain per (space, task) for auxiliary tasks (reflector, checkpoint extractor, …). No secret material. |

@@ -65,6 +65,11 @@ export const runs = pgTable("runs", {
 	runType: varchar("run_type", { length: 32 }).notNull(),
 	triggerOrigin: varchar("trigger_origin", { length: 32 }).notNull(),
 	status: varchar({ length: 32 }).notNull(),
+	/**
+	 * Bumped by the `runs_status_version` trigger on every status change, so two
+	 * reads of one Run can be ordered by server state, never by arrival or clock.
+	 */
+	statusVersion: integer("status_version").default(0).notNull(),
 	mode: varchar({ length: 32 }).notNull(),
 	prompt: text(),
 	instruction: text(),
@@ -91,6 +96,13 @@ export const runs = pgTable("runs", {
 	visibility: varchar({ length: 32 }).default('space_shared').notNull(),
 	accessLevel: varchar("access_level", { length: 16 }).default('full').notNull(),
 	hasContextTaint: boolean("has_context_taint").default(false).notNull(),
+	/**
+	 * Grant generation of the Run's read policy: advanced by the `runs_access_revision` trigger (migration 0040)
+	 * on any change of Space, Project, owner, visibility or access level, by every writer. With the reader's
+	 * grant row it is what a released Run is continued under: a revocation followed by a re-grant leaves a
+	 * different revision, so text released under the earlier grant is never continued as if under the later one.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 	contextTaintJson: jsonb("context_taint_json"),
 	source: varchar({ length: 32 }),
 	observabilityLevel: varchar("observability_level", { length: 64 }),
@@ -660,7 +672,7 @@ export const runEvents = pgTable("run_events", {
 	index("ix_run_events_error_code").using("btree", table.errorCode.asc().nullsLast()),
 	index("ix_run_events_event_type").using("btree", table.eventType.asc().nullsLast()),
 	index("ix_run_events_proposal_id").using("btree", table.proposalId.asc().nullsLast()),
-	index("ix_run_events_run_id").using("btree", table.runId.asc().nullsLast()),
+	index("ix_run_events_run_event_index").on(table.runId, table.eventIndex),
 	index("ix_run_events_space_id").using("btree", table.spaceId.asc().nullsLast()),
 	index("ix_run_events_status").using("btree", table.status.asc().nullsLast()),
 	index("ix_run_events_step_id").using("btree", table.stepId.asc().nullsLast()),

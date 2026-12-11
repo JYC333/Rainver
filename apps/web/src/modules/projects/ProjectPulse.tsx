@@ -1,3 +1,4 @@
+import { ProjectWeeklyReview } from './ProjectWeeklyReview'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, CircleAlert, CircleDot, Compass, Loader2, RefreshCw, User } from 'lucide-react'
 import { toast } from 'sonner'
@@ -5,7 +6,7 @@ import { projectsApi } from '../../api/client'
 import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
 import { errMsg } from '../../lib/utils'
 import { SpaceLink as Link } from '../../core/spaceNav'
-import type { ProjectBoard, ProjectOverview, ProjectWorkUpdate } from '../../types/api'
+import type { ProjectOverview, ProjectWorkUpdate } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -13,7 +14,7 @@ import { Skeleton } from '../../components/ui/skeleton'
 import { inProjectHref, projectTaskHref } from './taskHref'
 // Pulse renders the Research Area's sentence —
 // "848/873 materials classified" — rather than a second, quieter version.
-import { researchOperationDetail, researchOperationPercent, researchOperationStage, researchStageIndex } from './FocusResearchWorkbench'
+import { researchOperationDetail, researchOperationPercent, researchOperationStage, researchStageIndex } from './researchOperationProgress'
 
 /**
  * What is actually going on, before anyone opens the Board.
@@ -43,11 +44,6 @@ const ATTENTION_CLASS_LABELS: Record<(typeof ATTENTION_CLASS_ORDER)[number], str
   uncertain: 'The Agent was unsure',
 }
 
-/** A Task nobody is working on any more is not "in progress". */
-const SETTLED_STATUSES = new Set(['done', 'cancelled'])
-
-
-
 export default function ProjectPulse({
   projectId,
   overview,
@@ -65,7 +61,7 @@ export default function ProjectPulse({
    */
   onDefineGoal?: () => void
 }) {
-  const [board, setBoard] = useState<ProjectBoard | null>(null)
+  const [moving, setMoving] = useState<Awaited<ReturnType<typeof projectsApi.getMovingCards>>['cards']>([])
   const [updates, setUpdates] = useState<ProjectWorkUpdate[]>([])
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
@@ -80,13 +76,13 @@ export default function ProjectPulse({
     setFailed(false)
     try {
       const [nextBoard, nextUpdates] = await Promise.all([
-        projectsApi.getBoard(projectId),
+        projectsApi.getMovingCards(projectId),
         projectsApi.updates(projectId, { limit: 3 }),
       ])
       // A late answer for a Project the person has since left says nothing
       // about the one they are looking at.
       if (showingRef.current !== projectId||version!==readVersion.current) return
-      setBoard(nextBoard)
+      setMoving(nextBoard.cards)
       setUpdates(nextUpdates.items)
     } catch (error) {
       if(showingRef.current!==projectId||version!==readVersion.current)return
@@ -101,13 +97,12 @@ export default function ProjectPulse({
   }, [projectId])
 
 
-  useEffect(()=>{void load()},[load])
 
   const refresh = useCallback(async () => {
     await load(true)
     onOverviewChanged?.()
   }, [load, onOverviewChanged])
-  useProjectLiveRefresh(projectId,refresh)
+  useProjectLiveRefresh(projectId, refresh, true, load)
 
   if (loading) return <Skeleton className="h-40 w-full" />
 
@@ -127,12 +122,6 @@ export default function ProjectPulse({
 
   const attention = [...(overview?.attention ?? [])].sort((a, b) =>
     (SEVERITY_ORDER[a.severity ?? 'normal'] ?? 2) - (SEVERITY_ORDER[b.severity ?? 'normal'] ?? 2))
-  const moving = (board?.cards ?? [])
-    .filter(card => !SETTLED_STATUSES.has(card.status))
-    .filter(card => card.responsible.kind === 'agent' || card.status === 'in_progress')
-    .sort((a, b) => b.active_run_count - a.active_run_count)
-    .slice(0, 6)
-
   // One list, whatever the work is. A Task and a research Operation are both
   // in progress. Reading only the Board makes a long research acquisition
   // look idle. The overview already carries the unfinished operations.
@@ -144,6 +133,7 @@ export default function ProjectPulse({
 
   return (
     <>
+      <div className="flex justify-end"><ProjectWeeklyReview projectId={projectId} /></div>
       {/* Setup, above the situation and spaced like the page's other blocks:
           as grid cells these sat closer to each other than to the goal card
           above them. */}

@@ -64,6 +64,17 @@ describe("markdownToReaderDocument", () => {
 });
 
 describe("normalizeReaderDocument", () => {
+  it("keeps the text and siblings of a block whose JSON type cannot be coerced to a string", () => {
+    const input = JSON.parse(`{"type":"doc","content":[
+      {"type":"paragraph","content":[{"type":"text","text":"before"}]},
+      {"type":{"toString":null},"content":[{"type":"text","text":"middle"}]},
+      {"type":"paragraph","content":[{"type":"text","text":"after"}]}
+    ]}`);
+    const result = normalizeReaderDocumentBounded(input);
+    expect(result.truncated).toBe(false);
+    expect(result.document.content.map(readerNodeText)).toEqual(["before", "middle", "after"]);
+  });
+
   it("degrades an unsupported node to its text instead of rejecting the document", () => {
     const doc = normalizeReaderDocument({ type: "doc", content: [
       { type: "paragraph", content: [{ type: "text", text: "kept" }] },
@@ -149,6 +160,13 @@ describe("Reader document node budget", () => {
     const result = normalizeReaderDocumentBounded({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Hi" }] }] });
     expect(result.truncated).toBe(false);
     expect(result.document.content).toHaveLength(1);
+  });
+
+  it("counts malformed inline entries and stops before text beyond the limit", () => {
+    const content = [{ type: "text", text: "kept" }, ...Array(READER_MAX_NODES).fill(null), { type: "text", text: "past limit" }];
+    const result = normalizeReaderDocumentBounded({ type: "doc", content: [{ type: "paragraph", content }] });
+    expect(result.truncated).toBe(true);
+    expect(readerNodeText(result.document)).toBe("kept");
   });
 
   it("stops reading a wider-than-budget document and says so", () => {

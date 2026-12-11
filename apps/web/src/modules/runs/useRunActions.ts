@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { authorizationRequestsApi, runsApi, type RequestOptions } from '../../api/client'
 import type { AuthorizationRequest, Run } from '../../types/api'
 import { errMsg } from '../../lib/utils'
+import { runActionActivity } from '../agent_work/localActivity'
+import { useLocalActivityReporter } from '../agent_work/useLocalActivity'
 
 export type RunAction = { kind: 'stop' | 'resume' | 'abandon'; reason?: string }
   | { kind: 'quota_recovery'; autoContinue: boolean; switchModel?: boolean }
@@ -38,6 +40,7 @@ export function useRunActions(runId: string, scope: RequestOptions, onChanged: (
   const identity = `${scope.spaceId ?? ''}:${runId}`
   const currentIdentity = useRef(identity)
   currentIdentity.current = identity
+  const reportActivity = useLocalActivityReporter()
 
   useEffect(() => {
     setBusy(null)
@@ -60,10 +63,16 @@ export function useRunActions(runId: string, scope: RequestOptions, onChanged: (
     setBusy(action)
     setError(null)
     setRefreshError(null)
+    // The Agent Work row for this exact Run shows the command until it is answered.
+    const kind = runActionActivity(action.kind)
+    const activity = kind ? reportActivity({ kind, spaceId: scope.spaceId, runId, requestId: 'requestId' in action ? action.requestId : null }) : null
+    // The hint lives no longer than the scope that issued it: a discarded or aborted scope (another
+    // Run or Space, account change, unmount) ends it at once, even while a slow request is still out.
+    if (activity) options.signal?.addEventListener('abort', activity.end, { once: true })
     try {
       try {
         switch (action.kind) {
-          case 'stop': await runsApi.stop(runId, options); break
+          case 'stop': await runsApi.requestStop(runId, options); break
           case 'quota_recovery':
             if (action.switchModel) await runsApi.quotaRecovery(runId, action.autoContinue, options, true)
             else await runsApi.quotaRecovery(runId, action.autoContinue, options)
@@ -81,18 +90,28 @@ export function useRunActions(runId: string, scope: RequestOptions, onChanged: (
       if (!current()) return false
       // The command is applied. A failed reread is reported separately so the
       // person is not invited to repeat a command that already took effect.
+      let confirmedStatus: string | null = null
       try {
         const run = await runsApi.get(runId, options)
+        confirmedStatus = run.status
         if (current()) await changed.current(run)
       } catch (cause) {
         if (current()) setRefreshError(errMsg(cause))
       }
-      return current()
+      // A scope discarded or aborted while the reread was out (another Run or Space, an
+      // account change, unmount) no longer owns this command's feedback: the hint ends in
+      // `finally` rather than a late answer confirming it. While current, the accepted command
+      // confirms the hint even when the reread failed; the reread only adds the status it saw.
+      if (!current()) return false
+      activity?.confirm({ runStatus: confirmedStatus })
+      return true
     } finally {
+      // Failure or abandonment: the row returns to what the server last said.
+      activity?.end()
       if (pending.current === controller) pending.current = null
       if (current()) setBusy(null)
       controller.abort()
     }
-  }, [runId, scope, identity])
+  }, [runId, scope, identity, reportActivity])
   return { perform, busy, error, refreshError }
 }

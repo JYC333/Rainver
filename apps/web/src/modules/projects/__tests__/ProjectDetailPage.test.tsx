@@ -47,7 +47,7 @@ vi.mock('../../../api/client', () => ({
     submitInstructionForReview: vi.fn(),
     publishInstruction: vi.fn(),
     archive: vi.fn(),
-    getBoard: vi.fn(),
+    getMovingCards: vi.fn(),
     updates: vi.fn(),
   },
 }))
@@ -89,7 +89,7 @@ function setup(overrides: {
     attention: [{ id: 'attention-1', attention_class: 'gate', title: 'Screening gate waiting', summary: null, href: '/projects/project-1/research?tab=runs&open=op-1' }],
     ...overrides.overview,
   } as never)
-  vi.mocked(projectsApi.getBoard).mockResolvedValue({
+  vi.mocked(projectsApi.getMovingCards).mockResolvedValue({
     project: { id: 'project-1', name: 'Project One' },
     columns: [], cards: [], viewer_user_id: 'user-1', viewer_can_write: true,
     filters: { all: 0, mine: 0, agent_held: 0, needs_me: 0 },
@@ -284,6 +284,30 @@ describe('ProjectDetailPage (Pulse)', () => {
     expect(screen.queryByRole('button', { name: /unpublish/i })).not.toBeInTheDocument()
   })
 
+  it('sends the edited version and reloads the draft after a version conflict', async () => {
+    setup({ project: { current_user_can_write: true } })
+    const draft = {
+      id: 'draft-1', space_id: 'space-1', project_id: 'project-1', project_name: 'Project One',
+      summary_text: 'Opened draft.', topics: [], highlights: [], source_refs: [],
+      redaction_version: 'v1', draft_version: 2, updated_by_user_id: 'user-1', generated_by_run_id: null,
+      created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-02T00:00:00.000Z',
+    }
+    const current = { project_id: 'project-1', draft, published: null, can_publish: true }
+    vi.mocked(projectsApi.publicSummaryEditor).mockResolvedValueOnce(current).mockResolvedValue({
+      ...current, draft: { ...draft, draft_version: 3, summary_text: 'New generation.' },
+    })
+    vi.mocked(projectsApi.savePublicSummaryDraft).mockRejectedValueOnce(Object.assign(new Error('Conflict'), {
+      payload: { error: { code: 'operation_conflict', metadata: { code: 'project_public_summary_draft_changed' } } },
+    }))
+    renderPage()
+    fireEvent.change(await screen.findByDisplayValue('Opened draft.'), { target: { value: 'Old edited text.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save draft' }))
+    expect(await screen.findByDisplayValue('New generation.')).toBeInTheDocument()
+    expect(projectsApi.savePublicSummaryDraft).toHaveBeenCalledWith('project-1', expect.objectContaining({
+      summary_text: 'Old edited text.', expected_draft_version: 2,
+    }))
+  })
+
   it('publishes the saved draft version and shows the reader snapshot it produced', async () => {
     setup({ project: { current_user_can_write: true } })
     const draft = {
@@ -319,7 +343,7 @@ describe('ProjectDetailPage (Pulse)', () => {
     expect(await screen.findByText('Screening gate waiting')).toBeInTheDocument()
     await waitFor(() => {
       expect(projectsApi.get).toHaveBeenCalledWith('project-1')
-      expect(projectsApi.getBoard).toHaveBeenCalledWith('project-1')
+      expect(projectsApi.getMovingCards).toHaveBeenCalledWith('project-1')
     })
     expect(projectsApi.operations).not.toHaveBeenCalled()
   })
@@ -453,12 +477,12 @@ describe('ProjectDetailPage (Pulse)', () => {
     expect(projectsApi.listBriefVersions).toHaveBeenCalledTimes(1)
   })
 
-  it('edits the Brief goal from the Overview by creating a new version without clearing hidden Brief fields', async () => {
+  it('edits the goal and carries forward fields from the version list when the Overview is stale', async () => {
     const brief = {
-      id: 'brief-1',
+      id: 'brief-2',
       space_id: 'space-1',
       project_id: 'project-1',
-      version: 'v1',
+      version: 'v2',
       goal: 'Understand agent evidence use',
       scope_included: 'Managed runs',
       scope_excluded: 'Vendor internals',
@@ -474,20 +498,32 @@ describe('ProjectDetailPage (Pulse)', () => {
       created_by_user_id: 'user-1',
       created_at: '2026-06-30T00:00:00.000Z',
     }
-    const updated = { ...brief, id: 'brief-2', version: 'v2', goal: 'Make evidence traceable', status: 'draft' as const, reviewed_by_user_id: null, reviewed_at: null, published_by_user_id: null, published_at: null }
+    const updated = { ...brief, id: 'brief-3', version: 'v3', goal: 'Make evidence traceable', status: 'draft' as const, reviewed_by_user_id: null, reviewed_at: null, published_by_user_id: null, published_at: null }
     const reviewed = { ...updated, status: 'in_review' as const, reviewed_by_user_id: 'user-1', reviewed_at: '2026-06-30T00:05:00.000Z' }
     const published = { ...reviewed, status: 'published' as const, published_by_user_id: 'user-1', published_at: '2026-06-30T00:06:00.000Z' }
-    setup({ overview: { brief } })
+    setup({ overview: { brief: { ...brief, id: 'brief-1', version: 'v1', goal: 'Old goal', constraints: 'Old constraints' } } })
+    let loadVersions!: (versions: Awaited<ReturnType<typeof projectsApi.listBriefVersions>>) => void
+    vi.mocked(projectsApi.listBriefVersions).mockReturnValueOnce(new Promise(resolve => { loadVersions = resolve }))
     vi.mocked(projectsApi.createBriefVersion).mockResolvedValueOnce(updated)
     vi.mocked(projectsApi.submitBriefForReview).mockResolvedValueOnce(reviewed)
     vi.mocked(projectsApi.publishBrief).mockResolvedValueOnce(published)
     renderPage()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
+    expect(screen.getByRole('button', { name: 'Save goal' })).toBeDisabled()
+    expect(screen.getByLabelText('Goal')).toBeDisabled()
+    loadVersions([
+      { ...updated, id: 'stale-draft', version: 'v8', expected_active_brief_version_id: 'brief-1' },
+      brief,
+    ])
+    expect(await screen.findByDisplayValue(brief.goal)).toBeEnabled()
+    expect(screen.getByLabelText('Goal')).toBeEnabled()
     fireEvent.change(screen.getByLabelText('Goal'), { target: { value: '  Make evidence traceable  ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save goal' }))
 
     await waitFor(() => expect(projectsApi.createBriefVersion).toHaveBeenCalledWith('project-1', {
+      base_brief_version_id: 'brief-2',
+      expected_active_brief_version_id: 'brief-2',
       goal: 'Make evidence traceable',
       scope_included: 'Managed runs',
       scope_excluded: 'Vendor internals',
@@ -501,7 +537,53 @@ describe('ProjectDetailPage (Pulse)', () => {
     }))
     fireEvent.click(await screen.findByRole('button', { name: 'Submit for review' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Publish' }))
-    await waitFor(() => expect(projectsApi.publishBrief).toHaveBeenCalledWith('project-1', 'brief-2'))
+    await waitFor(() => expect(projectsApi.publishBrief).toHaveBeenCalledWith('project-1', 'brief-3'))
+  })
+
+  it('ignores a save that finishes while a reopened Brief editor is still loading', async () => {
+    const pending = {
+      id: 'saved-draft', space_id: 'space-1', project_id: 'project-1', version: 'v2',
+      goal: 'Saved draft', scope_included: null, scope_excluded: null,
+      success_definition: null, constraints: null, assumptions: null,
+      ...BRIEF_AGGREGATE,
+      status: 'draft' as const, reviewed_by_user_id: null, reviewed_at: null,
+      published_by_user_id: null, published_at: null, created_by_user_id: 'user-1',
+      created_at: '2026-06-30T00:00:00.000Z',
+    }
+    setup()
+    let finishSave!: (result: typeof pending) => void
+    let finishReload!: (result: Array<typeof pending>) => void
+    vi.mocked(projectsApi.createBriefVersion).mockReturnValueOnce(new Promise(resolve => { finishSave = resolve }))
+    vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([])
+      .mockReturnValueOnce(new Promise(resolve => { finishReload = resolve }))
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
+    const save = await screen.findByRole('button', { name: 'Save goal' })
+    await waitFor(() => expect(save).toBeEnabled())
+    fireEvent.click(save)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
+    await act(async () => finishSave(pending))
+    expect(screen.getByRole('button', { name: 'Save goal' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Submit for review' })).not.toBeInTheDocument()
+    await act(async () => finishReload([pending]))
+    expect(screen.getByDisplayValue('Saved draft')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Submit for review' })).toBeEnabled()
+  })
+
+  it('retries a failed Brief versions read inside the open editor', async () => {
+    setup()
+    vi.mocked(projectsApi.listBriefVersions).mockRejectedValueOnce(new Error('Brief versions are temporarily unavailable'))
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
+    const dialog = within(screen.getByRole('dialog'))
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Brief versions are temporarily unavailable')
+    expect(dialog.getByRole('button', { name: 'Save goal' })).toBeDisabled()
+    fireEvent.click(dialog.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(dialog.getByRole('button', { name: 'Save goal' })).toBeEnabled())
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('lets an owner reopen a submitted Brief and complete the publish handoff', async () => {
@@ -527,19 +609,21 @@ describe('ProjectDetailPage (Pulse)', () => {
     await waitFor(() => expect(projectsApi.publishBrief).toHaveBeenCalledWith('project-1', 'brief-2'))
   })
 
-  it('restores an unsent Brief draft instead of creating another version', async () => {
+  it('restores a draft based on the active version even when the Overview is stale', async () => {
     const draft = {
-      id: 'brief-2', space_id: 'space-1', project_id: 'project-1', version: 'v2',
+      id: 'brief-3', space_id: 'space-1', project_id: 'project-1', version: 'v3',
       goal: 'Unsent draft goal', scope_included: 'Pending scope', scope_excluded: 'Pending exclusion',
       success_definition: 'Pending success', constraints: 'Pending constraint', assumptions: 'Pending assumption',
       ...BRIEF_AGGREGATE,
       status: 'draft' as const, reviewed_by_user_id: null, reviewed_at: null,
+      expected_active_brief_version_id: 'brief-2',
       published_by_user_id: null, published_at: null, created_by_user_id: 'user-1',
       created_at: '2026-06-30T00:00:00.000Z',
     }
-    setup()
-    vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([draft])
-    vi.mocked(projectsApi.createBriefVersion).mockResolvedValueOnce({ ...draft, id: 'brief-3', version: 'v3', goal: 'Corrected draft goal' })
+    const active = { ...draft, id: 'brief-2', version: 'v2', status: 'published' as const, expected_active_brief_version_id: undefined }
+    setup({ overview: { brief: { ...active, id: 'brief-1', version: 'v1' } } })
+    vi.mocked(projectsApi.listBriefVersions).mockResolvedValueOnce([draft, active])
+    vi.mocked(projectsApi.createBriefVersion).mockResolvedValueOnce({ ...draft, id: 'brief-4', version: 'v4', goal: 'Corrected draft goal' })
     renderPage()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Edit goal' }))
@@ -552,6 +636,8 @@ describe('ProjectDetailPage (Pulse)', () => {
     fireEvent.change(screen.getByLabelText('Goal'), { target: { value: 'Corrected draft goal' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save goal' }))
     await waitFor(() => expect(projectsApi.createBriefVersion).toHaveBeenCalledWith('project-1', {
+      base_brief_version_id: 'brief-3',
+      expected_active_brief_version_id: 'brief-2',
       goal: 'Corrected draft goal',
       scope_included: 'Pending scope',
       scope_excluded: 'Pending exclusion',

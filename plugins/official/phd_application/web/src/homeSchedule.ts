@@ -1,0 +1,305 @@
+import { isMeetingKind } from '../../domain';
+import type { Contact, UpcomingDeadline } from './records';
+import type { NextTask } from './viewKit';
+
+/**
+ * The PhD home's fixed, explainable ordering over data the Project already holds:
+ * application records and their deadlines, readable Board Tasks (date, start,
+ * status, priority) and contact history. Nothing here is inferred by an Agent and
+ * nothing is written. Browser-safe and pure; `dayOf` supplies the local calendar day.
+ */
+/** `task_status` is a linked Task's closed state as released by the Core reference gate; the Board omits cancelled Tasks. */
+export type Deadline = UpcomingDeadline & { id: string; task_id: string | null; task_status?: 'done' | 'cancelled'; attended?: boolean };
+export type OverviewRecord = {
+  id: string; track: string; institution: string; program: string; status: string;
+  submission: string | null; opportunity_closed: boolean; pending_materials: number; deadlines: Deadline[];
+};
+/** A verified strong match whose fixed deadline is within the promotion window. */
+export interface UrgentOpportunity { id: string; title: string; at: string }
+
+/** A date-only value is a calendar day in every zone; an instant also keeps its exact time. */
+export interface When { day: string; at?: number }
+export type ItemKind = 'deadline' | 'meeting' | 'attendance' | 'task' | 'offer' | 'closed'
+  | 'materials' | 'opportunity' | 'follow_up';
+export type ItemState = 'open' | 'overdue' | 'done' | 'closed';
+export interface HomeItem {
+  key: string;
+  kind: ItemKind;
+  /** Now ordering: 0 dated, 1 explicitly prioritised without a date, 2 other undated work. */
+  tier: 0 | 1 | 2;
+  state: ItemState;
+  due?: When;
+  start?: When;
+  /** Whether the start date has arrived (only set when the item has one). */
+  started?: boolean;
+  record?: OverviewRecord;
+  deadline?: Deadline;
+  task?: NextTask;
+  opportunity?: UrgentOpportunity;
+  priority?: 'urgent' | 'high';
+  sourceAt?: number;
+  /** Attendance: whether the server accepts a confirmation yet (its UTC date has passed). */
+  confirmable?: boolean;
+}
+export interface WaitItem {
+  key: string;
+  record?: OverviewRecord;
+  /** Translation key under the package namespace for what is awaited. */
+  status: string;
+  contact?: Contact;
+  lastContact?: { day: string; channel: string };
+  /** The earliest recorded date not yet reached (decision, references). */
+  followUp?: { day: string; deadline: Deadline };
+  /** A recorded date has been reached; its item is in Now. */
+  followUpArrived?: boolean;
+  nextStep?: string | null;
+}
+/**
+ * One dated point of an item on the agenda. Work whose start and due fall on different days has
+ * two entries, each on its own day with its own time and mark; on one day it has a single entry.
+ */
+export interface AgendaEntry { key: string; item: HomeItem; when: When; mark?: 'start' | 'due' }
+export interface HomeSchedule {
+  today: string;
+  now: HomeItem[];
+  days: { day: string; entries: AgendaEntry[] }[];
+  /** The first dated entry after the window, when one is recorded. */
+  beyond: AgendaEntry | null;
+  waiting: WaitItem[];
+  /** The next instant at which this projection can change: a recorded time, or the next local or UTC day. */
+  refreshAt: number;
+}
+
+export const WINDOW_DAYS = 7;
+const preparation = new Set(['planning', 'preparing', 'ready']);
+const awaitingResult = new Set(['submitted', 'under_review', 'waitlisted']);
+const actionKinds = new Set(['application', 'funding', 'supervisor_contact', 'other']);
+const explicitPriority: Record<string, 'urgent' | 'high'> = { urgent: 'urgent', high: 'high' };
+
+export function localDay(ms: number) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+export function addDays(day: string, count: number) {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + count);
+  return d.toISOString().slice(0, 10);
+}
+export function daysBetween(from: string, to: string) {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+}
+/** Whether an instant falls on a local day of the agenda window (today and the next six days) or before it. */
+export function byWindowEnd(at: string | number, now: number, dayOf: (ms: number) => string = localDay) {
+  return dayOf(typeof at === 'number' ? at : Date.parse(at)) <= addDays(dayOf(now), WINDOW_DAYS - 1);
+}
+/** The first instant after `now` that `dayOf` places on a later day (DST-safe: searched, not assumed to be 24h). */
+export function nextDayStart(now: number, dayOf: (ms: number) => string = localDay) {
+  const today = dayOf(now);
+  let low = now, high = now + 36 * 3_600_000;
+  while (dayOf(high) === today) high += 36 * 3_600_000;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (dayOf(middle) === today) low = middle; else high = middle;
+  }
+  return high;
+}
+
+const compareWhen = (a: When, b: When) => a.day.localeCompare(b.day) || (a.at ?? Infinity) - (b.at ?? Infinity);
+const priorityRank = (item: HomeItem) => item.priority === 'urgent' ? 0 : item.priority === 'high' ? 1 : 2;
+const bySource = (a: HomeItem, b: HomeItem) => (a.sourceAt ?? Infinity) - (b.sourceAt ?? Infinity) || a.key.localeCompare(b.key);
+
+/** Now: dated work by its date, then explicitly prioritised undated work, then the rest; ties by source time and key. */
+export function compareNow(a: HomeItem, b: HomeItem) {
+  if (a.tier !== b.tier) return a.tier - b.tier;
+  if (a.tier === 0) return compareWhen(a.due!, b.due!) || bySource(a, b);
+  if (a.tier === 1) return priorityRank(a) - priorityRank(b) || bySource(a, b);
+  return bySource(a, b);
+}
+const compareAgenda = (a: AgendaEntry, b: AgendaEntry) => compareWhen(a.when, b.when) || bySource(a.item, b.item) || a.key.localeCompare(b.key);
+/** The agenda points of an item: start and due on their own days, or one point when they share a day. */
+function agendaPoints(item: HomeItem): Omit<AgendaEntry, 'item' | 'key'>[] {
+  const { start, due } = item;
+  const dueMark = item.kind === 'meeting' || item.kind === 'follow_up' ? undefined : 'due' as const;
+  if (start && due && start.day !== due.day) return [{ when: start, mark: 'start' }, { when: due, mark: dueMark }];
+  if (start && (!due || !item.started)) return [{ when: start, mark: 'start' }];
+  return due ? [{ when: due, mark: dueMark }] : [];
+}
+
+export function buildHomeSchedule(input: {
+  now: number;
+  records: OverviewRecord[];
+  tasks: NextTask[];
+  contacts: Contact[];
+  urgentOpportunities?: UrgentOpportunity[];
+  dayOf?: (ms: number) => string;
+}): HomeSchedule {
+  const { now } = input;
+  const dayOf = input.dayOf ?? localDay;
+  const today = dayOf(now);
+  const windowEnd = addDays(today, WINDOW_DAYS - 1);
+  // The server accepts attendance once the meeting's UTC date has passed, which can be later than the local day.
+  const utcToday = new Date(now).toISOString().slice(0, 10);
+  const nowItems: HomeItem[] = [];
+  const agenda: AgendaEntry[] = [];
+  const later: AgendaEntry[] = [];
+  const waiting: WaitItem[] = [];
+  // Every recorded time is a moment the projection can change (a start arrives, work becomes overdue).
+  const instants: number[] = [];
+  const instant = (value: string): When => {
+    const at = Date.parse(value);
+    instants.push(at);
+    return { day: dayOf(at), at };
+  };
+  /** A Task's date-only due value covers its stored UTC day, as on the Task pages. */
+  const taskDue = (task: NextTask): When | undefined =>
+    !task.due_at ? undefined : task.due_date_only ? { day: task.due_at.slice(0, 10) } : instant(task.due_at);
+  const deadlineDue = (deadline: Deadline): When => deadline.official_at ? instant(deadline.official_at) : { day: deadline.due_on };
+
+  const arrived = (when: When) => when.at !== undefined ? when.at <= now : when.day <= today;
+  const overdue = (when: When) => when.at !== undefined ? when.at < now : when.day < today;
+  /** Puts each of the item's dated points on its own agenda day, or (open work only) after the window. */
+  const schedule = (item: HomeItem, open = true) => {
+    for (const point of agendaPoints(item)) {
+      const entry = { key: point.mark ? `${item.key}:${point.mark}` : item.key, item, ...point };
+      if (point.when.day >= today && point.when.day <= windowEnd) agenda.push(entry);
+      else if (open && point.when.day > windowEnd) later.push(entry);
+    }
+  };
+  /** Places open work: Now once its start has arrived (or it has none), and on the agenda by its start and due. */
+  const place = (item: HomeItem) => {
+    const { start, due } = item;
+    if (start) item.started = arrived(start);
+    schedule(item);
+    if (start && !item.started && !(due && arrived(due))) return;
+    item.tier = due ? 0 : item.priority ? 1 : 2;
+    if (due && overdue(due)) item.state = 'overdue';
+    nowItems.push(item);
+  };
+  /** Completed work stays on its agenda days within the window, marked done. */
+  const placeDone = (item: HomeItem) => {
+    if (item.start) item.started = arrived(item.start);
+    schedule(item, false);
+  };
+
+  /** The latest recorded contact with anyone linked to this application, as recorded; nothing is inferred. */
+  const lastContactOf = (recordId: string): { lastContact?: { day: string; channel: string } } => {
+    const events = input.contacts.flatMap(contact => contact.last_event && contact.application_ids.includes(recordId) ? [contact.last_event] : []);
+    const latest = events.sort((a, b) => b.occurred_on.localeCompare(a.occurred_on))[0];
+    return latest ? { lastContact: { day: latest.occurred_on, channel: latest.channel } } : {};
+  };
+  const boardTasks = new Map(input.tasks.map(task => [task.id, task]));
+  /** A linked Task's status: the Board's when it lists the Task, otherwise the closed state the summary released. */
+  const linkedStatus = (d: Deadline) => (d.task_id ? boardTasks.get(d.task_id)?.status : undefined) ?? d.task_status;
+  const represented = new Set<string>();
+  for (const record of input.records) {
+    const preparing = preparation.has(record.status) && record.submission !== 'automatic';
+    const closed = preparing && record.opportunity_closed;
+    if (record.status === 'offer') place({ key: `${record.id}:offer`, kind: 'offer', tier: 2, state: 'open', record });
+    if (closed) nowItems.push({ key: `${record.id}:closed`, kind: 'closed', tier: 2, state: 'closed', record });
+    // An interview without a recorded meeting date is a candidate meeting: it waits for a confirmed date.
+    if (record.status === 'interview' && !record.deadlines.some(d => isMeetingKind(d.kind))) {
+      waiting.push({ key: record.id, record, status: 'overview_interview_unscheduled', ...lastContactOf(record.id) });
+    }
+    // Recorded reference and decision dates are follow-ups; a Done or Cancelled linked Task settles one.
+    const passiveAll = record.deadlines.filter(d =>
+      (d.kind === 'references' && (preparing || awaitingResult.has(record.status))) ||
+      (d.kind === 'decision' && awaitingResult.has(record.status)));
+    const passive = passiveAll.filter(d => linkedStatus(d) !== 'done' && linkedStatus(d) !== 'cancelled');
+    const automatic = record.submission === 'automatic' && preparation.has(record.status);
+    for (const d of passiveAll) {
+      const status = linkedStatus(d);
+      if (status === 'cancelled') continue;
+      const task = d.task_id ? boardTasks.get(d.task_id) : undefined;
+      // A readable linked Task's start is when its follow-up work begins; the recorded date stays the due.
+      const start = task?.start_after ? instant(task.start_after) : undefined;
+      const item: HomeItem = { key: `${record.id}:${d.id}`, kind: 'follow_up', tier: 0, state: 'open', record, deadline: d, due: { day: d.due_on },
+        ...(task && { task }), ...(start && { start }), ...(task?.updated_at && { sourceAt: Date.parse(task.updated_at) }) };
+      if (status === 'done') { item.state = 'done'; placeDone(item); continue; }
+      if (start) item.started = arrived(start);
+      // A recorded date is on its agenda day (and a linked start on its own) and becomes current work once either is reached.
+      schedule(item);
+      if (d.due_on <= today || item.started) nowItems.push(item);
+    }
+    if (awaitingResult.has(record.status) || passive.length || automatic) {
+      const reached = passive.filter(d => d.due_on <= today);
+      const upcoming = passive.filter(d => d.due_on > today).sort((a, b) => a.due_on.localeCompare(b.due_on) || a.id.localeCompare(b.id));
+      waiting.push({
+        key: record.id, record,
+        status: automatic ? 'overview_automatic_funding' : awaitingResult.has(record.status) ? `status.${record.status}` : 'overview_waiting_references',
+        ...(upcoming[0] && { followUp: { day: upcoming[0].due_on, deadline: upcoming[0] } }),
+        ...(reached.length > 0 && { followUpArrived: true }),
+        ...lastContactOf(record.id),
+      });
+    }
+    let hasSubmissionDeadline = false;
+    for (const d of record.deadlines) {
+      const task = d.task_id ? boardTasks.get(d.task_id) : undefined;
+      const status = linkedStatus(d);
+      const meeting = isMeetingKind(d.kind);
+      const attendancePending = meeting && !d.attended && d.due_on < today;
+      // An offer has no structured reply deadline; a linked Board Task keeps its own row there.
+      if (task && (record.status !== 'offer' || attendancePending)) represented.add(task.id);
+      if (status === 'cancelled') continue;
+      const key = `${record.id}:${d.id}`;
+      const due = deadlineDue(d);
+      if (meeting) {
+        if (attendancePending) nowItems.push({ key, kind: 'attendance', tier: 0, state: 'open', record, deadline: d, task, due, confirmable: d.due_on < utcToday });
+        else if (!(d.attended && d.due_on < today)) {
+          schedule({ key, kind: 'meeting', tier: 0, state: d.attended || status === 'done' ? 'done' : 'open', record, deadline: d, task, due: { day: d.due_on } });
+        }
+        continue;
+      }
+      if (!preparing || closed || !actionKinds.has(d.kind)) continue;
+      const submission = d.kind === 'application' || d.kind === 'funding';
+      const start = task?.start_after ? instant(task.start_after) : undefined;
+      const item: HomeItem = { key, kind: 'deadline', tier: 0, state: 'open', record, deadline: d, task, due, ...(start && { start }),
+        ...(task?.updated_at && { sourceAt: Date.parse(task.updated_at) }) };
+      if (status === 'done') { item.state = 'done'; placeDone(item); continue; }
+      hasSubmissionDeadline ||= submission;
+      place(item);
+    }
+    if (preparing && !closed && record.pending_materials > 0 && !hasSubmissionDeadline) {
+      place({ key: `${record.id}:materials`, kind: 'materials', tier: 2, state: 'open', record });
+    }
+  }
+  for (const task of input.tasks) {
+    if (task.status === 'cancelled' || represented.has(task.id)) continue;
+    const due = taskDue(task);
+    const start = task.start_after ? instant(task.start_after) : undefined;
+    const priority = task.priority ? explicitPriority[task.priority] : undefined;
+    const item: HomeItem = { key: task.id, kind: 'task', tier: 2, state: 'open', task, ...(due && { due }), ...(start && { start }),
+      ...(priority && { priority }), ...(task.updated_at && { sourceAt: Date.parse(task.updated_at) }) };
+    if (task.status === 'done') { item.state = 'done'; placeDone(item); continue; }
+    place(item);
+  }
+  // A promoted match is current work near its deadline; its closing day is also on the agenda.
+  for (const opportunity of input.urgentOpportunities ?? []) {
+    const due = instant(opportunity.at);
+    const item: HomeItem = { key: opportunity.id, kind: 'opportunity', tier: 0, state: overdue(due) ? 'overdue' : 'open', opportunity, due };
+    nowItems.push(item);
+    schedule(item);
+  }
+
+  const active = new Set(input.records.map(record => record.id));
+  for (const contact of input.contacts) {
+    const event = contact.last_event;
+    if (!event || event.direction !== 'outbound' || event.response !== 'awaiting') continue;
+    if (contact.application_ids.length && !contact.application_ids.some(id => active.has(id))) continue;
+    waiting.push({ key: contact.id, contact, status: 'response.awaiting',
+      lastContact: { day: event.occurred_on, channel: event.channel }, nextStep: event.next_step });
+  }
+  waiting.sort((a, b) => (a.followUp?.day ?? '￿').localeCompare(b.followUp?.day ?? '￿')
+    || (a.lastContact?.day ?? '￿').localeCompare(b.lastContact?.day ?? '￿') || a.key.localeCompare(b.key));
+
+  nowItems.sort(compareNow);
+  agenda.sort(compareAgenda);
+  later.sort(compareAgenda);
+  const days = Array.from({ length: WINDOW_DAYS }, (_, index) => {
+    const day = addDays(today, index);
+    return { day, entries: agenda.filter(entry => entry.when.day === day) };
+  });
+  const utcTomorrow = Date.parse(`${addDays(utcToday, 1)}T00:00:00Z`);
+  // A recorded time is reached when `now` equals it; it becomes overdue just after.
+  const refreshAt = Math.min(nextDayStart(now, dayOf), utcTomorrow, ...instants.filter(at => at >= now).map(at => at + 1));
+  return { today, now: nowItems, days, beyond: later[0] ?? null, waiting, refreshAt };
+}

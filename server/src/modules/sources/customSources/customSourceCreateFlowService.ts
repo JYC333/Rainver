@@ -9,6 +9,7 @@ import type {
 import type { ServerConfig } from "../../../config.js";
 import type { OutboundGuard } from "../outboundUrlSafety.js";
 import {
+  isUniqueViolation,
   HttpError,
   objectValue,
   optionalString,
@@ -1056,8 +1057,4 @@ export function customSourceProposalReviewText(input: {
     summary: `Custom Source handler requires approval: ${input.deltas.join("; ")}`,
     proposedContent: lines.join("\n"),
   };
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && (error as { code?: string }).code === "23505");
 }

@@ -409,7 +409,7 @@ describe("run turn stream opening snapshot is checked after it is read", () => {
       const deadline = Date.now() + 5000;
       for (;;) {
         const waiting = await db.pool!.query(
-          `SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%SELECT content FROM messages%'`);
+          `SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%metadata_json->>''output_ref'' AS output_ref FROM messages%'`);
         if (waiting.rowCount) break;
         if (Date.now() > deadline) throw new Error("snapshot read never reached the barrier");
         await new Promise((resolve) => setTimeout(resolve, 20));

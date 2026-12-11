@@ -34,6 +34,7 @@ source pipeline, subscription model, data model, and API.
 
 - Library shell (`/library`): Shell scene sidebar navigation for reading
   sections; defaults to `/library/reading` (the cross-day pending recommendation list). The navigation labels it Reading. All material uses `/library/reading?view=all`; legacy `/library/items` and type filters remain reachable under By type.
+  The paged items list uses descending item ID to break ties between equally recent items.
 - Personal briefing at the top of personal Reading (`PersonalBriefingPanel`,
   owned by Information Digest's briefing kernel): collapsed to status and
   overview so the list stays within reach; not shown in a Project's Reading.
@@ -225,6 +226,17 @@ source item resolver + shared annotations
   -> /library/items/:itemId ReaderWorkspace
 ```
 
+Briefing lists and details require both a current digest subscription and
+access to the underlying active source. Retained subscription rows do not
+grant access after the source is made private, archived, or removed.
+Project-bound runs also require current Project read access. Decision counts
+cover readable items, and digest text and previews follow the Artifact body
+release gate, which checks the current full-read permissions of input and
+retrieved Source items and Evidence for Source post-processing outputs.
+Both the briefing and the decision list require a
+readable output that verifies the run's generation context before showing
+an explanation or context references.
+
 `GET /api/v1/sources/items` is Library-only. Project collection views use
 `project_source_item_links` through the Project Sources collection read model and do
 not imply that the current user follows the underlying source.
@@ -327,7 +339,10 @@ Opening an item keeps two per-tab records in sessionStorage (cleared on
 logout; `readingSequence.ts`): the list as the server returned it (ids, keys,
 access level, opaque next cursor, query) and where the list was left. Back on
 the list within 30 minutes, it reloads up to as many rows as were open (≤150)
-and focuses the item, or says it is no longer in the list. In the Reader,
+and focuses the item. If the restored window has more pages, loading them
+continues looking for the item until it is found, the list ends, or the viewer
+dismisses the hint. At the end of the list, a missing item is reported as gone.
+Changing the list query clears the hint. In the Reader,
 `ReadingSequenceNav` offers previous/next in list order, skipping summary-only
 rows, with first/last states. A row is named by its item and topic change
 (the Reader's `change` parameter): the same item listed as material and again
@@ -551,8 +566,12 @@ without an override it inherits the saved goal or owned default configuration. Q
 announced through the status region, and failures retain the standard error color.
 
 Saving a link starts its preparation before the dialog mounts the panel, so the
-panel's first read sees the queued operation rather than an idle state. If
-preparation fails after the owner allowed a Source's readable content (for
+panel's first read sees the queued operation rather than an idle state. Leaving
+the dialog's reading scope or ending its session stops any preparation request
+that has yet to be sent. The execution link opens the Run in the saved item’s
+Space. If a status check reports that the item is inaccessible,
+the panel closes the consent prompt and stops issuing writes for that confirmation.
+If preparation fails after the owner allowed a Source's readable content (for
 example a missing model-egress permission), the consent dialog closes and the
 refusal is shown; nothing is queued. Real-backend acceptance
 (`readingBrowserAcceptance.browser.ts`, EN/ZH) covers Read again without an
@@ -599,9 +618,16 @@ items. Narrow containers retain direct title navigation with no extra step.
 
 A confirmed read/unread state update offers toast Undo through the same Reading
 state endpoint, restoring the original state and re-reading the server list.
+A write that finishes after a filter change revalidates the current list within
+the same session, Space, and Project scope, preserving the number of rows
+requested by any pagination or Reader return already in progress.
 A failed update offers no success action. The action belongs to its mounted
-view generation and session epoch; a switch away and back cannot revive an old
-Undo, and repeated activation cannot send the same restore twice.
+view generation and session epoch. Leaving the view closes its Undo toasts,
+and repeated activation cannot send the same restore twice. A newer
+confirmed update to the same row and field supersedes its older Undo. A
+permission or missing-item rejection closes the rejected Undo. Changing
+filters within the same scope keeps the state controls locked until a pending
+write settles. A failed write is reported even if a concurrent page read succeeds.
 
 Reading 个人状态反馈统一覆盖已读和放一边/恢复：确认后提供撤销，
 撤销使用原状态及 topic change 身份。所有旧 toast 与当前按钮共享同步写入互斥；
@@ -798,14 +824,44 @@ the shared protocol and projected by the briefing reader under its existing gate
 
 Original materials reuse `useReading` and `ReadingItemCard`. Topic/read/favorite
 filters are server-paged; favorites are private, require full access, and never
-start collection or analysis. Title links ask Reader to resolve the deterministic
+start collection or analysis. Pending writes revalidate the active materials
+filter after they succeed. Favorite controls wait for that refresh. A rejected
+favorite write hides the affected material while the list is checked again.
+Other readable rows stay available during the check and a transient read
+failure. An explicit refusal from the list read clears the list. Feedback
+refreshes the current window, including in-flight recovery, and retains the
+loaded rows through transient read failures. Loading more first retries the
+failed window before it can use the next cursor. Reader favorite
+controls wait for a successful status read after a write or read failure. Title links preserve the
+materials filters on return and ask Reader to resolve the deterministic
 original. When that artifact is still current, the normal item document identity
 preserves its annotations/progress; otherwise Reader uses the exact original snapshot.
 Unknown/legacy saved documents retain their real identity and provenance warning.
 
 Deep readings are the requester's R4 operations, 25 per page with bounded offsets,
 independent of favorites. Active statuses refresh with pure GETs; leaving does not
-cancel. Start, bounded retry/rerun and cancel are explicit. Failed versions leave
+cancel. Start, bounded retry/rerun and cancel are explicit. A failed submission
+can be retried with the current dialog choices. A Following conflict reloads
+the available purposes and requires a new selection after they load. Other
+conflicts preserve the current purpose selection. If a historical operation
+uses an unavailable purpose, the dialog can switch to a new request with an
+explicit choice of current purpose. Third-generation records offer a new
+request directly. Reused inputs produce a notice that clears when the inputs
+change. For an unlisted
+frozen purpose in a truncated list, the server validates the exact reference
+when the user retries. If the material no longer belongs to that purpose,
+the dialog blocks that retry and offers a new request. A permission refusal
+or changed frozen inputs switches the history entry to a new request. A
+missing-material response hides the old history card until a fresh read
+confirms what may be shown. A cancellation error is shown alongside any list read error.
+A Following conflict also offers an explicit check of the exact historical
+purpose before restoring retry, independent of the capped choice list. The
+retry dialog shows the verified purpose even when that list omits it.
+
+Reader version history offers backward paging after a failed read and uses
+the verified snapshot record to label an
+item outside the current page and link to its exact original, even when the
+history list is temporarily unavailable. Failed versions leave
 earlier successful reports reachable. Nullable Following selection carries the exact
 Goal/version/collecting connection; Advanced reuses AgentExecutionPicker, including
 advertised model/mode. Reader switches exact original/analysis versions with
@@ -817,6 +873,9 @@ Scope/user/page keys, request abort and session epochs reject late A→B→A res
 After Project access is withdrawn, only previously visible active operation ids
 are retained on that mounted page for owner cancellation, without titles or body.
 The cancellation notice does not claim terminal ACK; fresh status requires access.
+After a cancellation returns 404, the history row or its anonymous fallback offers a read-only availability check.
+The check verifies the current actor, exact operation ownership and cancellation policy.
+An allowed result restores the button without submitting a cancellation.
 Logout clears these handles too. No API or control grants extra Source/Project authority.
 
 For an exact Project analysis Reader, the records endpoint accepts a bounded

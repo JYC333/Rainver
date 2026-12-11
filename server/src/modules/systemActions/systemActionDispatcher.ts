@@ -9,7 +9,7 @@ import type {
   CanonicalToolCall,
   CanonicalToolDefinition,
 } from "@rainver/protocol";
-import { systemActionInputJsonSchema } from "@rainver/protocol";
+import { PERSONAL_ACCOUNT_READ_ACTION, systemActionInputJsonSchema } from "@rainver/protocol";
 import type {
   RegisteredSystemActionDefinition as SystemActionDefinition,
   SystemActionId,
@@ -27,6 +27,7 @@ import {
   type RetrievalToolDeps,
   runRetrievalToolCall,
   validateRetrievalToolInput,
+  RetrievalToolInputError,
   type ResolvedRetrievalToolBinding,
 } from "../runs/managedRetrievalTools.js";
 import type { AgentRunRecord } from "../runs/repository.js";
@@ -234,8 +235,8 @@ export class SystemActionDispatcher {
         invalidInputExecutors:new Map([['source.material.submit',async(input)=>{const {submitMaterialResults}=await import('../sources/materialProcessing/submission.js');return submitMaterialResults(config,run,input);}]]),
         onValidated: (definition, _input, context) => emitActionEvent(definition, "action_invoked", context),
         onCompleted: async (definition, result, context) => {
-          // The public original executor commits its own attempt-bound receipt before releasing it.
-          if (definition.id === "project.reading.read_public") return;
+          // These executors commit their attempt-bound receipt before acknowledging it.
+          if (definition.id === "project.reading.read_public" || definition.id === PERSONAL_ACCOUNT_READ_ACTION) return;
           await emitActionEvent(definition, "action_completed", context, {
             policy_decision_record_id: result.policy_decision_record_id,
             ...((result.output as { summary?: Record<string, unknown> }).summary ?? {}),
@@ -388,8 +389,18 @@ async function enforcePolicyForAction(
 
   if (definition.policy_adapter === "retrieval") {
     try {
-      validateRetrievalToolInput(definition.id, input);
-    } catch {
+      validateRetrievalToolInput(definition.id, input, retrieval?.personalAssistant === true);
+    } catch (error) {
+      // The personal Assistant's `mode` names its field and what is accepted (`RetrievalToolInputError`), never the
+      // value received; any other Agent's input error keeps its generic form.
+      if (error instanceof RetrievalToolInputError) {
+        throw new SystemActionGatewayError(
+          "system_action_invalid_input",
+          `Invalid retrieval tool input: ${error.message}`,
+          null,
+          {fields:[{field:error.field,code:error.code}],guidance:`Read rainver describe ${definition.id} and correct these fields: mode is one of ${error.modes.join(", ")}, or omitted. Do not automatically replay a write.`},
+        );
+      }
       // Retrieval's `input_schema` in the registry stays the generic
       // `objectInput`. Its real schema is dynamic per binding, so this is the
       // one action family whose input validation happens here instead of

@@ -13,7 +13,7 @@ export function isImportedSessionBusy(session: ReadState): boolean {
 export function ImportedSessionReadNotice({ session }: { session: ReadState }) {
   const { t } = useAppTranslation()
   if (!isImportedSessionBusy(session)) return null
-  return <div role="alert" className="flex items-start gap-2 rounded-md border border-border bg-muted/30 p-3 text-sm">
+  return <div role="alert" className="flex w-full items-start gap-2 rounded-md border border-border bg-muted/30 p-3 text-sm">
     <AlertTriangle className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
     <p>{t('conversation_ui.imported.session_busy_help')}</p>
   </div>

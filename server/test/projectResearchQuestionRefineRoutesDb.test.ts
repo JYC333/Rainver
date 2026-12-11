@@ -16,6 +16,7 @@ import { registerProjectResearchHandler } from "../src/modules/projectResearch/o
 import { QUESTION_REFINE_JOB_TYPE, settleAbandonedQuestionRefineTurns } from "../src/modules/projectResearch/questionRefineService.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
 import { seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 
 const CATALOG_ROOT = resolve(process.cwd(), "..", "catalog");
 const SPACE = "11111111-1111-4111-8111-111111111111";
@@ -144,22 +145,6 @@ beforeAll(async () => {
 });
 
 describe("POST /projects/:id/research/question/refine (real Postgres)", () => {
-  it("answers a submitted framework outside the limits as the person's error, not the model's", async () => {
-    if (!db.available || !app) return;
-    const response = await app.inject({
-      method: "POST",
-      url: `/api/v1/projects/${PROJECT}/research/question/assessment/confirm`,
-      headers:{"idempotency-key":randomUUID()},
-      payload: {
-        thread_id: THREAD,
-        refinement: { ...refinementOutput, sub_questions: ["x".repeat(250)] },
-        manually_adjusted: true,
-      },
-    });
-    expect(response.statusCode).toBe(422);
-    expect(response.json()).toMatchObject({error:{code:"operation_invalid_input"}});
-  });
-
   it("returns an actionable structured assessment for an unanswerable query", async () => {
     if (!db.available || !app) return;
     const response = await refine({
@@ -562,5 +547,49 @@ describe("POST /projects/:id/research/question/refine (real Postgres)", () => {
     expect(await settleAbandonedQuestionRefineTurns(db.pool)).toBe(0);
     expect((await db.pool.query("SELECT count(*)::int AS n FROM jobs WHERE payload_json->>'message_id'=$1 AND status IN ('pending','claimed','running')", [receipt.id])).rows[0].n).toBe(0);
     expect(invoke.mock.calls.length).toBe(calls + 1);
+  });
+
+  it("sends the Project goal to the refinement model only while its Brief's Sources consent to that model's destination", async () => {
+    if (!db.available || !app) return;
+    const goal = "Brief goal restating a held-back Source";
+    const connection = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER, egress: "local_provider_allowed" });
+    const brief = randomUUID();
+    await db.pool.query(
+      `INSERT INTO project_brief_versions (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES ($1,$2,$3,'v1',$4,'active',$5::jsonb,'published',now(),$6,now())`,
+      [brief, SPACE, PROJECT, goal, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: connection }]), OWNER],
+    );
+    await db.pool.query("UPDATE projects SET active_brief_version_id=$2 WHERE id=$1", [PROJECT, brief]);
+    try {
+      const sentGoal = async () => {
+        const response = await refine({ payload: {
+          thread_id: THREAD, research_question: "agent", message: "Assess this question.", execution: { model_provider_id: PROVIDER },
+        } });
+        expect(response.failure).toBeNull();
+        return invoke.mock.calls.at(-1)![0].messages.at(-1)!.content.includes(goal);
+      };
+      // The provider is an external endpoint; the Source keeps its content to local models.
+      expect(await sentGoal()).toBe(false);
+      await setSourceConnectionPolicy(db.pool, connection, { spaceId: SPACE, ownerUserId: OWNER, egress: "external_provider_allowed" });
+      expect(await sentGoal()).toBe(true);
+    } finally {
+      await db.pool.query("UPDATE projects SET active_brief_version_id=NULL WHERE id=$1", [PROJECT]);
+    }
+  });
+
+  it("answers a submitted framework outside the limits as the person's error, not the model's", async () => {
+    if (!db.available || !app) return;
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/v1/projects/${PROJECT}/research/question/assessment/confirm`,
+      headers:{"idempotency-key":randomUUID()},
+      payload: {
+        thread_id: THREAD,
+        refinement: { ...refinementOutput, sub_questions: ["x".repeat(250)] },
+        manually_adjusted: true,
+      },
+    });
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toMatchObject({error:{code:"operation_invalid_input"}});
   });
 });

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ExternalLink, Mail } from 'lucide-react'
-import { GMAIL_MANUAL_REVOCATION_URL, GmailOAuthCallbackResultSchema, type GmailAgentReadGrant, type GmailConnection, type GmailConnectionList, type GmailDigest, type GmailOAuthCallbackResult } from '@rainver/protocol'
-import { GMAIL_CLEARING_FAILURES, gmailApi, gmailConsentUrl, gmailFailure, type GmailFailure } from '../../../api/gmail'
-import { SpaceLink as Link } from '../../../core/spaceNav'
+import { GMAIL_MANUAL_REVOCATION_URL, GmailOAuthCallbackResultSchema, type GmailAgentReadGrant, type GmailConnection, type GmailConnectionList, type GmailConnectorState, type GmailDigest, type GmailOAuthCallbackResult } from '@rainver/protocol'
+import { GMAIL_CLEARING_FAILURES, gmailApi, gmailConnectorApi, gmailConsentUrl, gmailFailure, type GmailFailure } from '../../../api/gmail'
+import { ApiRequestError } from '../../../api/transport'
+import { spacePath } from '../../../core/navigation'
 import { useSpace } from '../../../contexts/SpaceContext'
 import { useAppTranslation } from '../../../i18n'
 import { formatDateTime } from '../../../i18n/format'
@@ -14,28 +15,28 @@ import { StatusBadge } from '../../../components/ui/badge'
 import { Input } from '../../../components/ui/input'
 import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '../../../components/ui/dialog'
 import { useGmailScope } from './useGmailScope'
+import { gmailDigestFailureLabel } from './gmailDigestStatus'
+import { GmailProjectAccessDialog } from './GmailProjectAccessDialog'
 
 const seg = encodeURIComponent
 
 type Delegation = NonNullable<GmailConnection['read_delegations']>[number]
 type Pending = { kind: 'disconnect' | 'forget'; connection: GmailConnection } | { kind: 'revoke_grant'; connection: GmailConnection; grant: GmailAgentReadGrant } | { kind: 'revoke_delegation'; delegation: Delegation } | { kind: 'end_digest'; digest: GmailDigest } | null
 
-/**
- * The signed-in person's own Gmail connections in the active Space: connect,
- * status, reconnect, local-only disconnect and forget, and — the one place to
- * manage them — Agent reads: the on/off switch and each Project the person
- * allowed in a conversation, with when it was last used and its revocation. No secret is ever typed
- * here: the Google client is server configuration, and the consent URL opens
- * only when the person clicks "Continue to Google".
- */
-export function GmailConnectionsCard() {
-  const { activeSpaceId, userId } = useSpace()
+type Loaded = GmailConnectionList & { connector?: GmailConnectorState }
+
+/** Personal mailbox management, or the advanced rules in one selected Space. */
+export function GmailConnectionsCard({ spaceId: selectedSpace, onChange, revision }: { spaceId?: string; onChange?: () => void; revision?: number }) {
+  const { userId } = useSpace()
   const { t } = useAppTranslation()
-  const spaceId = activeSpaceId ?? ''
-  const scopeKey = `${userId}|${spaceId}`
+  const scoped = selectedSpace !== undefined
+  const spaceId = selectedSpace ?? ''
+  const scopeKey = `${userId}|${selectedSpace ?? 'account'}`
   const { run, invalidate, keyFor, settle } = useGmailScope(scopeKey)
-  const [params, setParams] = useSearchParams()
-  const [list, setList] = useState<{ scope: string; data: GmailConnectionList } | null>(null)
+  const [params] = useSearchParams()
+  const navigate = useNavigate()
+  const { hash } = useLocation()
+  const [list, setList] = useState<{ scope: string; data: Loaded } | null>(null)
   const [digests, setDigests] = useState<{ scope: string; items: GmailDigest[] } | null>(null)
   const [digestError, setDigestError] = useState<string | null>(null)
   const [failure, setFailure] = useState<{ scope: string; kind: GmailFailure } | null>(null)
@@ -47,15 +48,17 @@ export function GmailConnectionsCard() {
   const [notice, setNotice] = useState<GmailOAuthCallbackResult | null>(null)
   const [timeEdit, setTimeEdit] = useState<{ scope: string; digest: GmailDigest; time: string } | null>(null)
   const [pending, setPending] = useState<Pending>(null)
+  const [accessFor, setAccessFor] = useState<string | null>(null)
 
   // The callback's fixed result code is shown once, then removed from the URL.
   useEffect(() => {
     const raw = params.get('gmail')
-    if (raw === null) return
+    if (scoped || raw === null) return
     const parsed = GmailOAuthCallbackResultSchema.safeParse(raw)
     setNotice(parsed.success ? parsed.data : null)
-    const next = new URLSearchParams(params); next.delete('gmail'); setParams(next, { replace: true })
-  }, [params, setParams])
+    const next = new URLSearchParams(params); next.delete('gmail')
+    navigate({ search: next.toString(), hash }, { replace: true })
+  }, [scoped, params, navigate, hash])
 
   /**
    * A clearing refusal (401/403/404, reauth, inactive, changed) from any call:
@@ -65,7 +68,7 @@ export function GmailConnectionsCard() {
    */
   const clear = useCallback(() => {
     invalidate()
-    setList(null); setDigests(null); setConsent(null); setDisconnected(null); setPending(null); setTimeEdit(null); setBusy(null); setActionFailure(null)
+    setList(null); setDigests(null); setConsent(null); setDisconnected(null); setPending(null); setTimeEdit(null); setAccessFor(null); setBusy(null); setActionFailure(null)
   }, [invalidate])
 
   const loadDigests = useCallback(async () => {
@@ -77,20 +80,24 @@ export function GmailConnectionsCard() {
 
   // Only the newest list read can land: the refresh after a write supersedes a slower earlier read.
   const load = useCallback(async () => {
-    if (!spaceId) return
-    const result = await run(signal => gmailApi.connections({ spaceId, signal }), 'list')
+    const result = await run<Loaded>(async signal => {
+      if (scoped) return gmailApi.connections({ spaceId, signal })
+      const connector = await gmailConnectorApi.state(signal)
+      if (connector.owner_user_id !== userId) throw new ApiRequestError('Gmail settings are unavailable for this account', 404)
+      return { configured: connector.configured, connections: connector.mailboxes.map(mailbox => mailbox.connection), connector }
+    }, 'list')
     if (!result) return
     if (result.ok) {
       setList({ scope: scopeKey, data: result.value }); setFailure(null)
-      if (result.value.configured && result.value.connections.length) await loadDigests()
+      if (scoped && result.value.configured && result.value.connections.length) await loadDigests()
       return
     }
     const kind = gmailFailure(result.error)
     if (GMAIL_CLEARING_FAILURES.has(kind)) clear()
     else setList(null)
     setFailure({ scope: scopeKey, kind })
-  }, [clear, loadDigests, run, scopeKey, spaceId])
-  useEffect(() => { setList(null); setFailure(null); setActionFailure(null); setBusy(null); setConsent(null); setDisconnected(null); setPending(null); void load() }, [load])
+  }, [clear, loadDigests, run, scopeKey, scoped, spaceId, userId])
+  useEffect(() => { setList(null); setFailure(null); setActionFailure(null); setBusy(null); setConsent(null); setDisconnected(null); setPending(null); setAccessFor(null); void load() }, [load, revision])
 
   const data = list?.scope === scopeKey ? list.data : null
   const error = failure?.scope === scopeKey ? failure.kind : null
@@ -106,9 +113,9 @@ export function GmailConnectionsCard() {
   }
 
   const start = async (target: string | null) => {
-    if (busy || !spaceId) return
+    if (busy) return
     setBusy(`start:${target ?? ''}`); setConsent(null); setActionFailure(null)
-    const result = await run(signal => gmailApi.startOAuth(target ? { reconnect_connection_id: target } : {}, { spaceId, signal }))
+    const result = await run(signal => gmailConnectorApi.start(target, signal))
     if (!result) return
     setBusy(null)
     if (!result.ok) { refuse(result.error); return }
@@ -119,13 +126,12 @@ export function GmailConnectionsCard() {
   }
 
   const act = async (kind: 'disconnect' | 'forget', connection: GmailConnection) => {
-    if (busy || !spaceId) return
+    if (busy) return
     const intent = `${kind}:${connection.id}`
     setBusy(intent); setActionFailure(null)
-    const key = keyFor(intent)
     const result = await run<unknown>(signal => kind === 'disconnect'
-      ? gmailApi.disconnect(connection.id, key, { spaceId, signal })
-      : gmailApi.forget(connection.id, key, { spaceId, signal }))
+      ? gmailConnectorApi.disconnect(connection.id, connection.connected_at, signal)
+      : gmailConnectorApi.forget(connection.id, connection.connected_at, signal))
     if (!result) return
     setBusy(null)
     if (result.ok) {
@@ -133,6 +139,7 @@ export function GmailConnectionsCard() {
       if (kind === 'disconnect') setDisconnected({ scope: scopeKey, connectionId: connection.id })
       setConsent(current => current?.target === connection.id ? null : current)
       await load()
+      onChange?.()
       return
     }
     const clearing = GMAIL_CLEARING_FAILURES.has(gmailFailure(result.error))
@@ -153,6 +160,7 @@ export function GmailConnectionsCard() {
     if (result.ok || clearing) settle(intent)
     if (!result.ok) refuse(result.error)
     if (!clearing) await load()
+    if (result.ok) onChange?.()
   }
 
   const revokeGrant = async (grant: GmailAgentReadGrant) => {
@@ -166,6 +174,7 @@ export function GmailConnectionsCard() {
     if (result.ok || clearing) settle(intent)
     if (!result.ok) refuse(result.error)
     if (!clearing) await load()
+    if (result.ok) onChange?.()
   }
 
   const revokeDelegation = async (delegation: Delegation) => {
@@ -211,10 +220,25 @@ export function GmailConnectionsCard() {
 
   const statusLabel = (c: GmailConnection) => t(`gmail_ui.connections.status.${c.status}`)
   const configured = data?.configured ?? false
-  return <Card className="m-4 max-w-xl space-y-4 p-6" aria-labelledby="gmail-connections-title">
+  const titleId = scoped ? 'gmail-rules-title' : 'gmail-connections-title'
+  const access = data?.connector?.mailboxes.find(mailbox => mailbox.connection.id === accessFor)
+  async function saveAccess(allow: string[], revoke: string[]) {
+    if (!access || busy) return
+    setBusy('projects'); setActionFailure(null)
+    const result = await run(signal => gmailConnectorApi.changeProjects(
+      access.connection.id, { connected_at: access.connection.connected_at, share_with_project_members: true, allow, revoke }, signal,
+    ))
+    if (!result) return
+    setBusy(null)
+    if (!result.ok) { refuse(result.error); return }
+    setAccessFor(null)
+    await load()
+    onChange?.()
+  }
+  return <Card className="space-y-4 p-4" aria-labelledby={titleId}>
     <div className="space-y-1">
-      <h2 id="gmail-connections-title" className="flex items-center gap-2 text-base font-semibold"><Mail className="size-4" aria-hidden="true" />{t('gmail_ui.connections.title')}</h2>
-      <p className="text-sm text-muted-foreground">{t('gmail_ui.connections.intro')}</p>
+      <h2 id={titleId} className="flex items-center gap-2 text-base font-semibold"><Mail className="size-4" aria-hidden="true" />{t(scoped ? 'gmail_ui.connector.rules' : 'gmail_ui.connections.title')}</h2>
+      {!scoped && <p className="text-sm text-muted-foreground">{t('gmail_ui.connector.intro')}</p>}
     </div>
     {notice && <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-sm">{t(`gmail_ui.connections.callback.${notice}`)}</p>}
     {!data && !error && <p role="status" className="text-sm text-muted-foreground">{t('gmail_ui.connections.loading')}</p>}
@@ -239,7 +263,7 @@ export function GmailConnectionsCard() {
           ? t('gmail_ui.connections.disconnected_at', { date: formatDateTime(connection.disconnected_at) })
           : t('gmail_ui.connections.connected_at', { date: formatDateTime(connection.connected_at) })}</p>
         {connection.status === 'reauth_required' && <p className="text-xs">{t('gmail_ui.connections.reauth_hint')}</p>}
-        {connection.status === 'active' && <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3" aria-label={t('gmail_ui.connections.agent_read.title')}>
+        {scoped && connection.status === 'active' && <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3" aria-label={t('gmail_ui.connections.agent_read.title')}>
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-medium">{t('gmail_ui.connections.agent_read.title')}</span>
             <StatusBadge status={connection.agent_read_enabled ? 'active' : 'inactive'} label={t(connection.agent_read_enabled ? 'gmail_ui.connections.agent_read.on' : 'gmail_ui.connections.agent_read.off')} />
@@ -269,12 +293,12 @@ export function GmailConnectionsCard() {
             <ul className="space-y-1" aria-label={t('gmail_ui.connections.delegations.title')}>
               {connection.read_delegations!.map(delegation => <li key={delegation.delegation_id} className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="min-w-0 break-words">
-                  <span className="font-medium">{delegation.grantee_name}</span>
-                  <span className="text-muted-foreground"> · {delegation.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')} · {t('gmail_ui.connections.delegations.scope', { scope: delegation.query_scope })} · {delegation.last_used_at
+                  <span className="font-medium">{delegation.query_scope === null ? t('gmail_ui.connections.delegations.project_members') : delegation.grantee_name}</span>
+                  <span className="text-muted-foreground"> · {delegation.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')} · {delegation.query_scope === null ? t('gmail_ui.connections.delegations.no_scope') : t('gmail_ui.connections.delegations.scope', { scope: delegation.query_scope })} · {delegation.last_used_at
                     ? t('gmail_ui.connections.delegations.used', { count: delegation.read_count, date: formatDateTime(delegation.last_used_at) })
                     : t('gmail_ui.connections.agent_read.allowed_at', { date: formatDateTime(delegation.created_at) })}</span>
                 </span>
-                <Button size="sm" variant="ghost" disabled={busy !== null} aria-label={t('gmail_ui.connections.delegations.revoke_label', { member: delegation.grantee_name })}
+                <Button size="sm" variant="ghost" disabled={busy !== null} aria-label={t('gmail_ui.connections.delegations.revoke_label', { member: delegation.query_scope === null ? t('gmail_ui.connections.delegations.project_members') : delegation.grantee_name })}
                   onClick={() => setPending({ kind: 'revoke_delegation', delegation })}>{t('gmail_ui.connections.agent_read.revoke')}</Button>
               </li>)}
             </ul>
@@ -285,66 +309,72 @@ export function GmailConnectionsCard() {
             <h3 className="text-sm font-medium">{t(digests.items.some(digest => digest.connection_id === connection.id && digest.kind === 'application')
               ? 'gmail_ui.digests.rules_title' : 'gmail_ui.digests.title')}</h3>
             <ul className="space-y-2">
-              {digests.items.filter(digest => digest.connection_id === connection.id).map(digest => digest.kind === 'application' ? <li key={digest.id} className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-xs">
-                <span className="font-medium">{t('gmail_ui.digests.application')}</span>
-                <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
-                {digest.project_name && <Button asChild size="sm" variant="outline">
-                  <Link to={`/projects/${seg(digest.project_id)}/plugins/phd_application/board`}>
-                    {t('gmail_ui.digests.open_project_applications', { project: digest.project_name })}
-                  </Link>
-                </Button>}
-                {digest.status !== 'ended' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
-              </li> : <li key={digest.id} className="space-y-1 border-t border-border pt-2 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{t(`gmail_ui.digests.${digest.kind}`)}</span>
+              {digests.items.filter(digest => digest.connection_id === connection.id).map(digest => {
+                if (digest.kind === 'application') return <li key={digest.id} className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-xs">
+                  <span className="font-medium">{t('gmail_ui.digests.application')}</span>
                   <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
-                </div>
-                <p className="text-muted-foreground">{digest.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')}
-                  {digest.local_time && ` · ${digest.local_time} (${digest.time_zone})`}
-                </p>
-                {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
-                {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}
-                {digest.status === 'paused' && (digest.last_error_code === 'gmail_digest_reconfirm_required'
-                  ? <p role="status">{t('gmail_ui.digests.reconfirm_required')}</p>
-                  : <p>{t(`gmail_ui.digests.resume_scope_${digest.kind}`)}</p>)}
-                {digest.status === 'active' && <p className="text-muted-foreground">{t(`gmail_ui.digests.coverage_${digest.kind}`, { date: formatDateTime(digest.covered_until) })}</p>}
-                {digest.last_delivery?.status === 'failed' && <p className="text-muted-foreground">{t('gmail_ui.digests.failed_window', {
-                  start: formatDateTime(digest.last_delivery.window_start), end: formatDateTime(digest.last_delivery.window_end),
-                })}</p>}
-                {digest.last_delivered_at && <p className="text-muted-foreground">{t('gmail_ui.digests.last_delivery', { date: formatDateTime(digest.last_delivered_at) })}</p>}
-                {digest.last_error_code && digest.last_error_code !== 'gmail_digest_reconfirm_required' && <p role="status" className="text-muted-foreground">{t(digest.last_error_code === 'gmail_digest_read_limit' ? 'gmail_ui.digests.read_limit'
-                  : digest.last_error_code === 'gmail_digest_window_incomplete' ? 'gmail_ui.digests.incomplete'
-                  : digest.last_error_code === 'gmail_digest_audience_outside_project' ? 'gmail_ui.digests.audience_outside_project'
-                  : digest.last_error_code === 'gmail_digest_audience_not_owner' ? 'gmail_ui.digests.audience_not_owner'
-                  : digest.last_error_code === 'gmail_digest_runtime_changed' ? 'gmail_ui.digests.runtime_changed_paused' : 'gmail_ui.digests.delivery_issue')}</p>}
-                <div className="flex flex-wrap items-center gap-2">
-                  {digest.project_name && <Link className="underline" to={digest.room_id
-                    ? `/projects/${seg(digest.project_id)}/rooms?room=${seg(digest.room_id)}&conversation=${seg(digest.session_id)}`
-                    : `/projects/${seg(digest.project_id)}/agents/${seg(digest.agent_id)}/chat?session=${seg(digest.session_id)}`}>
-                    {t(digest.room_id ? 'gmail_ui.digests.open_room_conversation' : 'gmail_ui.private_read.open')}</Link>}
-                  {digest.status !== 'ended' && digest.last_error_code === 'gmail_digest_reconfirm_required' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
-                  {digest.status !== 'ended' && digest.last_error_code !== 'gmail_digest_reconfirm_required' && <>
-                    {digest.local_time && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => {
-                      setActionFailure(null)
-                      setTimeEdit({ scope: scopeKey, digest, time: digest.local_time! })
-                    }}>{t('gmail_ui.digests.change_time')}</Button>}
-                    {/* A digest paused for a changed Agent, runtime or model resumes only on a new card naming it (ADR 0035 §3). */}
-                    {(digest.status === 'active' || digest.last_error_code !== 'gmail_digest_runtime_changed') && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void actOnDigest(digest, digest.status === 'active' ? 'paused' : 'active')}>
-                      {t(digest.status === 'active' ? 'gmail_ui.digests.pause' : 'gmail_ui.digests.resume')}
-                    </Button>}
-                    <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>
-                  </>}
-                </div>
-              </li>)}
+                  {digest.project_name && <Button asChild size="sm" variant="outline">
+                    <Link to={spacePath(spaceId, `/projects/${seg(digest.project_id)}/plugins/phd_application/board`)}>
+                      {t('gmail_ui.digests.open_project_applications', { project: digest.project_name })}
+                    </Link>
+                  </Button>}
+                  {digest.status !== 'ended' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
+                </li>
+                const failureLabel = gmailDigestFailureLabel(digest)
+                return <li key={digest.id} className="space-y-1 border-t border-border pt-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium">{t(`gmail_ui.digests.${digest.kind}`)}</span>
+                    <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
+                  </div>
+                  <p className="text-muted-foreground">{digest.project_name ?? t('gmail_ui.connections.agent_read.grant_unknown_project')}
+                    {digest.local_time && ` · ${digest.local_time} (${digest.time_zone})`}
+                  </p>
+                  {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
+                  {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}
+                  {digest.status === 'paused' && (digest.last_error_code === 'gmail_digest_reconfirm_required'
+                    ? <p role="status">{t('gmail_ui.digests.reconfirm_required')}</p>
+                    : <p>{t(`gmail_ui.digests.resume_scope_${digest.kind}`)}</p>)}
+                  {digest.status === 'active' && <p className="text-muted-foreground">{t(`gmail_ui.digests.coverage_${digest.kind}`, { date: formatDateTime(digest.covered_until) })}</p>}
+                  {digest.last_delivery?.status === 'failed' && <p className="text-muted-foreground">{t('gmail_ui.digests.failed_window', {
+                    start: formatDateTime(digest.last_delivery.window_start), end: formatDateTime(digest.last_delivery.window_end),
+                  })}</p>}
+                  {digest.last_delivered_at && <p className="text-muted-foreground">{t('gmail_ui.digests.last_delivery', { date: formatDateTime(digest.last_delivered_at) })}</p>}
+                  {failureLabel && <p role="status" className="text-muted-foreground">{t(`gmail_ui.digests.${failureLabel}`)}</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {digest.project_name && <Link className="underline" to={spacePath(spaceId, digest.room_id
+                      ? `/projects/${seg(digest.project_id)}/rooms?room=${seg(digest.room_id)}&conversation=${seg(digest.session_id)}`
+                      : `/projects/${seg(digest.project_id)}/agents/${seg(digest.agent_id)}/chat?session=${seg(digest.session_id)}`)}>
+                      {t(digest.room_id ? 'gmail_ui.digests.open_room_conversation' : 'gmail_ui.private_read.open')}</Link>}
+                    {digest.status !== 'ended' && digest.last_error_code === 'gmail_digest_reconfirm_required' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>}
+                    {digest.status !== 'ended' && digest.last_error_code !== 'gmail_digest_reconfirm_required' && <>
+                      {digest.local_time && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => {
+                        setActionFailure(null)
+                        setTimeEdit({ scope: scopeKey, digest, time: digest.local_time! })
+                      }}>{t('gmail_ui.digests.change_time')}</Button>}
+                      {/* A digest paused for a changed Agent, runtime or model resumes only on a new card naming it (ADR 0035 §3). */}
+                      {(digest.status === 'active' || digest.last_error_code !== 'gmail_digest_runtime_changed') && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void actOnDigest(digest, digest.status === 'active' ? 'paused' : 'active')}>
+                        {t(digest.status === 'active' ? 'gmail_ui.digests.pause' : 'gmail_ui.digests.resume')}
+                      </Button>}
+                      <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'end_digest', digest })}>{t('gmail_ui.digests.end')}</Button>
+                    </>}
+                  </div>
+                </li>
+              })}
             </ul>
           </div>
         )}
-        <div className="flex flex-wrap gap-2">
-          {connection.status !== 'active' && configured && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => void start(connection.id)}>
+        {!scoped && <div className="flex flex-wrap gap-2">
+          {connection.status === 'active' && <Button size="sm" disabled={busy !== null} onClick={() => {
+            setActionFailure(null); setAccessFor(connection.id)
+          }}>{t('gmail_ui.connector.project_access')}</Button>}
+          {connection.status !== 'active' && configured && <Button size="sm"
+            variant={connection.status === 'reauth_required' ? 'default' : 'outline'}
+            className={connection.status === 'reauth_required' ? 'max-md:min-h-[44px]' : undefined}
+            disabled={busy !== null} onClick={() => void start(connection.id)}>
             {busy === `start:${connection.id}` ? t('gmail_ui.connections.preparing') : t('gmail_ui.connections.reconnect')}</Button>}
           {connection.status !== 'disconnected' && <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => setPending({ kind: 'disconnect', connection })}>{t('gmail_ui.connections.disconnect')}</Button>}
           {connection.status !== 'active' && <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPending({ kind: 'forget', connection })}>{t('gmail_ui.connections.forget')}</Button>}
-        </div>
+        </div>}
         {receipt?.connectionId === connection.id && <RevocationNotice />}
       </li>)}
     </ul>}
@@ -364,7 +394,7 @@ export function GmailConnectionsCard() {
       </DialogContent>
     </Dialog>
     {receipt && !data?.connections.some(c => c.id === receipt.connectionId) && <RevocationNotice />}
-    {data && configured && <div className="space-y-2">
+    {!scoped && data && configured && <div className="space-y-2">
       {!shownConsent && <Button size="sm" disabled={busy !== null} onClick={() => void start(null)}>{busy === 'start:' ? t('gmail_ui.connections.preparing') : t('gmail_ui.connections.connect')}</Button>}
       {shownConsent && <div className="space-y-2 rounded-md border border-border p-3">
         <p className="text-sm">{t('gmail_ui.connections.continue_hint')}</p>
@@ -372,10 +402,19 @@ export function GmailConnectionsCard() {
         <Button size="sm" asChild><a href={shownConsent.url} rel="noopener noreferrer">{t('gmail_ui.connections.continue')}</a></Button>
       </div>}
     </div>}
+    {access && data?.connector && <GmailProjectAccessDialog
+      key={access.connection.id}
+      mailbox={access}
+      projects={data.connector.projects}
+      busy={busy === 'projects'}
+      error={actionError}
+      onClose={() => setAccessFor(null)}
+      onSave={(allow, revoke) => void saveAccess(allow, revoke)}
+    />}
     <ConfirmDialog
       open={pending !== null}
       onOpenChange={open => { if (!open) setPending(null) }}
-      title={pending?.kind === 'end_digest' ? t('gmail_ui.digests.end') : pending?.kind === 'revoke_delegation' ? t('gmail_ui.connections.delegations.revoke_title', { member: pending.delegation.grantee_name }) : pending?.kind === 'revoke_grant' ? t('gmail_ui.connections.agent_read.revoke_title') : pending?.kind === 'forget' ? t('gmail_ui.connections.forget_title') : t('gmail_ui.connections.disconnect_title')}
+      title={pending?.kind === 'end_digest' ? t('gmail_ui.digests.end') : pending?.kind === 'revoke_delegation' ? t('gmail_ui.connections.delegations.revoke_title', { member: pending.delegation.query_scope === null ? t('gmail_ui.connections.delegations.project_members') : pending.delegation.grantee_name }) : pending?.kind === 'revoke_grant' ? t('gmail_ui.connections.agent_read.revoke_title') : pending?.kind === 'forget' ? t('gmail_ui.connections.forget_title') : t('gmail_ui.connections.disconnect_title')}
       description={pending?.kind === 'end_digest' ? t('gmail_ui.digests.end_body') : pending?.kind === 'revoke_delegation' ? t('gmail_ui.connections.delegations.revoke_body') : pending?.kind === 'revoke_grant' ? t('gmail_ui.connections.agent_read.revoke_body') : pending?.kind === 'forget' ? t('gmail_ui.connections.forget_body') : t('gmail_ui.connections.disconnect_body')}
       confirmLabel={pending?.kind === 'end_digest' ? t('gmail_ui.digests.end') : pending?.kind === 'revoke_delegation' || pending?.kind === 'revoke_grant' ? t('gmail_ui.connections.agent_read.revoke') : pending?.kind === 'forget' ? t('gmail_ui.connections.forget') : t('gmail_ui.connections.disconnect')}
       onConfirm={() => { if (!pending) return; if (pending.kind === 'end_digest') void actOnDigest(pending.digest, 'ended'); else if (pending.kind === 'revoke_grant') void revokeGrant(pending.grant); else if (pending.kind === 'revoke_delegation') void revokeDelegation(pending.delegation); else void act(pending.kind, pending.connection) }}

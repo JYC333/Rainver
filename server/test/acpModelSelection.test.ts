@@ -15,6 +15,9 @@ function open(input: {
   runtime?: "claude_code" | "codex_cli" | "opencode";
   alternatives?: string[];
   value?: string;
+  managed?: boolean;
+  omitSelection?: boolean;
+  omitModelOption?: boolean;
   current?: string;
   choices?: string[];
   saved?: boolean;
@@ -30,16 +33,17 @@ function open(input: {
     allow_resumed_model_change: input.allowResumedModelChange,
     on_model_selected: input.onModel,
     wechat_model_alternatives: input.alternatives,
-    session_config: [{
+    conversation_managed_model: input.managed,
+    session_config: input.omitSelection ? [] : [{
       id: "model", category: "model", type: "select", value: input.value ?? "fable",
-      ...(input.saved ? { fallback_to_default: true } : {}),
+      ...(input.saved && !input.managed ? { fallback_to_default: true } : {}),
     }],
   })!;
   const receive = (message: Record<string, unknown>) => controller.receive(message, send, close);
   controller.start(send);
   receive({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
   receive({ jsonrpc: "2.0", id: 2, result: {
-    sessionId: "session-1", configOptions: [modelOption(input.current ?? canonicalModel, input.choices)],
+    sessionId: "session-1", configOptions: input.omitModelOption ? [] : [modelOption(input.current ?? canonicalModel, input.choices)],
   } });
   return { controller, sent, receive, closed: () => closed };
 }
@@ -112,16 +116,17 @@ describe("ACP model selection", () => {
     expect(sent.at(-1)).toBe(config);
   });
 
-  it("uses Rainver's Claude default independently of the Host's current model", async () => {
+  it("presents the runtime default without saving the current concrete model", async () => {
     const advertised = [{
       id: "model", category: "model", name: "Model", description: null, type: "select" as const,
       current_value: "fable",
       options: ["default", "fable", "opus"].map(value => ({ value, name: value, description: null, group: null })),
     }];
-    const options = conversationConfigOptions("claude_code", advertised);
-    expect(options[0]?.current_value).toBe("opus");
+    const options = conversationConfigOptions(advertised);
+    expect(options[0]).toMatchObject({ current_value: "default", options: advertised[0]!.options });
     expect(advertised[0]?.current_value).toBe("fable");
-    expect(conversationConfigOptions("codex_cli", advertised)).toBe(advertised);
+    await expect(resolveSessionConfig(undefined, async () => [], options, "claude_code"))
+      .resolves.toEqual({ selections: [], dropped: [], source: "saved" });
 
     const saved = [{ id: "model", category: "model", type: "select", value: "claude-retired" }];
     await expect(resolveSessionConfig(undefined, async () => saved, options, "claude_code"))
@@ -308,6 +313,59 @@ describe("ACP model selection", () => {
     expect(controller.result().dropped_session_config).toEqual([
       { id: "model", category: "model", value: "retired-model", reason: "value_unavailable" },
     ]);
+  });
+
+  it.each(["codex_cli", "claude_code", "opencode"] as const)(
+    "uses the live %s model when the adapter doesn't offer a default reset",
+    runtime => {
+      for (const omitSelection of [true, false]) {
+        const observed: Array<string | null> = [];
+        const { controller, sent } = open({
+          runtime, managed: true, omitSelection, value: "default",
+          current: "host-model", choices: ["host-model", "another-model"],
+          onModel: model => { observed.push(model); },
+        });
+        expect(controller.result().error).toBeNull();
+        expect(sent.some(message => message.method === "session/set_config_option")).toBe(false);
+        expect(sent.at(-1)?.method).toBe("session/prompt");
+        expect(observed).toEqual(["host-model"]);
+      }
+    },
+  );
+
+  it("starts a default Codex turn without a model picker", () => {
+    const { controller, sent } = open({ runtime: "codex_cli", managed: true, value: "default", omitModelOption: true });
+    expect(controller.result().error).toBeNull();
+    expect(sent.at(-1)?.method).toBe("session/prompt");
+  });
+
+  it("accepts the model selected by the adapter's default option", () => {
+    const observed: Array<string | null> = [];
+    const { controller, receive, sent } = open({
+      managed: true, value: "default", current: "previous-model",
+      choices: ["default", "previous-model"], onModel: model => { observed.push(model); },
+    });
+    expect(sent.at(-1)).toMatchObject({ method: "session/set_config_option", params: { value: "default" } });
+    receive({ jsonrpc: "2.0", id: sent.at(-1)!.id, result: {
+      configOptions: [modelOption("runtime-resolved-model", ["default"])],
+    } });
+    expect(controller.result().error).toBeNull();
+    expect(sent.at(-1)?.method).toBe("session/prompt");
+    expect(observed).toEqual(["runtime-resolved-model"]);
+  });
+
+  it("preserves a withdrawn Codex choice and stops before prompting if it cannot be applied", async () => {
+    const selection = { id: "model", category: "model", type: "select", value: "saved-model" };
+    const { selections, dropped } = await resolveSessionConfig(undefined, async () => [selection], [], "codex_cli");
+    expect(selections).toEqual([selection]);
+    expect(dropped).toEqual([]);
+    expect(acpSessionConfigFromRunOverride({ acp_session_config_source: "saved", acp_session_config: selections }, true))
+      .toEqual([selection]);
+    expect(acpSessionConfigFromRunOverride({ acp_session_config_dropped: [{ ...selection, reason: "value_unavailable" }] }, true))
+      .toEqual([selection]);
+    const { controller, sent } = open({ runtime: "codex_cli", managed: true, value: "saved-model", current: "host-model", choices: ["host-model"], saved: true });
+    expect(controller.result().error).toContain("did not advertise value 'saved-model'");
+    expect(sent.some(message => message.method === "session/prompt")).toBe(false);
   });
 
   it("marks only saved Run selections as falling back to the runtime default", () => {

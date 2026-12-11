@@ -5,7 +5,8 @@
 
 ## Purpose
 The persistent application frame: space-aware chrome, two-tier navigation,
-quick capture, and account controls.
+quick capture, and account controls. The expanded quick capture panel sits
+above the personal assistant launcher on desktop and mobile.
 
 ## Owns
 - Top-level layout (`Shell.tsx`)
@@ -14,6 +15,7 @@ quick capture, and account controls.
   `src/core/navigation.tsx`)
 - Scene sidebar / scene tabs (`SceneSidebar`, `SceneTabs`)
 - Floating capture (`FloatingQuickCapture`)
+- [Account personal assistant](agents.md#account-personal-assistant) in a nonmodal desktop panel and a full-screen phone dialog
 - User menu, theme toggle, logout
 - Browser-local UI locale (`en` default, `zh-CN` available), changed in Settings or on public authentication pages and shared across tabs
 
@@ -54,6 +56,11 @@ capture) and the Project area's navigation and side chat are wrapped in
 focus mode sets `html[data-reader-focus]`, which hides exactly those; the
 Reader removes it when focus mode ends or the Reader unmounts.
 
+The release notice sits below the header and scene tabs, above the scrollable
+outlet. It shares one version watcher with the public pages and stays above
+the mobile conversation when its navigation is hidden. See
+[Mobile Client](mobile-client.md) for update and deferral behavior.
+
 ## Related Files
 - `apps/web/src/core/Shell.tsx`
 - `apps/web/src/core/navigation.tsx`
@@ -73,6 +80,11 @@ user surface inside the shell, with the Settings rail entry remaining available;
 `/instance-settings` contains the instance-admin Users & Security
 panel. A protected route always redirects unauthenticated users to `/login` and
 does not render product data while auth context is loading.
+
+A package's [standalone entry](../architecture/OFFICIAL_OPTIONAL_MODULES.md#standalone-entry)
+(`/apply` for PhD Application) is a signed-in route outside the Shell: no rail,
+tab bar, capture, assistant or release notice; sign-in returns to it. Its frame
+links back into the Shell only through Open in Rainver.
 
 Agent Work is a personal module at `/agent-work`, under RequireAuth, with a Global
 Rail entry and an explicit Home button. It never registers a Space-prefixed route

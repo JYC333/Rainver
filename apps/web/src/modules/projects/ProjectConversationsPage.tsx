@@ -1,7 +1,7 @@
 import { ProjectHistoryImport } from './ProjectHistoryImport'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LimitedRoomDialog } from '../agent_groups/LimitedRoomDialog'
-import { useParams } from 'react-router-dom'
+import { useParams, useSearchParams } from 'react-router-dom'
 import { ChevronDown, History, MessageSquare, Plus, RefreshCw, Settings2, Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { ambientSessionsApi, projectsApi } from '../../api/client'
@@ -9,20 +9,22 @@ import { errMsg } from '../../lib/utils'
 import { SpaceLink as Link, useSpaceNavigate } from '../../core/spaceNav'
 import type { ImportedSession, ProjectConversation, ProjectEmptyRoom } from '../../types/api'
 import { Card } from '../../components/ui/card'
-import { Badge } from '../../components/ui/badge'
+import { ImportedSessionBadges } from './ImportedSessionBadges'
 import { Button } from '../../components/ui/button'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../components/ui/dropdown-menu'
 import { audienceLabel, conversationAudienceLabel } from '../agent_groups/audience'
 import { useAppTranslation } from '../../i18n'
+import { formatDate, formatDateTime } from '../../i18n/format'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useUnreadConversations } from '../conversation/useUnreadConversations'
-import { ConversationStatusIndicator } from '../conversation/ConversationUnreadDot'
+import { useProjectLiveRefresh } from '../../hooks/useProjectLiveRefresh'
+import { ConversationRowStatus } from '../conversation/ConversationRowStatus'
 
 /**
- * Every conversation in the Project the viewer can see, as one list, with
- * imported CLI history beside it.
+ * Project conversations and imported CLI history, each in its own tab.
  *
  * Reached from the Rooms index ("All conversations"), not from the Project
  * navigation: Rooms are the explicit entry (ADR 0018 decision 2). The
@@ -31,11 +33,21 @@ import { ConversationStatusIndicator } from '../conversation/ConversationUnreadD
  * opens that Room's members. Rooms the viewer is not in are absent.
  */
 export default function ProjectConversationsPage() {
-  const { projectId = '' } = useParams()
+  const { projectId = '', spaceId } = useParams()
+  const scopeKey = JSON.stringify([spaceId, projectId])
+  return <ProjectConversationLists key={scopeKey} projectId={projectId} scopeKey={scopeKey} />
+}
+
+function ProjectConversationLists({ projectId, scopeKey }: { projectId: string; scopeKey: string }) {
+  const { t } = useAppTranslation()
+  const [search, setSearch] = useSearchParams()
+  const tab = search.get('tab') === 'imported' ? 'imported' : 'system'
   const [items, setItems] = useState<ProjectConversation[]>([])
   const [emptyRooms, setEmptyRooms] = useState<ProjectEmptyRoom[]>([])
   const [imported, setImported] = useState<ImportedSession[]>([])
   /** A failed read is said out loud; showing an empty section would claim there is no history. */
+  const [importedLoading, setImportedLoading] = useState(true)
+  const [importedAttempt, setImportedAttempt] = useState(0)
   const [importedFailed, setImportedFailed] = useState(false)
   const [pendingExtraction, setPendingExtraction] = useState<{ records: number; sessions: number } | null>(null)
   const [extracting, setExtracting] = useState(false)
@@ -44,50 +56,75 @@ export default function ProjectConversationsPage() {
   const [pickerOpen, setPickerOpen] = useState(false)
   const [loading, setLoading] = useState(true)
   const [failed, setFailed] = useState(false)
-  const showingRef = useRef(projectId)
+  const showingRef = useRef(scopeKey)
+  showingRef.current = scopeKey
   const navigate = useSpaceNavigate()
 
   const load = useCallback(async () => {
-    showingRef.current = projectId
+    void projectsApi.mainlineRoom(projectId).then(result => {
+      if (showingRef.current === scopeKey) setMainlineRoomId(result.room.id)
+    }, () => { if (showingRef.current === scopeKey) setMainlineRoomId(null) })
     setLoading(true)
     setFailed(false)
     try {
-      // Two sources, each filtered by its own read gate on the server, merged
-      // only for display: an imported session is not a Rainver conversation
-      // and must never be mistaken for one, but a person looking for "what was
-      // said about this Project" does not care who produced it.
-      const [page, importedPage, mainline] = await Promise.all([
-        projectsApi.conversations(projectId, { limit: 100 }),
-        ambientSessionsApi.listForProject(projectId).then(
-          result => ({ ok: true as const, result }),
-          () => ({ ok: false as const, result: { sessions: [] as ImportedSession[] } }),
-        ),
-        // Every Project has one, and it is where "in this Project" lands. A
-        // failure here only disables that entry; the list still renders.
-        projectsApi.mainlineRoom(projectId).then(result => result.room.id, () => null),
-      ])
-      if (showingRef.current !== projectId) return
-      setMainlineRoomId(mainline)
+      const page = await projectsApi.conversations(projectId, { limit: 100 })
+      if (showingRef.current !== scopeKey) return
       setItems(page.items)
       setEmptyRooms(page.empty_rooms ?? [])
-      setImported(importedPage.result.sessions)
-      setImportedFailed(!importedPage.ok)
-      // Only offered when there is something unread to offer: a button that
-      // spends model budget should say how much work it would do.
-      const pending = await ambientSessionsApi.pendingExtraction(projectId).catch(() => null)
-      if (showingRef.current !== projectId) return
-      setPendingExtraction(pending)
       setCanWrite(page.viewer_can_write)
     } catch (error) {
-      if (showingRef.current !== projectId) return
+      if (showingRef.current !== scopeKey) return
       setFailed(true)
+      setItems([])
+      setEmptyRooms([])
+      setCanWrite(false)
       toast.error(errMsg(error))
     } finally {
-      if (showingRef.current === projectId) setLoading(false)
+      if (showingRef.current === scopeKey) setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, scopeKey])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    showingRef.current = scopeKey
+    void load()
+    return () => { showingRef.current = '' }
+  }, [load, projectId, scopeKey])
+
+  useEffect(() => {
+    let active = true
+    ambientSessionsApi.pendingExtraction(projectId).then(value => {
+      if (active) setPendingExtraction(value)
+    }, () => { if (active) setPendingExtraction(null) })
+    return () => { active = false }
+  }, [projectId, importedAttempt])
+
+  useEffect(() => {
+    if (tab !== 'imported') return
+    let active = true
+    setImportedLoading(true)
+    ambientSessionsApi.listForProject(projectId).then(page => {
+      if (active) { setImported(page.sessions); setImportedFailed(false) }
+    }, () => {
+      if (active) { setImported([]); setImportedFailed(true) }
+    }).finally(() => { if (active) setImportedLoading(false) })
+    return () => { active = false }
+  }, [projectId, tab, importedAttempt])
+  useProjectLiveRefresh(projectId, async () => {
+    try {
+      const page = await projectsApi.conversations(projectId, { limit: 100 })
+      if (showingRef.current !== scopeKey) return
+      setFailed(false)
+      setItems(page.items)
+      setEmptyRooms(page.empty_rooms ?? [])
+      setCanWrite(page.viewer_can_write)
+    } catch (error) {
+      if (showingRef.current !== scopeKey || ![401, 403, 404, 409].includes((error as { status?: number })?.status ?? 0)) return
+      setFailed(true)
+      setItems([])
+      setEmptyRooms([])
+      setCanWrite(false)
+    }
+  }, tab === 'system' && !loading)
 
   async function extract() {
     setExtracting(true)
@@ -114,7 +151,7 @@ export default function ProjectConversationsPage() {
         ].filter(Boolean)
         toast.success(`Read ${outcome.records_covered} record${outcome.records_covered === 1 ? '' : 's'} — ${parts.join(' and ')}, waiting for review`)
       }
-      await load()
+      setImportedAttempt(attempt => attempt + 1)
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -137,6 +174,7 @@ export default function ProjectConversationsPage() {
   }, [items])
   const shared = groups.filter(group => group.room.room_is_mainline)
   const limited = groups.filter(group => !group.room.room_is_mainline)
+  const emptyLimitedRooms = emptyRooms.filter(room => !room.room_is_mainline)
 
   return (
     <div className="space-y-4 p-6">
@@ -192,82 +230,95 @@ export default function ProjectConversationsPage() {
         onOpened={room => { setPickerOpen(false); navigate(`/projects/${projectId}/rooms?room=${room.id}&new=1`) }}
       />
 
-      {loading ? (
-        <Skeleton className="h-40 w-full" />
-      ) : failed ? (
-        <Card className="flex items-center justify-between gap-3 p-4">
-          <p className="text-sm text-muted-foreground">Could not load this Project's conversations.</p>
-          <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />Try again</Button>
-        </Card>
-      ) : items.length === 0 && imported.length === 0 && emptyRooms.filter(room => !room.room_is_mainline).length === 0 ? (
-        importedFailed ? (
-          // Do not say "no conversations yet" when the imported half failed to load.
-          <Card className="flex items-center justify-between gap-3 p-4">
-            <p className="text-sm text-muted-foreground">
-              No Rainver conversations yet, and imported CLI history could not be loaded.
-            </p>
-            <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />Try again</Button>
-          </Card>
-        ) : (
-        <EmptyState
-          title="No conversations yet"
-          description="Say what this Project should do first — the conversation starts when you do."
-        />
-        )
-      ) : (
-        <div className="space-y-5">
-          {shared.map(group => (
-            // No heading: these are the Project's conversations, and naming
-            // the container would put a word in front of the only thing most
-            // Projects have.
-            <Section key={group.room.room_id} items={group.items} projectId={projectId} />
-          ))}
-          {limited.map(group => (
-            <Section
-              key={group.room.room_id}
-              title={audienceLabel({
-                otherMemberNames: group.room.room_other_member_names,
-                agentCount: group.room.room_agent_count,
-              })}
-              rosterHref={`/projects/${projectId}/rooms?room=${group.room.room_id}&view=members`}
-              items={group.items}
-              projectId={projectId}
+      <Tabs value={tab} onValueChange={value => setSearch(current => {
+        const next = new URLSearchParams(current)
+        if (value === 'imported') next.set('tab', 'imported')
+        else next.delete('tab')
+        return next
+      }, { replace: true, preventScrollReset: true })}>
+        <TabsList aria-label={t('conversation_ui.imported.conversation_tabs')} className="w-full sm:w-auto">
+          <TabsTrigger value="system" className="flex-1">{t('conversation_ui.imported.system_tab')}</TabsTrigger>
+          <TabsTrigger value="imported" className="flex-1">{t('conversation_ui.imported.imported_tab')}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="system" className="space-y-5">
+          {loading ? (
+            <Skeleton className="h-40 w-full" />
+          ) : failed ? (
+            <Card className="flex items-center justify-between gap-3 p-4">
+              <p className="text-sm text-muted-foreground">Could not load this Project's conversations.</p>
+              <Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-4" />Try again</Button>
+            </Card>
+          ) : items.length === 0 && emptyLimitedRooms.length === 0 ? (
+            <EmptyState
+              title="No conversations yet"
+              description="Say what this Project should do first — the conversation starts when you do."
             />
-          ))}
-          {/* A limited group somebody opened and has not spoken in yet. It
-              would otherwise be invisible on the only page that lists it, and
-              a Room is reached through its conversations. */}
-          {emptyRooms.filter(room => !room.room_is_mainline).map(room => (
-            <section key={room.room_id} className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-muted-foreground">
-                  {audienceLabel({
-                    otherMemberNames: room.room_other_member_names,
-                    agentCount: room.room_agent_count,
+          ) : (
+            <>
+              {shared.map(group => (
+                // No heading: these are the Project's conversations, and naming
+                // the container would put a word in front of the only thing most
+                // Projects have.
+                <Section key={group.room.room_id} items={group.items} projectId={projectId} />
+              ))}
+              {limited.map(group => (
+                <Section
+                  key={group.room.room_id}
+                  title={audienceLabel({
+                    otherMemberNames: group.room.room_other_member_names,
+                    agentCount: group.room.room_agent_count,
                   })}
-                </h2>
-                <Button size="sm" variant="ghost" asChild>
-                  <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&view=members`} aria-label="Manage who can see this group">
-                    <Settings2 className="size-4" />
+                  rosterHref={`/projects/${projectId}/rooms?room=${group.room.room_id}&view=members`}
+                  items={group.items}
+                  projectId={projectId}
+                />
+              ))}
+              {/* A limited group somebody opened and has not spoken in yet. It
+                  would otherwise be invisible on the only page that lists it, and
+                  a Room is reached through its conversations. */}
+              {emptyLimitedRooms.map(room => (
+                <section key={room.room_id} className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-muted-foreground">
+                      {audienceLabel({
+                        otherMemberNames: room.room_other_member_names,
+                        agentCount: room.room_agent_count,
+                      })}
+                    </h2>
+                    <Button size="sm" variant="ghost" asChild>
+                      <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&view=members`} aria-label="Manage who can see this group">
+                        <Settings2 className="size-4" />
+                      </Link>
+                    </Button>
+                  </div>
+                  <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&new=1`} className="block">
+                    <Card className="flex items-center gap-3 p-3 text-sm text-muted-foreground hover:bg-muted/40">
+                      <MessageSquare className="size-4 shrink-0" />
+                      Nothing said yet — start the conversation.
+                    </Card>
                   </Link>
-                </Button>
-              </div>
-              <Link to={`/projects/${projectId}/rooms?room=${room.room_id}&new=1`} className="block">
-                <Card className="flex items-center gap-3 p-3 text-sm text-muted-foreground hover:bg-muted/40">
-                  <MessageSquare className="size-4 shrink-0" />
-                  Nothing said yet — start the conversation.
-                </Card>
-              </Link>
-            </section>
-          ))}
-          {imported.length > 0 && <ImportedSection items={imported} projectId={projectId} />}
-          {importedFailed && (
-            <p className="text-xs text-muted-foreground">
-              Imported CLI history could not be loaded, so it is not shown here.
-            </p>
+                </section>
+              ))}
+            </>
           )}
-        </div>
-      )}
+        </TabsContent>
+        <TabsContent value="imported">
+          {importedLoading ? (
+            <Skeleton className="h-40 w-full" />
+          ) : importedFailed ? (
+            <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <p className="text-sm text-muted-foreground">{t('conversation_ui.imported.tab_load_failed')}</p>
+              <Button size="sm" variant="outline" onClick={() => setImportedAttempt(attempt => attempt + 1)}>
+                <RefreshCw className="size-4" />{t('conversation_ui.imported.choose_retry')}
+              </Button>
+            </Card>
+          ) : imported.length === 0 ? (
+            <EmptyState title={t('conversation_ui.imported.tab_empty')} />
+          ) : (
+            <ImportedSection items={imported} projectId={projectId} />
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   )
 }
@@ -309,9 +360,9 @@ function Section({ title, rosterHref, items, projectId }: {
             <Card className="flex items-start gap-3 p-3 hover:bg-muted/40">
               <MessageSquare className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
               <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium">{item.title ?? 'Untitled conversation'}</span>
-                  <ConversationStatusIndicator running={item.is_running} unread={unreadConversations.has(item.id)} />
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-sm font-medium" title={item.title ?? undefined}>{item.title ?? 'Untitled conversation'}</span>
+                  <ConversationRowStatus integration={item.workspace_integration_status} running={item.is_running} unread={unreadConversations.has(item.id)} />
                 </div>
                 {/* A conversation frozen when someone joined without its
                     history is read by fewer people than its section names. */}
@@ -320,18 +371,21 @@ function Section({ title, rosterHref, items, projectId }: {
                     {conversationAudienceLabel({ isMainline: item.room_is_mainline, roomOtherMemberNames: item.room_other_member_names, audience: item.audience }, t)}
                   </p>
                 )}
-                {item.last_message_preview ? (
-                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                    <span className="uppercase">{item.last_message_role === 'user' ? 'You' : 'Agent'}</span>
-                    {' · '}{item.last_message_preview}
+                <div className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                  <p className="min-w-0 flex-1 truncate">
+                    {item.last_message_preview ? <>
+                      <span className="uppercase">{item.last_message_role === 'user' ? 'You' : 'Agent'}</span>
+                      {' · '}{item.last_message_preview}
+                    </> : 'Nothing said yet.'}
                   </p>
-                ) : (
-                  <p className="mt-0.5 text-xs text-muted-foreground">Nothing said yet.</p>
-                )}
-              </div>
-              <div className="shrink-0 text-right text-[11px] text-muted-foreground">
-                <div>{new Date(item.last_message_at ?? item.created_at).toLocaleString()}</div>
-                <div>{item.message_count} message{item.message_count === 1 ? '' : 's'}</div>
+                  <time className="shrink-0 text-[11px]" dateTime={item.last_message_at ?? item.created_at}>
+                    <span className="sm:hidden">{formatDate(item.last_message_at ?? item.created_at)}</span>
+                    <span className="hidden sm:inline">{formatDateTime(item.last_message_at ?? item.created_at)}</span>
+                  </time>
+                  <span className="hidden shrink-0 text-[11px] lg:inline">
+                    {item.message_count} message{item.message_count === 1 ? '' : 's'}
+                  </span>
+                </div>
               </div>
             </Card>
           </Link>
@@ -350,39 +404,33 @@ function Section({ title, rosterHref, items, projectId }: {
  */
 function ImportedSection({ items, projectId }: { items: ImportedSession[]; projectId: string }) {
   return (
-    <section className="space-y-2">
-      <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">Imported CLI history</h2>
-      <div className="space-y-2">
-        {items.map(session => (
-          <Link
-            key={session.id}
-            to={`/projects/${projectId}/imported-sessions/${session.id}`}
-            className="block"
-            data-testid={`imported-session-${session.id}`}
-          >
-            <Card className="flex items-start gap-3 p-3 hover:bg-muted/40">
-              <History className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium">{session.title ?? 'Imported session'}</span>
-                  <Badge variant="outline" className="text-[11px]">Read-only</Badge>
-                  {session.source_state === 'gone' && (
-                    <Badge variant="outline" className="text-[11px]">No longer on host</Badge>
-                  )}
-                </div>
-                <p className="mt-0.5 truncate text-xs text-muted-foreground">
-                  Imported from {session.runtime_key}
-                  {session.cwd && ` · ${session.cwd}`}
-                </p>
+    <div className="space-y-2">
+      {items.map(session => (
+        <Link
+          key={session.id}
+          to={`/projects/${projectId}/imported-sessions/${session.id}`}
+          className="block"
+          data-testid={`imported-session-${session.id}`}
+        >
+          <Card className="flex items-start gap-3 p-3 hover:bg-muted/40">
+            <History className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium">{session.title ?? 'Imported session'}</span>
+                <ImportedSessionBadges session={session} readOnly compact />
               </div>
-              <div className="shrink-0 text-right text-[11px] text-muted-foreground">
-                {session.last_record_at && <div>{new Date(session.last_record_at).toLocaleString()}</div>}
-                <div>{session.record_count} record{session.record_count === 1 ? '' : 's'}</div>
-              </div>
-            </Card>
-          </Link>
-        ))}
-      </div>
-    </section>
+              <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                Imported from {session.runtime_key}
+                {session.cwd && ` · ${session.cwd}`}
+              </p>
+            </div>
+            <div className="shrink-0 text-right text-[11px] text-muted-foreground">
+              {session.last_record_at && <time dateTime={session.last_record_at}>{formatDateTime(session.last_record_at, { timeStyle: 'medium' })}</time>}
+              <div>{session.record_count} record{session.record_count === 1 ? '' : 's'}</div>
+            </div>
+          </Card>
+        </Link>
+      ))}
+    </div>
   )
 }

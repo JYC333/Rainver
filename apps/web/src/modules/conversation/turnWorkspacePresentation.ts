@@ -1,6 +1,8 @@
 import { useCallback, useMemo, useState } from 'react'
 import type { Run } from '../../types/api'
 import { isTerminalRunStatus, type RoomTurnGroup } from './roomTimeline'
+import { workspaceRunActive } from '../runs/WorkspaceChangeList'
+import { workspaceReadClock } from '../runs/useRunWorkspaceChanges'
 
 export type TurnSummaryPlan = { runs: Run[]; exclude: Set<string> }
 
@@ -49,4 +51,45 @@ export function usePresentedChanges() {
   }, [])
   const presented = useMemo(() => new Set(Object.values(byAnchor).flatMap(key => key.split(','))), [byAnchor])
   return { presented, report }
+}
+
+/**
+ * Batches a conversation Run is still using (running, queued or waiting for
+ * review). An earlier turn's summary keeps a batch a later unsettled turn
+ * shares, so it holds that batch's merge action until the later Run settles.
+ */
+export function useBusyChangeSets(runs: Record<string, Run | undefined>): ReadonlySet<string> {
+  const key = Object.values(runs).flatMap(run => run && workspaceRunActive(run.status)
+    ? (run.workspace_changes ?? []).map(change => change.change_set_id) : []).sort().join(',')
+  return useMemo(() => new Set(key ? key.split(',') : []), [key])
+}
+
+/**
+ * The conversation's merge holds, keyed by batch: the batches still busy and,
+ * for each batch that left that set, the `workspaceReadClock()` number when it
+ * did. Kept by the conversation, not a summary, so the same release holds when
+ * `planTurnSummaries` hands the batch to another summary, when a summary
+ * remounts, and against facts any summary already had or was still reading.
+ * Whichever summary shows a released batch offers its merge again only after
+ * its own read of the batch's Run that started after that number succeeds
+ * and reports no `merge_blocker` (see TurnWorkspaceSummary). A batch that
+ * becomes busy again is released again with a newer number. The holds live
+ * as long as the conversation surface: a Space, Room, conversation, viewer or
+ * permission change mounts a new one with none.
+ */
+export type MergeHolds = { busy: ReadonlySet<string>; releasedAfter: ReadonlyMap<string, number> }
+
+export function useMergeHolds(busy: ReadonlySet<string>): MergeHolds {
+  const key = [...busy].sort().join(',')
+  const [held, setHeld] = useState<{ key: string; releasedAfter: ReadonlyMap<string, number> }>(() => ({ key, releasedAfter: new Map() }))
+  let releasedAfter = held.releasedAfter
+  if (held.key !== key) {
+    const released = (held.key ? held.key.split(',') : []).filter(id => !busy.has(id))
+    if (released.length) {
+      const clock = workspaceReadClock()
+      releasedAfter = new Map([...releasedAfter, ...released.map(id => [id, clock] as const)])
+    }
+    setHeld({ key, releasedAfter })
+  }
+  return useMemo(() => ({ busy, releasedAfter }), [busy, releasedAfter])
 }

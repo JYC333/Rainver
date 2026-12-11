@@ -10,40 +10,70 @@ import { presentToolOutput } from './turnPresentation'
 const CodeMirrorMerge = lazy(() => import('../project_files/CodeMirrorEditor').then(module => ({ default: module.CodeMirrorMerge })))
 
 type Expansion = { expanded: Record<string, boolean>; onExpand: (id: string, open: boolean) => void; settled?: boolean }
-const toolKey = (part: ToolCallTurnPart) => `tool:${part.call_id ?? part.index}`
+const toolKey = (part: ToolCallTurnPart) => `tool:${part.index}`
+
+type ToolOutcome = 'pending' | 'running' | 'succeeded' | 'failed' | 'recovered' | 'cancelled' | 'command_returned' | 'result_unreported'
+
+function toolOutcome(part: ToolCallTurnPart, settled?: boolean): ToolOutcome {
+  if (part.details?.cancelled) return 'cancelled'
+  if (part.recovered) return 'recovered'
+  if (part.status === 'failed') {
+    const exitCode = toolExitCode(part)
+    return exitCode !== null && exitCode !== 0 ? 'command_returned' : 'failed'
+  }
+  if (part.status === 'succeeded') return 'succeeded'
+  return settled ? 'result_unreported' : part.status
+}
+
+function toolExitCode(part: ToolCallTurnPart, output = presentToolOutput(part.output)) {
+  return part.details && Object.prototype.hasOwnProperty.call(part.details, 'exit_code') ? part.details.exit_code ?? null : output.exitCode
+}
+
+const outcomeIcons = {
+  failed: TriangleAlert, cancelled: Info, command_returned: Info, result_unreported: Info,
+  succeeded: Check, recovered: Check, running: LoaderCircle, pending: Circle,
+}
+
+const outcomeStates: Record<ToolOutcome, ToolState> = {
+  failed: 'output-error', running: 'input-available', pending: 'input-streaming',
+  succeeded: 'output-available', recovered: 'output-available', cancelled: 'output-available',
+  command_returned: 'output-available', result_unreported: 'output-available',
+}
 
 export function ConversationToolGroup({ id, parts, expanded, onExpand, settled }: Expansion & { id: string; parts: ToolCallTurnPart[] }) {
-  const latest = parts[parts.length - 1]
+  const { t } = useAppTranslation()
   const open = expanded[id] ?? parts.some(part => expanded[toolKey(part)])
+  const counts = new Map<ToolOutcome, number>()
+  for (const part of parts) {
+    const outcome = toolOutcome(part, settled)
+    counts.set(outcome, (counts.get(outcome) ?? 0) + 1)
+  }
+  const order: readonly ToolOutcome[] = ['failed', 'running', 'pending', 'result_unreported', 'cancelled', 'command_returned', 'recovered', 'succeeded']
+  const outcomes = order.filter(outcome => counts.has(outcome))
+  const headline = outcomes[0]
+  const Icon = outcomeIcons[headline]
   return <Tool open={open} onOpenChange={value => onExpand(id, value)}>
-    <ConversationToolHeader part={latest} settled={settled} count={parts.length} />
+    <ToolHeader type="tool-group" title={t('conversation_ui.turn.tool_group')} state={outcomeStates[headline]}
+      statusIndicator={<span className="flex min-w-0 flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">
+        <Icon className="size-3 shrink-0" />
+        {outcomes.map(outcome => <span key={outcome} className="whitespace-nowrap">{t(`conversation_ui.turn.group_${outcome}`, { count: counts.get(outcome) })}</span>)}
+      </span>} />
     <ToolContent className="ml-2 w-auto space-y-0.5 rounded-none border-l border-border bg-transparent p-0 pl-2">
-      {parts.map(part => <ConversationToolStep key={part.call_id ?? part.index} part={part} expanded={expanded} onExpand={onExpand} settled={settled} />)}
+      {parts.map(part => <ConversationToolStep key={part.index} part={part} expanded={expanded} onExpand={onExpand} settled={settled} />)}
     </ToolContent>
   </Tool>
 }
 
-function ConversationToolHeader({ part, settled, count }: { part: ToolCallTurnPart; settled?: boolean; count?: number }) {
+function ConversationToolHeader({ part, settled }: { part: ToolCallTurnPart; settled?: boolean }) {
   const { t } = useAppTranslation()
-  const result = presentToolOutput(part.output)
-  const details = part.details
-  const exitCode = details && Object.prototype.hasOwnProperty.call(details, 'exit_code') ? details.exit_code ?? null : result.exitCode
-  const failed = part.status === 'failed'
-  const cancelled = details?.cancelled === true
-  const commandReturned = failed && exitCode !== null && exitCode !== 0
+  const outcome = toolOutcome(part, settled)
   const read = part.kind === 'read' || part.kind === 'search'
-  const unfinished = settled && (part.status === 'pending' || part.status === 'running')
-  const state: ToolState = part.status === 'pending' ? 'input-streaming' : part.status === 'running' ? 'input-available' : failed ? 'output-error' : 'output-available'
-  const label = unfinished ? t('conversation_ui.turn.result_unreported') : cancelled ? t('conversation_ui.turn.tool_cancelled')
-    : commandReturned ? t('conversation_ui.turn.command_returned')
-    : failed ? t(read ? 'conversation_ui.turn.read_unsuccessful' : 'conversation_ui.turn.step_failed')
-    : t(`conversation_ui.turn.tool_${part.status}`)
-  const Icon = unfinished || cancelled || commandReturned ? Info : failed ? TriangleAlert : part.status === 'running' ? LoaderCircle : part.status === 'pending' ? Circle : Check
-  const expandable = count !== undefined || isToolExpandable(part)
-  return <ToolHeader type={part.name} state={state} title={details?.title ?? part.name} kind={part.kind} expandable={expandable}
+  const labelKey = outcome === 'failed' ? (read ? 'read_unsuccessful' : 'step_failed')
+    : outcome === 'command_returned' || outcome === 'result_unreported' ? outcome : `tool_${outcome}`
+  const Icon = outcomeIcons[outcome]
+  return <ToolHeader type={part.name} state={outcomeStates[outcome]} title={part.details?.title ?? part.name} kind={part.kind} expandable={isToolExpandable(part)}
       statusIndicator={<span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
-        <Icon className={part.status === 'running' && !unfinished ? 'size-3 animate-spin' : 'size-3'} />{label}
-        {count !== undefined && <span>· {t('conversation_ui.turn.activity_count', { count })}</span>}
+        <Icon className={outcome === 'running' ? 'size-3 animate-spin' : 'size-3'} />{t(`conversation_ui.turn.${labelKey}`)}
       </span>} />
 }
 
@@ -55,7 +85,7 @@ export function ConversationToolStep({ part, expanded, onExpand, settled }: Expa
   const { t } = useAppTranslation()
   const result = presentToolOutput(part.output)
   const details = part.details
-  const exitCode = details && Object.prototype.hasOwnProperty.call(details, 'exit_code') ? details.exit_code ?? null : result.exitCode
+  const exitCode = toolExitCode(part, result)
   const failed = part.status === 'failed'
   const cancelled = details?.cancelled === true
   const outputText = result.text || details?.error
@@ -68,7 +98,7 @@ export function ConversationToolStep({ part, expanded, onExpand, settled }: Expa
       {details?.name && details.name !== (details.title ?? part.name) && <p className="break-all text-xs text-muted-foreground">{details.name}</p>}
       {part.input !== null && <ToolInput input={part.input} />}
       {details?.input_truncated && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.input_truncated')}</p>}
-      {failed && !cancelled && <p className="text-xs text-muted-foreground">{t(commandReturned ? 'conversation_ui.turn.nonzero_exit' : 'conversation_ui.turn.tool_failed')}</p>}
+      {failed && !cancelled && <p className="text-xs text-muted-foreground">{t(part.recovered ? 'conversation_ui.turn.previous_tool_failure' : commandReturned ? 'conversation_ui.turn.nonzero_exit' : 'conversation_ui.turn.tool_failed')}</p>}
       {exitCode !== null && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.exit_code', { code: exitCode })}</p>}
       {details?.signal && <p className="text-xs text-muted-foreground">{t('conversation_ui.turn.signal', { signal: details.signal })}</p>}
       {details?.error && result.text && details.error !== result.text && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{details.error}</p>}

@@ -1,4 +1,17 @@
-import type { ProjectBoard } from '../../../types/api'
+import { PERSON_ONLY_TASK_STATUSES } from '@rainver/protocol'
+import type { ProjectBoard, ProjectBoardCard } from '../../../types/api'
+
+export type BoardFilter = keyof ProjectBoard['filters']
+
+export function matchesBoardFilter(card: ProjectBoardCard, filter: BoardFilter, viewerId: string): boolean {
+  const mine = card.responsible.kind === 'user' && card.responsible.id === viewerId
+  switch (filter) {
+    case 'all': return true
+    case 'mine': return mine
+    case 'agent_held': return card.responsible.kind === 'agent'
+    case 'needs_me': return mine && PERSON_ONLY_TASK_STATUSES.some(status => status === card.status)
+  }
+}
 
 /**
  * Folds a freshly read Board into the one already drawn, keeping the object
@@ -60,26 +73,38 @@ function same(left: unknown, right: unknown): boolean {
  * Moves one card between lanes locally, so a drag lands where it was dropped
  * instead of waiting out a round trip. Do not re-read the Board through the
  * loading path: that replaces the page with a skeleton and the card jumps.
- * Only the dragged card and the two lane counts it changes are touched here.
+ * Update the two lane totals and any change in Needs me membership together.
  * The read that follows reconciles through `mergeBoard`, so anything the
  * server decided differently still arrives.
  */
 export function applyCardMove(board: ProjectBoard, cardId: string, toStatus: string): ProjectBoard {
   const moving = board.cards.find(card => card.id === cardId)
   if (!moving || moving.column_key === toStatus) return board
-  const target = board.columns.find(c=>c.key===toStatus)
-  if(!target?.status_key)return board
-  const from = moving.column_key
-  const completedAt = target.status_key === 'done'
-    ? moving.status === 'done' ? moving.completed_at : new Date().toISOString()
-    : null
+  const target = board.columns.find(column => column.key === toStatus)
+  if (!target?.status_key) return board
+  const status = moving.status === 'blocked' && target.status_key === 'in_progress' ? 'blocked' : target.status_key
+  return replaceMovedCard(board, {
+    ...moving, column_key: toStatus, status,
+    completed_at: status === 'done'
+      ? moving.status === 'done' ? moving.completed_at : new Date().toISOString()
+      : null,
+  })
+}
+
+/** Apply or undo one move without recounting other cards or predicting a new responsible actor. */
+export function replaceMovedCard(board: ProjectBoard, next: ProjectBoardCard): ProjectBoard {
+  const previous = board.cards.find(card => card.id === next.id)
+  if (!previous || previous.column_key === next.column_key) return board
+  // Responsibility stays as last read until refresh. Only Needs me also depends on status.
+  const needsMe = (card: ProjectBoardCard) => Number(matchesBoardFilter(card, 'needs_me', board.viewer_user_id))
+  const delta = needsMe(next) - needsMe(previous)
   return {
     ...board,
-    cards: board.cards.map(card =>
-      card.id === cardId ? { ...card, status: card.status==='blocked'&&target.status_key==='in_progress'?'blocked':target.status_key, column_key: toStatus, completed_at: completedAt } : card),
+    cards: board.cards.map(card => card.id === next.id ? next : card),
+    filters: delta ? { ...board.filters, needs_me: board.filters.needs_me + delta } : board.filters,
     columns: board.columns.map(column => {
-      if (column.key === from) return { ...column, count: Math.max(0, column.count - 1) }
-      if (column.key === toStatus) return { ...column, count: column.count + 1 }
+      if (column.key === previous.column_key) return { ...column, count: column.count - 1 }
+      if (column.key === next.column_key) return { ...column, count: column.count + 1 }
       return column
     }),
   }

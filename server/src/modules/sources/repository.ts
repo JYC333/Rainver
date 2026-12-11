@@ -11,6 +11,7 @@ import {
   HttpError,
   countFromRow,
   dateIso,
+  escapeLikePattern,
   numberValue,
   objectValue,
   optionalObject,
@@ -75,10 +76,11 @@ import { projectSourceRoutingHook } from "../projects/projectSourceRoutingRegist
 import {
   evidenceEffectiveAccessLevelSql,
   evidenceProvenanceReadableClause,
-  sourceItemConnectionGateClause,
+  projectSourceItemLinkGateSql,
   sourceItemReadableClause,
 } from "./sourceItemAccess.js";
 import { ProjectSourceBindingRepository } from "../projects/projectSourceBindingRepository.js";
+import { itemHasInternalOriginSql, evidenceNeedsOriginCheckSql, unreadableOriginCandidates, unreadableOriginCopies } from "./normalizedSourceReads.js";
 import { sourceJobReadableClause } from "./sourceJobAccess.js";
 import { assertSourceConnectionManageable } from "./sourceConnectionAccess.js";
 import { SourceObjectRefusal } from "./sourceObjectErrors.js";
@@ -183,6 +185,12 @@ function itemRetentionPolicy(item: SourceItemRow): "metadata_only" | "summary_on
   return "metadata_only";
 }
 
+export class SourceChannelScanInProgress extends HttpError {
+  constructor() {
+    super(409, "A scan is already pending or running for this channel");
+  }
+}
+
 export class PgSourcesRepository {
   constructor(
     private readonly db: Queryable,
@@ -243,21 +251,24 @@ export class PgSourcesRepository {
     if (filters.createdAfter) clauses.push(`si.created_at >= ${add(filters.createdAfter)}::timestamptz`);
     if (filters.occurredAfter) clauses.push(`si.occurred_at >= ${add(filters.occurredAfter)}::timestamptz`);
     if (filters.q) {
-      const queryParam = add(`%${filters.q}%`);
+      const queryParam = add(`%${escapeLikePattern(filters.q)}%`);
       clauses.push(`(
-        si.title ILIKE ${queryParam}
-        OR si.source_domain ILIKE ${queryParam}
+        si.title ILIKE ${queryParam} ESCAPE '\\'
+        OR si.source_domain ILIKE ${queryParam} ESCAPE '\\'
         OR (
           ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "si", userExpr: "$2" })} = 'full'
-          AND (si.excerpt ILIKE ${queryParam} OR si.source_uri ILIKE ${queryParam})
+          AND (si.excerpt ILIKE ${queryParam} ESCAPE '\\' OR si.source_uri ILIKE ${queryParam} ESCAPE '\\')
         )
       )`);
     }
-    const where = `WHERE ${clauses.join(" AND ")}`;
     const stateJoin = `LEFT JOIN source_item_user_states suis
                          ON suis.space_id = si.space_id
                         AND suis.source_item_id = si.id
                         AND suis.user_id = $2`;
+    const denied = await unreadableOriginCandidates(this.db, identity, "source_item",
+      `SELECT si.id FROM source_items si ${stateJoin} WHERE ${clauses.join(" AND ")} AND ${itemHasInternalOriginSql("si")}`, params);
+    if (denied.length) clauses.push(`si.id <> ALL(${add(denied)}::varchar[])`);
+    const where = `WHERE ${clauses.join(" AND ")}`;
     const total = await this.db.query<{ total: string }>(
       `SELECT count(*)::text AS total FROM source_items si ${stateJoin} ${where}`,
       params,
@@ -268,7 +279,7 @@ export class PgSourcesRepository {
          FROM source_items si
          ${stateJoin}
        ${where}
-       ORDER BY si.last_seen_at DESC, si.created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+       ORDER BY si.last_seen_at DESC, si.created_at DESC, si.id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, filters.limit, filters.offset],
     );
     return page(rows.rows.map(itemOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
@@ -534,7 +545,7 @@ export class PgSourcesRepository {
     const where = `WHERE ${clauses.join(" AND ")}`;
     const total = await this.db.query<{ total: string }>(`SELECT count(*)::text AS total FROM extraction_jobs ${where}`, params);
     const rows = await this.db.query<ExtractionJobRow>(
-      `SELECT ${JOB_COLUMNS} FROM extraction_jobs ${where} ORDER BY created_at DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      `SELECT ${JOB_COLUMNS} FROM extraction_jobs ${where} ORDER BY created_at DESC, id DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, filters.limit, filters.offset],
     );
     return page(rows.rows.map(jobOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
@@ -642,6 +653,9 @@ export class PgSourcesRepository {
         )`,
       );
     }
+    const denied = await unreadableOriginCandidates(this.db, identity, "extracted_evidence",
+      `SELECT id FROM extracted_evidence WHERE ${clauses.join(" AND ")} AND ${evidenceNeedsOriginCheckSql("extracted_evidence")}`, params);
+    if (denied.length) clauses.push(`id <> ALL(${add(denied)}::varchar[])`);
     const where = `WHERE ${clauses.join(" AND ")}`;
     const total = await this.db.query<{ total: string }>(`SELECT count(*)::text AS total FROM extracted_evidence ${where}`, params);
     const rows = await this.db.query<WithAccessLevel<EvidenceRow>>(
@@ -899,7 +913,7 @@ export class PgSourcesRepository {
     sourceChannelId: string | null;
     itemType: string | null;
     sourceDomain: string | null;
-    matchedDate: string | null;
+    matchedDayBounds: { startUtcIso: string; endUtcIso: string } | null;
     createdAfter: string | null;
     occurredAfter: string | null;
     q: string | null;
@@ -913,11 +927,8 @@ export class PgSourcesRepository {
     const clauses = [
       "psil.space_id = $1",
       "psil.project_id = $3",
-      "psil.status = 'active'",
-      "psb.status = 'active'",
-      "si.deleted_at IS NULL",
-      contentReadSql("source_item", "si", "$2"),
-      `(psb.delivery_scope = 'project_members' OR ${sourceItemConnectionGateClause("si", "$2", false)})`,
+      // The one gate notices of a released link are judged by too (`egressNotificationPointers`).
+      projectSourceItemLinkGateSql({ link: "psil", binding: "psb", item: "si", userParam: "$2" }),
     ];
     const add = (value: unknown) => {
       params.push(value);
@@ -926,20 +937,20 @@ export class PgSourcesRepository {
     if (filters.sourceChannelId) clauses.push(`psil.source_channel_id = ${add(filters.sourceChannelId)}`);
     if (filters.itemType) clauses.push(`si.item_type = ${add(filters.itemType)}`);
     if (filters.sourceDomain) clauses.push(`si.source_domain = ${add(filters.sourceDomain)}`);
-    if (filters.matchedDate) {
-      const matchedDate = add(filters.matchedDate);
-      clauses.push(`psil.matched_at >= ${matchedDate}::date AND psil.matched_at < (${matchedDate}::date + interval '1 day')`);
+    if (filters.matchedDayBounds) {
+      const { startUtcIso, endUtcIso } = filters.matchedDayBounds;
+      clauses.push(`psil.matched_at >= ${add(startUtcIso)}::timestamptz AND psil.matched_at < ${add(endUtcIso)}::timestamptz`);
     }
     if (filters.createdAfter) clauses.push(`si.created_at >= ${add(filters.createdAfter)}::timestamptz`);
     if (filters.occurredAfter) clauses.push(`si.occurred_at >= ${add(filters.occurredAfter)}::timestamptz`);
     if (filters.q) {
-      const queryParam = add(`%${filters.q}%`);
+      const queryParam = add(`%${escapeLikePattern(filters.q)}%`);
       clauses.push(`(
-        si.title ILIKE ${queryParam}
-        OR si.source_domain ILIKE ${queryParam}
+        si.title ILIKE ${queryParam} ESCAPE '\\'
+        OR si.source_domain ILIKE ${queryParam} ESCAPE '\\'
         OR (
           ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "si", userExpr: "$2" })} = 'full'
-          AND (si.excerpt ILIKE ${queryParam} OR si.source_uri ILIKE ${queryParam})
+          AND (si.excerpt ILIKE ${queryParam} ESCAPE '\\' OR si.source_uri ILIKE ${queryParam} ESCAPE '\\')
         )
       )`);
     }
@@ -1011,7 +1022,7 @@ export class PgSourcesRepository {
       sourceChannelId: null,
       itemType: null,
       sourceDomain: null,
-      matchedDate: null,
+      matchedDayBounds: null,
       createdAfter: null,
       occurredAfter: null,
       q: null,
@@ -1291,9 +1302,10 @@ export class PgSourcesRepository {
   }
 
   private async getItemRow(identity: SpaceUserIdentity, itemId: string, requireFull = false) {
-    const result = await this.db.query<WithAccessLevel<SourceItemRow>>(
+    const result = await this.db.query<WithAccessLevel<SourceItemRow> & { check_origin: boolean }>(
       `SELECT ${itemColumnsWithCurrentUserState("si")},
-              ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "si", userExpr: "$2" })} AS effective_access_level
+              ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "si", userExpr: "$2" })} AS effective_access_level,
+              ${itemHasInternalOriginSql("si")} AS check_origin
          FROM source_items si
          LEFT JOIN source_item_user_states suis
            ON suis.space_id = si.space_id
@@ -1306,7 +1318,9 @@ export class PgSourcesRepository {
           ${requireFull ? `AND ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "si", userExpr: "$2" })} = 'full'` : ""}`,
       [identity.spaceId, identity.userId, itemId],
     );
-    return result.rows[0] ?? null;
+    const row = result.rows[0];
+    if (row?.check_origin && (await unreadableOriginCopies(this.db, identity, "source_item", [row.id])).length) return null;
+    return row ?? null;
   }
 
   private async getConnectionRow(identity: SpaceUserIdentity, connectionId: string) {
@@ -1348,10 +1362,10 @@ export class PgSourcesRepository {
     if (!result.rows[0]) throw new HttpError(404, "Source connection not found");
   }
 
-  async scanChannel(identity: SpaceUserIdentity, channelId: string) {
-    return withQueryableTransaction(this.db,db=>new PgSourcesRepository(db,this.config).scanChannelLocked(identity,channelId));
+  async scanChannel(identity: SpaceUserIdentity, channelId: string, options: { regularScanOnly?: boolean } = {}) {
+    return withQueryableTransaction(this.db,db=>new PgSourcesRepository(db,this.config).scanChannelLocked(identity,channelId,options));
   }
-  private async scanChannelLocked(identity: SpaceUserIdentity, channelId: string) {
+  private async scanChannelLocked(identity: SpaceUserIdentity, channelId: string, options: { regularScanOnly?: boolean }) {
     await this.db.query('SELECT id FROM source_channels WHERE id=$1 AND space_id=$2 FOR UPDATE',[channelId,identity.spaceId]);
     const channel = await this.db.query<{
       id: string;
@@ -1366,7 +1380,8 @@ export class PgSourcesRepository {
               sc.active_handler_version_id, sc.active_recipe_version_id, ch.status
          FROM source_channels ch
          JOIN source_connections sc ON sc.id = ch.source_connection_id
-        WHERE ch.id=$1 AND ch.space_id=$2 AND ch.status='active' AND sc.status='active' AND sc.deleted_at IS NULL`,
+        WHERE ch.id=$1 AND ch.space_id=$2
+          AND ch.status IN ('active','paused') AND sc.status='active' AND sc.deleted_at IS NULL`,
       [channelId, identity.spaceId],
     );
     const row = channel.rows[0];
@@ -1378,6 +1393,15 @@ export class PgSourcesRepository {
       throw new HttpError(409, "Recipe Source Channel has no active recipe version");
     }
     await assertLegacySourceOwner(this.db,identity.spaceId,channelId);
+    const inFlight = await this.db.query(
+      `SELECT 1 FROM extraction_jobs
+        WHERE space_id = $1 AND metadata_json->>'source_channel_id' = $2
+          AND job_type = 'connection_scan' AND status IN ('pending', 'running')
+          AND (NOT $3::boolean OR NULLIF(metadata_json->>'source_backfill_plan_id', '') IS NULL)
+        LIMIT 1`,
+      [identity.spaceId, channelId, options.regularScanOnly ?? false],
+    );
+    if (inFlight.rows.length) throw new SourceChannelScanInProgress();
     const metadata: Record<string, unknown> = { created_by: "manual_scan", source_channel_id: row.id };
     if (row.handler_kind === "generated_custom") metadata.handler_kind = "generated_custom";
     if (row.handler_kind === "recipe") {
@@ -1402,9 +1426,10 @@ export class PgSourcesRepository {
   }
 
   private async getEvidenceRow(identity: SpaceUserIdentity, evidenceId: string, requireFull = false) {
-    const result = await this.db.query<WithAccessLevel<EvidenceRow>>(
+    const result = await this.db.query<WithAccessLevel<EvidenceRow> & { check_origin: boolean }>(
       `SELECT ${evidenceColumnsForAlias("ee")},
-              ${evidenceEffectiveAccessLevelSql("ee", "$3")} AS effective_access_level
+              ${evidenceEffectiveAccessLevelSql("ee", "$3")} AS effective_access_level,
+              ${evidenceNeedsOriginCheckSql("ee")} AS check_origin
          FROM extracted_evidence ee
          LEFT JOIN source_items si
            ON si.space_id = ee.space_id
@@ -1418,7 +1443,9 @@ export class PgSourcesRepository {
           ${requireFull ? `AND ${evidenceEffectiveAccessLevelSql("ee", "$3")} = 'full'` : ""}`,
       [identity.spaceId, evidenceId, identity.userId],
     );
-    return result.rows[0] ?? null;
+    const row = result.rows[0];
+    if (row?.check_origin && (await unreadableOriginCopies(this.db, identity, "extracted_evidence", [row.id])).length) return null;
+    return row ?? null;
   }
 
   private async createJob(input: { identity: SpaceUserIdentity; connectionId: string | null; sourceItemId: string | null; jobType: string; metadata: Record<string, unknown> }) {

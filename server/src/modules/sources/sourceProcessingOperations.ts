@@ -42,12 +42,46 @@ export function sourceProcessingRegistrations(config:ServerConfig,defs:ReadonlyM
     const current=await job(db,a,expected.id);if(current.connection_id!==expected.connection_id||current.source_item_id!==expected.source_item_id||current.effective_connection_id!==expected.effective_connection_id||current.item_project_id!==expected.item_project_id)throw new SourceMonitorScopeConflict();return;
    }
    const parent=s.parent!,body=i.rule??i.changes??{},projects=[...new Set([parent.project_id,s.ruleProject,typeof body.project_id==='string'?body.project_id:null].filter((x):x is string=>!!x))].sort();
-   for(const p of projects){await assertProjectWriter(db,a.space_id,p,person(a).userId,{allowArchived:true});try{await lockActiveProjectForMutation(db,a.space_id,p);}catch(e){if(e instanceof HttpError&&e.statusCode===409)throw new SourceMonitorScopeConflict();throw e;}await assertProjectWriterForMutation(db,a.space_id,p,person(a).userId);}
+   for (const projectId of projects) {
+    await assertProjectWriter(db, a.space_id, projectId, person(a).userId, { allowArchived: true });
+    try {
+     await lockActiveProjectForMutation(db, a.space_id, projectId);
+    } catch (error) {
+     if (error instanceof HttpError && error.statusCode === 409) throw new SourceMonitorScopeConflict();
+     throw error;
+    }
+    await assertProjectReadableLocked(db, a.space_id, projectId, person(a).userId);
+    await assertProjectWriterForMutation(db, a.space_id, projectId, person(a).userId);
+   }
    await lockMonitorParent(db,person(a),parent);
    const child=(await db.query('SELECT id FROM source_channels WHERE id=$1 AND space_id=$2 AND source_connection_id=$3 FOR SHARE',[i.source_channel_id,a.space_id,parent.id])).rows[0];if(!child)throw new SourceMonitorScopeConflict();
    if(i.rule_id){await db.query('SELECT id FROM source_post_processing_rules WHERE id=$1 AND space_id=$2 FOR UPDATE',[i.rule_id,a.space_id]);const r=await new PgSourcePostProcessingRepository(db).getRule(a.space_id,i.rule_id);if(!r||r.source_channel_id!==i.source_channel_id)throw hidden();if(r.project_id!==s.ruleProject)throw new SourceMonitorScopeConflict();if(!await canReadAgent(db,person(a),r.agent_id))throw hidden();}
   },
-  async authorizeResult(db,raw,a){const r=raw as {id?:string;project_id?:string|null;source_channel_id:string|null;extraction_job_id?:string|null};if(r.id){const current=await new PgSourcePostProcessingRepository(db).getRule(a.space_id,r.id);if(!current||current.source_channel_id!==r.source_channel_id)throw hidden();if(current.project_id!==r.project_id)throw new SourceMonitorScopeConflict();if(current.project_id)await assertProjectWriter(db,a.space_id,current.project_id,person(a).userId);}if(r.extraction_job_id){await job(db,a,r.extraction_job_id);return;}if(r.source_channel_id){const conn=(await db.query<{source_connection_id:string}>('SELECT source_connection_id FROM source_channels WHERE id=$1 AND space_id=$2',[r.source_channel_id,a.space_id])).rows[0];if(!conn)throw hidden();await discoverMonitorParent(db,person(a),conn.source_connection_id);}},
+  async authorizeResult(db, raw, a) {
+   const receipt = raw as {id?:string;project_id?:string|null;source_channel_id:string|null;extraction_job_id?:string|null};
+   if (receipt.id) {
+    const current = await new PgSourcePostProcessingRepository(db).getRule(a.space_id, receipt.id);
+    if (!current || current.source_channel_id !== receipt.source_channel_id) throw hidden();
+    if (current.project_id !== receipt.project_id) throw new SourceMonitorScopeConflict();
+    if (current.project_id) {
+     await assertProjectReadableLocked(db, a.space_id, current.project_id, person(a).userId);
+     await assertProjectWriter(db, a.space_id, current.project_id, person(a).userId);
+    }
+   }
+   if (receipt.extraction_job_id) {
+    await job(db, a, receipt.extraction_job_id);
+    return;
+   }
+   if (receipt.source_channel_id) {
+    const connection = (await db.query<{source_connection_id:string}>(
+     'SELECT source_connection_id FROM source_channels WHERE id=$1 AND space_id=$2',
+     [receipt.source_channel_id, a.space_id],
+    )).rows[0];
+    if (!connection) throw hidden();
+    const parent = await discoverMonitorParent(db, person(a), connection.source_connection_id);
+    if (parent.project_id) await assertProjectReadableLocked(db, a.space_id, parent.project_id, person(a).userId);
+   }
+  },
   async execute(db,raw,a){const i=raw as Input,service=new SourcePostProcessingService(db,config,agents);
    if(id==='source.processing.rule.create')return service.createRule(person(a),i.source_channel_id!,i.rule!);
    if(id==='source.processing.rule.update')return service.updateRule(person(a),i.source_channel_id!,i.rule_id!,i.changes!);

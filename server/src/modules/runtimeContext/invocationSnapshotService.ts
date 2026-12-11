@@ -15,7 +15,7 @@ import { renderManagedDelivery } from "./managedRenderer.js";
 import { ContextWindowReconciliationRepository } from "./reconciliationRepository.js";
 import { SealedPayloadCipher } from "./sealedPayloadCrypto.js";
 import type { RuntimeContextContinuityService } from "./continuity/service.js";
-import { persistRunContextTaint } from "../runs/contextTaint.js";
+import { persistRunContextTaint, TURN_FRAMING_SOURCE_TYPES } from "../runs/contextTaint.js";
 import type { ContentVisibility } from "../access/contentAccessTypes.js";
 
 export interface InvocationAttemptInput {
@@ -40,9 +40,18 @@ export interface InvocationAttemptDraft {
   snapshot: InvocationSnapshotSafe;
 }
 
+/**
+ * What a live Delivery gate decided beyond refusing: the egress destination its content was authorized for
+ * (`internal_process`, `local_provider` or `external_provider`). Recorded on the Delivery row so a launch's
+ * lease can be held to it (`preparedDeliveryDestination`).
+ */
+export interface InvocationDeliveryAuthorization {
+  egress_destination: "internal_process" | "local_provider" | "external_provider";
+}
+
 export interface InvocationDeliveryAuthorizer {
   /** Revalidate and lock mutable delivery authorities through the attempt transaction. */
-  authorize(db: Queryable, input: InvocationAttemptInput, control: ExecutionControlSnapshot): Promise<void>;
+  authorize(db: Queryable, input: InvocationAttemptInput, control: ExecutionControlSnapshot): Promise<InvocationDeliveryAuthorization | void>;
 }
 
 export class InvocationSnapshotService {
@@ -68,7 +77,7 @@ export class InvocationSnapshotService {
       if (input.requireLiveAuthorization && !this.deliveryAuthorizer) {
         throw new Error("Live Invocation Delivery authorization is unavailable");
       }
-      await this.deliveryAuthorizer?.authorize(db, input, control);
+      const authorization = await this.deliveryAuthorizer?.authorize(db, input, control);
       await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
         `invocation-delivery:${input.spaceId}:${input.invocationId}`,
       ]);
@@ -138,7 +147,11 @@ export class InvocationSnapshotService {
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10)`,
         [deliveryId, input.spaceId, input.invocationId, attempt, control.id,
           input.runtimeKey, input.providerId, parsedDelivery.renderer_version,
-          JSON.stringify(safeDeliveryMetadata(parsedDelivery)), now],
+          JSON.stringify({
+            ...safeDeliveryMetadata(parsedDelivery),
+            // The destination the gate authorized this content for; a launch's lease must not be wider.
+            ...(authorization ? { egress_destination: authorization.egress_destination } : {}),
+          }), now],
       );
       await db.query(
         `INSERT INTO invocation_snapshots (
@@ -210,6 +223,7 @@ export class InvocationSnapshotService {
         items: deliveredItems.map((item) => ({
           ownerUserId: item.owner_user_id,
           visibility: item.visibility,
+          ...(isTurnFramingItem(item) ? { turnFraming: true as const } : {}),
           roomTurnBaseline: input.requireLiveAuthorization === true
             && item.owner_user_id === run.instructed_by_user_id
             && hasRoomTurnProof
@@ -497,6 +511,30 @@ interface RoomReplyAuthority {
 }
 
 /** Additional proof for Room reply egress, after live runtime-delivery authorization. */
+/**
+ * What the current message carried beside its text, as the acquisition recorded it from what dispatch delivers
+ * (`loadConversationMessageContext`): input resources, and claimed images and file snapshots.
+ */
+const MESSAGE_ATTACHMENT_FIELDS = ["input_resource_ids", "attachment_part_ids"] as const;
+
+/**
+ * The turn's own framing (`TURN_FRAMING_SOURCE_TYPES`), acquired directly or as the conversation's continuity, never a
+ * reference the person pinned or a retrieved item. A message that carries any delivered attachment is its sender's
+ * content, not framing, and so is a message whose item cannot say (a field missing or malformed).
+ */
+function isTurnFramingItem(item: ContextItem): boolean {
+  if (item.acquisition !== "direct" && item.acquisition !== "continuity") return false;
+  if (!TURN_FRAMING_SOURCE_TYPES.has(item.source_ref.type)) return false;
+  const revalidation = item.revalidation as Record<string, unknown>;
+  if (MESSAGE_ATTACHMENT_FIELDS.some((field) => Array.isArray(revalidation[field]) && revalidation[field].length > 0)) return false;
+  return item.source_ref.type !== "message" || messageCarriesNoAttachment(item);
+}
+
+function messageCarriesNoAttachment(item: ContextItem): boolean {
+  const revalidation = item.revalidation as Record<string, unknown>;
+  return MESSAGE_ATTACHMENT_FIELDS.every((field) => Array.isArray(revalidation[field]) && revalidation[field].length === 0);
+}
+
 function isRoomTurnBaselineItem(item: ContextItem, runId: string, room: RoomReplyAuthority): boolean {
   if (!room.prompt_hash || !room.room_message_id || item.acquisition !== "direct") return false;
   const { type, id, version } = item.source_ref;
@@ -508,8 +546,7 @@ function isRoomTurnBaselineItem(item: ContextItem, runId: string, room: RoomRepl
     case "room_recipient_instruction":
       return id === runId && room.prompt_hash === createHash("sha256").update(text).digest("hex");
     case "message":
-      return id === room.room_message_id && text === room.room_message_content?.trim()
-        && Array.isArray(item.revalidation.input_resource_ids) && item.revalidation.input_resource_ids.length === 0;
+      return id === room.room_message_id && text === room.room_message_content?.trim() && messageCarriesNoAttachment(item);
     case "run_instruction":
       return id === runId && text === room.group_goal?.trim();
     case "agent_version":

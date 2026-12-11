@@ -25,7 +25,16 @@ async function discoverSourceRelease(db:Queryable,spaceId:string,refs:readonly R
  const grants=[];
  if(viewers.length)for(const r of resources.values())grants.push(...(await db.query<{id:string;granted_by_user_id:string;revoked_at:unknown}>(
   'SELECT id,granted_by_user_id,revoked_at FROM content_access_grants WHERE space_id=$1 AND resource_type=$2 AND resource_id=$3 AND grantee_user_id=ANY($4::varchar[]) ORDER BY id',[spaceId,r.type,r.id,viewers])).rows);
- return {grants,resources:[...resources.values()].sort((a,b)=>(a.type+':'+a.id).localeCompare(b.type+':'+b.id)),folders,folderProjects};
+ return {grants,resources:[...resources.values()].sort(compareResourceLocks),folders,folderProjects};
+}
+
+/** Resource lock order: by type, then id. Evidence sorts right after snapshots, so
+ * Source rows follow every Source writer's item → snapshot → evidence order
+ * (post-processing, extraction, reading documents, manual URL rebinding). */
+const lockType=(type:string)=>type==='extracted_evidence'?['source_snapshot',1] as const:[type,0] as const;
+function compareResourceLocks(a:{type:string;id:string},b:{type:string;id:string}):number{
+ const [x,i]=lockType(a.type),[y,j]=lockType(b.type);
+ return x.localeCompare(y)||i-j||a.id.localeCompare(b.id);
 }
 
 function releaseProjects(before:Awaited<ReturnType<typeof discoverSourceRelease>>,additionalProjects:readonly string[]):string[]{

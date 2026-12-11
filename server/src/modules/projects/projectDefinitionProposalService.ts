@@ -13,6 +13,7 @@ import {
 } from "../routeUtils/common.js";
 import { assertProjectWriter,assertProjectWriterForMutation,lockActiveProjectForMutation } from "./access.js";
 import { ProjectKernelService } from "./kernelService.js";
+import { DEFINITION_TEXT_FIELDS as TEXT_FIELDS } from "./projectDefinitionComposition.js";
 
 interface ProjectDefinitionProposalActor {
   agentId?: string | null;
@@ -20,26 +21,19 @@ interface ProjectDefinitionProposalActor {
   idempotencyKey?: string | null;
   visibility?: "private" | "space_shared" | "selected_users";
   /**
-   * Replaces the active Brief's decisions and source references, for a caller
-   * that has computed them.
+   * What an import adds to the base Brief's decisions, citations and
+   * constraint lines when the proposal is accepted.
    *
    * Deliberately here and not in `body`: the same service backs the
    * agent-callable `project.propose_definition` action, whose input schema is
-   * passthrough, so a body key would let an agent silently replace — or empty
-   * — a Project's confirmed decisions as a side effect of proposing a goal.
-   * An argument is reachable only from server code that meant to set it.
+   * passthrough, so a body key would let an agent change a Project's
+   * confirmed decisions as a side effect of proposing a goal. An argument is
+   * reachable only from server code that meant to set it.
    */
-  confirmedDecisions?: unknown[];
-  sourceRefs?: unknown[];
+  additions?: { confirmedDecisions?: string[]; sourceRefs?: unknown[]; constraints?: string[] };
+  /** Keep the base Brief's goal (an import has nothing to say about it): no goal is proposed or copied. */
+  keepGoal?: boolean;
 }
-
-const TEXT_FIELDS = [
-  "scope_included",
-  "scope_excluded",
-  "success_definition",
-  "constraints",
-  "assumptions",
-] as const;
 
 /** Drafts a formal Project definition; the active Brief changes only on acceptance. */
 export class ProjectDefinitionProposalService {
@@ -57,7 +51,7 @@ export class ProjectDefinitionProposalService {
     actor: ProjectDefinitionProposalActor = {},
   ): Promise<{ proposal: Record<string, unknown> }> {
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
-    const goal = requiredString(body.goal, "goal");
+    const goal = actor.keepGoal ? null : requiredString(body.goal, "goal");
     if (actor.runId && actor.idempotencyKey) {
       const existing = await this.db.query<{ id: string; status: string }>(
         `SELECT id, status FROM proposals
@@ -68,26 +62,12 @@ export class ProjectDefinitionProposalService {
       if (existing.rows[0]) return { proposal: existing.rows[0] };
     }
 
-    const active = await new ProjectKernelService(this.db).getActiveBriefVersion(identity, projectId);
-    const definition: Record<string, unknown> = {
-      goal,
-      confirmed_decisions: actor.confirmedDecisions ?? active?.confirmed_decisions ?? [],
-      workspace_identity: active?.workspace_identity ?? {},
-      workspace_boundary: active?.workspace_boundary ?? {},
-      source_refs: actor.sourceRefs ?? active?.source_refs ?? [],
-    };
+    const definition: Record<string, unknown> = goal ? { goal } : {};
     for (const field of TEXT_FIELDS) {
       const supplied = optionalString(body[field]);
-      const previous = optionalString(active?.[field]);
-      if (supplied ?? previous) definition[field] = supplied ?? previous;
+      if (supplied) definition[field] = supplied;
     }
-
-    const payload = {
-      proposal_type: "project_brief_publish",
-      action_id: "project.propose_definition",
-      project_id: projectId,
-      ...definition,
-    };
+    const additions = actor.additions;
     const visibility = actor.visibility ?? "space_shared";
     const proposal = await withQueryableTransaction(this.db, async (db) => {
       await assertProjectWriter(db,identity.spaceId,projectId,identity.userId);
@@ -97,6 +77,22 @@ export class ProjectDefinitionProposalService {
       const transitions=await lockProposalTransitions(db,identity.spaceId,candidates);
       await lockActiveProjectForMutation(db,identity.spaceId,projectId);
       await assertProjectWriterForMutation(db,identity.spaceId,projectId,identity.userId);
+      // Only the base version's id is recorded, read under the Project lock a
+      // publish also takes: its text is inherited on acceptance
+      // (`composeDefinitionBrief`), never copied into the proposal.
+      const base = await new ProjectKernelService(db).activeBriefVersionForWrite(identity, projectId);
+      if (!goal && !base) throw new HttpError(422, "goal is required");
+      const baseId = typeof base?.id === "string" ? base.id : null;
+      const payload = {
+        proposal_type: "project_brief_publish",
+        action_id: "project.propose_definition",
+        project_id: projectId,
+        ...definition,
+        base_brief_version_id: baseId,
+        ...(additions?.confirmedDecisions?.length ? { added_confirmed_decisions: additions.confirmedDecisions } : {}),
+        ...(additions?.sourceRefs?.length ? { added_source_refs: additions.sourceRefs } : {}),
+        ...(additions?.constraints?.length ? { added_constraints: additions.constraints } : {}),
+      };
 
       if (actor.agentId) {
         // A Project has one current definition in flight at a time; a
@@ -123,12 +119,19 @@ export class ProjectDefinitionProposalService {
           // the agent would report success and Accept would publish X — so a
           // different definition from a different run supersedes the earlier
           // draft rather than leaving two pending cards.
+          //
+          // Either reuse also needs the same base: a draft on a Brief since
+          // replaced would inherit the replaced Brief's fields on acceptance,
+          // so a re-proposal after a publish supersedes it with one on the
+          // current Brief.
           const pendingPayload = pending.payload_json ?? {};
+          const sameBase = Object.hasOwn(pendingPayload, "base_brief_version_id")
+            && (pendingPayload.base_brief_version_id ?? null) === baseId;
           const sameRun = Boolean(actor.runId) && pending.created_by_run_id === actor.runId;
           const sameDefinition = [...TEXT_FIELDS, "goal"].every(
             (field) => (optionalString(pendingPayload[field]) ?? null) === (optionalString(definition[field]) ?? null),
           );
-          if (sameRun || sameDefinition) return pending;
+          if (sameBase && (sameRun || sameDefinition)) return pending;
           transitions.assertCovered([pending.id]);
           await db.query(
             `UPDATE proposals SET status='superseded', updated_at=$3 WHERE space_id=$1 AND id=$2 AND status='pending'`,
@@ -140,7 +143,7 @@ export class ProjectDefinitionProposalService {
       const inserted = await insertProposalRow(db, {
         spaceId: identity.spaceId,
         proposalType: "project_brief_publish",
-        title: `Define Project: ${goal}`,
+        title: goal ? `Define Project: ${goal}` : "Update Project definition",
         payload,
         rationale: "Agent-drafted Project goal/core problem from a Room conversation, pending owner review.",
         createdByUserId: actor.agentId ? null : identity.userId,

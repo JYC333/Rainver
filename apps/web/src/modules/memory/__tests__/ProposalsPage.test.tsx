@@ -1,22 +1,21 @@
+import i18n from '../../../i18n'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
-import type { ReactNode } from 'react'
+import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import type { Proposal } from '../../../types/api'
 
-const mocked = vi.hoisted(() => ({ list: vi.fn(), accept: vi.fn() }))
+const mocked = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), accept: vi.fn() }))
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ activeSpaceId: 'space-1', activeSpaceName: 'Space One', userId: 'user-owner' }),
 }))
-vi.mock('../../../core/spaceNav', () => ({
-  SpaceLink: ({ to, children }: { to: string; children: ReactNode }) => <a href={to}>{children}</a>,
-}))
+vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessControl: () => null }))
 vi.mock('../../../api/client', () => ({
-  proposalsApi: { list: mocked.list, get: vi.fn(), accept: mocked.accept, reject: vi.fn(), approveEgressGrantingUserProposal: vi.fn() },
+  proposalsApi: { list: mocked.list, get: mocked.get, accept: mocked.accept, reject: vi.fn(), approveEgressGrantingUserProposal: vi.fn() },
 }))
 
+import ProposalDetailPage from '../ProposalDetailPage'
 import ProposalsPage from '../ProposalsPage'
 import { toast } from 'sonner'
 
@@ -33,7 +32,30 @@ function proposal(id: string, overrides: Partial<Proposal>): Proposal {
   } as unknown as Proposal
 }
 
+function HistoryBack() {
+  const navigate = useNavigate()
+  return <button onClick={() => navigate(-1)}>Browser back</button>
+}
+
 describe('ProposalsPage', () => {
+  it('updates proposal review dates when the interface language changes', async () => {
+    const deadline = '2026-11-30T13:00:00Z'
+    const expires = '2026-12-01T14:00:00Z'
+    mocked.list.mockResolvedValue({ items: [proposal('dated', { review_deadline: deadline, expires_at: expires })], total: 1 })
+    const view = render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
+    const time = (locale: string, value: string) => new Intl.DateTimeFormat(locale, {
+      dateStyle: 'medium', timeStyle: 'short',
+    }).format(new Date(value))
+    try {
+      expect(await screen.findByText(`Review deadline ${time('en', deadline)} · Expires ${time('en', expires)}`)).toBeVisible()
+      await act(async () => { await i18n.changeLanguage('zh-CN') })
+      expect(screen.getByText(`审核截止 ${time('zh-CN', deadline)} · 到期 ${time('zh-CN', expires)}`)).toBeVisible()
+    } finally {
+      view.unmount()
+      await i18n.changeLanguage('en')
+    }
+  })
+
   it('requests a whole Knowledge page in review priority order and can reach the next page', async () => {
     const critical = proposal('critical', { proposal_type: 'claim_create', urgency: 'critical' })
     const low = proposal('low', { proposal_type: 'knowledge_create', urgency: 'low' })
@@ -46,6 +68,47 @@ describe('ProposalsPage', () => {
     expect(await screen.findByText('Proposal low')).toBeVisible()
     expect(screen.queryByText('Proposal critical')).not.toBeInTheDocument()
     expect(mocked.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 80 }), expect.any(Object))
+  })
+
+  it.each([
+    ['Proposal packet', 'Browser back'],
+    ['Revise', 'Proposals'],
+    ['Choose Agent and model', 'Proposals'],
+  ])('returns from %s using %s with the same project, filters and page', async (entry, back) => {
+    const type = entry === 'Revise' ? 'memory_update' : entry === 'Choose Agent and model' ? 'gmail_digest_create' : 'memory_maintenance_packet'
+    const packet = proposal('packet', {
+      proposal_type: type,
+      operator_revision: entry === 'Revise' ? { edited_by_user_id: null, edited_at: null } : undefined,
+      chosen_on_card: entry === 'Choose Agent and model' ? true : undefined,
+    })
+    const rows = [...Array.from({ length: 80 }, (_, i) => proposal(String(i), {})), packet,
+      proposal('other', { proposal_type: 'knowledge_create' })]
+    mocked.list.mockImplementation(async ({ types, offset, limit }) => {
+      const matches = rows.filter(row => !types || types.includes(row.proposal_type))
+      return { items: matches.slice(offset, offset + limit), total: matches.length }
+    })
+    mocked.get.mockResolvedValue(proposal('packet', {}))
+    render(<MemoryRouter initialEntries={['/spaces/space-1/proposals?project_id=project-1&urgency=high&expired=false']}>
+      <Routes>
+        <Route path="/spaces/:spaceId/proposals" element={<ProposalsPage />} />
+        <Route path="/spaces/:spaceId/proposals/:proposalId" element={<><HistoryBack /><ProposalDetailPage /></>} />
+      </Routes>
+    </MemoryRouter>)
+    fireEvent.click(screen.getByRole('button', { name: 'pending' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'all statuses' }))
+    const memoryFilter = type !== 'gmail_digest_create'
+    if (memoryFilter) fireEvent.click(screen.getByRole('button', { name: 'Memory' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    fireEvent.click(await screen.findByRole('link', { name: entry }))
+    await screen.findByRole('link', { name: 'Proposals' })
+    fireEvent.click(screen.getByRole(back === 'Proposals' ? 'link' : 'button', { name: back }))
+    expect(await screen.findByRole('link', { name: 'Proposal packet' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Next page' })).toBeDisabled()
+    if (memoryFilter) expect(screen.queryByText('Proposal other')).not.toBeInTheDocument()
+    expect(mocked.list).toHaveBeenLastCalledWith(expect.objectContaining({
+      project_id: 'project-1', status: 'all', urgency: 'high', expired: false, offset: 80,
+      ...(memoryFilter ? { types: expect.arrayContaining(['memory_maintenance_packet']) } : {}),
+    }), expect.objectContaining({ spaceId: 'space-1' }))
   })
 
   it('does not restore an older filter when its slower result arrives', async () => {
@@ -72,7 +135,7 @@ describe('ProposalsPage', () => {
     })
     render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
 
-    expect(await screen.findByRole('link', { name: 'Revise' })).toHaveAttribute('href', '/proposals/unrevised')
+    expect(await screen.findByRole('link', { name: 'Revise' })).toHaveAttribute('href', '/spaces/space-1/proposals/unrevised')
     expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(1)
   })
 
@@ -86,7 +149,7 @@ describe('ProposalsPage', () => {
     })
     render(<MemoryRouter><ProposalsPage /></MemoryRouter>)
 
-    expect(await screen.findByRole('link', { name: 'Choose Agent and model' })).toHaveAttribute('href', '/proposals/apps')
+    expect(await screen.findByRole('link', { name: 'Choose Agent and model' })).toHaveAttribute('href', '/spaces/space-1/proposals/apps')
     expect(screen.getAllByRole('button', { name: 'Accept' })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: 'Reject' })).toHaveLength(2)
   })

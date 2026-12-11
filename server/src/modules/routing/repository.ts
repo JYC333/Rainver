@@ -139,12 +139,19 @@ export class PgRouteDecisionRepository {
                 OR (task_id IS NULL AND container_kind IS NULL AND agent_id IS NULL AND session_id IS NULL AND EXISTS (
                   SELECT 1 FROM task_merges m JOIN execution_workspaces w ON w.id=m.workspace_id AND w.space_id=m.space_id
                    JOIN workspace_change_sets c ON c.id=m.change_set_id AND c.workspace_id=w.id
-                  WHERE m.id=$6 AND m.attempt_id=$7 AND m.resolution_run_id=$5 AND m.space_id=$2
-                    AND m.status='resolving' AND m.generation=w.generation AND w.project_id=$8
+                  WHERE m.space_id=$2 AND m.generation=w.generation AND w.project_id=$8
                     AND m.requested_by_user_id=$4 AND host_threads.created_by_user_id=$4
                     AND host_threads.execution_host_id=w.execution_host_id
                     AND host_threads.workspace_location_id=w.workspace_location_id
-                    AND c.state='integrating' AND w.state<>'blocked'
+                    AND w.state NOT IN ('blocked','retired')
+                    AND (
+                      (m.id=$6 AND m.attempt_id=$7 AND m.resolution_run_id=$5 AND m.status='resolving' AND c.state='integrating')
+                      OR (w.owner_kind='conversation' AND w.parent_workspace_id IS NULL AND w.session_id=$3 AND (
+                        (m.detail_json->>'background_merge_run_id'=$5 AND m.status='queued' AND c.state='integrating'
+                         AND NOT (m.detail_json ? 'native_publication_handoff'))
+                        OR (m.detail_json->>'native_target_retry_run_id'=$5 AND m.status IN ('failed','conflict') AND c.state='blocked')
+                      ))
+                    )
                 ))
                 OR (task_id IS NOT NULL AND EXISTS (
                   SELECT 1
@@ -227,7 +234,7 @@ export class PgRouteDecisionRepository {
     // A dedicated repair thread is accepted only through the current durable
     // integration-attempt owner above. Its authorized candidate Location may
     // differ from the original Profile's primary (for example an attachment).
-    const repairThread=Boolean(integrationId&&integrationAttempt&&pinnedHostThread&&pinnedHostThread.container_kind===null&&!pinnedHostThread.task_id);
+    const repairThread=Boolean(pinnedHostThread&&pinnedHostThread.container_kind===null&&!pinnedHostThread.task_id);
     if (taskThreadRun && (
       !pinnedHostThread?.task_id
       || pinnedHostThread.workspace_mode !== "location"

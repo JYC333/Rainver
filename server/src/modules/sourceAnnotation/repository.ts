@@ -27,6 +27,8 @@ export interface AnnotationEpisodeSummary {
   /** The earliest scheduled retry among the rows, when one is scheduled. */
   next_retry_at: string | null;
   connection_ids: string[];
+  /** How many of the affected rows' items have no connection: `connection_ids` names no Source of theirs. */
+  unconnected_count: number;
 }
 
 /** A pending row that may run now: no wait, or a scheduled retry whose time has come. */
@@ -478,12 +480,14 @@ export class PgSourceAnnotationRepository {
       affected_count: string;
       next_retry_at: string | null;
       connection_ids: string[] | null;
+      unconnected_count: string;
     }>(
       `SELECT a.episode_id, a.wait_reason,
               COALESCE(c.owner_user_id, i.owner_user_id) AS responsible_user_id,
               COUNT(*)::text AS affected_count,
               MIN(a.next_retry_at) AS next_retry_at,
-              array_remove(array_agg(DISTINCT i.connection_id), NULL) AS connection_ids
+              array_remove(array_agg(DISTINCT i.connection_id), NULL) AS connection_ids,
+              (COUNT(*) FILTER (WHERE i.connection_id IS NULL))::text AS unconnected_count
          FROM source_item_annotations a
          JOIN source_items i ON i.id = a.source_item_id AND i.space_id = a.space_id
          LEFT JOIN source_connections c ON c.id = i.connection_id AND c.space_id = i.space_id
@@ -504,6 +508,7 @@ export class PgSourceAnnotationRepository {
       affected_count: Number(row.affected_count),
       next_retry_at: row.next_retry_at ? new Date(row.next_retry_at).toISOString() : null,
       connection_ids: row.connection_ids ?? [],
+      unconnected_count: Number(row.unconnected_count),
     }));
   }
 

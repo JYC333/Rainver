@@ -1,22 +1,51 @@
 import {useEffect,useRef,useState} from 'react'
-import {queryOperation,roomsApi,agentsApi} from '../../api/client'
+import {callOperation,queryOperation,roomsApi,agentsApi} from '../../api/client'
+import {ApiRequestError,refusalCode} from '../../api/transport'
 import {Button} from '../../components/ui/button'
 import {useConversationScope} from '../conversation/ConversationScope'
 import {useAppTranslation} from '../../i18n'
 import {errMsg} from '../../lib/utils'
 
-/** Explicitly ask the original Agent in its visible conversation. The ordinary
- * conversation Run owns repair, verification, publication and its final reply. */
-export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried}:{integrationId?:string;changeSetId?:string;onRetried?:()=>void}){
+export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried,label}:{integrationId?:string;changeSetId?:string;onRetried?:()=>void;label?:string}){
  const {t}=useAppTranslation(),scope=useConversationScope(),[busy,setBusy]=useState(false),[sent,setSent]=useState<'queued'|'working'|'done'|null>(null),[error,setError]=useState<string|null>(null)
  const generation=useRef(0),command=useRef<{conversation:string;room:string|null;agent:string;message:string;key:string}|null>(null)
- useEffect(()=>{++generation.current;setBusy(false);setSent(null);setError(null);command.current=null;return()=>{++generation.current}},[integrationId,changeSetId,scope])
+ const background=useRef<{revision:number;summary:string;key:string}|null>(null)
+ useEffect(()=>{++generation.current;setBusy(false);setSent(null);setError(null);command.current=null;background.current=null;return()=>{++generation.current}},[integrationId,changeSetId,scope])
  async function retry(){
   const current=generation.current,valid=()=>current===generation.current&&!scope.signal?.aborted
+  const waitingReview=t('workspace_ui.execution.background_merge_waiting_review')
   setBusy(true);setError(null)
   try{
+   if(changeSetId){
+    if(!background.current){
+     const read=await queryOperation('workspace.change.get',{change_set_id:changeSetId},scope)
+     if(!valid())return
+     if('error' in read)throw new Error(read.error.message)
+     if(read.status!=='succeeded')throw new Error(t('workspace_ui.execution.approval_pending'))
+     if(read.data.verification_pause){
+      onRetried?.()
+      throw new Error(read.data.verification_pause==='review_required'?waitingReview:t('agent_workspaces_ui.integration_status.needs_attention'))
+     }
+     if(!read.data.can_retry){
+      if(['ready','integrating'].includes(read.data.state)){setSent('working');onRetried?.();return}
+      if(['integrated','no_changes'].includes(read.data.state)){setSent('done');onRetried?.();return}
+      throw new Error(t('workspace_ui.execution.agent_verify_unavailable'))
+     }
+     background.current={revision:read.data.revision,summary:t('workspace_ui.execution.background_merge_summary'),key:crypto.randomUUID()}
+    }
+    const request=background.current
+    const result=await callOperation('workspace.change.complete',{
+     change_set_id:changeSetId,expected_revision:request.revision,summary:request.summary,background:true,
+    },request.key,scope)
+    if(!valid())return
+    background.current=null
+    if('error' in result){onRetried?.();throw new Error(result.error.metadata?.code==='run_waiting_for_review'?waitingReview:result.error.message)}
+    if(result.status!=='succeeded')throw new Error(t('workspace_ui.execution.approval_pending'))
+    setSent('queued');onRetried?.()
+    return
+   }
    if(!command.current){
-    const read=changeSetId?await queryOperation('workspace.change.get',{change_set_id:changeSetId},scope):await queryOperation('workspace.integration.verification.get',{integration_id:integrationId!},scope)
+    const read=await queryOperation('workspace.integration.verification.get',{integration_id:integrationId!},scope)
     if(!valid())return
     if('error' in read)throw new Error(read.error.message)
     if(read.status!=='succeeded')throw new Error(t('workspace_ui.execution.approval_pending'))
@@ -32,12 +61,17 @@ export function WorkspaceVerificationAction({integrationId,changeSetId,onRetried
    const accepted=()=>{if(valid()){command.current=null;setSent('queued');onRetried?.()}}
    if(pending.room){await roomsApi.sendMessage(pending.room,pending.conversation,{content:pending.message,routing_mode:'direct',recipient_segments:[{recipient_agent_ids:[pending.agent],content:pending.message}],queue:true,backends:[]},options);accepted()}
    else await agentsApi.chat(pending.agent,{message:pending.message,session_id:pending.conversation},{...options,onAccepted:accepted})
-  }catch(e){if(valid())setError(errMsg(e))}
+  }catch(e){
+   if(valid()){
+    if(changeSetId&&e instanceof ApiRequestError&&e.status>=400&&e.status<500){background.current=null;onRetried?.()}
+    setError(refusalCode(e)==='run_waiting_for_review'?waitingReview:errMsg(e))
+   }
+  }
   finally{if(valid())setBusy(false)}
  }
  return <div className="min-w-0 space-y-2">
-  <Button size="sm" variant="outline" disabled={busy||sent!==null} onClick={()=>void retry()}>{t(`workspace_ui.execution.${busy?'agent_verify_busy':'agent_verify'}`)}</Button>
-  {sent&&<p role="status" className="text-xs text-muted-foreground">{t(`workspace_ui.execution.agent_verify_${sent}`)}</p>}
+  <Button size="sm" variant="outline" disabled={busy||sent!==null} onClick={()=>void retry()}>{busy?t('workspace_ui.execution.agent_verify_busy'):label??t('workspace_ui.execution.agent_verify')}</Button>
+  {sent&&<p role="status" className="text-xs text-muted-foreground">{t(changeSetId&&sent!=='done'?'workspace_ui.execution.background_merge_queued':`workspace_ui.execution.agent_verify_${sent}`)}</p>}
   {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
  </div>
 }

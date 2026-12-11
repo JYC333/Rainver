@@ -1,7 +1,8 @@
-import { useSyncExternalStore } from 'react'
-import { scopedUserStorageKey } from './sessionResidue'
+import { useEffect, useSyncExternalStore } from 'react'
+import { KeyboardShortcutBindingSchema, type KeyboardShortcutBinding as Binding, type KeyboardShortcutPreference } from '@rainver/protocol'
+import { get, request } from '../api/transport'
+import { registerInMemoryResidue, scopedUserStorageKey, sessionEpoch } from './sessionResidue'
 
-type Binding = { code: string; alt: boolean; ctrl: boolean; meta: boolean; shift: boolean }
 const modifierCode = /^(Alt|Control|Meta|Shift)(Left|Right)$/
 
 export const shortcutActions = [{
@@ -9,14 +10,6 @@ export const shortcutActions = [{
   defaultBinding: { code: 'KeyV', alt: true, ctrl: false, meta: false, shift: true },
 }] as const
 type Action = (typeof shortcutActions)[number]['id']
-const changed = 'rainver:keyboard-shortcuts-changed'
-
-function valid(binding: Binding): boolean {
-  if (![binding.alt, binding.ctrl, binding.meta, binding.shift].every(value => typeof value === 'boolean')) return false
-  return typeof binding.code === 'string' && binding.code.length > 0 && binding.code !== 'Unidentified'
-    && binding.code !== 'Tab' && binding.code !== 'Escape'
-}
-
 export function signature(binding: Binding): string {
   return [binding.ctrl && 'Control', binding.alt && 'Alt', binding.shift && 'Shift', binding.meta && 'Meta', binding.code]
     .filter(Boolean).join('+')
@@ -28,38 +21,100 @@ export function shortcutLabel(binding: Binding, sideLabel: (side: 'Left' | 'Righ
   return signature(binding).replace(/(Key|Digit)([A-Z0-9])$/, '$2').replace(/\+/g, ' + ')
 }
 
+type ShortcutState = { state: 'loading' | 'error' } | { state: 'ready'; binding: KeyboardShortcutPreference['binding'] }
+const loading: ShortcutState = { state: 'loading' }
+const states = new Map<string, ShortcutState>()
+const pending = new Set<string>()
+const listeners = new Set<() => void>()
+const keyOf = (userId: string, action: Action) => JSON.stringify([userId, action])
+const pathOf = (action: Action) => `/me/keyboard-shortcuts/${action}`
+
+function notify() {
+  listeners.forEach(listener => listener())
+}
+
 function subscribe(listener: () => void) {
-  window.addEventListener('storage', listener)
-  window.addEventListener(changed, listener)
-  return () => {
-    window.removeEventListener('storage', listener)
-    window.removeEventListener(changed, listener)
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
+
+registerInMemoryResidue(() => {
+  states.clear()
+  pending.clear()
+  notify()
+})
+
+function legacyBinding(key: string): Binding | null | undefined {
+  try {
+    const raw = localStorage.getItem(key)
+    if (raw === 'disabled') return null
+    if (raw) {
+      const binding = KeyboardShortcutBindingSchema.safeParse(JSON.parse(raw))
+      if (binding.success) return binding.data
+    }
+  } catch { /* unreadable legacy preference */ }
+  return undefined
+}
+
+export async function loadShortcut(userId: string, action: Action) {
+  const key = keyOf(userId, action)
+  if (pending.has(key)) return
+  pending.add(key)
+  const epoch = sessionEpoch()
+  states.set(key, loading)
+  notify()
+  try {
+    const legacyKey = scopedUserStorageKey('keyboard-shortcut', userId, action)
+    const legacy = legacyBinding(legacyKey)
+    const options = { includeSpaceContext: false }
+    const { binding } = legacy === undefined
+      ? await get<KeyboardShortcutPreference>(pathOf(action), options)
+      : await request<KeyboardShortcutPreference>('PUT', pathOf(action), { binding: legacy, import_if_missing: true }, options)
+    if (epoch === sessionEpoch()) {
+      states.set(key, { state: 'ready', binding })
+      if (legacy !== undefined) {
+        try { localStorage.removeItem(legacyKey) } catch { /* server already saved it */ }
+      }
+    }
+  } catch {
+    if (epoch === sessionEpoch()) states.set(key, { state: 'error' })
+  } finally {
+    if (epoch === sessionEpoch()) {
+      pending.delete(key)
+      notify()
+    }
   }
 }
 
-function storageKey(userId: string, action: Action) {
-  return scopedUserStorageKey('keyboard-shortcut', userId, action)
+export function useShortcutPreference(userId: string | undefined, action: Action) {
+  const key = userId ? keyOf(userId, action) : ''
+  const preference = useSyncExternalStore(subscribe, () => states.get(key) ?? loading, () => loading)
+  useEffect(() => {
+    if (userId && !states.has(key)) void loadShortcut(userId, action)
+  }, [userId, action, key])
+  const binding = preference.state === 'ready'
+    ? preference.binding === 'default' ? shortcutActions.find(item => item.id === action)!.defaultBinding : preference.binding
+    : null
+  return { binding, state: preference.state }
 }
 
 export function useShortcut(userId: string | undefined, action: Action): Binding | null {
-  const raw = useSyncExternalStore(subscribe, () => {
-    try { return userId ? localStorage.getItem(storageKey(userId, action)) : null }
-    catch { return null }
-  }, () => null)
-  const fallback = shortcutActions.find(item => item.id === action)!.defaultBinding
-  if (raw === 'disabled') return null
-  try {
-    const binding = raw ? JSON.parse(raw) as Binding : null
-    if (binding && valid(binding)) return binding
-  } catch { /* fall back to the registered default */ }
-  return fallback
+  return useShortcutPreference(userId, action).binding
 }
 
-export function saveShortcut(userId: string, action: Action, binding: Binding | null | 'default') {
-  const key = storageKey(userId, action)
-  if (binding === 'default') localStorage.removeItem(key)
-  else localStorage.setItem(key, binding === null ? 'disabled' : JSON.stringify(binding))
-  window.dispatchEvent(new Event(changed))
+export async function saveShortcut(userId: string, action: Action, binding: KeyboardShortcutPreference['binding']) {
+  const key = keyOf(userId, action)
+  if (states.get(key)?.state !== 'ready' || pending.has(key)) throw new Error('Shortcut is not ready to save')
+  pending.add(key)
+  const epoch = sessionEpoch()
+  try {
+    const saved = await request<KeyboardShortcutPreference>('PUT', pathOf(action), { binding }, { includeSpaceContext: false })
+    if (epoch !== sessionEpoch()) return
+    states.set(key, { state: 'ready', binding: saved.binding })
+    notify()
+  } finally {
+    if (epoch === sessionEpoch()) pending.delete(key)
+  }
 }
 
 export function createShortcutCapture() {
@@ -89,7 +144,7 @@ export function createShortcutCapture() {
       }
       if (event.getModifierState('AltGraph')) return null
       const binding = { code, alt: event.altKey, ctrl: event.ctrlKey, meta: event.metaKey, shift: event.shiftKey }
-      return valid(binding) ? binding : null
+      return KeyboardShortcutBindingSchema.safeParse(binding).success ? binding : null
     },
   }
 }

@@ -19,6 +19,9 @@ export function poisonTransaction(client: object): void { unsafeTransactions.add
 /** Checks to run at the commit boundary of the transaction open on a client (`withTransaction`, `withQueryableTransaction`). */
 const commitGuards = new WeakMap<object, (() => void)[]>();
 
+/** An opaque key for state that must not follow a pooled client into its next transaction. */
+export function transactionBoundaryKey(client: object): object | undefined { return commitGuards.get(client); }
+
 /**
  * Registers a synchronous check run at this transaction's commit boundary: after its work, immediately before
  * `COMMIT` is issued, with no await between the two, so nothing this process receives in between can be missed.

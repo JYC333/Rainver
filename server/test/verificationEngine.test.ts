@@ -160,6 +160,55 @@ describe("verification engine", () => {
     expect(hasDeclaredVerificationChecks(current)).toBe(true);
   });
 
+  it("leaves Task artifact type labels to Task settlement", () => {
+    const current = run({
+      contract_snapshot_json: {
+        source: { kind: "task", id: "task-1" },
+        required_outputs_json: ["report", { artifact_type: "summary" }],
+      },
+    });
+    expect(buildVerificationDeclarations(current, {
+      recipe_id: null,
+      commands: null,
+      required_checks: null,
+      artifact_expectations: null,
+      timeout_seconds: null,
+      profile_test_commands: null,
+      profile_build_commands: null,
+      forbidden_paths: null,
+    }, [])).toEqual([]);
+    expect(hasDeclaredVerificationChecks(current)).toBe(false);
+    expect(hasDeclaredVerificationChecks(run({
+      contract_snapshot_json: { required_outputs_json: ["report"] },
+    }))).toBe(true);
+  });
+
+  it("preserves explicit Run checks in legacy Task contracts", () => {
+    const current = run({
+      contract_snapshot_json: {
+        source: { kind: "task", id: "task-1" },
+        required_outputs_json: [
+          "file:report.md", "proposal:follow_up_task",
+          { verifier_type: "artifact_exists", artifact_type: "report" },
+          { type: "diff" },
+        ],
+      },
+    });
+    expect(buildVerificationDeclarations(current, {
+      recipe_id: null,
+      commands: null,
+      required_checks: null,
+      artifact_expectations: null,
+      timeout_seconds: null,
+      profile_test_commands: null,
+      profile_build_commands: null,
+      forbidden_paths: null,
+    }, []).map((check) => check.verifier_type)).toEqual([
+      "file_exists", "proposal_created", "artifact_exists",
+    ]);
+    expect(hasDeclaredVerificationChecks(current)).toBe(true);
+  });
+
   it("declares a check only where it would build one", () => {
     // Natural-language criteria build no declaration, so a successful Run
     // must not be recorded as missing a verification nobody could run; a

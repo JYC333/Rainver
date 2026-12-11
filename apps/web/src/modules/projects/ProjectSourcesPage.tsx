@@ -1,6 +1,9 @@
+import { scanSourceMonitor } from '../sources/scanSourceMonitor'
+import { sessionEpoch } from '../../lib/sessionResidue'
+import { Pagination } from '../../components/ui/pagination'
 import {ReadingMethodEntry} from '../prompts/ReadingMethodEntry'
 import { readingHref } from '../library/readingLinks'
-import { useCallback, useEffect, useMemo, useState, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef } from 'react'
 import { useAppTranslation } from '../../i18n'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -78,6 +81,8 @@ function AddProjectSourceDialog({
   bindings,
   profiles,
   onAdded,
+  configurationRefreshFailed,
+  refreshConfiguration,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -85,8 +90,11 @@ function AddProjectSourceDialog({
   channels: SourceChannel[]
   bindings: ProjectSourceBinding[]
   profiles: ProjectExtractionProfile[]
-  onAdded: () => void
+  onAdded: () => Promise<void>
+  configurationRefreshFailed: boolean
+  refreshConfiguration: () => Promise<void>
 }) {
+  const { t } = useAppTranslation()
   const options = channels
     .filter(channel => !bindings.some(binding => binding.source_channel_id === channel.id && binding.binding_key === 'default' && binding.status !== 'archived'))
     .map(channel => ({ value: channel.id, label: channel.name }))
@@ -96,18 +104,32 @@ function AddProjectSourceDialog({
   const [standingComparison, setStandingComparison] = useState(false)
   const [profileKey, setProfileKey] = useState('')
   const [saving, setSaving] = useState(false)
+  const opening = useRef(0)
+  useLayoutEffect(() => {
+    if (!open) opening.current++
+  }, [open])
+  const defaultChannel = options[0]?.value ?? ''
+  const defaultProfile = profiles.find(profile => profile.is_default)?.key ?? profiles[0]?.key ?? ''
+  const hasSelectedSource = options.some(option => option.value === connectionId)
+  const canSubmit = !configurationRefreshFailed && hasSelectedSource &&
+    profiles.some(profile => profile.key === profileKey)
 
   useEffect(() => {
-    if (!open) return
-    setConnectionId(options[0]?.value ?? '')
+    if (open) {
+      setConnectionId(current => current || defaultChannel)
+      setProfileKey(current => current || defaultProfile)
+      return
+    }
+    setConnectionId('')
+    setProfileKey('')
     setDeliveryScope('project_members')
     setBackfill(true)
     setStandingComparison(false)
-    setProfileKey(profiles.find(profile => profile.is_default)?.key ?? profiles[0]?.key ?? '')
-  }, [open, channels, bindings, profiles])
+  }, [open, defaultChannel, defaultProfile])
 
   async function submit() {
-    if (!connectionId) return
+    if (!canSubmit || saving) return
+    const submittedOpening = opening.current
     setSaving(true)
     try {
       await projectsApi.createSourceBinding(projectId, {
@@ -118,8 +140,8 @@ function AddProjectSourceDialog({
         extraction_policy: { profile_key: profileKey },
       })
       toast.success('Source added to this project')
-      onAdded()
-      onOpenChange(false)
+      if (opening.current === submittedOpening) onOpenChange(false)
+      await onAdded()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -135,12 +157,21 @@ function AddProjectSourceDialog({
           <DialogDescription>Bind an existing source to this project.</DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-2">
+          {configurationRefreshFailed && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-sm text-muted-foreground">{t('sources_ui.configuration_refresh_failed')}</p>
+              <Button size="sm" variant="outline" onClick={() => void refreshConfiguration()}>{t('core_ui.error_boundary.retry')}</Button>
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label>Source</Label>
             {options.length === 0 ? (
               <p className="text-xs text-muted-foreground">No unbound sources are available.</p>
             ) : (
-              <Select value={connectionId} options={options} onChange={setConnectionId} />
+              <Select value={hasSelectedSource ? connectionId : ''} options={options} onChange={setConnectionId} ariaLabel="Source" />
+            )}
+            {connectionId && !hasSelectedSource && options.length > 0 && (
+              <p role="status" className="text-xs text-muted-foreground">{t('sources_ui.unavailable_selection')}</p>
             )}
           </div>
           <div className="space-y-1.5">
@@ -191,16 +222,20 @@ function AddProjectSourceDialog({
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button onClick={submit} disabled={saving || !connectionId || !profileKey}>{saving ? 'Adding...' : 'Add source'}</Button>
+          <Button onClick={submit} disabled={saving || !canSubmit}>{saving ? 'Adding...' : 'Add source'}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   )
 }
 
-export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'materials'}) {
-  const { t } = useAppTranslation()
+export default function ProjectSourcesPage({view='all', visible = true}:{view?:'all'|'manage'|'materials'; visible?: boolean}) {
   const { projectId = '' } = useParams()
+  return <ScopedProjectSourcesPage key={projectId} projectId={projectId} view={view} visible={visible} />
+}
+
+function ScopedProjectSourcesPage({ projectId, view, visible }: { projectId: string; view: 'all' | 'manage' | 'materials'; visible: boolean }) {
+  const { t } = useAppTranslation()
   const [searchParams, setSearchParams] = useSearchParams()
   const [project, setProject] = useState<Project | null>(null)
   const [channels, setChannels] = useState<SourceChannel[]>([])
@@ -209,16 +244,38 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
   const [backfillPlans,setBackfillPlans]=useState<SourceBackfillPlan[]>([])
   const [health, setHealth] = useState<SourceHealth[]>([])
   const [items, setItems] = useState<ProjectSourceItem[]>([])
+  const [itemPageInfo, setItemPageInfo] = useState({ total: 0, offset: 0, key: "" })
   const [sourceFilter, setSourceFilter] = useState('')
   const [typeFilter, setTypeFilter] = useState('')
-  const [dateFilter, setDateFilter] = useState(() => searchParams.get('date') ?? '')
+  const dateFilter = searchParams.get('date') ?? ''
+  const dateTimezone = searchParams.get('date_zone') === 'UTC'
+    ? 'UTC'
+    : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
   const [query, setQuery] = useState('')
+  const itemFilterKey = JSON.stringify([projectId, sourceFilter, typeFilter, dateFilter, dateTimezone, query])
+  const [itemPageRequest, setItemPageRequest] = useState({ key: itemFilterKey, offset: 0 })
+  if (itemPageRequest.key !== itemFilterKey) setItemPageRequest({ key: itemFilterKey, offset: 0 })
+  const itemOffset = itemPageRequest.key === itemFilterKey ? itemPageRequest.offset : 0
+  const changeItemPage = useCallback((offset: number) => {
+    setItemPageRequest({ key: itemFilterKey, offset })
+  }, [itemFilterKey])
+
   const [loading, setLoading] = useState(true)
   const [addOpen, setAddOpen] = useState(false)
   const [saveUrlOpen, setSaveUrlOpen] = useState(false)
   const [updatingItemSourceId, setUpdatingItemSourceId] = useState<string | null>(null)
   const [bindingToRemove, setBindingToRemove] = useState<ProjectSourceBinding | null>(null)
-  const [busyBindingId, setBusyBindingId] = useState<string | null>(null)
+  useLayoutEffect(() => {
+    if (visible) return
+    setAddOpen(false)
+    setSaveUrlOpen(false)
+    setBindingToRemove(null)
+  }, [visible])
+  const pendingScans = useRef(new Set<string>())
+  const [scanningChannelIds, setScanningChannelIds] = useState<ReadonlySet<string>>(() => new Set())
+  const busyBindings = useRef(new Set<string>())
+  const [busyBindingIds, setBusyBindingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const removingBindingBusy = bindingToRemove !== null && busyBindingIds.has(bindingToRemove.id)
 
   const channelById = useMemo(
     () => Object.fromEntries(channels.map(channel => [channel.id, channel])) as Record<string, SourceChannel>,
@@ -239,9 +296,14 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
   // answer must not land on the next one).
   const loadRequestRef = useRef(0)
   const itemsRequestRef = useRef(0)
+  const configurationRequestRef = useRef(0)
+  const [configurationRefreshing, setConfigurationRefreshing] = useState(false)
+  const [configurationRefreshFailed, setConfigurationRefreshFailed] = useState(false)
   const load = useCallback(async () => {
     if (!projectId) return
     const requestId = ++loadRequestRef.current
+    const configurationRequest = ++configurationRequestRef.current
+    setConfigurationRefreshing(true)
     const itemsRequestId = ++itemsRequestRef.current
     const current = () => requestId === loadRequestRef.current
     setLoading(true)
@@ -257,47 +319,72 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
           source_channel_id: sourceFilter || undefined,
           item_type: typeFilter || undefined,
           matched_date: dateFilter || undefined,
+          matched_timezone: dateFilter ? dateTimezone : undefined,
           q: query || undefined,
           limit: 50,
+          offset: itemOffset,
         }),
       ])
       if (!current()) return
       setProject(projectRow)
-      setChannels(channelRows)
-      setBindings(bindingRows)
-      setProfiles(profileRows)
-      setHealth(healthRows)
-      if (itemsRequestId === itemsRequestRef.current) setItems(itemPage.items)
+      if (configurationRequest === configurationRequestRef.current) {
+        setProfiles(profileRows)
+        setChannels(channelRows)
+        setBindings(bindingRows)
+        setHealth(healthRows)
+      }
+      if (itemsRequestId === itemsRequestRef.current) {
+        setItems(itemPage.items)
+        setItemPageInfo({ total: itemPage.total, offset: itemOffset, key: itemFilterKey })
+      }
       const plans=(await Promise.all([...new Set(bindingRows.map(binding=>binding.source_channel_id))].map(channelId=>sourcesApi.channelBackfillPlans(channelId).catch(()=>[] as SourceBackfillPlan[])))).flat()
-      if (!current()) return
+      if (!current() || configurationRequest !== configurationRequestRef.current) return
       setBackfillPlans(plans.filter(plan=>bindingRows.some(binding=>binding.id===plan.project_source_binding_id)))
+      setConfigurationRefreshFailed(false)
     } catch (error) {
+      if (configurationRequest === configurationRequestRef.current) setConfigurationRefreshFailed(true)
       if (current()) toast.error(errMsg(error))
     } finally {
+      if (configurationRequest === configurationRequestRef.current) setConfigurationRefreshing(false)
       if (current()) setLoading(false)
     }
-  }, [projectId, sourceFilter, typeFilter, dateFilter, query])
+  }, [projectId, sourceFilter, typeFilter, dateFilter, dateTimezone, query, itemOffset, itemFilterKey])
 
   useEffect(() => { load() }, [load])
 
+  const scanReads = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    scanReads.current = controller
+    return () => controller.abort()
+  }, [])
+
   const refreshSourceConfiguration = useCallback(async () => {
     if (!projectId) return
+    const configurationRequest = ++configurationRequestRef.current
+    setConfigurationRefreshing(true)
     try {
-      const [channelRows, bindingRows, healthRows] = await Promise.all([
+      const [channelRows, bindingRows, healthRows, profileRows] = await Promise.all([
         sourcesApi.channels(),
         projectsApi.sourceBindings(projectId),
         projectsApi.sourceHealth(projectId),
+        projectsApi.sourceExtractionProfiles(projectId),
       ])
       const plans = (await Promise.all(
         [...new Set(bindingRows.map(binding => binding.source_channel_id))]
           .map(channelId => sourcesApi.channelBackfillPlans(channelId).catch(() => [] as SourceBackfillPlan[])),
       )).flat()
+      if (configurationRequest !== configurationRequestRef.current) return
+      setProfiles(profileRows)
       setChannels(channelRows)
       setBindings(bindingRows)
       setBackfillPlans(plans.filter(plan => bindingRows.some(binding => binding.id === plan.project_source_binding_id)))
       setHealth(healthRows)
+      setConfigurationRefreshFailed(false)
     } catch {
-      // Keep the current source configuration visible on a transient refresh failure.
+      if (configurationRequest === configurationRequestRef.current) setConfigurationRefreshFailed(true)
+    } finally {
+      if (configurationRequest === configurationRequestRef.current) setConfigurationRefreshing(false)
     }
   }, [projectId])
 
@@ -310,32 +397,51 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
           source_channel_id: sourceFilter || undefined,
           item_type: typeFilter || undefined,
           matched_date: dateFilter || undefined,
+          matched_timezone: dateFilter ? dateTimezone : undefined,
           q: query || undefined,
           limit: 50,
+          offset: itemOffset,
         })
-      if (itemsRequestId === itemsRequestRef.current) setItems(itemPage.items)
+      if (itemsRequestId === itemsRequestRef.current) {
+        setItems(itemPage.items)
+        setItemPageInfo({ total: itemPage.total, offset: itemOffset, key: itemFilterKey })
+      }
     } catch {
       // Keep the current collections visible on a transient refresh failure.
     }
-  }, [dateFilter, projectId, query, sourceFilter, typeFilter])
+  }, [dateFilter, dateTimezone, projectId, query, sourceFilter, typeFilter, itemOffset, itemFilterKey])
 
-  const refreshSourceModule = useCallback(async () => {
-    await Promise.all([refreshSourceConfiguration(), refreshSourceCollections()])
-  }, [refreshSourceCollections, refreshSourceConfiguration])
+  const currentRefresh = useRef({ projectId, load, refreshSourceCollections, refreshSourceConfiguration })
+  useLayoutEffect(() => {
+    currentRefresh.current = { projectId, load, refreshSourceCollections, refreshSourceConfiguration }
+  }, [projectId, load, refreshSourceCollections, refreshSourceConfiguration])
 
-  useEffect(() => {
-    const nextDate = searchParams.get('date') ?? ''
-    setDateFilter(current => current === nextDate ? current : nextDate)
-  }, [searchParams])
+  async function refreshSourceModule() {
+    const current = currentRefresh.current
+    if (current.projectId !== projectId) return
+    await Promise.all([current.refreshSourceConfiguration(), current.refreshSourceCollections()])
+  }
 
   function updateDateFilter(value: string) {
-    setDateFilter(value)
     setSearchParams(previous => {
       const next = new URLSearchParams(previous)
+      next.delete('date_zone')
       if (value) next.set('date', value)
       else next.delete('date')
       return next
     }, { replace: true })
+  }
+
+  function beginBindingAction(id: string) {
+    if (busyBindings.current.has(id)) return false
+    busyBindings.current.add(id)
+    setBusyBindingIds(new Set(busyBindings.current))
+    return true
+  }
+
+  function finishBindingAction(id: string) {
+    busyBindings.current.delete(id)
+    setBusyBindingIds(new Set(busyBindings.current))
   }
 
   /**
@@ -346,7 +452,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
    * the repair for a binding whose filters or scope changed after collection.
    */
   async function relinkCollectedItems(binding: ProjectSourceBinding) {
-    setBusyBindingId(binding.id)
+    if (configurationRefreshFailed || binding.status !== 'active' || !beginBindingAction(binding.id)) return
     try {
       const result = await sourcesApi.backfillProjectSourceBinding(projectId, binding.id)
       toast.success(`Re-linked ${result.created_links} project items`)
@@ -354,12 +460,12 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
   async function backfill(binding: ProjectSourceBinding) {
-    setBusyBindingId(binding.id)
+    if (!beginBindingAction(binding.id)) return
     try {
       await projectsApi.proposeBindingBackfill(projectId,binding.id,{idempotency_key:crypto.randomUUID(),title:`Import history: ${channelById[binding.source_channel_id]?.name??binding.source_channel_id}`,strategy:{window_unit:'date_window',window_size:30,max_items:100,direction:'backward'},quota_policy:{window:'minute',limit_count:10}})
       toast.success('History import proposal sent to Review')
@@ -367,25 +473,31 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
   async function runScan(binding: ProjectSourceBinding) {
-    setBusyBindingId(binding.id)
+    const channelId = binding.source_channel_id
+    if (busyBindings.current.has(binding.id) || pendingScans.current.has(channelId)) return
+    pendingScans.current.add(channelId)
+    setScanningChannelIds(new Set(pendingScans.current))
+    const signal = scanReads.current?.signal
+    const epoch = sessionEpoch()
+    const isCurrent = () => !signal?.aborted && epoch === sessionEpoch()
     try {
-      await sourcesApi.scanChannel(binding.source_channel_id)
-      toast.success('Source scan queued')
-      await refreshSourceModule()
+      await scanSourceMonitor({ id: channelId, space_id: binding.space_id }, isCurrent, t, signal)
+      if (isCurrent()) await refreshSourceModule()
     } catch (error) {
-      toast.error(errMsg(error))
+      if (isCurrent()) toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      pendingScans.current.delete(channelId)
+      if (isCurrent()) setScanningChannelIds(new Set(pendingScans.current))
     }
   }
 
   async function togglePause(binding: ProjectSourceBinding) {
-    setBusyBindingId(binding.id)
+    if (configurationRefreshFailed || !beginBindingAction(binding.id)) return
     try {
       await (projectsApi.updateSourceBinding ?? sourcesApi.updateProjectSourceBinding)(projectId, binding.id, {
         status: binding.status === 'paused' ? 'active' : 'paused',
@@ -394,37 +506,37 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
   async function toggleStanding(binding: ProjectSourceBinding) {
-    setBusyBindingId(binding.id)
+    if (configurationRefreshing || configurationRefreshFailed || !beginBindingAction(binding.id)) return
     try {
       await projectsApi.updateSourceBinding(projectId, binding.id, {
         standing_comparison_enabled: !binding.standing_comparison_enabled,
       })
       toast.success(binding.standing_comparison_enabled ? 'Standing comparison disabled' : 'Standing comparison enabled')
-      await load()
+      await refreshSourceModule()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
   async function updateExtractionProfile(binding: ProjectSourceBinding, profileKey: string) {
-    setBusyBindingId(binding.id)
+    if (configurationRefreshing || configurationRefreshFailed || !beginBindingAction(binding.id)) return
     try {
       await projectsApi.updateSourceBinding(projectId, binding.id, {
         extraction_policy: { ...binding.extraction_policy_json, profile_key: profileKey },
       })
       toast.success('Extraction profile updated')
-      await load()
+      await refreshSourceModule()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
@@ -434,7 +546,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
     try {
       await sourcesApi.updateItem(item.id, { connection_id: connectionId })
       toast.success('Item source updated')
-      await refreshSourceCollections()
+      if (currentRefresh.current.projectId === projectId) await currentRefresh.current.refreshSourceCollections()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -445,23 +557,34 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
   async function confirmRemove() {
     const binding = bindingToRemove
     if (!binding) return
-    setBusyBindingId(binding.id)
+    if (!beginBindingAction(binding.id)) return
     try {
       await (projectsApi.deleteSourceBinding ?? sourcesApi.deleteProjectSourceBinding)(projectId, binding.id)
       toast.success('Source removed from project')
-      setBindingToRemove(null)
+      setBindingToRemove(current => current === binding ? null : current)
       await refreshSourceModule()
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
-      setBusyBindingId(null)
+      finishBindingAction(binding.id)
     }
   }
 
+  const hasCurrentItemPage = itemPageInfo.key === itemFilterKey && itemPageInfo.offset === itemOffset
+  const retrySourceConfiguration = project && hasCurrentItemPage ? refreshSourceConfiguration : load
   const attentionCount = health.filter(row => row.status === 'attention' || row.status === 'failing').length
   return (
     <div className="p-6 space-y-6">
       {view !== 'materials' && <>
+      {configurationRefreshFailed && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="alert" className="text-sm text-muted-foreground">{t('sources_ui.configuration_refresh_failed')}</p>
+          <Button size="sm" variant="outline" onClick={() => void retrySourceConfiguration()}>
+            {t('core_ui.error_boundary.retry')}
+          </Button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-2 rounded border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
         <BookOpen className="size-3.5 shrink-0" />
         <span>{t('monitoring.sourcesReadingHint')} <Link className="font-medium text-foreground hover:underline" to={`/projects/${projectId}/inquiry/records?tab=reading`}>{t('monitoring.deepReadingList')}</Link></span>
@@ -526,7 +649,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
         <MetricCard
           icon={<FileText className="size-3.5" />}
           label="Collected items"
-          value={items.length}
+          value={itemPageInfo.key === itemFilterKey ? itemPageInfo.total : 0}
           detail="Items matching the current filters"
         />
       </div>
@@ -555,7 +678,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
           ) : bindings.map(binding => {
             const channel = channelById[binding.source_channel_id]
             const rowHealth = healthByBindingId[binding.id]
-            const busy = busyBindingId === binding.id
+            const busy = busyBindingIds.has(binding.id)
             const plan=backfillPlans.find(candidate=>candidate.project_source_binding_id===binding.id)
             return (
               <Card key={binding.id} className="p-4">
@@ -584,13 +707,13 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
                       ariaLabel={`Extraction profile for ${channel?.name ?? binding.source_channel_id}`}
                       value={binding.extraction_profile?.key ?? ''}
                       options={profiles.map(profile => ({ value: profile.key, label: profile.display_name }))}
-                      disabled={busy}
+                      disabled={busy || configurationRefreshing || configurationRefreshFailed}
                       onChange={value => { void updateExtractionProfile(binding, value) }}
                     />
-                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void toggleStanding(binding)}>
+                    <Button size="sm" variant="outline" disabled={busy || configurationRefreshing || configurationRefreshFailed} onClick={() => void toggleStanding(binding)}>
                       {binding.standing_comparison_enabled ? 'Disable standing' : 'Enable standing'}
                     </Button>
-                    <Button size="sm" variant="outline" className="gap-1.5" disabled={busy} onClick={() => runScan(binding)}>
+                    <Button size="sm" variant="outline" className="gap-1.5" disabled={busy || scanningChannelIds.has(binding.source_channel_id)} onClick={() => runScan(binding)}>
                       <Play className="size-3.5" />
                       Run scan
                     </Button>
@@ -598,7 +721,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
                       size="sm"
                       variant="outline"
                       className="gap-1.5"
-                      disabled={busy || binding.status !== 'active'}
+                      disabled={busy || configurationRefreshFailed || binding.status !== 'active'}
                       onClick={() => { void relinkCollectedItems(binding) }}
                     >
                       <Link2 className="size-3.5" />
@@ -608,7 +731,7 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
                       <RefreshCw className="size-3.5" />
                       {plan&&['draft','proposed','approved','running','paused'].includes(plan.status)?'Import in progress':'Import history'}
                     </Button>}
-                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => togglePause(binding)}>
+                    <Button size="sm" variant="secondary" disabled={busy || configurationRefreshFailed} onClick={() => togglePause(binding)}>
                       {binding.status === 'paused' ? 'Resume' : 'Pause'}
                     </Button>
                     <Button size="sm" variant="ghost" className="gap-1.5 text-destructive" disabled={busy} onClick={() => setBindingToRemove(binding)}>
@@ -731,27 +854,30 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
             </Card>
           ))}
         </div>
+        {itemPageInfo.key === itemFilterKey && <Pagination total={itemPageInfo.total} limit={50} offset={itemPageInfo.offset} onChange={changeItemPage} busy={loading} />}
       </section>
 
       </>}
       {view !== 'materials' && projectId && <ProjectSourceSignals projectId={projectId} channels={channels} />}
 
       <SaveProjectUrlDialog
-        open={saveUrlOpen}
+        open={visible && saveUrlOpen}
         onOpenChange={setSaveUrlOpen}
         sourceOptions={sourceOptions}
         onSaved={() => { void refreshSourceModule() }}
       />
       <AddProjectSourceDialog
-        open={addOpen}
+        open={visible && addOpen}
         onOpenChange={setAddOpen}
         projectId={projectId}
         channels={channels}
         bindings={bindings}
         profiles={profiles}
         onAdded={refreshSourceModule}
+        configurationRefreshFailed={configurationRefreshFailed}
+        refreshConfiguration={retrySourceConfiguration}
       />
-      <Dialog open={Boolean(bindingToRemove)} onOpenChange={open => { if (!open && !busyBindingId) setBindingToRemove(null) }}>
+      <Dialog open={visible && Boolean(bindingToRemove)} onOpenChange={open => { if (!open && !removingBindingBusy) setBindingToRemove(null) }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Remove source from project?</DialogTitle>
@@ -760,9 +886,9 @@ export default function ProjectSourcesPage({view='all'}:{view?:'all'|'manage'|'m
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="ghost" disabled={Boolean(busyBindingId)} onClick={() => setBindingToRemove(null)}>Cancel</Button>
-            <Button variant="destructive" disabled={Boolean(busyBindingId)} onClick={() => void confirmRemove()}>
-              {busyBindingId ? 'Removing...' : 'Remove source'}
+            <Button variant="ghost" disabled={removingBindingBusy} onClick={() => setBindingToRemove(null)}>Cancel</Button>
+            <Button variant="destructive" disabled={removingBindingBusy} onClick={() => void confirmRemove()}>
+              {removingBindingBusy ? 'Removing...' : 'Remove source'}
             </Button>
           </DialogFooter>
         </DialogContent>

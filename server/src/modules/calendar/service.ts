@@ -1,6 +1,7 @@
+import { decodeKeyset, encodeKeyset } from "../routeUtils/keyset.js";
 import { randomUUID } from "node:crypto";
 import {
-  CALENDAR_OPERATION_SCHEMAS, calendarRangeSchema,
+  CALENDAR_OPERATION_SCHEMAS, calendarEventSchema, calendarRangeSchema,
   type CalendarEvent, type CalendarList, type OperationInput,
 } from "@rainver/protocol";
 import {
@@ -70,9 +71,15 @@ export class CalendarService {
     const zone = new Intl.DateTimeFormat("en", { timeZone: range.time_zone }).resolvedOptions().timeZone;
     return withQueryableTransaction(this.db, async db => {
       await this.access(db, identity);
-      let rows: EventRow[];
+      const after = range.cursor ? decodeKeyset(range.cursor, 2) : null;
+      if (after && (!/^-?\d{1,12}(?:\.\d{1,6})?$/.test(after[0]!)
+        || !calendarEventSchema.shape.id.safeParse(after[1]).success)) throw new HttpError(422, "Invalid cursor");
+      const sortKey = "COALESCE(e.starts_at, e.start_date::timestamp AT TIME ZONE $4)";
+      const sortEpoch = `EXTRACT(EPOCH FROM ${sortKey})`;
+      type PageRow = EventRow & { sort_at: string };
+      let rows: PageRow[];
       try {
-        ({ rows } = await db.query<EventRow>(
+        ({ rows } = await db.query<PageRow>(
           // PostgreSQL can choose the later occurrence of an ambiguous midnight.
           // Try the earlier offset and keep it only if it maps back to midnight.
           `WITH midnights AS (
@@ -93,22 +100,26 @@ export class CalendarService {
                     min(instant) FILTER (WHERE local_midnight = $3::date) AS ends_at
              FROM boundaries
            )
-           SELECT ${eventColumns} FROM calendar_events e CROSS JOIN bounds b
+           SELECT ${eventColumns}, ${sortEpoch}::text AS sort_at FROM calendar_events e CROSS JOIN bounds b
            WHERE e.space_id = $1 AND (
              (e.start_date < $3::date AND e.end_date > $2::date)
              OR (b.starts_at < b.ends_at AND e.starts_at < b.ends_at AND e.ends_at > b.starts_at)
            )
-           ORDER BY COALESCE(e.starts_at, e.start_date::timestamp AT TIME ZONE $4), e.id
+           AND ($7::numeric IS NULL OR (${sortEpoch}, e.id) > ($7::numeric, $8::varchar))
+           ORDER BY ${sortKey}, e.id
            LIMIT $5 OFFSET $6`,
-          [identity.spaceId, range.start_date, range.end_date, zone, range.limit + 1, range.offset],
+          [identity.spaceId, range.start_date, range.end_date, zone, range.limit + 1, range.offset,
+            after?.[0] ?? null, after?.[1] ?? null],
         ));
       } catch (error) {
         if ((error as { code?: string }).code === "22023") throw new HttpError(422, "Unsupported query time zone");
         throw error;
       }
+      const last = rows.length > range.limit ? rows[range.limit - 1] : undefined;
       return {
-        items: rows.slice(0, range.limit).map(toEvent),
-        next_offset: rows.length > range.limit ? range.offset + range.limit : null,
+        items: rows.slice(0, range.limit).map(({ sort_at, ...event }) => toEvent(event)),
+        ...(range.cursor === undefined ? {} : { next_cursor: last ? encodeKeyset([last.sort_at, last.id]) : null }),
+        next_offset: range.cursor === undefined && last ? range.offset + range.limit : null,
       };
     });
   }

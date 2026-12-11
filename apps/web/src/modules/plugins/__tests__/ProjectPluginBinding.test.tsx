@@ -72,6 +72,16 @@ it('offers a Project-level entry only where its binding is effective, beside unb
   await screen.findByRole('link', { name: 'Applications' });
 });
 
+it('shares one in-flight authorization across navigation, settings and the slot', async () => {
+  state = { status: 'bound', effective: true, can_manage: true };
+  at(<><ProjectPluginNavigation onNavigate={() => {}} /><ProjectPluginBindingsCard projectId="project" />
+    <PluginSlot pluginId="bind_probe" entryId="records" /></>);
+  await screen.findByText('Bound records view');
+  expect(queryOperation).toHaveBeenCalledTimes(1);
+  act(() => announceProjectPluginBindingsChanged('project'));
+  await waitFor(() => expect(queryOperation).toHaveBeenCalledTimes(2));
+});
+
 it('keeps a Project-level slot closed until the binding is effective', async () => {
   const first = at(<PluginSlot pluginId="bind_probe" entryId="records" />);
   await screen.findByText('This module is disabled or you no longer have access.');

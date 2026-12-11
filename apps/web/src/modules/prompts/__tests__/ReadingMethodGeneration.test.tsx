@@ -105,3 +105,28 @@ it('generates a shared-method draft without selecting any article or starting a 
  await waitFor(()=>expect(readingMethodsApi.generate).toHaveBeenCalledWith(expect.objectContaining({item_id:null,project_id:'p',description:generation().description})));
  expect(readingMethodsApi.sample).not.toHaveBeenCalled();expect(readingMethodsApi.trial).not.toHaveBeenCalled();
 });
+
+it('clears a transient status error when generation completes', async () => {
+ const data = context()
+ data.generations = [generation()]
+ vi.mocked(readingMethodsApi.context).mockResolvedValue(data)
+ vi.mocked(readingMethodsApi.generation)
+  .mockRejectedValueOnce(new Error('Temporary connection failure'))
+  .mockResolvedValueOnce(generation('ready'))
+ const rendered = mount()
+ await screen.findByRole('button', { name: 'Cancel generation' })
+ vi.useFakeTimers()
+ try {
+  // Remount so the polling interval uses the test clock.
+  rendered.unmount()
+  mount()
+  await act(() => vi.advanceTimersByTimeAsync(0))
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(screen.getByRole('alert')).toHaveTextContent('Temporary connection failure')
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(screen.getByText('Adds primary evidence.')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+ } finally {
+  vi.useRealTimers()
+ }
+})

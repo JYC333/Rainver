@@ -46,6 +46,15 @@ function makeNote(overrides: Partial<NoteSummary> = {}): NoteSummary {
 }
 
 describe('planCollectionMove', () => {
+  it('rejects moving a folder into itself or a descendant', () => {
+    const root = makeCollection({ id: 'root' })
+    const child = makeCollection({ id: 'child', parent_id: 'root' })
+    const grandchild = makeCollection({ id: 'grandchild', parent_id: 'child' })
+    const folders = [root, child, grandchild]
+    expect(planCollectionMove('root', 'root', null, folders)).toEqual([])
+    expect(planCollectionMove('root', 'grandchild', null, folders)).toEqual([])
+  })
+
   it('appends to the end of the target parent when beforeId is null', () => {
     const a = makeCollection({ id: 'a', parent_id: 'target', sort_order: 0 })
     const b = makeCollection({ id: 'b', parent_id: 'target', sort_order: 1 })

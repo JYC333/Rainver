@@ -1,3 +1,4 @@
+import { providerNetworkProfileSql } from "../networkProfiles/repository.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { providerDeployment } from "./deployment.js";
 /**
@@ -169,7 +170,7 @@ class PgProvidersDbPort implements ProvidersDbPort {
                 to_jsonb(g.is_default),
                 true
               ) AS config_json,
-              COALESCE(g.network_profile_id, p.network_profile_id) AS network_profile_id
+              ${providerNetworkProfileSql} AS network_profile_id
          FROM model_provider_space_grants g
          JOIN "${table}" p ON p.id = g.provider_id
          LEFT JOIN credentials c ON c.id = p.credential_id
@@ -204,7 +205,7 @@ class PgProvidersDbPort implements ProvidersDbPort {
                 to_jsonb(g.is_default),
                 true
               ) AS config_json,
-              COALESCE(g.network_profile_id, p.network_profile_id) AS network_profile_id
+              ${providerNetworkProfileSql} AS network_profile_id
          FROM model_provider_space_grants g
          JOIN "${table}" p ON p.id = g.provider_id
          LEFT JOIN credentials c ON c.id = p.credential_id

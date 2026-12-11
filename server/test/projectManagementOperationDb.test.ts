@@ -13,11 +13,48 @@ import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
 import {waitForLockWaiter} from './support/lockWait.js';
+import {fingerprint} from '../src/modules/systemActions/operations/repository.js';
 const db=useTestDatabase(import.meta.filename,{max:6});
 let space:string,user:string,project:string,app:ReturnType<typeof buildModuleServer>;
 const call=(id:string,input:object,key:string=randomUUID())=>app.inject({method:'POST',url:'/api/v1/actions/'+id,payload:input,headers:{'idempotency-key':key}});
 beforeEach(async()=>{await resetTables(db.pool,['spaces','users'],{cascade:true});space=randomUUID();user=randomUUID();project=randomUUID();await seedSpaceOwnerProject(db.pool,{space,owner:user,project,spaceType:'team'});app=buildModuleServer(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),[projectsModule,decisionsModule,focusAreasModule,projectWorkModule,projectReviewModule,systemActionsModule]);__setAuthIdentityForTests({spaceId:space,userId:user});});
 afterEach(async()=>{__setAuthIdentityForTests(null);await app.close();});
+it('replays public summary saves with a legacy fingerprint while keeping new omissions distinct from clearing',async()=>{
+ const operation='project.public_summary.save';
+ const input={project_id:project,summary_text:'Reviewed summary'};
+ const clear={...input,source_refs:[],generated_by_run_id:null};
+ const key=randomUUID();
+ const first=await call(operation,clear,key);
+ expect(first.statusCode,first.body).toBe(200);
+ const legacyHash=fingerprint(1,{...clear,topics:[],highlights:[],redaction_version:'project_public_summary.v1'},{
+  project_id:project,version_id:null,user_id:null,case_id:null,commitment_id:null,
+  source_type:null,source_id:null,event_id:null,focus_area_id:null,
+ });
+ const fixture=await db.pool.query(
+  'UPDATE operation_idempotency SET fingerprint=$1 WHERE space_id=$2 AND operation_id=$3 AND idempotency_key=$4',
+  [legacyHash,space,operation,key],
+ );
+ expect(fixture.rowCount).toBe(1);
+ const replay=await call(operation,input,key);
+ expect(replay.statusCode,replay.body).toBe(200);
+ expect(replay.json()).toEqual(first.json());
+ expect((await call(operation,{...input,summary_text:'Other summary'},key)).statusCode).toBe(422);
+ const version=async()=>(await db.pool.query(
+  'SELECT draft_version FROM project_public_summaries WHERE project_id=$1',[project],
+ )).rows[0].draft_version;
+ expect(Number(await version())).toBe(1);
+
+ for(const [original,changed] of [[input,clear],[clear,input]]){
+  const nextKey=randomUUID();
+  const saved=await call(operation,original,nextKey);
+  expect(saved.statusCode,saved.body).toBe(200);
+  expect((await call(operation,original,nextKey)).json()).toEqual(saved.json());
+  const conflict=await call(operation,changed,nextKey);
+  expect(conflict.statusCode,conflict.body).toBe(422);
+  expect(conflict.json().error.code).toBe('idempotency_key_reused');
+ }
+ expect(Number(await version())).toBe(3);
+});
 it('creates Project, published Brief v1 and mainline Room atomically and replays across REST and generic entries',async()=>{
  const key=randomUUID(),input={name:'PRIVATE Project',goal:'PRIVATE goal'};
  const r=await app.inject({method:'POST',url:'/api/v1/projects',payload:input,headers:{'idempotency-key':key}});expect(r.statusCode,r.body).toBe(201);expect(r.body).not.toContain('PRIVATE');const id=r.json().data.id;

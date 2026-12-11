@@ -3,7 +3,9 @@ import type {RunRecord} from '../runs/runRepositoryTypes.js';
 import type {Queryable} from '../routeUtils/common.js';
 import {resolveWorkspaceScope} from '../hosts/workspaceScopes.js';
 import {sharedHostConnectionRegistry,type HostConnectionRegistry} from '../hosts/connectionRegistry.js';
-import {ensurePrimaryExecutionWorkspace,isolatedWorkspaceContract} from './executionWorkspaces.js';
+import {ensureExecutionWorkspace,ensurePrimaryExecutionWorkspace,isolatedWorkspaceContract} from './executionWorkspaces.js';
+import {JobDeferredError} from '../jobs/handlerRegistry.js';
+import {workspaceHostFailureIsTemporary} from './workspacePolicy.js';
 
 /** The same canonical grants feed admission and dispatch; aliases never widen access. */
 export async function canonicalExecutionWorkspaceScopes(db:Queryable,run:RunRecord,hostId:string,workspaceLocationId:string|null,
@@ -22,13 +24,23 @@ export async function canonicalExecutionWorkspaceScopes(db:Queryable,run:RunReco
  return {normalizedScopes,canonicalGrants};
 }
 
-/** Reserve the delegated primary before Run/attempt/delegation become running.
- * Binding is durable and idempotent; dispatch rechecks current permissions and
- * uses this exact binding. Native integration repair keeps its special owner.
- */
-export async function admitDelegatedExecutionWorkspace(db:Queryable,run:RunRecord,port:{hostId?:string;workspaceLocationId?:string|null;workspaceAccess?:ReadonlyArray<{workspace_location_id:string;access_mode:'read'|'write'}>},config:ServerConfig,registry?:HostConnectionRegistry){
- if(!run.delegation_id||!isolatedWorkspaceContract(run.contract_snapshot_json)||!port.hostId||!port.workspaceLocationId
+export type ExecutionWorkspaceScopes = Awaited<ReturnType<typeof canonicalExecutionWorkspaceScopes>>;
+
+/** Reserve the same bindings dispatch will use while the Run is still queued. */
+export async function admitExecutionWorkspaces(db:Queryable,run:RunRecord,port:{hostId?:string;workspaceLocationId?:string|null;workspaceAccess?:ReadonlyArray<{workspace_location_id:string;access_mode:'read'|'write'}>},config:ServerConfig,registry?:HostConnectionRegistry){
+ const {hostId,workspaceLocationId,workspaceAccess=[]}=port;
+ if(!hostId||!run.project_id||!isolatedWorkspaceContract(run.contract_snapshot_json)
   ||(run.contract_snapshot_json as {workspace_integration_id?:string}).workspace_integration_id)return;
- const {normalizedScopes}=await canonicalExecutionWorkspaceScopes(db,run,port.hostId,port.workspaceLocationId,port.workspaceAccess??[],config.workspaceRoot,registry);
- await ensurePrimaryExecutionWorkspace(db,run,port.hostId,normalizedScopes.get(port.workspaceLocationId)?.locationId??port.workspaceLocationId);
+ if(!workspaceLocationId&&!workspaceAccess.length)return;
+ const scopes=await canonicalExecutionWorkspaceScopes(db,run,hostId,workspaceLocationId??null,workspaceAccess,config.workspaceRoot,registry)
+  .catch(error=>{
+   if(error instanceof Error&&workspaceHostFailureIsTemporary(error.message))throw new JobDeferredError(error.message,10_000);
+   throw error;
+  });
+ const primary=workspaceLocationId?scopes.normalizedScopes.get(workspaceLocationId)!.locationId:null;
+ if(primary)await ensurePrimaryExecutionWorkspace(db,run,hostId,primary);
+ for(const [locationId,grant] of scopes.canonicalGrants){
+  if(locationId!==primary)await ensureExecutionWorkspace(db,run,hostId,locationId,grant);
+ }
+ return scopes;
 }

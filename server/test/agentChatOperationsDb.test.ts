@@ -99,6 +99,23 @@ describe('direct Agent turns (real PostgreSQL)',()=>{
   expect(await count('runs')).toBe(2);
  });
 
+ it.each(['runtime_model_handoff_required','runtime_timeout'])('retries a failed turn with the appropriate saved model (%s)',async errorCode=>{
+  const first=(await send({message:'Draft'})).json().data as {session_id:string;run_id:string;user_message_id:string};
+  const model=(value:string)=>[{id:'model',category:'model',type:'select',value}];
+  await db.pool.query(`UPDATE runs SET status='failed',error_json=jsonb_build_object('error_code',$2::text),
+   model_override_json=model_override_json||jsonb_build_object('acp_session_config',$3::jsonb) WHERE id=$1`,
+   [first.run_id,errorCode,JSON.stringify(model('gpt-5.6-sol'))]);
+  await db.pool.query('UPDATE session_conversation_backends SET session_config_json=$2::jsonb WHERE session_id=$1',
+   [first.session_id,JSON.stringify(model('gpt-6.2-sol'))]);
+  await db.pool.query('UPDATE host_threads SET dispatch_lock_id=NULL WHERE agent_id=$1',[agent]);
+  const retry=await app.inject({method:'POST',url:`/api/v1/agents/${agent}/chat/retry`,payload:{run_id:first.run_id},headers:{'idempotency-key':randomUUID()}});
+  expect(retry.statusCode,retry.body).toBe(202);
+  expect(retry.json().data.user_message_id).toBe(first.user_message_id);
+  const replaced=await new PgRunRepository(db.pool).getRun(space,retry.json().data.run_id);
+  expect(replaced?.model_override_json).toMatchObject({acp_session_config:model(errorCode==='runtime_model_handoff_required'?'gpt-6.2-sol':'gpt-5.6-sol')});
+  expect(await count('messages')).toBe(1);
+ });
+
  it('retries only the newest failure of a turn, and nothing once a retry of it succeeded',async()=>{
   const first=(await send({message:'Draft'})).json().data as {session_id:string;run_id:string;user_message_id:string};
   const retry=(runId:string,key:string=randomUUID())=>app.inject({method:'POST',url:`/api/v1/agents/${agent}/chat/retry`,payload:{run_id:runId},headers:{'idempotency-key':key}});

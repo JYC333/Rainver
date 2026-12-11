@@ -3,7 +3,7 @@
  * connection drives both push wake-ups and scheduled checks, so they cannot
  * disagree about what is new. Every sync is:
  *
- * 1. **Claim** (short transaction; lock order person → owner + Space mutex →
+ * 1. **Claim** (short transaction; lock order person → owner mutex →
  *    connection `FOR SHARE` → sync row `FOR UPDATE`): only an active owner's
  *    active connection with at least one active monitor gets a lease
  *    (`lease_id`, 3 min). A live lease means another sync runs: this one ends
@@ -58,7 +58,7 @@ import { createSourceRequestBroker, SourceRequestError, type SourceRequestBroker
 import { admitSourceRequestGroups, coolDownSourceRequests, sourceQuotaGroup } from "../sourceRequestQuota.js";
 import type { OutboundGuard } from "../outboundUrlSafety.js";
 import { GMAIL_AGENT_EXCLUDED_LABELS } from "./gmailAgentReadContract.js";
-import { lockGmailOwnerSpace, type GmailConnectionRow } from "./gmailConnections.js";
+import { lockGmailOwner, type GmailConnectionRow } from "./gmailConnections.js";
 import { GMAIL_ACCOUNT_QUOTA, GMAIL_OWNER_QUOTA, gmailQuotaGroups } from "./gmailQuota.js";
 import { gmailPageRunner, gmailPageScope, withGmailReadTransaction, type GmailPageScope } from "./gmailReadDeadline.js";
 import { GmailReadError } from "./gmailReadErrors.js";
@@ -159,14 +159,14 @@ const backoffMs = (failures: number) => Math.min(60_000 * 2 ** Math.min(failures
 const ms = (value: string | Date | null) => value === null ? null : new Date(value).getTime();
 const iso = (value: number) => new Date(value).toISOString();
 
-/** Person → owner + Space mutex → connection → sync row: the one order every Gmail monitor writer uses. */
+/** Person → owner mutex → connection → sync row: the one order every Gmail monitor writer uses. */
 async function lockSync(db: Queryable, connectionId: string, mode: "UPDATE" | "SHARE"): Promise<{ row: SyncRow; connection: GmailConnectionRow | null; personActive: boolean } | null> {
   const pre = (await db.query<{ space_id: string; owner_user_id: string }>(
     `SELECT space_id,owner_user_id FROM gmail_mailbox_sync_states WHERE gmail_connection_id=$1`, [connectionId])).rows[0];
   if (!pre) return null;
   let personActive = true;
   try { await lockActivePerson(db, pre.space_id, pre.owner_user_id); } catch { personActive = false; }
-  await lockGmailOwnerSpace(db, { spaceId: pre.space_id, userId: pre.owner_user_id });
+  await lockGmailOwner(db, { spaceId: pre.space_id, userId: pre.owner_user_id });
   const connection = (await db.query<GmailConnectionRow>(
     `SELECT * FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
     [connectionId, pre.space_id, pre.owner_user_id])).rows[0] ?? null;
@@ -557,7 +557,7 @@ async function settle(config: ServerConfig, db: Queryable, current: Claim, fetch
       // One private, content-free pointer per monitor: no subject, sender, Project or count in the title.
       await alerts.emit({
         kind: "gmail_monitor_matches", spaceId: current.spaceId, userId: current.ownerUserId, projectId: null,
-        title: "New mail matched your Gmail monitor", message: "Open Gmail monitoring in Sources to see it.",
+        title: "New mail matched your Gmail monitor", message: "Open the Gmail connector to review the matches.",
         dedupeKey: `gmail_monitor:${row.rule_id}`,
         payload: { pointer_type: "gmail_monitor_matches", monitor_id: row.rule_id, connection_id: current.connectionId, new_matches: row.n },
       });

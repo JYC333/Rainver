@@ -127,8 +127,7 @@ describe("focus areas (real Postgres)", () => {
     expect((await service.contents(identity, area.id)).projects).toEqual([
       { id: projectId, name: "Tax return", status: "active" },
     ]);
-    // Project metadata is space-visible, so a non-member sees it here too.
-    expect((await service.contents(otherIdentity, area.id)).projects).toHaveLength(1);
+    expect((await service.contents(otherIdentity, area.id)).projects).toEqual([]);
 
     // A member who is not a project writer cannot classify it.
     await expect(service.setProjectFocusArea(otherIdentity, projectId, null)).rejects.toMatchObject({
@@ -192,10 +191,10 @@ describe("focus areas (real Postgres)", () => {
       );
     }
     await seedMainlineRoomsForAllProjects(db.pool);
-    const first = await service.contents(otherIdentity, area.id, { limit: 2 });
+    const first = await service.contents(identity, area.id, { limit: 2 });
     expect(first.projects).toHaveLength(2);
     expect(first.projects_next_cursor).not.toBeNull();
-    const second = await service.contents(otherIdentity, area.id, {
+    const second = await service.contents(identity, area.id, {
       limit: 2,
       projectsCursor: first.projects_next_cursor!,
     });

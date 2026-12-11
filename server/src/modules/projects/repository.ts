@@ -5,8 +5,12 @@ import {withRunTerminalOwner} from '../systemActions/operations/proposalTransiti
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../config.js";
 import {
+  isUniqueViolation,
   HttpError,
   countFromRow,
+  listPageOf,
+  listPageSql,
+  type ListPageRow,
   dateIso,
   objectValue,
   optionalObject,
@@ -14,6 +18,7 @@ import {
   page,
   requiredString,
   withQueryableTransaction,
+  withReadSnapshot,
   type Queryable,
   type SpaceUserIdentity,
 } from "../routeUtils/common.js";
@@ -23,8 +28,9 @@ import { endProjectDataConsents } from "../plugins/dataGrantRepository.js";
 import { assertProjectOwnerLevelForMutation, assertProjectWriter, canWriteProject, isProjectOwnerLevel, lockProjectAudienceForChange } from "./access.js";
 import { accessibleProjectIds, canReadProject, assertProjectReadable } from "./access.js";
 import { projectRetrievalRegistry } from "./retrievalAdapter.js";
-import { isUniqueViolation } from "./projectOperationRepository.js";
-import { contentReadSql, projectReadAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
+import { citedSourceLineages, publicSummaryCitationBudgetExceeded, readableLineages } from "../retrieval/objectSourceConnections.js";
+import { isSourceDecisionProposalSql } from "../retrieval/proposalReportRelease.js";
+import { contentReadSql, projectListAccessSql, roomRunReadAccessSql } from "../access/contentAccessSql.js";
 import { assertCanGrantRole } from "../access/roles.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { memorySensitivityReadSql } from "../memory/memorySensitivitySql.js";
@@ -32,6 +38,7 @@ import { PgRunRepository } from "../runs/repository.js";
 import { PgJobQueueRepository } from "../jobs/repository.js";
 import { PgRoomRepository } from "../rooms/repository.js";
 import { canonicalRunOutput } from "../runs/orchestrationResults.js";
+import { lockSpacePublicSummaryPublications, publicSummaryCitationPublications } from "./summaryPublicationVersions.js";
 
 interface ProjectRow {
   id: string;
@@ -123,33 +130,25 @@ export class PgProjectRepository {
     filters: { status?: string | null; limit: number; offset: number },
   ): Promise<Record<string, unknown>> {
     const writable = await this.loadWritableContext(identity.spaceId, identity.userId);
-    const params: unknown[] = [identity.spaceId];
-    const clauses = ["space_id = $1", "deleted_at IS NULL"];
-    // Filter before counting and paginating: a Space membership alone does
-    // not put another person's Project in this user's list. Space admins
-    // retain the metadata entry from which they manage Project membership.
-    if (!writable.spaceAdmin) {
-      params.push(identity.userId);
-      clauses.push(projectReadAccessSql("projects.space_id", "projects.id", "$2"));
-    }
+    const params: unknown[] = [identity.spaceId, identity.userId];
+    const clauses = ["space_id = $1", "deleted_at IS NULL", projectListAccessSql("projects.space_id", "projects.id", "$2")];
     if (filters.status) {
       params.push(filters.status);
       clauses.push(`status = $${params.length}`);
     }
-    const total = await this.db.query<{ total: string | number }>(
-      `SELECT count(id)::text AS total FROM projects WHERE ${clauses.join(" AND ")}`,
-      params,
-    );
-    const rows = await this.db.query<ProjectRow>(
-      `SELECT ${PROJECT_COLUMNS}
-         FROM projects
-        WHERE ${clauses.join(" AND ")}
-        ORDER BY updated_at DESC, created_at DESC, id DESC
-        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+    // Total, version and page from one statement: one snapshot of one list.
+    const listed = listPageOf((await this.db.query<ListPageRow<ProjectRow>>(
+      listPageSql({
+        list: `SELECT ${PROJECT_COLUMNS} FROM projects WHERE ${clauses.join(" AND ")}`,
+        order: "updated_at DESC, created_at DESC, id DESC",
+        versionKeys: ["id", "updated_at", "created_at"],
+        limit: `$${params.length + 1}`,
+        offset: `$${params.length + 2}`,
+      }),
       [...params, filters.limit, filters.offset],
-    );
-    const readable = await accessibleProjectIds(this.db, identity.spaceId, identity.userId, rows.rows.map(row => row.id));
-    const items = rows.rows.map((row) =>
+    )).rows);
+    const readable = await accessibleProjectIds(this.db, identity.spaceId, identity.userId, listed.rows.map(row => row.id));
+    const items = listed.rows.map((row) =>
       projectToOut(
         row,
         canSeeSettings(writable, identity.userId, row),
@@ -158,7 +157,7 @@ export class PgProjectRepository {
         grantableMemberRole(writable.spaceRole, identity.userId, row),
       ),
     );
-    return page(items, countFromRow(total.rows[0]), filters.limit, filters.offset);
+    return { ...page(items, listed.total, filters.limit, filters.offset), list_version: listed.list_version };
   }
 
   // Creation presets nothing about shape: a Project has no type field (ADR
@@ -436,25 +435,28 @@ export class PgProjectRepository {
     identity: SpaceUserIdentity,
     filters: { limit: number; offset: number },
   ): Promise<Record<string, unknown>> {
-    const params: unknown[] = [identity.spaceId];
-    const where = "pub.space_id = $1 AND p.deleted_at IS NULL AND p.status = 'active'";
-    const total = await this.db.query<{ total: string | number }>(
-      `SELECT count(pub.id)::text AS total
-         FROM project_public_summary_publications pub
-         JOIN projects p ON p.id = pub.project_id AND p.space_id = pub.space_id
-        WHERE ${where}`,
-      params,
-    );
-    const rows = await this.db.query<ProjectPublicSummaryPublicationRow>(
-      `SELECT ${PUBLIC_SUMMARY_PUBLICATION_COLUMNS}
-         FROM project_public_summary_publications pub
-         JOIN projects p ON p.id = pub.project_id AND p.space_id = pub.space_id
-        WHERE ${where}
-        ORDER BY pub.published_at DESC, pub.id DESC
-        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, filters.limit, filters.offset],
-    );
-    return page(rows.rows.map(projectPublicSummaryToOut), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    // One snapshot: the page, its total and the Source gate judged on each row.
+    return withReadSnapshot(this.db, async (db) => {
+      const params: unknown[] = [identity.spaceId];
+      const where = "pub.space_id = $1 AND p.deleted_at IS NULL AND p.status = 'active'";
+      const total = await db.query<{ total: string | number }>(
+        `SELECT count(pub.id)::text AS total
+           FROM project_public_summary_publications pub
+           JOIN projects p ON p.id = pub.project_id AND p.space_id = pub.space_id
+          WHERE ${where}`,
+        params,
+      );
+      const rows = await db.query<ProjectPublicSummaryPublicationRow>(
+        `SELECT ${PUBLIC_SUMMARY_PUBLICATION_COLUMNS}
+           FROM project_public_summary_publications pub
+           JOIN projects p ON p.id = pub.project_id AND p.space_id = pub.space_id
+          WHERE ${where}
+          ORDER BY pub.published_at DESC, pub.id DESC
+          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, filters.limit, filters.offset],
+      );
+      return page(await releasedPublicSummaries(db, identity, rows.rows), countFromRow(total.rows[0]), filters.limit, filters.offset);
+    });
   }
 
   /** The approved snapshot, or null while nothing is published. */
@@ -464,7 +466,7 @@ export class PgProjectRepository {
   ): Promise<Record<string, unknown> | null> {
     await this.requireProject(identity.spaceId, projectId);
     const row = await this.loadPublication(identity.spaceId, projectId);
-    return row ? projectPublicSummaryToOut(row) : null;
+    return row ? (await releasedPublicSummaries(this.db, identity, [row]))[0]! : null;
   }
 
   /**
@@ -483,26 +485,30 @@ export class PgProjectRepository {
     return {
       project_id: projectId,
       draft: draft ? projectPublicSummaryDraftToOut(draft) : null,
-      published: published ? projectPublicSummaryToOut(published) : null,
+      published: published ? (await releasedPublicSummaries(this.db, identity, [published]))[0]! : null,
       can_publish: await isProjectOwnerLevel(this.db, identity.spaceId, projectId, identity.userId),
     };
   }
 
   /**
    * Saves the draft. Every save bumps `draft_version`, which is what a later
-   * publish names. The published snapshot is not read or written here: a
+   * publish names. Edits preserve provenance fields omitted by the caller.
+   * The published snapshot is not read or written here: a
    * writer editing the draft cannot change what readers see.
    */
   async upsertPublicSummary(
     identity: SpaceUserIdentity,
     projectId: string,
     body: Record<string, unknown>,
+    mode: "editor" | "verified_generation" = "editor",
   ): Promise<Record<string, unknown>> {
     await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
     const summaryText = publicSummaryText(body.summary_text);
+    const expectedVersion = body.expected_draft_version ?? null;
     const topics = publicStringList(body.topics_json ?? body.topics, "topics");
     const highlights = publicStringList(body.highlights_json ?? body.highlights, "highlights");
-    const sourceRefs = publicSourceRefs(body.source_refs_json ?? body.source_refs);
+    const replacesSourceRefs = body.source_refs_json !== undefined || body.source_refs !== undefined;
+    const sourceRefs = await bindPublicSummaryCitations(this.db, identity.spaceId, publicSourceRefs(body.source_refs_json ?? body.source_refs));
     const redactionVersion = optionalString(body.redaction_version) ?? PUBLIC_SUMMARY_REDACTION_VERSION;
     const generatedByRunId = optionalString(body.generated_by_run_id);
     if (generatedByRunId) {
@@ -515,28 +521,68 @@ export class PgProjectRepository {
       if (!run.rows[0]) throw new HttpError(422, "generated_by_run_id must reference this project in this space");
     }
     const now = new Date().toISOString();
+    const editedRefs = `(
+      SELECT COALESCE(jsonb_agg(
+        CASE WHEN prior.ref IS NULL THEN new.ref
+             ELSE (new.ref - 'publication_id' - 'source_draft_version') ||
+               jsonb_strip_nulls(jsonb_build_object(
+                 'publication_id', prior.ref->'publication_id',
+                 'source_draft_version', prior.ref->'source_draft_version'))
+        END ORDER BY new.ord), '[]'::jsonb)
+      FROM jsonb_array_elements(EXCLUDED.source_refs_json) WITH ORDINALITY AS new(ref,ord)
+      LEFT JOIN LATERAL (
+        SELECT old.ref FROM jsonb_array_elements(project_public_summaries.source_refs_json) AS old(ref)
+         WHERE new.ref->>'source_type' = 'project_public_summary'
+           AND old.ref->>'source_type' = 'project_public_summary'
+           AND old.ref->>'source_id' = new.ref->>'source_id'
+         LIMIT 1
+      ) prior ON true
+    )`;
     const result = await this.db.query<ProjectPublicSummaryDraftRow>(
       `WITH upserted AS (
          INSERT INTO project_public_summaries (
            id, space_id, project_id, summary_text, topics_json, highlights_json,
            source_refs_json, redaction_version, draft_version, updated_by_user_id,
            generated_by_run_id, created_at, updated_at
-         ) VALUES (
-           $1, $2, $3, $4, $5::jsonb, $6::jsonb,
-           $7::jsonb, $8, 1, $9,
-           $10, $11, $11
          )
+         SELECT $1::varchar, $2::varchar, $3::varchar, $4::text, $5::jsonb, $6::jsonb,
+                $7::jsonb, $8::varchar, 1, $9::varchar, $10::varchar, $11::timestamptz, $11
+          WHERE $15::int IS NULL OR $15 = 0 OR EXISTS (
+            SELECT 1 FROM project_public_summaries WHERE project_id = $3 AND space_id = $2
+          )
          ON CONFLICT (project_id)
          DO UPDATE SET
            summary_text = EXCLUDED.summary_text,
            topics_json = EXCLUDED.topics_json,
            highlights_json = EXCLUDED.highlights_json,
-           source_refs_json = EXCLUDED.source_refs_json,
+           source_refs_json = CASE
+             WHEN NOT $12 THEN project_public_summaries.source_refs_json
+             WHEN $14 THEN EXCLUDED.source_refs_json
+             ELSE ${editedRefs}
+           END,
            redaction_version = EXCLUDED.redaction_version,
            draft_version = project_public_summaries.draft_version + 1,
            updated_by_user_id = EXCLUDED.updated_by_user_id,
-           generated_by_run_id = EXCLUDED.generated_by_run_id,
+           generated_by_run_id = CASE WHEN $13 THEN EXCLUDED.generated_by_run_id ELSE project_public_summaries.generated_by_run_id END,
            updated_at = EXCLUDED.updated_at
+         WHERE $14 OR (
+           CASE WHEN $15 IS NULL THEN project_public_summaries.generated_by_run_id IS NULL
+                ELSE project_public_summaries.draft_version = $15 END
+           AND NOT (
+             ($12 AND EXISTS (
+               SELECT 1 FROM jsonb_array_elements(project_public_summaries.source_refs_json) AS old(ref)
+                WHERE old.ref->>'source_type' = 'project_public_summary'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(EXCLUDED.source_refs_json) AS new(ref)
+                     WHERE new.ref->>'source_type' = 'project_public_summary'
+                       AND new.ref->>'source_id' = old.ref->>'source_id'
+                  )
+             ))
+             OR ((($12 AND ${editedRefs} IS DISTINCT FROM project_public_summaries.source_refs_json)
+               OR ($13 AND EXCLUDED.generated_by_run_id IS DISTINCT FROM project_public_summaries.generated_by_run_id))
+             AND ${publicSummaryUsesSourceReviewsSql("project_public_summaries")})
+           )
+         )
          RETURNING id, space_id, project_id, summary_text, topics_json,
                    highlights_json, source_refs_json, redaction_version,
                    draft_version, updated_by_user_id, generated_by_run_id,
@@ -557,9 +603,30 @@ export class PgProjectRepository {
         identity.userId,
         generatedByRunId,
         now,
+        replacesSourceRefs,
+        body.generated_by_run_id !== undefined,
+        mode === "verified_generation",
+        expectedVersion,
       ],
     );
-    return projectPublicSummaryDraftToOut(result.rows[0]!);
+    const row = result.rows[0];
+    if (!row) {
+      const current = await this.loadDraft(identity.spaceId, projectId);
+      const currentVersion = current ? Number(current.draft_version) : 0;
+      if (expectedVersion === null ? current?.generated_by_run_id : expectedVersion !== currentVersion) {
+        throw new ProjectManagementMutationError(
+          409,
+          "The draft changed since it was opened; reload before saving.",
+          { code: "project_public_summary_draft_changed", current_draft_version: currentVersion },
+        );
+      }
+      throw new ProjectManagementMutationError(
+        409,
+        "Generate a new draft to replace this draft's protected source citations.",
+        { code: "project_public_summary_source_review_provenance_required" },
+      );
+    }
+    return projectPublicSummaryDraftToOut(row);
   }
 
   /**
@@ -576,6 +643,7 @@ export class PgProjectRepository {
   ): Promise<Record<string, unknown>> {
     const published = await withQueryableTransaction(this.db, async (tx) => {
       await assertProjectOwnerLevelForMutation(tx, identity.spaceId, projectId, identity.userId);
+      await lockSpacePublicSummaryPublications(tx, identity.spaceId);
       const draft = await tx.query<ProjectPublicSummaryDraftRow>(
         `SELECT ${PUBLIC_SUMMARY_DRAFT_COLUMNS}
            FROM project_public_summaries ps
@@ -593,6 +661,8 @@ export class PgProjectRepository {
           current_draft_version: Number(row.draft_version),
         });
       }
+      await assertPublicSummarySourceReviewsPublishable(tx, row);
+      await assertPublicSummaryCitationsCurrent(tx, row);
       const now = new Date().toISOString();
       const result = await tx.query<ProjectPublicSummaryPublicationRow>(
         `WITH published AS (
@@ -631,8 +701,17 @@ export class PgProjectRepository {
           now,
         ],
       );
+      const publication = result.rows[0]!;
+      // A citation to this Project's publication now resolves to the candidate copy.
+      if (await publicSummaryCitationBudgetExceeded(tx, publication.space_id, publication.source_refs_json)) {
+        throw new ProjectManagementMutationError(
+          409,
+          "Reduce the draft's cited sources before publishing.",
+          { code: "project_public_summary_citation_budget_exceeded" },
+        );
+      }
       await new PgProjectRepository(tx).reindexPublicSummary(identity.spaceId, projectId);
-      return result.rows[0]!;
+      return publication;
     });
     return projectPublicSummaryToOut(published);
   }
@@ -645,6 +724,7 @@ export class PgProjectRepository {
   async revokePublicSummary(identity: SpaceUserIdentity, projectId: string): Promise<void> {
     await withQueryableTransaction(this.db, async (tx) => {
       await assertProjectOwnerLevelForMutation(tx, identity.spaceId, projectId, identity.userId);
+      await lockSpacePublicSummaryPublications(tx, identity.spaceId);
       const removed = await tx.query(
         `DELETE FROM project_public_summary_publications WHERE space_id = $1 AND project_id = $2`,
         [identity.spaceId, projectId],
@@ -709,6 +789,7 @@ export class PgProjectRepository {
     identity: SpaceUserIdentity,
     projectId: string,
     body: Record<string, unknown>,
+    approval?: {requestId: string; ownerId: string},
   ): Promise<Record<string, unknown>> {
     const userId = requiredString(body.user_id, "user_id");
     const role = optionalString(body.role) ?? "member";
@@ -718,6 +799,11 @@ export class PgProjectRepository {
     const result = await withQueryableTransaction(this.db, async (tx) => {
       await lockProjectAudienceForChange(tx, identity.spaceId, projectId);
       await new PgProjectRepository(tx).authorizeMemberChange(identity, projectId, userId, role);
+      const {projectMemberMailboxApproval} = await import("./memberMailboxApproval.js");
+      const requestId = await projectMemberMailboxApproval(tx, identity.spaceId, {
+        project_id: projectId, requester_id: identity.userId, user_id: userId, role: role as "viewer" | "member" | "owner",
+      }, approval);
+      if (requestId) return {id: requestId, pending_mailbox_approval: true};
       const changed = await tx.query<ProjectMemberRow>(
         `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, 'active', $6, $6)
@@ -729,9 +815,9 @@ export class PgProjectRepository {
       if (!await canWriteProject(tx, identity.spaceId, projectId, userId)) {
         await new PgRoomRosterRepository(tx).revokeIssuedGrantsForProject(identity.spaceId, projectId, userId, identity.userId);
       }
-      return changed;
+      return projectMemberToOut(changed.rows[0]!);
     });
-    return projectMemberToOut(result.rows[0]!);
+    return result;
   }
 
   async removeMember(identity: SpaceUserIdentity, projectId: string, userId: string): Promise<void> {
@@ -1081,6 +1167,25 @@ function projectPublicSummaryContentOut(row: ProjectPublicSummaryContentRow): Re
   };
 }
 
+/**
+ * Published summaries as this person may read them. A summary restates what
+ * its `source_refs` cite, so its text reaches a reader only while they read
+ * that version's whole Source lineage, judged on the citations of the very
+ * row whose text is returned (`citedSourceLineages`), never on a publication
+ * read again by Project: a republish between the two cannot lend one
+ * version's clearance to another's text. Otherwise the row stays listed with
+ * its text, topics, highlights and citations withheld (`content_withheld: true`).
+ */
+async function releasedPublicSummaries(
+  db: Queryable, identity: SpaceUserIdentity, rows: readonly ProjectPublicSummaryPublicationRow[],
+): Promise<Record<string, unknown>[]> {
+  if (!rows.length) return [];
+  const readable = await readableLineages(db, identity, await citedSourceLineages(db, identity.spaceId, rows.map(row => row.source_refs_json)));
+  return rows.map((row, index) => readable[index] ? projectPublicSummaryToOut(row) : {
+    ...projectPublicSummaryToOut(row), summary_text: "", topics: [], highlights: [], source_refs: [], content_withheld: true,
+  });
+}
+
 function projectPublicSummaryToOut(row: ProjectPublicSummaryPublicationRow): Record<string, unknown> {
   return {
     ...projectPublicSummaryContentOut(row),
@@ -1148,6 +1253,86 @@ function publicSourceRefs(value: unknown): Array<Record<string, string>> {
     }
     return out;
   });
+}
+
+async function bindPublicSummaryCitations(db: Queryable, spaceId: string, refs: Array<Record<string, string>>) {
+  const publications = await publicSummaryCitationPublications(db, spaceId,
+    refs.filter(ref => ref.source_type === "project_public_summary").map(ref => ref.source_id!));
+  return refs.map(ref => {
+    const publication = ref.source_type === "project_public_summary" && publications.get(ref.source_id!);
+    return publication ? { ...ref, publication_id: publication.id, source_draft_version: Number(publication.source_draft_version) } : ref;
+  });
+}
+
+async function assertPublicSummaryCitationsCurrent(db: Queryable, draft: ProjectPublicSummaryDraftRow): Promise<void> {
+  const refs = (Array.isArray(draft.source_refs_json) ? draft.source_refs_json : []).map(objectValue)
+    .filter(ref => ref.source_type === "project_public_summary" && typeof ref.source_id === "string");
+  const publications = await publicSummaryCitationPublications(db, draft.space_id, refs.map(ref => ref.source_id as string));
+  for (const ref of refs) {
+    const publication = publications.get(ref.source_id as string);
+    if (!publication || ref.source_id === draft.project_id || publication.id !== ref.publication_id
+      || Number(publication.source_draft_version) !== ref.source_draft_version) {
+      throw new ProjectManagementMutationError(
+        409,
+        "Review and save the draft's public summary citations before publishing.",
+        { code: "project_public_summary_citation_version_unavailable" },
+      );
+    }
+  }
+}
+
+async function assertPublicSummarySourceReviewsPublishable(
+  db: Queryable,
+  draft: ProjectPublicSummaryDraftRow,
+): Promise<void> {
+  const copied = await db.query(
+    `SELECT ps.id FROM project_public_summaries ps
+      WHERE ps.space_id = $1 AND ps.id = $2 AND ${publicSummaryUsesSourceReviewsSql("ps")}`,
+    [draft.space_id, draft.id],
+  );
+  if (copied.rows.length) {
+    throw new ProjectManagementMutationError(
+      409,
+      "This draft used copied Source review content. Generate a new draft before publishing.",
+      { code: "project_public_summary_source_review_withheld" },
+    );
+  }
+}
+
+/** An older generator may have used a proposal without citing it in the draft. */
+function publicSummaryUsesSourceReviewsSql(draft: string): string {
+  // ECMAScript String.trim characters, matching the citation reader's field fallback.
+  const trimChars = String.raw`U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF'`;
+  const citations = `jsonb_array_elements(
+    CASE WHEN jsonb_typeof(sources.refs) = 'array' THEN sources.refs ELSE '[]'::jsonb END
+  ) AS citation(ref)`;
+  const field = (key: string, legacy: string) => `COALESCE(
+    CASE WHEN jsonb_typeof(citation.ref->'${key}') = 'string' AND btrim(citation.ref->>'${key}', ${trimChars}) <> ''
+         THEN citation.ref->>'${key}' END,
+    CASE WHEN jsonb_typeof(citation.ref->'${legacy}') = 'string' AND btrim(citation.ref->>'${legacy}', ${trimChars}) <> ''
+         THEN citation.ref->>'${legacy}' END
+  )`;
+  const type = field("source_type", "type");
+  const id = field("source_id", "id");
+  return `EXISTS (
+    WITH RECURSIVE sources(refs) AS (
+      (SELECT ${draft}.source_refs_json
+       UNION ALL
+       SELECT r.contract_snapshot_json #> '{workflow_input_json,public_summary_draft,allowedSourceRefs}'
+         FROM runs r
+        WHERE r.space_id = ${draft}.space_id AND r.project_id = ${draft}.project_id AND r.id = ${draft}.generated_by_run_id)
+      UNION
+      SELECT brief.source_refs_json FROM sources
+      CROSS JOIN LATERAL ${citations}
+      JOIN project_brief_versions brief ON brief.space_id = ${draft}.space_id AND brief.id = ${id}
+      WHERE ${type} = 'project_brief_version'
+    )
+    SELECT 1 FROM sources
+    CROSS JOIN LATERAL ${citations}
+    JOIN proposals p ON p.space_id = ${draft}.space_id AND p.id = ${id}
+    WHERE ${type} = 'proposal'
+      AND ${isSourceDecisionProposalSql("p")}
+  )`;
 }
 
 function stringArray(value: unknown): string[] {

@@ -1,3 +1,4 @@
+import i18n from '../../../i18n'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
@@ -266,6 +267,26 @@ describe('CLI tools for one Host', () => {
     rerender(<CliToolsPanel key="desk" hostId="builtin" hostKind="server" />)
     expect(signal?.aborted).toBe(true)
     await waitFor(() => expect(screen.queryByRole('link', { name: /official authorization page/ })).not.toBeInTheDocument())
+  })
+
+  it('updates the account expiry time when the interface language changes', async () => {
+    const expiresAt = '2026-12-01T15:05:00Z'
+    api.list.mockResolvedValue(tools('desk', {}, [tool({ host_status: 'available', source: 'managed' })]))
+    api.account.mockResolvedValue(account('desk', { status: {
+      ...SIGNED_IN, account: { ...SIGNED_IN.account, expires_at: expiresAt },
+    } }))
+    const view = render(<CliToolsPanel hostId="desk" hostKind="remote" />)
+    const time = (locale: string) => new Intl.DateTimeFormat(locale, {
+      dateStyle: 'medium', timeStyle: 'short',
+    }).format(new Date(expiresAt))
+    try {
+      expect(await screen.findByText(`Expires ${time('en')}`)).toBeVisible()
+      await act(async () => { await i18n.changeLanguage('zh-CN') })
+      expect(screen.getByText(`到期 ${time('zh-CN')}`)).toBeVisible()
+    } finally {
+      view.unmount()
+      await i18n.changeLanguage('en')
+    }
   })
 
   it('reports the account as the server states it and keeps logout semantics honest', async () => {

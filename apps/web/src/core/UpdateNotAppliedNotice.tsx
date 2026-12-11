@@ -5,8 +5,8 @@ import { useAppTranslation } from '../i18n'
 import { dismissUpdateNotApplied, readUpdateNotApplied, reloadLatestBuild, subscribeUpdateNotApplied } from '../modules/settings/appVersion'
 
 /**
- * The tab reloaded to apply an update past its unsaved-input prompt, but the
- * new worker then timed out or became redundant. Shown on every page, above
+ * The tab reloaded to apply an update, but the new build could not be
+ * activated or confirmed. Shown on every page, above
  * sign-in too; nothing retries by itself, and retrying is the same explicit
  * update action as Settings.
  */

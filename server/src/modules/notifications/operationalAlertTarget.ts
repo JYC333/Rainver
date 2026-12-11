@@ -23,6 +23,13 @@ export function isPhdOperationalAlert(payload: unknown): payload is Record<strin
     && (data.alert_kind === 'phd_opportunity_update' || data.alert_kind === 'phd_application_reminder');
 }
 
+/** SQL predicate for the private informational notices emitted for a saved search batch. */
+export const phdMatchNotificationSql = (alias: string) => `COALESCE((
+  ${alias}.activity_type = 'operational_alert' AND ${alias}.source_trust = 'internal_system'
+  AND ${alias}.payload_json->>'alert_kind' = 'phd_opportunity_update'
+  AND ${alias}.payload_json->>'batch_id' IS NOT NULL
+), false)`;
+
 export interface OperationalAlertTargetRow {
   project_id: string | null;
   owner_user_id: string | null;

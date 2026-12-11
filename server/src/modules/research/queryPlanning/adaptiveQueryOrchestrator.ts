@@ -76,12 +76,8 @@ export interface AdaptiveResearchQueryDependencies {
   ladder?: ResearchQueryLadderBuilder;
 }
 
-/**
- * The page size Sources history import requests (`Math.min(100, remaining)`).
- * Evaluation previews far fewer rows, so this is the shape that has to be
- * proven before a plan is called validated.
- */
-const IMPORT_PAGE_SIZE = 100;
+// Target for the additional preview; the provider compiler can cap the request.
+const VERIFICATION_PAGE_SIZE = 100;
 
 export class AdaptiveQueryOrchestrator {
   private readonly repository: ResearchQueryStore;
@@ -293,7 +289,8 @@ export class AdaptiveQueryOrchestrator {
   private async evaluateProviders(work: Promise<void>[]): Promise<void> {
     if (!this.singleAttempt) { await Promise.all(work); return; }
     // A failed provider must not close the Job credential while another
-    // already-sent provider is still producing its bounded response.
+    // provider is still evaluating. The others are not cancelled: they may
+    // still send their remaining previews and additional preview check first.
     const outcomes = await Promise.allSettled(work);
     const failed = outcomes.find((outcome): outcome is PromiseRejectedResult => outcome.status === "rejected");
     if (failed) throw failed.reason;
@@ -405,19 +402,14 @@ export class AdaptiveQueryOrchestrator {
   }
 
   /**
-   * Records the chosen query, having first checked it at the page size history
-   * import will actually request.
+   * Records the chosen query after an extra preview with a target of 100
+   * results. Brave caps that check at 20; backfill uses the selected query's
+   * saved count of 15.
    *
-   * Evaluation previews 15 results; the import asks for 100. Those are
-   * different requests to the provider, and a query can pass the preview
-   * while the import fails. Do not treat a passing preview as a successful
-   * import. The page size the import will request is what has to be checked
-   * before the import runs.
-   *
-   * A failure here is recorded, not fatal: the import narrows its page size on
-   * exactly this failure and may still succeed. The warning exists so the
-   * reader is not told the query was validated when only a smaller form of it
-   * was.
+   * A failed check ends a formal Job. Other callers retain the selection
+   * with a warning. Backfill can try smaller pages only when its connector
+   * supports narrowing and a backfill request times out or receives an
+   * upstream 5xx.
    */
   private async selectVerifiedAttempt(
     identity: SpaceUserIdentity,
@@ -441,18 +433,18 @@ export class AdaptiveQueryOrchestrator {
     plan: StoredResearchQueryProviderPlan,
     semanticQuery: ResearchSemanticQuery,
   ): Promise<string | null> {
-    const compiled = this.compiler.compile(plan.provider_key, semanticQuery, { pageSize: IMPORT_PAGE_SIZE });
+    const compiled = this.compiler.compile(plan.provider_key, semanticQuery, { pageSize: VERIFICATION_PAGE_SIZE });
     try {
       await this.previewGateway.preview(identity, {
         singleAttempt: this.singleAttempt,
         compiledQuery: compiled,
-        accessibleResultCap: IMPORT_PAGE_SIZE,
+        accessibleResultCap: VERIFICATION_PAGE_SIZE,
         credentialId: input.credentials?.[plan.provider_key],
       });
       return null;
     } catch (error) {
       if (this.singleAttempt) throw error;
-      return `The query was validated on a small preview but did not answer at the ${IMPORT_PAGE_SIZE}-result page size history import uses (${errorMessage(error)}). The import will retry at smaller pages; expect it to be slower, or narrow the query.`;
+      return `The initial preview succeeded, but the larger preview check failed (${errorMessage(error)}). History import can try smaller pages if the connector supports it and an import request times out or receives an upstream server error.`;
     }
   }
 }

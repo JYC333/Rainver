@@ -1,3 +1,5 @@
+import { personalRetrievalPolicy, runPersonalLexicalSearch } from "./personalLexicalSearch.js";
+import { isPersonalAssistantWebRun } from "../agents/personalAssistant.js";
 import { usesIsolatedAgentContext } from "../agents/projectContextIsolation.js";
 import { KNOWLEDGE_RETRIEVAL_OBJECT_TYPES } from "../knowledge/retrievalObjectTypes.js";
 import type {
@@ -26,6 +28,7 @@ import { ProviderSynthesizer } from "../retrieval/synthesisProvider/providerSynt
 import { RetrievalToolService } from "../retrieval/tool/service.js";
 import type { RetrievalToolPolicyAction } from "../retrieval/tool/policy.js";
 import type { RunRecord } from "./repository.js";
+import { createManagedRetrievalReplyGuard, createManagedRetrievalSendGuard } from "./managedRetrievalSendGuard.js";
 import { runRetrievalChoice } from "../runtimeContext/workContextService.js";
 import type { WorkRetrievalDomain } from "@rainver/protocol";
 
@@ -41,6 +44,7 @@ export interface ResolvedRetrievalToolBinding {
   policyDatabaseUrl: string | null;
   egressPolicySnapshot: { external_egress_enabled: boolean };
   settingsSnapshot: Record<string, unknown>;
+  personalAssistant?: true;
 }
 
 // The Knowledge domain's own retrieval types, not a second copy. Do not
@@ -50,6 +54,22 @@ const MEMORY_RETRIEVAL_TOOL_OBJECT_TYPES = ["memory_entry"] as const;
 const PROJECT_RETRIEVAL_TOOL_OBJECT_TYPES = ["project_public_summary"] as const;
 const SOURCE_RETRIEVAL_TOOL_OBJECT_TYPES = ["source_item", "extracted_evidence"] as const;
 const RETRIEVAL_TOOL_MODES = ["exact", "lexical", "hybrid", "hybrid_rerank"] as const;
+/**
+ * The modes the personal Assistant's search runs: locally, under its launch, with no embedding or rerank call
+ * (`runPersonalLexicalSearch`). Its tools offer only these, and another is refused rather than run as one of them.
+ */
+const PERSONAL_SEARCH_MODES = ["exact", "lexical"] as const;
+
+/**
+ * A personal Assistant search call's input refused by field, before any policy is decided: its `mode` absent or one of
+ * `PERSONAL_SEARCH_MODES`, never another value or another type (never run as the default instead). Carries the schema's
+ * field name and a Zod-style code, never the received value (`safeInputErrors`).
+ */
+export class RetrievalToolInputError extends Error {
+  constructor(readonly field: "mode", readonly code: "invalid_type" | "invalid_enum_value", readonly modes: readonly string[]) {
+    super(code === "invalid_type" ? `mode must be a string: one of ${modes.join(", ")}.` : `mode is not supported; use one of ${modes.join(", ")}.`);
+  }
+}
 const MAX_MODEL_RESULT_ITEMS = 8;
 const MAX_MODEL_SNIPPET_CHARS = 500;
 
@@ -137,7 +157,8 @@ export async function resolveRetrievalToolBinding(
   // managed-run retrieval_tool_mode other than `off`. Default stays no-tool.
   const runMode = retrievalToolModeFromRun(run);
   if (runMode === "off") return null;
-  if (deps.retrievalToolService) {
+  const personalTurn = recordOrEmpty(run.model_override_json).wechat_personal_reply === true;
+  if (deps.retrievalToolService && !personalTurn) {
     // The test-injected path has no DB to read the space setting from, so it
     // requires explicit run-level opt-in. It models only
     // the Knowledge surface; Memory/Project domain tests use the DB-backed path
@@ -160,22 +181,36 @@ export async function resolveRetrievalToolBinding(
   // stages. Automatic Runtime Context retrieval is separately scoped to B.
   if (await usesIsolatedAgentContext(pool, run.space_id, run.agent_id, run.project_id)) return null;
   const settings = await readSpaceRetrievalSettings(pool, run.space_id);
-  const effectiveMode = runMode ?? (settings.retrievalToolMode === "off" ? null : settings.retrievalToolMode);
+  const personalAssistant = await isPersonalAssistantWebRun(pool, run);
+  // The personal Assistant's search is gated by the Personal Space's model egress setting alone (ADR 0013,
+  // 2026-12-06): the Space's managed-run `retrieval_tool_mode`, a switch for other Agents' Runs, does not withhold it.
+  const effectiveMode = runMode ?? (personalTurn ? "manual_tool_only" : settings.retrievalToolMode === "off" ? null : settings.retrievalToolMode);
+  if (personalTurn && (!personalAssistant || !settings.externalEgressEnabled)) return null;
   if (!effectiveMode) return null;
   // A conversation whose person left knowledge retrieval off gets no search
   // tools either, and one narrowed to some domains gets only those domains'
   // tools: the switch governs real retrieval, not only the planner's.
-  const choice = await runRetrievalChoice(pool, run);
+  const choice = await runRetrievalChoice(pool, run, { defaultEnabled: personalAssistant });
   if (!choice.switchedOn) return null;
-  const allowedDomains = new Set(retrievalToolDomainsForChoice(enabledToolSpecs(run).map((spec) => spec.domain), choice.domains));
-  const enabledSpecs = enabledToolSpecs(run).filter((spec) => allowedDomains.has(spec.domain));
+  const specs = enabledToolSpecs(run);
+  const allowedDomains = new Set(retrievalToolDomainsForChoice(specs.map(spec => spec.domain), choice.domains));
+  const personalPolicy = personalAssistant ? await personalRetrievalPolicy(pool, run) : null;
+  const enabledSpecs = specs.filter(spec => allowedDomains.has(spec.domain)
+    && (!personalPolicy || (personalPolicy.maxResults > 0 && personalPolicy.allows(TOOL_WORK_DOMAIN[spec.domain]))));
   if (enabledSpecs.length === 0) return null;
   const store = resolveProviderCommandStore(config);
-  const egressPolicy = { externalEgressEnabled: settings.externalEgressEnabled };
   const services = Object.fromEntries(
     enabledSpecs.map((spec) => {
-      const search = new RetrievalSearchService(pool, spec.registry, {
+      const launchBound = !personalAssistant && spec.domain === "project_public_summary";
+      const sendAuthority = launchBound ? createManagedRetrievalSendGuard(pool, run, spec.registry) : undefined;
+      // Query embedding sends only the query. The search service supplies a
+      // payload-specific hook for rerank and synthesis that includes this same Run gate.
+      const egressPolicy = { externalEgressEnabled: settings.externalEgressEnabled, authorizeSend: sendAuthority?.([]) };
+      const search = new RetrievalSearchService(pool, spec.registry, personalAssistant ? {} : {
         egressPolicy,
+        sendAuthority,
+        // The reply returns to the verified launch's Agent and Host, judged apart from Provider sends.
+        ...(launchBound && { replyAuthority: createManagedRetrievalReplyGuard(pool, run) }),
         queryEmbedder: new ProviderQueryEmbedder(
           store,
           { kind: "run", run },
@@ -202,13 +237,14 @@ export async function resolveRetrievalToolBinding(
       return [spec.domain, new RetrievalToolService(search)];
     }),
   ) as Partial<Record<RetrievalToolDomain, RetrievalToolService>>;
-  const knowledgeService = services.knowledge;
+  const knowledgeService = services.knowledge ?? (personalAssistant ? Object.values(services)[0] : undefined);
   if (!knowledgeService) return null;
   return {
     service: knowledgeService,
+    ...(personalAssistant && { personalAssistant: true as const }),
     services,
     toolMode: effectiveMode,
-    toolDefinitions: toolDefinitionsForSpecs(enabledSpecs),
+    toolDefinitions: toolDefinitionsForSpecs(enabledSpecs, personalAssistant),
     policyDatabaseUrl: config.databaseUrl,
     egressPolicySnapshot: {
       external_egress_enabled: settings.externalEgressEnabled,
@@ -229,6 +265,9 @@ export async function resolveRetrievalToolBinding(
 function retrievalToolInputSchema(
   includeTraceDefault: boolean,
   objectTypes: readonly RetrievalObjectType[],
+  modes: readonly RetrievalSearchMode[] = RETRIEVAL_TOOL_MODES,
+  /** The personal Assistant's search never returns a trace (`runPersonalLexicalSearch`), so it offers no such option. */
+  traceable = true,
 ): Record<string, unknown> {
   return {
     type: "object",
@@ -246,24 +285,26 @@ function retrievalToolInputSchema(
         maxItems: 20,
       },
       max_results: { type: "integer", minimum: 1, maximum: 50 },
-      mode: { type: "string", enum: RETRIEVAL_TOOL_MODES },
-      include_trace: { type: "boolean", default: includeTraceDefault },
+      mode: { type: "string", enum: modes },
+      ...(traceable && { include_trace: { type: "boolean", default: includeTraceDefault } }),
     },
   };
 }
 
-function toolDefinitionsForSpecs(specs: readonly RetrievalToolDomainSpec[]): CanonicalToolDefinition[] {
+function toolDefinitionsForSpecs(specs: readonly RetrievalToolDomainSpec[], searchOnly = false): CanonicalToolDefinition[] {
   return specs.flatMap((spec) => [
     {
       name: spec.searchTool,
       description: spec.searchDescription,
-      input_schema: retrievalToolInputSchema(false, spec.objectTypes),
+      input_schema: searchOnly
+        ? retrievalToolInputSchema(false, spec.objectTypes, PERSONAL_SEARCH_MODES, false)
+        : retrievalToolInputSchema(false, spec.objectTypes),
     },
-    {
+    ...(!searchOnly ? [{
       name: spec.briefTool,
       description: spec.briefDescription,
       input_schema: retrievalToolInputSchema(true, spec.objectTypes),
-    },
+    }] : []),
   ]);
 }
 
@@ -312,13 +353,16 @@ export async function runRetrievalToolCall(
         artifact: null,
       };
     }
-    const params = parseRetrievalToolArguments(call.arguments_json, spec);
+    const params = parseRetrievalToolArguments(call.arguments_json, spec, binding.personalAssistant === true);
     const searchParams = {
       ...params,
       objectTypes: params.objectTypes ?? (spec.domain === "knowledge" ? undefined : [...spec.objectTypes]),
     };
     if (call.name === spec.searchTool) {
-      const response = await service.toolSearch(actor, searchParams, spec.searchTool);
+      const response = binding.personalAssistant
+        ? await runPersonalLexicalSearch(getDbPool(binding.policyDatabaseUrl!), run, spec.registry, TOOL_WORK_DOMAIN[spec.domain],
+          spec.searchTool, searchParams, MAX_MODEL_RESULT_ITEMS)
+        : await service.toolSearch(actor, searchParams, spec.searchTool);
       return {
         modelResult: modelResultForSearch(call.name, response),
         summary: {
@@ -326,12 +370,13 @@ export async function runRetrievalToolCall(
           domain: spec.domain,
           ok: true,
           result_count: response.items.length,
-          mode: params.mode ?? null,
+          // The mode the search ran: the personal Assistant's defaults to lexical (`runPersonalLexicalSearch`).
+          mode: params.mode ?? (binding.personalAssistant ? "lexical" : null),
         },
         artifact: null,
       };
     }
-    if (call.name === spec.briefTool) {
+    if (call.name === spec.briefTool && !binding.personalAssistant) {
       const response = await service.toolBrief(actor, searchParams, spec.briefTool);
       const artifact = buildRetrievalBriefArtifactSpec({
         spaceId: run.space_id,
@@ -390,15 +435,21 @@ function policyDecisionRecordIdFromError(error: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-export function validateRetrievalToolInput(actionId: string, input: unknown): void {
+export function validateRetrievalToolInput(actionId: string, input: unknown, personalAssistant = false): void {
   const spec = toolSpecForName(actionId);
   if (!spec) throw new Error("Unknown retrieval tool.");
-  parseRetrievalToolArguments(JSON.stringify(input), spec);
+  parseRetrievalToolArguments(JSON.stringify(input), spec, personalAssistant);
 }
 
+/**
+ * A retrieval call's arguments. The personal Assistant's (`personalAssistant`) take a `mode` only among
+ * `PERSONAL_SEARCH_MODES`, and one of another type is refused too (`RetrievalToolInputError`); every other Agent's
+ * contract is unchanged: any of `RETRIEVAL_TOOL_MODES`, a non-string `mode` read as none.
+ */
 function parseRetrievalToolArguments(
   argumentsJson: string,
   spec: RetrievalToolDomainSpec,
+  personalAssistant: boolean,
 ): {
   query: string;
   objectTypes?: RetrievalObjectType[];
@@ -448,9 +499,15 @@ function parseRetrievalToolArguments(
     }
     params.maxResults = record.max_results;
   }
-  if (typeof record.mode === "string") {
+  if (personalAssistant && record.mode !== undefined) {
+    if (typeof record.mode !== "string") throw new RetrievalToolInputError("mode", "invalid_type", PERSONAL_SEARCH_MODES);
+    if (!(PERSONAL_SEARCH_MODES as readonly string[]).includes(record.mode)) {
+      throw new RetrievalToolInputError("mode", "invalid_enum_value", PERSONAL_SEARCH_MODES);
+    }
+    params.mode = record.mode as RetrievalSearchMode;
+  } else if (typeof record.mode === "string") {
     if (!(RETRIEVAL_TOOL_MODES as readonly string[]).includes(record.mode)) {
-      throw new Error("mode is not supported.");
+      throw new Error(`mode is not supported; use one of ${RETRIEVAL_TOOL_MODES.join(", ")}.`);
     }
     params.mode = record.mode as RetrievalSearchMode;
   }

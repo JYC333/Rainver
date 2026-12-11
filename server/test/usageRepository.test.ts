@@ -144,42 +144,22 @@ describe("usage repository", () => {
   });
 
   it("aliases lateral dimension keys safely for dimensions read model queries", async () => {
-    const db = new RecordingDb((sql) => {
-      if (sql.includes(" AS id,") && sql.includes(" AS label,")) {
-        return { rows: [{ id: "provider-1", label: "OpenAI", total_tokens: 15 }], rowCount: 1 };
-      }
-      if (sql.includes("COALESCE(model, 'unknown') AS model")) {
-        return { rows: [{ model: "gpt-4o", total_tokens: 15 }], rowCount: 1 };
-      }
-      if (sql.includes("COALESCE(task, 'unknown') AS task")) {
-        return { rows: [{ task: "chat", total_tokens: 15 }], rowCount: 1 };
-      }
-      if (sql.includes("SELECT execution_channel")) {
-        return { rows: [{ execution_channel: "managed_api", total_tokens: 15 }], rowCount: 1 };
-      }
-      if (sql.includes("SELECT usage_accuracy")) {
-        return { rows: [{ usage_accuracy: "provider_reported", event_count: 1 }], rowCount: 1 };
-      }
-      if (sql.includes("jsonb_object_keys")) {
-        return { rows: [{ key: "workflow" }], rowCount: 1 };
-      }
-      throw new Error(`unexpected query: ${sql}`);
-    });
+    const db = new RecordingDb(() => ({
+      rows: [{ providers: [], models: [], tasks: [], execution_channels: [], accuracies: [], custom_dimension_keys: ["workflow"] }],
+      rowCount: 1,
+    }));
 
     const result = await new PgUsageRepository(db).dimensions(baseFilters);
 
     expect(result.custom_dimension_keys).toEqual(["workflow"]);
     const dimensionSql = db.calls.at(-1)?.sql ?? "";
-    expect(dimensionSql).toContain("AS dims(key)");
-    expect(dimensionSql).toContain("ORDER BY dims.key");
+    expect(db.calls).toHaveLength(1);
+    expect(dimensionSql).toContain("jsonb_object_keys(v.dimensions_json) k(key)");
+    expect(dimensionSql).toContain("ORDER BY k.key");
   });
 
   it("filters visible events before aggregation and keeps summary access deidentified", async () => {
-    const db = new RecordingDb((sql) => {
-      if (sql.includes("GROUP BY 1, 2")) return { rows: [], rowCount: 0 };
-      if (sql.includes("'all' AS group_key")) return { rows: [], rowCount: 0 };
-      throw new Error(`unexpected query: ${sql}`);
-    });
+    const db = new RecordingDb(() => ({ rows: [{ page: [], totals: {}, total: 0 }], rowCount: 1 }));
 
     await new PgUsageRepository(db).aggregate({ ...baseFilters, view: "all_visible" });
 
@@ -187,7 +167,7 @@ describe("usage repository", () => {
     expect(sql).toContain("FROM space_memberships content_member");
     expect(sql).toContain("FROM content_access_grants content_grant");
     expect(sql).toContain("ELSE 'summary' END AS group_key");
-    expect(sql.indexOf("FROM space_memberships content_member")).toBeLessThan(sql.indexOf("GROUP BY 1, 2"));
+    expect(sql.indexOf("FROM space_memberships content_member")).toBeLessThan(sql.indexOf("GROUP BY GROUPING SETS"));
     expect(db.calls[0]!.params?.slice(0, 4)).toEqual([
       baseFilters.from,
       baseFilters.to,
@@ -202,11 +182,7 @@ describe("usage repository", () => {
     // Postgres in contentAccessEquivalence.test.ts). This only guards against
     // usageRepository swapping in a second predicate that drops the oversight
     // branch.
-    const db = new RecordingDb((sql) => {
-      if (sql.includes("GROUP BY 1, 2")) return { rows: [], rowCount: 0 };
-      if (sql.includes("'all' AS group_key")) return { rows: [], rowCount: 0 };
-      throw new Error(`unexpected query: ${sql}`);
-    });
+    const db = new RecordingDb(() => ({ rows: [{ page: [], totals: {}, total: 0 }], rowCount: 1 }));
 
     await new PgUsageRepository(db).aggregate({ ...baseFilters, view: "all_visible" });
 
@@ -217,36 +193,7 @@ describe("usage repository", () => {
   });
 
   it("parameterizes subject, session, and custom dimension filters", async () => {
-    const db = new RecordingDb((sql) => {
-      if (sql.includes("GROUP BY 1, 2")) return { rows: [], rowCount: 0 };
-      if (sql.includes("'all' AS group_key")) {
-        return {
-          rows: [{
-            group_key: "all",
-            group_label: "All usage",
-            event_count: 0,
-            request_count: 0,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: 0,
-            estimated_cost_usd: null,
-            observed_events: 0,
-            provider_reported: 0,
-            proxy_observed: 0,
-            transcript_lower_bound: 0,
-            estimated: 0,
-            quota_snapshot: 0,
-            unknown: 0,
-            last_seen_at: null,
-          }],
-          rowCount: 1,
-        };
-      }
-      throw new Error(`unexpected query: ${sql}`);
-    });
+    const db = new RecordingDb(() => ({ rows: [{ page: [], totals: {}, total: 0 }], rowCount: 1 }));
 
     await new PgUsageRepository(db).aggregate({
       ...baseFilters,
@@ -338,7 +285,7 @@ describe("usage repository", () => {
     const db = new RecordingDb((sql) => {
       if (sql.includes("e.meter_subject_type") && sql.includes("costed_events")) {
         return {
-          rows: [{
+          rows: [{ total_cost: "20", page: [{
             meter_subject_type: "agent",
             meter_subject_id: "agent-1",
             group_key: "agent:agent-1",
@@ -361,13 +308,9 @@ describe("usage repository", () => {
             quota_snapshot: 0,
             unknown: 0,
             last_seen_at: "2026-07-08T00:00:00.000Z",
-          }],
+          }] }],
           rowCount: 1,
         };
-      }
-      if (sql.includes("sum(e.estimated_cost_usd) AS estimated_cost_usd")) {
-        // Two costed subjects in the window; the page above holds only one.
-        return { rows: [{ estimated_cost_usd: "20" }], rowCount: 1 };
       }
       throw new Error(`unexpected query: ${sql}`);
     });
@@ -392,24 +335,7 @@ describe("usage repository", () => {
 
   it("reports the number of matched subjects and sessions, not the page size, even past the last page", async () => {
     const db = new RecordingDb((sql) => {
-      if (sql.includes("'all' AS group_key")) return { rows: [], rowCount: 0 };
-      // The count is its own query, so a page past the end still knows it.
-      if (sql.includes(") matched")) return { rows: [{ total: "250" }], rowCount: 1 };
-      if (sql.includes("OFFSET 1000")) return { rows: [], rowCount: 0 };
-      if (sql.includes("GROUP BY")) {
-        return {
-          rows: [{
-            group_key: "run:run-1", group_label: "run run-1",
-            session_id: "s-1", external_session_id: null, session_path: null, session_name: null, run_ids: ["run-1"],
-            event_count: 1, request_count: 1, input_tokens: 10, output_tokens: 5,
-            cache_creation_input_tokens: 0, cache_creation_1h_input_tokens: 0, cache_read_input_tokens: 0,
-            reasoning_tokens: 0, total_tokens: 15, estimated_cost_usd: null, observed_events: 1,
-            provider_reported: 1, proxy_observed: 0, transcript_lower_bound: 0, estimated: 0, quota_snapshot: 0, unknown: 0,
-            last_seen_at: "2026-07-08T00:00:00.000Z",
-          }],
-          rowCount: 1,
-        };
-      }
+      if (sql.includes("GROUPING SETS") || sql.includes("FROM grouped")) return { rows: [{ page: [], totals: {}, total: 250 }], rowCount: 1 };
       throw new Error(`unexpected query: ${sql}`);
     });
     const repository = new PgUsageRepository(db);

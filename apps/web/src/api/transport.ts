@@ -118,6 +118,10 @@ export class ApiRequestError extends Error {
   }
 }
 
+export function isAccountSwitch(error: unknown): boolean {
+  return error instanceof ApiRequestError && error.code === 'account_switched'
+}
+
 /**
  * A refused operation's structured details (`error.metadata`), if it sent
  * any. Structural rather than `instanceof`, so a test double of the error

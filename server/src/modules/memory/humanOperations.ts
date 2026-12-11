@@ -6,7 +6,7 @@ import {lockActivePerson} from '../access/activePerson.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import {contentDecisionFromDb} from '../access/contentAccessQuery.js';
 import type {Queryable} from '../routeUtils/common.js';
-import {MemoryProposalValidationError,PgMemoryProposalRepository} from './proposalRepository.js';
+import {MemoryArchiveConflictError,MemoryProposalValidationError,PgMemoryProposalRepository} from './proposalRepository.js';
 import {MemoryApplyError,MemoryAudienceError,MemoryOperatorEditRequiredError,PgMemoryApplyRepository} from './memoryApplyRepository.js';
 type Input=Record<string,any>;
 type Id=keyof typeof MEMORY_OPERATION_SCHEMAS;
@@ -26,7 +26,7 @@ export function memoryHumanRegistrations(defs:ReadonlyMap<string,RegisteredSyste
   async resolve(_db,raw,a){const t=parts.target(raw as Input);return {authority:t?`memory:${t}`:`memory_space:${a.space_id}`,targets:t?{target:t}:{},resourceType:id==='memory.proposal.revise'?'proposal':'memory_entry',resourceId:t};},
   classifyError(error){
    if(error instanceof MemoryProposalValidationError)return new OperationRefusal(422,'memory',error.message);
-   if(error instanceof MemoryApplyError||error instanceof MemoryOperatorEditRequiredError||error instanceof MemoryAudienceError)return new OperationRefusal(409,'memory',error.message);
+   if(error instanceof MemoryArchiveConflictError||error instanceof MemoryApplyError||error instanceof MemoryOperatorEditRequiredError||error instanceof MemoryAudienceError)return new OperationRefusal(409,'memory',error.message);
    return undefined;
   },
   ...parts,

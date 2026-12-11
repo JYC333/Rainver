@@ -11,6 +11,10 @@ import {useAppTranslation} from '../../i18n'
 import {formatCalendarDay,formatDateTime} from '../../i18n/format'
 
 /** One Source material presentation for Reading and Following. Lists own state and navigation. */
+export function nextReadingStatus(status: ReadingItem['read_status']) {
+  return status === 'read' || status === 'discussed' ? 'unread' : 'read'
+}
+
 export function ReadingItemCard({item,href,compact=false,topicId,busy,onOpen,onPreview,onStateChange,extraDetails,extraActions}:{item:ReadingItem;href:string;compact?:boolean;topicId?:string;busy:boolean;onOpen?:()=>void;onPreview?:()=>void;onStateChange:(field:'read_status'|'dismissed')=>void;extraDetails?:ReactNode;extraActions?:ReactNode}){
  const {t}=useAppTranslation()
  return <ReadingCard compact={compact} progress={item.reading_progress}
@@ -30,7 +34,7 @@ export function ReadingItemCard({item,href,compact=false,topicId,busy,onOpen,onP
   {item.access_level!=='full'&&<span className="text-xs text-muted-foreground">{t('reading.summaryOnly')}</span>}
   {onPreview&&<Button size="sm" variant="ghost" className="reading-preview-trigger" onClick={onPreview} aria-label={t('reading.previewItem',{title:item.title})}>{t('reading.itemPreview')}</Button>}
   {extraActions}
-  <Button size="sm" variant="ghost" disabled={busy} onClick={()=>onStateChange('read_status')}>{t(item.read_status==='read'||item.read_status==='discussed'?'reading.restore':'reading.markRead')}</Button>
+  <Button size="sm" variant="ghost" disabled={busy} onClick={()=>onStateChange('read_status')}>{t(nextReadingStatus(item.read_status)==='unread'?'reading.restore':'reading.markRead')}</Button>
   <Button size="sm" variant="ghost" disabled={busy} onClick={()=>onStateChange('dismissed')}>{t(item.dismissed?'reading.restoreQueue':'reading.dismiss')}</Button>
  </>}/>
 }

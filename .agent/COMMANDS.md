@@ -126,9 +126,10 @@ pnpm exec vitest run test/roomsDb -t "dedupe"          # one test by name
 # Run the full suite before committing, or leave it to CI, which runs it on
 # every push. Every run prints the ten slowest files by import and test time.
 
-# The full suite includes four real-Chromium cases. pluginFrontendDb and
-# applicationsMaterialsFrontendDb use Vite dev. applicationsPluginFrontendDb
-# and taskLifecycleOperationsDb's Task Detail case use the built web app.
+# The full suite includes five real-Chromium cases. pluginFrontendDb and
+# applicationsMaterialsFrontendDb use Vite dev. applicationsPluginFrontendDb,
+# applicationsStandaloneEntryDb and taskLifecycleOperationsDb's Task Detail
+# case use the built web app.
 # They refuse up front a missing apps/web/dist, or one
 # whose dist/build-inputs.json (the content hash of every file the build read)
 # no longer matches the checkout. Prepare them as CI does: Chromium once per
@@ -393,6 +394,85 @@ pnpm run test:layout
 
 After building Web and installing Chromium as above, run the needed fixture
 from `apps/web` with `node --test src/__tests__/<name>.browser.mjs`.
+The `browser-tab-extension.browser.mjs` journey installs the extension in a
+temporary Chromium profile and uses loopback fixtures to check continuation,
+document changes, older servers, interaction consent and revocation, control discovery after an inspection, repeated labels bound to the latest list, page default targets, dispatch-time retargeting by early propagation-stopping handlers (including a plain button turned into a cross-site submit button, and a button moved to another same-site form or given one where it had none), page-cancelled link and submit clicks left in place, excluded popover and summary-nested controls, extension-built same-site GET and POST submissions, hidden and field-nested name sources, occurrence numbers limited to those the list returned (none for unique labels), no-match, scan-limit and expired-target feedback, same-site links, search fields and form saves, excluded sensitive and cross-site controls, interaction kept across same-origin SPA route changes and reloads, re-sharing, saved note bodies and link labels after reload, every relay exchange validated against the real protocol schema, focused-field polls declared only to servers that advertise the poll field (an intermediate server advertising only focus marks keeps plain polls and sharing, still receives prepare_focused, and gets no occurrence above 60), and a pointerdown-opened Create menu whose type is chosen on pointerup (the closed option gets no click) and opens a focused title field with no label or placeholder, which is unlisted but bound through focus, filled and saved with one synthetic Enter (legacy key codes, untrusted, no implicit form submission) and read back after reload; a nameless focused field with a sensitive name refused; fields whose `aria-placeholder` or `data-placeholder` is sensitive excluded from the list and focus even when another source names them; a focused field listed first behind more fields than the cut with its document-order occurrence; no further key or pointer event after a handler moves focus or disables the control; and, on the site-independent `fixtures/browser-richtext.html`, a nameless rich text body taller than the viewport, with nested headings, marks, a list, a link and protected non-editable widgets, listed as `(unnamed editor)` beside a still-usable plain title field (editors holding a field, in a guarded form or rendered read-only excluded, a caption nested in a widget not listed), carets inside a widget or that caption, inside inline parts marked sensitive, read-only or masked, or just after the sensitive or read-only part (where Chromium would write into it, at the start of the next text or between the nodes, including when a page focus handler moves the caret there), and a selection ending in one, refused with the body untouched while text typed just before the sensitive part lands beside it, a selection across text and a widget collapsed so nothing is replaced, the focused body listed first, and the written body saved and read back after reload with its widgets intact. `browser-tab-capture.browser.mjs` (headless; Chromium's
+`--allowlisted-extension-id` switch stands in for the tab-capture grant of the
+toolbar gesture) checks that a capture
+returns a readable image of the shared tab with an open menu, a focused editor
+and an ordinary field visible while password, sensitive-name, closed-shadow,
+payment, guarded-form and iframe regions are black (including ordinary fields
+of a form whose password field is associated from outside it by `form`, and of
+a form whose payment autofill value has section and billing tokens), with an
+SVG drawing (and a plain shape beside a sensitive group in another one)
+visible, an SVG root, an SVG group and a MathML `math` element that are
+themselves sensitive textboxes black, and HTML fields inside an SVG
+`foreignObject` and a MathML `mtext` black; that a scan made to throw (in the
+extension's isolated world) before the masks are painted and while they are
+shown (the hook waits two painted frames) refuses with
+`cannot_mask` rather than a page change, logs only the stage and error name in
+the panel console and leaves no overlay; that with
+another tab (the Rainver tab, which the test copy could also capture) in front
+it returns the shared tab, not the front one, which stays active; that it is
+refused while the page scrolls, and when a sensitive field moves while the
+frame is taken and is back before the rescan (test hooks in the copied panel
+run around the frame grab), leaving no overlay on the page; that a frame
+without the capture's marker or black regions is not released, while a stable
+full-viewport iframe whose mask lies under the marker (and a synthetic frame
+with a white marker block over a black mask) is released black; that polls
+declare only `masked_capture`; that stopping sharing during sizing, while the
+stream opens, while waiting for the first frame, while the masks are being
+painted and while they are shown ends the capture at once (no stream requested
+before it opens, tracks ended by the click, a late stream stopped, no frame
+afterwards, no injection except a `release` that removes started masks,
+including masks painted after the share ended, without rescanning the page, no
+overlay left), that a synthetic `release` with another token or document
+removes nothing, that of two `begin`s overlapping in one document the older
+neither scans nor paints and its exit leaves the newer capture's masks and
+listeners in place, and that an uninterrupted capture after re-sharing still
+rescans the page before releasing its image and closes its stream; that stopping sharing ends delivery; and that a
+server advertising only the unverified `supports_capture` keeps plain polls. Set `BROWSER_CAPTURE_SHOT` to a file path to keep the
+synthetic image. `browser-tab-background.browser.mjs` needs an X server
+(`xvfb-run -a node --test src/__tests__/browser-tab-background.browser.mjs`,
+with `python3` and `libXtst`); it drives an uninstrumented Chromium over the
+DevTools protocol because Playwright keeps background pages rendering. The
+share starts from the extension's shortcut pressed through XTest (a real
+`activeTab` grant; the test copy adds only that shortcut and the Rainver
+origin, not the target site), and the journey checks that the extension can
+neither read nor capture the target before it, that after the person switches
+to the Rainver tab of the same window a capture returns the hidden shared tab
+(password black) while the tab is rendered only during the capture
+(`visible`, then `hidden`, no frames after), that controls are listed and text
+inserted and saved in the shared tab while the identically named controls of
+the front tab stay untouched, that the front tab, focused window and the
+target's focus never change, and that turning interaction off and stopping
+sharing revoke. Set `BROWSER_BACKGROUND_SHOT` to keep its image. `project-notifications.browser.mjs`
+covers the Connectors controls and same-origin tab replacement. Run
+`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/browserPageDb.test.ts`
+from `server` for the authenticated relay, interaction after the person's own inspections and read-back, audited miss and change outcomes, separately advertised poll-field and wide-occurrence support, a focused entry listed with occurrence 62 and prepared by it (1,001 refused), focused-field preparation and text with Enter (neither delivered to a poll that does not declare focused fields, as from extension 0.6.1, and answered unavailable; a mismatched reply relayed as unavailable), explained refusals for other-source data and for the old Run after re-sharing, continuation by the next message of the same conversation, and captures refused for Hosts without image files and for extensions that do not declare capture, released and audited as page reads only when an image returns.
+Run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/noteBlockReferencesDb.test.ts`
+from `server` for live and pinned block resolution, pointer-only saves,
+current access checks and conditional-read audit counts. The
+`notes-drafts.browser.mjs` fixture exercises both reference modes, source
+navigation, clipboard round-trips and cross-Space paste, invalid versions,
+and preview stability and clearing on revalidation at 1440 px and 390 px. Set `NOTES_REFERENCE_SHOTS` to an
+existing directory to capture the embeds and pinned source views.
+
+The Notes journey uses mocked APIs to check body `@` search, persistence of
+the inserted link, and return to the highlighted source paragraph at 1280 px and
+390 px. To exercise the backlink API and its read permissions with the shared
+PostgreSQL fixture, run `REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/noteBlockBacklinksDb.test.ts`
+from `server`. Run `src/__tests__/notes-drafts.browser.mjs` for desktop and
+narrow-screen Global and Project Notes search, draft recovery, conflict
+resolution, and history restore racing with autosave. The fixture also covers
+lost save receipts, failed read-back, a pending draft across a Space switch
+and the contents and authorization of single and compiled HTML manuscripts.
+The same fixture exercises `[[` note links and two-stage `((` paragraph selection with keyboard and touch, and checks insertion triggers, composition key handling, Chromium's
+clipboard paste shortcuts, synthetic HTML source metadata, and outline caret
+placement and scroll restoration in a long note. Native IME candidate windows
+and platform-specific webpage clipboard payloads require manual checks.
+Set `NOTES_SCREENSHOTS` to an existing directory to capture search, conflict,
+insert and reading views.
 Unset `LAYOUT_BASE_URL` when running `plugin-data-consent.browser.mjs` against
 the local preview. To run the additional journeys together with local previews:
 
@@ -401,6 +481,7 @@ env -u LAYOUT_BASE_URL node --test --test-concurrency=1 \
   src/__tests__/digest-day-switch.browser.mjs \
   src/__tests__/evolution-inbox.browser.mjs \
   src/__tests__/note-objects.browser.mjs \
+  src/__tests__/notes-drafts.browser.mjs \
   src/__tests__/personal-briefing.browser.mjs \
   src/__tests__/plugin-data-consent.browser.mjs \
   src/__tests__/project-briefing.browser.mjs \
@@ -778,8 +859,12 @@ browser, fixture or assertion failure.
 pnpm run test:browser
 ```
 
-It runs the installed-worker clean shell and offline deep-link reconnect cases
-plus the Chromium browser-account switching, sign-out, same-page sign-in and
+It runs the installed-worker clean shell, offline deep-link reconnect and
+live release cases. The live release case closes an idle tab's stream
+at the fixture edge, checks the new offer and per-release deferral, then
+verifies that a compatibility floor survives the next release, a rollback
+clears it, and cancelling a required update keeps guarded input. The suite also
+runs the Chromium browser-account switching, sign-out, same-page sign-in and
 late password rotation cases. It also covers recovery after an ambiguous
 WeChat preference save on desktop and mobile without sending a duplicate save.
 Run sign-out on its own with
@@ -798,17 +883,30 @@ build of a different checkout into another directory:
 PWA_PREVIOUS_BUILD_DIR=/tmp/<previous-build> node --test src/__tests__/pwa-lifecycle.browser.mjs
 ```
 
-Without `PWA_PREVIOUS_BUILD_DIR` the clean-install and reconnect cases run. The two
-builds must differ in their `ProjectFilesPage` and `CodeMirrorEditor` chunks.
+Without `PWA_PREVIOUS_BUILD_DIR` the clean-install, reconnect and live release
+cases run. Use builds with different `ProjectFilesPage` chunks for the
+missing-route cases.
 `PWA_ENGINES` (default `chromium,webkit`) selects the engines for the cases
 where the person stays at, then leaves, the unsaved-input prompt from Settings
 and from the failed-feature panel. The update
-cases cover waiting activation, Settings reload and a tab left on the previous
-build lazy-loading its editor through the retained assets
+cases cover waiting activation after a worker-script error and recovery through a
+versioned worker URL. The versioned URL case starts on the current build and
+serves the alternate build as a rollback so the current build runs the recovery.
+The cases also cover detection and explicit retry of a stale reload, Settings
+reload and a tab left on the previous build lazy-loading its editor through the
+retained assets
 (`docker/retain-previous-assets.sh`, run against a temporary store; the nginx
 fallback order is mirrored by the fixture, not run through nginx). The script's
 locking, rollback, pruning and failure handling are covered by
 `cd server && pnpm exec vitest run test/frontendAssetRetention.test.ts`.
+
+The web version check and server proxy/stream regressions can run without
+PostgreSQL:
+
+```bash
+(cd apps/web && pnpm exec vitest run src/modules/settings/__tests__/watchAppBuild.test.ts)
+(cd server && pnpm exec vitest run test/frontendProxy.test.ts test/webReleaseStream.test.ts)
+```
 
 Mobile PWA measurements and release-switch cases across three builds use
 `tools/perf-baselines/pwa-mobile.mjs`. Run them as bounded per-engine,
@@ -1001,56 +1099,51 @@ library builds and these hooks share TypeScript incremental metadata in each
 library's `dist`; no environment variable bypasses preparation.
 
 
-### Bounded workspace reclamation regressions
+### Workspace retention, slot admission and publication recovery
 
-Preflight Node 24, offline dependencies, Docker availability and loopback access.
-From `packages/host-daemon`, run `pnpm exec vitest run test/workspaceRetention.test.ts
-test/workspaceIgnoredSweep.test.ts test/daemonLease.test.ts test/taskMerge.test.ts
-test/workspaceRetentionBarriers.test.ts`. From `server`, run
-`REQUIRE_TEST_POSTGRES=true pnpm exec vitest run test/workspaceRetentionDb.test.ts
-test/workspaceSourceFenceDb.test.ts test/agentGuides.test.ts --maxWorkers=1`.
-The million-file/dependency trees are never enumerated by these fixtures; the
-10,050-snapshot test does perform real temporary-directory creation, fsync,
-retirement and child-process restart continuation. It can exceed one minute on
-slow disks; wait for actual convergence, not a fixed one-hour scheduler tick.
-The receipt fixture proves immediate 4,200-reply deletion without aging. Tests
-retain corrupt/unknown content and verify bytes, epoch replay refusal and real
-post-release Git conflict-resolution startup. None audits or cleans live assets.
-For paths containing `:`, invoke package-local `node node_modules/vitest/vitest.mjs`
-and `node node_modules/typescript/bin/tsc` from their owning packages if pnpm
-cannot construct PATH; these execute the same tools in this worktree.
+Use Node 24 and build the same worktree's workspace dependencies. The server
+checks require the shared real PostgreSQL fixture and loopback access. The Host
+checks use temporary Git trees. Package-local runner paths also work in
+worktrees that contain a colon.
 
+From `server`, run the affected files from this group:
 
-The retention fixtures also cover 600 legacy retired manifests plus a saturated
-128-slot active inventory (including corruption), exact retired restore/expiry,
-same-epoch candidate journal replay, ignored-refusal convergence and a slow
-Git-stage scheduling fault. The PG file proves source E release to E+1 followed
-by renewed candidate cleanup and actual branch/worktree absence, and reaches all
-250 waiting proof owners across 63 rounds that each exceed the five-minute floor.
-For a narrow repair iteration use `-t 'renews candidate|250 waiting|frozen attempt'`
-in the server file and `-t 'over 512|same-epoch candidate|ignored refusals|rotates maintenance|conflict-resolution candidate'`
-in the Host file. A name-filtered run's unselected tests are not environment skips.
+```bash
+REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run \
+  test/workspaceRetentionDb.test.ts test/workspaceSourceFenceDb.test.ts \
+  test/workspaceActiveManagementDb.test.ts test/workspaceFrozenRetryDb.test.ts \
+  test/delegatedWorkspacePlacementDb.test.ts test/hostThreadsDb.test.ts \
+  test/runOrchestrationService.test.ts test/jobsSchedulers.test.ts \
+  test/agentGuides.test.ts --maxWorkers=1
+```
 
-Candidate disposal/legacy upgrade focused checks (Node 24, same worktree, real PG
-and temporary Host Git; Docker and loopback preflight required): from
-`packages/host-daemon`, `node node_modules/vitest/vitest.mjs run test/workspaceRetention.test.ts -t 'tombstones a cleaned candidate|conflict-resolution candidate'`;
-from `server`, `REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/workspaceRetentionDb.test.ts -t 'frozen attempt epoch|renews candidate cleanup' --maxWorkers=1`.
-These prove candidate-only E+1 fencing and journal expiry, safe missing-epoch
-resolution, multi-attempt owner backfill/real deletion, and unknown/live retention.
+From `packages/host-daemon`:
 
-### Workspace landing lifecycle verification
+```bash
+node node_modules/vitest/vitest.mjs run \
+  test/workspaceRetention.test.ts test/workspaceIgnoredSweep.test.ts \
+  test/workspaceRetentionBarriers.test.ts test/workspaceNativeIntegration.test.ts \
+  test/taskWorktree.test.ts test/taskMerge.test.ts test/daemonLease.test.ts \
+  test/workspaceReview.test.ts test/capabilities.test.ts
+```
 
-Use Node 24 and the same checkout's workspace dependencies. From `server`, run
-`REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/workspaceRetentionDb.test.ts --maxWorkers=1`.
-For native response and reader admission regressions run
-`test/hostThreadsDb.test.ts test/delegatedWorkspacePlacementDb.test.ts` with
-`-t 'finishes native integration|pending publication'`. These tests use the
-shared real PostgreSQL template and isolated Host Git fixtures, not product data.
+For protocol contract changes, build and run the affected tests from
+`packages/protocol`. The Host snapshot and real-Git convergence fixtures can
+take more than a minute. Report missing container runtime or denied child
+process Git as blocked verification. Tests excluded by a name filter were
+unselected. These checks use isolated files and test databases, with no access
+to live workspace assets, provider login or deployed Host upgrades. See the
+[Hosts guide](modules/hosts.md#isolated-execution-workspaces-adr-0029) for
+workspace retention and admission behavior.
+
+### Workspace and My Agents browser verification
+
 From `apps/web`, run the owning workspace card/summary tests, build, then
 `node --test --test-name-pattern='one collapsed|Files & Code entry' src/__tests__/agent-workspaces.browser.mjs`.
 The browser fixture uses real Chromium with synthetic API data in both themes,
 English/Chinese and 390/1280 widths. `AGENT_WORKSPACE_SHOTS` selects an external
-screenshot directory. It does not establish live multi-Agent resource convergence.
+screenshot directory. Screenshots verify presentation. The Host and server
+fixtures verify physical resource convergence.
 
 My Agents (cross-Space list, Agent stop/restore, Project-only plugin assistants):
 from `server`, `REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/myAgentsDb.test.ts test/pluginAgentRolesDb.test.ts`;
@@ -1058,103 +1151,6 @@ from `apps/web`, `src/modules/agents src/__tests__/agent-disable.test.tsx src/__
 then build and `node --test src/__tests__/my-agents.browser.mjs` (real Chromium, synthetic APIs, both
 themes, English/Chinese, 390/1280; `MY_AGENTS_SHOTS` selects the screenshot directory, default
 `/tmp/rainver-my-agents-shots`).
-
-
-Focused bounded-slot lifecycle verification (Node 24, owning package cwd):
-from `server`, use `REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run
-test/delegatedWorkspacePlacementDb.test.ts test/workspaceRetentionDb.test.ts
--t 'converges real parallel|confirmed released slot|backfills only a trustworthy|keeps one integration'
---maxWorkers=1` (one command). This uses real PG and temporary Host Git; three
-parallel merge/cancel/failure rounds keep two reusable temporary slots, return
-to one main tree/branch and zero temporary trees/branches, and retain readable
-unmerged recovery refs. From `packages/host-daemon`, run
-`node node_modules/vitest/vitest.mjs run test/workspaceRetention.test.ts
--t 'preserves an unmerged cancelled|durably links'`: separate built Host processes
-exercise lost-reply/restart and stale cleanup after rematerialization.
-Browser fixture screenshots remain presentation evidence only, not proof of
-physical convergence or a deployed Host upgrade.
-
-
-Reused-slot lifecycle regression (Node 24, offline lockfile dependencies, Docker
-and loopback permission preflight; package-local commands also work in paths
-containing `:`): from `server`, run `REQUIRE_TEST_POSTGRES=true node
-node_modules/vitest/vitest.mjs run test/delegatedWorkspacePlacementDb.test.ts
-test/hostThreadsDb.test.ts test/workspaceRetentionDb.test.ts
-test/workspaceSourceFenceDb.test.ts test/workspaceFrozenRetryDb.test.ts
---maxWorkers=1` (one command). Host native and preservation guards: from
-`packages/host-daemon`, run `node node_modules/vitest/vitest.mjs run
-test/workspaceNativeIntegration.test.ts test/workspaceRetention.test.ts
-test/workspaceRetentionBarriers.test.ts`. Name-filtered unselected cases are
-not environment skips. Local fixture transports do not prove live vendor login.
-
-
-### Slot release admission regressions
-
-Use Node 24 and offline installed dependencies in this same isolated worktree.
-A colon in the worktree path requires direct package-local compiler/runner paths.
-Prepare protocol, outbound-guard, folder-read, reader-document and agent-cli with
-their existing incremental prebuild helper and `node node_modules/typescript/bin/tsc
--p tsconfig.build.json` before checking server/Host consumers. From `server`:
-
-```bash
-node node_modules/typescript/bin/tsc -p tsconfig.typecheck.json
-REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/delegatedWorkspacePlacementDb.test.ts test/workspaceRetentionDb.test.ts test/hostThreadsDb.test.ts test/workspaceSourceFenceDb.test.ts test/agentGuides.test.ts test/jobsSchedulers.test.ts --maxWorkers=1
-```
-
-From `packages/host-daemon`, run `node node_modules/vitest/vitest.mjs run
- test/workspaceRetention.test.ts test/workspaceNativeIntegration.test.ts
- test/taskWorktree.test.ts test/workspaceReview.test.ts test/capabilities.test.ts`.
-The placement fixture proves a two-hour capacity queue starts a fresh release
-clock, persisted retries time out without renewal, hold deadline/release wakeup,
-claimed-Job hold-release wakeup without stale-deadline overwrite,
-old awaiting/blocked use settlement before reuse, checkpoint attention that survives
-cleanup summary/retry until saved evidence, and stale scan fencing. Fixed coordinator plus two participants permits total three trees,
-including in a larger Room; five Host-Git rounds measure that actual peak with
-process leases and final primary-one/temporary-zero convergence. These are
-isolated fixture resources, not an audit or cleanup of live unknown assets.
-
-### Real agent_run slot admission verification
-
-Use Node 24 and offline lockfile dependencies in this same worktree, with
-Docker/shared PostgreSQL and loopback permission. In colon-containing paths use
-the direct package-local tools. From `server`:
-
-```bash
-node node_modules/typescript/bin/tsc -p tsconfig.typecheck.json
-REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/delegatedWorkspacePlacementDb.test.ts test/runOrchestrationService.test.ts test/jobsSchedulers.test.ts test/workspaceRetentionDb.test.ts test/workspaceActiveManagementDb.test.ts test/hostThreadsDb.test.ts test/workspaceSourceFenceDb.test.ts test/agentGuides.test.ts --maxWorkers=1
-```
-
-The placement file includes JobWorker → agent_run handler → executeRun, using
-real PostgreSQL and a deterministic ACP Host (no supplier inference). Capacity,
-release-pending and multi-day hold each defer twice, retain queued Run/delegation,
-spend no attempt, release execution locks, then launch exactly once after release
-with attempt 1 and no orphan event. It also covers queued/racing cancellation,
-authorization revoked during wait, reclaim-now/discard/shorter-hold wakeups for
-pending and claimed Jobs with app/DB clock skew, exact workspace/use isolation,
-minimum ordinary capacity, cross-Task safety refusal, and independent first-time
-checkpoint attention. Existing temporary Host-Git lifecycle rounds remain in the
-file; these fixture results do not prove live-provider or unknown-asset cleanup.
-
-Published-source reviewed reclamation: from `server`, Node 24,
-`REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/workspaceActiveManagementDb.test.ts test/workspaceRetentionDb.test.ts test/workspaceSourceFenceDb.test.ts test/agentGuides.test.ts --maxWorkers=1`.
-The active-management file uses real PG Operation Core and temporary Host Git
-for integrated/no-change receipt preservation, legacy verifying refusal and
-settlement, concurrent same-key admission, exact-tip release and history expiry.
-These fixtures do not deploy code or remove live workspace assets.
-
-### Interrupted workspace cleanup recovery
-
-From `packages/protocol`, run `node node_modules/typescript/bin/tsc -p tsconfig.build.json`
-and `node node_modules/vitest/vitest.mjs run`. From `server`, run
-`REQUIRE_TEST_POSTGRES=true node node_modules/vitest/vitest.mjs run test/workspaceRetentionDb.test.ts test/workspaceActiveManagementDb.test.ts test/workspaceSourceFenceDb.test.ts --maxWorkers=1`.
-The new cases cover atomic epoch/plan rollback, identical lost-receipt delivery,
-duplicate enqueue, source-null unchanged/dirty/offline/active Host observations,
-and same-person cross-conversation recovery without publication/deletion grants.
-They use the existing real PostgreSQL clone and temporary Host Git fixtures;
-no product database or real retained workspace is touched. A missing container
-runtime or denied child-process Git prevents acceptance and must be reported.
-Run the Host retention, barriers and durability files listed above as well;
-retained receipts and epoch/CAS guards remain part of the same contract.
 
 ## Gmail acceptance (read-only MVP and V2 monitoring)
 

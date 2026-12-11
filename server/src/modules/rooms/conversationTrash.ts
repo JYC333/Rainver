@@ -49,6 +49,7 @@ export const EXCLUSIVE_SESSION_CONTENT = [
   "message_input_parts",
   "conversation_file_snapshots",
   "conversation_input_resources",
+  "room_message_text_origins",
   "room_discussions",
   "messages",
 ] as const;
@@ -92,6 +93,7 @@ export const DISPOSABLE_MESSAGE_REFERENCES = [
   "message_input_parts.message_id",
   "messages.parent_message_id",
   "room_discussions.conclusion_message_id",
+  "room_message_text_origins.message_id",
   "room_queued_messages.released_message_id",
   "sessions.head_message_id",
 ] as const;
@@ -241,6 +243,7 @@ async function purgeConversation(
   // Shared resource blobs stay; the existing unreferenced-blob sweep reclaims
   // any that no other conversation still uses.
   await db.query("DELETE FROM conversation_input_resources WHERE space_id = $1 AND session_id = $2", scope);
+  await db.query("DELETE FROM room_message_text_origins WHERE space_id = $1 AND session_id = $2", scope);
   // Uploaded media files are unlinked by the existing media retention sweep.
   await db.query(
     `UPDATE conversation_input_media media SET lifecycle = 'deleted', message_id = NULL

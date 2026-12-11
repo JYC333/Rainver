@@ -39,7 +39,7 @@ function boundedQuery(query: string | undefined, allowed: Record<string, RegExp>
   const params = new URLSearchParams(query)
   const keys = [...params.keys()]
   if (!keys.length || new Set(keys).size !== keys.length) return false
-  if (!keys.every(key => allowed[key]?.test(params.get(key) ?? ''))) return false
+  if (!keys.every(key => Object.prototype.hasOwnProperty.call(allowed, key) && allowed[key]?.test(params.get(key) ?? ''))) return false
   return params.toString() === query && (!params.has('topic_selection') || params.has('topic'))
 }
 

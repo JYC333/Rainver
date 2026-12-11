@@ -30,16 +30,18 @@ const DialogOverlay = forwardRef<
 
 interface DialogContentProps extends React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> {
   showClose?: boolean
+  showOverlay?: boolean
+  slideFromCenter?: boolean
 }
 
 export const DialogContent = forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(function DialogContent({ className, children, showClose = true, ...props }, ref) {
+>(function DialogContent({ className, children, showClose = true, showOverlay = true, slideFromCenter = true, ...props }, ref) {
   const { t } = useAppTranslation()
   return (
     <DialogPrimitive.Portal>
-      <DialogOverlay />
+      {showOverlay && <DialogOverlay />}
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
@@ -48,8 +50,7 @@ export const DialogContent = forwardRef<
           'data-[state=open]:animate-in   data-[state=closed]:animate-out',
           'data-[state=open]:fade-in-0    data-[state=closed]:fade-out-0',
           'data-[state=open]:zoom-in-95   data-[state=closed]:zoom-out-95',
-          'data-[state=open]:slide-in-from-left-1/2  data-[state=open]:slide-in-from-top-[48%]',
-          'data-[state=closed]:slide-out-to-left-1/2 data-[state=closed]:slide-out-to-top-[48%]',
+          slideFromCenter && 'data-[state=open]:slide-in-from-left-1/2 data-[state=open]:slide-in-from-top-[48%] data-[state=closed]:slide-out-to-left-1/2 data-[state=closed]:slide-out-to-top-[48%]',
           className
         )}
         {...props}
@@ -110,6 +111,7 @@ interface ConfirmDialogProps {
   onOpenChange: (open: boolean) => void
   title: string
   description?: string
+  children?: React.ReactNode
   onConfirm: () => void
   confirmLabel?: string
   cancelLabel?: string
@@ -117,6 +119,7 @@ interface ConfirmDialogProps {
   restoreAvailable?: boolean
   restoreChecked?: boolean
   onRestoreChange?: (checked: boolean) => void
+  onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>['onCloseAutoFocus']
 }
 
 export function ConfirmDialog({
@@ -124,6 +127,7 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
+  children,
   onConfirm,
   confirmLabel,
   cancelLabel,
@@ -131,15 +135,17 @@ export function ConfirmDialog({
   restoreAvailable = false,
   restoreChecked = false,
   onRestoreChange,
+  onCloseAutoFocus,
 }: ConfirmDialogProps) {
   const { t } = useAppTranslation()
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent showClose={false} className="max-w-sm">
+      <DialogContent showClose={false} className="max-w-sm" onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader className="mb-4">
           <DialogTitle>{title}</DialogTitle>
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
+        {children}
         {restoreAvailable && (
           <label className="mb-4 flex items-start gap-2 text-sm">
             <input type="checkbox" checked={restoreChecked} onChange={event => onRestoreChange?.(event.target.checked)} />

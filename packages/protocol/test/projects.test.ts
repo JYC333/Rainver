@@ -74,6 +74,14 @@ describe("ProjectOverviewResponseSchema", () => {
     expect(ProjectBriefVersionWriteRequestSchema.safeParse({ goal: "Understand X", embedded_context: "no" }).success).toBe(false);
   });
 
+  it("allows one explicit publication expectation per project and keeps server bindings outside the request", () => {
+    const version = { project_id: "p", publication_id: "publication", source_draft_version: 1 };
+    const valid = { base_brief_version_id: "base", summary_citation_expectations: [version] };
+    expect(ProjectBriefVersionWriteRequestSchema.safeParse(valid).success).toBe(true);
+    expect(ProjectBriefVersionWriteRequestSchema.safeParse({ ...valid, summary_citation_expectations: [version, version] }).success).toBe(false);
+    expect(ProjectBriefVersionWriteRequestSchema.safeParse({ ...valid, summary_citation_bindings_json: [version] }).success).toBe(false);
+  });
+
 });
 
 describe("ProjectWorkUpdateSchema", () => {

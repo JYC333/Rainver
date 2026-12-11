@@ -64,9 +64,26 @@ Only the owner changes an Automation's prompt, target, configuration, Project
 binding, name or enablement (`PATCH`), because it runs as their work. Anyone
 else is refused (404 when they cannot read it, 403 when they can), except
 that a Space owner/admin may set `status` to `paused` or `archived` as a
-stop-loss — never back to `active`, which is the owner's decision. Firing runs
-the Automation's content, so it needs reading it: a personal Automation is
+stop-loss when the Automation is personal or its bound Project is active.
+The repository rejects updates to Automations bound to archived Projects.
+The stop-loss path preserves redaction in an operations-view receipt.
+An administrator who owns a card in the operations view goes through the owner
+update path. If they lack Project read access, the formal PATCH result gate
+rejects the full receipt and rolls back the update. Firing runs the
+Automation's content, so it needs reading it: a personal Automation is
 fired by its owner, a Project one by a Project reader who also writes there.
+
+The Space Automations page reads all pages of visible Project metadata and
+uses the returned status to identify active and archived Projects. With
+missing Project metadata, the card withholds bound actions. Run now and owner
+edits require positive writer access to the active Project. Run now also
+requires active Automation status, content access and the target policy above.
+Owner status changes use the same target policy. The binding picker offers
+active writable destinations and evaluates a move using the destination Project
+(or the current Project for removal). Administrators can stop another
+owner's eligible Automation in either view. Resume requires the owner's full
+view and configuration authority. Binding and status writes are serialized per
+card, and a successful update supersedes outstanding post-fire detail reads.
 
 ## Purpose
 
@@ -92,6 +109,26 @@ authorization in the immutable run contract; they must not request an
 Automation credential grant a second time. Ordinary Automation-origin runs
 continue to require their own explicit pre-authorization.
 
+## Scheduled execution standard
+
+- For a new recurring automation, reuse the Automations scheduling and fire
+  path. Prefer an existing `agent_run`, `workflow`, or native target. For new
+  native behavior, declare the target in `AUTOMATION_TARGET_REGISTRY` and
+  register its server handler. Use the existing scheduler, queued fire intent,
+  and fire audit record. Reuse the existing owner, scope, and authorization
+  checks so pausing or revoking access also stops future launches.
+- Some recurring work already has a domain-owned entry point, such as Gmail
+  delivery and Sources collection. Extend that entry point when it owns the
+  trigger, state and authorization. Preserve the persisted execution provenance
+  used by [Agent Work](agent-attention.md#reading-automation-and-result-presentation).
+  A genuinely new scheduler-owned Agent launch path must explicitly record
+  unattended provenance and integrate it with that shared classifier before
+  release. Classify by durable origin and lineage, independent of job names.
+- Verify that a routine execution stays out of Agent Work's current list and
+  does not change its conversation's recency or unread state, that actionable
+  reasons assigned to the viewer still surface, and that authorized history
+  remains readable. Test manual fire separately when the target supports it.
+
 ## Owns
 
 - `automations` rows (name, agent, optional Project Folder/project, trigger, config).
@@ -99,8 +136,11 @@ continue to require their own explicit pre-authorization.
   `trigger_context_json` when a target needs structured audit context).
 - `automation_credential_grants` pre-authorization for unattended schedule
   fires; archiving revokes. Credential spend reads the grant live, through the
-  `automation_runs` row that links the fire to its Run, every time a key is
-  spent — so revoking a grant stops a Run queued before the revocation.
+  `automation_runs` row that links the fire to its root Run. Revocation stops
+  queued Runs at lease mint and stops new proxy requests on a bound CLI launch
+  that depends on the grant, including launches of derived Runs. The send
+  admission holds the current grant through its commit. Requests admitted
+  before revocation can finish.
 - Cron due state in `scheduler_tasks` for `task_type='automation'`. Lists fetch
   schedule state for the selected Automation rows in one query.
 
@@ -111,6 +151,13 @@ core adapters (`automation.create`, `automation.update`,
 `automation.autonomy.configure`). Strict protocol DTOs retain target-owned
 recursive JSON config and the Service's size, depth, secret, target and preflight
 checks. The typed web client unwraps receipts and accepts retry keys.
+The Space create form uses the target registry's credential-grant flag for its
+schedule notice. Only the Knowledge scan and Context Review Cycle expose their
+respective packet options. A pending submission locks the draft. An explicit
+retry of the same draft after a lost response, 5xx or in-progress receipt uses
+the original key. A definite refusal, a changed submission or closing the
+draft starts a new intent. The key stays in the mounted form and submissions
+and callbacks are scoped to its Space and browser session.
 `AutomationService.forConfigurationTransaction` binds configuration, schedule,
 credential grants, policy audit and preflight to the core's transaction; mandatory
 audit/receipt failure rolls these writes back together. Current authorization
@@ -147,6 +194,14 @@ IO. Native report/digest/probe/briefing and autonomy write owners participate in
 the same invocation capability. Claim loss or a started-but-unreceipted outcome
 never permits repeating work; the existing Job start fence and max_attempts=1
 remain durable, and the private reader reports `unknown` separately from failure.
+When a target or effect check throws after claim loss, the old worker reports
+`skipped` and leaves the Job status, receipt and terminal events to the current
+owner or recovery. If live authorization is revoked while the worker still
+holds the claim, the worker records `failed` and appends a failure event.
+The private reader shows a still-running Job as `pending`. When recovery marks
+a started Job without a receipt as failed, the reader reports `unknown`. The
+same POST key returns the original accepted receipt while the requester retains
+authority.
 A persisted effect receipt remains readable even if worker acknowledgement was
 lost. New reads still require current access.
 
@@ -281,8 +336,8 @@ the screening/idea checkpoints.
 - `server/src/modules/scheduler/`
 - `apps/web/src/modules/automations/AutomationsPage.tsx`
 
-The Automation UI shows recent Workflow Executions, node progress, checkpoint
-state, and root Run links. It does not expose Plan creation or Plan approval as
+The Automation UI shows recent Workflow Executions, node progress, execution
+status, timestamps, and root Run links. It does not expose Plan creation or Plan approval as
 part of an Automation fire.
 
 `autonomous_tick` remains non-user-selectable through the generic create body;

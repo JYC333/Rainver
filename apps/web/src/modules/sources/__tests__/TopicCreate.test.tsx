@@ -31,6 +31,25 @@ it('uses an explicitly chosen owned Agent and never offers the managed Room assi
  await screen.findByText(/Default OpenCode/);describe('Robotics');fireEvent.click(screen.getByRole('button',{name:'Start following'}))
  await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalledWith(expect.objectContaining({agent_id:'a',runtime_profile_id:'rp',search_path:'agent'}),{spaceId:'s'}))
 })
+it('requires a runtime configuration after an Agent is selected', async () => {
+ const [profile] = await agentsApi.listRuntimeProfiles('a', {spaceId:'s'})
+ vi.mocked(agentsApi.listRuntimeProfiles).mockResolvedValueOnce([{...profile!, is_default:false}])
+ show()
+ await screen.findByRole('heading',{name:'Follow a topic'})
+ describe('Robotics')
+ fireEvent.click(screen.getByText('Advanced: search path and Agent'))
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Agent'})).not.toBeDisabled())
+ await pick('Agent','My search Agent')
+ const confirm = screen.getByRole('button',{name:'Start following'})
+ expect(confirm).toBeDisabled()
+ fireEvent.submit(confirm.closest('form')!)
+ expect(sourceGoalsApi.begin).not.toHaveBeenCalled()
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Runtime configuration'})).not.toBeDisabled())
+ fireEvent.click(screen.getByRole('button',{name:'Runtime configuration'}))
+ fireEvent.click(await screen.findByRole('option',{name:/Default OpenCode/}))
+ expect(confirm).toBeEnabled()
+})
+
 it('refuses a recognized key before any write and never stores the topic text',async()=>{
  show();await screen.findByRole('heading',{name:'Follow a topic'});describe('api_key=FIXTURE_SECRET_ONLY_123456789');fireEvent.click(screen.getByRole('button',{name:'Start following'}))
  await screen.findByText('This looks like a password or key. Remove it from the message and use secure credentials.')
@@ -86,4 +105,69 @@ it('maps an unmapped legacy Source with the described topic, then follows it',as
 })
 it('renders the create journey in Chinese',async()=>{
  await i18n.changeLanguage('zh-CN');show();expect(await screen.findByRole('heading',{name:'关注一个主题'})).toBeInTheDocument();expect(screen.getByRole('button',{name:'开始关注'})).toBeDisabled();expect(screen.getByText(/确认之前不会采集任何内容/)).toBeInTheDocument()
+})
+
+it('blocks submission when a recovered runtime configuration is no longer offered', async () => {
+ sessionStorage.setItem('source-topic-create:s::',JSON.stringify({
+  key:'k1',choice:{interval_seconds:86400,effort:'standard'},search_path:'agent',
+  execution:{agent_id:'a',runtime_profile_id:'gone-profile',session_config:[{id:'old-model',type:'select',category:'model',value:'old'}]},
+ }))
+ show()
+ await screen.findByRole('heading',{name:'Follow a topic'})
+ describe('Robotics')
+ const confirm=screen.getByRole('button',{name:'Start following'})
+ await waitFor(()=>expect(screen.getByRole('button',{name:'Runtime configuration'})).toBeEnabled())
+ expect(confirm).toBeDisabled()
+ expect(screen.queryByText('gone-profile')).not.toBeInTheDocument()
+ fireEvent.submit(confirm.closest('form')!)
+ expect(sourceGoalsApi.begin).not.toHaveBeenCalled()
+ fireEvent.click(screen.getByRole('button',{name:'Runtime configuration'}))
+ fireEvent.click(await screen.findByRole('option',{name:/Default OpenCode/}))
+ expect(confirm).toBeEnabled()
+ fireEvent.click(confirm)
+ await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalledWith(
+  expect.objectContaining({agent_id:'a',runtime_profile_id:'rp'}),{spaceId:'s'},
+ ))
+ expect(vi.mocked(sourceGoalsApi.begin).mock.calls[0]?.[0]).not.toHaveProperty('session_config')
+
+})
+
+it('omits model options withdrawn from the recovered runtime configuration', async () => {
+ sessionStorage.setItem('source-topic-create:s::',JSON.stringify({
+  key:'k1',choice:{interval_seconds:86400,effort:'standard'},search_path:'agent',
+  execution:{agent_id:'a',runtime_profile_id:'rp',session_config:[{id:'old-model',type:'select',category:'model',value:'old'}]},
+ }))
+ show()
+ await screen.findByRole('heading',{name:'Follow a topic'})
+ describe('Robotics')
+ const confirm=screen.getByRole('button',{name:'Start following'})
+ await waitFor(()=>expect(confirm).toBeEnabled())
+ fireEvent.click(confirm)
+ await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalled())
+ expect(vi.mocked(sourceGoalsApi.begin).mock.calls[0]?.[0]).not.toHaveProperty('session_config')
+})
+
+it('keeps supported recovered options when another option was withdrawn', async () => {
+ const supported={id:'reasoning',type:'boolean',category:'mode',value:true} as const
+ vi.mocked(agentsApi.conversationBackends).mockResolvedValueOnce({
+  binding:null,
+  options:[{runtime_profile_id:'rp',session_config_options:[
+   {...supported,label:'Reasoning',current_value:false},
+  ]}],
+ } as never)
+ sessionStorage.setItem('source-topic-create:s::',JSON.stringify({
+  key:'k1',choice:{interval_seconds:86400,effort:'standard'},search_path:'agent',
+  execution:{agent_id:'a',runtime_profile_id:'rp',session_config:[
+   supported,{id:'old-model',type:'select',category:'model',value:'old'},
+  ]},
+ }))
+ show()
+ await screen.findByRole('heading',{name:'Follow a topic'})
+ describe('Robotics')
+ const confirm=screen.getByRole('button',{name:'Start following'})
+ await waitFor(()=>expect(confirm).toBeEnabled())
+ fireEvent.click(confirm)
+ await waitFor(()=>expect(sourceGoalsApi.begin).toHaveBeenCalledWith(
+  expect.objectContaining({session_config:[supported]}),{spaceId:'s'},
+ ))
 })

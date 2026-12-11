@@ -1,3 +1,5 @@
+import type { PublicSummaryDraftLineage } from "./publicSummaryDraftLineage.js";
+import { isSourceDecisionProposalSql } from "../retrieval/proposalReportRelease.js";
 import {
   HttpError,
   type Queryable,
@@ -118,6 +120,11 @@ export class ProjectPublicSummaryGenerator {
     private readonly databaseUrl: string | null = null,
   ) {}
 
+  /** Select the same candidates as preparation without reading their prompt bodies. */
+  async discoverDraftSources(identity: SpaceUserIdentity, projectId: string): Promise<PublicSummarySourceRef[]> {
+    const context = await this.loadContext(identity, projectId, false);
+    return [...context.allowedSourceRefs.values()];
+  }
 
   /**
    * Admission half of draft generation: authorized context and the frozen
@@ -178,9 +185,10 @@ export class ProjectPublicSummaryGenerator {
     refs: readonly PublicSummarySourceRef[],
     access: FrozenSourceAccess | undefined,
     admittedProjects: ReadonlySet<string>,
+    lineage?: PublicSummaryDraftLineage,
   ): Promise<void> {
     if (!(await this.loadProject(identity.spaceId, projectId))) throw new HttpError(404, "Project not found");
-    await lockPublicSummarySourceClosure(this.db, identity.spaceId, projectId, identity.userId, refs, admittedProjects);
+    await lockPublicSummarySourceClosure(this.db, identity.spaceId, projectId, identity.userId, refs, admittedProjects, lineage);
     const wantedRefs = (type: string) => {
       const byId = new Map<string, PublicSummarySourceRef>();
       for (const ref of refs) if (ref.source_type === type) byId.set(ref.source_id, ref);
@@ -201,7 +209,8 @@ export class ProjectPublicSummaryGenerator {
       ["proposal", `SELECT p.id, ${levelSql(PROPOSAL_DEFINITION, "p")} AS level FROM proposals p
           WHERE p.space_id = $1 AND p.project_id = $2 AND p.id = ANY($4::varchar[])
             AND ${contentReadSql("proposal", "p", "$3", { includeOversight: false })}
-            AND ${roomRunReadAccessSql("p.created_by_run_id", "p.space_id", "$3")}`],
+            AND ${roomRunReadAccessSql("p.created_by_run_id", "p.space_id", "$3")}
+            AND NOT ${isSourceDecisionProposalSql("p")}`],
     ];
     for (const [type, sql] of checks) {
       const wanted = wantedRefs(type);
@@ -234,7 +243,7 @@ export class ProjectPublicSummaryGenerator {
     const summary = await new PgProjectRepository(this.db).upsertPublicSummary(identity, projectId, {
       ...generated,
       generated_by_run_id: generatedByRunId,
-    });
+    }, "verified_generation");
     return summary;
   }
 
@@ -286,14 +295,14 @@ export class ProjectPublicSummaryGenerator {
     }
   }
 
-  private async loadContext(identity: SpaceUserIdentity, projectId: string): Promise<GeneratorContext> {
+  private async loadContext(identity: SpaceUserIdentity, projectId: string, includeBodies = true): Promise<GeneratorContext> {
     const project = await this.loadProject(identity.spaceId, projectId);
     if (!project) throw new HttpError(404, "Project not found");
     // Sequential: admission runs on one transaction client.
-    const memories = await this.loadMemories(identity, projectId);
-    const activities = await this.loadActivities(identity, projectId);
+    const memories = await this.loadMemories(identity, projectId, includeBodies);
+    const activities = await this.loadActivities(identity, projectId, includeBodies);
     const artifacts = await this.loadArtifacts(identity, projectId);
-    const proposals = await this.loadProposals(identity, projectId);
+    const proposals = await this.loadProposals(identity, projectId, includeBodies);
     const allowedSourceRefs = new Map<string, PublicSummarySourceRef>();
     addAllowedSource(allowedSourceRefs, {
       source_type: "project",
@@ -364,10 +373,10 @@ export class ProjectPublicSummaryGenerator {
   // not let another member's otherwise-private content flow into a
   // space-wide published artifact just because the triggering owner/admin
   // happens to have oversight visibility (Decision Matrix #4/#7).
-  private async loadMemories(identity: SpaceUserIdentity, projectId: string): Promise<GeneratorMemoryRow[]> {
+  private async loadMemories(identity: SpaceUserIdentity, projectId: string, includeBodies: boolean): Promise<GeneratorMemoryRow[]> {
     const result = await this.db.query<GeneratorMemoryRow>(
       `SELECT me.id, me.space_id, me.subject_user_id, me.owner_user_id,
-              scope_type, namespace, memory_type, title, content, visibility,
+              scope_type, namespace, memory_type, title, ${includeBodies ? "content" : "NULL AS content"}, visibility,
               access_level, ${contentAccessLevelSql({ definition: MEMORY_DEFINITION, alias: "me", userExpr: "$3", includeOversight: false })} AS effective_access_level,
               sensitivity_level, tags, importance, updated_at,
               source_trust, project_id, deleted_at
@@ -385,13 +394,13 @@ export class ProjectPublicSummaryGenerator {
     return result.rows;
   }
 
-  private async loadActivities(identity: SpaceUserIdentity, projectId: string): Promise<ActivityContextRow[]> {
+  private async loadActivities(identity: SpaceUserIdentity, projectId: string, includeBodies: boolean): Promise<ActivityContextRow[]> {
     const result = await this.db.query<ActivityContextRow>(
       `SELECT id, activity_type, title, visibility, owner_user_id,
               user_id, subject_user_id, occurred_at,
               ${levelSql(ACTIVITY_DEFINITION, "ar")} AS effective_access_level,
               -- A summary-level reader is not served the body (B-access: summary withholds content).
-              CASE WHEN ${levelSql(ACTIVITY_DEFINITION, "ar")} = 'full' THEN content END AS content
+              ${includeBodies ? `CASE WHEN ${levelSql(ACTIVITY_DEFINITION, "ar")} = 'full' THEN content END` : "NULL"} AS content
          FROM activity_records ar
         WHERE space_id = $1
           AND project_id = $2
@@ -422,12 +431,12 @@ export class ProjectPublicSummaryGenerator {
     return result.rows;
   }
 
-  private async loadProposals(identity: SpaceUserIdentity, projectId: string): Promise<ProposalContextRow[]> {
+  private async loadProposals(identity: SpaceUserIdentity, projectId: string, includeBodies: boolean): Promise<ProposalContextRow[]> {
     const result = await this.db.query<ProposalContextRow>(
       `SELECT p.id, p.proposal_type, p.status, p.title, p.visibility,
               p.created_by_user_id, run_for_instructed.instructed_by_user_id,
               p.created_at, ${levelSql(PROPOSAL_DEFINITION, "p")} AS effective_access_level,
-              CASE WHEN ${levelSql(PROPOSAL_DEFINITION, "p")} = 'full' THEN p.rationale END AS rationale
+              ${includeBodies ? `CASE WHEN ${levelSql(PROPOSAL_DEFINITION, "p")} = 'full' THEN p.rationale END` : "NULL"} AS rationale
          FROM proposals p
          LEFT JOIN runs run_for_instructed
            ON run_for_instructed.id = p.created_by_run_id
@@ -436,6 +445,8 @@ export class ProjectPublicSummaryGenerator {
           AND p.project_id = $2
           AND ${contentReadSql("proposal", "p", "$3", { includeOversight: false })}
           AND ${roomRunReadAccessSql("p.created_by_run_id", "p.space_id", "$3")}
+          -- Copied Source titles are restricted to their current readers.
+          AND NOT ${isSourceDecisionProposalSql("p")}
         ORDER BY p.created_at DESC, p.id DESC
         LIMIT 16`,
       [identity.spaceId, projectId, identity.userId],

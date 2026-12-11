@@ -5,7 +5,8 @@ import type { ProviderEgressSubject } from '../../retrieval/egress/egressPolicy.
 import { HttpError, type Queryable, type SpaceUserIdentity } from '../../routeUtils/common.js';
 import { providerSupportsStructuredOutput } from '../../providers/structuredOutputCapabilities.js';
 import { providerSupportsTask } from '../../providers/commands/store.js';
-import { providerEgressDestination } from '../../retrieval/egress/egressPolicy.js';
+import { providerRouteDestination } from '../../retrieval/egress/egressPolicy.js';
+import { providerNetworkRoute } from '../../networkProfiles/index.js';
 import { sha256Json } from '../hash.js';
 export const REVISION_TASK = 'prompt_revision';
 export interface RevisionProvider {
@@ -72,10 +73,10 @@ export async function assertRevisionProviderReadable(db: Queryable, identity: Sp
   if (sourceId) {
     const source = (await db.query<SourceConnectionRow>(`SELECT * FROM source_connections WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL`, [sourceId, identity.spaceId])).rows[0];
     if (!source) throw new HttpError(403, 'Source unavailable');
-    await (await import('../../sources/sourcePromptEgress.js')).assertSourceEgressAllowedForDestination(db, source, providerEgressDestination({
+    await (await import('../../sources/sourcePromptEgress.js')).assertSourceEgressAllowedForDestination(db, source, providerRouteDestination({
       ...p,
       model: frozen.model
-    }, identity.spaceId));
+    }, identity.spaceId, await providerNetworkRoute(db, identity.spaceId, frozen.id, p.base_url ?? '')));
   }
 }
 /** Executing frozen input additionally requires its exact admitted configuration. */

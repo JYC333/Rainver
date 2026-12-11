@@ -303,6 +303,8 @@ async function materializeProjectSourceItemLinksFromPlan(
        DO UPDATE SET status = 'active',
                      source_channel_id = EXCLUDED.source_channel_id,
                      source_connection_id = EXCLUDED.source_connection_id,
+                     matched_at = CASE WHEN project_source_item_links.status = 'archived'
+                                       THEN EXCLUDED.matched_at ELSE project_source_item_links.matched_at END,
                      match_reason = EXCLUDED.match_reason,
                      updated_at = EXCLUDED.updated_at
        RETURNING (xmax = 0) AS was_created`,

@@ -63,13 +63,14 @@ export function registerProjectLiveUpdates(app:FastifyInstance,context:ModuleCon
     try{await assertProjectReadable(pool,identity.spaceId,project,identity.userId);return true}catch(error){if([401,403,404].includes((error as {statusCode?:number}).statusCode??0))return false;throw error}
    };
    await assertProjectReadable(pool,identity.spaceId,project,identity.userId);
-   const send=(type:'ready'|'changed'|'denied')=>{
-    if(closed)return;
+   const writeFrame=(frame:string)=>{
+    if(closed||reply.raw.destroyed||reply.raw.writableEnded)return;
     // Content-free frames are coalesced; a slow/disconnected viewer reconnects
     // and re-reads rather than accumulating an unbounded output queue.
     if(reply.raw.writableLength>65536){finish();return}
-    reply.raw.write(`event: project.${type}\ndata: {"type":"${type}"}\n\n`);
+    reply.raw.write(frame);
    };
+   const send=(type:'ready'|'changed'|'denied')=>writeFrame(`event: project.${type}\ndata: {"type":"${type}"}\n\n`);
    const flush=async()=>{
     if(closed||checking)return;checking=true;dirty=false;
     try{if(!await allowed()){send('denied');finish();return}send('changed')}
@@ -82,7 +83,7 @@ export function registerProjectLiveUpdates(app:FastifyInstance,context:ModuleCon
    streams.add(finish);reply.hijack();reply.raw.writeHead(200,sseResponseHeaders(resolveRequestId(request)));
    reply.raw.on('close',finish);
    send('ready'); // Subscribe before the initial invalidation: no read/listen gap.
-   heartbeat=setInterval(()=>{if(checking||closed)return;checking=true;void allowed().then(ok=>{if(!ok){send('denied');finish()}else reply.raw.write(': heartbeat\n\n')}).catch(finish).finally(()=>{checking=false;if(dirty&&!closed)schedule()})},30000);
+   heartbeat=setInterval(()=>{if(checking||closed)return;checking=true;void allowed().then(ok=>{if(!ok){send('denied');finish()}else writeFrame(': heartbeat\n\n')}).catch(finish).finally(()=>{checking=false;if(dirty&&!closed)schedule()})},30000);
   }catch(error){await stop?.();if(reply.raw.headersSent)finish();else return sendRouteError(reply,error)}
  });
 }

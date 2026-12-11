@@ -15,6 +15,7 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '../../../components/ui/dialog'
 import { ReasonDialog } from './dialogs'
+import { addCalendarDays, localDay } from '../../calendar/calendarDates'
 
 function DeltaOverview({ brief, generating, onRegenerate }: {
   brief: InquiryDeltaBrief | null
@@ -174,7 +175,7 @@ function DeferDialog({ open, onOpenChange, onConfirm }: {
   useEffect(() => {
     if (!open) return
     setReason('')
-    setUntil(new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10))
+    setUntil(addCalendarDays(localDay(new Date()), 7))
   }, [open])
 
   async function confirm() {
@@ -195,7 +196,7 @@ function DeferDialog({ open, onOpenChange, onConfirm }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Defer this change</DialogTitle>
-          <DialogDescription>It leaves the review queue and comes back on the date you pick.</DialogDescription>
+          <DialogDescription>Choose a date to review this change again. Use Reopen in the deferred list to return it to the review queue.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3 py-2">
           <div className="space-y-1.5">
@@ -490,7 +491,7 @@ export function ReviewView({ projectId, threads, candidates, deferredCandidates,
                   <p className="truncate text-sm">{candidate.title}</p>
                   <p className="text-xs text-muted-foreground">
                     {candidate.decision_reason ?? 'No reason recorded'}
-                    {candidate.defer_until ? ` · returns ${new Date(candidate.defer_until).toLocaleDateString()}` : ''}
+                    {candidate.defer_until ? ` · review date: ${new Date(candidate.defer_until).toLocaleDateString()}` : ''}
                   </p>
                 </div>
                 <Badge variant="outline" className="text-[10px]">deferred</Badge>

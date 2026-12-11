@@ -52,16 +52,39 @@ describe('ProjectConversationBackendCard', () => {
       .toHaveAttribute('href', '/spaces/space-1/command-center')
   })
 
+  it.each(['assistant', 'profiles'] as const)('offers retry after the %s read fails', async failedRead => {
+    mockedApi.getSystemAssistant.mockResolvedValue({ assistant: { id: 'assistant-1' } })
+    mockedApi.listRuntimeProfiles.mockResolvedValue([
+      { id: 'profile-1', name: 'Existing runtime', enabled: true, is_default: true, runtime_key: 'opencode' },
+    ])
+    const read = failedRead === 'assistant' ? mockedApi.getSystemAssistant : mockedApi.listRuntimeProfiles
+    read.mockRejectedValueOnce(new Error('offline'))
+    renderCard()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the Project Assistant runtime.')
+    expect(screen.queryByText('No runtime profiles yet.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Review conversation runtime before the first message.')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByRole('radio', { name: /existing runtime/i })).toBeChecked()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('lists the Project Assistant profiles and sets a new default', async () => {
     mockedApi.getSystemAssistant.mockResolvedValue({ assistant: { id: 'assistant-1', name: 'ttt Assistant' } })
     mockedApi.listRuntimeProfiles.mockResolvedValue([
-      { id: 'p-api', name: 'Default', runtime_key: 'opencode', execution_host_id: null, is_default: true },
-      { id: 'p-host', name: 'On host', runtime_key: 'claude_code', execution_host_id: 'host-1', workspace_mode: 'managed', is_default: false },
+      { id: 'p-api', name: 'Default', enabled: true, runtime_key: 'opencode', execution_host_id: null, is_default: true },
+      { id: 'p-host', name: 'On host', enabled: true, runtime_key: 'claude_code', execution_host_id: 'host-1', workspace_mode: 'managed', is_default: false },
+      { id: 'p-disabled', name: 'Inactive runtime', enabled: false, runtime_key: 'opencode', is_default: false },
     ])
     mockedApi.updateRuntimeProfile.mockResolvedValue({})
     renderCard()
 
     expect(await screen.findByText(/owner-only \(others fall back\)/)).toBeInTheDocument()
+    const disabled = screen.getByRole('radio', { name: /inactive runtime \(disabled\)/i })
+    expect(disabled).toBeDisabled()
+    fireEvent.click(disabled)
+    expect(mockedApi.updateRuntimeProfile).not.toHaveBeenCalled()
     const radios = screen.getAllByRole('radio')
     expect((radios[0] as HTMLInputElement).checked).toBe(true)
     fireEvent.click(radios[1]!)

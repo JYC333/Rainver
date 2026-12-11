@@ -14,6 +14,8 @@ import { it, expect, vi } from 'vitest';
 import { useTestDatabase } from './support/testDatabase.js';
 import { seedSpaceOwnerProject, seedMainlineRoomsForAllProjects, seedAgentWithVersion, seedServerRuntimeProfile } from './support/domainSeeds.js';
 import { proposalsModule } from '../src/modules/proposals/index.js';
+import { systemActionsModule } from '../src/modules/systemActions/index.js';
+import { promptsModule } from '../src/modules/prompts/index.js';
 import { upsertCustomSourceSpacePolicy } from './support/customSourceWorld.js';
 import { SourceRecipeCreateService } from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
 import { SourceRecipeDryRunService } from '../src/modules/sources/sourceRecipes/recipeDryRunService.js';
@@ -101,7 +103,7 @@ it.each([['en',1440,1000],['zh-CN',390,844]] as const)('walks built Reading with
     await db.pool.query("UPDATE runs SET status='succeeded' WHERE id=$1",[run.id]);
   };
   const materialCounts=async()=>(await db.pool.query<{runs:number;jobs:number}>("SELECT (SELECT count(*)::int FROM runs WHERE space_id=$1) runs,(SELECT count(*)::int FROM extraction_jobs WHERE space_id=$1 AND metadata_json->>'material_processing'='true') jobs",[space])).rows[0];
-  const app=buildModuleServer(config,[informationDigestModule,readerModule,projectsModule,sourcesModule,proposalsModule]);
+  const app=buildModuleServer(config,[informationDigestModule,readerModule,projectsModule,sourcesModule,proposalsModule,systemActionsModule,promptsModule]);
   const { chromium } = webRequire('playwright-core');
   const vitePath=pathToFileURL(webRequire.resolve('vite')).href;
   const { preview }=await import(vitePath);
@@ -123,11 +125,14 @@ it.each([['en',1440,1000],['zh-CN',390,844]] as const)('walks built Reading with
         const request=route.request();const url=new URL(request.url());const path=url.pathname.replace('/api/v1','');
         if(failNextReading && path.endsWith('/reading') && request.method()==='GET') { failNextReading=false; return route.fulfill({status:503,json:{detail:'Acceptance: transient failure'}}) }
         // Reading, preferences, historical membership and Reader are real application routes/PG.
-        if(path.includes('/reading') || path.includes('/information-digests') || path.startsWith('/reader/') || path.startsWith('/sources/') || /^\/proposals\/[^/]+\/accept$/.test(path) || /^\/projects\/[^/]+\/corpus$/.test(path)) {
+        if(path.startsWith('/actions/') || path.includes('/reading') || path.includes('/information-digests') || path.startsWith('/reader/') || path.startsWith('/sources/') || /^\/proposals\/[^/]+\/accept$/.test(path) || /^\/projects\/[^/]+\/corpus$/.test(path)) {
           realRequests.push(`${request.method()} ${path}${url.search}`);
           const requestedSpace=path.startsWith(`/spaces/${secondSpace}/`) || request.headers()['x-rainver-space-id']===secondSpace ? secondSpace : space;
           __setAuthIdentityForTests({spaceId:requestedSpace,userId:owner});
-          const response=await app.inject({method:request.method(),url:url.pathname+url.search,headers:{'x-rainver-space-id':request.headers()['x-rainver-space-id']??space,'content-type':'application/json'},payload:request.postData()??undefined});
+          const headers: Record<string, string> = {'x-rainver-space-id':request.headers()['x-rainver-space-id']??space,'content-type':'application/json'};
+          const key = request.headers()['idempotency-key'];
+          if (key) headers['idempotency-key'] = key;
+          const response=await app.inject({method:request.method(),url:url.pathname+url.search,headers,payload:request.postData()??undefined});
           if(response.statusCode>=400)console.error('Real reading route failed',path,response.statusCode,response.body);
           return route.fulfill({status:response.statusCode,contentType:'application/json',body:response.body});
         }
@@ -151,31 +156,31 @@ it.each([['en',1440,1000],['zh-CN',390,844]] as const)('walks built Reading with
         return route.fulfill({json:data});
       });
       const goto=(path:string)=>page.goto(`${base}/spaces/${space}${path}`);
-      const text=locale==='en'?{mine:'My reading',read:'Read',all:'All material',mark:'Mark read',restore:'Restore unread',prefs:'Project reading preferences',project:'Project reading',open:'Open Reader',editions:'Daily editions',details:'Why this is here'}:{mine:'我的阅读',read:'已读',all:'全部资料',mark:'标为已读',restore:'恢复未读',prefs:'项目阅读偏好',project:'项目阅读',open:'打开阅读器',editions:'每日版',details:'推荐与跟踪依据'};
+      const text=locale==='en'?{mine:'My reading',read:'Read',all:'All material',mark:'Mark read',restore:'Restore unread',prefs:'Reading settings',project:'Project reading',open:'Open Reader',editions:'Daily editions',details:'Why this is here'}:{mine:'我的阅读',read:'已读',all:'全部资料',mark:'标为已读',restore:'恢复未读',prefs:'阅读设置',project:'项目阅读',open:'打开阅读器',editions:'每日版',details:'推荐与跟踪依据'};
+      const card=page.getByRole('listitem',{name:'Shared recommendation across days',exact:true});
       const showReason=async(reason:string)=>{
-        const explanation=page.getByText(reason,{exact:true});
+        const explanation=card.getByText(reason,{exact:true});
         await explanation.waitFor({state:'attached'});
         // Preference changes can replace the grouped card, resetting its disclosure.
-        const card=page.getByRole('listitem',{name:'Shared recommendation across days',exact:true});
         if(await card.locator('details').first().getAttribute('open')===null)await card.getByText(text.details,{exact:true}).click();
         await explanation.waitFor();
       };
       await goto('/library');
       await page.getByRole('heading',{name:text.mine,exact:true}).waitFor();
       await page.getByRole('heading',{name:'Shared recommendation across days'}).waitFor();
-      expect(await page.getByRole('heading',{name:'Shared recommendation across days'}).count()).toBe(1);
-      expect(await page.getByText('Project original reason').count()).toBe(0);
+      expect(await card.count()).toBe(1);
+      expect(await card.getByText('Project original reason').count()).toBe(0);
       await page.getByRole('button',{name:text.prefs,exact:true}).click();
       const checkbox=page.getByRole('checkbox').first();try{await checkbox.waitFor()}catch(e){console.error(await page.locator('body').innerText());throw e;}await checkbox.click();await expect.poll(()=>checkbox.isChecked()).toBe(true);
       await showReason('Project original reason');console.info('Reading preference/group passed',locale);
-      expect(await page.getByRole('heading',{name:'Shared recommendation across days'}).count()).toBe(1);
+      expect(await card.count()).toBe(1);
       const secondCheckbox=page.getByRole('checkbox').nth(1);
       await secondCheckbox.click();await showReason('Project B reason');
-      expect(await page.getByRole('heading',{name:'Shared recommendation across days'}).count()).toBe(1);
-      await checkbox.click();await expect.poll(()=>page.getByText('Project original reason',{exact:true}).count()).toBe(0);
-      expect(await page.getByText('Project B reason',{exact:true}).count()).toBe(1);
+      expect(await card.count()).toBe(1);
+      await checkbox.click();await expect.poll(()=>card.getByText('Project original reason',{exact:true}).count()).toBe(0);
+      expect(await card.getByText('Project B reason',{exact:true}).count()).toBe(1);
       await checkbox.click();await showReason('Project original reason');
-      await secondCheckbox.click();await expect.poll(()=>page.getByText('Project B reason',{exact:true}).count()).toBe(0);
+      await secondCheckbox.click();await expect.poll(()=>card.getByText('Project B reason',{exact:true}).count()).toBe(0);
       expect(await page.getByText(locale==='en'?'Off by default. This changes only your reading list, never the team’s collection direction, schedule or budget.':'默认关闭。只影响你的阅读列表，不改变团队采集方向、时间或预算。',{exact:true}).count()).toBe(1);
       await page.screenshot({path:`${shotDir}/${locale}-personal.png`,fullPage:true});
       await page.getByRole('button',{name:text.mark,exact:true}).click();

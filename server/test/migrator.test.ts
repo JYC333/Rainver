@@ -70,9 +70,16 @@ describe("server migration runner", () => {
   it("preserves a WeChat binding and retires old Room routing and pending replies on upgrade", async () => {
     if (!db.available) return;
     const real = join(import.meta.dirname, "..", "migrations");
-    for (const migration of loadMigrations(real).filter(item => item.version < "0029")) {
+    const migrations = loadMigrations(real);
+    for (const migration of migrations.filter(item => item.version < "0023")) {
       writeFileSync(join(dir, basename(migration.path)), migration.sql, "utf8");
     }
+    // The historical WeChat cutover is now part of the composed 0023 migration.
+    // Insert the legacy fixture between the two parts of the current SQL.
+    const composed = migrations.find(item => item.version === "0023")!;
+    const cutover = composed.sql.indexOf('ALTER TABLE "personal_notification_connectors" RENAME COLUMN "room_reply_model" TO "home_reply_model"');
+    expect(cutover).toBeGreaterThan(0);
+    writeMigration("0023", "wechat_before_cutover", composed.sql.slice(0, cutover));
     await migrate(db.pool, dir);
     await db.pool.query(`INSERT INTO users (id,email,display_name,registration_source,status,created_at,updated_at)
       VALUES ('wechat-user','wechat@example.test','WeChat','system','active',now(),now());
@@ -82,9 +89,8 @@ describe("server migration runner", () => {
       INSERT INTO wechat_room_inputs (id,user_id,generation,vendor_message_id,route_revision,status,reply_context_ref)
         VALUES ('old-reply','wechat-user','fixture-generation','42','old-revision','pending','old-context'),
                ('settled-reply','wechat-user','fixture-generation','43','old-revision','accepted',NULL)`);
-    const cutover = loadMigrations(real).find(item => item.version === "0029")!;
-    writeFileSync(join(dir, basename(cutover.path)), cutover.sql, "utf8");
-    expect((await migrate(db.pool, dir)).applied).toEqual(["0029"]);
+    writeMigration("0024", "wechat_cutover", composed.sql.slice(cutover));
+    expect((await migrate(db.pool, dir)).applied).toEqual(["0024"]);
     expect((await db.pool.query(`SELECT generation,secret_ref,ready,room_session_id,room_route_revision,home_reply_model
       FROM personal_notification_connectors WHERE user_id='wechat-user'`)).rows).toEqual([{
       generation: "fixture-generation", secret_ref: "fixture-secret-ref", ready: true,

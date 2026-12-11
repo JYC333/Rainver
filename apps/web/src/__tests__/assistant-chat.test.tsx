@@ -32,6 +32,11 @@ vi.mock('../api/client', () => ({
   runsApi: { get: runGetMock, turn: turnMock, followTurn: followMock },
   proposalsApi: { get: proposalGetMock },
   conversationInputApi: { uploadImage: vi.fn(), imageBlob: vi.fn(), deletePendingImage: vi.fn() },
+  // Only for the Agent Work provider: a quiet stream and accepted view reports.
+  agentAttentionApi: {
+    stream: vi.fn(async (_sink: unknown, options?: { signal?: AbortSignal }) => { await new Promise<void>(resolve => options?.signal?.addEventListener('abort', () => resolve(), { once: true })) }),
+    snapshot: vi.fn(), recordViews: vi.fn(async () => ({ read_count: 0, read_states: [] })), list: vi.fn(),
+  },
   // The composer's knowledge-retrieval switch: off, as for a new conversation.
   runtimeContextApi: {
     retrievalSwitch: vi.fn(async (scopeId: string) => ({ work_context_scope_id: scopeId, enabled: false, preferred_domains: [], setup_version: null })),
@@ -46,7 +51,16 @@ vi.mock('../contexts/SpaceContext', () => ({
 import AssistantChatPage from '../modules/agents/AssistantChatPage'
 import { agentsApi, conversationInputApi } from '../api/client'
 import { ApiRequestError } from '../api/transport'
+import { TurnReplyRefusedError } from '../api/conversation'
 import { readConversationDraft, writeConversationDraft } from '../modules/conversation/conversationDraft'
+import { AgentAttentionProvider } from '../modules/agent_work/AgentAttentionProvider'
+import { useLocalActivities } from '../modules/agent_work/useLocalActivity'
+
+/** What the Agent Work rows are told about this tab's in-flight commands. */
+function Hints() {
+  const hints = useLocalActivities()
+  return <output aria-label="Row hints">{hints.map(hint => `${hint.kind}:${hint.spaceId}:${hint.sessionId}:${hint.phase}:${hint.runIds.join('+')}`).join(' ')}</output>
+}
 
 const routerFuture = { v7_relativeSplatPath: true, v7_startTransition: true } as const
 
@@ -216,6 +230,7 @@ describe('AssistantChatPage conversation backends', () => {
     await screen.findByRole('textbox')
     messagesMock.mockResolvedValue([{id:'integration-result',space_id:'personal-1',session_id:'session-outcome',role:'system',content:'The isolated change is preserved.',created_at:'2026-11-07T16:28:51Z',metadata_json:{room_display:'system_notice',execution_event:'workspace_integration',execution_event_key:'integration:attempt:verification_failed',execution_details:{schema_version:'workspace_integration_notice.v1',run_id:'origin',integration_id:'integration',attempt_id:'attempt',change_set_id:'change',target_ref:'refs/heads/dev',outcome:'verification_failed',reason:'verification_unconfigured',repair_status:'succeeded',verification_status:'unconfigured',checks_passed:0,checks_failed:0,candidate_ready:true,preserved:true}}}])
     await act(async()=>{document.dispatchEvent(new Event('visibilitychange'))})
+    expect(messagesMock).toHaveBeenCalledWith('session-outcome', expect.objectContaining({ spaceId: 'personal-1' }), 'workspace_integration')
     expect(await screen.findByText('Verification incomplete · not integrated into dev')).toBeVisible()
     expect(screen.getByText(/No verification checks ran/)).toBeVisible()
     await act(async()=>{document.dispatchEvent(new Event('visibilitychange'))})
@@ -251,6 +266,31 @@ describe('AssistantChatPage conversation backends', () => {
     expect(backendsMock).toHaveBeenCalledWith('a1', expect.objectContaining({ spaceId: 'space-b' }))
   })
 
+  it('holds a sending hint on the Agent Space and conversation until the slow direct send is accepted, and drops it when refused', async () => {
+    let refuse!: (reason: unknown) => void
+    vi.mocked(agentsApi.chat).mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject }))
+    render(<MemoryRouter><AgentAttentionProvider userId="u1">
+      <ChatPanel agent={{ ...agent, space_id: 'space-b' } as never} initialSessionId="session-b" /><Hints />
+    </AgentAttentionProvider></MemoryRouter>)
+    const hints = screen.getByLabelText('Row hints')
+    const input = await enabledComposer()
+    fireEvent.change(input, { target: { value: 'hello B' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:pending:'))
+    await act(async () => refuse(new ApiRequestError('Refused', 400)))
+    await waitFor(() => expect(hints).toHaveTextContent(/^$/))
+    let accept!: () => void
+    vi.mocked(agentsApi.chat).mockImplementationOnce(async (_id, _body, options) => {
+      accept = () => options?.onAccepted?.({ session_id: 'session-b', run_id: 'run-b2' } as never)
+      return new Promise(() => {})
+    })
+    fireEvent.change(input, { target: { value: 'hello again' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:pending:'))
+    await act(async () => accept())
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:confirmed:run-b2'))
+  })
+
   it.each([false, true])('cancels B when returning to self-accepted A (StrictMode=%s)', async strict => {
     const changed = vi.fn()
     vi.mocked(agentsApi.chat).mockImplementation(async (_id, _body, options) => {
@@ -277,6 +317,20 @@ describe('AssistantChatPage conversation backends', () => {
     expect(bSignal.aborted).toBe(false)
     view.rerender(panel('session-a'))
     await waitFor(() => expect(bSignal.aborted).toBe(true))
+  })
+
+  it('shows saved prose while turn details are pending and guards sending until the check finishes', async () => {
+    messagesMock.mockResolvedValue([{ id: 'm2', role: 'assistant', content: 'Saved response', run_id: 'slow' }])
+    let finish!: (turn: unknown) => void
+    turnMock.mockReturnValue(new Promise(resolve => { finish = resolve }))
+    renderPage('/agents/a1/chat?session=slow-history')
+    expect(await screen.findByText('Saved response')).toBeVisible()
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'New request' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(agentsApi.chat).not.toHaveBeenCalled()
+    await act(async () => finish({ run_id: 'slow', state: 'blocked', blocked_on: 'authorization', parts: [] }))
+    expect(await screen.findByText('approval needed')).toBeVisible()
   })
 
   it('reads a reply\'s turn on reload without exposing completed tools', async () => {
@@ -627,6 +681,52 @@ describe('AssistantChatPage conversation backends', () => {
       expect(screen.queryByText('Could not complete')).not.toBeInTheDocument()
     })
 
+    /** A turn the server settled as failed by verification, after the runtime wrote its reply. */
+    const verificationFailed = (runId: string, text: string) => ({
+      ...turnOf(runId, 'failed', text),
+      parts: [
+        { type: 'text', index: 0, text, streamed: true },
+        { type: 'diagnostic', index: 1, level: 'error', text: 'Checks failed.', error_code: 'verification_failed' },
+      ],
+    })
+
+    it('keeps a reopened verification failure failed when its saved reply can no longer be read', async () => {
+      const userMessage = { id: 'm1', role: 'user', content: 'Check it.', metadata_json: null, run_id: 'run-verify' }
+      messagesMock
+        .mockResolvedValueOnce([userMessage])
+        .mockRejectedValue(new ApiRequestError('Session not found', 404))
+      turnMock.mockResolvedValue(turnOf('run-verify', 'working', 'Report written'))
+      followMock.mockImplementation(async (runId: string, options: { onTurn: (turn: unknown) => void }) => {
+        options.onTurn(turnOf(runId, 'working', 'Report written'))
+        return verificationFailed(runId, 'Report written')
+      })
+
+      renderPage('/agents/a1/chat?session=session-verify-refused')
+
+      await enabledComposer()
+      // Refused once, not read again; the server's failed verdict stands, with its reason.
+      expect(messagesMock).toHaveBeenCalledTimes(2)
+      expect(await screen.findByText('Could not complete')).toBeInTheDocument()
+      expect(screen.getAllByText(/Checks failed\./).length).toBeGreaterThan(0)
+    })
+
+    it('keeps a sent verification failure failed when its saved reply can no longer be read', async () => {
+      vi.mocked(agentsApi.chat).mockImplementationOnce(async (_agentId, _body, options) => {
+        options?.onAccepted?.({ ...acceptedDraftTurn, session_id: 'live-session', run_id: 'run-sent-verify' } as never)
+        options?.onTurn?.(verificationFailed('run-sent-verify', 'Report written') as never)
+        throw new TurnReplyRefusedError(new ApiRequestError('Session not found', 404), 'run-sent-verify', 'failed')
+      })
+      renderPage()
+      const input = await enabledComposer()
+      fireEvent.change(input, { target: { value: 'Check it' } })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      // The accepted session re-renders the list; wait for the settled message rather than the first frame.
+      await waitFor(() => expect(screen.getByText('Could not complete')).toBeInTheDocument())
+      // The reason is kept on the message as well as in its steps.
+      expect(screen.getAllByText(/Checks failed\./).length).toBeGreaterThan(0)
+      await waitFor(() => expect(input).not.toBeDisabled())
+    })
+
     it.each(['succeeded', 'degraded'] as const)('says, after a reload, why a %s Run whose reply was not delivered is not retried', async status => {
       messagesMock.mockResolvedValue([
         { id: 'm1', role: 'user', content: 'Do it once.', metadata_json: null, run_id: 'run-done' },
@@ -917,7 +1017,7 @@ describe('AssistantChatPage conversation backends', () => {
               { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: runId, state: 'done', blocked_on: null } },
             ])
         }
-        if (url.endsWith('/sessions/session-live/messages')) return messages()
+        if (url.endsWith(`/sessions/session-live/messages?reply_to_run=${runId}`)) return messages()
         return json({ error: { code: 'not_found', message: 'Not found' } }, 404)
       }) as typeof fetch
     }
@@ -982,11 +1082,11 @@ describe('AssistantChatPage conversation backends', () => {
 
   it('shows the selected eligible backend and enables chat', async () => {
     renderPage()
-    expect(await screen.findByPlaceholderText(/ask your assistant/i)).toBeInTheDocument()
+    expect(await enabledComposer()).toBeEnabled()
     // The backend picker is the shared `Select` (a listbox trigger), so what
     // is selected is what the trigger shows.
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /conversation backend/i })).toHaveTextContent('Managed · gpt-test')
+      expect(screen.getByRole('button', { name: /conversation backend/i })).toHaveTextContent('Managed · OpenCode · gpt-test')
     })
   })
 
@@ -1008,7 +1108,7 @@ describe('AssistantChatPage conversation backends', () => {
     renderPage('/agents/a1/chat?session=s1')
     expect(await screen.findByPlaceholderText(/ask your assistant/i)).toBeInTheDocument()
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /conversation backend/i })).toHaveTextContent('Subscription · claude_code')
+      expect(screen.getByRole('button', { name: /conversation backend/i })).toHaveTextContent('Subscription · Claude Code')
     })
     expect(backendsMock).toHaveBeenCalledWith('a1', expect.objectContaining({
       spaceId: 'personal-1',
@@ -1398,7 +1498,11 @@ describe('AssistantChatPage conversation backends', () => {
     fireEvent.change(input, { target: { value: 'edited while sending' } })
     pasteDraftImage(input, 'later.png')
     await screen.findByRole('button', { name: 'Remove later.png' })
+    expect(screen.getByText(/^sending/i)).toBeVisible()
     act(() => accept())
+    expect(screen.queryByText(/^sending/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    expect(screen.getByText('Thinking…')).toBeVisible()
     expect(input).toHaveValue('edited while sending')
     expect(screen.queryByRole('button', { name: 'Remove submitted.png' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Remove later.png' })).toBeInTheDocument()

@@ -76,7 +76,7 @@ export class UsageService {
     if (!Number.isFinite(projectionWindowDays) || projectionWindowDays < 1 || projectionWindowDays > 366) {
       throw new HttpError(422, "projection_window_days must be between 1 and 366");
     }
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     const preview = await this.repository.budgetPreview(filters, Math.trunc(projectionWindowDays));
     return {
       from: filters.from,
@@ -85,24 +85,46 @@ export class UsageService {
     };
   }
 
-  async summary(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
-    const result = await this.repository.aggregate(filters);
+  async dashboard(identity: UsageIdentity, input: UsageQueryInput, customDimensionKey?: string) {
+    const filters = this.filters(identity, input);
+    if (customDimensionKey !== undefined && (typeof customDimensionKey !== "string" || !isSafeDimensionKey(customDimensionKey))) {
+      throw new HttpError(422, "Invalid custom_dimension_key");
+    }
+    const customGroup = customDimensionKey ? `dimension:${customDimensionKey}` : null;
+    const limit = filters.limit ?? 100;
+    const firstPage = !filters.offset;
+    const sharesSubjects = firstPage && filters.groupBy === "subject";
+    const sharesDimension = firstPage && !!customGroup && filters.groupBy === customGroup;
+    const primary = this.repository.aggregate({ ...filters, limit: Math.max(limit, sharesSubjects ? 100 : 0, sharesDimension ? 50 : 0) });
+    const first = { ...filters, offset: 0 };
+    const [groups, points, dimensions, subjects, sessions, events, dimensionGroups, budget] = await Promise.all([
+      primary,
+      this.repository.timeseries({ ...first, granularity: "day" }),
+      this.repository.dimensions(first),
+      sharesSubjects ? primary : this.repository.subjects({ ...first, limit: 100 }),
+      this.repository.sessions({ ...first, limit: 100 }),
+      this.repository.eventPage({ ...first, limit: 25 }),
+      sharesDimension ? primary : customGroup ? this.repository.aggregate({ ...first, groupBy: customGroup, limit: 50 }) : null,
+      this.repository.budgetPreview({ ...first, limit: 8 }, 30),
+    ]);
+    const range = { from: filters.from, to: filters.to };
     return {
-      view: filters.view,
-      from: filters.from,
-      to: filters.to,
-      group_by: filters.groupBy ?? "provider",
-      totals: result.totals,
-      items: result.items,
-      total: result.total,
-      limit: filters.limit ?? 100,
-      offset: filters.offset ?? 0,
+      summary: summaryOut(filters, groups),
+      timeseries: { ...range, granularity: "day", group_by: filters.groupBy, items: points },
+      dimensions, subjects: subjectsOut(subjects), sessions, events: events.map(eventToOut),
+      dimension_summary: customGroup && dimensionGroups ? summaryOut({ ...first, groupBy: customGroup, limit: 50 }, dimensionGroups) : null,
+      budget_preview: { ...range, ...budget },
     };
   }
 
+  async summary(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
+    const filters = this.filters(identity, input);
+    const result = await this.repository.aggregate(filters);
+    return summaryOut(filters, result);
+  }
+
   async timeseries(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     const granularity = input.granularity ?? "day";
     const items = await this.repository.timeseries({ ...filters, granularity });
     return {
@@ -115,7 +137,7 @@ export class UsageService {
   }
 
   async events(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     const result = await this.repository.listEvents(filters);
     return {
       items: result.items.map(eventToOut),
@@ -126,33 +148,22 @@ export class UsageService {
   }
 
   async dimensions(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     return this.repository.dimensions(filters);
   }
 
   async subjects(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     const result = await this.repository.subjects(filters);
-    return {
-      items: result.items.map((item) => {
-        const [type, ...rest] = item.group_key.split(":");
-        return {
-          meter_subject_type: type || "unknown",
-          meter_subject_id: rest.join(":") || item.group_key,
-          totals: item.totals,
-          last_seen_at: item.last_seen_at,
-        };
-      }),
-      total: result.total,
-    };
+    return subjectsOut(result, filters.limit ?? 100);
   }
 
   async sessions(identity: UsageIdentity, input: UsageQueryInput): Promise<Record<string, unknown>> {
-    const filters = await this.filters(identity, input);
+    const filters = this.filters(identity, input);
     return this.repository.sessions(filters);
   }
 
-  private async filters(identity: UsageIdentity, input: UsageQueryInput): Promise<UsageQueryFilters> {
+  private filters(identity: UsageIdentity, input: UsageQueryInput): UsageQueryFilters {
     const range = dateRange(input.from, input.to);
     return {
       activeSpaceId: identity.spaceId,
@@ -187,6 +198,35 @@ export class UsageService {
       totals: await this.repository.operationalTotals(range),
     };
   }
+}
+
+function summaryOut(filters: UsageQueryFilters, result: Awaited<ReturnType<PgUsageRepository["aggregate"]>>) {
+  return {
+    view: filters.view,
+    from: filters.from,
+    to: filters.to,
+    group_by: filters.groupBy ?? "provider",
+    totals: result.totals,
+    items: result.items.slice(0, filters.limit ?? 100),
+    total: result.total,
+    limit: filters.limit ?? 100,
+    offset: filters.offset ?? 0,
+  };
+}
+
+function subjectsOut(result: Awaited<ReturnType<PgUsageRepository["subjects"]>>, limit = 100) {
+  return {
+    items: result.items.slice(0, limit).map((item) => {
+      const [type, ...rest] = item.group_key.split(":");
+      return {
+        meter_subject_type: type || "unknown",
+        meter_subject_id: rest.join(":") || item.group_key,
+        totals: item.totals,
+        last_seen_at: item.last_seen_at,
+      };
+    }),
+    total: result.total,
+  };
 }
 
 export function usageServiceFromConfig(config: ServerConfig): UsageService {

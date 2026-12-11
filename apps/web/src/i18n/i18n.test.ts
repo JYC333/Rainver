@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import i18n from './index'
-import './authenticated'
 
 function leafStrings(value: unknown, prefix = ''): Record<string, string> {
   if (typeof value === 'string') return { [prefix]: value }

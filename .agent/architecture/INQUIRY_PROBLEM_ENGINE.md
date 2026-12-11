@@ -13,6 +13,11 @@ when polling stops. An earlier result cannot replace an already displayed
 newer result. Explicit refreshes invalidate earlier reads, and switching
 workspace or session invalidates in-flight results. A failed quiet read leaves the current projection in place;
 a refused read clears it as soon as either request returns the refusal.
+In Linked Tasks, only the latest association-list request can update the
+list or its read error, including after a Task is created or linked. The existing
+Task picker loads one page at a time and discards reads superseded by a reset.
+The workspace uses its default association reason and keeps result-reference
+reasons with the result being viewed.
 
 ## Authority and storage
 
@@ -253,6 +258,11 @@ Its strict schema requires the original kind and statement, preserves typed
 state/parent fields and retains independent producer uniqueness. It is distinct
 from `inquiry.create_thread`, the Agent-only origin/grant-bound legacy tool:
 no human/Agent authority is inferred across these entries.
+
+On a selected Inquiry thread, **Copy link for Notes** copies the Project
+workspace's thread link. **Citing notes** returns active, readable Notes
+that use that link in a saved paragraph. The return link highlights that
+paragraph. See the [Notes guide](../modules/knowledge-base.md).
 
 ## Human workspace operation adapters and retained Agent commands
 

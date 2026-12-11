@@ -22,6 +22,7 @@ import {
 import { PgMemoryProposalRepository } from "./proposalRepository.js";
 import { hasProjectBoundRead, hasSensitivePluginRead, readRunContextTaint } from "../runs/contextTaint.js";
 import { projectBoundConsentIds } from "../plugins/coreDataTools.js";
+import { personalContextHoldsOtherSpaces } from "../agents/personalModelSources.js";
 
 /**
  * Memory's Agent tool surface — `memory.remember` and `memory.revise`
@@ -86,6 +87,9 @@ export function registerMemoryDirectWriteExecutors(
   // Gmail — itself or as an inherited conversation taint — remembers nothing, not even by proposal.
   const assertNoProjectBoundRead = async (tx: Queryable) => {
     if (hasProjectBoundRead(await runTaint(tx), projectBoundConsentIds())) throw new HttpError(422, PROJECT_BOUND_REASON);
+    // ADR 0013: Team rows given to the personal Assistant's model stay with that turn; copying them
+    // into the person's own Memory would take them out of the Team unannounced.
+    if (await personalContextHoldsOtherSpaces(tx, run)) throw new HttpError(422, TEAM_CONTEXT_REASON);
   };
   const inheritedSensitivity = (value: unknown) => {
     const rank = ["normal", "sensitive", "restricted", "highly_restricted"];
@@ -95,6 +99,8 @@ export function registerMemoryDirectWriteExecutors(
   const PERSONA_TAINT_REASON = "This Run read sensitive plugin data; what you have become cannot be changed from it.";
   const PROJECT_BOUND_REASON = "This conversation holds content from the person's Gmail, which stays in this Project's conversations. "
     + "Nothing from it is remembered; say it in your reply instead.";
+  const TEAM_CONTEXT_REASON = "This conversation holds content from a Team Space, which stays with that Team. "
+    + "Nothing is remembered from this conversation while it does; say it in your reply instead.";
   const INHERITED_REASON = "This Run read sensitive plugin data, so this memory carries that sensitivity and needs the person.";
 
   const proposeCreate = async (tx: Queryable, command: Record<string, unknown>, reason: string) => {

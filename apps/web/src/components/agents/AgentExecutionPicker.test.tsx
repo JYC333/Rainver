@@ -5,7 +5,7 @@ import { agentsApi } from '../../api/client'
 import { AgentExecutionPicker } from './AgentExecutionPicker'
 
 vi.mock('../../api/client', () => ({
-  agentsApi: { list: vi.fn(), listRuntimeProfiles: vi.fn(), conversationBackends: vi.fn(), saveConversationSessionConfig: vi.fn() },
+  agentsApi: { get: vi.fn(), list: vi.fn(), listRuntimeProfiles: vi.fn(), conversationBackends: vi.fn(), saveConversationSessionConfig: vi.fn() },
 }))
 vi.mock('../../core/spaceNav', async () => ({ SpaceLink: (await import('react-router-dom')).Link }))
 
@@ -25,6 +25,7 @@ it('waits for both reads and releases profile loading when the selected Agent is
   vi.mocked(agentsApi.list).mockReturnValue(new Promise(resolve => { finish = () => resolve([]) }))
   vi.mocked(agentsApi.listRuntimeProfiles).mockReturnValue(new Promise(() => {}))
   const view = render(picker('agent'))
+  expect(agentsApi.list).toHaveBeenCalledWith({ status: 'active', limit: '100', created_by_user_id: 'owner' }, { spaceId: 'space' })
   await act(async () => { finish() })
   expect(screen.getByRole('status')).toBeInTheDocument()
   view.rerender(picker(''))
@@ -69,4 +70,55 @@ it.each(['current', 'changed'] as const)('applies a save response only to the cu
   await act(async () => { finish() })
   if (scope === 'changed') expect(onChange).not.toHaveBeenCalled()
   else expect(onChange).toHaveBeenCalledExactlyOnceWith({ agent_id: 'agent', runtime_profile_id: 'profile', session_config: [] })
+})
+
+it('names the bound Assistant and profile even when they are outside the editable options', async () => {
+  vi.mocked(agentsApi.get).mockResolvedValueOnce({ id: 'assistant-id', name: 'Space Assistant', status: 'active' } as never)
+  vi.mocked(agentsApi.listRuntimeProfiles).mockResolvedValueOnce([
+    { id: 'profile-id', name: 'Existing profile', enabled: false },
+  ] as never)
+  vi.mocked(agentsApi.conversationBackends).mockResolvedValueOnce({ options: [] } as never)
+  render(<MemoryRouter><AgentExecutionPicker
+    spaceId="space" userId="owner" profileLocked
+    value={{ agent_id: 'assistant-id', runtime_profile_id: 'profile-id' }} onChange={vi.fn()}
+  /></MemoryRouter>)
+  expect(await screen.findByText(/Space Assistant/)).toBeInTheDocument()
+  expect(screen.getByText(/Existing profile/)).toBeInTheDocument()
+  expect(screen.queryByText(/No enabled configuration available/)).not.toBeInTheDocument()
+  expect(screen.getByRole('alert')).toHaveTextContent('The bound execution is unavailable')
+  expect(screen.queryByText(/configured defaults apply/i)).not.toBeInTheDocument()
+  expect(agentsApi.get).toHaveBeenCalledWith('assistant-id', { spaceId: 'space' })
+})
+
+it('reports an archived bound Agent as unavailable when profiles cannot be read', async () => {
+  vi.mocked(agentsApi.get).mockResolvedValueOnce({ id: 'archived-agent', name: 'Archived Agent', status: 'archived' } as never)
+  vi.mocked(agentsApi.listRuntimeProfiles).mockRejectedValueOnce(new Error('Not found'))
+  vi.mocked(agentsApi.conversationBackends).mockResolvedValueOnce({ options: [] } as never)
+  render(<MemoryRouter><AgentExecutionPicker
+    spaceId="space" userId="owner" profileLocked
+    value={{ agent_id: 'archived-agent', runtime_profile_id: 'profile-id' }} onChange={vi.fn()}
+  /></MemoryRouter>)
+  expect(await screen.findByText(/The bound execution is unavailable/)).toBeInTheDocument()
+  expect(screen.getByText(/Archived Agent/)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument()
+})
+
+it('drops old session options when switching profiles without a validity callback', async () => {
+  const onChange = vi.fn()
+  vi.mocked(agentsApi.list).mockResolvedValueOnce([])
+  vi.mocked(agentsApi.listRuntimeProfiles).mockResolvedValueOnce([
+    { id: 'old', name: 'Old profile', enabled: true, runtime_key: 'opencode', provider_binding: {} },
+    { id: 'new', name: 'New profile', enabled: true, runtime_key: 'opencode', provider_binding: {} },
+  ] as never)
+  vi.mocked(agentsApi.conversationBackends).mockResolvedValueOnce({ options: [] } as never)
+  render(<MemoryRouter><AgentExecutionPicker
+    spaceId="space" userId="owner" onChange={onChange}
+    value={{ agent_id: 'agent', runtime_profile_id: 'old', session_config: [
+      { id: 'mode', type: 'select', category: 'mode', value: 'old-mode' },
+    ] }}
+  /></MemoryRouter>)
+  await screen.findByText(/Old profile/)
+  fireEvent.click(screen.getByRole('button', { name: 'Runtime configuration' }))
+  fireEvent.click(await screen.findByRole('option', { name: /New profile/ }))
+  expect(onChange).toHaveBeenCalledWith({ agent_id: 'agent', runtime_profile_id: 'new' })
 })

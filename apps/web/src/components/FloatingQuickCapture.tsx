@@ -179,8 +179,8 @@ export function FloatingQuickCapture() {
   }
 
   return (
-    <div
-      className="fixed bottom-[calc(5rem+var(--app-safe-bottom))] right-5 md:bottom-5 md:right-[clamp(1.25rem,calc(1.25rem+var(--project-content-right-inset,0px)),calc(100vw-var(--project-content-left-edge,0px)-1.25rem-360px))] z-40 w-[min(360px,calc(100vw-2.5rem))] rounded-xl border border-border bg-card shadow-2xl"
+    <section aria-label={t('capture.quick')}
+      className="fixed bottom-[calc(12rem+var(--app-safe-bottom))] right-5 max-h-[calc(100dvh-13rem-var(--app-safe-bottom))] overflow-y-auto md:bottom-[4.75rem] md:max-h-[calc(100dvh-6rem)] md:right-[clamp(1.25rem,calc(1.25rem+var(--project-content-right-inset,0px)),calc(100vw-var(--project-content-left-edge,0px)-1.25rem-360px))] z-40 w-[min(360px,calc(100vw-2.5rem))] rounded-xl border border-border bg-card shadow-2xl"
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
@@ -288,6 +288,6 @@ export function FloatingQuickCapture() {
             : t('capture.review_explanation')}
         </p>
       </div>
-    </div>
+    </section>
   )
 }

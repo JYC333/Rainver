@@ -99,6 +99,7 @@ export const deadlines = schema.table('application_deadlines', {
   taskId: text('task_id'),
   /** When the date (or kind) was last set: the person's edit (now) or the receipt time of the Gmail message that set it. */
   dateChangedAt: timestamp('date_changed_at', {withTimezone: true}).notNull().defaultNow(),
+  attended: boolean('attended').notNull().default(false),
   ...stamps,
 }, t => [
   primaryKey({columns: [t.spaceId, t.userId, t.projectId, t.id]}),

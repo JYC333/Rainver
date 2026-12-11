@@ -2,7 +2,7 @@
  * Gmail V2 monitors: the owner's private rules, their sync cursor row, the
  * proposal applier that creates them, the owner's commands, the wake-up of a
  * background sync and retention. Every writer takes the Gmail lock order:
- * active person → owner + Space mutex → connection → monitor / sync rows.
+ * active person → owner mutex → connection → monitor / sync rows.
  *
  * Privacy is structural, as for connections: every read and write is keyed
  * by the caller as owner; another person's monitor — a Project owner's or a
@@ -20,7 +20,7 @@ import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js
 import { type Queryable } from "../../routeUtils/common.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
 import { canReadProject } from "../../projects/access.js";
-import { gmailLockedNow, lockGmailOwnerSpace } from "./gmailConnections.js";
+import { gmailLockedNow, lockGmailOwner } from "./gmailConnections.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { parseGmailMonitorCriteria } from "./gmailMonitorCriteria.js";
 import { GMAIL_SYNC_LIMITS } from "./gmailSyncContract.js";
@@ -75,10 +75,10 @@ async function otherActiveMonitors(db: Queryable, connectionId: string, exceptId
     [connectionId, exceptId])).rows.length > 0;
 }
 
-/** Owner lock prefix for every monitor write: person, then the owner + Space mutex. */
+/** Owner lock prefix for every monitor write: person, then the owner mutex. */
 async function lockOwner(db: Queryable, identity: Identity): Promise<void> {
   try { await lockActivePerson(db, identity.spaceId, identity.userId); } catch { throw hidden(); }
-  await lockGmailOwnerSpace(db, identity);
+  await lockGmailOwner(db, identity);
 }
 
 async function lockOwnedMonitor(db: Queryable, identity: Identity, monitorId: string): Promise<MonitorRow> {

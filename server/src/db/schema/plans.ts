@@ -40,7 +40,6 @@ export const plans = pgTable("plans", {
   updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
   index("ix_plans_space_status_updated").using("btree", table.spaceId.asc().nullsLast(), table.status.asc().nullsLast(), table.updatedAt.desc().nullsLast()),
-  index("ix_plans_source_task_id").using("btree", table.sourceTaskId.asc().nullsLast()),
   index("ix_plans_root_run_id").using("btree", table.rootRunId.asc().nullsLast()),
   unique("uq_plans_source_task_id").on(table.sourceTaskId),
   unique("uq_plans_id_space_id").on(table.id, table.spaceId),

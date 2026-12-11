@@ -1,7 +1,7 @@
-import type { AgentAttentionPage, AgentAttentionQueryInput, AgentAttentionReadState, AgentAttentionStreamFrame } from '@rainver/protocol'
-import { AgentAttentionQuerySchema } from '@rainver/protocol'
+import type { AgentAttentionPage, AgentAttentionQueryInput, AgentAttentionReadState, AgentAttentionStreamFrame, AgentWorkItem } from '@rainver/protocol'
+import { AgentAttentionQuerySchema, attentionUnreadBadge } from '@rainver/protocol'
 import { agentAttentionApi, ApiRequestError } from '../../api/client'
-import { sameReadingRevision } from './readingSubjectKey'
+import { readingSubjectKey, sameReadingRevision } from './readingSubjectKey'
 export type AttentionError = 'denied' | 'offline' | 'failed'
 export function failureKind(error: unknown): AttentionError {
   // 409 is `account_switched`: this tab's account is no longer the browser's, and retrying cannot change that.
@@ -13,9 +13,34 @@ export const PERSONAL_QUERY = queryKey({})
 type ListState = { page: AgentAttentionPage | null; error: AttentionError | null; loading: boolean }
 export type AttentionEntry = { key: string; state: ListState; pages: number; listeners: Set<() => void>; request?: AbortController; token: number; dirty: boolean; lastRefresh: number; timer?: ReturnType<typeof setTimeout> }
 export const FILTER_REFRESH_MS = 5000
+const MAX_VIEW_RECEIPTS = 1000
+
+const indexReads = (states: readonly AgentAttentionReadState[]) => new Map(states.map(state => [readingSubjectKey(state.subject), state]))
+const unreadCount = (items: readonly AgentWorkItem[]) => items.reduce((count, item) => count + Number(attentionUnreadBadge(item)), 0)
+const viewReceiptKey = (spaceId: string, { subject }: AgentAttentionReadState) =>
+  JSON.stringify([spaceId, readingSubjectKey(subject), subject.revision, subject.kind === 'run_result' ? subject.attempt_id : null])
+
+function reconcileReads(item: AgentWorkItem, bySubject: ReadonlyMap<string, AgentAttentionReadState>) {
+  const reads = item.read_states.map(old => {
+    const next = bySubject.get(readingSubjectKey(old.subject))
+    const confirmsDerivedRead = next && old.state_version === next.state_version && old.unread && !old.manual_unread && !next.unread
+    return next && (old.state_version < next.state_version || confirmsDerivedRead) && sameReadingRevision(old.subject, next.subject) ? next : old
+  })
+  if (reads.every((read, index) => read === item.read_states[index])) return item
+  const unread = reads.some(read => read.unread) || Boolean(item.runs_next_cursor && item.unread)
+  const attributed = new Set(reads.flatMap(read => read.conversation_session_id ? [read.conversation_session_id] : []))
+  const stillUnread = new Set(reads.flatMap(read => read.unread && read.conversation_session_id ? [read.conversation_session_id] : []))
+  const unread_session_ids = item.unread_session_ids && [...new Set([
+    ...item.unread_session_ids.filter(id => unread && (item.runs_next_cursor || !attributed.has(id))),
+    ...stillUnread,
+  ])].sort()
+  return { ...item, read_states: reads, unread, unread_session_ids }
+}
 
 /** One account lifetime: a personal stream window and only mounted filtered windows. */
 export class AttentionStore {
+  private localReceipts = new WeakSet<AgentAttentionReadState>()
+  private viewReceipts = new Map<string, AgentAttentionReadState>()
   entries = new Map<string, AttentionEntry>()
   listeners = new Set<() => void>()
   state = { unread: 0, needsYou: 0, freshness: 'connecting', version: '', seq: 0 }
@@ -36,6 +61,25 @@ export class AttentionStore {
   }
   emit(entry?: AttentionEntry) { for (const listener of entry?.listeners ?? this.listeners) listener() }
   set(entry: AttentionEntry, next: Partial<ListState>) { entry.state = { ...entry.state, ...next }; this.emit(entry) }
+  private acceptPage(entry: AttentionEntry, page: AgentAttentionPage, next: Partial<ListState> = {}) {
+    // An in-flight list read or precomputed stream frame may precede a
+    // committed view receipt. Preserve newer decisions only for matching rows.
+    const previous = new Map(entry.state.page?.items.map(item => [item.work_key, item.read_states.filter(state => this.localReceipts.has(state))]))
+    this.set(entry, { ...next, page: { ...page, items: page.items.map(item => {
+      const states = previous.get(item.work_key)
+      const held = states?.length ? reconcileReads(item, indexReads(states)) : item
+      const receipts = held.read_states.flatMap(state => {
+        const receipt = this.viewReceipts.get(viewReceiptKey(item.space_id, state))
+        return receipt ? [receipt] : []
+      })
+      return receipts.length ? reconcileReads(held, indexReads(receipts)) : held
+    }) } })
+  }
+  private adjustUnread(delta: number) {
+    if (!delta || !this.state.version) return
+    this.state = { ...this.state, unread: Math.max(0, this.state.unread + delta) }
+    this.emit()
+  }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   begin() { this.state = { ...this.state, seq: 0, freshness: 'connecting' }; this.emit() }
   status(freshness: string, error?: AttentionError) {
@@ -43,6 +87,7 @@ export class AttentionStore {
     if (error) for (const entry of this.entries.values()) this.set(entry, { error })
   }
   deny() {
+    this.viewReceipts.clear()
     this.state = { unread: 0, needsYou: 0, freshness: 'denied', version: '', seq: 0 }; this.emit()
     for (const entry of this.entries.values()) { clearTimeout(entry.timer); entry.timer = undefined; entry.request?.abort(); entry.token++; this.set(entry, { page: null, loading: false, error: 'denied' }) }
   }
@@ -51,7 +96,8 @@ export class AttentionStore {
     if (live && frame.seq !== this.state.seq + 1) return false
     if (frame.type === 'attention.denied') { this.deny(); return true }
     const changed = frame.version !== this.state.version
-    this.state = { unread: frame.unread_count, needsYou: frame.counts?.needs_you ?? frame.page?.counts.needs_you ?? this.state.needsYou,
+    this.state = { unread: !changed && !frame.page ? this.state.unread : frame.unread_count,
+      needsYou: frame.counts?.needs_you ?? frame.page?.counts.needs_you ?? this.state.needsYou,
       freshness: live ? 'live' : 'snapshot', version: frame.version, seq: live ? frame.seq : 0 }; this.emit()
     const personal = this.entry(PERSONAL_QUERY)
     if (!frame.page && frame.counts && personal.state.page) this.set(personal, { page: { ...personal.state.page, counts: frame.counts } })
@@ -60,9 +106,12 @@ export class AttentionStore {
       // invalidate any older list response before replacing it with the stream page.
       clearTimeout(personal.timer); personal.timer = undefined; personal.request?.abort(); personal.token++
       personal.pages = 1; personal.dirty = false
-      this.set(personal, { page: frame.page, loading: false, error: null })
-    } else if (frame.page && personal.pages === 1 && !personal.state.loading) this.set(personal, { page: frame.page, error: null })
-    else if ((frame.page || personal.state.error || changed && personal.pages > 1) && personal.listeners.size) this.invalidate(personal)
+      this.acceptPage(personal, frame.page, { loading: false, error: null })
+      this.adjustUnread(unreadCount(personal.state.page!.items) - unreadCount(frame.page.items))
+    } else if (frame.page && personal.pages === 1 && !personal.state.loading) {
+      this.acceptPage(personal, frame.page, { error: null })
+      this.adjustUnread(unreadCount(personal.state.page!.items) - unreadCount(frame.page.items))
+    } else if ((frame.page || personal.state.error || changed && personal.pages > 1) && personal.listeners.size) this.invalidate(personal)
     if (changed || frame.type === 'attention.snapshot' || frame.type === 'attention.resync') for (const entry of this.entries.values()) if (entry.key !== PERSONAL_QUERY && entry.listeners.size) {
       if (frame.type === 'attention.snapshot' || frame.type === 'attention.resync') void this.refresh(entry)
       else this.invalidate(entry)
@@ -97,7 +146,7 @@ export class AttentionStore {
       }
       if (!current()) return
       entry.pages = cursor ? entry.pages + 1 : pages
-      this.set(entry, { page: { ...next, items: cursor && entry.state.page ? [...entry.state.page.items, ...items.filter(item => !entry.state.page!.items.some(old => old.work_key === item.work_key))] : items } })
+      this.acceptPage(entry, { ...next, items: cursor && entry.state.page ? [...entry.state.page.items, ...items.filter(item => !entry.state.page!.items.some(old => old.work_key === item.work_key))] : items })
     } catch (cause) {
       if (current()) { const error = failureKind(cause); this.set(entry, { error, ...(error === 'denied' ? { page: null } : {}) }) }
     } finally {
@@ -108,15 +157,34 @@ export class AttentionStore {
     }
   }
   update(workKey: string, state: AgentAttentionReadState) {
-    for (const entry of this.entries.values()) if (entry.state.page) this.set(entry, { page: { ...entry.state.page, items: entry.state.page.items.map(item => {
-      if (item.work_key !== workKey) return item
-      // PATCH may finish after a newer source revision or reading decision has
-      // already arrived through the stream. Neither may be replaced by it.
-      const reads = item.read_states.map(old => sameReadingRevision(old.subject, state.subject)
-        && old.state_version < state.state_version ? state : old)
-      if (reads.every((read, index) => read === item.read_states[index])) return item
-      return { ...item, read_states: reads, unread: reads.some(read => read.unread) || Boolean(item.runs_next_cursor && item.unread) }
-    }) } })
+    this.updateReads(item => item.work_key === workKey, [state])
   }
-  close() { this.closed = true; for (const entry of this.entries.values()) { clearTimeout(entry.timer); entry.timer = undefined; entry.request?.abort(); entry.token++ }; for (const entry of this.entries.values()) entry.state = { page: null, error: null, loading: false }; this.listeners.clear(); this.state = { unread: 0, needsYou: 0, freshness: 'connecting', version: '', seq: 0 } }
+  confirmViews(spaceId: string, states: AgentAttentionReadState[]) {
+    if (this.closed || !states.length) return
+    // A filtered first read can have no prior row to carry the local receipt.
+    // Keep a bounded account-local overlay for those in-flight windows.
+    for (const state of states) {
+      const key = viewReceiptKey(spaceId, state)
+      if ((this.viewReceipts.get(key)?.state_version ?? -1) > state.state_version) continue
+      this.viewReceipts.delete(key)
+      this.viewReceipts.set(key, state)
+    }
+    while (this.viewReceipts.size > MAX_VIEW_RECEIPTS) this.viewReceipts.delete(this.viewReceipts.keys().next().value!)
+    this.updateReads(item => item.space_id === spaceId, states)
+  }
+  private updateReads(matches: (item: AgentWorkItem) => boolean, states: readonly AgentAttentionReadState[]) {
+    if (this.closed) return
+    for (const state of states) this.localReceipts.add(state)
+    const bySubject = indexReads(states)
+    for (const entry of this.entries.values()) {
+      const page = entry.state.page
+      if (!page) continue
+      const items = page.items.map(item => matches(item) ? reconcileReads(item, bySubject) : item)
+      if (items.some((item, index) => item !== page.items[index])) {
+        this.set(entry, { page: { ...page, items } })
+        if (entry.key === PERSONAL_QUERY) this.adjustUnread(unreadCount(items) - unreadCount(page.items))
+      }
+    }
+  }
+  close() { this.closed = true; this.viewReceipts.clear(); for (const entry of this.entries.values()) { clearTimeout(entry.timer); entry.timer = undefined; entry.request?.abort(); entry.token++ }; for (const entry of this.entries.values()) entry.state = { page: null, error: null, loading: false }; this.listeners.clear(); this.state = { unread: 0, needsYou: 0, freshness: 'connecting', version: '', seq: 0 } }
 }

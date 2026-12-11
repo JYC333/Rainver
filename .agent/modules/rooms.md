@@ -43,12 +43,18 @@ task/audit authority, not a second conversation UI.
   SYSTEM_ACTIONS "Agent and Room commands"
 - Discussions and the per-conversation message queue (`room_discussions`,
   `room_queued_messages`, `server/src/db/schema/roomDiscussions.ts`)
+- The description of how a person's message text was entered
+  (`room_message_text_origins`, same schema file; `rooms/messageTextOrigin.ts`,
+  see "Message text origin"), and the predicate of the messages the personal
+  Assistant's model may be given (`rooms/modelTranscript.ts`)
 - `RoomService` — room/conversation creation, membership, message dispatch (`server/src/modules/rooms/service.ts`)
 - Thread references — content picked from another thread or an imported
   session, copied once with provenance and a disclosure gate
   (`server/src/modules/rooms/threadReferences.ts` resolves and gates;
   `server/src/modules/rooms/referenceService.ts` prepares before the
   transaction and copies inside it; the endpoint stays on `RoomService`)
+- Room send reads the published Project brief and shared attention for the Agent.
+  The full Overview additionally reads active operations and folder availability for its page.
 - `RoomConversationTitleService` — immediate zero-cost first-message titles plus an
   asynchronous low-token `room_conversation_title` provider-task refinement;
   the sending user's eligible default Provider is the fallback, and a Space
@@ -90,6 +96,9 @@ task/audit authority, not a second conversation UI.
   `stopDiscussion` / `extendDiscussion` (`apps/web/src/api/client.ts`) and
   watches the detail's wave Run ids, including later rounds dispatched by
   hidden messages; see the Rendering section of `architecture/CONVERSATION.md`.
+  Stop and extend acknowledge the command before refreshing discussion details
+  and the transcript. A failed refresh reports that the change was applied.
+  The transcript reads referenced discussions by ID when the recent list omits them.
 
 Cross-Project specialist use grants remain valid only while the issuing current
 Agent owner is an active Space/Room member and can read and write this Project.
@@ -115,7 +124,12 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
   **Conversations | Members** switch and **New conversation**. It never
   selects a conversation on the person's behalf; `?room=&conversation=` deep
   links still open that conversation directly, and `new=1` opens an
-  unstarted draft.
+  unstarted draft. Each entry of the browser's history is its own draft even
+  at the same address: the page keeps the draft's identity in the entry's
+  history state (`roomDraft`), which its in-place address changes keep, so
+  going back or forward reaches that entry's draft and no other's. **New
+  conversation** on the unstarted draft already open keeps it; elsewhere it
+  opens a new draft entry.
 - `New Room` sits on the index for a viewer who can write the Project.
   Opening one is a dialog, not a form on the page: it asks who
   can see the Room, because the audience is what a Room is
@@ -131,7 +145,25 @@ A `room_only` Project Agent without a visible Room opens the Rooms index.
 - Conversation lists are ordered by their latest visible transcript message time
   descending, falling back to creation time for empty conversations, then id.
   Title refinement does not affect this order. The Project sidecar picker and
-  Room list refresh metadata every five seconds while visible, showing a spinner
+  Room list poll metadata after five seconds. The first page can send `known_revision`; the server applies the current Room and conversation audience checks and compares a viewer-specific revision of visible rows. A warm poll reads indexed
+  generations for the Room, its Space, and its relevant conversation and Run-group activity buckets
+  in the same read snapshot as the Room access check. Committed direct writes and truncations
+  invalidate the internal generations. The visible revision stays the same when only hidden
+  content changes. A transaction can reuse a stamp from its own time or earlier.
+  Recycle-bin stamps also expire at the first visible purge deadline.
+  The revision is scoped to the viewer, Room, lifecycle list and page size.
+  An unchanged first page skips the remaining pages. A changed multipage list publishes
+  only after every page reports the same visible revision. One reader (`readRoomConversations`) does this
+  for the background refresh and the Room page's own first load alike: a page at another revision restarts
+  the read once without a known revision, and pages of two revisions are never spliced into one list. Each
+  background read reports one of three outcomes
+  (`useRoomConversationRefresh`): `complete` (the whole list at one revision, with when it was requested),
+  `incomplete` (the pages disagreed on two consecutive attempts — no list, never an empty one, with when the
+  last attempt was requested; the next read starts over) or `unchanged` (the last complete list still stands:
+  it carries that list exactly as the server returned it for the revision, never one merged with other reads,
+  and when this read was requested). A read told `unchanged` without holding that list reads again without a
+  known revision. The Room page drops nothing on `incomplete`, and applies `unchanged` as the whole list as of
+  its own request; the Project sidecar ignores `unchanged` and shows no rows until a complete list arrives. A list its owner disowns (`onRefresh` answers `false`) is not taken as the poll's known revision; the Room page takes every list. Consecutive unchanged reads back off to 30 seconds. Returning to the foreground or saving conversation settings refreshes immediately. Hidden tabs suspend polling. The list shows a spinner
   while any Agent Run in the conversation (including its collaboration groups)
   is not terminal, including queue, cancellation and review/dependency waits.
   Provider-only title jobs do not count as Agent execution. The Room list and
@@ -272,8 +304,10 @@ Room conversation summaries:
   Room turn has the resource tools to follow the link — so the `delegation_result`
   message, the continuation and its retry job all hand it on; a turn whose
   instruction carries such a link is granted the resource tools that read it. A Manager that *did* wait is unaffected — that
-  case already resumes through the dependency-wait path and
-  never reaches this second notification. `research.start_acquisition`
+  case resumes through the dependency-wait path. Both the initial completion
+  notification and its retry use the durable resume event to skip results
+  already delivered by a wait, even after the waiting Run settles.
+  `research.start_acquisition`
   reports the same way: `research_pipeline_outcome` (started, the question
   failing FINER assessment, or a stage failure) and `research_workflow_terminal`
   (the Operation's own later `failed`, `completed`, or `waiting_review`) — see
@@ -359,7 +393,7 @@ seven days. Removal is limited to content the conversation owns:
 
 - deleted: queued turns, Folder access grants, message input parts, file
   snapshots, input resources (shared resource blobs stay for the existing
-  unreferenced-blob sweep), discussions no Run group points at, and every
+  unreferenced-blob sweep), message text origins, discussions no Run group points at, and every
   message that is not an anchor; message media is marked deleted for the
   existing media retention sweep, which unlinks the files;
 - kept: Runs and their steps, Run groups, Activity records, execution
@@ -379,6 +413,12 @@ seven days. Removal is limited to content the conversation owns:
 
 Provenance that names a purged message by id (for example a Proposal's
 `source_message_ids`) keeps the id but can no longer resolve its text.
+An old Room reference is answered by its source without locking it: after the
+history is read, the aggregate checks that each source it used is still
+unpurged (`stillAnswerable`, `runs/contextTaint.ts`), so a purge that committed
+between the source's state and the history read from it makes the answer
+incomplete rather than empty. Restore, deletion, purge and the source's own
+turns never wait on such a read.
 
 **Legacy deleted rows.** Conversations deleted before migration
 `0026_room_conversation_recycle_bin` have `status = 'deleted'` with no
@@ -446,7 +486,82 @@ excluded by the canonical Room transcript predicate; pagination,
 runtime-context tails and both conversation surfaces therefore agree that the
 replaced error is not history the person must read. Drafts are kept in
 destination-scoped sessionStorage as validated logical references;
-they never contain image bytes, absolute Host paths, or credentials.
+they never contain image bytes, absolute Host paths, or credentials. A new
+conversation's draft is scoped to its draft (`draftId` on `ConversationSurface`;
+the Room page passes its history entry's draft), so one draft never restores
+another's text. The shared `ConversationSurface` carries what is written,
+picked and being set up across a change of conversation only when the draft
+shown becomes the conversation its own setup created, with the caller still
+naming the same draft; any other change — another conversation, another
+draft, that conversation reached another way, the Project chat panel's
+switcher — starts a new lifetime with nothing carried into it.
+<a id="draft-setup"></a>A draft's setup (`room.conversation.create`) is asked under one idempotency
+key per draft and request (`conversation/draftSetupKey.ts`, kept in
+sessionStorage). Its two steps are kept apart, both inside
+`roomsApi.createConversation`: the command, sent as
+`POST /api/v1/actions/room.conversation.create` with the draft's
+`Idempotency-Key` (body `room_id`, `reuse_open_draft: false`), then the
+person's read of what it created, a plain
+`GET /api/v1/rooms/:roomId/conversations/:sessionId/messages?limit=1` in the
+receipt's Space that carries no idempotency key and is never itself replayed.
+When the command's answer was lost or failed for the moment (a dropped
+connection, a 5xx), asking again from that draft repeats the same POST under
+the same key, the operation record answers with the conversation already
+made, and nothing is made twice. A refusal of such a repeat (403/404/422, or
+a 401) says nothing of what the earlier request made — the server authorizes
+the repeat and its answer anew — so the draft does not drop the key: the
+composer says the setup may already have created a conversation and asking
+again was refused, beside **Set up as a new conversation**, and once access
+is back a setup still holding that key asks under it and is answered with
+the conversation the first request made. A 401 usually ends that: a 401 the
+transport (`api/transport.ts`) answers with `auth:required` — any
+control-plane 401 except an `operation_unavailable` code, a refused password
+sign-in, an aborted request, or a request begun before a sign-out already
+handled — makes `AuthContext` sign the tab out for re-authentication and run
+`clearAuthenticatedBrowserState` (`lib/sessionResidue.ts`), which empties
+this tab's sessionStorage, the stored draft setup keys and receipts with the
+drafts' text. After such a 401 nothing promises that a stored key or receipt
+still answers for its draft: after signing in again a draft asks under a new
+key, and nothing in the draft records whether the earlier request made a
+conversation; the Room's list shows any it made. A sign-out or an account change clears the same storage.
+Authentication itself is unchanged by this. Once the command has answered,
+the draft keeps that receipt with its key the moment it arrives — before the
+read of the conversation or of the Room's roster, and whether or not the
+person is still on that draft; a key asked anew since keeps nothing of an
+older answer — and whatever the read of the conversation answers (refused,
+failing for the moment, missing), every later setup from it only repeats
+that read, however long after, without asking the command again, for as
+long as the receipt is held (an ordinary 401, above, clears the stored one).
+Until a read authorizes it, nothing of it is shown or opened, and the
+composer says the setup already created a conversation it could not open,
+beside **Set up as a new conversation**. The key is dropped once the draft
+has become its conversation, when the command is refused on the key's first
+request (401/403/404/422 — nothing was ever created under it), or when the
+person explicitly sets the draft up anew; another draft, or another request,
+asks under its own.
+When storage refuses a write (full, or private mode), the page keeps that
+draft's record in a module-level map; that record, not an older stored one,
+answers only in this page and only for the same draft and the same request
+(another request from it gets a new key); the stored copy is removed where
+storage allows.
+That record lives only as long as the loaded page: a reload or a closed tab
+loses it, so nothing carries it across a refresh. It is not registered
+in-memory residue, so the 401 clearing above does not remove it, but nothing
+relies on it surviving a sign-out. A terminal operation record becomes due
+for the server's hourly scheduled cleanup (`operation_request_retention`,
+`server/src/modules/systemActions/operations/retention.ts`) seven days after
+it finished, so the browser replays a POST without a receipt only within
+`DRAFT_SETUP_REPLAY_WINDOW_MS` of the key's first request (seven days less an
+hour; a record without that time counts as expired). Past it such a setup
+asks nothing: the composer says the draft may already have become a
+conversation and to check the Room's list, and only **Set up as a new
+conversation** asks again, under a new key. A held receipt has no such
+deadline: its keyless GET still runs after it, and the server still checks
+that the person may see the conversation.
+These composer prompts and **Set up as a new conversation** exist only while
+that draft is shown and its record is held. A 401 answered with
+`auth:required` leaves the draft for sign-in, and nothing promises that the
+prompt reappears after signing in again.
 What a Room turn, its retry, a delegated child and a summary handoff actually
 send the runtime — matched against their Delivery and Invocation Snapshot — is
 accepted end to end in [Runtime Context](runtime-context.md#joined-acceptance).
@@ -716,7 +831,20 @@ Agents it holds is independent of that.
   Project. `roomAudience`, `conversationAudienceColumnsSql` and
   `ROOM_AUDIENCE_SQL` (Room list, detail, Project list sections) all use it,
   so a label never omits an unenrolled mainline reader and never names
-  somebody who lost the Project. The Rooms index `person_count` counts with the
+  somebody who lost the Project. `ROOM_AUDIENCE_SQL` aggregates the names and
+  their user ids in one ordered pass (display name, then id); `RoomDetail`
+  carries the names, and the personal Assistant's `rooms.get` read also the
+  ids (`other_member_ids`, internal to that read, never in the browser body or
+  a mutation response), so a released detail is attributed to exactly the
+  people it names. The conversation list's model read (`rooms.conversations`)
+  has its own query (`listConversationRecords`: the same Room gate and
+  audience predicate, each conversation's own record with
+  `audience_other_member_ids` from `conversationAudienceIdsSql`, ordered by
+  `created_at DESC, id DESC`, no message, Run, count or revision), so the
+  browser list, its activity order and its revision are unchanged; see
+  `agents.md` for what the personal Assistant is given of a conversation (its
+  own record, never its title or last update) and that it is given no message
+  text. The Rooms index `person_count` counts with the
   same predicate (the viewer included), so its number matches the names. The web names a frozen conversation's own
   audience in the desktop and mobile Room headers, the Project chat panel and
   the Project conversation list; a phone drawer that lists a Room's
@@ -747,6 +875,41 @@ security boundary, not a convenience: `instructed_by_user_id` is the retrieval
 viewer identity. It does not select or replace the Conversation's CLI runtime;
 all speakers use the same pinned Conversation × Agent runtime while retaining
 their own authorization and attribution (`modules/agents.md`, ADR 0008).
+
+After the Room and conversation read checks, each visible human message carries
+the display name for its stored `user_id`. The page, single-message read, and
+send response use the same projection. It also applies to readable messages
+from people who have since left the Room.
+
+## Message text origin
+
+The Room send records, in the transaction that writes a person's message, how
+its text was entered as the sender's own composer describes it
+(`room_message_text_origins`, migration 0054, `rooms/messageTextOrigin.ts`;
+`SendRoomMessageRequest.text_origin`): `typed` when every character was typed
+into the composer's editor, `appended` otherwise. `ConversationSurface` sends
+`appended` when appended text (a long paste, text file or voice transcript) is
+non-empty, and when the draft took a paste or drop into the editor however
+short, a dictation, a restored stored draft, or an undo or redo in the editor
+(`RoomMessageComposer` `onUntypedInput`: ProseMirror's `paste`/`drop` `uiEvent`
+or a history transaction, which can bring back a cleared paste, another
+draft or a sent message). `draftNotTypedRef` is cleared only when a draft that
+held text is emptied. A queued send keeps the description in its stored
+request and the queued release records it when it posts
+(`RoomMessageQueue.post`; never for an external input).
+
+The row is written only by `dispatchRoomMessage` for a person's message it has
+just inserted (no existing message, no WeChat reply) with no input parts, and
+only when the send described its input. It is bound to the message, its Space,
+conversation and author, and to the SHA-256 of the stored text, read from the
+message row itself. Every other path records nothing, and neither does any
+message written before the table existed.
+
+It is a description only. A client's word about how its own text was entered
+proves nothing about where the text came from, so no read is admitted or
+refused by it: the browser's transcript, notices and what the personal
+Assistant's model may be given (`modelRoomMessageSql`, [AGENTS](agents.md)) are
+all decided by what the server itself recorded when it wrote the message.
 
 ## Addressing and routing a message
 
@@ -792,6 +955,144 @@ unless that is clearly unnecessary (`agentGroups/service.ts`,
 the message the same way; a retry keeps the targets still in the Room. A
 selected Skill is checked against the effective recipients — the manager under
 coordination.
+
+A recipient can be chosen before the message is written: the Project chat
+panel opened by `openProjectChat` with `recipientAgentId` (a plugin setup), or
+the Room page opened with `?recipient=<agent id>` (the personal Assistant's
+Rooms tab, [agents.md](agents.md#account-personal-assistant)). Both become the
+shared conversation's `recipientAgentId`. The Room page reads `recipient` once,
+together with the destination it came with — the `conversation` it names, or
+the new conversation (`new=1`, then the conversation that draft becomes) — all
+from the one address that navigation opened, also when the Room page was
+already open, and removes only `recipient` from it
+(`agent_groups/roomRecipient.ts`). Choosing the same Agent again is a new
+choice. It applies only
+there: opening another conversation, starting a new one or leaving the Room
+drops it, and coming back does not revive it. A new conversation's recipient
+belongs to the one draft the handoff's address opened — that history entry —
+and to the conversation that draft's own setup makes of it; another draft of
+the same Room, even at the same `new=1` address (the person going back or
+forward in the history), and a conversation an earlier draft became take no
+recipient. A setup answers only for the draft it was started in: once the
+person has left that draft its answer never opens a conversation, rewrites the
+address or replaces the draft now shown. An address without a
+conversation or `new=1` hands over no recipient. In the Project chat panel
+the Agent goes with what that `openProjectChat` opened, and only when the read
+it started is of the Room and Project it named — a named Room refused
+(403/404) falls back to the mainline without it, and a read that fails drops
+it. Each handoff and each read of the panel takes the next read generation, so
+a handoff at once makes every read already out an old one: whatever such a
+read answers — the Room, a refusal, the fallback to the mainline, same Room or
+another — neither takes up nor drops that handoff, nor moves the panel. The
+same holds for what else reports on the panel: the Room's list poll stamps
+each read with the generation it was asked under — none, when it is asked
+while a read of the panel is under way — and a list or refusal counts only
+when both asked and answered under the same settled read: one asked before
+the latest handoff or read, asked while a read was under way (even when it
+answers after that read settled), or answering while a read is under way,
+changes nothing — not the list, the remembered conversation, the selection,
+the handoff, nor the revision the poll asks from next — and the poll goes on
+to report for itself; the
+open conversation's own refusal counts only while no read is under way. When
+the panel's current read finds a Room refused — its own read, or the current
+list poll, since the list is read as the viewer of the Room itself — the
+recipient handed over for that Room goes at once, before the reload (the whole
+Project's, when the Project itself is refused), so access coming back by then,
+or the person choosing that Room again, brings nothing of it back; only a new
+handoff does. A refusal of the open conversation alone leaves it: the reload
+decides. The recipient goes with: the
+conversation it names (none, when that one is not readable there, and
+then no new draft either), else the conversation the panel opens (a plugin
+setup names none), else a new draft — a new one, so a
+setup an earlier draft started cannot carry the recipient off — and then the
+conversation that draft's own setup makes. Another conversation or draft shown
+in the panel — one picked in its switcher, a new thread — takes no recipient
+from it; back on the conversation or draft it went with, it is there again, as
+that draft's text is (`projects/sidecar/ProjectChatSidecar.tsx`). The panel
+keeps one new-conversation draft per Room for the browser tab; once it has
+become its conversation, the next new thread is a new draft. The composer says
+"New messages go to <Agent>" with **Clear recipient**, and a message that
+addresses nobody goes directly to that Agent as its one recipient segment.
+While a discussion is active, a chosen recipient (and each new choice of it)
+starts the composer on **Ordinary message**, so the discussion never silently
+takes the message. The line describes the decision the send itself uses
+(`conversation/roomSendDecision.ts`), in its order: a mention inside a
+sentence sends it to the Room manager to arrange first ("not directly to
+<Agent>", unless the chosen Agent is the manager); an opening address sends it
+to the Agents named — still "New messages go to <Agent>" when that is the
+chosen Agent, the names when it is among others, "…not <Agent>" otherwise.
+A message that joins the **Current discussion** is not sent to the chosen Agent
+by default: the server dispatches `discussion_id` with the message's own route
+(the Agents an opening address names, otherwise the manager) and then makes it
+part of the discussion, so the line says both — "joins the current discussion
+and goes to <names>", with "…not <Agent>" when the chosen Agent is not among
+them (and, naming nobody, that **Ordinary message** sends it to the chosen
+Agent). While the Agent would take the
+message but is not an active participant of the conversation, the send is held
+with guidance to add it in Conversation settings. A `conversation` the page cannot show
+(archived, deleted, refused or not in the person's list) is reported as
+unavailable with **Back to conversations**; the page never opens a new draft
+in its place, so nothing written there can go to a conversation the person did
+not choose. Only the Room's complete list says a conversation is not there —
+the Room's own load or a `complete` or `unchanged` background refresh, either of which also
+settles a list the older pages had left incomplete — and a recipient handed
+over for it is then dropped at once, so a later refresh that lists it again
+opens it without that recipient. Every list read goes through one merge,
+ordered by when each read was requested: the newest request is the answer.
+A read requested before the complete list already applied — the Room's own
+load whose older pages answer or fail late, a partial page, an incomplete
+refresh — changes nothing. A complete list requested before the page created
+a conversation, sent into it or read it — including that conversation's own
+read below, even while its full message page is still out — keeps that
+conversation (and its composer and recipient) until a later list shows it;
+one requested after is the answer, and drops it at once even while other
+reads of the Room are still out. In the same way a complete list answers for
+the conversation the address names only if it was requested after the page
+began asking about it — after the handoff to it was made and after its own
+read was sent, on any **Try again** (a retry ends the earlier read's verdict,
+not that it was asked): a list requested earlier that answers first leaves
+that read to decide (a refusal from it still makes it unavailable at once),
+and one requested later decides, dropping its recipient even while that read
+is out. The handoff is taken up while its address first renders, together with
+its recipient, its count and that moment, so a conversation handed over on a
+Room page already holding an older complete list is read on its own once
+rather than judged by that list.
+While the list is
+incomplete — its older pages still being read, or failed for the moment, or
+the background refresh's pages disagreed — a
+`conversation` missing from it is not called unavailable on that alone: the
+page shows it loading and reads that conversation on its own (its first
+message page, which returns the conversation record). Entering the Room at a
+conversation (or `new=1`), including the first entry from the Assistant, the
+page shows the Room as soon as its details and first conversation page are
+authorized, so that read starts without waiting for, or being blocked by, the
+older pages. Readable and active, it joins the list and opens with its
+handed-over recipient; refused (401/403/404) or no longer active, it is
+unavailable and its recipient is dropped; failing for the moment, it says it
+could not be loaded this time, with **Try again** and no composer, and keeps
+its recipient, so a later read that lists it opens it with that recipient.
+That verdict belongs to one read — of that conversation, at that retry, for
+the handoffs made up to it: leaving the conversation, retrying, or a new
+handoff of the same conversation reads it again, and an earlier read's
+refusal, even one arriving late, never drops a newer handoff.
+When the Room's older conversation pages fail for the moment (a 503 or a
+dropped connection, not a refusal) after the opened conversation was shown,
+it stays open with its recipient, and the list says **Older conversations
+could not be loaded** with **Try again**, which reads the list again without
+closing it. A refusal (401/403/404) of the Room's reads — its details, its
+first conversation page, or an older page the opened conversation did not
+wait for — drops what was read of it, including the handed-over recipient and
+the composer, when it arrives — the Room details and its first conversation
+page are read together, and each one's refusal acts even when the other failed
+first for the moment or has not answered — so a later successful read does not
+bring the old handoff back. The same holds for a refusal of a background
+refresh or of the open conversation's reads: every handoff to that Room made up
+to it goes, including one for a new conversation (`new=1`, no conversation yet);
+the person choosing again
+afterwards is a new handoff; a read replaced by a newer one, for a Room since
+left, or for a conversation since left changes nothing. Opening the page sends nothing; the person's send is the ordinary
+Room send, checked by the server like any other (`AgentGroupsPage.test.tsx`,
+`room-handoff.browser.mjs`).
 
 ## Ordinary send into an active turn
 
@@ -910,7 +1211,7 @@ transcript to reflect the current state.
 
 The Room roster is the available Agent set. A conversation's persistent participants
 are the `participating` bindings in `session_conversation_backends`, intersected
-with the active Room roster. Initialization copies Room defaults once; adding an
+with the active Room roster. Initialization copies the effective defaults once; adding an
 Agent to a Room or editing `rooms.conversation_defaults_json` never enrolls it in
 an already initialized conversation. Before initialization the person can exclude
 specialists without configuring their runtime. The managed manager stays selected.
@@ -919,6 +1220,10 @@ Room Members → **New conversation defaults** saves per-Agent participation, ru
 profile and native session options through `room.defaults.save`. The defaults are
 validated against current Room use authority and the selected runtime's advertised
 options. They do not change Agent ownership, Project grants or reusable profiles.
+Leaving a runtime unset inherits that Agent's [Project default model](../architecture/PROJECTS.md#project-agents)
+when it is available on the selected Host. An explicitly selected Room runtime
+with no model selection uses its own runtime default. Participation can be edited
+independently of model inheritance.
 An empty stored default list retains the existing initial-roster behavior. Saves
 are authorized per-Agent patches: the editor submits only explicitly touched entries
 (including clearing a runtime/model selection), retaining and not revalidating
@@ -928,7 +1233,8 @@ is incremented on save and provides CAS under the Room lock; stale saves return
 409. The settings read filters entries by Agent usage permission: authorized Room members
 can read that Agent’s saved shared model defaults and profile ID even if the profile
 or model is unavailable to them. This does not grant use of another person’s Host.
-General Room projections redact profile/model choices. Defaults on another
+General Room projections, including the Room list (`GET /api/v1/rooms`),
+redact profile/model choices. Defaults on another
 Host never move execution there: initialization uses a unique verified compatible
 candidate on the selected Host or requests a selection. The Primary Workspace is
 selected separately. The same Profile can run in another
@@ -1067,21 +1373,24 @@ ownership of the Session. Saves do not start or alter a Run.
 Ordinary Room messages and delegated children load the target member's saved
 options when no explicit request snapshot is supplied. They never inherit a
 coordinator's model. Historical per-member Run selections are a read-only
-fallback until the first explicit save; an explicitly saved empty array resets
-to conversation defaults. For Host-native Claude, Rainver uses Opus when
-there is no saved model or the saved choice is the legacy Default option.
-The Host catalog supplies the available choices, but its current Claude model
-does not set Rainver's default. Each created Run freezes its own selections. Retry keeps
-the original Run request; subsequent new runs read current saved settings.
-For a native ACP conversation, a change from the resumed session's current
-model requires a recorded occupancy within both 4,096 tokens and a quarter
-of the reported context window. This bounds the estimated cold-cache history
-cost. If occupancy is missing or over budget, the turn reports that the switch
-needs a handoff and preserves the session without sending a prompt. This check
-runs at execution so it sees the latest settled occupancy.
+fallback for non-model options until the first explicit save. An explicitly
+saved empty array resets to conversation defaults. For Host-native sessions,
+an unset model uses the CLI or ACP session's own model, and the picker offers
+Runtime default. Choosing Runtime default passes the default option if the
+live adapter exposes it. Each created Run freezes its own selections.
+A missing cached picker choice does not erase the saved model; the live
+session must acknowledge it before the prompt is sent. New runs read current
+saved settings. Retry keeps the original request unless it refused a model
+handoff before sending the prompt. In that case a person's retry uses the
+conversation's current saved model, the same message and original non-model
+selections.
+Manual native ACP chat can change the model of the resumed session at any
+recorded occupancy. The adapter must still acknowledge the requested model
+before the prompt is sent. Automated changes keep the cold-cache occupancy
+guard of both 4,096 tokens and a quarter of the reported context window.
 
 Only a selection sent with the request itself is strict (422 when the backend
-does not advertise it). A saved, inherited or retried selection the runtime
+does not advertise it). A saved, inherited or retried non-model selection the runtime
 has since withdrawn — a CLI or adapter update removed the option or value — is
 dropped and the runtime keeps its default, so later turns and delegations do
 not fail until someone re-saves (`sessions/sessionConfig.ts`
@@ -1089,8 +1398,8 @@ not fail until someone re-saves (`sessions/sessionConfig.ts`
 `model_override_json.acp_session_config_dropped`, `RunTurn.model_selection.dropped`
 shows it on the turn, and the settings control marks a saved value its
 backend no longer offers. The saved value itself is kept, and applies again
-if the runtime offers it again. Host-native Claude conversation models are
-preserved for live validation. If Claude cannot confirm that model, the Run
+if the runtime offers it again. Named Host-native conversation models are
+preserved for live validation. If the runtime cannot confirm that model, the Run
 stops before sending the prompt. The saved choice remains available to edit.
 
 ## Project state context
@@ -1325,7 +1634,22 @@ Internal execution instructions (`room_display = internal`) are excluded from
 that preview and count, as they are from the transcript. Reading it enrols
 the viewer in the mainline exactly as opening the Project does. It backs the
 Conversations destination in the Project shell; the Rooms page stays the full
-per-Room surface.
+per-Room surface. `enrol=false` is the pure read for surfaces that list a
+Project without entering it (the Agent Work conversation directory): the same
+Project read gate and membership/audience rows, but no mainline enrolment and no
+roster revision, so it lists only Rooms the viewer is already in. Each page
+also returns `list_version`, the digest of the whole list it was cut from, read
+with `total` and the page in one statement (`listPageSql`; null only for an
+empty list, kept for a page past the end), so a client joins pages only of one
+unchanged list. Audience, roster, message count and running state are computed
+for the page's rows only. `list_version` is page-level: items are built field
+by field and never carry it. A row's `is_running` (unfinished agent Runs of the
+conversation, not counting Runs held for review) comes with `running_runs`,
+the Runs it rests on and the database-owned `status_version` each had, from one
+read (`PgRunRepository.conversationRunningRuns`), so a client can tell a later
+state of those Runs from a late answer about an earlier one. The Runs named are
+only those the viewer can read (the Run read SQL plus the domain Run read gate);
+when any of them is unreadable the field is `null` and only `is_running` is said.
 
 A Project **viewer** is a Project member and is therefore in the mainline, and
 may converse there. A viewer may ask the Project's Assistant "is this one done?"
@@ -1600,7 +1924,7 @@ thread, archived with the thread — and needs no per-thread slot, no per-turn i
 and no new acquisition path.
 
 Grains: a whole conversation (carried as its summary), specific messages, a
-whole imported session (its `imported_history_summaries` row), specific
+whole imported session (original-history lookup), specific
 imported records, or one briefing highlight (`briefing_highlight`, resolved by
 `informationDigest/briefing/followUp.ts`). A briefing highlight stays in its
 briefing's scope and is non-disclosable: no confirmation lets it reach anyone
@@ -1618,8 +1942,10 @@ the transcript is replayed. References are attached through
 `POST /rooms/:roomId/conversations/:sessionId/references` after an explicit
 Conversation draft exists; sending is always addressed to that Conversation.
 
-An imported session is summarized into `imported_history_summaries`, one row
-per session, because a session's records are fixed.
+A whole imported session reference contains a source label and lookup
+instructions. A live Run can explicitly search or page its original records via the conversation history tools when a whole-session
+reference is on the active branch and all current readers still have full
+source access. A confirmed disclosure of the copy grants no original access.
 
 ### Disclosure is confirmed, and names who gains
 
@@ -1684,11 +2010,33 @@ version — is checked against its source conversation, transitively, and each
 entry its old list names must be found there with the same owner. When the
 reads cannot all be determined (more than 100 distinct, malformed read
 metadata of any kind — a non-list, an invalid entry or version, a malformed
-Run taint —, an old entry not found at its source, a gone source, older
+Run taint —, an old entry not found at its source, a gone or purged source, older
 shared Gmail text, more than 50 conversations to follow) the attach is
 refused (409 `reference_sensitive_reads_unresolved`), reflection makes no
 Memory, and a new Run of that conversation inherits an unknown-owner Gmail
 read (and an unverifiable entry's plugin read with unknown owner).
+A conversation copy (`thread`, `messages`) also records the source
+conversation's other source facts (`source_facts`: the owners of ordinary
+private content, personal Memory grant ids and personal plugin reads with
+their owners, whoever brought them in; `source_facts_version: 2`), aggregated
+by `conversationSourceFacts` from every Run of the source and every copy that
+landed in it, so a later Run where the copy lands inherits them and is
+weighed against its own instructing person — a same-audience copy needs no
+confirmation but never washes them out. An older reference without them is
+answered by its source, transitively; one marked `1` keeps its record and is
+answered by its source too; older shared Gmail text counts its sender's private
+content. Run summaries are read by the shared rules of
+`SECURITY_AND_ACCESS_BOUNDARIES.md` (attachment history for older source-owner
+lists, malformed summaries never read as nothing). When they cannot all be
+determined (a malformed record or Run summary, a gone or purged source, more than 100 of
+a kind, too long a chain) the attach
+is refused (409 `reference_source_facts_unresolved`) and a new Run of that
+conversation inherits an unknown-owner read. The provenance's
+`source_project_id`, `sensitive_reads`, `source_facts` and their versions are
+the server's inheritance record: the Room message read
+(`listRoomMessages`/`roomMessageById`, through `messageToOut`) omits them, so
+readers see the copy, its source link and who attached it, never whose data its
+source held.
 Malformed read metadata is never read as "no reads": `parseRunContextTaint`
 turns an invalid `plugin_reads` into an unknown-owner Gmail read, and a
 top-level `context_taint_json` that does not parse at all (JSON null, an
@@ -1708,13 +2056,8 @@ can never be read as the person having confirmed what it contains.
 
 ### Cost and ordering
 
-An imported session's summary is generated **on demand** — when a whole-session
-reference needs one and none exists — in the attach path but before the
-transaction opens, because it is a model call and the attach holds the Room
-row lock. It is metered to the session's *owner*, so the caller must first
-prove they can read that session and reach the destination Room; both gates
-run before anything is spent. See
-[imported-sessions.md](imported-sessions.md).
+Attaching a whole imported session records its source and lookup instructions.
+Source access is checked when the Run searches or reads its original records.
 
 A reference is written strictly before the message it arrives with, on a
 timestamp floored above the conversation's own maximum, so a thread reads in
@@ -2121,7 +2464,22 @@ is slow to answer is decided on the cached reading.
   `personal: true` opens, or reuses, the caller's personal Room in that Project
 - `POST /api/v1/rooms/:roomId/conversations` — explicitly open a Conversation
   draft and its execution preflight; this is the only way to create a Room
-  Conversation
+  Conversation. By default (`room.conversation.create`, also through the
+  generic action entry) the caller's newest unused set-up draft of the Room
+  is returned rather than duplicated; `reuse_open_draft: false` always creates
+  a new one, which the browser's setup of a new conversation (Room page and
+  Project chat panel) sends, so choices made for it never land in an older
+  empty conversation. Admission is the same either way. The browser's
+  [draft setup](#draft-setup) sends that command through the generic action
+  entry (`POST /api/v1/actions/room.conversation.create`) under one
+  `Idempotency-Key` per draft and request, then reads the conversation with a
+  keyless `GET .../conversations/:sessionId/messages?limit=1`. The browser
+  stops replaying a POST without a receipt seven days less an hour after the
+  key's first request; the server's terminal operation records become due for
+  scheduled cleanup seven days after they finished. A held receipt's keyless
+  GET may continue past that deadline and is still checked for visibility. An
+  `auth:required` 401 clears the stored key and receipt with the tab's
+  sessionStorage and leaves the draft
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/archive` — archive an
   idle Conversation
 - `POST /api/v1/rooms/:roomId/conversations/:sessionId/restore` — restore an
@@ -2145,7 +2503,8 @@ is slow to answer is decided on the cached reading.
   visible replies through the normal Room transcript read.
 - `GET /api/v1/projects/:projectId/conversations` — the Project's list of
   conversations across the viewer's Rooms, with `empty_rooms`; enrols the
-  viewer in the mainline
+  viewer in the mainline unless `enrol=false` (a pure read that changes no
+  roster); `list_version` versions the whole list for page joining
 - `GET /api/v1/projects/:projectId/mainline-room` — the Project's mainline
   Room, enrolling the viewer on first open
 - `GET /api/v1/projects/:projectId/rooms` — the Rooms index: the Rooms the

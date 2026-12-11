@@ -47,11 +47,7 @@ interface PolicyForm {
   sameEnvelopeRepairAutoApply: boolean
 }
 
-function formatMiB(bytes: number): string {
-  const value = bytes / (1024 * 1024)
-  if (Number.isInteger(value)) return String(value)
-  return value.toFixed(value < 0.01 ? 6 : value < 1 ? 3 : 2).replace(/0+$/, '').replace(/\.$/, '')
-}
+const BYTES_PER_MIB = 1024 * 1024
 
 function formFromPolicy(policy: CustomSourceSpacePolicy): PolicyForm {
   return {
@@ -59,7 +55,7 @@ function formFromPolicy(policy: CustomSourceSpacePolicy): PolicyForm {
     defaultCapturePolicy: policy.default_capture_policy,
     defaultRetentionPolicy: policy.default_retention_policy,
     allowedDomainsText: policy.allowed_domains.join('\n'),
-    downloadMiB: formatMiB(policy.download_bytes_max),
+    downloadMiB: String(policy.download_bytes_max / BYTES_PER_MIB),
     credentialedSourcesAllowed: policy.credentialed_sources_allowed,
     sameEnvelopeRepairAutoApply: policy.same_envelope_repair_auto_apply,
   }
@@ -75,7 +71,7 @@ function parseDomains(text: string): string[] {
 function parseDownloadBytes(value: string): number {
   const mib = Number(value)
   if (!Number.isFinite(mib) || mib <= 0) throw new Error('Download max must be a positive MiB value')
-  const bytes = Math.round(mib * 1024 * 1024)
+  const bytes = Math.round(mib * BYTES_PER_MIB)
   if (bytes < 1024 || bytes > 104_857_600) throw new Error('Download max must be between 1 KiB and 100 MiB')
   return bytes
 }
@@ -273,7 +269,7 @@ export function CustomSourceSpacePolicyPanel() {
               <input
                 id="custom-source-download-max"
                 type="number"
-                min="0.000977"
+                min={1024 / BYTES_PER_MIB}
                 max="100"
                 step="any"
                 value={form.downloadMiB}

@@ -1,5 +1,5 @@
 import {InquiryMutationError} from "./operationErrors.js";
-import { assertProblemReferences } from "./problemReferences.js";
+import { assertProblemReferences, referenceReadableSql } from "./problemReferences.js";
 import { ProblemPrimaryIntentSchema } from "@rainver/protocol";
 import { checkProblemVersion, closeRoundFact, lockProblem, problemCommandKey, problemRound, refreshProblem, replayProblemCommand, saveProblemCommand, startPrimary } from "./problemFacts.js";
 import { assertLinkTypeAllowed } from "../ontology/validation.js";
@@ -306,12 +306,21 @@ export class InquiryIterationService {
   async listIterations(identity: SpaceUserIdentity, projectId: string, threadId: string): Promise<Record<string, unknown>[]> {
     await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     await assertThreadReadable(this.db, identity, projectId, threadId, "read_content");
+    // The references an Iteration names are given only when the reader may read every one of them, as a round
+    // closeout's (`referenceReadableSql`); references never grant access, and a reference of another shape is withheld.
+    const unreadable = `EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(i.input_refs_json)='array' THEN i.input_refs_json ELSE '[null]'::jsonb END) ref
+      WHERE NOT COALESCE(${referenceReadableSql("ref", "$4", "i.space_id", "i.project_id")},false))`;
     const rows = await this.db.query(
-      `SELECT i.* FROM inquiry_iterations i
+      `SELECT i.id, i.space_id, i.project_id, i.thread_id, i.round_number, i.trigger_kind, i.trigger_ref,
+              CASE WHEN ${unreadable} THEN '[]'::jsonb ELSE i.input_refs_json END AS input_refs_json,
+              ${unreadable} AS input_refs_withheld,
+              i.previous_position_json, i.new_position_json, i.confidence_delta, i.change_summary,
+              i.reasoning_summary, i.unresolved_gaps, i.created_by_user_id, i.created_by_run_id, i.created_at
+         FROM inquiry_iterations i
          JOIN inquiry_threads t ON t.object_id = i.thread_id AND t.space_id = i.space_id
         WHERE i.space_id = $1 AND i.project_id = $2 AND i.thread_id = $3
         ORDER BY i.created_at DESC`,
-      [identity.spaceId, projectId, threadId],
+      [identity.spaceId, projectId, threadId, identity.userId],
     );
     return rows.rows;
   }

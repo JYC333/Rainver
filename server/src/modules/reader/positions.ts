@@ -156,8 +156,12 @@ const appearance = defineScopedSetting({
 /** Reader appearance in the person's own user settings (no Space, Project or document in it). */
 export class ReaderAppearanceSettings {
   constructor(private readonly db: Queryable) {}
-  async get(identity: SpaceUserIdentity): Promise<ReaderAppearance> {
-    return (await new ScopedSettingsStore(this.db).get(appearance, identity.userId)).value;
+  get(identity: SpaceUserIdentity): Promise<ReaderAppearance> {
+    return this.forUser(identity.userId);
+  }
+  /** The same read by the person alone (the personal Assistant's `reader_appearance` account selector). */
+  async forUser(userId: string): Promise<ReaderAppearance> {
+    return (await new ScopedSettingsStore(this.db).get(appearance, userId)).value;
   }
   async set(identity: SpaceUserIdentity, body: unknown): Promise<ReaderAppearance> {
     const parsed = ReaderAppearanceSchema.safeParse(body);

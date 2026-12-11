@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -53,7 +53,7 @@ beforeEach(() => {
   vi.mocked(notesApi.list).mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 })
   vi.mocked(knowledgePromotionApi.summary).mockResolvedValue({
     pending: 0, promotion: 0, revalidation: 0, no_impact: 3,
-    summary: '3 source changes were checked with no review required.',
+    summary: '3 revalidation results needed no review.',
   })
   vi.mocked(knowledgePromotionApi.openPacket).mockResolvedValue({
     id: 'packet-1', status: 'open', created_at: new Date(0).toISOString(), candidates: [],
@@ -82,6 +82,41 @@ describe('Decision and Knowledge Review Project surfaces', () => {
       framing: '',
       source_thread_ids: ['thread-1'],
     }))
+  })
+
+  it('keeps the latest Case selection when an older request completes late', async () => {
+    const first = { id: 'case-x', title: 'Case X', status: 'open' } as never
+    const second = { id: 'case-y', title: 'Case Y', status: 'open' } as never
+    let resolveFirst!: (row: never) => void
+    vi.mocked(decisionCasesApi.list).mockResolvedValue([first, second])
+    vi.mocked(decisionCasesApi.get).mockImplementation((_projectId, id) => id === 'case-x'
+      ? new Promise(resolve => { resolveFirst = resolve })
+      : Promise.resolve(second))
+    renderPage('/projects/project-1/decisions', <DecisionAreaPage />)
+
+    fireEvent.click(await screen.findByRole('button', { name: /Case Y/ }))
+    await screen.findByRole('heading', { name: 'Case Y' })
+    await act(async () => resolveFirst(first))
+    expect(screen.getByRole('heading', { name: 'Case Y' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Case X' })).toBeNull()
+  })
+
+  it('refreshes the latest selection when a save on another Case completes', async () => {
+    const first = { id: 'case-x', title: 'Case X', status: 'open' } as never
+    const second = { id: 'case-y', title: 'Case Y', status: 'open' } as never
+    let finishSave!: (value: never) => void
+    vi.mocked(decisionCasesApi.list).mockResolvedValue([first, second])
+    vi.mocked(decisionCasesApi.get).mockImplementation(async (_projectId, id) => id === 'case-x' ? first : second)
+    vi.mocked(decisionCasesApi.addOption).mockImplementation(() => new Promise(resolve => { finishSave = resolve }))
+    renderPage('/projects/project-1/decisions', <DecisionAreaPage />)
+
+    fireEvent.change(await screen.findByPlaceholderText('Add option'), { target: { value: 'New option' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add option' }))
+    fireEvent.click(screen.getByRole('button', { name: /Case Y/ }))
+    await screen.findByRole('heading', { name: 'Case Y' })
+    await act(async () => finishSave({} as never))
+    expect(decisionCasesApi.get).toHaveBeenLastCalledWith('project-1', 'case-y')
+    expect(screen.getByRole('heading', { name: 'Case Y' })).toBeInTheDocument()
   })
 
   it('stays on the Case the person switched to after acting on it, even when ?open= named another', async () => {
@@ -115,7 +150,7 @@ describe('Decision and Knowledge Review Project surfaces', () => {
 
   it('opens a bounded Knowledge review checkpoint and renders its summary', async () => {
     renderPage('/projects/project-1/knowledge-review', <KnowledgeReviewPage />)
-    expect(await screen.findByText('3 source changes were checked with no review required.')).toBeInTheDocument()
+    expect(await screen.findByText('3 revalidation results needed no review.')).toBeInTheDocument()
     expect(knowledgePromotionApi.openPacket).toHaveBeenCalledWith('project-1', 10)
   })
 

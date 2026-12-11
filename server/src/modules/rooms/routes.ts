@@ -1,5 +1,5 @@
 import { registerOperationAdapters, type OperationAdapterRoute } from "../systemActions/operations/routeAdapter.js";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
   optionalString,
@@ -9,6 +9,8 @@ import {
   resolveIdentity,
   sendRouteError, requiredString } from "../routeUtils/common.js";
 import { RoomService } from "./service.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { roomConversationPersonReads, roomPersonReads } from "./personReads.js";
 
 type RoomServicePort = Pick<
   RoomService,
@@ -21,8 +23,9 @@ type RoomServicePort = Pick<
   | "listInvitations"
   | "listPendingApprovals"
   | "listConversations"
+  | "listConversationRecords"
   | "listMessages"
-  | "prepareReferenceSummaries"
+  | "listModelMessages"
 >;
 type RoomServiceFactory = (context: ModuleContext) => RoomServicePort;
 let serviceFactoryOverride: RoomServiceFactory | null = null;
@@ -38,7 +41,7 @@ function service(context: ModuleContext): RoomServicePort {
 }
 
 /** Retained Room URLs; each is a formal adapter for one core operation. */
-export function roomOperationRoutes(context: ModuleContext): readonly OperationAdapterRoute[] {
+export function roomOperationRoutes(): readonly OperationAdapterRoute[] {
   const room = { roomId: "room_id" };
   const conversation = { roomId: "room_id", sessionId: "session_id" };
   return [
@@ -59,12 +62,7 @@ export function roomOperationRoutes(context: ModuleContext): readonly OperationA
     { method: "POST", url: "/api/v1/rooms/:roomId/conversations/:sessionId/restore-deleted", operation: "room.conversation.restore_deleted", params: conversation },
     { method: "DELETE", url: "/api/v1/rooms/:roomId/conversations/:sessionId", operation: "room.conversation.delete", params: conversation },
     { method: "POST", url: "/api/v1/rooms/:roomId/conversations", operation: "room.conversation.create", params: room },
-    {
-      method: "POST", url: "/api/v1/rooms/:roomId/conversations/:sessionId/references", operation: "room.conversation.attach_references", params: conversation,
-      // Owner-funded imported-session summaries are generated here, before the
-      // operation's transaction, exactly where the attach always prepared them.
-      prepare: (identity, input) => service(context).prepareReferenceSummaries(identity, String(input.room_id), (Array.isArray(input.references) ? input.references : []) as never),
-    },
+    { method: "POST", url: "/api/v1/rooms/:roomId/conversations/:sessionId/references", operation: "room.conversation.attach_references", params: conversation },
     { method: "POST", url: "/api/v1/rooms/:roomId/conversations/:sessionId/messages", operation: "room.message.send", params: conversation },
     { method: "DELETE", url: "/api/v1/rooms/:roomId/conversations/:sessionId/queued-messages/:queuedId", operation: "room.message.withdraw_queued", params: { ...conversation, queuedId: "queued_id" } },
     { method: "POST", url: "/api/v1/rooms/:roomId/conversations/:sessionId/retry", operation: "room.message.retry", params: conversation },
@@ -78,20 +76,9 @@ export function roomOperationRoutes(context: ModuleContext): readonly OperationA
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
 
-  app.get("/api/v1/rooms", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const page = parsePage(q, 50);
-      return reply.send(await service(context).listRooms(identity, {
-        ...page,
-        project_id: optionalString(q.project_id),
-      }));
-    } catch (error) {
-      return sendRoomError(reply, error);
-    }
-  });
+  // Shared with the Web personal Assistant; the test service seam still applies.
+  const personIdentity = (request: FastifyRequest, reply: FastifyReply) => resolveIdentity(context.config, request, reply);
+  registerPersonReadRoute(app, roomPersonReads.list, personIdentity, () => service(context));
 
   app.get("/api/v1/rooms/pending-approvals", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -106,15 +93,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/rooms/:roomId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await service(context).getRoom(identity, roomId(request)));
-    } catch (error) {
-      return sendRoomError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, roomPersonReads.get, personIdentity, () => service(context));
 
   app.get("/api/v1/projects/:projectId/mainline-room", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -145,7 +124,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     try {
       const projectId = requiredString(params(request).projectId, "project_id");
       const page = parsePage(query(request), 50);
-      return reply.send(await service(context).listProjectConversations(identity, projectId, page));
+      // `enrol=false`: a pure directory read that never joins the mainline or changes a roster.
+      const enrol = query(request).enrol !== "false";
+      return reply.send(await service(context).listProjectConversations(identity, projectId, { ...page, enrol }));
     } catch (error) {
       return sendRoomError(reply, error);
     }
@@ -196,57 +177,14 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.get("/api/v1/rooms/:roomId/conversations", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(
-        await service(context).listConversations(
-          identity,
-          roomId(request),
-          { ...parsePage(query(request), 50), ...conversationListStatus(query(request).status) },
-        ),
-      );
-    } catch (error) {
-      return sendRoomError(reply, error);
-    }
-  });
-
-
-  app.get(
-    "/api/v1/rooms/:roomId/conversations/:sessionId/messages",
-    async (request, reply) => {
-      const identity = await resolveIdentity(context.config, request, reply);
-      if (!identity) return reply;
-      try {
-        return reply.send(
-          await service(context).listMessages(
-            identity,
-            roomId(request),
-            sessionId(request),
-            // `message_id` reads one exact message (a command receipt's) however old it is.
-            { ...parsePage(query(request), 200), ...(query(request).message_id ? { message_id: query(request).message_id } : {}) },
-          ),
-        );
-      } catch (error) {
-        return sendRoomError(reply, error);
-      }
-    },
-  );
-  registerOperationAdapters(app, context.config, roomOperationRoutes(context));
+  // Shared with the Web personal Assistant: the same reads, refusals and paging (`roomConversationPersonReads`).
+  registerPersonReadRoute(app, roomConversationPersonReads.conversations, personIdentity, () => service(context));
+  registerPersonReadRoute(app, roomConversationPersonReads.messages, personIdentity, () => service(context));
+  registerOperationAdapters(app, context.config, roomOperationRoutes());
 }
 
 function roomId(request: FastifyRequest): string {
   return params(request).roomId ?? "";
-}
-
-function sessionId(request: FastifyRequest): string {
-  return params(request).sessionId ?? "";
-}
-
-/** `?status=archived` or `?status=deleted` (the recycle bin); anything else is the active list. */
-function conversationListStatus(value: unknown): { status?: "archived" | "deleted" } {
-  return value === "archived" || value === "deleted" ? { status: value } : {};
 }
 
 function sendRoomError(reply: Parameters<typeof sendRouteError>[0], error: unknown) {

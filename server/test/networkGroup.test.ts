@@ -1,10 +1,10 @@
-import type { FastifyInstance } from "fastify";
-import { afterEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
-import { __setAuthRepositoryForTests, type AuthRepository } from "../src/modules/auth/identity.js";
-import { envForNetworkProfile, type ResolvedNetworkProfile, shouldBypassProxy, validateNetworkProfileInput } from "../src/modules/networkProfiles/transport.js";
-import { networkProfilesModule } from "../src/modules/networkProfiles/index.js";
-import { buildModuleServer } from "./support/moduleServer.js";
+import { describe, expect, it, vi } from "vitest";
+import { Response } from "undici";
+import { envForNetworkProfile, fetchWithNetworkProfile, networkProfileRoute, type ResolvedNetworkProfile, shouldBypassProxy, validateNetworkProfileInput } from "../src/modules/networkProfiles/transport.js";
+import { providerRouteDestination } from "../src/modules/retrieval/egress/egressPolicy.js";
+import { isSendFenceVerdict, ProviderSendRefusedError } from "../src/modules/providers/invocation/invocation.js";
+import { JobEffectLeaseLost } from "../src/modules/jobs/effectAuthority.js";
+import { HttpError } from "../src/modules/routeUtils/common.js";
 
 describe("networkProfiles", () => {
   function profile(overrides: Partial<ResolvedNetworkProfile> = {}): ResolvedNetworkProfile {
@@ -54,6 +54,77 @@ describe("networkProfiles", () => {
       expect(envForNetworkProfile(profile({ mode: "direct", proxy_url: null }))).toEqual({});
     });
 
+    it("reuses a dispatcher across wrappers for the same proxy URL", async () => {
+      const fetchMock = vi.fn<typeof import("undici").fetch>(async () => new Response("ok"));
+      const target = "https://llm.example/v1";
+      await fetchWithNetworkProfile(profile(), fetchMock)(target);
+      await fetchWithNetworkProfile(profile({ id: "network-2" }), fetchMock)(target);
+      await fetchWithNetworkProfile(profile({ proxy_url: "http://127.0.0.1:7891" }), fetchMock)(target);
+
+      const dispatchers = fetchMock.mock.calls.map(([, init]) => init?.dispatcher);
+      expect(dispatchers).toHaveLength(3);
+      expect(dispatchers[0]).toBeDefined();
+      expect(dispatchers[1]).toBe(dispatchers[0]);
+      expect(dispatchers[2]).not.toBe(dispatchers[0]);
+    });
+
+    it("routes a fetch exactly as a send gate judges it: the proxy unless NO_PROXY or no proxy applies", async () => {
+      const fetchMock = vi.fn<typeof import("undici").fetch>(async () => new Response("ok"));
+      const { Agent, ProxyAgent } = await import("undici");
+      {
+        const cases: Array<[ResolvedNetworkProfile | null, string, "direct" | "proxy"]> = [
+          [profile(), "http://127.0.0.1:11434/v1/chat/completions", "direct"],
+          [profile({ no_proxy: null }), "http://127.0.0.1:11434/v1/chat/completions", "proxy"],
+          [profile({ no_proxy: "127.0.0.1:9999" }), "http://127.0.0.1:11434/v1", "proxy"],
+          [profile({ no_proxy: "*" }), "https://api.example.com/v1", "direct"],
+          [profile({ enabled: false, no_proxy: null }), "http://10.0.0.5/v1", "direct"],
+          [profile({ mode: "direct", proxy_url: null, no_proxy: null }), "http://10.0.0.5/v1", "direct"],
+          [null, "http://10.0.0.5/v1", "direct"],
+        ];
+        for (const [value, url, route] of cases) {
+          fetchMock.mockClear();
+          expect(networkProfileRoute(value, url)).toBe(route);
+          await fetchWithNetworkProfile(value, fetchMock)(url);
+          // The transport took the route the gate read, on a dispatcher it names: the profile's proxy, or an
+          // explicit direct connection — never the process's global dispatcher an environment proxy may replace.
+          expect(fetchMock.mock.calls.length).toBe(1);
+          const dispatcher = fetchMock.mock.calls[0]![1]?.dispatcher;
+          expect(dispatcher, `${route} ${url}`).toBeInstanceOf(route === "proxy" ? ProxyAgent : Agent);
+        }
+      }
+    });
+
+    it("judges a proxied send external whatever local address it names; a direct one by its Provider", () => {
+      const local = { space_id: "space-1", provider_type: "openai", base_url: "http://127.0.0.1:11434/v1", config_json: { deployment: "trusted_local" }, model: "llama3" };
+      expect(providerRouteDestination(local, "space-1", "direct")).toBe("local_provider");
+      expect(providerRouteDestination(local, "space-1", "proxy")).toBe("external_provider");
+      expect(providerRouteDestination({ ...local, base_url: "https://api.example.com/v1" }, "space-1", "direct")).toBe("external_provider");
+    });
+
+    it("records only an authorization verdict as a refused send; an undecided admission keeps its cause and is transient", () => {
+      const deadlock = Object.assign(new Error("deadlock detected"), { code: "40P01", severity: "ERROR" });
+      expect(isSendFenceVerdict(new HttpError(403, "refused"))).toBe(true);
+      expect(isSendFenceVerdict(new HttpError(409, "changed"))).toBe(true);
+      expect(isSendFenceVerdict(new JobEffectLeaseLost())).toBe(true);
+      expect(isSendFenceVerdict(deadlock)).toBe(false);
+      expect(isSendFenceVerdict(new HttpError(503, "unavailable"))).toBe(false);
+      expect(isSendFenceVerdict(new TypeError("defect"))).toBe(false);
+      const undecided = new ProviderSendRefusedError("provider_send_admission_failed", "could not decide", deadlock);
+      expect(undecided).toMatchObject({ code: "provider_send_admission_failed", statusCode: 503, refusal: deadlock, resilience: { failure_class: "transient", actions: ["fail"] } });
+      expect(new ProviderSendRefusedError("provider_send_refused", "refused", new HttpError(404, "gone"))).toMatchObject({ statusCode: 404, resilience: { failure_class: "permanent" } });
+    });
+
+    it("limits a port-qualified no_proxy entry to the matching port", () => {
+      expect(shouldBypassProxy("https://llm.example/v1", "llm.example:8443")).toBe(false);
+      expect(shouldBypassProxy("https://llm.example:8443/v1", "llm.example:8443")).toBe(true);
+      expect(shouldBypassProxy("https://llm.example/v1", ".example:443")).toBe(true);
+      expect(shouldBypassProxy("http://llm.example/v1", "https://llm.example:443")).toBe(false);
+      expect(shouldBypassProxy("https://llm.example/v1", "https://llm.example:443")).toBe(true);
+      expect(shouldBypassProxy("http://[::1]:8080/v1", "[::1]:8081")).toBe(false);
+      expect(shouldBypassProxy("http://[::1]:8080/v1", "[::1]:8080")).toBe(true);
+      expect(shouldBypassProxy("http://[::1]:8080/v1", "::1")).toBe(true);
+    });
+
     it("matches no_proxy exact hosts, ports, suffixes, and wildcard", () => {
       expect(shouldBypassProxy("http://localhost:3000/api", "localhost")).toBe(true);
       expect(shouldBypassProxy("http://127.0.0.1:11434/api", "127.0.0.1")).toBe(true);
@@ -65,55 +136,5 @@ describe("networkProfiles", () => {
   });
 });
 
-describe("networkProfilesRoutes", () => {
-  let app: FastifyInstance | undefined;
-
-  afterEach(async () => {
-    __setAuthRepositoryForTests(null);
-    await app?.close();
-    app = undefined;
-  });
-
-  function authWithRole(role: string): AuthRepository {
-    return {
-      async resolveIdentity() {
-        return { ok: true, spaceId: "space-1", userId: "user-1" };
-      },
-      async getSpaceForUser() {
-        return {
-          id: "space-1",
-          name: "Team",
-          type: "team",
-          role,
-          oversight_mode: "none",
-          egress_notifications_enabled: true,
-          member_count: 1,
-          created_by_user_id: "user-1",
-          created_at: "2026-06-18T00:00:00.000Z",
-          updated_at: "2026-06-18T00:00:00.000Z",
-        };
-      },
-      async getCurrentUser() {
-        throw new Error("not used");
-      },
-      async getUserSpaces() {
-        throw new Error("not used");
-      },
-      async logout() {
-        throw new Error("not used");
-      },
-    };
-  }
-
-  describe("network profile route authority", () => {
-    it("denies non-admin space members before exposing space network settings", async () => {
-      __setAuthRepositoryForTests(authWithRole("member"));
-      app = buildModuleServer(
-        loadConfig({ SERVER_DATABASE_URL: "postgresql://server_ro@db:5432/rainver" }), [networkProfilesModule], { logger: false },);
-
-      const res = await app.inject({ method: "GET", url: "/api/v1/network-profiles" });
-      expect(res.statusCode).toBe(403);
-      expect(res.json()).toEqual({ detail: "Requires space owner or admin role" });
-    });
-  });
-});
+// The settings routes' owner/admin gate (a member is refused 403, a non-member 404) is the shared read's own,
+// checked on real PostgreSQL route-for-route against the personal Assistant's read (`personReadsDb.test.ts`).

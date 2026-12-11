@@ -4,11 +4,12 @@ import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../components/ui/dialog'
 import { Card, CardTitle } from '../../components/ui/card'
-import { createShortcutCapture, saveShortcut, shortcutActions, shortcutLabel, signature, useShortcut } from '../../lib/keyboardShortcuts'
+import { createShortcutCapture, loadShortcut, saveShortcut, shortcutActions, shortcutLabel, signature, useShortcutPreference } from '../../lib/keyboardShortcuts'
 
 function ShortcutRow({ action, userId }: { action: (typeof shortcutActions)[number]['id']; userId: string }) {
   const { t } = useAppTranslation()
-  const binding = useShortcut(userId, action)
+  const { binding, state } = useShortcutPreference(userId, action)
+  const [saving, setSaving] = useState(false)
   const capture = useRef(createShortcutCapture())
   const target = useRef<HTMLButtonElement>(null)
   const change = useRef<HTMLButtonElement>(null)
@@ -29,13 +30,16 @@ function ShortcutRow({ action, userId }: { action: (typeof shortcutActions)[numb
     setCandidate(null)
   }
 
-  function save(next: Parameters<typeof saveShortcut>[2]) {
+  async function save(next: Parameters<typeof saveShortcut>[2]) {
+    setSaving(true)
     try {
-      saveShortcut(userId, action, next)
+      await saveShortcut(userId, action, next)
       setStatus(t('settings.shortcuts.saved'))
       end()
     } catch {
       setStatus(t('settings.shortcuts.save_failed'))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -51,6 +55,12 @@ function ShortcutRow({ action, userId }: { action: (typeof shortcutActions)[numb
     else setStatus(t('settings.shortcuts.other_key', { shortcut: label(result) }))
   }
 
+  if (state !== 'ready') return <Card className="space-y-3">
+    <CardTitle>{t(`settings.shortcuts.actions.${action}`)}</CardTitle>
+    <p role="status">{t(state === 'loading' ? 'settings.shortcuts.loading' : 'settings.shortcuts.load_failed')}</p>
+    {state === 'error' && <Button size="sm" variant="outline" disabled={saving} onClick={() => void loadShortcut(userId, action)}>{t('settings.voice.retry')}</Button>}
+  </Card>
+
   return <Card className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <CardTitle>{t(`settings.shortcuts.actions.${action}`)}</CardTitle>
@@ -59,10 +69,10 @@ function ShortcutRow({ action, userId }: { action: (typeof shortcutActions)[numb
       </kbd>
     </div>
     <div className="flex flex-wrap gap-2">
-      <Button ref={change} size="sm" variant="outline" onClick={() => begin('edit')}>{t('settings.shortcuts.change')}</Button>
-      <Button size="sm" variant="outline" disabled={!binding} onClick={() => begin('test')}>{t('settings.shortcuts.test')}</Button>
-      <Button size="sm" variant="outline" disabled={!binding} onClick={() => save(null)}>{t('settings.shortcuts.disable')}</Button>
-      <Button size="sm" variant="outline" onClick={() => save('default')}>{t('settings.shortcuts.restore')}</Button>
+      <Button ref={change} size="sm" variant="outline" disabled={saving} onClick={() => begin('edit')}>{t('settings.shortcuts.change')}</Button>
+      <Button size="sm" variant="outline" disabled={!binding || saving} onClick={() => begin('test')}>{t('settings.shortcuts.test')}</Button>
+      <Button size="sm" variant="outline" disabled={!binding || saving} onClick={() => save(null)}>{t('settings.shortcuts.disable')}</Button>
+      <Button size="sm" variant="outline" disabled={saving} onClick={() => save('default')}>{t('settings.shortcuts.restore')}</Button>
     </div>
     <Dialog open={mode !== null} onOpenChange={open => { if (!open) end() }}>
       <DialogContent showClose={false} className="w-[calc(100%-2rem)] max-w-md space-y-4"
@@ -75,7 +85,7 @@ function ShortcutRow({ action, userId }: { action: (typeof shortcutActions)[numb
         </Button>
         <p role="status" className={status ? 'text-sm text-muted-foreground' : 'sr-only'}>{status}</p>
         <div className="flex flex-wrap gap-2">
-          {mode === 'edit' && <Button disabled={!candidate} onClick={() => candidate && save(candidate)}>{t('settings.shortcuts.save')}</Button>}
+          {mode === 'edit' && <Button disabled={!candidate || saving} onClick={() => candidate && save(candidate)}>{t('settings.shortcuts.save')}</Button>}
           <Button variant="ghost" onClick={end}>{t('settings.shortcuts.cancel')}</Button>
         </div>
       </DialogContent>

@@ -206,9 +206,17 @@ Implemented:
   gate (over the projection's `source_connection_ids`) in addition to the adapter
   visibility gate, so a source-restricted object never surfaces in a finding —
   even to an owner/admin operator who is not an allowed reader.
-- Candidate relation discovery: source-connected Knowledge and inline Artifact
-  source text is read only after current source policy allows the viewer; missing
+- Candidate relation discovery: Knowledge item, Note and inline Artifact
+  source text is read only after current source policy allows the viewer over
+  the row's whole lineage (indirect Note/Memory/Artifact Sources included); missing
   source-policy snapshots fail closed before optional LLM extraction can run.
+- Source records: `GET /knowledge/sources/:id` (and the create/update
+  read-back) returns a Source record's body, summary and metadata only while
+  the reader reads the connections its metadata names (whole lineage,
+  `readableObjectLineage`); otherwise it is read at summary level and no
+  detail read is recorded. The list returns summary fields only; the items
+  citing a Source drop links whose Source lineage is not readable. The
+  browser, the Assistant's launch read and its card share this read.
 - Claim evidence rendering: the direct `GET /knowledge/claims/:id/sources` route
   (and the embedded claim-sources list) drops `claim_sources` rows whose
   `source_connection_id` denies the viewer, fail-closed.
@@ -238,6 +246,25 @@ Implemented for provider content egress:
   source egress (`retrievalEgressAllowed`) when planning each item, using
   `request.egressDestination` (default `internal_process`) as the destination,
   and Invocation Delivery repeats the check before text enters the prompt.
+- Project public-summary draft generation checks the Source connections
+  behind all frozen prompt rows, including titles, at every physical
+  Provider request. The send transaction holds the existing Project and Source
+  closure, re-resolves current lineage and checks each connection for both
+  requester read consent and consent for the actual Provider route. The
+  requester must be the connection owner, a named reader, or an active
+  Space owner/admin with `allow_space_admins` enabled. This derived-content
+  snapshot rule uses neither subscription history nor Agent consent for a
+  person's draft request. Local routes accept a local or external egress class
+  backed by local or external consent. External routes require the external
+  class, external consent, and the Space's external-egress switch. New drafts
+  keep the connections resolved under the Source binding locks at admission
+  alongside live lineage, so the original connection still governs frozen
+  text after a detach or rebind. The worker rechecks requester read consent
+  over that same union under closure locks before saving a local draft and
+  succeeding the Run. Destination consent governs subsequent physical requests
+  after a revocation. A reply already in flight may still be saved while
+  requester read consent and Project write authority hold. See [Projects](PROJECTS.md)
+  for Project authority and settlement.
 - Current query rewrite is query-string-only and does not send source-derived
   content. A content-bearing rewrite must use the same payload source gate.
 - There are no chat-turn artifact attachments or Evidence Packs.
@@ -297,6 +324,29 @@ rerank, synthesis, or a content-bearing rewrite stage. Audit remains
 pointer-only: destination class, source-policy class/counts, action, model/task
 surface, run id when present, and no query/content/snippets.
 
+Content already released into a model context that is kept and continued
+(the Web personal Assistant's retained vendor session) is judged again before
+each continuation, not only at release: the exact connections its rows
+carried are released again to the same person, Agent and destination, and each
+must still be at the grant generation it was released under
+(`source_connections.access_revision`, advanced by the
+`source_connections_access_revision` trigger, migration 0038, on any change of
+owner, Project, visibility, access level, status, deletion, consent or policy).
+A withdrawal followed by a re-grant therefore stops the continuation too.
+The objects actually delivered are kept with them and judged as they stand
+at each continuation: a Source attached to one since must release too (and
+is pinned at its current generation for the continuations after it), a
+delivered Project Source link must still pass the Project item list's gate
+and a delivered Source item the gate it was delivered through — the Library
+listing (subscription with the Library enabled, or a delivered window) or
+the item's own read — at the body level delivered: a full body served only as
+summary since stops it, a summary keeps going while its gate admits it. An
+archived channel or a Library switched off stops a Library delivery; an
+ordinary unsubscribe leaves items inside a delivered subscription window
+readable, so those continue. A reply written from
+such content is given back as history only under the same judgement, for
+the launch that receives it (`modules/agents.md`, Web personal Assistant).
+
 ### Metadata And Projection Requirements
 
 The canonical source connection remains the enforcement source of truth. The
@@ -310,7 +360,20 @@ reloads current source policy for enforcement:
 - Source projections use explicit `sources.metadata_json.source_connection_id`
   or `source_connection_ids`.
 - Project public summaries use explicit `source_refs_json` entries with
-  `source_type = "source_connection"` or `source_connection_id`.
+  `source_type = "source_connection"` or `source_connection_id`, or cite an
+  object (a Note, Memory entry, Artifact) whose own lineage the summary
+  carries. Every gate judges the version it actually returns or sends, from
+  that row's own citations (`citedSourceLineages`): the browser list, detail
+  and editor's published side, and Source post-processing, which binds each
+  quoted version's whole lineage and whose Delivery rereads the current
+  version `FOR SHARE` and rechecks it; an unverifiable citation withholds.
+- Knowledge search delivery and rerank use the live lineage resolved at
+  revalidation, so a projection written before the lineage changed does not
+  decide who receives a result. The rerank window and a Brief's synthesis
+  sources are rechecked live just before their send; a candidate that drifted
+  or was revoked since revalidation is dropped from the send, the returned
+  items and the Brief, and its cached content cleared. The window is not
+  backfilled from past it: only its rechecked survivors are sent.
 - Enforcement reloads current source connection policy. There is no
   source-policy version/hash on artifact or context-pack audit metadata.
 - Artifact metadata should snapshot source policy classes/counts and egress

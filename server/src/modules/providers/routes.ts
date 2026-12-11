@@ -22,11 +22,12 @@
 
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
+import { resolveIdentity } from "../routeUtils/common.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { providerCatalogPersonReads } from "./personReads.js";
 import {
   getProviderConfig,
-  listProviderVendorCatalog,
   listProviderConfigs,
-  listProviderPresets,
 } from "./service.js";
 import { registerApiPlanUsageRoutes } from "./planUsage/routes.js";
 import { registerProviderCommandRoutes } from "./commands/routes.js";
@@ -39,12 +40,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   app.get("/api/v1/providers", async (request, reply) =>
     listProviderConfigs(context.config, request, reply),
   );
-  app.get("/api/v1/providers/presets", async (request, reply) =>
-    listProviderPresets(context.config, request, reply),
-  );
-  app.get("/api/v1/providers/vendors", async (request, reply) =>
-    listProviderVendorCatalog(context.config, request, reply),
-  );
+  // The settings page and the personal Assistant share one read of each catalog.
+  for (const entry of [providerCatalogPersonReads.presets, providerCatalogPersonReads.vendors]) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context.config, request, reply), () => null);
+  }
   app.get("/api/v1/providers/:configId", async (request, reply) =>
     getProviderConfig(context.config, request, reply),
   );

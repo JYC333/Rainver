@@ -290,6 +290,45 @@ describe('LibraryPage', () => {
         anonymous_read_count: null,
       }],
     })
+    it('allows moving forward when opening an archived digest directly', async () => {
+      vi.mocked(informationDigestsApi.personal).mockImplementation(async (_space, date) =>
+        (date ? ready(date, 'Archived edition') : ready('2026-08-06', 'Latest edition')) as never)
+      renderLibrary('/library/digests?date=2026-08-04')
+
+      expect(await screen.findByText('Archived edition')).toBeInTheDocument()
+      const next = screen.getByRole('button', { name: /next day/i })
+      await waitFor(() => expect(next).toBeEnabled())
+      fireEvent.click(next)
+      await waitFor(() => expect(informationDigestsApi.personal).toHaveBeenCalledWith('space-1', '2026-08-05'))
+    })
+
+    it('refreshes the forward navigation boundary after a new day completes', async () => {
+      let latest = '2026-08-04'
+      vi.mocked(informationDigestsApi.personal).mockImplementation(async (_space, date) =>
+        ready(date ?? latest, date ? 'Archived edition' : 'Latest edition') as never)
+      renderLibrary('/library/digests?date=2026-08-04')
+      await screen.findByText('Archived edition')
+      expect(screen.getByRole('button', { name: 'Next day' })).toBeDisabled()
+
+      latest = '2026-08-05'
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Next day' })).toBeEnabled())
+    })
+
+    it('retries a failed latest-date lookup when refreshing an archived digest', async () => {
+      let latestReads = 0
+      vi.mocked(informationDigestsApi.personal).mockImplementation(async (_space, date) => {
+        if (date) return ready(date, 'Archived edition') as never
+        if (++latestReads === 1) throw new Error('Temporary failure')
+        return ready('2026-08-06', 'Latest edition') as never
+      })
+      renderLibrary('/library/digests?date=2026-08-04')
+      await screen.findByText('Archived edition')
+      expect(screen.getByRole('button', { name: 'Next day' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Next day' })).toBeEnabled())
+    })
+
     const statusError = (status: number, message: string) => Object.assign(new Error(message), { status })
     /** Answers no read until the test says so, in the order they were asked. */
     const held = <T,>() => {
@@ -331,6 +370,37 @@ describe('LibraryPage', () => {
       expect(await screen.findByText('Retried day body')).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(history.reads).toHaveLength(2)
+    })
+
+    it('pages through source briefings without reloading the displayed edition', async () => {
+      vi.mocked(sourcesApi.briefings).mockResolvedValue({ items: [], total: 20, limit: 10, offset: 0 })
+      await opened()
+      const history = screen.getByText('Source run briefings').closest('details')!
+      fireEvent.click(history.querySelector('summary')!)
+      fireEvent.click(within(history).getByRole('button', { name: 'Next page' }))
+      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 }))
+      expect(informationDigestsApi.personal).toHaveBeenCalledTimes(1)
+      expect(screen.getByText('Old day body')).toBeInTheDocument()
+    })
+
+    it('retries the failed briefing page without returning to the first page', async () => {
+      vi.mocked(sourcesApi.briefings).mockResolvedValue({ items: [], total: 20, limit: 10, offset: 0 })
+      await opened()
+      const history = screen.getByText('Source run briefings').closest('details')!
+      fireEvent.click(history.querySelector('summary')!)
+      vi.mocked(sourcesApi.briefings).mockRejectedValueOnce(new Error('Briefings unavailable'))
+      fireEvent.click(within(history).getByRole('button', { name: 'Next page' }))
+      expect(await within(history).findByRole('alert')).toHaveTextContent('Briefings unavailable')
+      expect(sourcesApi.briefings).toHaveBeenCalledTimes(2)
+      fireEvent.click(within(history).getByRole('button', { name: 'Try again' }))
+      await waitFor(() => expect(within(history).queryByRole('alert')).not.toBeInTheDocument())
+      expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 10 })
+      vi.mocked(sourcesApi.briefings).mockRejectedValueOnce(new Error('Briefings unavailable'))
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await within(history).findByRole('alert')
+      fireEvent.click(within(history).getByRole('button', { name: 'Previous page' }))
+      await waitFor(() => expect(sourcesApi.briefings).toHaveBeenLastCalledWith({ limit: 10, offset: 0 }))
+      expect(informationDigestsApi.personal).toHaveBeenCalledTimes(2)
     })
 
     it('clears a same-day Refresh refused with 403 while the Source history hangs, and Refresh stays usable', async () => {
@@ -533,7 +603,7 @@ describe('LibraryPage', () => {
     })
   })
 
-  it('renders the digest stream with decision counts and a link into the day detail', async () => {
+  it.each([false, true])('renders the digest stream and links into the day detail (filtered: %s)', async filtered => {
     vi.mocked(sourcesApi.briefings).mockResolvedValue({
       items: [
         {
@@ -554,15 +624,29 @@ describe('LibraryPage', () => {
       offset: 0,
     })
 
-    renderLibrary('/library/digests')
+    renderLibrary(filtered ? '/library/digests?briefing_date=2026-07-07' : '/library/digests')
 
     expect(await screen.findByText('arXiv: 3dgs')).toBeInTheDocument()
+    if (filtered) {
+      expect(screen.getByRole('heading', { name: 'Source run briefings for 2026-07-07' })).toBeVisible()
+      expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2026-07-07' })
+      expect(informationDigestsApi.personal).not.toHaveBeenCalled()
+      expect(screen.getByRole('link', { name: 'Show all dates' })).toHaveAttribute('href', '/library/digests')
+    }
     expect(screen.getByText('Screened 5 new items from arXiv.')).toBeInTheDocument()
     expect(screen.getByText('1 relevant')).toBeInTheDocument()
     expect(screen.getByText('2 maybe')).toBeInTheDocument()
     expect(screen.getByText('2 not relevant')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /arXiv: 3dgs/ })).toHaveAttribute('href', '/library/digests/channel-1/2026-07-07')
     expect(sourcesApi.items).not.toHaveBeenCalled()
+  })
+
+  it('shows an empty source history without a personal backfill action', async () => {
+    renderLibrary('/library/digests?briefing_date=2020-01-01')
+    expect(await screen.findByText('No source run briefings for this day')).toBeVisible()
+    expect(sourcesApi.briefings).toHaveBeenCalledExactlyOnceWith({ limit: 10, offset: 0, date: '2020-01-01' })
+    expect(informationDigestsApi.personal).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /generate/i })).not.toBeInTheDocument()
   })
 
   it('records explicit serendipity feedback and replaces controls with the saved state', async () => {
@@ -652,6 +736,15 @@ describe('LibraryPage', () => {
     vi.mocked(sourcesApi.items).mockResolvedValue({ items: [], total: 0, limit: 30, offset: 0 })
     renderLibrary('/library/items')
     expect(await screen.findByText('No library items')).toBeInTheDocument()
+  })
+
+  it('distinguishes a search with no matches from an empty library', async () => {
+    vi.mocked(sourcesApi.items).mockImplementation(async params => page(params?.q ? [] : [sourceItem()], 30))
+    renderLibrary('/library/items')
+    await screen.findByRole('link', { name: 'Read' })
+    fireEvent.change(screen.getByPlaceholderText('Search title, excerpt, URI, domain'), { target: { value: 'unmatched' } })
+    expect(await screen.findByText('No matching items')).toBeInTheDocument()
+    expect(screen.queryByText('No library items')).not.toBeInTheDocument()
   })
 
   it('shows an empty state when no digests exist yet', async () => {

@@ -43,15 +43,8 @@ export function registerCustomSourceRoutes(app: FastifyInstance, context: Module
     }
   });
 
-  app.get("/api/v1/sources/custom-source-settings/space", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await customSourceRepository().getSpacePolicy(identity));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // GET /api/v1/sources/custom-source-settings/space is shared with the personal Assistant
+  // (`sources.custom_source_settings.space`, `sources/personReads.ts`): registered with the module's person reads.
 
   app.get("/api/v1/sources/custom-source-settings/instance", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);

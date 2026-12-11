@@ -5,7 +5,7 @@ import type { ServerConfig } from "../../config.js";
 import { getDbPool } from "../../db/pool.js";
 import { loadActionRegistry } from "../policy/actionRegistry.js";
 import { enforce } from "../policy/service.js";
-import { PgProposalRepository, proposalToOut } from "../proposals/repository.js";
+import { PgProposalRepository, proposalToOut, type ProposalRow } from "../proposals/repository.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { canReadMemory, type MemoryAuthFields } from "./memoryReadAuth.js";
 import { canAccessProject } from "./projectAccess.js";
@@ -86,6 +86,8 @@ export class MemoryProposalValidationError extends Error {
 export class MemoryProposalForbiddenError extends Error {
   readonly statusCode = 403;
 }
+
+export class MemoryArchiveConflictError extends Error {}
 
 export class MemoryProposalNotFoundError extends Error {
   readonly statusCode = 404;
@@ -458,19 +460,56 @@ export class PgMemoryProposalRepository {
       sensitivityLevel: null,
     });
 
-    return this.insertProposal({
-      spaceId,
-      userId,
-      proposalType: "memory_archive",
-      title: `Archive: ${target.title || memoryId.slice(0, 8)}`,
-      payload,
-      rationale: "Memory archive requested via public API.",
-      projectFolderId: null,
-      projectId: target.project_id,
-      targetMemoryId: memoryId,
-      targetScope: target.scope_type,
-      targetVisibility: target.visibility,
-      sensitivityLevel: null,
+    const rationale = "Memory archive requested via public API.";
+    const pendingOperationKey = `memory-archive:${userId}:${memoryId}`;
+    return withQueryableTransaction(this.db, async tx => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        JSON.stringify([spaceId, pendingOperationKey]),
+      ]);
+      const current = (await tx.query<{ status: string }>(
+        `SELECT status FROM memory_entries
+         WHERE id = $1 AND space_id = $2 AND deleted_at IS NULL
+         FOR SHARE`,
+        [memoryId, spaceId],
+      )).rows[0];
+      if (!current) throw new MemoryProposalNotFoundError("Memory not found");
+      if (current.status !== "active") {
+        throw new MemoryArchiveConflictError(`this memory is ${current.status}, so it cannot be archived`);
+      }
+      const existing = (await tx.query<ProposalRow>(
+        `SELECT * FROM proposals
+         WHERE space_id = $1 AND proposal_type = 'memory_archive' AND status = 'pending'
+           AND created_by_user_id = $2
+           AND (pending_operation_key = $3 OR
+                (pending_operation_key IS NULL AND created_by_agent_id IS NULL
+                 AND payload_json->>'target_memory_id' = $4 AND rationale = $5))
+         ORDER BY created_at, id LIMIT 1`,
+        [spaceId, userId, pendingOperationKey, memoryId, rationale],
+      )).rows[0];
+      if (existing) {
+        // Match the response projection from insertProposalRow.
+        return proposalToOut({
+          ...existing,
+          owner_user_id: null,
+          egress_approval_id: null,
+          egress_approval_status: null,
+        }, new Date());
+      }
+      return this.insertProposal({
+        pendingOperationKey,
+        spaceId,
+        userId,
+        proposalType: "memory_archive",
+        title: `Archive: ${target.title || memoryId.slice(0, 8)}`,
+        payload,
+        rationale,
+        projectFolderId: null,
+        projectId: target.project_id,
+        targetMemoryId: memoryId,
+        targetScope: target.scope_type,
+        targetVisibility: target.visibility,
+        sensitivityLevel: null,
+      }, tx);
     });
   }
 
@@ -615,6 +654,7 @@ export class PgMemoryProposalRepository {
 
   private async insertProposal(input: {
     spaceId: string;
+    pendingOperationKey?: string;
     userId: string;
     /** Set when an Agent's own write was turned into a proposal. */
     agentOrigin?: AgentProposalOrigin;
@@ -628,9 +668,10 @@ export class PgMemoryProposalRepository {
     targetScope: string | null;
     targetVisibility: string | null;
     sensitivityLevel: string | null;
-  }): Promise<ProposalOut> {
+  }, db = this.db): Promise<ProposalOut> {
     const now = new Date();
-    const row = await insertProposalRow(this.db, {
+    const row = await insertProposalRow(db, {
+      pendingOperationKey: input.pendingOperationKey,
       spaceId: input.spaceId,
       proposalType: input.proposalType,
       title: input.title,

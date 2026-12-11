@@ -15,6 +15,7 @@ import { registerPolicySystemActionExecutors } from "../policy/policySystemActio
 import { registerConversationInputResourceExecutors } from "../sessions/conversationInputResourceService.js";
 import { registerConversationHistoryExecutors } from "../sessions/conversationHistorySystemActionExecutors.js";
 import { registerAgentSubscriptionQuotaExecutor } from "../hosts/agentSubscriptionQuota.js";
+import { registerPersonalAccountReadExecutor } from "../agents/personalAccountRead.js";
 import { registerAgentHandoffExecutors } from "../agentGroups/sessionHandoff.js";
 
 /**
@@ -58,6 +59,7 @@ export function registerModuleSystemActionExecutors(
     // The conversation's recorded history, for any Run that belongs to one.
     registerConversationHistoryExecutors(executors, config, run);
     registerAgentSubscriptionQuotaExecutor(executors, config, run);
+    registerPersonalAccountReadExecutor(executors, config, run);
     if (context.messageId) {
       registerConversationInputResourceExecutors(executors, config, run, context.messageId);
     }

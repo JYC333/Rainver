@@ -26,12 +26,6 @@ export function registerSourceRecipeRoutes(app: FastifyInstance, context: Module
     { method: 'POST', url: '/api/v1/sources/source-recipes/:connectionId/activate', operation: 'source.recipe.activate', params: { connectionId: 'source_connection_id' } },
   ]);
 
-  app.get("/api/v1/sources/source-recipes/primitives", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    return reply.send(recipeService().listPrimitives());
-  });
-
   app.post("/api/v1/sources/source-recipes", {config:{operation:'source.recipe.create'}}, async (request, reply) => {
     const requestId=resolveRequestId(request);reply.header('cache-control','private, no-store');
     const auth=await introspectIdentity(context.config,request,reply);

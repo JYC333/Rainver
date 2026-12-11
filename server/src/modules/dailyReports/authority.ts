@@ -5,7 +5,8 @@ import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {contentReadSql,contentOwnerFilterSql} from '../access/contentAccessSql.js';
 import {lockSourceRetrievalRelease} from '../sources/retrievalReleaseLocks.js';
 import {sourceConnectionIdsFromMetadata,loadSourcePolicySnapshots,sourcePolicyAllowsRead,loadViewerSpaceRole,sourceEgressPoliciesForSnapshots} from '../retrieval/sourcePolicy.js';
-import {providerEgressDestination,retrievalEgressAllowed} from '../retrieval/egress/egressPolicy.js';
+import {providerRouteDestination,retrievalEgressAllowed} from '../retrieval/egress/egressPolicy.js';
+import {providerNetworkRoute} from '../networkProfiles/index.js';
 import {readSpaceRetrievalSettings} from '../retrieval/settings.js';
 import {enforceSourceDerivedImportTarget} from '../sources/sourceConsent.js';
 import {recordDetailRead} from '../contentAccess/audit.js';
@@ -66,7 +67,9 @@ export async function authorizeDailyReport(db:Queryable,s:DailyReportSnapshot,pr
   const provider=(await db.query<{space_id:string;provider_type:string;base_url:string|null;config_json:unknown;default_model:string|null}>('SELECT space_id,provider_type,base_url,config_json,default_model FROM model_providers WHERE id=$1 FOR SHARE',[providerId])).rows[0];
   if(!provider)throw new DailyReportRefusal(403,'Provider unavailable');
   const settings=await readSpaceRetrievalSettings(db,s.spaceId);
-  if(!retrievalEgressAllowed({object_type:'activity',object_id:ids[0]??'',source_connection_ids:all},{destination:providerEgressDestination({...provider,model},s.spaceId),externalEgressEnabled:settings.externalEgressEnabled,sourcePolicies:sourceEgressPoliciesForSnapshots(policies)}))throw new DailyReportRefusal(403,'Daily report provider egress denied');
+  // Over the route its transport takes to the Provider's URL: a proxied one is external.
+  const route=await providerNetworkRoute(db,s.spaceId,providerId,provider.base_url??'',{lock:true});
+  if(!retrievalEgressAllowed({object_type:'activity',object_id:ids[0]??'',source_connection_ids:all},{destination:providerRouteDestination({...provider,model},s.spaceId,route),externalEgressEnabled:settings.externalEgressEnabled,sourcePolicies:sourceEgressPoliciesForSnapshots(policies)}))throw new DailyReportRefusal(403,'Daily report provider egress denied');
  }
  for(const id of ids)await recordDetailRead(db,{spaceId:s.spaceId,viewerUserId:s.userId,resourceType:'activity',resourceId:id});
  return current;

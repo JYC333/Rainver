@@ -18,7 +18,7 @@ export function mobileViewportGeometry(viewport: VisualViewport | null, installe
   const overlap = unzoomed ? Math.max(0, innerHeight - viewport.height - Math.max(0, viewport.offsetTop)) : 0
   const keyboard = overlap > 80
   const useVisual = unzoomed && (!installedPwa || keyboard)
-  return { height: useVisual ? `${viewport.height}px` : '100dvh',
+  return { keyboard, height: useVisual ? `${viewport.height}px` : '100dvh',
     top: useVisual ? Math.max(0, viewport?.offsetTop ?? 0) : 0, overlap: installedPwa && !keyboard ? 0 : overlap }
 }
 

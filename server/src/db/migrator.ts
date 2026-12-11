@@ -200,6 +200,17 @@ export async function migrate(
   return { applied, all: files.map((f) => f.version) };
 }
 
+/**
+ * The pending migrations that refuse an ordinary start or UI update — what
+ * `migrateCli maintenance-pending` prints and both callers stop on. A
+ * database with nothing applied is a fresh install: no running release can
+ * break, so its whole chain is an ordinary first migration.
+ */
+export function pendingMaintenance(rows: readonly MigrationStatus[]): MigrationStatus[] {
+  if (!rows.some((row) => row.applied)) return [];
+  return rows.filter((row) => !row.applied && row.maintenance);
+}
+
 /** Read migration status without requiring schema creation privileges. */
 export async function status(pool: Pool, dir: string): Promise<MigrationStatus[]> {
   const files = loadMigrations(dir);

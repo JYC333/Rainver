@@ -61,8 +61,13 @@ detail, Room sidecar) are owned by those pages.
 - [product-shell.md](product-shell.md)
 
 
-Agent Work owns a list/detail grid at user-level `/agent-work`. Below `md`, opening
-a detail hides the mounted list, and Back preserves local filters and list scroll.
+Agent Work owns a list/detail workspace at user-level `/agent-work`: from `md`
+one shared frame with a draggable divider and a list that can be hidden and
+restored, each pane scrolling on its own (see
+[Agent Attention](agent-attention.md#web-workbench)). Below `md`, or when the
+measured frame is too narrow for both panes (an expanded Global Rail in a
+narrow window), opening a detail hides the mounted list, and Back preserves
+local filters and list scroll.
 It adds no app-level inspector. Command Center's Hosts use the same page-owned
 list/detail, with the selected Host in `?host=` (see `modules/hosts.md`,
 "Command Center layout").
@@ -103,16 +108,20 @@ The Project Board fills the available Area height on desktop and mobile. Each
 lane scrolls its card list independently while its controls and completed-task
 expansion stay visible. Horizontal lane scrolling stays at the bottom of the
 visible Board. A portalled drag overlay keeps card and column previews outside
-the scroll clips. Mobile Project navigation has its own bounded expansion.
+the scroll clips. Project Notes also fills the available Area height at every
+width so the note body owns scroll and its sticky controls stay within reach.
+Global and Project Notes use one shared editor column. Its pane-relative gutters
+and reading layout are described in [Knowledge Base](knowledge-base.md).
+For these two Areas, mobile Project navigation has its own bounded expansion.
 
 
 ## Topic (goal) routes
 
 Personal topics live at `/library/reading/goals[/new|/:goalId]` and Project
 topics at `/projects/:projectId/sources/goals[/new|/:goalId]` inside the Project
-layout; `/sources/access` remains the dedicated credential route (it also holds
-the person's own Gmail connections; the unscoped `/sources` route only forwards
-the Gmail OAuth result there, see [Sources](sources.md)). Source
+layout. `/sources/access` is the administrator credential route. The person’s
+Gmail account, Project access, and rules are managed in `/connectors`
+(see [Sources](sources.md)). Source
 list/detail and Project Sources/settings links carry scope into the same page.
 The create page is a single centered form (topic, frequency, effort, folded
 Advanced). Each topic detail is a single-column management page at every width:
@@ -307,3 +316,44 @@ comparison surface. Formal Shell/C/input behavior is unchanged by this work.
 [Connectors](notifications.md) is a personal destination in the global rail and
 mobile More menu. Project readers manage their own channel preferences from
 the Project's **Notifications** dialog.
+
+
+## PhD Opportunities
+
+The Project Opportunities area opens on all saved results, with verified, open
+opportunities first and fit used within each verification group. Each filter
+shows the number of loaded results it would display.
+A horizontal group of status buttons exposes leads and partially verified results, closed or
+ineligible positions, and the combined list. Result titles open Project-scoped
+details with evidence, official links, and the existing permission-gated
+outreach action. Listings and details show when the opportunity was first
+saved by a search. Historical links include the batch and zero-based observation
+index. The detail validates the ID at that index and passes that same pair to
+outreach. Older links without an index still open the first matching observation.
+
+The header provides Search history for readers. Project editors also have the
+assistant shortcut, Search directions, and their recurring-search status. History uses a separate
+view in the same area. A history card uses its first nonblank criterion as a
+single-line title, with the date, result count and outcome below. Project
+subpages use the shared icon-only back link, including detail and load-error
+states. Existing batch and conversation draft links still
+resolve there. A batch shows its result count, outcome and positions before
+the collapsible criteria, sources, coverage and recurring-search controls.
+
+### PhD application records
+
+The application detail uses the shared icon back link. The status, upcoming
+date and material progress lead the page, followed by deadlines and materials
+before related funding and contacts. Progress changes, add-deadline and add-material forms, and application facts
+open on demand through disclosures. Application and contact dates use the
+shared calendar picker.
+
+The Project Contacts area lets editors merge a duplicate into a contact they
+choose. The retained card keeps its identity and details, fills missing email
+and affiliation from the duplicate, and keeps both notes, contact histories and
+the union of application links. Private and shared contacts cannot be merged
+together. Editors can also confirm deletion of a contact with no linked
+applications or history. Both commands run through the plugin operation host
+as person-only commands, with the existing Project write and row access checks.
+The merge uses the existing application and contact locking order and updates
+the records in one transaction. The UI uses the shared Button and Select.

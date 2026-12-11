@@ -23,6 +23,7 @@ import { registerGmailMonitorProposalApplier } from "../sources/gmail/gmailMonit
 import { registerGmailPrivateReadProposalApplier } from "../sources/gmail/gmailPrivateReadHandoff.js";
 import { registerGmailDigestProposalApplier } from "../sources/gmail/gmailDigests.js";
 import { registerGmailSetupProposalApplier } from "../sources/gmail/gmailSetupProposal.js";
+import { registerProjectMemberMailboxApproval } from "../projects/memberMailboxApproval.js";
 import { registerGmailDelegationProposalApplier } from "../sources/gmail/gmailDelegations.js";
 import { registerGmailPrivateCheckProposalApplier } from "../sources/gmail/gmailPrivateCheck.js";
 import { registerProjectSourceProposalAppliers } from "../projects/projectSourceProposalApplier.js";
@@ -145,6 +146,7 @@ export function createDefaultProposalApplierRegistry(
   registerGmailDigestProposalApplier(registry);
   registerGmailSetupProposalApplier(registry);
   registerGmailDelegationProposalApplier(registry);
+  registerProjectMemberMailboxApproval(registry);
   registerGmailPrivateReadProposalApplier(registry);
   registerGmailPrivateCheckProposalApplier(registry);
   registerProjectSourceProposalAppliers(registry);

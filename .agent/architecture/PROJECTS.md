@@ -210,6 +210,17 @@ access disappears between metadata and overview reads, retain only public
 metadata and switch to the same access explanation. Truly missing or
 cross-Space metadata still answers 404.
 
+Domain contents use the same Project list predicate before keyset pagination.
+The browser and Web personal Assistant share this read. The Space management
+exception covers Project metadata. Nested objects keep their independent
+content policy, and their summary titles also pass Source consent for model release.
+
+The Web personal Assistant shares the browser's active membership list and
+reader roster. The membership list follows the Space-level ACL for roster
+management. The reader roster requires current Project read access and gives
+the same 404 for missing and inaccessible Projects. Model delivery records the
+Project and the membership or account IDs supplied by the corresponding read.
+
 Reuse / Dependency Check: this surface reuses `project_members`, existing
 membership APIs and role-grant checks, `accessibleProjectIds`/`canReadProject`,
 the Space member directory, shared Dialog/Select/Button and i18n. No schema,
@@ -269,6 +280,14 @@ separate from Room rosters (`room_agent_members`):
   not authority: a replay of a removal that succeeded returns its stored
   receipt (live writer and read authority are still rechecked), while a fresh
   removal of an unlinked Agent answers 404.
+- **Default model.** Project writers with Agent read access can save or clear a
+  model for an active Project Agent from its actions menu. The setting lives on
+  the link and is cleared on removal. The editor reads it and the eligible
+  runtime catalog from `GET /api/v1/projects/:projectId/agents/:agentId/default-model`.
+  `project.agent.default_model.save` validates the selected model against the
+  runtime's advertised options. New direct conversations use it when available.
+  New Room conversations inherit it for this Agent unless the Room explicitly
+  chose a runtime. Existing conversations keep their own settings.
 - **Room interplay.** `room.agent.add` and `room.agent.add_preset` upsert the
   link in the Room transaction; `room.agent.remove` keeps it. Adding an Agent
   that is already an active member also completes a missing link (removed from
@@ -364,6 +383,22 @@ decisions, workspace identity/boundary, source references, and
 authorship alongside goal/scope/success/constraints/assumptions. Goal-only UI
 edits carry forward the user-owned aggregate fields; the server snapshots the
 current Project-owned status/focus in the same transaction.
+The goal editor loads its active Brief and pending drafts together from
+the version list on open. Draft creation and
+publication check this expectation under the Project lock. Corrections of
+guarded drafts keep their original expectation. The editor skips pending
+versions whose expected active Brief has since changed.
+Brief citation JSON is author-supplied. Reserved internal summary-lineage types
+in that JSON make the Brief unverifiable. For a new public-summary citation,
+the Brief write command accepts `summary_citation_expectations` with the cited
+Project ID, publication ID, and source draft version the author selected.
+The server verifies those versions in the Brief creation transaction and
+records the matches in its own binding column. Copying a Brief with
+`base_brief_version_id` inherits its recorded bindings for retained citations.
+Definition proposal acceptance inherits from the locked active base Brief.
+Historical or new citations without a server binding are unverifiable.
+Existing citation JSON stays as written, and a bound Brief is withheld if the
+recorded publication no longer releases.
 
 A Project's **mainline Room** is a second structural singleton on the same
 footing ([ADR 0018](../decisions/0018-room-as-visibility-boundary.md) decision
@@ -466,14 +501,19 @@ reaches `relevant` or `included` through either automated screening or an
 explicit user triage action.
 
 Both profiles write the resulting Reference through
-`source_item_references`; the existing corpus promotion then replaces the
+`source_item_references` (a later item merged into an existing paper or document
+first rewrites its `academic_papers` row or `sources` record, the lock the model
+channel's release shares; see [agents](../modules/agents.md)); the existing corpus promotion then replaces the
 SourceItem target with `object_id` while preserving triage/read state and
 SourceItem provenance. Newly materialized objects carry
 `space_objects.primary_project_id`, so the shared content-access predicate
 requires Project membership, and they are graphable through the ordinary
 `source` ontology registration without a lens-specific branch. Materializer
 failures are isolated behind a savepoint so one rejected item does not abort the
-surrounding source/corpus transaction.
+surrounding source/corpus transaction; a lock or serialization failure (deadlock,
+lock timeout, 40001) is the transaction's own and fails the whole triage instead of
+committing it without the merge. The triage writer takes its Project before any
+Source row; a model release in a Team Space takes the reader's Projects first too.
 
 Migration choice for the ingest-to-triage behavior change: existing Reference
 objects and already-promoted corpus rows are left unchanged. There is no
@@ -499,10 +539,11 @@ question remains the screening objective. The same normalized context is persist
 and supplied explicitly to synthesis and critique, so discovery, screening, and
 reporting use one scope without copying a potentially long question into a
 200-character criterion field. Discovery creates a project-owned
-`research_query_strategy` from that immutable context version. Provider plans
-are evaluated independently for at most four attempts; every attempt stores
+`research_query_strategy` from that immutable context version. Each provider
+plan records at most four attempts per round (a cap on attempt records, not on
+provider requests); every recorded attempt stores
 its semantic query, exact compiled provider query, preview observation,
-decision, and fingerprint. Selected attempts are materialized atomically into
+decision, and fingerprint. Persisted selected attempts are materialized atomically into
 `source_search_specs`, Source Channels, and Project Source bindings. Initial
 intake accepts only the materialized `query_strategy_id`; it never adopts or
 mutates a free-floating strategy. `server/src/modules/research/queryPlanning/`
@@ -523,7 +564,8 @@ rather than a parallel execution system. Its integrity gate writes an
 `integrity_report` Artifact and a pending checkpoint after checking
 workflow-scoped claim links for missing citations, missing evidence or
 explicit gaps, evidence outside the project corpus, and missing experiment
-provenance.
+provenance. It loads evidence, corpus membership and experiment references in
+batches while retaining the per-claim findings and citation order.
 
 ### Research Area
 
@@ -755,23 +797,69 @@ Research Workflow to an immutable Inquiry Thread revision. It does not copy the
 Question into `projects.current_focus`.
 
 Source discovery is owned by the `research` module. `POST
-/api/v1/research/query-strategies/evaluate` plans and evaluates provider-specific
-queries from a persisted context version. The planner stores a bounded semantic
-intent on the strategy (`semantic_intent`), builds at most four provider-specific attempts, and uses observed hit
+/api/v1/research/query-strategies/evaluate` is a keyed person command that
+answers `202` with a content-free `data` receipt (`job_id`, nullable `run_id`,
+`strategy_id`, `queued`/`running`/`succeeded`); a one-attempt Job then plans
+and evaluates provider-specific queries from a persisted context version.
+`GET /api/v1/research/query-evaluations/{jobId}` is the requesting person's
+read of that Job's current status; the typed strategy result is released only
+for a succeeded Job, after current context, Project and Source authority are
+rechecked, and refused or foreign reads answer 404. The admission, replay and
+replacement contract is owned by
+[PROJECT_RESEARCH_CALLS](PROJECT_RESEARCH_CALLS.md#query-evaluation-job-owner).
+The planner stores a bounded semantic
+intent on the strategy (`semantic_intent`), records at most four
+provider-specific attempts per round, and uses observed hit
 count, sampled relevance, diversity, and duplicate rate to accept, broaden, or
-narrow the next attempt. Provider compilation is centralized in
+narrow the next attempt. Four bounds the attempt records, not the provider
+requests: each attempt is one 15-result preview, and the chosen query is
+checked once more (no attempt record) with a target of 100 results. The Brave
+compiler caps that check at 20. Materialized Brave backfill uses the selected
+query's saved count of 15. Outside the
+formal Job, a timeout, 5xx or 429 on any of these requests, that check
+included, is fetched once more. Provider compilation is centralized in
 `ResearchProviderCompiler`; source connectors execute compiled queries and do
 not reinterpret research questions. `POST
 /api/v1/research/query-strategies/{id}/materialize` is the explicit confirmation
 boundary that atomically creates the selected Source Monitors and Project Source
-bindings. Provider failures are independent; a surviving selected provider can
-still be materialized. Secrets remain in the trusted fetch channel. The
+bindings. Failure handling depends on the path. In the formal evaluate/retry
+Job, providers are evaluated concurrently and any provider's preview error or
+failed additional preview check fails the whole round, but only after every
+provider's evaluation settles; the others are not cancelled and may keep
+sending their remaining previews and check. None of the round's journaled attempts,
+plan reset or selection is committed, so a failed retry leaves the plan's
+earlier committed status and selection in place. The acquisition pipeline's and
+monitoring's own evaluations instead record the failed attempt
+(`error_class`), keep the best attempt already observed, or otherwise persist
+the plan as `unavailable` (`failed` for a permanent error), and only warn when
+the additional preview check fails. Backfill can reduce page size if the connector
+supports it and the backfill request times out or receives an upstream 5xx.
+Such an evaluation still completes normally: its
+`unavailable` plans sit beside other providers' `selected` plans, and the
+strategy is `selected` when any plan holds a selection. Materialization reads
+only persisted selections: after its context and authority checks it answers
+409 unless the strategy is `selected` or `materialized` (a strategy with no
+selection is `failed`), then 422 when any requested provider lacks a selection.
+The acquisition pipeline requests its fixed defaults (arXiv and OpenAlex), so
+one default left `unavailable` fails its activate stage with that 422 even when
+the other is selected; an approved monitoring replacement requests only its
+plans that are `selected`.
+Secrets remain in the trusted fetch channel. The
 project-owned strategy id follows initial intake for reproducibility. The setup
 surface exposes the assessment, selected provider queries, attempt observations,
 and coverage warnings; raw model reasoning remains an internal implementation
 detail. A provider plan carries only its most recent attempts (plus its
-selected and latest observed ones) and its full `attempt_count`; manual retries
-can accumulate any number of rounds. The full history is read page by page,
+selected and latest observed ones) and its full `attempt_count`. Round 0 is the
+original evaluation; each manual retry
+(`POST .../{id}/providers/{providerKey}/retry`, same receipt and result read)
+adds a round under the same four-attempt cap, which every path shares. Retry
+applies only to an `unavailable` or `selected` plan of an unmaterialized
+strategy; only a succeeded retry replaces that plan's selection with its new
+round's choice. Once a person's retry of that strategy and provider has succeeded for
+the context version, a fresh key is refused with 409 instead of resending; the
+original key replays its receipt, and a fresh evaluate key for a completed
+matching evaluation returns that Job's receipt. A plan can still hold several
+rounds, so the full history is read page by page,
 newest first, from `GET
 /api/v1/research/query-strategies/{id}/providers/{providerKey}/attempts?project_id&limit&offset`.
 
@@ -938,7 +1026,52 @@ durable `research_critique` artifacts and are projected in
 revised at most once; a second critical result, or any quick-report critical
 result, is retained in report limitations with an unresolved marker. Only the
 post-critique report is materialized into `project_research_reports` and moved
-to `idea_review`. The periodic reconciler can recover an unqueued critique or
+to `idea_review`. Each stage Run's contract freezes the version of what it is
+given: a synthesis its evidence matrix's content digest and Source connections
+(`evidence_matrix_sha256`, `evidence_matrix_source_connection_ids`; the matrix
+is rewritten in place by a later queue), a critique the Archive it renders
+(`archive_artifact_id`, `archive_sha256`); the critique's settlement records
+the limitations it appends to that Archive (`critique_limitations`: the critique
+Run, the digests and `access_revision` before and after), so the model channel can attribute each
+Run's text to the version it read (`runs/runModelClosure.ts`) and continue a retained context past that
+append alone (`agents/personalSourceRelease.ts`). An Agent Run whose contract names an evidence matrix is
+planned and delivered only that frozen version (`runtimeContext/productionAcquisition.ts`, `gateway.ts`); the
+queued stage Runs are ProviderTask Runs whose request is the rendered instruction alone. A critique's
+instruction carries the Archive it renders, so each provider attempt of it is authorized inside its attempt
+transaction before the send (`projectResearch/critiqueAttemptAuthority.ts`): only to the ModelProvider and model
+its route hints froze, and only while the instructing person is an active Space member who reads the Project, the
+Archive is still the report Run's at `archive_sha256` and its body is still released to that person
+(`lockArtifactReleaseClosure`, `artifactBodyReleased`), its Source lineage is released to that person and the
+attempt's actual destination (`lineageRelease`), and the Space's external egress switch admits an external
+destination. The attempt commit releases those locks before the request is prepared and fetched, so each physical
+send — every same-key retry, next pool key and structured-output correction — passes one final send admission in its
+own transaction through the invocation's send fence (`egressPolicy.authorizeSend`, `admitResearchCritiqueSend`): the
+same gate (`authorizeResearchCritiqueSend`), then the critique Run still `running` and the worker still holding its
+`provider_task_run` Job's current claim (`lockSendableProviderTaskRun`: the Run row `FOR SHARE`, then the Job row
+`FOR UPDATE` under its claim, the order cancel and reclaim take them). The fence hands the gate the target that send
+actually uses (`ProviderSendTarget`, credential-free: the `InvocationTarget`'s Provider, home Space, type, base URL,
+deployment, network profile id and the digest of its resolved mode, proxy, bypass list and enabled flag, the physical
+endpoint and the model the request carries after the Provider's and the transport's defaults, `resolveModelName`); the
+gate holds the frozen Provider's row and then its grant `FOR SHARE` (`lockGrantedProviderInfo`, the order the formal
+update and delete writers take them) and the network profile row `FOR SHARE` (`lockResolvedNetworkProfile`, the
+order the formal profile delete takes Provider, grant and profile), and
+refuses unless they still give that same target and the same route (`networkProfileRoute`: a proxied route, `NO_PROXY`
+included, is an external destination), so a same-id configuration change after the call resolved its target
+refuses, and the destination is judged on the physical endpoint and model. A cancel, reclaim or revocation that
+commits before the admission refuses it, and one arriving while it is open waits for its commit. The fetch then starts
+in the same continuation, with no asynchronous preparation between; no lock is held across the network, so a writer
+committing after the admission does not retract that send (its outcome is unknown) and refuses only the next one. A
+critique send never follows a redirect (the admitted endpoint alone receives the Archive; a 3xx fails the Run as
+`provider_redirect_refused`), a refusal fails it as `provider_send_refused` and is never retried on the network, and
+the critique turns Provider fallback off (`allowProviderFallback: false`). A lost claim or a Run no longer running
+settles nothing from this worker: the canceller or the claim's new owner does. A contract that froze no Archive
+version is refused, as is every later retry or send once any of these changes
+(`server/test/projectResearchCritiqueAttemptDb.test.ts`, `projectResearchCritiqueSendAdmissionDb.test.ts`: loopback
+provider, redirect target and CONNECT proxy, and two-session lock orderings). An automatic critique (the draft's continuation and the
+reconciler's recovery) is queued as the first project writer actor candidate (the Project owner and the Space's
+owners and admins, by user id) who reads the Project and the report Archive's body now; a Space title without that
+read is passed over, and with no such candidate the operation fails rather than queueing a critique its send
+would refuse. Synthesis and revision requests carry no matrix and are unchanged. The periodic reconciler can recover an unqueued critique or
 revision from operation state, preserving the level-triggered lifecycle.
 Only the draft Run the operation is bound to (`synthesis_run_id`) may become
 its candidate: a superseded attempt that completes late neither fails the
@@ -1383,12 +1516,12 @@ extraction) only admit durable work; their provider calls run in workers.
 | PATCH | `/projects/{id}` | Update name / description / focus / settings |
 | POST | `/projects/{id}/archive` | Archive a project |
 | PUT | `/projects/{id}/focus-area` | Set or clear the Project's Domain classification (`focusAreas` module) |
-| GET / POST | `/projects/{id}/brief-versions` | List Brief versions or append a draft; `GET .../brief-versions/active` reads the active published Brief |
+| GET / POST | `/projects/{id}/brief-versions` | List Brief versions or append a draft; `GET .../brief-versions/active` reads the active published Brief. Both reads are shared with the Web personal Assistant (`projects.brief_versions`, `projects.brief_versions.active`) |
 | POST | `/projects/{id}/brief-versions/{versionId}/submit-review` \| `/publish` | Submit a Brief draft for review / publish it (owner-level authority) |
-| GET / POST | `/projects/{id}/instruction-versions` | List Project Instruction versions or append a draft; `.../active` reads the active published Instruction |
+| GET / POST | `/projects/{id}/instruction-versions` | List Project Instruction versions or append a draft; `.../active` reads the active published Instruction. Both reads are shared with the Web personal Assistant (`projects.instruction_versions`, `projects.instruction_versions.active`) |
 | POST | `/projects/{id}/instruction-versions/{versionId}/submit-review` \| `/publish` | Submit / publish a Project Instruction version |
 | GET | `/projects/{id}/overview` | Project Shell composition: active Brief, `definition_status`, `has_project_folder`, Attention and `in_progress` |
-| GET | `/projects/{id}/attention` | Per-user Attention items from the registered domain adapters |
+| GET | `/projects/{id}/attention` | Per-user Attention items from the registered domain adapters; shared with the Web personal Assistant (`projects.attention`) |
 | PUT | `/projects/{id}/attention/{sourceType}/{sourceId}/state` | Save the caller's seen/snooze/pin state for one Attention item |
 | GET | `/projects/{id}/summary` | Counts: activities, artifacts, pending proposals, Project Folders, active runs, memory entries |
 | GET | `/projects/{id}/corpus` | List the project corpus over collected source items, evidence, and graph objects |
@@ -1403,17 +1536,17 @@ extraction) only admit durable work; their provider calls run in workers.
 | POST | `/projects/{id}/sources/propose-setup` | Core command `project.source.setup.propose`: idempotently create one Project operation, paused Source draft, activation proposal, and dependent binding proposal |
 | GET | `/projects/{id}/sources/health` | Read binding-level collection health |
 | GET | `/projects/{id}/sources/extraction-profiles` | List the extraction profiles a binding may select |
-| GET / POST | `/projects/{id}/operations` | List or create product-level Project operations |
+| GET / POST | `/projects/{id}/operations` | List or create product-level Project operations. GET accepts `limit`, `after_id`, and optional `kind`. |
 | GET | `/projects/{id}/operations/{operationId}` | Read operation steps, links, and projected progress |
 | POST | `/projects/{id}/operations/{operationId}/cancel` | Cancel a non-terminal grouping record |
 | GET | `/projects/public-summaries` | List published high-level project summaries in the current space |
 | POST | `/projects/public-summaries/feedback` | Core command `project.summary.feedback`: private retrieval feedback on a summary the person can read |
-| POST | `/projects/retrieval/brief` | Core command `project.summary.brief.request`: queue a public-summary Context Brief Job (optional private artifact); the requester reads the Job result |
-| GET | `/projects/{id}/public-summary` | Read the published snapshot for a project; 404 while nothing is published |
+| POST | `/projects/retrieval/brief` | Core command `project.summary.brief.request`: queue a public-summary Context Brief Job (optional private artifact); the requester's Job detail rechecks each contributing summary's exact publication and current source access. Job lists omit Brief results |
+| GET | `/projects/{id}/public-summary` | Read the published snapshot for a project; 404 while nothing is published. A reader who does not read the returned version's whole Source lineage (`citedSourceLineages` over that row's own `source_refs`, through any cited Note, Memory entry or Artifact; never the publication read again by Project, so a concurrent republish cannot clear another version's text) gets the row with empty text, topics, highlights and citations and `content_withheld: true`; the public list (page and `total` in one read snapshot) and the editor's published side apply the same rule |
 | GET | `/projects/{id}/public-summary/editor` | Draft and published snapshot side by side, plus `can_publish` (project writer authority) |
-| PUT | `/projects/{id}/public-summary` | Save the sanitized draft; bumps `draft_version` and never changes the published snapshot (project writer authority) |
-| POST | `/projects/{id}/public-summary/draft` | Core command `project.public_summary.draft.generate`: freeze authorized context on a private queued `provider_task` Run; before each provider attempt and again before publishing, the worker re-checks Project writer authority and that the person still reads every frozen Memory/Activity/Artifact/Proposal source by the same no-oversight, same-Space, Room-member predicates (a revoked source fails the attempt rather than only being filtered from the reply). That re-check runs inside the attempt's and the draft's own transaction after `publicSummarySourceClosure.ts` share-locks the whole authorization closure in the global order (every Project the closure names, discovered before any lock and taken in id order — the draft's own `FOR UPDATE`, the others `FOR SHARE` — so drafts whose research read each other's Project Sources queue instead of deadlocking, and a Project reached only after that admission refuses with 409 → the viewer's audience in those Projects → research Operations → Source connections → channels → the viewer's subscriptions → windows → Source items → research Threads → their Project shares → content rows → the viewer's content grants → Folder scope (sources', Threads', requesting Runs') → Run → research Runs' grants → session/group → Room → Room member), so a concurrent grant/policy change, Room removal or membership change either commits first and is refused, or waits for that commit. Admission also freezes the level each source needs for what the prompt carries: a summary-level Activity or Proposal is admitted by title only (no excerpt/rationale), and a body frozen at `full` is refused once the source is narrowed to `summary`; a Run frozen without levels requires `full` for every body-carrying source. A research-call output Artifact is admitted by title only while the existing Artifact read gate (`researchArtifactReadableSql`) holds: its producing research Operations' Thread at `full` (with every Project it is shared into), their requesting Run under the whole Run read gate (its own Project, its Folder's Project, visibility, grants and Room), and every Source item and Source connection they read at `full`, without oversight and in the same Space. The attempt and publication discover that research closure (`projectResearch/researchArtifactClosure.ts`), lock it in the order above and discover it again; if it grew or moved (a new Thread share, a requesting Run in another Folder or Project) while the transaction waited, the request is refused with 409 and a new draft must be requested. A researched Source narrowed to `summary` or revoked refuses the attempt and the publication, and Runs frozen without levels get the same check; the sanitized **draft** (`generated_by_run_id` = that Run) and the Run's `succeeded` terminal commit in one Run-terminal-owner transaction, only while the Run is still `running`, so a cancelled Run publishes nothing and a job retry after that commit never calls the model again; the best-effort provider-call audit follows the commit |
-| POST | `/projects/{id}/public-summary/publish` | Approve `{ draft_version }` as the published snapshot (project-owner-level authority); 409 `project_public_summary_draft_changed` when the draft moved on since review |
+| PUT | `/projects/{id}/public-summary` | Save the sanitized draft (project writer authority). Every successful save bumps `draft_version` and leaves the public snapshot as it was. Omitted `source_refs` and `generated_by_run_id` retain their values. A manual save that replaces provenance on a draft known to have used a copied Source decision proposal returns 409 with `project_public_summary_source_review_provenance_required`, including after edits to the text. Verified generation can replace that draft and its provenance |
+| POST | `/projects/{id}/public-summary/draft` | Core command `project.public_summary.draft.generate`: freeze authorized context on a private queued `provider_task` Run; before each provider attempt, physical send, and draft settlement, the worker re-checks Project writer authority and that the person still reads every frozen Memory/Activity/Artifact/Proposal source by the same no-oversight, same-Space, Room-member predicates (a revoked source fails the attempt rather than only being filtered from the reply). That re-check runs inside the attempt's and the draft's own transaction after `publicSummarySourceClosure.ts` share-locks the whole authorization closure in the global order (every Project the closure names, discovered before any lock and taken in id order — the draft's own `FOR UPDATE`, the others `FOR SHARE` — so drafts whose research read each other's Project Sources queue instead of deadlocking, and a Project reached only after that admission refuses with 409 → the viewer's audience in those Projects → research Operations → Source connections → channels → the viewer's subscriptions → windows → Source items → research Threads → their Project shares → content rows → the viewer's content grants → Folder scope (sources', Threads', requesting Runs') → Run → research Runs' grants → session/group → Room → Room member), so a concurrent grant/policy change, Room removal or membership change either commits first and is refused, or waits for that commit. Admission also freezes the level each source needs for what the prompt carries: a summary-level Activity or Proposal is admitted by title only (no excerpt/rationale), and a body frozen at `full` is refused once the source is narrowed to `summary`; a Run frozen without levels requires `full` for every body-carrying source. A research-call output Artifact is admitted by title only while the existing Artifact read gate (`researchArtifactReadableSql`) holds: its producing research Operations' Thread at `full` (with every Project it is shared into), their requesting Run under the whole Run read gate (its own Project, its Folder's Project, visibility, grants and Room), and every Source item and Source connection they read at `full`, without oversight and in the same Space. The attempt and publication discover that research closure (`projectResearch/researchArtifactClosure.ts`), lock it in the order above and discover it again; if it grew or moved (a new Thread share, a requesting Run in another Folder or Project) while the transaction waited, the request is refused with 409 and a new draft must be requested. A researched Source narrowed to `summary` or revoked refuses the attempt and the publication, and Runs frozen without levels get the same check; the sanitized **draft** (`generated_by_run_id` = that Run) and the Run's `succeeded` terminal commit in one Run-terminal-owner transaction, only while the Run is still `running`, so a cancelled Run publishes nothing and a job retry after that commit never calls the model again; the best-effort provider-call audit follows the commit |
+| POST | `/projects/{id}/public-summary/publish` | Approve `{ draft_version }` as the published snapshot (project-owner-level authority). The conflict metadata carries `project_public_summary_draft_changed` for a changed draft or `project_public_summary_source_review_withheld` for a draft that used a copied Source decision proposal |
 | POST | `/projects/{id}/public-summary/revoke` | Take the published snapshot down; the draft stays (project-owner-level authority) |
 | GET | `/projects/{id}/members` | List project-level memory ACL members |
 | POST | `/projects/{id}/members` | Add/update a project memory ACL member |
@@ -1625,6 +1758,44 @@ space.
   source post-processing decisions. These are selected/maybe candidate items for
   review and follow-up; accepting durable Knowledge still goes through proposal
   review.
+- Public summary generation omits Source decision proposals whose titles and
+  excerpts were copied from individual Source Items. Older queued drafts that
+  included those proposals are refused on source revalidation. Publication
+  checks both the current draft's citations and its generating Run's frozen
+  source list. If either names a copied Source decision proposal, the owner
+  must review a new draft before publishing. A refused publish leaves the
+  existing snapshot available.
+- A historical public summary with a citation to a copied Source decision
+  proposal is withheld by its Source lineage, including a citation through
+  one or more Project Brief versions. This applies to direct reads,
+  retrieval, and Artifacts bound to that snapshot. The lineage uses citations
+  recorded for the specific version. Both the write and read gates fall back
+  to legacy citation fields when the primary fields contain only whitespace.
+  Copies without a recorded citation
+  cannot be recovered by this check.
+- Publication checks the draft against the same citation traversal budget
+  used when reading an individual public summary. It checks the candidate
+  publication within the write transaction so a reference to that publication
+  resolves to the candidate. Exceeding the budget rolls back the replacement
+  and preserves the preceding snapshot and index.
+  Publication and withdrawal serialize within a Space, so two pending
+  publications cannot each validate against the other's preceding version.
+- Saving an explicit public summary citation records the referenced publication
+  and draft version. Publishing checks that the version is still current.
+  The dependent summary is withheld if that version is replaced, withdrawn,
+  or was never recorded. A summary cannot cite its own overwritten publication.
+  Editing a draft keeps the original binding of existing summary citations.
+  Verified generation can replace them. Brief-supplied version fields do not
+  establish a publication binding.
+- Editor saves identify the opened draft by `expected_draft_version` or send
+  zero when creating the first draft. A stale save returns
+  `project_public_summary_draft_changed`. Generated drafts require the version
+  even on API saves from older clients, so old editor text cannot inherit a
+  newer generation's provenance.
+- Draft generation finalization locks the admitted Projects before taking its
+  generating Run's row lock. A manual save can hold the Project and read-lock
+  that Run as provenance. Finalization rechecks that the Run is still running
+  under the row lock before saving the draft and settling the Run together.
 - **Publishing a public summary** (`POST .../public-summary/publish`) and
   revoking it require project-**owner**-level authority — the project
   `owner_user_id`, an active Project member with role `owner`, or a space
@@ -1671,7 +1842,7 @@ Project's unfinished Operations. The project overview preserves each item's
 for workspace attention items.
 
 `in_progress` is what is happening. Attention answers "what needs me".
-Pulse's In-progress list reads Operations as well as the Task board. An
+The Project layout supplies its authorized metadata and overview to the index page. Its first overview starts after the Project event subscription is ready, or after 250 ms if the stream is slow. A later handshake catches up after that fallback. Concurrent plugin-binding reads share the request within one account, Space and Project. Pulse's In-progress list reads Operations from that overview and up to six moving Tasks through the board's `view=pulse` projection, ordered by visible active Runs and then the Board’s update order. An
 Operation is not a Task.
 It carries the fields the Research Area's own `researchOperationDetail` and
 `researchOperationPercent` renderers read, so the front page shows that same
@@ -2173,7 +2344,7 @@ consumers. The retained production families are:
 
 | Family | Current owner and reason to retain |
 |---|---|
-| Web routes, client and history | `DeepResearchAreaPage`, `useProjectResearch`, report detail/Reading List/Runs, `projectResearchApi` and `researchDiscoveryApi`; explicit deep work, generic criteria and historical reads still consume them |
+| Web routes, client and history | `DeepResearchAreaPage`, report detail/Reading List/Runs, `projectResearchApi` and `researchDiscoveryApi`; explicit deep work, generic criteria and historical reads still consume them |
 | Gateway and Agent actions | project_research/research route modules and `projectResearchSystemActionExecutors`; start/list/cancel and continuation preserve Thread authority and existing API contracts |
 | Operations, Jobs and Scheduler | `ResearchPipelineService`, acquisition/screening/synthesis coordinators, research Job handlers, execution nudger/integrity/standing dispatch; retries, cancellation and recovery still have producers |
 | Workflow executions | `researchPassExecution` reconcile_pass/apply_stage_run and `synthesisOnlyExecution`, execution registration and outcome handlers; active callers and reentry must not be left dangling |
@@ -2270,6 +2441,11 @@ Stage-3 independent review and final overall P2 review are pending.
 
 ## Core Source consumption commands
 
+The Source binding list shares the Project membership read used by the
+browser with the Web personal Assistant. A binding carries Project routing
+settings and a Source channel ID. The model release records the Project,
+binding and named channel under the Project Space's egress rules.
+
 The existing Project Source binding POST/PATCH/DELETE/backfill URLs now adapt
 four user-only core commands: project.source.bind/update/unbind/backfill.
 Strict shared contracts, explicit request keys, current active Project writer
@@ -2314,6 +2490,8 @@ a Space admin replacing a Project owner. They lock the audience and revalidate
 the target's live Space membership for additions. Personal attention state
 remains a reader action scoped to the authenticated person.
 
+Option scores can only be written while the Decision Case is open.
+
 Decision Case commands retain Project writer authority, Case/Thread content
 visibility and the original open/decided/commitment constraints. The delivery
 command joins the canonical Task writer in the operation transaction; it creates
@@ -2350,7 +2528,53 @@ removes the publication and its search projection together. Provider IO remains 
 the existing embedding worker. Mutation responses contain safe receipts; browser
 helpers retrieve current drafts/publications in the receipt's Space.
 
+Draft admission discovers the candidate references and their Source lineage
+before loading the prompt bodies. It share-locks the discovered Source items,
+snapshots and evidence in the binding writer's order, renders the prompt,
+then re-resolves its lineage. If the candidate identities or lineage changed,
+the command returns a 409 conflict and commits no Run or Job. A binding write
+that arrives after the locks waits until admission commits with the original
+connection IDs. A new request after a conflict requires a new idempotency key.
+
+The public-summary draft worker also rechecks the requester is active in the
+Space and retains Project writer and frozen Source read authority immediately
+before each physical Provider request. The send transaction holds the Space
+egress settings fence, checks the live Provider grant and resolved NetworkProfile against the actual request
+route, and requires a running Run and the worker's current Job claim. An
+external route requires the Space's external egress setting. Each local or
+external route also needs current Source consent for that destination for all
+connections behind the frozen prompt, including titles. The worker resolves
+Memory provenance (including typed Activity origins), formal Activity records,
+Artifact lineage (including research inputs and citations), and ordinary
+Proposal provenance, report origins and cited
+Sources. Source decision proposals stay outside draft generation. New Runs pin
+the connection IDs resolved at admission and check their union with live lineage.
+Older Runs resolve their frozen refs live. Verifiable records with no connections
+follow the ordinary Provider route and Project checks.
+
+The send and successful settlement transactions include the lineage's Projects
+in the initial ordered Project lock set and its connections and Source rows in
+the existing closure. Both resolve lineage again after locking and refuse
+unresolved or changed lineage. Each pinned or live connection must allow the
+requester to read its derived content as the current connection owner, a named
+reader, or an active Space owner/admin explicitly permitted by Source consent.
+This check applies alongside the frozen rows' own no-oversight access checks.
+Draft authority locks the requester account before the Space row, matching
+invitation acceptance. Guarded fetches start after the send transaction commits
+and do not follow redirects. A fallback excluded by the Space switch or current
+Source destination policy preserves an earlier transient Provider failure for
+Job retry.
+
+Provider destination consent governs each physical send. Revoking it after
+the request was sent affects future sends. Local settlement of an in-flight
+reply requires current Source read consent and Project write authority. If
+either has been revoked, the worker withholds the draft and uses the existing
+Job retry and Run failure path. Any retry must pass fresh send authorization.
+On success the worker holds the current claim while saving the draft and
+marking the Run successful in one transaction.
+
 Focused real-PostgreSQL evidence is in
+`server/test/publicSummaryDraftOperationDb.test.ts`,
 `server/test/projectManagementOperationDb.test.ts`,
 `server/test/projectLifecycleOperationDb.test.ts`,
 `server/test/projectNotebookChatOperationDb.test.ts` and

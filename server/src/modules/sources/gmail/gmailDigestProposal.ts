@@ -25,7 +25,7 @@ import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailConnections.js";
 import { gmailMonitorScenarioAllowed } from "./gmailMonitorProposal.js";
 import { validGmailDigestTimeZone } from "./gmailDigestSchedule.js";
 import { GMAIL_DIGEST_RECONFIRM_CODES, GMAIL_DIGEST_RUNTIME_CHANGED_CODE, gmailDigestConversationAdmits } from "./gmailDigests.js";
@@ -69,7 +69,7 @@ export async function proposeGmailDigest(db: Queryable, runId: string, spaceId: 
     // Person → Run → mutex, as every Gmail release of this same Run takes them (never the mutex first).
     const run = (await tx.query<StoredRun>(`SELECT id,space_id,agent_id,project_id,visibility,owner_user_id,session_id,trigger_origin,delegation_id,instructed_by_agent_id,
         instructed_by_user_id,parent_run_id FROM runs WHERE id=$1 AND space_id=$2 FOR SHARE`, [runId, spaceId])).rows[0];
-    await lockGmailOwnerSpace(tx, { spaceId, userId: owner });
+    await lockGmailOwner(tx, { spaceId, userId: owner });
     if (!run || run.instructed_by_user_id !== owner || !run.agent_id || !run.session_id) return refusal("gmail_digest_private_turn_required", PRIVATE);
     // The conversation the digest delivers into: an ordinary conversation of a Project the owner reads.
     const session = (await tx.query<{ project_id: string | null; room_id: string | null }>(
@@ -100,7 +100,7 @@ export async function proposeGmailDigest(db: Queryable, runId: string, spaceId: 
       `SELECT id,mailbox_email,generation FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2 AND status='active' AND agent_read_enabled ORDER BY connected_at FOR SHARE`,
       [spaceId, owner])).rows;
     const chosen = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
-    if (!chosen.length) return refusal("gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Sources → Access and Gmail first.");
+    if (!chosen.length) return refusal("gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Connectors → Gmail first.");
     // The reply reaches the whole conversation: the owner's addresses are listed only in their private one.
     if (chosen.length > 1) return refusal("gmail_digest_mailbox_ambiguous", session.room_id ? "Ask the owner which mailbox, then pass mailbox_email." : "Ask which mailbox, then pass mailbox_email.", session.room_id ? {} : { mailboxes: chosen.map((row) => row.mailbox_email) });
     const connection = chosen[0]!;
@@ -110,12 +110,12 @@ export async function proposeGmailDigest(db: Queryable, runId: string, spaceId: 
         AND NOT (d.status='paused' AND d.last_error_code=$5 AND d.session_id=$6)
         AND NOT (d.id=$7 AND d.status='active')`, [connection.id, session.project_id, input.kind, connection.generation, GMAIL_DIGEST_RUNTIME_CHANGED_CODE, run.session_id,
       options.draftOnly && options.replace ? options.replace.digestId : ""])).rows.length)
-      return refusal("gmail_digest_exists", "A digest of this kind already exists for this mailbox and Project. The owner pauses, resumes or ends it under Sources → Access and Gmail.");
+      return refusal("gmail_digest_exists", "A digest of this kind already exists for this mailbox and Project. The owner pauses, resumes or ends it under Connectors → Gmail.");
     // A digest of this kind paused for re-confirmation (migration 0040) is confirmed again only in its own
     // conversation, where it resumes in place with its history; a card drafted elsewhere could only conflict.
     if ((await tx.query(`SELECT 1 FROM gmail_digests WHERE gmail_connection_id=$1 AND project_id=$2 AND kind=$3 AND status='paused' AND last_error_code=ANY($4::text[]) AND session_id<>$5`,
       [connection.id, session.project_id, input.kind, [...GMAIL_DIGEST_RECONFIRM_CODES], run.session_id])).rows.length)
-      return refusal("gmail_digest_reconfirm_elsewhere", "This mailbox already has a digest of this kind in this Project, paused until the owner confirms it again in the conversation where it was set up. Ask them to set it up again there (it resumes with its history), or to end it under Sources → Access and Gmail first.");
+      return refusal("gmail_digest_reconfirm_elsewhere", "This mailbox already has a digest of this kind in this Project, paused until the owner confirms it again in the conversation where it was set up. Ask them to set it up again there (it resumes with its history), or to end it under Connectors → Gmail first.");
     const kindTitle = input.kind === "daily" ? "Daily Gmail digest" : "Gmail monitor-match digest";
     const localTime = input.kind === "daily" ? input.local_time : null;
     const timeZone = input.kind === "daily" ? input.time_zone : null;
@@ -137,7 +137,7 @@ export async function proposeGmailDigest(db: Queryable, runId: string, spaceId: 
       spaceId, proposalType: "gmail_digest_create",
       title: `${kindTitle} · ${connection.mailbox_email}${localTime ? ` · ${localTime} ${timeZone}` : ""}`,
       summary,
-      rationale: `Drafted from the mailbox owner's request. Accepting allows this Agent to read this mailbox for this digest only, on this conversation's own runtime (its CLI and model process the mail), and to post the summary only into this ${session.room_id ? "conversation, where every member reads it" : "private conversation"}. Pause or end it any time under Sources → Access and Gmail.`,
+      rationale: `Drafted from the mailbox owner's request. Accepting allows this Agent to read this mailbox for this digest only, on this conversation's own runtime (its CLI and model process the mail), and to post the summary only into this ${session.room_id ? "conversation, where every member reads it" : "private conversation"}. Pause or end it any time under Connectors → Gmail.`,
       payload,
       createdByUserId: null, createdByAgentId: run.agent_id, createdByRunId: run.id, ownerUserId: owner,
       visibility: "private", riskLevel: "high", projectId: null, actionIdempotencyKey: idempotencyKey,
@@ -166,7 +166,7 @@ function accepted(proposalId: string, status: string) {
   return {
     modelResult: {
       ok: true, proposal_id: proposalId, status,
-      next_step: "Nothing runs yet. The mailbox owner accepts or declines the card in this conversation. After acceptance the digest arrives here according to the schedule or matching rule shown; they can pause or end it under Sources → Access and Gmail.",
+      next_step: "Nothing runs yet. The mailbox owner accepts or declines the card in this conversation. After acceptance the digest arrives here according to the schedule or matching rule shown; they can pause or end it under Connectors → Gmail.",
     },
     summary: { tool_name: TOOL, ok: true },
   };

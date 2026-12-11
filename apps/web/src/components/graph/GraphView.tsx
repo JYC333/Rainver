@@ -21,8 +21,15 @@ import { GraphToolbar, graphLayoutWarningText } from './GraphToolbar'
 import { useAppTranslation } from '../../i18n'
 import type { GraphLayoutConfig, GraphNodePosition, GraphRenderData, GraphRendererHandle, GraphViewAction, GraphViewProps, GraphViewState } from './types'
 
+const COMPACT_LAYOUT = {
+  layout: { type: 'concentric', sortBy: 'degree', preventOverlap: true },
+  mode: 'concentric' as const,
+  warning: null,
+}
+
 export function GraphView({
   projection,
+  compact = false,
   viewState,
   onViewStateChange,
   renderer,
@@ -39,6 +46,7 @@ export function GraphView({
 }: GraphViewProps) {
   const { t } = useAppTranslation()
   const [internalState, internalDispatch] = useGraphViewState({ rendererMode: renderer ?? 'canvas' })
+  const [rendererError, setRendererError] = useState<Error | null>(null)
   const [handle, setHandle] = useState<GraphRendererHandle | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
   const nodeByIdRef = useRef<Map<string, GraphProjectionNode>>(new Map())
@@ -75,7 +83,6 @@ export function GraphView({
 
   const state = useMemo(() => viewState ? normalizeGraphViewState(viewState) : internalState, [viewState, internalState])
   projectionRef.current = projection
-  handleRef.current = handle
   stateRef.current = state
   const effectiveRenderer = renderer ?? state.rendererMode
   const graphTheme = useMemo(() => createGraphTheme(themeMode, theme), [themeMode, theme])
@@ -105,8 +112,10 @@ export function GraphView({
     ],
   )
   const layoutResolution = useMemo(
-    () => projection ? resolveGraphLayout(projection, state) : { layout: { type: 'force' }, mode: 'force' as const, warning: null },
-    [projection, state.currentLayout, state.layoutSource, state.focusedNodeId],
+    () => compact
+      ? COMPACT_LAYOUT
+      : projection ? resolveGraphLayout(projection, state) : { layout: { type: 'force' }, mode: 'force' as const, warning: null },
+    [compact, projection, state.currentLayout, state.layoutSource, state.focusedNodeId],
   )
   const renderStructure = useMemo(
     () => ({
@@ -332,7 +341,7 @@ export function GraphView({
   useEffect(() => {
     const container = containerRef.current
     if (!container || !rendererReady) return undefined
-    let disposed = false
+    const controller = new AbortController()
     let localHandle: GraphRendererHandle | null = null
     const initialData = renderDataRef.current
     const initialStructure = renderStructureRef.current
@@ -340,6 +349,7 @@ export function GraphView({
 
     createGraphRenderer({
       container,
+      signal: controller.signal,
       data: initialData,
       layout: initialLayout,
       renderer: effectiveRenderer,
@@ -351,19 +361,23 @@ export function GraphView({
       onNodeDragEnd: handleDragEnd,
       onViewportChange: handleViewport,
     }).then((nextHandle) => {
-      if (disposed) {
+      if (!nextHandle) return
+      if (controller.signal.aborted) {
         nextHandle.destroy()
         return
       }
       localHandle = nextHandle
+      handleRef.current = nextHandle
       appliedRenderDataRef.current = initialData
       appliedRenderStructureRef.current = initialStructure
       appliedLayoutRef.current = initialLayout
       setHandle(nextHandle)
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted) setRendererError(error instanceof Error ? error : new Error(String(error)))
     })
 
     return () => {
-      disposed = true
+      controller.abort()
       cancelScheduledLabelVisibility()
       handleRef.current = null
       localHandle?.destroy()
@@ -386,7 +400,7 @@ export function GraphView({
     previousPinnedNodesRef.current = state.pinnedNodes
     if (positions.length === 0) return
     for (const position of positions) pendingPinnedNodePositionsRef.current.set(position.id, position)
-    if (!handle || !projection) return
+    if (!handle || handleRef.current !== handle || !projection) return
     applyPendingRendererChanges()
   }, [handle, projection, state.pinnedNodes, applyPendingRendererChanges])
 
@@ -396,12 +410,12 @@ export function GraphView({
   }, [handle, renderData, layoutResolution.layout, applyPendingRendererChanges])
 
   useEffect(() => {
-    if (!handle || !projection) return
+    if (!handle || handleRef.current !== handle || !projection) return
     void handle.setElementStates(buildElementStateMap(projection, state))
   }, [handle, projection, state])
 
   useEffect(() => {
-    if (!handle || !projection) return
+    if (!handle || handleRef.current !== handle || !projection) return
     cancelScheduledLabelVisibility()
     void handle.setLabelVisibility(buildLabelVisibility(projection, labelState, zoomRef.current))
   }, [handle, projection, labelState, cancelScheduledLabelVisibility])
@@ -412,27 +426,27 @@ export function GraphView({
       selectedNodeId: state.selectedNodeId,
       hoveredNodeId: state.hoveredNodeId,
     }
-    if (!handle || !projection) return
+    if (!handle || handleRef.current !== handle || !projection) return
     const labels = buildInteractionLabelVisibility(projection, state, previousState, zoomRef.current)
     if (labels.nodes.length === 0 && labels.edges.length === 0) return
     void handle.setElementLabelVisibility(labels)
   }, [handle, projection, state.selectedNodeId, state.hoveredNodeId, state.hiddenKinds, state.hiddenEdgeKinds])
 
   useEffect(() => {
-    if (!handle || !state.focusedNodeId) return
+    if (!handle || handleRef.current !== handle || !state.focusedNodeId) return
     void handle.focusNode(state.focusedNodeId)
   }, [handle, state.focusedNodeId])
 
   useEffect(() => {
     const container = containerRef.current
-    if (!container || !handle) return undefined
+    if (!container || !handle || handleRef.current !== handle) return undefined
     if (typeof ResizeObserver === 'undefined') {
       handle.resize(container.clientWidth, container.clientHeight)
       return undefined
     }
     const observer = new ResizeObserver(([entry]) => {
       const box = entry?.contentRect
-      if (!box) return
+      if (!box || handleRef.current !== handle) return
       handle.resize(box.width, box.height)
     })
     observer.observe(container)
@@ -455,22 +469,25 @@ export function GraphView({
 
   function focusNode(node: GraphProjectionNode) {
     applyAction({ type: 'focus-node', nodeId: node.id })
-    void handle?.focusNode(node.id)
+    void handleRef.current?.focusNode(node.id)
   }
 
   function resetView() {
     applyAction({ type: 'reset-view' })
-    void handle?.fitView()
+    void handleRef.current?.fitView()
   }
 
   function setEdgeKindActive(kind: string, active: boolean) {
     applyAction({ type: 'set-edge-kind-active', kind, active })
   }
 
+  if (rendererError) throw rendererError
+
   return (
     <div
       className={cn(
-        'flex h-full min-h-[32rem] overflow-hidden rounded-md border border-border bg-background text-foreground',
+        'flex h-full overflow-hidden rounded-md border border-border bg-background text-foreground',
+        compact ? 'min-h-0' : 'min-h-[32rem]',
         'focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         className,
       )}
@@ -480,16 +497,18 @@ export function GraphView({
       onKeyDown={handleKeyDown}
     >
       <div className="flex min-w-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-card/80 px-3 py-2">
-          {projection && <GraphSearchBox projection={projection} onFocusNode={focusNode} />}
-        </div>
-        <GraphToolbar
-          layout={toolbarLayout}
-          renderer={effectiveRenderer}
-          warning={toolbarWarning}
-          onLayoutChange={(layout) => applyAction({ type: 'set-layout', layout })}
-          onRendererChange={(mode) => applyAction({ type: 'set-renderer', renderer: mode })}
-        />
+        {!compact && <>
+          <div className="flex flex-wrap items-center gap-2 border-b border-border bg-card/80 px-3 py-2">
+            {projection && <GraphSearchBox projection={projection} onFocusNode={focusNode} />}
+          </div>
+          <GraphToolbar
+            layout={toolbarLayout}
+            renderer={effectiveRenderer}
+            warning={toolbarWarning}
+            onLayoutChange={(layout) => applyAction({ type: 'set-layout', layout })}
+            onRendererChange={(mode) => applyAction({ type: 'set-renderer', renderer: mode })}
+          />
+        </>}
         <div className="relative min-h-0 flex-1">
           <div ref={containerRef} className="absolute inset-0" data-testid="graph-canvas" />
           <GraphViewportControls
@@ -511,7 +530,7 @@ export function GraphView({
           {!loading && !error && projection && projection.nodes.length === 0 && <OverlayText>{t('core_ui.graph.empty')}</OverlayText>}
         </div>
       </div>
-      {projection && (
+      {projection && !compact && (
         <GraphLegend
           projection={projection}
           theme={graphTheme}
@@ -520,7 +539,7 @@ export function GraphView({
           onToggleEdgeKind={setEdgeKindActive}
         />
       )}
-      {selectedNode && (
+      {selectedNode && !compact && (
         <GraphDetailPanel
           node={selectedNode}
           onClose={() => {

@@ -1,3 +1,4 @@
+import { ApiRequestError } from '../../../api/transport'
 import { toast } from 'sonner'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
@@ -7,6 +8,7 @@ import ReadingWorkspace, { ReadingPreview } from '../ReadingWorkspace'
 import { readingMethodsApi,sourceGoalsApi,informationDigestsApi } from '../../../api/client'
 import { useReading } from '../useReading'
 import { ProjectReadingPreference } from '../ReadingPreferences'
+import { readingReturnFor, saveReadingReturn } from '../readingSequence'
 import { readingReturnTo } from '../readingLinks'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
@@ -25,10 +27,10 @@ vi.mock('../../../core/spaceNav', async () => {
 vi.mock('../../../api/client', () => ({ readingMethodsApi:{entry:vi.fn().mockResolvedValue({can_manage:true,project_id:null})},sourceGoalsApi:{feedback:vi.fn().mockResolvedValue({applied:true}),list:vi.fn().mockResolvedValue({goals:[]})},informationDigestsApi: { reading: vi.fn(), readingState: vi.fn(), readingPreference: vi.fn(), setReadingPreference: vi.fn() }, projectsApi: { list: vi.fn().mockResolvedValue({ items: [{ id: 'project-a', name: 'Project A' }] }) }, projectMonitoringApi: { state: vi.fn().mockResolvedValue({ active: null, latest_run: null }) } }))
 const item: ReadingItem = { key: 'server-group', source_item_id: 'article', source_item_ids: ['article','copy'], title: 'A retained recommendation', summary: 'Frozen summary', source_uri: null, occurred_at: '2026-01-01T00:00:00Z', access_level: 'full', reader_origin: 'project', read_status: 'unread', dismissed: false, available_at: '2026-01-02T00:00:00Z', contributions: [{ delivery_id: 'first', source_item_id:'article',kind:'project_initial',project_id:'project-a',project_name:'Project A',digest_id:null,digest_date:null,timezone:null,available_at:'2026-01-02T00:00:00Z',position:0,section:null,summary:null,rationale:'Original initial reason' }, { delivery_id:'daily',source_item_id:'copy',kind:'personal_digest',project_id:null,project_name:null,digest_id:'edition',digest_date:'2026-01-03',timezone:'Asia/Shanghai',available_at:'2026-01-04T00:00:00Z',position:0,section:'interest',summary:null,rationale:'Original daily reason' }], material_links:[], topics:[] }
 const page = (items: ReadingItem[] = [item], next_cursor: string | null = null): ReadingPage => ({ items, total: items.length, next_cursor })
-function deferred<T>() { let resolve!: (v:T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
+function deferred<T>() { let resolve!: (v:T) => void; let reject!: (reason: unknown) => void; const promise = new Promise<T>((r, j) => { resolve = r; reject = j }); return { promise, resolve, reject } }
 function QueryLocation() { return <output data-testid="query">{useLocation().search}</output> }
 const ui = (projectId?: string) => <MemoryRouter><ReadingWorkspace projectId={projectId} /><QueryLocation /></MemoryRouter>
-beforeEach(() => { vi.clearAllMocks(); window.sessionStorage.clear(); window.localStorage.clear(); space = 'space-a'; userId=undefined; vi.mocked(informationDigestsApi.reading).mockResolvedValue(page()); vi.mocked(informationDigestsApi.readingState).mockResolvedValue({updated:2}); vi.mocked(informationDigestsApi.readingPreference).mockResolvedValue({show_in_my_reading:false}) })
+beforeEach(() => { vi.clearAllMocks(); window.sessionStorage.clear(); window.localStorage.clear(); space = 'space-a'; userId='reader-user'; vi.mocked(informationDigestsApi.reading).mockResolvedValue(page()); vi.mocked(informationDigestsApi.readingState).mockResolvedValue({updated:2}); vi.mocked(informationDigestsApi.readingPreference).mockResolvedValue({show_in_my_reading:false}) })
 describe('unified reading presentation', () => {
   it('offers the personal briefing above personal Reading only, not in a Project\'s Reading', async () => {
     const personal = render(ui())
@@ -61,6 +63,131 @@ describe('unified reading presentation', () => {
     await screen.findByText('No completed reading yet')
     expect(informationDigestsApi.readingState).toHaveBeenLastCalledWith('space-a','article',{read_status:'unread'},undefined)
   })
+  it('retries a transient next-page failure without dropping the loaded reading list', async () => {
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page([item], 'opaque-server-cursor'))
+      .mockRejectedValueOnce(new TypeError('Network unavailable'))
+      .mockResolvedValueOnce(page([{ ...item, key: 'second', source_item_id: 'second', title: 'Second page item' }]))
+    render(ui())
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    await screen.findByRole('alert')
+    expect(screen.getByText(item.title)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('Second page item')).toBeVisible()
+    expect(screen.getByText(item.title)).toBeVisible()
+    expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+      'space-a', expect.objectContaining({ cursor: 'opaque-server-cursor' }), undefined, expect.anything(),
+    )
+  })
+
+  it('retries the full Reader return window before restoring focus', async () => {
+    const items = Array.from({ length: 60 }, (_, index) => ({
+      ...item, key: `return-${index}`, source_item_id: `item-${index}`, title: `Return item ${index}`,
+    }))
+    const returnTo = '/library/reading'
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo, key: 'return-44', loaded: 60 })
+    const restored = deferred<ReadingPage>()
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page(items.slice(0, 30), 'after-first'))
+      .mockRejectedValueOnce(new TypeError('Network unavailable'))
+      .mockReturnValueOnce(restored.promise)
+    render(ui())
+
+    await screen.findByRole('alert')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+      'space-a', expect.objectContaining({ limit: 60, cursor: undefined }), undefined, expect.anything(),
+    )
+    expect(readingReturnFor('reader-user', 'space-a', returnTo)).not.toBeNull()
+    await act(async () => restored.resolve(page(items)))
+    const link = await screen.findByRole('link', { name: 'Return item 44' })
+    expect(link.closest('[data-reading-row]')).toHaveFocus()
+    expect(readingReturnFor('reader-user', 'space-a', returnTo)).toBeNull()
+  })
+
+  it('preserves a failed Reader return while visiting another filter', async () => {
+    const target = { ...item, key: 'return-target', title: 'Original return target' }
+    const returnTo = '/library/reading'
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo, key: target.key, loaded: 60 })
+    const first = page([item], 'after-first')
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new TypeError('Network unavailable'))
+      .mockResolvedValueOnce(page([{ ...target, title: 'Completed filter result', read_status: 'read' }]))
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(page([target]))
+    render(ui())
+
+    await screen.findByRole('alert')
+    fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+    const completed = await screen.findByText('Completed filter result')
+    expect(completed.closest('[data-reading-row]')).not.toHaveFocus()
+    expect(readingReturnFor('reader-user', 'space-a', returnTo)).not.toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'To read' }))
+    const restored = await screen.findByRole('link', { name: target.title })
+    expect(restored.closest('[data-reading-row]')).toHaveFocus()
+    expect(readingReturnFor('reader-user', 'space-a', returnTo)).toBeNull()
+  })
+
+  it('does not restore a failed Reader return after its record expires', async () => {
+    const clock = vi.spyOn(Date, 'now')
+    const at = Date.now()
+    try {
+      clock.mockReturnValue(at)
+      const returnTo = '/library/reading'
+      saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo, key: item.key, loaded: 60 })
+      const first = page([item], 'after-first')
+      vi.mocked(informationDigestsApi.reading)
+        .mockResolvedValueOnce(first)
+        .mockRejectedValueOnce(new TypeError('Network unavailable'))
+        .mockResolvedValueOnce(page([{ ...item, title: 'Completed filter result', read_status: 'read' }]))
+        .mockResolvedValueOnce(first)
+      render(ui())
+
+      await screen.findByRole('alert')
+      fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+      await screen.findByText('Completed filter result')
+      clock.mockReturnValue(at + 31 * 60_000)
+      fireEvent.click(screen.getByRole('button', { name: 'To read' }))
+
+      const link = await screen.findByRole('link', { name: item.title })
+      expect(link.closest('[data-reading-row]')).not.toHaveFocus()
+      expect(informationDigestsApi.reading).toHaveBeenCalledTimes(4)
+      expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+        'space-a', expect.objectContaining({ limit: 30 }), undefined, expect.anything(),
+      )
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('retries only the first page when the return expires while showing a load error', async () => {
+    const at = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(at)
+    try {
+      saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: item.key, loaded: 60 })
+      const first = page([item], 'after-first')
+      vi.mocked(informationDigestsApi.reading)
+        .mockResolvedValueOnce(first)
+        .mockRejectedValueOnce(new TypeError('Network unavailable'))
+        .mockResolvedValueOnce(first)
+      render(ui())
+      await screen.findByRole('alert')
+      clock.mockReturnValue(at + 31 * 60_000)
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+      const link = await screen.findByRole('link', { name: item.title })
+      expect(link.closest('[data-reading-row]')).not.toHaveFocus()
+      expect(informationDigestsApi.reading).toHaveBeenCalledTimes(3)
+      expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+        'space-a', expect.objectContaining({ limit: 30 }), undefined, expect.anything(),
+      )
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('clears old content after a stale cursor and retries from the first page', async () => {
     vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce(page([item],'opaque-server-cursor')).mockRejectedValueOnce({status:409,message:'changed'}).mockResolvedValueOnce(page())
     render(ui())
@@ -308,7 +435,7 @@ describe('Stage 3 list controls', () => {
   it('comes back to the opened item after the Reader, reloading as many rows as were open', async () => {
     const many = Array.from({ length: 30 }, (_, n) => ({ ...item, key: `row-${n}`, source_item_id: `row-${n}`, source_item_ids: [`row-${n}`], title: `Row ${n}` }))
     const later = { ...item, key: 'row-40', source_item_id: 'row-40', source_item_ids: ['row-40'], title: 'Row 40' }
-    window.sessionStorage.setItem('rainver:reading-return', JSON.stringify({ spaceId: 'space-a', returnTo: '/library/reading', key: 'row-40', loaded: 45, at: Date.now() }))
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: 'row-40', loaded: 45 })
     vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce(page(many, 'c1')).mockResolvedValueOnce(page([...many, later], null))
     render(ui())
     await screen.findByRole('link', { name: 'Row 40' })
@@ -316,10 +443,39 @@ describe('Stage 3 list controls', () => {
     await waitFor(() => expect(screen.getByRole('listitem', { name: 'Row 40' })).toHaveFocus())
   })
 
+  it('focuses the returned item when loading more finds it beyond the restored window', async () => {
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: 'later-row', loaded: 1 })
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page([item], 'next-page'))
+      .mockResolvedValueOnce(page([{ ...item, key: 'later-row', title: 'Returned article' }]))
+    render(ui())
+    expect(await screen.findByText(/Load more to continue looking/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+    await waitFor(() => expect(screen.getByRole('listitem', { name: 'Returned article' })).toHaveFocus())
+    expect(screen.queryByText(/Load more to continue looking/)).not.toBeInTheDocument()
+    expect(sessionStorage.getItem('rainver:reading-return')).toBeNull()
+  })
+
   it('says so when the opened item is no longer in the list', async () => {
-    window.sessionStorage.setItem('rainver:reading-return', JSON.stringify({ spaceId: 'space-a', returnTo: '/library/reading', key: 'gone', loaded: 1, at: Date.now() }))
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: 'gone', loaded: 1 })
     render(ui())
     expect(await screen.findByText(/no longer in this list/)).toBeInTheDocument()
+  })
+
+  it('clears the missing item notice when switching to a different reading filter', async () => {
+    const target = { ...item, key: 'returned-row', title: 'Returned article', read_status: 'read' as const }
+    saveReadingReturn({ userId: 'reader-user', spaceId: 'space-a', returnTo: '/library/reading', key: target.key, loaded: 1 })
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page([item], 'next-page'))
+      .mockResolvedValueOnce(page([{ ...item, key: 'final-row' }]))
+      .mockResolvedValueOnce(page([target]))
+    render(ui())
+    await screen.findByText(/Load more to continue looking/)
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+    await screen.findByText(/no longer in this list/)
+    fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+    expect(await screen.findByRole('listitem', { name: target.title })).not.toHaveFocus()
+    expect(screen.queryByText(/no longer in this list/)).not.toBeInTheDocument()
   })
 
   it('labels the list search as a search of this list, not of the text or the document', async () => {
@@ -346,9 +502,17 @@ describe('Reading item preview', () => {
     const preview = within(screen.getByRole('complementary', { name: 'Preview' }))
     expect(preview.queryByRole('link', { name: 'Open article' })).not.toBeInTheDocument()
     expect(preview.getByText('Only the summary is available; full text cannot be opened.')).toBeInTheDocument()
-    vi.mocked(informationDigestsApi.reading).mockImplementation(() => new Promise(() => {}))
+    const nextPage = deferred<ReadingPage>()
+    vi.mocked(informationDigestsApi.reading).mockReturnValueOnce(nextPage.promise)
     fireEvent.click(screen.getByRole('button', { name: 'Read' }))
     await waitFor(() => expect(preview.queryByRole('heading', { name: item.title })).not.toBeInTheDocument())
+    await act(async () => nextPage.resolve(page([{ ...item, access_level: 'summary', read_status: 'read' }])))
+    const row = await screen.findByRole('listitem', { name: item.title })
+    expect(row).not.toHaveAttribute('data-preview-selected')
+    const currentPreview = within(screen.getByRole('complementary', { name: 'Preview' }))
+    expect(currentPreview.queryByRole('heading', { name: item.title })).not.toBeInTheDocument()
+    fireEvent.focus(row)
+    expect(currentPreview.getByRole('heading', { name: item.title })).toBeInTheDocument()
   })
 })
 
@@ -369,6 +533,19 @@ describe('Reading state undo', () => {
     expect(toast.dismiss).toHaveBeenCalledOnce()
   })
 
+  it('dismisses Undo when the server denies the write', async () => {
+    vi.mocked(toast.success).mockReturnValueOnce('denied-undo')
+    render(ui())
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark read' }))
+    await waitFor(() => expect(toast.success).toHaveBeenCalled())
+    const options = vi.mocked(toast.success).mock.calls[0][1] as unknown as { action: { onClick: () => Promise<void> } }
+    vi.mocked(informationDigestsApi.readingState).mockRejectedValueOnce(new ApiRequestError('Forbidden', 403))
+    await act(async () => options.action.onClick())
+    expect(toast.dismiss).toHaveBeenCalledWith('denied-undo')
+    await act(async () => options.action.onClick())
+    expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(2)
+  })
+
   it('an old Undo cannot bypass a currently pending mutation', async () => {
     const other = { ...item, key: 'second', source_item_id: 'second', title: 'Second' }
     vi.mocked(informationDigestsApi.reading).mockResolvedValue(page([item, other]))
@@ -384,6 +561,28 @@ describe('Reading state undo', () => {
     await act(async () => pending.resolve({ updated: 1 }))
     await act(async () => options.action.onClick())
     expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(3)
+  })
+
+  it('invalidates older Undo actions after a later update of the same reading field', async () => {
+    const read = { ...item, read_status: 'read' as const }
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page([item]))
+      .mockResolvedValueOnce(page([read]))
+      .mockResolvedValueOnce(page([item]))
+      .mockResolvedValue(page([read]))
+    render(ui())
+    for (const [index, label] of ['Mark read', 'Restore unread', 'Mark read'].entries()) {
+      fireEvent.click(await screen.findByRole('button', { name: label }))
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(index + 1))
+    }
+    const actions = vi.mocked(toast.success).mock.calls.map(([, options]) =>
+      (options as unknown as { action: { onClick: () => Promise<void> } }).action,
+    )
+    await act(async () => actions[0].onClick())
+    expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(3)
+    await act(async () => actions[2].onClick())
+    expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(4)
+    expect(informationDigestsApi.readingState).toHaveBeenLastCalledWith('space-a', 'article', { read_status: 'unread' }, undefined)
   })
 
   it('undoes setting aside through the state API', async () => {
@@ -414,13 +613,135 @@ describe('Reading state undo', () => {
 })
 
 
-it('does not apply an old undo after leaving and returning to the same list view', async () => {
+it('refreshes the current list after a reading write completes across filter changes', async () => {
+  const write = deferred<{ updated: number }>()
+  vi.mocked(informationDigestsApi.readingState).mockReturnValueOnce(write.promise)
+  vi.mocked(informationDigestsApi.reading)
+    .mockResolvedValueOnce(page([item]))
+    .mockResolvedValueOnce(page([{ ...item, key: 'already-read', title: 'Already read', read_status: 'read' }]))
+    .mockResolvedValueOnce(page([item]))
+    .mockResolvedValueOnce(page([]))
+  render(ui())
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark read' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+  await screen.findByRole('listitem', { name: 'Already read' })
+  const restore = screen.getByRole('button', { name: 'Restore unread' })
+  expect(restore).toBeDisabled()
+  fireEvent.click(restore)
+  expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole('button', { name: 'To read' }))
+  await screen.findByRole('listitem', { name: item.title })
+  await act(async () => write.resolve({ updated: 1 }))
+  await waitFor(() => expect(screen.queryByRole('listitem', { name: item.title })).not.toBeInTheDocument())
+  expect(informationDigestsApi.reading).toHaveBeenCalledTimes(4)
+  expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space-a', expect.objectContaining({ view: 'pending' }), undefined, expect.anything())
+  expect(toast.success).not.toHaveBeenCalled()
+})
+
+it.each([false, true])('reports a failed reading write with pending pagination (retry: %s)', async retry => {
+  const write = deferred<{ updated: number }>()
+  const pagination = deferred<ReadingPage>()
+  const next = { ...item, key: 'next-row', title: 'Next page article' }
+  vi.mocked(informationDigestsApi.readingState).mockReturnValueOnce(write.promise)
+  vi.mocked(informationDigestsApi.reading)
+    .mockResolvedValueOnce(page([item], 'next-page'))
+    .mockReturnValueOnce(pagination.promise)
+  if (retry) vi.mocked(informationDigestsApi.reading).mockResolvedValueOnce(page([item, next]))
+  render(ui())
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark read' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+  await act(async () => write.reject(new TypeError('Offline')))
+  expect(await screen.findByRole('alert')).toBeInTheDocument()
+  if (retry) {
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await screen.findByRole('listitem', { name: next.title })
+    expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+      'space-a', expect.objectContaining({ limit: 31, cursor: undefined }), undefined, expect.anything(),
+    )
+    expect(informationDigestsApi.readingState).toHaveBeenCalledTimes(1)
+  }
+  await act(async () => pagination.resolve(page([next])))
+  expect(screen.getByRole('listitem', { name: next.title })).toBeInTheDocument()
+  expect(screen.getByRole('listitem', { name: item.title })).toBeInTheDocument()
+  if (retry) expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  else expect(screen.getByRole('alert')).toBeInTheDocument()
+  expect(toast.success).not.toHaveBeenCalled()
+})
+
+it('preserves pending pagination when a write from another filter finishes', async () => {
+  const write = deferred<{ updated: number }>()
+  const pagination = deferred<ReadingPage>()
+  const first = Array.from({ length: 30 }, (_, index) => ({ ...item, key: `read-${index}`, title: `Read article ${index}`, read_status: 'read' as const }))
+  const last = { ...item, key: 'read-last', title: 'Last read article', read_status: 'read' as const }
+  vi.mocked(informationDigestsApi.readingState).mockReturnValueOnce(write.promise)
+  vi.mocked(informationDigestsApi.reading)
+    .mockResolvedValueOnce(page([item]))
+    .mockResolvedValueOnce(page(first, 'next-page'))
+    .mockReturnValueOnce(pagination.promise)
+    .mockResolvedValueOnce(page([...first, last]))
+  render(ui())
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark read' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Read' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+  await waitFor(() => expect(informationDigestsApi.reading).toHaveBeenCalledTimes(3))
+  await act(async () => write.resolve({ updated: 1 }))
+  expect(await screen.findByRole('listitem', { name: last.title })).toBeInTheDocument()
+  expect(informationDigestsApi.reading).toHaveBeenLastCalledWith('space-a', expect.objectContaining({ view: 'read', limit: 60, cursor: undefined }), undefined, expect.anything())
+  await act(async () => pagination.resolve(page([])))
+  expect(screen.getByRole('listitem', { name: last.title })).toBeInTheDocument()
+})
+
+it.each([
+  { pending: true, limit: 60, retry: false },
+  { pending: false, limit: 31, retry: false },
+  { pending: false, limit: 31, retry: true },
+])(
+  'preserves the current list window on Undo (pagination pending: $pending, retry: $retry)',
+  async ({ pending, limit, retry }) => {
+    const first = Array.from({ length: 30 }, (_, index) => ({
+      ...item, key: `undo-${index}`, title: `Undo article ${index}`,
+    }))
+    const last = { ...item, key: 'undo-last', title: 'Last Undo article' }
+    const pagination = deferred<ReadingPage>()
+    vi.mocked(informationDigestsApi.reading)
+      .mockResolvedValueOnce(page(first, 'next-page'))
+      .mockResolvedValueOnce(page(first, 'next-page'))
+      .mockReturnValueOnce(pagination.promise)
+      .mockResolvedValueOnce(page([...first, last]))
+    render(ui())
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Mark read' }))[0])
+    await waitFor(() => expect(toast.success).toHaveBeenCalled())
+    const options = vi.mocked(toast.success).mock.calls[0][1] as unknown as { action: { onClick: () => Promise<void> } }
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+    await waitFor(() => expect(informationDigestsApi.reading).toHaveBeenCalledTimes(3))
+    if (!pending) {
+      await act(async () => pagination.resolve(page([last])))
+      await screen.findByRole('listitem', { name: last.title })
+    }
+    if (retry) {
+      vi.mocked(informationDigestsApi.readingState).mockRejectedValueOnce(new TypeError('Offline'))
+      await act(async () => options.action.onClick())
+      expect(screen.queryByRole('listitem', { name: last.title })).not.toBeInTheDocument()
+      expect(toast.dismiss).not.toHaveBeenCalled()
+    }
+    await act(async () => options.action.onClick())
+    expect(screen.getByRole('listitem', { name: last.title })).toBeInTheDocument()
+    expect(informationDigestsApi.reading).toHaveBeenLastCalledWith(
+      'space-a', expect.objectContaining({ limit, cursor: undefined }), undefined, expect.anything(),
+    )
+    if (pending) await act(async () => pagination.resolve(page([])))
+  },
+)
+
+it('dismisses Undo when leaving the list view and cannot apply it after returning', async () => {
+  vi.mocked(toast.success).mockReturnValueOnce('reading-undo')
   render(ui())
   fireEvent.click(await screen.findByRole('button', { name: 'Mark read' }))
   await waitFor(() => expect(toast.success).toHaveBeenCalled())
   const options = vi.mocked(toast.success).mock.calls[0][1] as unknown as { action: { onClick: () => Promise<void> } }
   fireEvent.click(screen.getByRole('button', { name: 'Read' }))
   await waitFor(() => expect(screen.getByTestId('query')).toHaveTextContent('view=read'))
+  expect(toast.dismiss).toHaveBeenCalledWith('reading-undo')
   fireEvent.click(screen.getByRole('button', { name: 'To read' }))
   await waitFor(() => expect(screen.getByTestId('query')).not.toHaveTextContent('view=read'))
   await act(async () => { await options.action.onClick() })

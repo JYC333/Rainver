@@ -184,10 +184,7 @@ for(const locale of ['en','zh-CN'])for(const theme of ['dark','light'])for(const
    await page.getByRole('dialog').waitFor({state:'hidden'});
    await card.evaluate(element=>element.scrollIntoView({block:'start'}));
    await capture(page,`blocked-entry-${locale}-${theme}-${width}`);
-   await card.getByRole('button',{name:locale==='en'?'Keep without merging':'保留成果，不合并',exact:true}).click();
-   await page.getByRole('dialog').waitFor();
-   await capture(page,`blocked-retention-${locale}-${theme}-${width}`);
-   await page.keyboard.press('Escape');
+   assert.equal(await card.getByRole('button',{name:locale==='en'?'Keep without merging':'保留成果，不合并',exact:true}).count(),0);
    await card.getByRole('link',{name:locale==='en'?'Run details':'运行详情',exact:true}).click();
    await page.waitForURL(`**/runs/${failed.id}`);
    await page.getByRole('heading',{name:'Run Context',exact:true}).waitFor();

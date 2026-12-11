@@ -2,8 +2,10 @@ import type { ServerConfig } from "../../config.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { resolveProvidersDbPort } from "../providers/dbReader.js";
 import { runtimeProviderEgressDestination } from "../retrieval/egress/egressPolicy.js";
+import { providerNetworkBinding } from "../networkProfiles/repository.js";
 import {
   providerProxyLeaseUrl,
+  providerLeaseModel,
   providerProxyLeases,
   type ProviderProxyLeaseRegistry,
   type ProviderProxyRoute,
@@ -407,10 +409,7 @@ export function effectiveRunProviderModel(
   provider: { default_model?: string | null; available_models?: unknown },
 ): string | null {
   return stringValue(recordValue(run.runtime_profile_snapshot_json).model_name)
-    ?? stringValue(recordValue(run.model_override_json).model)
-    ?? stringValue(provider.default_model)
-    ?? stringArray(provider.available_models)[0]
-    ?? null;
+    ?? providerLeaseModel(stringValue(recordValue(run.model_override_json).model), provider);
 }
 
 /**
@@ -471,7 +470,7 @@ export function providerLeaseTarget(runtimeKey: string, record: Record<string, u
     upstreamBaseUrl,
     providerName: stringValue(record.name) ?? "Rainver Provider",
     availableModels,
-    model: binding.model ?? stringValue(record.default_model) ?? availableModels[0] ?? null,
+    model: providerLeaseModel(binding.model, record),
   };
 }
 
@@ -486,6 +485,8 @@ export async function buildRemoteProviderBinding(input: {
   hostId: string;
   runtimeKey: string;
   binding: ResolvedRemoteBinding;
+  /** Production Host dispatch supplies the nonce it will bind before sending the frame. */
+  launchId?: string;
   scope: RuntimeProfileScope;
   ttlSeconds: number;
   leaseRegistry?: ProviderProxyLeaseRegistry;
@@ -498,6 +499,11 @@ export async function buildRemoteProviderBinding(input: {
    * model channel the daemon relays to the real lease URL.
    */
   modelChannel?: { loopback_port: number };
+  /**
+   * The Invocation Delivery this launch carries (`attempts.prepare()`), prepared before the lease. Its content
+   * was authorized for the destination its gate recorded on it; a lease wider than that is never minted.
+   */
+  deliveryId?: string | null;
 }): Promise<RemoteProviderBinding> {
   if (!adapterProviderApi(input.runtimeKey)) {
     throw new RemoteProviderBindingError(
@@ -520,8 +526,9 @@ export async function buildRemoteProviderBinding(input: {
     );
   }
   const record = provider as Record<string, unknown>;
+  const bindingModel = input.binding.model ?? stringValue(recordValue(input.run.model_override_json).model);
   const { requirement, upstreamBaseUrl, providerName, availableModels, model } = providerLeaseTarget(input.runtimeKey, record, {
-    model: input.binding.model ?? stringValue(recordValue(input.run.model_override_json).model),
+    model: bindingModel,
   });
   // A model-only channel's lease is held to one named model (ADR 0030 §4a):
   // without one, any model the upstream serves would do. Refused before a lease.
@@ -567,7 +574,8 @@ export async function buildRemoteProviderBinding(input: {
   // Decided before the lease exists: a lease is what lets the proxy spend the
   // server-held key, so a Run the policy would not let spend must never hold
   // one. Decided on the Run's root and the live Automation grant, so a grant
-  // revoked while the Run was queued stops it here.
+  // revoked while the Run was queued stops it here. The resulting proof
+  // tells the proxy which root's grant to recheck for each bound-launch send.
   let authorization: CredentialSpendAuthorization;
   try {
     authorization = await authorizeCredentialSpend(
@@ -582,9 +590,13 @@ export async function buildRemoteProviderBinding(input: {
     throw error;
   }
 
-  // Classified on the Provider's own declaration, its home Space and the
+  // The route the proxy's transport takes to this upstream under the profile the Provider's grant in the
+  // Run's Space names (`providerNetworkBinding`, the one the proxy and a launch's release compare): a proxied
+  // send leaves through the proxy's network, so it is external whatever the Provider declares.
+  const network = await providerNetworkBinding(input.db, input.run.space_id, input.binding.provider_id, upstreamBaseUrl);
+  // Otherwise classified on the Provider's own declaration, its home Space and the
   // model this Run sends to — the same judgement egress made at admission.
-  const localDestination = runtimeProviderEgressDestination(input.runtimeKey, {
+  const localDestination = network.route === "direct" && runtimeProviderEgressDestination(input.runtimeKey, {
     space_id: stringValue(record.home_space_id) ?? stringValue(record.space_id) ?? "",
     provider_type: stringValue(record.provider_type) ?? "",
     base_url: stringValue(record.base_url),
@@ -596,20 +608,38 @@ export async function buildRemoteProviderBinding(input: {
     default_model: stringValue(record.default_model),
     model,
   }, input.run.space_id) === "local_provider";
+  // A Run admitted for a local destination only (its execution control snapshot allows no external egress
+  // to this Provider) never gets an external lease: its context was prepared and authorized on that local
+  // judgement, and a route that leaves through a proxy since would carry it outside. Refused, never minted.
+  // Likewise the Delivery this launch actually carries: its gate judged the route when it was prepared, after
+  // admission, and authorized its content for that destination. One prepared for a local destination (a route
+  // that was direct then, whatever admission saw before) never rides an external lease minted on a route
+  // proxied since — the round trip external admission → local Delivery → external lease is refused here.
+  if (!localDestination && (await admittedLocalOnly(input.db, input.run, input.binding.provider_id)
+    || (input.deliveryId && await preparedDeliveryDestination(input.db, input.run, input.deliveryId) !== "external_provider"))) {
+    throw new RemoteProviderBindingError(
+      "model_provider_route_not_local",
+      `ModelProvider '${providerName}' is no longer reached directly; this Run was authorized for a local destination only.`,
+    );
+  }
 
   const registry = input.leaseRegistry ?? providerProxyLeases;
   const lease = registry.create(authorization, {
     run_id: input.run.id,
     space_id: input.run.space_id,
+    launch_id: input.launchId,
+    local_destination: localDestination,
     provider_id: input.binding.provider_id,
     provider_type: stringValue(record.provider_type),
     provider_name_snapshot: providerName,
-    network_profile_id: stringValue(record.network_profile_id),
+    network_profile_id: network.profileId,
+    network_profile_digest: network.digest,
     route: requirement.route,
     upstream_base_url: upstreamBaseUrl,
     model,
     pinned_model: localDestination || pinnedApplicationModel || pinnedDigestModel
-      || recordValue(input.run.model_override_json).wechat_reply === true ? model : null,
+      || recordValue(input.run.model_override_json).wechat_reply === true
+      || recordValue(input.run.model_override_json).wechat_personal_reply === true ? model : null,
     request_policy: input.modelChannel ? "model_only" : null,
     runtime_key: input.runtimeKey,
     session_id: input.run.session_id,
@@ -621,6 +651,12 @@ export async function buildRemoteProviderBinding(input: {
     project_folder_id: input.run.project_folder_id,
     trigger_origin: input.run.trigger_origin ?? null,
     host_id: input.hostId,
+    // What each send is admitted against again (`leaseSendBindingHolds`): the Provider must still resolve to this
+    // endpoint, model, deployment and route, so a key it holds after an edit never goes to the endpoint minted here.
+    send_binding: {
+      binding_model: bindingModel ?? null,
+      deployment: record.deployment === "trusted_local" ? "trusted_local" : "cloud",
+    },
     ttl_ms: Math.max(input.ttlSeconds, 1) * 1000,
   });
 
@@ -826,4 +862,34 @@ function stringValue(value: unknown): string | null {
 function stringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => (typeof item === "string" && item.trim() ? [item.trim()] : []));
+}
+
+/**
+ * The egress destination the live gate recorded on this Run's prepared Delivery (`delivery_metadata_json`), or
+ * null when the Delivery is not this Run's or recorded none — which a caller treats as not external.
+ */
+export async function preparedDeliveryDestination(
+  db: Queryable, run: Pick<AgentRunRecord, "id" | "space_id">, deliveryId: string,
+): Promise<string | null> {
+  return (await db.query<{ destination: string | null }>(
+    `SELECT delivery_metadata_json->>'egress_destination' AS destination FROM invocation_deliveries
+      WHERE id=$1 AND space_id=$2 AND invocation_id=$3`,
+    [deliveryId, run.space_id, run.id],
+  )).rows[0]?.destination ?? null;
+}
+
+/**
+ * Whether the Run's latest execution control snapshot admitted it to `providerId` as a local destination
+ * only: a model-provider egress to that Provider with no external egress allowed (`providerEgress` records
+ * `external_egress_allowed: false` exactly for a destination it judged local). A Run with no snapshot
+ * (released by its launch's own lease instead) is not held here.
+ */
+async function admittedLocalOnly(db: Queryable, run: Pick<AgentRunRecord, "id" | "space_id">, providerId: string): Promise<boolean> {
+  const egress = (await db.query<{ egress: Record<string, unknown> | null }>(
+    `SELECT snapshot_json->'egress' AS egress FROM execution_control_snapshots
+      WHERE run_id=$1 AND space_id=$2 ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [run.id, run.space_id],
+  )).rows[0]?.egress;
+  return !!egress && egress.destination_type === "model_provider" && egress.destination_id === providerId
+    && egress.external_egress_allowed !== true;
 }

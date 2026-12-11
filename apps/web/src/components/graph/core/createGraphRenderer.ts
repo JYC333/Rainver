@@ -1,9 +1,9 @@
-import { Graph } from '@antv/g6'
-import type { GraphData, GraphOptions } from '@antv/g6'
+import type { Graph, GraphData, GraphOptions } from '@antv/g6/esm/exports.js'
 import { bindGraphInteractions, type GraphEventLike, type GraphEventSource, type GraphInteractionCallbacks } from './graphInteractions'
 import type { GraphLabelVisibility, GraphLayoutConfig, GraphNodePosition, GraphRenderData, GraphRendererHandle, GraphRendererMode } from '../types'
 
 interface CreateGraphRendererOptions extends GraphInteractionCallbacks {
+  signal: AbortSignal
   container: HTMLElement
   data: GraphRenderData
   layout: GraphLayoutConfig
@@ -13,9 +13,14 @@ interface CreateGraphRendererOptions extends GraphInteractionCallbacks {
 
 export async function createGraphRenderer(
   options: CreateGraphRendererOptions,
-): Promise<GraphRendererHandle> {
-  const renderer = options.renderer === 'webgl' ? await createWebglRenderer() : undefined
+): Promise<GraphRendererHandle | null> {
+  const [{ Graph }, renderer] = await Promise.all([
+    import('./graphEngine'),
+    options.renderer === 'webgl' ? createWebglRenderer() : undefined,
+  ])
+  if (options.signal.aborted) return null
   let currentData = options.data
+  let disposed = false
   const graph = new Graph({
     container: options.container,
     background: options.background,
@@ -42,12 +47,22 @@ export async function createGraphRenderer(
     },
     behaviors: graphBehaviorsForLayout(options.layout),
   })
+  try {
+    await graph.render()
+    await applyPinnedNodePositions(graph, currentData)
+  } catch (error) {
+    graph.destroy()
+    throw error
+  }
+  // The initial transform can fire before G6 installs its viewport controller.
   const cleanupInteractions = bindGraphInteractions(graph as unknown as GraphEventSource, {
     ...options,
-    getZoom: () => graph.getZoom(),
+    // A transform started before teardown can still emit after the viewport is gone.
+    getZoom: () => disposed || graph.destroyed ? 1 : graph.getZoom(),
+    onViewportChange: zoom => {
+      if (!disposed && !graph.destroyed) options.onViewportChange?.(zoom)
+    },
   })
-  await graph.render()
-  await applyPinnedNodePositions(graph, currentData)
 
   return {
     async setData(data) {
@@ -96,6 +111,8 @@ export async function createGraphRenderer(
       return graph.getZoom()
     },
     destroy() {
+      if (disposed) return
+      disposed = true
       cleanupInteractions()
       graph.destroy()
     },

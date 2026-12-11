@@ -1,3 +1,4 @@
+import { params, query } from "../../routeUtils/common.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { stateChangingReadAllowed } from "../../../gateway/csrfOrigin.js";
 import * as protocol from "@rainver/protocol";
@@ -7,6 +8,8 @@ import { REQUEST_ID_HEADER, resolveRequestId } from "../../../gateway/requestCon
 import { introspectIdentity } from "../../auth/identity.js";
 import { registerOperationAdapters, type OperationAdapterRoute } from "../../systemActions/operations/routeAdapter.js";
 import { resolveProviderCommandStore } from "./store.js";
+import { registerPersonReadRoute } from "../../systemActions/personReadEntry.js";
+import { providerTaskPoliciesPersonRead } from "../personReads.js";
 import { ProviderCommandForbiddenError } from "./store.js";
 import { listProviderModels } from "../invocation/invocation.js";
 import { getDbPool } from "../db.js";
@@ -42,14 +45,6 @@ export const PROVIDER_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
   { method: "POST", url: "/api/v1/providers/:configId/plan-usage", operation: "provider.plan_usage.refresh", params: provider },
   { method: "POST", url: "/api/v1/providers/:configId/subscription/quota", operation: "provider.subscription.quota.refresh", params: provider },
 ];
-
-function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
-}
-
-function query(request: FastifyRequest): Record<string, string | undefined> {
-  return request.query as Record<string, string | undefined>;
-}
 
 function bodyText(request: FastifyRequest): string {
   return request.body instanceof Buffer ? request.body.toString("utf8") : "";
@@ -235,11 +230,10 @@ export function registerProviderCommandRoutes(
     }
   });
 
-  app.get("/api/v1/providers/task-policies", async (request, reply) => {
-    const identity = await resolveIdentity(config, request, reply);
-    if (!identity) return reply;
-    return reply.send(
-      await resolveProviderCommandStore(config).listTaskPolicies(identity.spaceId),
-    );
-  });
+  // Shared with the personal Assistant (`providers.task_policies`): the same read, body and refusals.
+  registerPersonReadRoute(app, providerTaskPoliciesPersonRead, (request, reply) => resolveIdentity(config, request, reply),
+    () => {
+      if (!config.databaseUrl) throw new Error("Provider command store requires SERVER_DATABASE_URL");
+      return providerTaskPoliciesPersonRead.deps(getDbPool(config.databaseUrl), config);
+    });
 }

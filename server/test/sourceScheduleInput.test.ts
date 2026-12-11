@@ -1,3 +1,4 @@
+import { resolveChannelSchedule } from "../src/modules/sources/channels/sourceChannelService.js";
 import { describe, expect, it } from "vitest";
 import {
   computeNextRunAtFromScheduleRule,
@@ -63,5 +64,22 @@ describe("resolveRequestedSourceSchedule", () => {
       fetchFrequency: "manual",
       now,
     })).toEqual({ nextRunAt: null, scheduleRule: null });
+  });
+});
+
+describe("resolveChannelSchedule", () => {
+  const daily = { frequency: "daily", hour: 9, minute: 30 };
+
+  it("selects the new frequency's default when the saved rule has a different frequency", () => {
+    expect(resolveChannelSchedule({}, "weekly", "paused", daily)).toEqual({
+      nextRunAt: null,
+      rule: { frequency: "weekly", weekday: 1, hour: 3, minute: 0 },
+    });
+  });
+
+  it("keeps matching saved rules and rejects an explicitly mismatched rule", () => {
+    expect(resolveChannelSchedule({}, "daily", "paused", daily).rule).toEqual(daily);
+    expect(() => resolveChannelSchedule({ schedule_rule: daily }, "weekly", "paused", daily))
+      .toThrow("schedule_rule.frequency must match fetch_frequency");
   });
 });

@@ -8,6 +8,7 @@ import { errMsg } from '../../lib/utils'
 import type {
   ExperimentDefinition,
   ExperimentInterpretation,
+  ExperimentObservation,
   ExperimentRun,
   ExperimentVersion,
   AgentOut,
@@ -31,8 +32,18 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
   const [threads, setThreads] = useState<InquiryThread[]>([])
   const [folders, setFolders] = useState<ProjectFolder[]>([])
   const [agents, setAgents] = useState<AgentOut[]>([])
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [definition, setDefinition] = useState<(ExperimentDefinition & { versions: ExperimentVersion[] }) | null>(null)
+  const [selectedId, setSelectedState] = useState<string | null>(null)
+  const [loadedDefinition, setDefinition] = useState<(ExperimentDefinition & { versions: ExperimentVersion[] }) | null>(null)
+  const selectedIdRef = useRef<string | null>(null)
+  const selectedRequestRef = useRef(0)
+  const setSelectedId = useCallback((id: string | null) => {
+    if (selectedIdRef.current === id) return
+    selectedIdRef.current = id
+    selectedRequestRef.current += 1
+    setSelectedState(id)
+  }, [])
+  const definition = loadedDefinition?.id === selectedId ? loadedDefinition : null
+  const [observations, setObservations] = useState<Record<string, ExperimentObservation[] | null>>({})
   const [runs, setRuns] = useState<ExperimentRun[]>([])
   const [interpretations, setInterpretations] = useState<ExperimentInterpretation[]>([])
   const [loading, setLoading] = useState(true)
@@ -51,9 +62,11 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
   const [editableScope, setEditableScope] = useState('')
   const [protectedScope, setProtectedScope] = useState('')
 
-  const loadIndex = useCallback(async () => {
+  const indexRequestRef = useRef(0)
+  const loadIndex = useCallback(async (showLoading = true) => {
     if (!projectId) return
-    setLoading(true)
+    const request = ++indexRequestRef.current
+    if (showLoading) setLoading(true)
     try {
       const [projectResult, definitionResult, threadResult, folderResult, agentResult] = await Promise.all([
         projectsApi.get(projectId),
@@ -62,24 +75,25 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
         projectFoldersApi.listExecutionReady(projectId, { status: 'active', limit: '100' }),
         agentsApi.list({ status: 'active' }),
       ])
+      if (request !== indexRequestRef.current) return
       setProject(projectResult)
       setDefinitions(definitionResult)
       setThreads(threadResult.filter(thread => thread.kind === 'hypothesis'))
       setFolders(folderResult.items)
       setAgents(agentResult.filter(agent => agent.status === 'active' && agent.current_version_id))
-      setSelectedId(current => current ?? definitionResult[0]?.id ?? null)
+      if (!selectedIdRef.current) setSelectedId(definitionResult[0]?.id ?? null)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (request === indexRequestRef.current) toast.error(errMsg(error))
     } finally {
-      setLoading(false)
+      if (request === indexRequestRef.current) setLoading(false)
     }
-  }, [projectId])
+  }, [projectId, setSelectedId])
 
   // The selection at the time the detail was requested; a slower answer for
   // an experiment selected earlier must not replace the one selected now.
-  const selectedRequestRef = useRef(0)
   const loadSelected = useCallback(async () => {
     const requestId = ++selectedRequestRef.current
+    const selectedId = selectedIdRef.current
     if (!projectId || !selectedId) {
       setDefinition(null)
       setRuns([])
@@ -96,14 +110,24 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
       setDefinition(definitionResult)
       setRuns(runResult)
       setInterpretations(interpretationResult)
+      setObservations({})
+      void Promise.all(runResult.map(async run => {
+        const rows = await experimentsApi.listObservations(projectId, selectedId, run.id).catch(() => null)
+        if (requestId === selectedRequestRef.current) {
+          setObservations(current => ({ ...current, [run.id]: rows }))
+        }
+      }))
     } catch (error) {
       if (requestId !== selectedRequestRef.current) return
       toast.error(errMsg(error))
     }
-  }, [projectId, selectedId])
+  }, [projectId])
 
-  useEffect(() => { void loadIndex() }, [loadIndex])
-  useEffect(() => { void loadSelected() }, [loadSelected])
+  useEffect(() => {
+    void loadIndex()
+    return () => { indexRequestRef.current += 1 }
+  }, [loadIndex])
+  useEffect(() => { void loadSelected() }, [loadSelected, selectedId])
 
   const manualVersions = useMemo(
     () => definition?.versions.filter(version => version.executor_type === 'manual' && version.status !== 'archived') ?? [],
@@ -232,9 +256,13 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
           is_primary: true,
         }],
       })
-      setMetricValue('')
-      await Promise.all([loadSelected(), loadIndex()])
+      if (selectedIdRef.current === definition.id) {
+        setMetricValue('')
+        setRuns(current => current.map(item => item.id === run.id ? { ...item, status: 'completed' } : item))
+      }
       toast.success('Run completed and observation recorded')
+      void loadSelected()
+      void loadIndex(false)
     })
   }
 
@@ -285,7 +313,7 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
         <div className="space-y-3">
           <Card className="space-y-3 p-4">
             <div className="font-medium">New experiment</div>
-            <div><Label>Name</Label><Input value={name} onChange={event => setName(event.target.value)} /></div>
+            <div><Label htmlFor="experiment-name">Name</Label><Input id="experiment-name" value={name} onChange={event => setName(event.target.value)} /></div>
             <div><Label>Objective</Label><Textarea value={objective} onChange={event => setObjective(event.target.value)} /></div>
             <div>
               <Label>Primary hypothesis</Label>
@@ -419,7 +447,19 @@ export default function ExperimentAreaPage({ embedded = false }: { embedded?: bo
               {runs.length === 0 ? <p className="text-sm text-muted-foreground">No runs yet.</p> : runs.map(run => (
                 <div key={run.id} className="rounded-md border p-3">
                   <div className="flex items-center justify-between"><span className="text-sm font-medium">{run.is_baseline ? 'Baseline' : 'Run'}</span><Badge variant="outline">{run.status}</Badge></div>
-                  {!['completed', 'failed', 'cancelled'].includes(run.status) && (
+                  {observations[run.id] === null && <p role="alert" className="text-sm text-destructive">Could not load observations.</p>}
+                  {(observations[run.id]?.length ?? 0) > 0 && (
+                    <dl className="mt-2 space-y-1 text-sm">
+                      {observations[run.id]?.map(item => (
+                        <div key={item.id} className="flex flex-wrap gap-x-2">
+                          <dt className="text-muted-foreground">{item.metric_name}</dt>
+                          <dd className="break-all">{item.value_number ?? item.value_text ?? JSON.stringify(item.value_json)}</dd>
+                          {item.is_primary && <dd><Badge variant="outline">Primary</Badge></dd>}
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                  {(run.manual_completion_allowed ?? !run.run_id) && !['completed', 'failed', 'cancelled'].includes(run.status) && (
                     <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
                       <Input aria-label="Metric name" value={metricName} onChange={event => setMetricName(event.target.value)} placeholder="Metric" />
                       <Input aria-label="Metric value" value={metricValue} onChange={event => setMetricValue(event.target.value)} placeholder="Value" />

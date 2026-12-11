@@ -1,4 +1,4 @@
-import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, boolean, jsonb, timestamp, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
+import { pgTable, index, uniqueIndex, unique, check, foreignKey, varchar, text, boolean, jsonb, timestamp, integer, type PgTableExtraConfigValue } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { users } from "./auth.js";
 import { runs } from "./runs.js";
@@ -30,10 +30,31 @@ export const artifacts = pgTable("artifacts", {
 	metadataJson: jsonb("metadata_json"),
 	visibility: varchar({ length: 32 }).default('space_shared').notNull(),
 	accessLevel: varchar("access_level", { length: 16 }).default('full').notNull(),
+	/**
+	 * Grant generation of the Artifact's read policy and body: advanced by the `artifacts_access_revision`
+	 * trigger (migration 0042) on any change of its Space, Project, owner, visibility, access level, producing
+	 * Run, inline content or stored file, and (migration 0043) of the version proof its metadata carries — an
+	 * evidence matrix's `source_connection_ids`, a report Archive's `critique_limitations` — by every writer (an
+	 * evidence matrix or report Archive rewritten in place among them). An Artifact a Run's text was derived from
+	 * is continued in a model context only while it is still at the revision it was released under, or past the
+	 * formal critique append alone.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 	ownerUserId: varchar("owner_user_id", { length: 36 }),
 	trustLevel: varchar("trust_level", { length: 32 }),
 	projectId: varchar("project_id", { length: 36 }),
 	projectFolderId: varchar("project_folder_id", { length: 36 }),
+	/**
+	 * Generation of the Artifact's Source lineage as other rows give it:
+	 * advanced by triggers (migration 0039) whenever a row names this Artifact
+	 * as Source content — a Source item's raw, Reader or summary document, a
+	 * Source snapshot, a provenance link targeting it, or the research
+	 * Operation, report or workflow node Run that produced it. A reader that
+	 * holds the row `FOR SHARE` cannot see such an edge appear unnoticed: the
+	 * writer waits for it, and a REPEATABLE READ reader whose snapshot predates
+	 * the edge fails with 40001 and reads again.
+	 */
+	lineageRevision: integer("lineage_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_artifacts_artifact_type").using("btree", table.artifactType.asc().nullsLast()),
 	index("ix_artifacts_space_surface_role").using("btree", table.spaceId.asc().nullsLast(), table.surfaceRole.asc().nullsLast()),
@@ -48,6 +69,11 @@ export const artifacts = pgTable("artifacts", {
 	// made rather than a second artifact.
 	uniqueIndex("uq_artifacts_remote_diff_launch").using("btree", table.runId.asc().nullsLast(), sql`(metadata_json->>'launch_id')`).where(sql`artifact_type = 'remote_diff' AND metadata_json->>'launch_id' IS NOT NULL`),
 	uniqueIndex("uq_artifacts_remote_output_launch").using("btree", table.runId.asc().nullsLast(), sql`(metadata_json->>'launch_id')`, table.title.asc().nullsLast()).where(sql`artifact_type = 'remote_output' AND metadata_json->>'launch_id' IS NOT NULL`),
+	// The same by the uploader's own source key, whatever type a Run's
+	// artifact declaration later gives the row (`hosts/runOutputDelivery`):
+	// an instance that still looks only at `remote_output` cannot insert a
+	// second copy of a retyped file, and no replay can link it to a Task twice.
+	uniqueIndex("uq_artifacts_host_output_source").using("btree", table.runId.asc().nullsLast(), sql`(metadata_json->>'launch_id')`, sql`(metadata_json->>'source_filename')`).where(sql`metadata_json->>'source_filename' IS NOT NULL AND metadata_json->>'launch_id' IS NOT NULL`),
 	unique("artifacts_id_space_id_key").on(table.id, table.spaceId),
 	foreignKey({
 			columns: [table.ownerUserId],

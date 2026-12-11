@@ -88,7 +88,7 @@ function sharedPeople(error: unknown, memberIds: string[]): string[] {
  * creates a Room, and there is no separate chat entry: the conversation is the
  * Room's.
  */
-export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut }: { pluginId: string; projectId: string; canWrite: boolean | undefined; searchShortcut?: { onSetup: () => void; revision: number; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean } }) {
+export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut, compact }: { pluginId: string; projectId: string; canWrite: boolean | undefined; compact?: boolean; searchShortcut?: { onSetup: () => void; revision: number; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean } }) {
   const { t } = useAppTranslation()
   const [role, setRole] = useState<AgentRoleOut | null>(null)
   const [rooms, setRooms] = useState<ProjectRoomSummary[]>([])
@@ -253,10 +253,10 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut
   // The Role or the Rooms could not be read: whether it is set up is unknown, so neither the form nor nothing.
   if (probe === 'failed') {
     return (
-      <Card data-testid="plugin-agent-setup">
-        <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3" role="alert">
+      <Card className={compact ? "mb-0 px-4 py-3 md:px-5" : undefined} data-testid="plugin-agent-setup">
+        <CardContent className={`flex flex-wrap items-center justify-between gap-2${compact ? "" : " py-3"}`} role="alert">
           <p className="text-sm text-muted-foreground">{t('plugin_ui.agent_setup.probe_failed')}</p>
-          <Button size="sm" variant="ghost" onClick={check}>{t('plugin_ui.retry')}</Button>
+          <Button size="sm" className={compact ? "max-md:min-h-[44px]" : undefined} variant="ghost" onClick={check}>{t('plugin_ui.retry')}</Button>
         </CardContent>
       </Card>
     )
@@ -359,23 +359,23 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut
 
   if (placed && !editing) {
     return (
-      <Card data-testid="plugin-agent-setup">
-        <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3">
+      <Card className={compact ? "mb-0 px-4 py-3 md:px-5" : undefined} data-testid="plugin-agent-setup">
+        <CardContent className={`flex flex-wrap items-center justify-between gap-2${compact ? "" : " py-3"}`}>
           <div className="min-w-0 space-y-1">
             <p className="text-sm">{t('plugin_ui.agent_setup.done', { agent: placed.agent, room: roomName })}</p>
             {earlier.has(placed.agentId) && (
               <p role="note" className="text-xs text-muted-foreground">{t(canWrite === false ? 'plugin_ui.agent_setup.earlier_release_read_only' : 'plugin_ui.agent_setup.earlier_release', { agent: placed.agent, role: role.name })}</p>
             )}
           </div>
-          {canWrite !== false && <Button size="sm" variant="ghost" onClick={() => setEditing(true)}>{t('plugin_ui.agent_setup.change')}</Button>}
+          {canWrite !== false && <Button size="sm" className={compact ? "max-md:min-h-[44px]" : undefined} variant="ghost" onClick={() => setEditing(true)}>{t('plugin_ui.agent_setup.change')}</Button>}
         </CardContent>
       </Card>
     )
   }
 
   return (
-    <Card data-testid="plugin-agent-setup">
-      <CardContent className="space-y-3 py-3">
+    <Card className={compact ? "mb-0 px-4 py-3 md:px-5" : undefined} data-testid="plugin-agent-setup">
+      <CardContent className={compact ? "space-y-2" : "space-y-3 py-3"}>
         <div>
           <p className="text-sm font-medium">{t('plugin_ui.agent_setup.title')}</p>
           <p className="text-xs text-muted-foreground">{t('plugin_ui.agent_setup.hint', { role: role.name })}</p>
@@ -389,6 +389,7 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut
             <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
               <div className="min-w-0 flex-1">
                 <Select
+                  className={compact ? "max-md:[&>button]:min-h-[44px]" : undefined}
                   ariaLabel={t('plugin_ui.agent_setup.room')}
                   value={roomId}
                   onChange={setRoomId}
@@ -397,6 +398,7 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut
               </div>
               <div className="min-w-0 flex-1">
                 <Select
+                  className={compact ? "max-md:[&>button]:min-h-[44px]" : undefined}
                   ariaLabel={t('plugin_ui.agent_setup.agent')}
                   value={agentChoice ?? ''}
                   onChange={setPicked}
@@ -407,13 +409,13 @@ export function PluginAgentSetup({ pluginId, projectId, canWrite, searchShortcut
                   ] : [{ value: '', label: t(failed ? 'plugin_ui.agent_setup.candidates_failed' : 'plugin_ui.agent_setup.candidates_loading') }]}
                 />
               </div>
-              <Button size="sm" disabled={busy || !roomId || !ready} onClick={() => void setUp()}>{t('plugin_ui.agent_setup.set_up')}</Button>
-              {placed && <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditing(false)}>{t('plugin_ui.agent_setup.cancel')}</Button>}
+              <Button size="sm" className={compact ? "max-md:min-h-[44px]" : undefined} disabled={busy || !roomId || !ready} onClick={() => void setUp()}>{t('plugin_ui.agent_setup.set_up')}</Button>
+              {placed && <Button size="sm" className={compact ? "max-md:min-h-[44px]" : undefined} variant="ghost" disabled={busy} onClick={() => setEditing(false)}>{t('plugin_ui.agent_setup.cancel')}</Button>}
             </div>
             {failed && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground" role="alert">
                 <span>{t('plugin_ui.agent_setup.candidates_failed')}</span>
-                <Button size="sm" variant="ghost" onClick={() => setReload(value => value + 1)}>{t('plugin_ui.retry')}</Button>
+                <Button size="sm" className={compact ? "max-md:min-h-[44px]" : undefined} variant="ghost" onClick={() => setReload(value => value + 1)}>{t('plugin_ui.retry')}</Button>
               </div>
             )}
           </>

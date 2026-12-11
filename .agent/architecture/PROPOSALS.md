@@ -10,6 +10,10 @@ Proposals are the product review and application boundary for durable mutations.
   Accept/reject/egress approval run in the server proposal apply service and share
   the server transaction boundary with the applier registry. Proposal creation
   entrypoints remain in their source product modules.
+- Source decision review proposals that copy a Source Item's title and excerpt
+  recheck current full access to the item and its connection. Proposal lists,
+  details, and pending review summaries withhold copied content when access
+  no longer permits it.
 - `GET /api/v1/proposals` defaults to pending proposals.
 - `status=all` is explicit and returns proposals across statuses.
 - Product-recognized proposal types are the keys of the proposal risk table
@@ -208,7 +212,10 @@ Proposals are the product review and application boundary for durable mutations.
   It is unique among pending proposals of one type in a Space
   (`uq_proposals_pending_operation`), so asking again while that proposal is
   pending returns it, and a decided proposal frees the key for a new request.
-  Skill package Review/Convert use it (`modules/skills.md`).
+  Skill package Review/Convert use it (`modules/skills.md`). Human Memory archive
+  requests reuse a pending proposal for the same requester and target in the
+  same Space. Legacy pending proposals from the same API path can be reused
+  when their requester and target match and they lack a key.
 - `operation_request_linked` is the durable origin marker of a Proposal created
   by an approval-mapped operation request (set when that request is recorded).
   It outlives the request's retention, so a replayed `proposal.accept` receipt

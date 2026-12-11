@@ -7,7 +7,7 @@ import type { ReactNode } from 'react';
 import { useProblem } from '../problemWorkspace/useProblem';
 import ProblemAreaPage from '../problemWorkspace/ProblemAreaPage';
 import ResearchAreaPage from '../ResearchAreaPage';
-import { inquiryApi, projectResearchApi } from '../../../api/client';
+import { inquiryApi, projectResearchApi, tasksApi } from '../../../api/client';
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space' }) }));
 vi.mock('../../../core/spaceNav', async () => {
     const { Link } = await import('react-router-dom');
@@ -68,6 +68,7 @@ it('read-only problems retain content and task links without write controls', as
     page();
     await screen.findByText('CSV only');
     expect(screen.queryByRole('button', { name: 'Edit definition' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Citing notes' })).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Record selected work' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Linked tasks' }));
     await screen.findByRole('heading', { name: 'Linked Tasks' });
@@ -163,6 +164,112 @@ it('a late response cannot replace another selected problem', async () => {
     await screen.findByText('CSV only');
     await act(async () => resolve({ id: 'thread', statement: 'STALE PRIVATE BODY', kind: 'question' } as never));
     expect(screen.queryByText('STALE PRIVATE BODY')).not.toBeInTheDocument();
+});
+
+it.each(['success', 'failure'])('ignores a late initial task read %s after linking a task', async outcome => {
+    let finishInitialRead!: () => void;
+    vi.mocked(inquiryApi.linkedTasks)
+        .mockImplementationOnce(() => new Promise((resolve, reject) => {
+            finishInitialRead = () => outcome === 'success'
+                ? resolve({ items: [], next_cursor: null })
+                : reject(new Error('Initial task read failed'));
+        }))
+        .mockResolvedValueOnce({
+            items: [{ id: 'linked-task', title: 'Verify import', status: 'done', roles: ['investigates'] }],
+            next_cursor: null,
+        } as never);
+
+    page();
+    await screen.findByText('CSV only');
+    fireEvent.click(screen.getByRole('button', { name: 'Linked tasks' }));
+    fireEvent.change(await screen.findByLabelText('New Task title'), { target: { value: 'Verify import' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create and link Task' }));
+    expect(await screen.findByRole('link', { name: 'Verify import' })).toBeInTheDocument();
+
+    await act(async () => { finishInitialRead(); });
+
+    expect(screen.getByRole('link', { name: 'Verify import' })).toBeInTheDocument();
+    expect(screen.queryByText('Initial task read failed')).not.toBeInTheDocument();
+});
+
+it('preserves an existing task picker error when the linked task list succeeds', async () => {
+    let finishLinkedRead!: () => void;
+    vi.mocked(tasksApi.list).mockRejectedValueOnce(new Error('Task choices failed'));
+    vi.mocked(inquiryApi.linkedTasks).mockImplementationOnce(() => new Promise(resolve => {
+        finishLinkedRead = () => resolve({ items: [], next_cursor: null });
+    }));
+
+    page();
+    await screen.findByText('CSV only');
+    fireEvent.click(screen.getByRole('button', { name: 'Linked tasks' }));
+    expect(await screen.findByText('Task choices failed')).toBeInTheDocument();
+
+    await act(async () => { finishLinkedRead(); });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Task choices failed');
+});
+
+it('loads each existing task page once even if More is clicked twice', async () => {
+    const taskPage = (id: string, title: string) => ({ items: [{ id, title }], total: 3 } as never);
+    let finishSecondPage!: () => void;
+    vi.mocked(tasksApi.list)
+        .mockResolvedValueOnce(taskPage('first', 'First task'))
+        .mockImplementationOnce(() => new Promise(resolve => {
+            finishSecondPage = () => resolve(taskPage('second', 'Second task'));
+        }))
+        .mockResolvedValueOnce(taskPage('third', 'Third task'));
+
+    page();
+    await screen.findByText('CSV only');
+    fireEvent.click(screen.getByRole('button', { name: 'Linked tasks' }));
+    const more = await screen.findByRole('button', { name: 'More existing Tasks' });
+    act(() => {
+        fireEvent.click(more);
+        fireEvent.click(more);
+    });
+    expect(more).toBeDisabled();
+    expect(tasksApi.list).toHaveBeenCalledTimes(2);
+
+    await act(async () => { finishSecondPage(); });
+    expect(more).toBeEnabled();
+    fireEvent.click(more);
+    await waitFor(() => expect(more).not.toBeInTheDocument());
+    expect(tasksApi.list).toHaveBeenLastCalledWith({ project_id: 'project', limit: '100', offset: '2' });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Existing Task' }));
+    expect(screen.getAllByRole('option', { name: 'Second task' })).toHaveLength(1);
+    expect(screen.getByRole('option', { name: 'Third task' })).toBeInTheDocument();
+});
+
+it('keeps task result reasons separate from linking and from other task results', async () => {
+    vi.mocked(inquiryApi.linkedTasks).mockResolvedValue({
+        items: [
+            { id: 'first', title: 'First task', status: 'done', roles: ['investigates'] },
+            { id: 'second', title: 'Second task', status: 'done', roles: ['investigates'] },
+        ],
+        next_cursor: null,
+    } as never);
+    vi.mocked(inquiryApi.taskResult).mockImplementation(async (_project, _thread, taskId) => ({
+        task_id: taskId, status: 'done', artifacts: [], artifacts_truncated: false, task_work_path: '/tasks/' + taskId,
+    }));
+
+    page();
+    await screen.findByText('CSV only');
+    fireEvent.click(screen.getByRole('button', { name: 'Linked tasks' }));
+    const viewButtons = await screen.findAllByRole('button', { name: 'View result' });
+    fireEvent.click(viewButtons[0]);
+    const reason = await screen.findByLabelText('Result applicability and reason');
+    fireEvent.change(reason, { target: { value: 'First task reproduced the issue' } });
+    fireEvent.change(screen.getByLabelText('New Task title'), { target: { value: 'Follow-up' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create and link Task' }));
+    await waitFor(() => expect(inquiryApi.linkTask).toHaveBeenCalledWith('project', 'thread', expect.objectContaining({
+        task: { title: 'Follow-up' }, reason: 'Work toward this problem',
+    })));
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'View result' })[1]);
+    await waitFor(() => expect(screen.getByRole('link', { name: 'Open Task' })).toHaveAttribute('href', '/projects/project/tasks/second'));
+    expect(screen.getByLabelText('Result applicability and reason')).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Reference result for verification' })).toBeDisabled();
 });
 
 it('creates a linked Task through P4 and references an actual Task result explicitly',async()=>{

@@ -391,6 +391,12 @@
   },
   {
     "method": "POST",
+    "path": "/api/v1/browser-page/exchange",
+    "classification": "transport_exempt",
+    "reason": "Same-origin browser connector pairing and transient relay scoped to the signed-in account"
+  },
+  {
+    "method": "POST",
     "path": "/api/v1/calendar/events",
     "classification": "core_entry",
     "reason": "Migrated adapter for calendar.event.create"
@@ -1002,6 +1008,12 @@
     "reason": "Migrated adapter for knowledge.note.jot"
   },
   {
+    "method": "POST",
+    "path": "/api/v1/knowledge/notes/query",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
     "method": "PATCH",
     "path": "/api/v1/knowledge/notes/tree/reorder",
     "classification": "core_entry",
@@ -1164,6 +1176,66 @@
     "reason": "Migrated adapter for attention.views.record"
   },
   {
+    "method": "PUT",
+    "path": "/api/v1/me/assistant/model",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/assistant/reads",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/assistant/turns",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/me/connectors/browser",
+    "classification": "transport_exempt",
+    "reason": "Authenticated account revocation of its browser credential and active tab"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/browser/binding",
+    "classification": "transport_exempt",
+    "reason": "Authenticated account pairing issues a one-time credential with no replayable result"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/browser/page",
+    "classification": "transport_exempt",
+    "reason": "Authenticated account browser relay with transient commands and page results"
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/v1/me/connectors/gmail/:connectionId",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/gmail/:connectionId/disconnect",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/connectors/gmail/:connectionId/projects",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
+    "method": "POST",
+    "path": "/api/v1/me/connectors/gmail/oauth/start",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
+  },
+  {
     "method": "DELETE",
     "path": "/api/v1/me/connectors/wechat",
     "classification": "legacy_business",
@@ -1204,6 +1276,12 @@
     "path": "/api/v1/me/filings",
     "classification": "core_entry",
     "reason": "Migrated adapter for capture.file"
+  },
+  {
+    "method": "PUT",
+    "path": "/api/v1/me/keyboard-shortcuts/voice_record",
+    "classification": "legacy_business",
+    "reason": "Unmigrated owning-module/plugin route; no generic entry authority"
   },
   {
     "method": "POST",

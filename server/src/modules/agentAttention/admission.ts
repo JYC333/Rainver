@@ -16,7 +16,7 @@ export async function admitAttention(db:Queryable,userId:string,spaceId:string,i
    UNION SELECT s.project_id FROM runs r JOIN agent_run_groups g ON g.space_id=r.space_id AND g.id=r.run_group_id JOIN sessions s ON s.space_id=g.space_id AND s.id=g.session_id WHERE r.space_id=$1 AND r.id=ANY($2::varchar[])`,[spaceId,runs])).rows:[];
   const projects=[...new Set(scopeRows.flatMap(r=>r.project_id?[r.project_id]:[]))].sort();
   const proposals=runs.length?(await db.query<{id:string}>('SELECT id FROM proposals WHERE space_id=$1 AND created_by_run_id=ANY($2::varchar[]) ORDER BY id',[spaceId,runs])).rows.map(r=>r.id):[];
-  const facts=await new AgentAttentionRepository(db).facts(userId,target);
+  const facts=await new AgentAttentionRepository(db).facts(userId,target,"read_state");
   const tasks=[...new Set([...(identity.kind==='task'?[identity.source_id]:[]),...facts.tasks.map(t=>t.id)])].sort();
   const messages=facts.runs.flatMap(r=>r.message_id?[r.message_id]:[]).sort();
   const authorizations=facts.runs.flatMap(r=>r.authorization_request_id?[r.authorization_request_id]:[]).sort();

@@ -1,3 +1,5 @@
+import type { ProposalTitleParts } from "@rainver/protocol";
+
 export interface HomeSummaryOut {
   operations_in_progress:Array<{id:string;project_id:string;project_name:string;kind:string;title:string;status:string;progress_json:Record<string,unknown>;updated_at:string}>;
   recent_runs: HomeRunSummaryItem[];
@@ -116,6 +118,7 @@ export interface HomeRunSummaryItem {
 export interface HomePendingProposalItem {
   id: string;
   title: string;
+  title_parts?: ProposalTitleParts | null;
   proposal_type: string;
   status: string;
   risk_level: string;

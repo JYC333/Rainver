@@ -2,7 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ImportedSessionView from '../ImportedSessionView'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import { ambientSessionsApi, projectsApi, roomsApi } from '../../../api/client'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
@@ -245,4 +245,23 @@ it.each([
   renderView()
   await screen.findByRole('heading', { name: 'Branch review' })
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('clears the previous transcript when navigating to a missing imported session', async () => {
+  vi.mocked(ambientSessionsApi.records).mockImplementation(async id => {
+    if (id !== SESSION) throw new Error('Not found')
+    return { session: session('space_shared'), records: [], truncated: false } as never
+  })
+  const path = `/spaces/space-1/projects/${PROJECT}/imported-sessions`
+  render(
+    <MemoryRouter initialEntries={[`${path}/${SESSION}`]}>
+      <Link to={`${path}/deleted-session`}>Open deleted session</Link>
+      <Routes><Route path="/spaces/:spaceId/projects/:projectId/imported-sessions/:sessionId" element={<ImportedSessionView />} /></Routes>
+    </MemoryRouter>,
+  )
+  expect(await screen.findByRole('heading', { name: 'Branch review' })).toBeVisible()
+  await userEvent.click(screen.getByRole('link', { name: 'Open deleted session' }))
+  expect(await screen.findByText('This imported session is not available.')).toBeVisible()
+  expect(screen.queryByRole('heading', { name: 'Branch review' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /Continue in Rainver/ })).not.toBeInTheDocument()
 })

@@ -172,23 +172,36 @@ describe("selected Skill work-surface transport", () => {
 });
 
 describe("executeRemoteHostCliAdapter", () => {
+  it("lets a manual conversation switch without a saved occupancy estimate", async () => {
+    const { canApplyConversationModel } = await import("../src/modules/runs/retainedModelSwitch.js");
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    const turn = run({ session_id: "conversation-1", host_task_thread_id: "thread-1" });
+    await expect(canApplyConversationModel({ query }, turn, "vendor-session")).resolves.toBe(true);
+    expect(query).not.toHaveBeenCalled();
+    await expect(canApplyConversationModel({ query }, { ...turn, trigger_origin: "automation" }, "vendor-session")).resolves.toBe(false);
+    expect(query).toHaveBeenCalledOnce();
+  });
+
   it.each([
-    { saved: undefined, wanted: "opus", acknowledged: "opus", prompts: true },
-    { saved: "default", wanted: "opus", acknowledged: "opus", prompts: true },
+    { saved: undefined, wanted: null, acknowledged: "fable", prompts: true },
+    { saved: "default", wanted: "default", acknowledged: "sonnet", prompts: true },
     { saved: "sonnet", wanted: "sonnet", acknowledged: "fable", prompts: false },
     { saved: "claude-retired", wanted: "claude-retired", acknowledged: "sonnet", prompts: false },
-  ])("applies the Claude conversation model before prompting ($wanted)", async ({ saved, wanted, acknowledged, prompts }) => {
+    { runtime: "codex_cli", saved: undefined, wanted: null, acknowledged: "fable", prompts: true },
+    { runtime: "codex_cli", saved: "gpt-5.6-sol", wanted: "gpt-5.6-sol", acknowledged: "fable", prompts: false },
+    { runtime: "codex_cli", saved: "gpt-6.2-sol", wanted: "gpt-6.2-sol", acknowledged: "gpt-6.2-sol", prompts: true },
+  ])("follows the ACP default or applies an explicit model before prompting ($wanted, acknowledged $acknowledged)", async ({ runtime = "claude_code", saved, wanted, acknowledged, prompts }) => {
     const sent: Array<Record<string, unknown>> = [];
     const modelOption = (currentValue: string) => ({
       id: "model", category: "model", type: "select", currentValue,
-      options: ["default", "fable", "opus", "sonnet"].map(value => ({ value })),
+      options: ["default", "fable", "opus", "sonnet", "gpt-5.6-sol", "gpt-6.2-sol"].map(value => ({ value })),
     });
     const modelOverride = saved ? {
       acp_session_config_source: "saved",
       acp_session_config: [{ id: "model", category: "model", type: "select", value: saved }],
     } : {};
     const result = await executeRemoteHostCliAdapter({
-      run: run({ session_id: "conversation-1", model_override_json: modelOverride }),
+      run: run({ runtime_key: runtime, session_id: "conversation-1", model_override_json: modelOverride }),
       prompt: "continue", model: null, resume_session_id: saved ? "vendor-session" : null,
     }, "host-1", "folder-1", {
       bindings: NO_PROVIDER_BINDINGS,
@@ -201,17 +214,21 @@ describe("executeRemoteHostCliAdapter", () => {
         await controller.receive({ jsonrpc: "2.0", id: 2, result: {
           sessionId: "vendor-session", configOptions: [modelOption("fable")],
         } }, send, close);
-        expect(sent.at(-1)).toMatchObject({ method: "session/set_config_option", params: { value: wanted } });
-        await controller.receive({ jsonrpc: "2.0", id: 3, result: {
-          configOptions: [modelOption(acknowledged)],
-        } }, send, close);
+        if (wanted) {
+          expect(sent.at(-1)).toMatchObject({ method: "session/set_config_option", params: { value: wanted } });
+          await controller.receive({ jsonrpc: "2.0", id: sent.at(-1)!.id, result: {
+            configOptions: [modelOption(acknowledged)],
+          } }, send, close);
+        } else {
+          expect(sent.some(message => message.method === "session/set_config_option")).toBe(false);
+        }
         expect(sent.some(message => message.method === "session/prompt")).toBe(prompts);
-        if (prompts) await controller.receive({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }, send, close);
+        if (prompts) await controller.receive({ jsonrpc: "2.0", id: sent.at(-1)!.id, result: { stopReason: "end_turn" } }, send, close);
         return { returncode: prompts ? 0 : 1, stdout: "", stderr: "", timed_out: false };
       } },
     });
     expect(result.success).toBe(prompts);
-    if (!prompts) expect(result.error_message).toContain(wanted);
+    if (!prompts) expect(result.error_message).toContain(wanted!);
   });
 
   it('records the actual managed primary and mount references independently of a primary Git workspace',async()=>{

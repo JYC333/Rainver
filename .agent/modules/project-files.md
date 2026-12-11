@@ -23,7 +23,9 @@ All file access goes through server-side repositories — the frontend never acc
 filesystem directly.
 
 ## Owns
-- Project Folder file tree browser UI (`/projects/{projectId}/files`)
+- Project Folder file tree browser UI (`/projects/{projectId}/files`). The Folder
+  picker reads every page before resolving a Folder link and offers retry if
+  the list cannot be loaded.
 - Git status and diff viewer UI. A status whose file list was cut
   (`GitStatus.truncated`, from the bounded `git status` read in
   `@rainver/folder-read`) is shown as the first files of an incomplete list,
@@ -36,7 +38,18 @@ filesystem directly.
 - Files & Code draft/save/revision APIs (the only human write path is Save to Folder)
 - The PhD Materials Files tab browses the same authorized trees and routes
   selection to Files & Code. Its UTF-8 text upload stages a new-file draft and
-  calls Save to Folder with that draft's exact version. The neighbouring
+  saves the exact version from its creation receipt. Within the Materials view,
+  retries of the same upload (folder, path, text, BOM and line endings) retain
+  separate creation and save command keys. Once the save receipt arrives,
+  a failed status read resumes polling that intent. After a cached Folder refusal
+  (including draft quota), the next manual attempt uses a fresh key for the
+  refused stage. Save retries keep the exact version. A version conflict or a
+  missing draft on the first save submission requires a fresh create-only draft.
+  A masked not-found response after an ambiguous submission retains the save key.
+  The terminal success supplies the
+  path without fetching the file or current draft. A pending upload holds its
+  folder across subtab switches. Other uploads use create-only semantics,
+  and a conflicting draft or destination surfaces a conflict. The neighbouring
   PDF & Word tab stores and opens [Artifact originals](../architecture/ARTIFACTS.md#project-document-originals).
   Folder and Agent
   workspace management remain available in Files & Code.
@@ -85,6 +98,20 @@ GET        /api/v1/projects/{projectId}/folders/{folderId}/git/status
 GET        /api/v1/projects/{projectId}/folders/{folderId}/git/diff?path=...
 GET/POST/PATCH /api/v1/projects/{projectId}/folders/{folderId}/execution-config
 ```
+
+The Folder list and detail GETs are also the personal Assistant's reads `projects.folders` / `projects.folder`
+(`projectFolders/personReads.ts`, registered through `registerPersonReadRoute`): the same SQL gate, page, order and
+refusals. The model receives only each Folder's `id`, `project_id`, `kind`, `status` and `is_primary`, its page ordered
+by them (primary first, then id; `list(..., { order: "stable" })`); name, description, `repo_url`, branch, metadata,
+Locations and files stay in the browser. The release and its continuations judge each delivered Folder again through
+`readableProjectFolders` (`projectFolders/releaseGate.ts`: Project, then Folder, `FOR SHARE`, the unregister's order).
+See `agents.md` (shared reads).
+
+An open file offers **Copy link for Notes** and **Citing notes**. The link
+uses the existing Project Files destination with `folder` and `path`. The
+backlink read checks that the file is currently readable, then checks the
+authorities for the citing Note and returns its paragraph link. See the [Notes
+guide](knowledge-base.md) for the shared backlink contract.
 
 ## Invariants
 - The Files & Code browser loads only the root's direct entries initially;
@@ -148,6 +175,9 @@ GET/POST/PATCH /api/v1/projects/{projectId}/folders/{folderId}/execution-config
   Windows hosts therefore cannot serve Files & Code reads until a race-free
   open exists for them. The tree walk `lstat`s each entry so a link that
   appeared after `readdir` is left out rather than described.
+- Code Patch collection reads preimage blobs from one Git batch and hashes their
+  original bytes as they arrive. A failed or incomplete batch prevents publication
+  of a proposal with unverified preimages.
 - Server `code_patch` apply, snapshot restore and failure rollback open each
   directory component the same way and operate relative to its
   Linux `/proc/self/fd` handle. Replacing a parent path with a link cannot
@@ -958,15 +988,22 @@ upgrade, unavailable launch identity) enter `waiting` and defer the existing Job
 without spending its operation-failure retry budget. Legacy exhausted environment
 waits resume automatically; a new turn also reoffers an exhausted operational
 checkpoint under a fresh recovery identity. Old Jobs remain superseded. Safety
-blocks are never reset by this path. Admission commits the checkpoint Job before
-deferring the new turn (`workspace_checkpoint_recovering`), rather than failing
-that turn or allocating a replacement worktree with unverified content.
+blocks are never reset by this path. Admission reserves the primary and
+attached workspace bindings before the Run enters `running`. It commits
+the recovery Job before deferring the new turn
+(`workspace_checkpoint_recovering`). The turn stays queued without
+consuming an execution attempt. Dispatch uses the admitted canonical
+Locations and rechecks the bindings and their permissions.
 
 Recovery examines every persisted dispatch attempt, not only the latest retry:
 a retry without a launch nonce cannot erase an earlier orphaned execution. It
 confirms each dispatched process exited and recovers the Host's original launch
 receipt before checkpointing any dirty files. A changed launch sequence supersedes
 the old Job and is saved by its correctly fenced continuation.
+If Host inspection identifies a different terminal Run's pending writer,
+recovery verifies that Run belongs to the same workspace and confirms exit.
+The exact newer Host receipt reopens that writer's checkpoint. The older
+binding waits until recovery can verify its unchanged tree.
 
 Recovery observes state, performs Host I/O without a database row lock, then
 commits under owner revision/generation/epoch, binding request, change revision,
@@ -974,8 +1011,10 @@ latest attempt and live-writer checks. A clean unchanged saved tree can settle a
 terminal unlaunched binding against that version. An entirely absent Host owner
 can settle a never-materialized empty batch as `no_changes`. Both retain the
 truthful null `start_commit`, recording a settled outcome of `unchanged` or
-`not_started`. Only complete Host absence with no persisted dispatch can establish
-`not_started`, which invents no commit; missing receipts alone prove neither outcome.
+`not_started`. Complete Host absence can establish `not_started` when
+there was no dispatch, or when every dispatched attempt has a typed
+checkout refusal and confirmed exit. That outcome records no commit.
+Missing receipts alone prove neither outcome.
 
 Closure/refusal responses retain HTTP 409 with a specific message and
 `error.metadata.code`: revision/source moved, request not found, Run active,

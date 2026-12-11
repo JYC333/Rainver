@@ -1,6 +1,7 @@
 import { readSpaceSnapshotDefaults, type SnapshotDefaults } from "./snapshotDefaults.js";
 import type { ServerConfig } from "../../config.js";
-import { getDbPool, type Pool } from "../../db/pool.js";
+import { getDbPool } from "../../db/pool.js";
+import { withReadSnapshot, type Queryable } from "../routeUtils/common.js";
 import { getOrCreateSpaceRetrievalSettings, type SpaceRetrievalSettingsOut } from "../retrieval/settings.js";
 
 export interface SpaceMember {
@@ -48,9 +49,13 @@ function asIso(value: Date | string): string {
 }
 
 export class PgSpaceRepository implements SpaceRepository {
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Queryable) {}
 
   async listMembers(userId: string, spaceId: string): Promise<SpaceMember[] | SpaceFailure> {
+    return withReadSnapshot(this.pool, tx => new PgSpaceRepository(tx).listMembersIn(userId, spaceId));
+  }
+
+  private async listMembersIn(userId: string, spaceId: string): Promise<SpaceMember[] | SpaceFailure> {
     const role = await this.activeRole(userId, spaceId);
     if (!role) return { statusCode: 403, detail: "Not a member of this space" };
     const res = await this.pool.query<{

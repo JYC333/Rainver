@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ExternalLink, Play, RefreshCw, RotateCcw } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { plansApi } from '../../api/client'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { useSpace } from '../../contexts/SpaceContext'
-import { errMsg, isNotFoundError } from '../../lib/utils'
+import { ApiRequestError } from '../../api/transport'
+import { useAppTranslation } from '../../i18n'
+import { errMsg } from '../../lib/utils'
 import type { PlanDetail } from '../../types/api'
 import { Badge, StatusBadge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -21,7 +23,19 @@ function JsonBlock({ value }: { value: unknown }) {
 
 export default function PlanDetailPage() {
   const { planId = '' } = useParams<{ planId: string }>()
-  const { activeSpaceId, activeSpaceName } = useSpace()
+  const { activeSpaceId, activeSpaceName, userId } = useSpace()
+  return <SpacePlanDetail key={JSON.stringify([activeSpaceId, userId, planId])} planId={planId}
+    activeSpaceId={activeSpaceId} activeSpaceName={activeSpaceName} />
+}
+
+function SpacePlanDetail({ planId, activeSpaceId, activeSpaceName }: {
+  planId: string
+  activeSpaceId: string | null
+  activeSpaceName?: string | null
+}) {
+  const { t } = useAppTranslation()
+  const request = useRef(0)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [plan, setPlan] = useState<PlanDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -33,19 +47,29 @@ export default function PlanDetailPage() {
       setLoading(false)
       return
     }
-    if (background) setRefreshing(true); else setLoading(true)
+    const current = ++request.current
+    setLoadFailed(false)
+    if (background) setRefreshing(true)
+    else setLoading(true)
     try {
-      setPlan(await plansApi.get(planId))
+      const result = await plansApi.get(planId)
+      if (current === request.current) setPlan(result)
     } catch (error) {
-      if (!isNotFoundError(error)) toast.error(errMsg(error))
-      setPlan(null)
+      if (current !== request.current) return
+      if (error instanceof ApiRequestError && error.status === 404) setPlan(null)
+      else setLoadFailed(true)
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (current === request.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }, [activeSpaceId, planId])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    void load()
+    return () => { request.current++ }
+  }, [load])
 
   async function reconcilePlan() {
     if (!plan) return
@@ -58,8 +82,14 @@ export default function PlanDetailPage() {
     }
   }
 
+  const loadError = loadFailed && (
+    <Card className="flex flex-wrap items-center gap-3 p-4">
+      <p role="alert" className="text-sm text-destructive">{t('management_ui.plan_detail_load_failed')}</p>
+      <Button size="sm" variant="outline" onClick={() => void load(Boolean(plan))}>{t('pagination.retry')}</Button>
+    </Card>
+  )
   if (loading && !plan) return <div className="space-y-4 p-6"><Skeleton className="h-10 w-72" /><Skeleton className="h-56 w-full" /></div>
-  if (!plan) return <div className="p-6"><Button variant="ghost" asChild><Link to="/plans"><ArrowLeft className="mr-1 size-4" /> Plans</Link></Button><EmptyState className="mt-6" title={activeSpaceId ? 'Plan not found or not accessible' : 'No space selected'} description="This plan may not exist, or it may not be visible in the current space." /></div>
+  if (!plan) return <div className="p-6"><Button variant="ghost" asChild><Link to="/plans"><ArrowLeft className="mr-1 size-4" /> Plans</Link></Button>{loadError || <EmptyState className="mt-6" title={activeSpaceId ? 'Plan not found or not accessible' : 'No space selected'} description="This plan may not exist, or it may not be visible in the current space." />}</div>
 
   const version = plan.current_version
   const reviewProposalId = version?.approval_proposal_id
@@ -81,6 +111,8 @@ export default function PlanDetailPage() {
           <Button size="sm" variant="outline" onClick={() => void load(true)} disabled={refreshing}><RefreshCw className={refreshing ? 'size-3.5 animate-spin' : 'size-3.5'} /> Refresh</Button>
         </div>
       </div>
+
+      {loadError}
 
       {reviewProposalId && <Card className="border-amber-500/40 bg-amber-500/5 p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="font-medium">This Agent plan requires review before execution.</p><p className="mt-1 text-sm text-muted-foreground">Approve the plan review proposal, then return here to execute.</p></div><div className="flex gap-2"><Button size="sm" variant="outline" asChild><Link to={`/proposals/${reviewProposalId}`}>Review proposal</Link></Button><Button size="sm" variant="outline" asChild><Link to="/evolution/inbox">Evolution Inbox</Link></Button></div></div></Card>}
 

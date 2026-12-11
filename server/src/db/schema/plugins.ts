@@ -61,6 +61,14 @@ export const officialPluginEnablements = pgTable("official_plugin_enablements", 
 	disabledByUserId: varchar("disabled_by_user_id", { length: 36 }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
+	/**
+	 * Advanced by the `official_plugin_enablements_access_revision` trigger (migration 0048) on any change of its
+	 * scope, plugin or `enabled`, by every writer: the formal enable/disable (`upsertEnablement`) keeps the row's id and
+	 * stamps `updated_at` with the writer's millisecond clock, so a disable and re-enable within one millisecond looked
+	 * unchanged. A plugin's Agent role is continued only while each enablement its offer read is at the revision it was
+	 * released under (`pluginRoleRootGrants`).
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("official_plugin_enablements_plugin_space_idx").using("btree", table.pluginId.asc().nullsLast(), table.spaceId.asc().nullsLast()).where(sql`(space_id IS NOT NULL)`),
 	index("official_plugin_enablements_space_idx").using("btree", table.spaceId.asc().nullsLast()).where(sql`(space_id IS NOT NULL)`),

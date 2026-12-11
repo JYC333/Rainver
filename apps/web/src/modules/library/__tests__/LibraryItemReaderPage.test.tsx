@@ -7,7 +7,7 @@ import { MemoryRouter, Route, Routes, Link, useLocation } from 'react-router-dom
 import { toast } from 'sonner'
 import LibraryItemReaderPage from '../LibraryItemReaderPage'
 import { InformationDigestView } from '../InformationDigestView'
-import { readerApi, sourcesApi, informationDigestsApi, projectReadingApi } from '../../../api/client'
+import { readerApi, notesApi, sourcesApi, informationDigestsApi, projectReadingApi } from '../../../api/client'
 import type { TextSelection } from '../../../components/editor/ReadOnlyTiptapReader'
 import { clearSessionResidue } from '../../../lib/sessionResidue'
 import { useSpace } from '../../../contexts/SpaceContext'
@@ -39,6 +39,8 @@ vi.mock('../../../core/spaceNav', async () => {
 })
 
 vi.mock('../../../api/client', () => ({
+  readingMethodsApi: { entry: vi.fn().mockResolvedValue({ can_manage: false, project_id: null }) },
+  notesApi: { jot: vi.fn() },
   projectReadingApi:{records:vi.fn(),record:vi.fn()},
   informationDigestsApi:{readingState:vi.fn()},
   sourcesApi: {
@@ -282,13 +284,14 @@ beforeEach(() => {
 describe('LibraryItemReaderPage', () => {
   it('discards an initial document response after the session ends', async () => {
     let answer!: (value: ReaderDocumentPayload) => void
-    mockedApi.getDocument.mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+    mockedApi.getDocument
+      .mockReturnValueOnce(new Promise(resolve => { answer = resolve }))
+      .mockReturnValueOnce(new Promise(() => {}))
     render(<MemoryRouter initialEntries={['/library/items/item-1']}><Routes>
       <Route path="/library/items/:itemId" element={<LibraryItemReaderPage />} />
     </Routes></MemoryRouter>)
     await waitFor(() => expect(mockedApi.getDocument).toHaveBeenCalledOnce())
-    clearSessionResidue()
-    await act(async () => { answer(docPayload) })
+    await act(async () => { clearSessionResidue(); answer(docPayload) })
     expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
   })
 
@@ -312,6 +315,49 @@ describe('LibraryItemReaderPage', () => {
     expect(screen.queryByRole('link', { name: 'Private old source' })).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Next item' })).not.toBeInTheDocument()
     expect(mockedSourcesApi.briefing).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['session', 'user'])('drops the loaded article and briefing navigation when the %s changes on the same route', async authority => {
+    const space = { activeSpaceId: 'space-1', userId: 'user-1' } as ReturnType<typeof useSpace>
+    vi.mocked(useSpace).mockReturnValue(space)
+    let finishBody!: (value: ReaderDocumentPayload) => void
+    mockedApi.getDocument
+      .mockResolvedValueOnce({ ...docPayload, normalized_text: 'Prior reader body' })
+      .mockReturnValueOnce(new Promise(resolve => { finishBody = resolve }))
+    mockedSourcesApi.briefing.mockReset()
+      .mockResolvedValueOnce(makeBriefing({ connection_name: 'Prior briefing', item_decisions: [makeDecision('item-1', 'relevant'), makeDecision('item-2', 'maybe')] }))
+      .mockReturnValueOnce(new Promise(() => {}))
+    const page = () => <MemoryRouter initialEntries={['/library/digests/conn-1/2026-07-07/items/item-1']}><Routes>
+      <Route path="/library/digests/:connectionId/:date/items/:itemId" element={<LibraryItemReaderPage />} />
+    </Routes></MemoryRouter>
+    const view = render(page())
+    expect(await screen.findByTestId('reader-content')).toHaveTextContent('Prior reader body')
+    expect(await screen.findByRole('link', { name: 'Prior briefing' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Next item' })).toBeInTheDocument()
+
+    if (authority === 'session') {
+      act(() => clearSessionResidue())
+    } else {
+      vi.mocked(useSpace).mockReturnValue({ ...space, userId: 'user-2' })
+      view.rerender(page())
+    }
+    expect(screen.queryByRole('link', { name: 'Prior briefing' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Next item' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+    expect(mockedSourcesApi.briefing.mock.calls[0]?.[2]?.signal?.aborted).toBe(true)
+    expect(mockedSourcesApi.briefing).toHaveBeenCalledTimes(2)
+    expect(mockedApi.getDocument).toHaveBeenCalledTimes(2)
+    await act(async () => { finishBody({ ...docPayload, normalized_text: 'New authorized body' }) })
+    expect(await screen.findByTestId('reader-content')).toHaveTextContent('New authorized body')
+  })
+
+  it('clears an already-open Project article after a session change on the same route', async () => {
+    mockedApi.getDocument.mockResolvedValueOnce(docPayload).mockReturnValueOnce(new Promise(() => {}))
+    await renderPage('/library/items/item-1?projectId=project-a')
+    expect(screen.getByTestId('reader-content')).toBeInTheDocument()
+    act(() => clearSessionResidue())
+    expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
+    expect(mockedApi.getDocument).toHaveBeenCalledTimes(2)
   })
 
   it('loads the reader document and active annotations', async () => {
@@ -339,6 +385,21 @@ describe('LibraryItemReaderPage', () => {
     const notebook = screen.getByRole('region', { name: 'Annotation notebook' })
     expect(notebook).toHaveTextContent('First paragraph.')
     expect(notebook).toHaveTextContent('highlight')
+  })
+
+  it('saves a selection from the current Reader original into Project Notes', async () => {
+    mockedApi.getDocument.mockResolvedValue({ ...docPayload, can_capture_excerpt: true, artifact_id: 'original-artifact' })
+    vi.mocked(notesApi.jot).mockResolvedValue({ id: 'excerpt-note' } as never)
+    await renderPage('/library/items/item-1?projectId=project-a')
+    simulateSelection(textSelection)
+    await userEvent.click(screen.getByRole('button', { name: 'Save selection to Project Notes' }))
+    expect(notesApi.jot).toHaveBeenCalledWith({
+      project_id: 'project-a', text: 'Second paragraph.',
+      reader_excerpt: { item_id: 'item-1', artifact_id: 'original-artifact' },
+    }, expect.any(String), { spaceId: 'space-1' })
+    expect(toast.success).toHaveBeenCalledWith('Excerpt saved to Project Notes', {
+      action: expect.objectContaining({ label: 'Open note' }),
+    })
   })
 
   it('shows the selection toolbar for a text selection and hides it for empty selections', async () => {
@@ -670,11 +731,51 @@ describe('LibraryItemReaderPage', () => {
 
     await renderPage('/library/digests/conn-1/2026-07-07/items/item-1')
 
-    expect(mockedSourcesApi.briefing).toHaveBeenCalledWith('conn-1', '2026-07-07')
+    expect(mockedSourcesApi.briefing).toHaveBeenCalledWith('conn-1', '2026-07-07', { spaceId: 'space-1', signal: expect.any(AbortSignal) })
     expect(await screen.findByRole('link', { name: 'arXiv: 3dgs' })).toHaveAttribute('href', '/library/digests/conn-1/2026-07-07')
     // item-1 is 'relevant' — first in section order — so there is no previous item.
     expect(screen.queryByRole('link', { name: 'Previous item' })).not.toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Next item' })).toHaveAttribute('href', '/library/digests/conn-1/2026-07-07/items/item-2')
+  })
+
+  it('switches dates without committing an old neighbour or remounting the article', async () => {
+    const oldDay = '/library/digests/conn-1/2026-07-07'
+    const newDay = '/library/digests/conn-1/2026-07-08'
+    let finishNewDay!: (value: SourcePostProcessingBriefingDetail) => void
+    mockedSourcesApi.briefing.mockReset()
+      .mockResolvedValueOnce(makeBriefing({ item_decisions: [makeDecision('item-1', 'relevant'), makeDecision('item-2', 'maybe')] }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNewDay = resolve }))
+    const { container } = render(<MemoryRouter initialEntries={[`${oldDay}/items/item-1`]}>
+      <Link to={`${newDay}/items/item-1`}>Change day</Link>
+      <Routes><Route path="/library/digests/:connectionId/:date/items/:itemId" element={<LibraryItemReaderPage />} /></Routes>
+    </MemoryRouter>)
+    const article = await screen.findByTestId('reader-content')
+    const oldNext = await screen.findByRole('link', { name: 'Next item' })
+    expect(oldNext).toHaveAttribute('href', `${oldDay}/items/item-2`)
+    const observedHrefs: Array<string | null> = []
+    const collect = (records: MutationRecord[]) => {
+      for (const record of records) {
+        if (record.target instanceof HTMLAnchorElement) observedHrefs.push(record.target.getAttribute('href'))
+      }
+    }
+    const observer = new MutationObserver(collect)
+    observer.observe(container, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] })
+    try {
+      await userEvent.click(screen.getByRole('link', { name: 'Change day' }))
+      collect(observer.takeRecords())
+      expect(observedHrefs).not.toContain(`${newDay}/items/item-2`)
+      expect(oldNext).toHaveAttribute('href', `${oldDay}/items/item-2`)
+      expect(screen.queryByRole('link', { name: 'Next item' })).not.toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Day' })).toHaveAttribute('href', newDay)
+      expect(mockedSourcesApi.briefing.mock.calls[0]?.[2]?.signal?.aborted).toBe(true)
+      expect(mockedSourcesApi.briefing).toHaveBeenLastCalledWith('conn-1', '2026-07-08', { spaceId: 'space-1', signal: expect.any(AbortSignal) })
+      expect(screen.getByTestId('reader-content')).toBe(article)
+      expect(mockedApi.getDocument).toHaveBeenCalledOnce()
+      await act(async () => { finishNewDay(makeBriefing({ item_decisions: [makeDecision('item-1', 'relevant'), makeDecision('item-3', 'maybe')] })) })
+      expect(screen.getByRole('link', { name: 'Next item' })).toHaveAttribute('href', `${newDay}/items/item-3`)
+    } finally {
+      observer.disconnect()
+    }
   })
 
   it('disables the next button on the last item of the day and still degrades gracefully if the briefing fetch fails', async () => {
@@ -979,7 +1080,7 @@ describe('LibraryItemReaderPage stage-one reliability', () => {
   })
 
   it('clears the list and unsent drafts when annotations become forbidden', async () => {
-    writeCommentDraft({ spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Private draft')
+    writeCommentDraft({ userId: null, spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Private draft')
     mockedApi.listAnnotations.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }))
     await renderPage()
     expect(await within(screen.getByRole('complementary', { name: 'Reader inspector' })).findByRole('alert')).toHaveTextContent('forbidden')
@@ -1082,7 +1183,7 @@ describe('LibraryItemReaderPage stage-one reliability', () => {
     })
 
     it('treats an ordinary list failure as no refusal: the confirmed create and the drafts stay', async () => {
-      writeCommentDraft({ spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Kept through 500')
+      writeCommentDraft({ userId: null, spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Kept through 500')
       const { list, post } = await startLateCreate()
       await act(async () => { list.reject(Object.assign(new Error('server error'), { status: 500 })) })
       await act(async () => { post.resolve(late) })
@@ -1113,7 +1214,9 @@ describe('LibraryItemReaderPage stage-one reliability', () => {
   it('does not show a reloaded document whose request was made before logout', async () => {
     const literal = { ...docPayload, artifact_id: 'art-a', normalized_text: 'Literal A', reading_info: { kind: 'article' as const, format: 'source_text' as const, sources: ['https://example.test/article'], method: 'agent' as const }, agent_text_syntax: 'undeclared' as const }
     let answer: (value: unknown) => void = () => {}
-    mockedApi.getDocument.mockResolvedValueOnce(literal).mockImplementationOnce(() => new Promise(resolve => { answer = resolve }) as never)
+    mockedApi.getDocument.mockResolvedValueOnce(literal)
+      .mockImplementationOnce(() => new Promise(resolve => { answer = resolve }) as never)
+      .mockReturnValueOnce(new Promise(() => {}))
     mockedSourcesApi.showAgentTextAsMarkdown.mockResolvedValue({ artifact_id: 'art-b' })
     await renderPage()
     await userEvent.click(screen.getByRole('button', { name: 'Show as Markdown' }))
@@ -1121,7 +1224,7 @@ describe('LibraryItemReaderPage stage-one reliability', () => {
     await waitFor(() => expect(mockedApi.getDocument).toHaveBeenCalledTimes(2))
     act(() => clearSessionResidue())
     await act(async () => answer({ ...literal, artifact_id: 'art-b', normalized_text: 'Reloaded B', agent_text_syntax: 'markdown' }))
-    expect(screen.getByTestId('reader-content')).toHaveTextContent('Literal A')
+    expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument()
     expect(toast.success).not.toHaveBeenCalledWith('Shown as Markdown')
   })
 
@@ -1169,7 +1272,7 @@ describe('LibraryItemReaderPage stage-one reliability', () => {
     })
 
     it.each([401, 403, 404])('a reload refused with %s removes the text, its drafts and its annotations, as on first load', async status => {
-      writeCommentDraft({ spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Draft on the old text')
+      writeCommentDraft({ userId: null, spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Draft on the old text')
       mockedApi.getDocument.mockResolvedValueOnce(literal).mockRejectedValueOnce(Object.assign(new Error('refused'), { status }))
       await renderPage()
       const annotationReads = mockedApi.listAnnotations.mock.calls.length
@@ -1293,7 +1396,7 @@ describe('article version history', () => {
 it('drops the article and its drafts when listing its versions reveals lost parent access', async () => {
   mockedApi.sourceVersions.mockRejectedValueOnce({ status: 403, message: 'Access withdrawn' })
   await renderPage()
-  writeCommentDraft({ spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Private draft')
+  writeCommentDraft({ userId: null, spaceId: 'space-1', documentType: 'source_item', documentId: 'item-1' }, 'ann-1', 'Private draft')
   await userEvent.click(screen.getByRole('button', { name: 'Version history' }))
   await waitFor(() => expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument())
   expect(__commentDraftCountForTests()).toBe(0)
@@ -1318,7 +1421,7 @@ it('keeps the current original document identity when the retained exact origina
  await renderPage('/library/items/item-1?from=project&projectId=p&original=1&returnTo='+encodeURIComponent('/projects/p/sources?tab=materials&favorite=only'));expect(projectReadingApi.records).toHaveBeenCalledWith('space-1','p','item-1');expect(mockedApi.sourceVersion).not.toHaveBeenCalled();expect(mockedApi.getDocument).toHaveBeenCalledWith('source_item','item-1',{origin:'project'});
 });
 it('does not issue a second original-document request after the session ends during original resolution',async()=>{
- let finish!:(v:never)=>void;vi.mocked(projectReadingApi.records).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}));render(<MemoryRouter initialEntries={['/library/items/item-1?projectId=p&original=1']}><Routes><Route path="/library/items/:itemId" element={<LibraryItemReaderPage/>}/></Routes></MemoryRouter>);await waitFor(()=>expect(projectReadingApi.records).toHaveBeenCalled());await act(async()=>{clearSessionResidue();finish({original:null,items:[],next_offset:null} as never)});expect(mockedApi.getDocument).not.toHaveBeenCalled();expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument();
+ let finish!:(v:never)=>void;vi.mocked(projectReadingApi.records).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve})).mockReturnValueOnce(new Promise(()=>{}));render(<MemoryRouter initialEntries={['/library/items/item-1?projectId=p&original=1']}><Routes><Route path="/library/items/:itemId" element={<LibraryItemReaderPage/>}/></Routes></MemoryRouter>);await waitFor(()=>expect(projectReadingApi.records).toHaveBeenCalled());await act(async()=>{clearSessionResidue();finish({original:null,items:[],next_offset:null} as never)});expect(mockedApi.getDocument).not.toHaveBeenCalled();expect(screen.queryByTestId('reader-content')).not.toBeInTheDocument();
 });
 
 it('drops the Project Reader surface during a Project switch while the next document is still pending',async()=>{

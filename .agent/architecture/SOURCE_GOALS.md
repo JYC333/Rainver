@@ -15,8 +15,11 @@ The conversation UI and explicit compatibility mapping are implemented; no
 running instance is migrated as part of a source change.
 
 The HTTP entrypoint is `/api/v1/sources/goals`: POST creates a natural-language
-goal with an existing owned Agent/Profile and optional Project, GET lists goals,
-and GET `/:goalId` recovers versions, preview status, source progress, recent runs
+goal with an existing owned Agent/Profile and optional Project. GET lists goals
+with optional `scope=personal` or `project_id`. The selected scope and reader
+permissions apply before the 50-goal window. Versions, binding authority, planning
+progress and follow-state facts are loaded by page in one read snapshot.
+GET `/:goalId` recovers versions, preview status, source progress, recent runs
 and repair candidates. The personal and Project topic pages poll this detail
 read every five seconds while background work is known to be active, skipping
 ticks during an in-flight read. Each read has a ten-second deadline so the next
@@ -359,6 +362,8 @@ Stop takes the goal lock, with Project then channel locks before legacy writes.
 Repeated plan changes preserve the first transfer snapshot rather than replacing
 it with an already-manual state. Project manual monitoring is also refused while
 an active goal owns its source. Goal stop leaves successful SourceItems intact.
+For an individual collection Run, the progress panel uses the stop command
+receipt and reads updated progress separately.
 
 POST `goal-setup/compatibility_rollback` with `goal_id` restores the original
 channel settings and task state before any goal collection has run, pauses goal
@@ -1477,8 +1482,8 @@ not expose enough evidence for an automatic deadlock verdict. The Agent is asked
 to publish brief ordinary progress and to stop discovery when useful results are
 exhausted or repeated tool failures prevent progress. Only an explicit user stop,
 an admitted owner budget, or actual runtime/Host failure ends it externally.
-The Stop control reuses canonical `runsApi.stop`; a stop request is not presented
-as confirmed process exit. The execution link retains detailed diagnostics and
+The Stop control uses the canonical `runsApi.requestStop` receipt. The topic
+retains the stop state across transient read failures while that Run is active. The execution link retains detailed diagnostics and
 normal authorization/resource recovery. No paid recovery Run is launched by a
 progress read or a lost browser connection.
 
@@ -1538,3 +1543,12 @@ repair and delete retain their existing canonical sample maintenance.
 Reuse / Dependency Check: existing collection scheduler, native reconciliation,
 Run finalization, retention maintenance and policy projection own this closure.
 No schema, dependency, new command or alternate Source materializer is added.
+
+Revising a Goal can reuse its matching native-search draft before activation.
+The draft names follow the updated reason. Ordinary channel lists omit paused and
+archived native-search drafts. Goal versions and previews open their source details by
+querying the specific connection within the same Space and creator scope.
+Native drafts stay under Goal control until activation. Source details link
+back to the owning Goal for a draft whose Goal still exists. Deleting a Goal
+archives its unactivated native drafts and their scan tasks. Archived drafts
+remain read-only.

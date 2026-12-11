@@ -4,6 +4,9 @@ import type { CredentialSpendBasis } from "../policy/credentialSpend.js";
 import { resolveProviderCommandStore } from "../providers/commands/store.js";
 import {
   completeProviderMessages,
+  isSendFenceVerdict,
+  ProviderInvocationError,
+  ProviderSendRefusedError,
   type ProviderStructuredOutput,
 } from "../providers/invocation/invocation.js";
 import { PgRunRepository } from "./repository.js";
@@ -32,11 +35,23 @@ import { withRunTerminalOwner } from "../systemActions/operations/proposalTransi
  */
 
 export class BoundedProviderTaskError extends Error {
-  constructor(readonly code: string, message: string) {
+  /**
+   * `statusCode` marks a refusal an authorization gate or send fence states as its verdict
+   * (`isSendFenceVerdict`): the Run is no longer the worker's to start or send.
+   */
+  constructor(readonly code: string, message: string, readonly statusCode?: number) {
     super(message);
     this.name = "BoundedProviderTaskError";
   }
 }
+
+/**
+ * Stable outcomes of a bounded task a worker's Job retry cannot change (`providerTaskRunHandler`):
+ * an authorization refusal or refused redirect is permanent — its Run fails now; another authority
+ * (a cancel, the Job's new owner) owns the Run that left `queued`/`running`.
+ */
+export const BOUNDED_TASK_PERMANENT_REFUSALS: ReadonlySet<string> = new Set(["provider_send_refused", "provider_redirect_refused"]);
+export const BOUNDED_TASK_OWNERSHIP_EXITS: ReadonlySet<string> = new Set(["run_not_queued", "run_not_sendable"]);
 
 interface BoundedProviderTaskCompletion {
   /** The provider's raw reply text. Empty for most structured contracts. */
@@ -168,7 +183,19 @@ export async function runBoundedProviderTask(
         // binds the Run the caller already queued or creates one; the rest
         // find `runId` set and only report it back.
         onAttemptStarted: async (attemptDb, refs) => {
-          await input.authorizeAttempt?.(attemptDb, refs);
+          try {
+            await input.authorizeAttempt?.(attemptDb, refs);
+          } catch (refusal) {
+            // Only the domain's attempt gate refusing (`isSendFenceVerdict`: a 4xx refusal) is the same
+            // stable code as a refused send. A lost Job claim keeps its own meaning (the Job's owner
+            // settles), and a database or other error decided nothing: both pass through unchanged, so a
+            // legitimate failure is never recorded as an authorization refusal.
+            if (refusal instanceof JobEffectLeaseLost || refusal instanceof BoundedProviderTaskError || !isSendFenceVerdict(refusal)) throw refusal;
+            throw new BoundedProviderTaskError(
+              "provider_send_refused",
+              refusal instanceof Error ? refusal.message : String(refusal),
+            );
+          }
           const attemptRuns = new PgRunRepository(attemptDb);
           if (input.runId) {
             const started = await attemptRuns.startQueuedProviderTaskRun({
@@ -193,6 +220,7 @@ export async function runBoundedProviderTask(
                 throw new BoundedProviderTaskError(
                   "run_not_queued",
                   `The bounded ${input.task} Run is '${current?.status ?? "missing"}', not queued; refusing to start it.`,
+                  409,
                 );
               }
             }
@@ -272,18 +300,26 @@ export async function runBoundedProviderTask(
     }
     return { ok: true, runId, output: output ?? {}, text: completion.text };
   } catch (error) {
-    const code = error instanceof BoundedProviderTaskError
-      ? error.code
-      : "bounded_provider_task_failed";
+    // A refused send carries its fence's own refusal (a lost claim, a Run no longer sendable).
+    const refusal = error instanceof ProviderSendRefusedError ? error.refusal : undefined;
+    // The call's own egress check refusing the destination before any send is the same stable
+    // verdict as its send fence's: `provider_send_refused`, never retried.
+    const code = refusal instanceof BoundedProviderTaskError
+      ? refusal.code
+      : error instanceof BoundedProviderTaskError || error instanceof ProviderSendRefusedError
+        ? error.code!
+        : error instanceof ProviderInvocationError && error.code === "retrieval_egress_denied"
+          ? "provider_send_refused"
+          : "bounded_provider_task_failed";
     const message = error instanceof Error ? error.message : String(error);
     if (!runId) return { ok: false, runId: null, errorCode: code, error: message };
-    // The Run left `queued` under another authority, which owns its terminal
-    // state: settling it here would overwrite a cancellation with a failure of
-    // a task that was never performed.
-    if (code === "run_not_queued") return { ok: false, runId, errorCode: code, error: message };
+    // The Run left `queued` (or, at a send, `running`) under another authority,
+    // which owns its terminal state: settling it here would overwrite a
+    // cancellation with a failure of a task that was never performed.
+    if (code === "run_not_queued" || code === "run_not_sendable") return { ok: false, runId, errorCode: code, error: message };
     // The Job's claim moved to another owner (a reclaim or cancel), which
     // settles the Run; a worker without the claim writes nothing.
-    if (error instanceof JobEffectLeaseLost || jobEffectAuthorityLost()) {
+    if (error instanceof JobEffectLeaseLost || refusal instanceof JobEffectLeaseLost || jobEffectAuthorityLost()) {
       return { ok: false, runId, errorCode: "job_claim_lost", error: message };
     }
     try {
@@ -314,11 +350,38 @@ async function settleFailure(
 }
 
 /**
+ * The Run and Job half of a worker's final send admission, inside the caller's admission
+ * transaction: the Run row `FOR SHARE` while it is still `running` (the attempt started it; a
+ * cancel, cancelling or terminal Run refuses with `run_not_sendable`), then the Job row `FOR UPDATE`
+ * under its current claim (`lockCurrentJobClaim`; a reclaimed or cancelled Job refuses with
+ * `JobEffectLeaseLost`). Cancel and reclaim lock the same Run and then the same Job row, so each
+ * either commits before this admission (which refuses) or waits for its commit.
+ */
+export async function lockSendableProviderTaskRun(
+  db: Queryable,
+  spaceId: string,
+  runId: string,
+  job: JobEnvelopeForHandler,
+): Promise<void> {
+  const run = (await db.query<{ status: string }>(
+    "SELECT status FROM runs WHERE id = $1 AND space_id = $2 FOR SHARE",
+    [runId, spaceId],
+  )).rows[0];
+  if (run?.status !== "running") {
+    throw new BoundedProviderTaskError("run_not_sendable", `The bounded ProviderTask Run is '${run?.status ?? "missing"}', not running; refusing to send.`, 409);
+  }
+  await lockCurrentJobClaim(db, job);
+}
+
+/**
  * {@link failBoundedProviderTaskRun} for a worker: in one Run-terminal transaction
- * that first locks the Job row under its CURRENT claim (`job`, or the invocation's
- * bound effect authority). Reclaim and cancel update the same row, so they order
- * before (and this writes nothing, throwing `JobEffectLeaseLost`) or after it. A
- * worker that lost its Job never settles the Run its new owner holds.
+ * that locks the Run row and then the Job row under its CURRENT claim (`job`, or the
+ * invocation's bound effect authority) — the order queue cancel (`cancelJob`), Run
+ * cancel and the send admission (`lockSendableProviderTaskRun`) take. Reclaim and
+ * cancel update the same rows, so they order before (and this writes nothing,
+ * throwing `JobEffectLeaseLost`) or after it. A Run already terminal or `cancelling`
+ * under that lock is its canceller's to settle: nothing is written. A worker that
+ * lost its Job never settles the Run its new owner holds.
  */
 export async function failBoundedProviderTaskRunUnderClaim(
   db: Queryable,
@@ -327,8 +390,11 @@ export async function failBoundedProviderTaskRunUnderClaim(
   error: { code: string; message: string },
   job?: JobEnvelopeForHandler,
 ): Promise<void> {
-  await underCurrentClaim(db, spaceId, runId, job, tx => failBoundedProviderTaskRun(tx, spaceId, runId, error));
+  await underCurrentClaim(db, spaceId, runId, job, tx => failBoundedProviderTaskRun(tx, spaceId, runId, error), { failure: true });
 }
+
+/** Runs a worker's failure leaves alone: terminal ones, and `cancelling` (its canceller settles it). */
+const NOT_SETTLEABLE_BY_FAILURE = new Set(["succeeded", "failed", "degraded", "cancelled", "orphaned", "cancelling"]);
 
 async function underCurrentClaim(
   db: Queryable,
@@ -336,9 +402,16 @@ async function underCurrentClaim(
   runId: string,
   job: JobEnvelopeForHandler | undefined,
   write: (tx: Queryable) => Promise<unknown>,
+  options: { failure?: boolean } = {},
 ): Promise<void> {
   await withRunTerminalOwner(db, async () => [{ space_id: spaceId, id: runId }], async tx => {
+    // Run, then Job: never the reverse of a canceller holding the Run while it ends the Job.
+    const run = (await tx.query<{ status: string }>(
+      "SELECT status FROM runs WHERE id = $1 AND space_id = $2 FOR UPDATE", [runId, spaceId],
+    )).rows[0];
     await lockCurrentJobClaim(tx, job);
+    // A failure settles only a Run still in flight: a cancel committed first is its canceller's to finish.
+    if (options.failure && (!run || NOT_SETTLEABLE_BY_FAILURE.has(run.status))) return;
     await write(tx);
   });
 }
@@ -347,6 +420,9 @@ async function underCurrentClaim(
  * The one failure terminal for a bounded ProviderTask Run. Exported for the
  * `provider_task_run` job handler, which decides *when* a failed task is final
  * (the job's own retries come first) but not what the record looks like.
+ * A committed stop with an active canceller (`cancellationOwnsRun`) is that
+ * canceller's to settle as `cancelled`: nothing is written. Callers settling
+ * under a Job claim hold the Run row first, so the read is stable.
  */
 export async function failBoundedProviderTaskRun(
   db: Queryable,
@@ -354,7 +430,9 @@ export async function failBoundedProviderTaskRun(
   runId: string,
   error: { code: string; message: string },
 ): Promise<void> {
-  await new PgRunRepository(db).markRunTerminal({
+  const runs = new PgRunRepository(db);
+  if (await runs.cancellationOwnsRun(spaceId, runId)) return;
+  await runs.markRunTerminal({
     run_id: runId,
     space_id: spaceId,
     status: "failed",

@@ -4,6 +4,7 @@ import { BookOpenText, CircleHelp, Gauge, ListTree, Maximize2, Minimize2, Search
 import type { ReaderAnchorJson, ReaderAnnotation, ReaderAnnotationCreate, ReaderDocumentPayload } from '../../types/api'
 import { readerApi } from '../../api/client'
 import { useAppTranslation } from '../../i18n'
+import { useMountedSession } from '../../hooks/useMountedSession'
 import { errMsg } from '../../lib/utils'
 import { ReadOnlyTiptapReader, type ReadOnlyTiptapReaderHandle, type SelectionRect, type TextSelection } from '../editor/ReadOnlyTiptapReader'
 import { ReaderAnnotationLayer } from './ReaderAnnotationLayer'
@@ -12,7 +13,7 @@ import { ReaderSelectionToolbar } from './ReaderSelectionToolbar'
 import { ReaderShortcutsDialog } from './ReaderShortcutsDialog'
 import { activeAnnotationsInDocumentOrder, annotationBodyWithheld, type ReaderAnnotationAuthority, type ReaderAnnotationsStatus, type ReaderAnnotationType } from './readerModel'
 import { readerShortcutAction, useReaderShortcuts, readerShortcutBlocked } from './readerShortcuts'
-import { beginCommentSend, clearCommentDraft, commentDraftsVersion, commentSending, finishCommentSend, readCommentDrafts, subscribeCommentDrafts, writeCommentDraft, type ReaderDraftScope } from './commentDrafts'
+import { beginCommentSend, clearCommentDraft, commentDraftsVersion, commentSending, finishCommentSend, isCommentSendCurrent, readCommentDrafts, subscribeCommentDrafts, writeCommentDraft, type ReaderDraftScope } from './commentDrafts'
 import { isReaderAccessError } from './useReaderAnnotations'
 import { useCommentThreads } from './useCommentThreads'
 import type { AnchorResolution } from './anchorResolution'
@@ -25,7 +26,7 @@ import { ReaderAppearancePanel } from './ReaderAppearancePanel'
 import { ReaderDocumentNote } from './ReaderDocumentNote'
 import { ReaderRangeEditor } from './ReaderRangeEditor'
 import { ReaderAnnotationExport } from './ReaderAnnotationExport'
-import { ReaderPanelResizeHandle } from './ReaderPanelResizeHandle'
+import { PanelResizeHandle } from '../ui/panel-resize-handle'
 import { ReaderFindBar } from './ReaderFindBar'
 import { ReaderOutline } from './ReaderOutline'
 import { ReaderPopover } from './ReaderPopover'
@@ -63,8 +64,9 @@ function rectOf(rect: DOMRect): SelectionRect {
   return { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right, width: rect.width, height: rect.height }
 }
 
-export function ReaderWorkspace({ document, annotations, onAnnotationsChange, annotationsStatus, annotationAuthority, header, lead, banner, onReferenceClick, remoteImages = false }: {
+export function ReaderWorkspace({ document, userId, annotations, onAnnotationsChange, annotationsStatus, annotationAuthority, header, lead, banner, onReferenceClick, onSaveExcerpt, remoteImages = false }: {
   document: ReaderDocumentPayload
+  userId: string | null
   annotations: ReaderAnnotation[]
   onAnnotationsChange: (items: ReaderAnnotation[]) => void
   /**
@@ -79,6 +81,7 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
   /** Title and source metadata shown above the body, outside the anchored document tree. */
   lead?: ReactNode
   banner?: ReactNode
+  onSaveExcerpt?: (text: string) => Promise<void>
   onReferenceClick?: (referenceId: string) => void
   /**
    * Whether this document's cross-origin images may load inline. Off unless the
@@ -91,6 +94,8 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
   remoteImages?: boolean
 }) {
   const { t } = useAppTranslation()
+  const inSession = useMountedSession()
+  const [savingExcerpt, setSavingExcerpt] = useState(false)
   const { keys: shortcutKeys } = useReaderShortcuts()
   // A phone opens on the text; the drawer appears when the reader asks for it.
   // Elsewhere the panels open as the person last left them on this browser.
@@ -150,8 +155,8 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
   const selectedAnnotationIdRef = useRef<string | null>(null)
   selectedAnnotationIdRef.current = selectedAnnotation?.id ?? null
   // Replies for a document the reader has since left are dropped against this.
-  const documentKey = `${document.document_type}:${document.document_id}`
-  const rangeScope = `${document.space_id}:${documentKey}:${document.content_hash}:${document.structure_hash ?? ''}`
+  const documentKey = JSON.stringify([userId, document.space_id, document.document_type, document.document_id])
+  const rangeScope = JSON.stringify([documentKey, document.content_hash, document.structure_hash])
   const rangeScopeRef = useRef(rangeScope)
   rangeScopeRef.current = rangeScope
   useEffect(() => { setAutoHighlight(false); setRangeEdit(null) }, [documentKey, document.content_hash, document.structure_hash])
@@ -171,7 +176,7 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
   const creationSeq = useRef(0)
   // Sends this instance started; a send that an earlier Reader instance
   // started and that finishes while this one shows the annotation triggers a reread.
-  const ownSends = useRef(new Set<string>())
+  const ownSends = useRef(new Map<string, number>())
   // A press on the selection toolbar may collapse the browser selection first
   // (touch browsers do); the stored selection must survive until the action runs.
   const toolbarPressRef = useRef(false)
@@ -191,8 +196,8 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
   // Comment drafts belong to their annotation and outlive this component (see
   // commentDrafts.ts): switching annotations, closing the drawer, leaving by
   // any route or a late reply never moves or clears what was typed elsewhere.
-  const draftScope = useMemo<ReaderDraftScope>(() => ({ spaceId: document.space_id, documentType: document.document_type, documentId: document.document_id }),
-    [document.space_id, document.document_type, document.document_id])
+  const draftScope = useMemo<ReaderDraftScope>(() => ({ userId, spaceId: document.space_id, documentType: document.document_type, documentId: document.document_id }),
+    [userId, document.space_id, document.document_type, document.document_id])
   // Subscribed for re-rendering; the reads below are pure and run every render,
   // so an expired draft is gone from view as soon as anything re-renders.
   useSyncExternalStore(subscribeCommentDrafts, commentDraftsVersion)
@@ -446,9 +451,12 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
       const body: ReaderAnnotationCreate = {
         document_type: document.document_type as ReaderAnnotationCreate['document_type'], document_id: document.document_id,
         annotation_type: type, quote_text: selected.quoteText, anchor_json: anchor, label: label.trim() || undefined,
+        // The body version the quote was taken on: the server keeps it only when it still shows that version.
+        ...(document.document_type === 'source_item'
+          ? { document_version: { artifact_id: document.artifact_id ?? null, source_snapshot_id: document.source_snapshot_id ?? null } } : {}),
       }
       const created = await readerApi.createAnnotation(body)
-      if (!mountedRef.current || documentKeyRef.current !== key) return
+      if (!inSession() || documentKeyRef.current !== key) return
       // Access was refused (or refused and restored) since this started: the
       // created quote may only reappear through a new authoritative read.
       if (change && !authorityRef.current?.accepts(change)) return
@@ -465,19 +473,26 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
         const toastId = toast.success(t(`reading.saved_${type}`), { ...(automatic ? { duration: Infinity, closeButton: true } : {}), action: automatic
           ? { label: t('reading.undo'), onClick: event => {
             event.preventDefault()
-            if (undoing || !mountedRef.current || documentKeyRef.current !== key || (change && !authorityRef.current?.accepts(change))) return
+            if (!inSession() || documentKeyRef.current !== key || (change && !authorityRef.current?.accepts(change))) {
+              toast.dismiss(toastId)
+              return
+            }
+            if (undoing) return
             undoing = true
-            void archiveRef.current(created.id).then(() => toast.dismiss(toastId)).catch(error => { undoing = false; toast.error(errMsg(error)) })
+            void archiveRef.current(created.id).then(() => toast.dismiss(toastId)).catch(error => {
+              undoing = false
+              if (inSession() && documentKeyRef.current === key) toast.error(errMsg(error))
+            })
           } }
-          : { label: t('reading.view'), onClick: () => { if (mountedRef.current && documentKeyRef.current === key) selectAnnotationRef.current?.(created) } } })
+          : { label: t('reading.view'), onClick: () => { if (inSession() && documentKeyRef.current === key && (!change || authorityRef.current?.accepts(change))) selectAnnotationRef.current?.(created) } } })
       }
     } catch (error) {
-      if (mountedRef.current && documentKeyRef.current === key) toast.error(errMsg(error))
+      if (inSession() && documentKeyRef.current === key) toast.error(errMsg(error))
     } finally {
       // Only the call that still owns the pending state releases it.
       if (creationOwner.current === owner) { creationOwner.current = null; if (mountedRef.current) setPendingType(null) }
     }
-  }, [document, label, onAnnotationsChange, t, thread])
+  }, [document, inSession, label, onAnnotationsChange, t, thread])
 
   const submitComment = useCallback(async (annotationId: string) => {
     const scope = draftScope
@@ -486,7 +501,7 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
     // The claim lives with the draft: leaving and returning shows it pending and cannot post it twice.
     const claim = beginCommentSend(scope, annotationId, body)
     if (!claim) return
-    ownSends.current.add(annotationId)
+    ownSends.current.set(annotationId, claim.token)
     const key = documentKeyRef.current
     try {
       // Adds the posted comments only; the thread's status is left to status writes.
@@ -496,13 +511,13 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
         const known = new Set(existing.comments.map(comment => comment.id))
         const added = result.thread.comments.filter(comment => !known.has(comment.id))
         return current.map(item => item === existing ? { ...item, comments: [...item.comments, ...added] } : item)
-      })
+      }, () => isCommentSendCurrent(claim))
       // Clears only the text that was sent, and only within the same session.
       finishCommentSend(claim, true)
     } catch (error) {
       if (finishCommentSend(claim, false) && mountedRef.current && documentKeyRef.current === key) toast.error(errMsg(error))
     } finally {
-      ownSends.current.delete(annotationId)
+      if (ownSends.current.get(annotationId) === claim.token) ownSends.current.delete(annotationId)
     }
   }, [draftScope, thread])
 
@@ -511,31 +526,37 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
    * and only while the document is still readable), with its comments. The
    * restored annotation joins the list only under the authority this started in.
    */
-  const restoreAnnotation = useCallback(async (annotationId: string, key: string) => {
-    const change = authorityRef.current?.begin()
+  const restoreAnnotation = useCallback(async (annotationId: string, current: () => boolean) => {
+    if (!current()) return
     try {
       const restored = await readerApi.updateAnnotation(annotationId, { status: 'active' })
-      if (!mountedRef.current || documentKeyRef.current !== key) return
-      if (change && !authorityRef.current?.accepts(change)) return
+      if (!current()) return
       if (!annotationsRef.current.some(item => item.id === restored.id)) onAnnotationsChange([...annotationsRef.current, restored])
       toast.success(t('reading.annotationRestored'))
     } catch (error) {
-      if (mountedRef.current && documentKeyRef.current === key) toast.error(errMsg(error))
+      if (current()) toast.error(errMsg(error))
     }
   }, [onAnnotationsChange, t])
 
   const archiveAnnotation = useCallback(async (annotationId: string) => {
+    if (!inSession()) return
     const key = documentKeyRef.current
     const change = authorityRef.current?.begin()
+    const current = () => inSession() && documentKeyRef.current === key && (!change || authorityRef.current?.accepts(change) === true)
     await readerApi.deleteAnnotation(annotationId)
     // The comment draft goes with the annotation regardless of what is shown now.
     clearCommentDraft(draftScope, annotationId)
-    if (!mountedRef.current || documentKeyRef.current !== key) return
-    if (change && !authorityRef.current?.accepts(change)) return
+    if (!current()) return
     onAnnotationsChange(annotationsRef.current.filter(item => item.id !== annotationId))
     if (selectedAnnotationIdRef.current === annotationId) { dropSelection(); thread.show(null) }
-    toast.success(t('reading.annotationRemoved'), { action: { label: t('reading.undo'), onClick: () => void restoreAnnotation(annotationId, key) } })
-  }, [draftScope, dropSelection, onAnnotationsChange, restoreAnnotation, t, thread])
+    let used = false
+    const toastId = toast.success(t('reading.annotationRemoved'), { action: { label: t('reading.undo'), onClick: () => {
+      if (used) return
+      used = true
+      toast.dismiss(toastId)
+      if (current()) void restoreAnnotation(annotationId, current)
+    } } })
+  }, [draftScope, dropSelection, inSession, onAnnotationsChange, restoreAnnotation, t, thread])
 
   archiveRef.current = archiveAnnotation
 
@@ -626,7 +647,7 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
     <div ref={rowRef} className="relative flex min-h-0 flex-1 overflow-hidden"
       style={{ '--reader-outline-width': `${outlineWidth}px`, '--reader-inspector-width': `${inspectorWidth}px` } as CSSProperties}>
       {outlineOpen && !focusMode && <ReaderOutline headings={headings} currentBlock={currentBlock} overlay={overlayOutline} onSelect={jumpToHeading} onClose={() => chooseOutline(() => false)} />}
-      {outlineOpen && !focusMode && !overlayOutline && <ReaderPanelResizeHandle label={t('reading.resizeOutline')}
+      {outlineOpen && !focusMode && !overlayOutline && <PanelResizeHandle className="reader-panel-resize" label={t('reading.resizeOutline')}
         width={outlineWidth} min={200} max={Math.floor(outlineMax)} side="left" onChange={value => changePanelWidth('outlineWidth', value)} />}
       <div className="reader-document-shell relative min-w-0 flex-1 overflow-y-auto" ref={shellRef} data-reader-theme={appearance.theme}>
         {hasBody && <ReaderProgressBar shellRef={shellRef} furthest={position.furthest} />}
@@ -649,7 +670,7 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
             onImageOpen={setLightbox} codeCopyLabels={codeCopyLabels} />
         </div>
       </div>
-      {panelOpen && !focusMode && !overlayInspector && <ReaderPanelResizeHandle label={t('reading.resizeInspector')}
+      {panelOpen && !focusMode && !overlayInspector && <PanelResizeHandle className="reader-panel-resize" label={t('reading.resizeInspector')}
         width={inspectorWidth} min={280} max={Math.floor(inspectorMax)} side="right" onChange={value => changePanelWidth('inspectorWidth', value)} />}
       {panelOpen && !focusMode && <ReaderInspector annotations={ordered} annotationsStatus={annotationsStatus} selection={selection} selectedAnnotation={selectedAnnotation} threads={threads}
         threadsStatus={threadsStatus} draftAnnotationIds={draftIds} unlocatedAnnotationIds={unlocatedIds}
@@ -672,7 +693,11 @@ export function ReaderWorkspace({ document, annotations, onAnnotationsChange, an
         overlay={overlayInspector}
         onClose={() => choosePanel(() => false)} />}
     </div>
-    {selection && !rangeEdit && document.can_annotate !== false && <ReaderSelectionToolbar selectionRect={selection.selectionRect} pending={pendingType !== null}
+    {selection && !rangeEdit && document.can_annotate !== false && <ReaderSelectionToolbar selectionRect={selection.selectionRect} pending={pendingType !== null || savingExcerpt}
+      onSaveExcerpt={onSaveExcerpt ? () => {
+        setSavingExcerpt(true)
+        void onSaveExcerpt(selection.selectedText).finally(() => setSavingExcerpt(false))
+      } : undefined}
       onPressChange={setToolbarPressed}
       onCopy={() => void copyText(selection.selectedText).then(ok => ok ? toast.success(t('reading.copied')) : toast.error(t('reading.copyFailed')))}
       onAction={type => void createAnnotation(type, selection)} />}

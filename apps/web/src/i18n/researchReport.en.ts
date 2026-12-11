@@ -1,4 +1,14 @@
 export const researchReportEn = {
+  research_checkpoint: {
+    usage: 'Processing usage',
+    runs: 'Agent runs: {{completed}} completed / {{total}} total',
+    input_tokens: 'Input tokens: {{value}}',
+    output_tokens: 'Output tokens: {{value}}',
+    cost: 'Estimated cost: {{value}}',
+    model: 'Model: {{value}}',
+    not_reported: 'Not reported',
+    after_approval: 'After approval',
+  },
   research_report: {
     title: 'Research report',
     back: 'Reports',

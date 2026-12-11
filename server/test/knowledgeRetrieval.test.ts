@@ -338,6 +338,40 @@ class SearchFakeDb implements Queryable {
         }));
       return result(rows as Row[]);
     }
+    if (norm.includes("FROM provenance_links pl")) {
+      return result([] as Row[]);
+    }
+    // The live Source lineage revalidation resolves (`objectSourceLineage`): each seeded object
+    // carries exactly the connections it was seeded with, pinned on its provenance or evidence.
+    const seeded = (id: string) => this.objects.find((object) => object.object_id === id);
+    const seededConnections = (id: string) => {
+      const value = seeded(id)?.source_connection_ids_json;
+      return Array.isArray(value) ? value as string[] : [];
+    };
+    if (norm.startsWith("SELECT so.id, so.object_type, s.object_id AS source_row, s.metadata_json FROM space_objects so")) {
+      const ids = params[1] as string[];
+      return result(ids.flatMap((id) => {
+        const object = seeded(id);
+        return object ? [{
+          id, object_type: object.object_type,
+          source_row: object.object_type === "source" ? id : null,
+          metadata_json: object.object_type === "source" ? { source_connection_ids: seededConnections(id) } : null,
+        }] : [];
+      }) as Row[]);
+    }
+    if (norm.startsWith("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) {
+      const ids = params[2] as string[];
+      return result(ids.filter((id) => seededConnections(id).length).map((id) => ({
+        target_id: id, source_type: "external_source", source_id: `seed:${id}`,
+        evidence_json: { source_connection_ids: seededConnections(id) },
+      })) as Row[]);
+    }
+    if (norm.startsWith("SELECT claim_id, source_connection_id, source_object_id, source_ref_type, source_ref_id FROM claim_sources")) {
+      const ids = params[1] as string[];
+      return result(ids.flatMap((id) => seededConnections(id).map((connection) => ({
+        claim_id: id, source_connection_id: connection, source_object_id: null, source_ref_type: null, source_ref_id: null,
+      }))) as Row[]);
+    }
     if (norm.startsWith("SELECT id, owner_user_id, consent_json, policy_json FROM source_connections")) {
       const [, sourceIds] = params as [string, string[]];
       return result(this.sourceConnections.filter((connection) => sourceIds.includes(connection.id)) as Row[]);
@@ -404,6 +438,15 @@ class ProjectionFakeDb implements Queryable {
       return result((row ? [row] : []) as Row[]);
     }
     if (norm.startsWith("SELECT pl.target_id,")) {
+      return result([] as Row[]);
+    }
+    // The whole-lineage read (`objectSourceLineage`): each canonical item is a Knowledge item with no provenance.
+    if (norm.startsWith("SELECT so.id, so.object_type, s.object_id AS source_row")) {
+      const ids = params[1] as string[];
+      return result(ids.filter((id) => this.canonicalItems.has(id))
+        .map((id) => ({ id, object_type: "knowledge_item", source_row: null, metadata_json: null })) as Row[]);
+    }
+    if (norm.startsWith("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) {
       return result([] as Row[]);
     }
     if (norm.startsWith("SELECT ki.object_id AS id FROM knowledge_items ki")) {

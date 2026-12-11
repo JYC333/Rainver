@@ -1,8 +1,8 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import TodayPage from '../TodayPage'
-import { homeApi, projectsApi, sessionsApi } from '../../../api/client'
+import { homeApi, projectsApi, proposalsApi, sessionsApi } from '../../../api/client'
 import i18n from '../../../i18n'
 import type { HomeSummaryOut, Project } from '../../../types/api'
 
@@ -63,6 +63,28 @@ describe('TodayPage Space switch', () => {
     vi.mocked(sessionsApi.list).mockResolvedValue({ items: [] } as never)
   })
 
+  it('distinguishes loading and failed summaries from a successful empty result', async () => {
+    let failInitial!: () => void
+    vi.mocked(homeApi.summary)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        failInitial = () => reject(new Error('offline'))
+      }))
+      .mockResolvedValueOnce(summaryWithSourceItems(0))
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+    render(page())
+
+    expect(screen.getByText('Loading space summary…')).toHaveAttribute('role', 'status')
+    expect(screen.queryByText('No pending proposals.')).not.toBeInTheDocument()
+    await act(async () => { failInitial() })
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load the space summary.')
+    expect(screen.queryByText('No pending proposals.')).not.toBeInTheDocument()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })) })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(homeApi.summary).toHaveBeenCalledTimes(2)
+    expect(await screen.findByText('No pending proposals.')).toBeInTheDocument()
+  })
+
   it('keeps the new Space\'s summary and projects when the previous Space answers later', async () => {
     let answerAlphaSummary: (value: HomeSummaryOut) => void = () => {}
     let answerAlphaProjects: (value: ReturnType<typeof projects>) => void = () => {}
@@ -87,6 +109,93 @@ describe('TodayPage Space switch', () => {
     expect(screen.getByText('Beta project')).toBeInTheDocument()
   })
 
+  it('shows project loading and failure, then retries only the project list', async () => {
+    let failProjects!: () => void
+    vi.mocked(projectsApi.list)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        failProjects = () => reject(new Error('offline'))
+      }))
+      .mockResolvedValueOnce({ items: [] } as never)
+    render(page())
+
+    expect(screen.getByText('Loading projects…')).toHaveAttribute('role', 'status')
+    expect(screen.queryByText(/No active projects/)).not.toBeInTheDocument()
+    await act(async () => { failProjects() })
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load active projects.')
+    expect(screen.queryByText(/No active projects/)).not.toBeInTheDocument()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })) })
+    expect(screen.getByText(/No active projects/)).toBeInTheDocument()
+    expect(projectsApi.list).toHaveBeenCalledTimes(2)
+    expect(homeApi.summary).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows queued extractions when they are the only source activity', async () => {
+    const summary = summaryWithSourceItems(0)
+    vi.mocked(homeApi.summary).mockResolvedValue({
+      ...summary, source_summary: { ...summary.source_summary, pending_extraction_jobs: 2 },
+    })
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+    render(page())
+
+    expect(await screen.findByText('2 queued extractions')).toBeInTheDocument()
+  })
+
+  it('shows no recent empty state until the artifact read succeeds', async () => {
+    vi.mocked(homeApi.summary)
+      .mockRejectedValueOnce(new Error('summary offline'))
+      .mockResolvedValueOnce(summaryWithSourceItems(0))
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+    await act(async () => { render(page()) })
+
+    expect(screen.getByText('Could not load the space summary.')).toBeInTheDocument()
+    expect(screen.queryByText('Nothing yet.')).not.toBeInTheDocument()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })) })
+    expect(screen.getByText('Nothing yet.')).toBeInTheDocument()
+  })
+
+  it('keeps session retry and results available when the summary fails', async () => {
+    vi.mocked(homeApi.summary).mockRejectedValueOnce(new Error('summary offline'))
+    vi.mocked(sessionsApi.list)
+      .mockRejectedValueOnce(new Error('sessions offline'))
+      .mockResolvedValueOnce({ items: [
+        { id: 'session', title: 'Recent conversation', updated_at: '2026-11-30T10:00:00Z' },
+      ] } as never)
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+    render(page())
+
+    expect(await screen.findByText('Could not load the space summary.')).toBeInTheDocument()
+    expect(homeApi.summary).toHaveBeenCalledWith(expect.objectContaining({ recent_artifacts: 'reports' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry recent sessions' }))
+    expect(await screen.findByRole('button', { name: /Recent conversation/ })).toBeInTheDocument()
+    expect(screen.getByText('Could not load the space summary.')).toBeInTheDocument()
+    expect(homeApi.summary).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries recent sessions independently and shows an empty state only after success', async () => {
+    let failSessions!: () => void
+    vi.mocked(sessionsApi.list)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        failSessions = () => reject(new Error('offline'))
+      }))
+      .mockResolvedValueOnce({ items: [] } as never)
+    vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+    render(page())
+
+    expect(await screen.findByText('Loading recent sessions…')).toHaveAttribute('role', 'status')
+    expect(screen.queryByText('Nothing yet.')).not.toBeInTheDocument()
+    await act(async () => { failSessions() })
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load recent sessions.')
+    expect(screen.queryByText('Nothing yet.')).not.toBeInTheDocument()
+
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry recent sessions' })) })
+    expect(screen.getByText('Nothing yet.')).toBeInTheDocument()
+    expect(sessionsApi.list).toHaveBeenCalledTimes(2)
+    expect(sessionsApi.list).toHaveBeenLastCalledWith({ limit: '5' }, { spaceId: 'space-a' })
+    expect(homeApi.summary).toHaveBeenCalledTimes(1)
+    expect(projectsApi.list).toHaveBeenCalledTimes(1)
+  })
+
   it('drops the previous Space\'s projects when the new Space\'s list fails', async () => {
     vi.mocked(projectsApi.list)
       .mockResolvedValueOnce(projects('Alpha project') as never)
@@ -109,6 +218,64 @@ describe('TodayPage pending review', () => {
     spaceState.activeSpaceName = 'Alpha'
     vi.mocked(sessionsApi.list).mockResolvedValue({ items: [] } as never)
     vi.mocked(projectsApi.list).mockResolvedValue({ items: [] } as never)
+  })
+
+  it('blocks a second decision on the same proposal until the first settles', async () => {
+    vi.mocked(homeApi.summary).mockResolvedValue({
+      ...summaryWithSourceItems(0),
+      pending_proposals: { count: 1, items: [
+        { id: 'pending', title: 'Pending update', proposal_type: 'memory_update', status: 'pending' },
+      ] },
+    } as HomeSummaryOut)
+    let finishDecision!: () => void
+    vi.mocked(proposalsApi.accept).mockImplementationOnce(() => new Promise(resolve => {
+      finishDecision = () => resolve({ result_type: 'memory' } as never)
+    }))
+    render(page())
+
+    const accept = await screen.findByRole('button', { name: 'Accept' })
+    const reject = screen.getByRole('button', { name: 'Reject' })
+    act(() => {
+      fireEvent.click(accept)
+      fireEvent.click(accept)
+      fireEvent.click(reject)
+    })
+    expect(proposalsApi.accept).toHaveBeenCalledTimes(1)
+    expect(proposalsApi.reject).not.toHaveBeenCalled()
+    expect(accept).toBeDisabled()
+    expect(reject).toBeDisabled()
+
+    await act(async () => { finishDecision() })
+    expect(accept).toBeEnabled()
+    expect(reject).toBeEnabled()
+  })
+
+  it('keeps a patch decision in the Space it started in after switching Spaces', async () => {
+    vi.mocked(homeApi.summary)
+      .mockResolvedValueOnce({
+        ...summaryWithSourceItems(0),
+        pending_proposals: { count: 1, items: [
+          { id: 'patch', title: 'Pending patch', proposal_type: 'code_patch', status: 'pending' },
+        ] },
+      } as HomeSummaryOut)
+      .mockResolvedValue(summaryWithSourceItems(222))
+    let finishDetail!: () => void
+    vi.mocked(proposalsApi.get).mockImplementationOnce(() => new Promise(resolve => {
+      finishDetail = () => resolve({ proposal_type: 'code_patch' } as never)
+    }))
+    vi.mocked(proposalsApi.accept).mockResolvedValueOnce({ result_type: 'memory' } as never)
+
+    const view = render(page())
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+    expect(proposalsApi.get).toHaveBeenCalledWith('patch', { spaceId: 'space-a' })
+    switchToBeta(view)
+    expect(await screen.findByText('222')).toBeInTheDocument()
+
+    await act(async () => { finishDetail() })
+
+    expect(proposalsApi.accept).toHaveBeenCalledWith('patch', { spaceId: 'space-a' })
+    expect(homeApi.summary).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('222')).toBeInTheDocument()
   })
 
   it('offers no quick accept for a maintenance update that still needs its revision', async () => {

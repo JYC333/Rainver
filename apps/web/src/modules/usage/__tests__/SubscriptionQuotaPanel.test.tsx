@@ -31,7 +31,7 @@ it('shows one account quota with both connections and refreshes one accessible o
   expect(await screen.findByRole('heading', { name: pool.label })).toBeInTheDocument()
   expect(screen.getAllByRole('progressbar')).toHaveLength(1)
   expect(screen.getByText('2 connections')).toBeInTheDocument()
-  await waitFor(() => expect(hostsApi.refreshUsage).toHaveBeenCalledWith('online-host', 'claude_code', 'managed:1'))
+  await waitFor(() => expect(hostsApi.refreshUsage).toHaveBeenCalledWith('online-host', 'claude_code', 'managed:1', undefined, { force: false }))
 })
 it('probes only the clicked account after the initial sweep', async () => {
   vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [pool, other] })
@@ -40,7 +40,7 @@ it('probes only the clicked account after the initial sweep', async () => {
   vi.mocked(hostsApi.refreshUsage).mockClear()
   await userEvent.click(within(card(pool.label)).getByRole('button', { name: 'Refresh quota' }))
   await settled()
-  expect(hostsApi.refreshUsage).toHaveBeenCalledExactlyOnceWith('online-host', 'claude_code', 'managed:1')
+  expect(hostsApi.refreshUsage).toHaveBeenCalledExactlyOnceWith('online-host', 'claude_code', 'managed:1', undefined, { force: true })
 })
 it('keeps every card and the last reading when one pool cannot be refreshed right now, with its own retry', async () => {
   vi.mocked(hostsApi.subscriptionUsage).mockResolvedValue({ items: [pool, other] })
@@ -58,6 +58,14 @@ it('shows a kept reading as not refreshed when the host answered with a transien
   vi.mocked(hostsApi.refreshUsage).mockResolvedValue(row('This host did not answer in time.'))
   view()
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh: This host did not answer in time.')
+  expect(screen.getByRole('progressbar')).toBeInTheDocument()
+})
+it('keeps the previous reading and shows a neutral notice while Claude can renew', async () => {
+  vi.mocked(hostsApi.refreshUsage).mockResolvedValue(row('Claude usage updates the next time Claude runs.'))
+  view()
+  await settled()
+  expect(within(card(pool.label)).getByRole('status')).toHaveTextContent('Claude usage updates the next time Claude runs.')
+  expect(screen.queryByRole('alert')).toBeNull()
   expect(screen.getByRole('progressbar')).toBeInTheDocument()
 })
 it('removes only the pool whose access was lost', async () => {
@@ -125,11 +133,11 @@ it('refreshes one authorized online connection per pool and skips offline, read-
   view()
   await settled()
   expect(hostsApi.refreshUsage).toHaveBeenCalledTimes(2)
-  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('online-host', 'claude_code', 'managed:1')
-  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('other-host', 'claude_code', 'managed:1')
+  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('online-host', 'claude_code', 'managed:1', undefined, { force: false })
+  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('other-host', 'claude_code', 'managed:1', undefined, { force: false })
   // Checking whether it has been logged back in stays one click away.
   await userEvent.click(within(card('Logged out')).getByRole('button', { name: 'Refresh quota' }))
-  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('logged-out-host', 'claude_code', 'managed:1')
+  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('logged-out-host', 'claude_code', 'managed:1', undefined, { force: true })
 })
 it('runs at most three probes at once, finishes pools independently and ignores repeat clicks', async () => {
   const items = Array.from({ length: 5 }, (_, index) => ({ ...other, id: `p${index}`, label: `Pool ${index}`, connections: [{ ...other.connections[0]!, host_id: `host-${index}` }] }))
@@ -172,7 +180,7 @@ it('puts a split copy\'s failure on its new card, not on the healthy copies left
   vi.mocked(hostsApi.refreshUsage).mockRejectedValue(new ApiRequestError('Host is not answering', 502))
   view()
   await settled()
-  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('offline-host', 'claude_code', 'own')
+  expect(hostsApi.refreshUsage).toHaveBeenCalledWith('offline-host', 'claude_code', 'own', undefined, { force: false })
   expect(within(card('Split copy')).getByRole('alert')).toHaveTextContent('Host is not answering')
   expect(within(card(pool.label)).queryByRole('alert')).toBeNull()
 })

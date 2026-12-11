@@ -1,4 +1,4 @@
-import {reportReleasePlans as plans} from "./reportReleasePlan.js";
+import {getReportReleasePlan,sealReportReleasePlan} from "./reportReleasePlan.js";
 import type {RetrievalObjectType} from '@rainver/protocol';
 import {HttpError,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
 import {proposalReportDependencies} from './proposalReportDependencies.js';
@@ -45,18 +45,19 @@ async function discover(db:Queryable,i:SpaceUserIdentity,values:unknown[]){
  * refs may only be part of it or rows this transaction itself just wrote.
  * A concurrent new input is drift, never permission to take a lower lock. */
 export async function pinReportReleaseBatch(db:Queryable,i:SpaceUserIdentity,values:unknown[],seal=false):Promise<void>{
- const held=plans.get(db);
+ const held=getReportReleasePlan(db);
  if(held){
   // The complete existing graph is already pinned. Each recursive owner gate
   // checks its direct refs without rediscovering or acquiring another closure.
   const {contextReportReferences}=await import('./contextReports.js');
   const refs=contextReportReferences(values);
   for(const value of values){const row=value as {id?:string;artifact_type?:string;proposal_type?:string};if(row?.id&&row.artifact_type)refs.push({type:'artifact',id:row.id});if(row?.id&&row.proposal_type)refs.push({type:'proposal',id:row.id});}
-  if(refs.some(r=>!held.has(key(r))))throw new HttpError(409,'Report inputs changed; run again');
+  if(refs.some(r=>!held.refs.has(key(r))))throw new HttpError(409,'Report inputs changed; run again');
   return;
  }
  const before=await discover(db,i,values);
- await lockRetrievalReleaseBatch(db,[{space:i.spaceId,user:i.userId,groups:before.groups,additional:before.additional,artifactRoots:before.artifacts,artifactBatch:true}]);
+ const incompleteSummaryIds=new Set<string>();
+ await lockRetrievalReleaseBatch(db,[{space:i.spaceId,user:i.userId,groups:before.groups,additional:before.additional,artifactRoots:before.artifacts,artifactBatch:true,...(seal?{incompleteSummaryIds}:{})}]);
  if(canonical(before.fingerprints)!==canonical((await discover(db,i,values)).fingerprints))throw new HttpError(409,'Report dependencies changed; run again');
- if(seal)plans.set(db,new Set(before.refs.map(key)));
+ if(seal)sealReportReleasePlan(db,{refs:new Set(before.refs.map(key)),incompleteSummaryIds});
 }

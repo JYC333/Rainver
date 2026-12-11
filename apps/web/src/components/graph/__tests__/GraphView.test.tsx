@@ -44,7 +44,7 @@ const graphMock = vi.hoisted(() => ({
   }>,
 }))
 
-vi.mock('@antv/g6', () => {
+vi.mock('../core/graphEngine', () => {
   class Graph {
     options: Record<string, unknown>
     handlers: Record<string, Array<(event: Record<string, unknown>) => void>> = {}

@@ -1,9 +1,62 @@
-import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { createHash } from "node:crypto";
+import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
 
-// See invocation.ts's PROVIDER_KEEPALIVE_INITIAL_DELAY_MS: undici's default
-// 60s keepalive initial delay can lose the race against a NAT/idle-connection
-// timeout in front of a provider while a proxied request is still in flight.
-const PROXY_KEEPALIVE_INITIAL_DELAY_MS = 15_000;
+// undici's default 60s TCP keepalive initial delay can lose the race against a
+// NAT/idle-connection timeout in front of a provider (observed with MiniMax:
+// ECONNRESET on generations held open past ~60s) while a request is still in
+// flight, direct or proxied; a shorter delay refreshes the mapping in time.
+const KEEPALIVE_INITIAL_DELAY_MS = 15_000;
+
+let directDispatcherInstance: Agent | null = null;
+
+/**
+ * The dispatcher of every send judged direct (`networkProfileRoute`, a local Provider proxy lease, the
+ * default provider transport): an explicit connection to the target itself. Never the process's global
+ * dispatcher, which a deployment may set to an environment proxy (`NODE_USE_ENV_PROXY`, `HTTP_PROXY`):
+ * a send judged direct would otherwise leave through that proxy, outside the route it was judged on.
+ */
+function directDispatcher(): Agent {
+  directDispatcherInstance ??= new Agent({
+    connect: { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS },
+  });
+  return directDispatcherInstance;
+}
+
+/** A fetch that reaches its URL directly (`directDispatcher`), whatever the process's proxy environment. */
+export const directFetch: typeof fetch = ((url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+  undiciFetch(url as Parameters<typeof undiciFetch>[0], {
+    ...(init ?? {}),
+    dispatcher: directDispatcher(),
+  } as Parameters<typeof undiciFetch>[1])) as unknown as typeof fetch;
+
+const MAX_PROXY_DISPATCHERS = 32;
+const proxyDispatchers = new Map<string, ProxyAgent>();
+
+function proxyDispatcher(uri: string): ProxyAgent {
+  const cached = proxyDispatchers.get(uri);
+  if (cached) {
+    proxyDispatchers.delete(uri);
+    proxyDispatchers.set(uri, cached);
+    return cached;
+  }
+
+  const dispatcher = new ProxyAgent({
+    uri,
+    requestTls: { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS },
+    proxyTls: { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS },
+  });
+  proxyDispatchers.set(uri, dispatcher);
+  if (proxyDispatchers.size > MAX_PROXY_DISPATCHERS) {
+    const oldest = proxyDispatchers.entries().next().value;
+    if (oldest) {
+      const [key, retired] = oldest;
+      proxyDispatchers.delete(key);
+      // Allow already dispatched requests to finish before releasing their connections.
+      void retired.close().catch(() => retired.destroy()).catch(() => {});
+    }
+  }
+  return dispatcher;
+}
 
 export type NetworkProfileMode = "direct" | "http_proxy";
 
@@ -15,6 +68,20 @@ export interface ResolvedNetworkProfile {
   proxy_url: string | null;
   no_proxy: string | null;
   enabled: boolean;
+}
+
+/**
+ * The resolved profile values a provider fetch's transport uses (`fetchWithNetworkProfile`), as a
+ * digest a send gate can compare without carrying the proxy address: `null` when the call resolved
+ * no profile. Any change to the same id's mode, proxy, bypass list or enabled flag changes it.
+ */
+export function networkProfileDigest(
+  profile: Pick<ResolvedNetworkProfile, "id" | "mode" | "proxy_url" | "no_proxy" | "enabled"> | null | undefined,
+): string | null {
+  if (!profile) return null;
+  return createHash("sha256")
+    .update(JSON.stringify([profile.id, profile.mode, profile.proxy_url, profile.no_proxy, Boolean(profile.enabled)]))
+    .digest("hex");
 }
 
 export function validateNetworkProfileInput(input: {
@@ -65,40 +132,56 @@ export function envForNetworkProfile(
 export function shouldBypassProxy(url: string, noProxy: string | null | undefined): boolean {
   const value = trimmed(noProxy);
   if (!value) return false;
-  const host = hostForUrl(url);
-  if (!host) return false;
-  const normalizedHost = stripPort(host).toLowerCase();
+  const target = tryParseUrl(url);
+  if (!target?.hostname) return false;
+  const host = splitHostPort(target.hostname).host.toLowerCase();
+  const port = target.port || (target.protocol === "https:" ? "443" : target.protocol === "http:" ? "80" : "");
   return value
     .split(",")
     .map((part) => part.trim())
     .filter(Boolean)
-    .some((entry) => noProxyEntryMatches(normalizedHost, entry));
+    .some((entry) => noProxyEntryMatches(host, port, entry));
+}
+
+/**
+ * How a provider fetch reaches a URL under a network profile: `proxy` when the profile's HTTP proxy
+ * carries it — the proxy then resolves the target and connects from its own network — or `direct`
+ * (no profile, a disabled or direct one, or a `NO_PROXY` match). The one decision the transport
+ * sends by (`fetchWithNetworkProfile`) and every destination judgement reads
+ * (`providerRouteDestination`), so a gate never classifies a send by a route it does not take.
+ */
+export type NetworkRoute = "direct" | "proxy";
+
+export function networkProfileRoute(profile: ResolvedNetworkProfile | null | undefined, url: string): NetworkRoute {
+  if (!profile?.enabled || profile.mode !== "http_proxy" || !profile.proxy_url) return "direct";
+  return shouldBypassProxy(url, profile.no_proxy) ? "direct" : "proxy";
 }
 
 export function fetchWithNetworkProfile(
   profile: ResolvedNetworkProfile | null | undefined,
+  transport: typeof undiciFetch = undiciFetch,
 ): typeof fetch {
+  // Every route names its dispatcher: the profile's proxy, or the explicit direct one — never the process's
+  // global dispatcher, which an environment proxy may have replaced.
+  const send = (url: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1], dispatcher: Agent | ProxyAgent) =>
+    transport(url as Parameters<typeof undiciFetch>[0], { ...(init ?? {}), dispatcher } as Parameters<typeof undiciFetch>[1]) as unknown as Promise<Response>;
   if (!profile?.enabled || profile.mode !== "http_proxy" || !profile.proxy_url) {
-    return globalThis.fetch.bind(globalThis);
+    return ((url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => send(url, init, directDispatcher())) as typeof fetch;
   }
   const proxyUrl = profile.proxy_url;
   return ((url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const target = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
-    if (shouldBypassProxy(target, profile.no_proxy)) {
-      return globalThis.fetch(url, init);
-    }
-    const dispatcher = new ProxyAgent({
-      uri: proxyUrl,
-      requestTls: { keepAlive: true, keepAliveInitialDelay: PROXY_KEEPALIVE_INITIAL_DELAY_MS },
-      proxyTls: { keepAlive: true, keepAliveInitialDelay: PROXY_KEEPALIVE_INITIAL_DELAY_MS },
-    });
-    return undiciFetch(url, { ...(init ?? {}), dispatcher } as Parameters<typeof undiciFetch>[1]);
+    return send(url, init, networkProfileRoute(profile, target) === "direct" ? directDispatcher() : proxyDispatcher(proxyUrl));
   }) as typeof fetch;
 }
 
-function noProxyEntryMatches(host: string, rawEntry: string): boolean {
+function noProxyEntryMatches(host: string, port: string, rawEntry: string): boolean {
   if (rawEntry === "*") return true;
-  const entryHost = stripPort(hostForEntry(rawEntry)).toLowerCase();
+  const urlEntry = rawEntry.includes("://") ? tryParseUrl(rawEntry) : null;
+  const authority = urlEntry ? rawEntry.split("://", 2)[1].split(/[/?#]/, 1)[0].split("@").at(-1)! : rawEntry;
+  const entry = splitHostPort(authority);
+  if (entry.port !== undefined && (!port || Number(entry.port) !== Number(port))) return false;
+  const entryHost = (urlEntry ? splitHostPort(urlEntry.hostname).host : entry.host).toLowerCase();
   if (!entryHost) return false;
   if (entryHost.startsWith("*.")) {
     const suffix = entryHost.slice(1);
@@ -111,32 +194,17 @@ function noProxyEntryMatches(host: string, rawEntry: string): boolean {
   return host === entryHost;
 }
 
-function hostForEntry(value: string): string {
-  if (value.includes("://")) {
-    try {
-      return new URL(value).host;
-    } catch {
-      return value;
-    }
-  }
-  return value;
-}
-
-function hostForUrl(value: string): string | null {
+function tryParseUrl(value: string): URL | null {
   try {
-    return new URL(value).host;
+    return new URL(value);
   } catch {
     return null;
   }
 }
 
-function stripPort(value: string): string {
-  if (value.startsWith("[") && value.includes("]")) {
-    return value.slice(1, value.indexOf("]"));
-  }
-  const colon = value.lastIndexOf(":");
-  if (colon > -1 && value.indexOf(":") === colon) return value.slice(0, colon);
-  return value;
+function splitHostPort(value: string): { host: string; port?: string } {
+  const match = /^(?:\[([^\]]+)\]|([^:]+))(?::(\d+))?$/.exec(value);
+  return match ? { host: match[1] ?? match[2], port: match[3] } : { host: value };
 }
 
 function parseUrl(value: string, message: string): URL {

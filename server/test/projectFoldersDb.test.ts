@@ -7,8 +7,12 @@ import { seedServerHost, seedMainlineRoomsForAllProjects } from "./support/domai
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Pool } from "pg";
+import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
+import { projectFoldersModule } from "../src/modules/projectFolders/index.js";
+import { __setProjectFolderIdentityForTests } from "../src/modules/projectFolders/routes.js";
+import { buildModuleServer } from "./support/moduleServer.js";
 import { loadConfig } from "../src/config.js";
 import { PgProjectFolderRepository } from "../src/modules/projectFolders/repository.js";
 import { PgProjectFileRevisionStore } from "../src/modules/projectFolders/fileRevisionStore.js";
@@ -30,6 +34,8 @@ const HOST = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
 
 const db = useTestDatabase(import.meta.filename, { max: 4 });
+
+afterEach(() => __setProjectFolderIdentityForTests(null));
 
 beforeEach(async () => {
   if (!db.available) return;
@@ -1004,4 +1010,42 @@ describe("Project Folder database invariants", () => {
       await cleanup();
     }
   });
+});
+
+it("returns only exact file citations while the current file is readable", async () => {
+  const root = await mkdtemp(join(tmpdir(), "rainver-file-citations-"));
+  const folder = randomUUID();
+  const path = "paper notes.txt";
+  const config = loadConfig({ WORKSPACE_ROOT: root, SERVER_DATABASE_URL: db.connectionUri });
+  const app = buildModuleServer(config, [projectFoldersModule]);
+  try {
+    await mkdir(join(root, folder));
+    await writeFile(join(root, folder, path), "File content");
+    await insertFolder(db.pool, { id: folder, rootPath: join(root, folder) });
+    const bodyLink = `/spaces/${SPACE}/projects/${PROJECT}/files?${new URLSearchParams({ line: "3", path, view: "preview", folder })}`;
+    const note = await new PgKnowledgeRepository(db.pool).createNote({ spaceId: SPACE, userId: USER }, {
+      title: "File citation", content_format: "prosemirror_json", visibility: "private",
+      content_json: { type: "doc", content: [{ type: "paragraph", content: [
+        { type: "text", text: "Citing the file", marks: [{ type: "link", attrs: { href: bodyLink } }] },
+      ] }] },
+    });
+    const read = (project = PROJECT) => app.inject({
+      method: "GET", headers: { "sec-fetch-site": "same-origin" }, url: `/api/v1/projects/${project}/folders/${folder}/file/note-backlinks?${new URLSearchParams({ path })}`,
+    });
+    __setProjectFolderIdentityForTests({ spaceId: SPACE, userId: USER });
+    const response = await read();
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json()).toEqual([
+      { note_id: note.id, title: "File citation", block_id: expect.any(String), excerpt: "Citing the file" },
+    ]);
+    expect((await read(SECOND_PROJECT)).statusCode).toBe(404);
+    await rm(join(root, folder, path));
+    const unavailable = await read();
+    expect(unavailable.statusCode).toBe(404);
+    expect(unavailable.body).not.toContain("File citation");
+  } finally {
+    __setProjectFolderIdentityForTests(null);
+    await app.close();
+    await rm(root, { recursive: true, force: true });
+  }
 });

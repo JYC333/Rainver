@@ -1,3 +1,4 @@
+import { PersonalAssistantModelSchema } from "@rainver/protocol";
 import { wechatModelSettings } from "./wechatModelSettings.js";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
@@ -8,15 +9,11 @@ import { projectNotificationPreferences } from "./projectDelivery.js";
 import { WechatRoomBridge } from "./wechatRoomBridge.js";
 import { readWechatResult } from "./wechatLookup.js";
 import { WechatConnector } from "./wechatConnector.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { notificationProjectId, projectNotificationPersonRead } from "./personReads.js";
 
 const connectorPath = "/api/v1/me/connectors/wechat";
-const preferencesPath = "/api/v1/projects/:projectId/notification-preferences";
 const pollBody = z.object({ id: z.string().uuid(), pin: z.string().regex(/^\d{4,8}$/).optional() }).strict();
-const modelId = z.string().trim().min(1).max(256);
-const replyModelBody = z.discriminatedUnion("mode", [
-  z.object({ mode: z.literal("automatic") }).strict(),
-  z.object({ mode: z.literal("cli"), runtime_profile_id: z.string().uuid(), model: modelId, fallback: z.boolean() }).strict(),
-]);
 const preferenceBody = z.object({ wechat: z.boolean() }).strict();
 
 function connectorError(reply: FastifyReply, error: unknown) {
@@ -80,7 +77,7 @@ export function registerPersonalNotificationRoutes(app: FastifyInstance, config:
       if (!person) return reply;
       reply.header("Cache-Control", "no-store");
       try {
-        const update = request.method === "PUT" ? parseBody(replyModelBody, jsonBody(request)) : undefined;
+        const update = request.method === "PUT" ? parseBody(PersonalAssistantModelSchema, jsonBody(request)) : undefined;
         return await wechatModelSettings(dbPool(config), config, person.userId, update);
       } catch (error) { return connectorError(reply, error); }
     },
@@ -90,17 +87,15 @@ export function registerPersonalNotificationRoutes(app: FastifyInstance, config:
     if (!person) return reply;
     return new WechatConnector(dbPool(config), config).disconnect(person.userId);
   });
-  app.route<{ Params: { projectId: string } }>({
-    method: ["GET", "PUT"], url: preferencesPath,
-    handler: async (request, reply) => {
-      const identity = await resolveIdentity(config, request, reply);
-      if (!identity) return reply;
-      try {
-        const { projectId } = request.params;
-        if (!z.string().uuid().safeParse(projectId).success) throw new HttpError(404, "Project not found");
-        const update = request.method === "PUT" ? parseBody(preferenceBody, jsonBody(request)).wechat : undefined;
-        return await projectNotificationPreferences(dbPool(config), identity, projectId, update);
-      } catch (error) { return sendRouteError(reply, error); }
-    },
+  registerPersonReadRoute(app, projectNotificationPersonRead,
+    (request, reply) => resolveIdentity(config, request, reply), () => dbPool(config));
+  app.put<{ Params: { projectId: string } }>(projectNotificationPersonRead.url, async (request, reply) => {
+    const identity = await resolveIdentity(config, request, reply);
+    if (!identity) return reply;
+    try {
+      const projectId = notificationProjectId(request.params.projectId);
+      const update = parseBody(preferenceBody, jsonBody(request)).wechat;
+      return await projectNotificationPreferences(dbPool(config), identity, projectId, update);
+    } catch (error) { return sendRouteError(reply, error); }
   });
 }

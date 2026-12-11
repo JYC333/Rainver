@@ -9,7 +9,7 @@
 
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { resolveIdentity, sendRouteError, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { query, resolveIdentity, sendRouteError, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { PgFrontendSupportService } from "./service.js";
 
 type FrontendSupportService = Pick<
@@ -78,8 +78,4 @@ async function resolveAnySpaceIdentity(
   reply: Parameters<typeof resolveIdentity>[2],
 ): Promise<SpaceUserIdentity | null> {
   return resolveIdentity(context.config, request, reply);
-}
-
-function query(request: { query: unknown }): Record<string, string | undefined> {
-  return request.query as Record<string, string | undefined>;
 }

@@ -1,4 +1,6 @@
 import { WECHAT_MODEL_UNAVAILABLE } from "./wechatReplyStatus.js";
+import { producingOutputRef } from "../hosts/runOutputDelivery.js";
+import { RUN_OUTPUT_LINK_PREFIX, TurnOutputRefSchema } from "@rainver/protocol";
 import type {
   AssistantMessage,
   ChatTurnCompletion,
@@ -148,7 +150,7 @@ export async function finalizeChatTurn(
       };
       terminalMessageId = message.id;
     } else {
-      outcome = { ok: false, errorCode: "gmail_digest_not_delivered", error: "The Gmail digest could not be delivered. See Sources → Access and Gmail." };
+      outcome = { ok: false, errorCode: "gmail_digest_not_delivered", error: "The Gmail digest could not be delivered. See Connectors → Gmail." };
     }
   } else if (handoffTurn) {
     // Completed below like any turn, so nothing waits on it. A summary the
@@ -179,6 +181,15 @@ export async function finalizeChatTurn(
     // question, marked so the person sees it is waiting on them.
     const awaitingAnswer = outcome.ok && outcome.awaitingAnswer ? { awaiting_answer: true } : {};
     const failure = outcome.ok ? {} : { status: run.status, error_code: outcome.errorCode };
+    // The launch whose reply this is, so its `/__run_output__/` links open
+    // that launch's files when the message is read back from history.
+    // The personal Assistant's reply always names it, links or not: its history
+    // rule judges a reply by the launch that produced it (`historyRecordWithheld`),
+    // and a Supervisor retry of the same Run is another launch.
+    const personalReply = recordValue(run.model_override_json).wechat_personal_reply === true;
+    const replyRef = config.databaseUrl && (personalReply || outcome.reply?.includes(RUN_OUTPUT_LINK_PREFIX))
+      ? await producingOutputRef(getDbPool(config.databaseUrl), run.space_id, run.id, run.output_json, { strict: personalReply }) : null;
+    const outputRefMetadata = replyRef ? { output_ref: replyRef } : {};
     const sessions = deps.sessions ?? PgSessionRepository.fromConfig(config);
     const stored = isRoomConversationRun(run)
       ? await requiredRoomMessageWriter(sessions)({
@@ -192,6 +203,7 @@ export async function finalizeChatTurn(
             status: run.status,
             ...failure,
             ...awaitingAnswer,
+            ...outputRefMetadata,
             ...(artifactRefs.length > 0 ? { artifact_refs: artifactRefs } : {}),
             ...(persistedActionPreviews.length > 0 ? { action_previews: persistedActionPreviews } : {}),
           },
@@ -207,23 +219,26 @@ export async function finalizeChatTurn(
               ...failure,
               ...awaitingAnswer,
               ...(gmailResult ? { gmail_result: true } : {}),
+              ...outputRefMetadata,
               ...(artifactRefs.length > 0 ? { artifact_refs: artifactRefs } : {}),
               ...(persistedActionPreviews.length > 0 ? { action_previews: persistedActionPreviews } : {}),
             },
           },
-          { wechatPersonal: recordValue(run.model_override_json).wechat_personal_reply === true },
+          { wechatPersonal: personalReply },
         );
     if (!stored) {
       throw new Error(
         `Chat session '${metadata.session_id}' is unavailable during Run finalization`,
       );
     }
+    const storedRef = TurnOutputRefSchema.safeParse(stored.metadata_json?.output_ref);
     assistantMessage = {
       schema_version: "assistant_message.v1",
       id: stored.id,
       session_id: metadata.session_id,
       run_id: run.id,
-      content: outcome.reply!,
+      content: stored.content,
+      ...(storedRef.success ? { output_ref: storedRef.data } : {}),
       ...(gmailResult ? { gmail_result: true as const } : {}),
       artifact_refs: artifactRefs,
       tool_call_refs: actionPreviews.flatMap((preview) =>
@@ -275,7 +290,7 @@ export async function finalizeChatTurn(
     session_id: metadata.session_id,
     run_id: run.id,
     ok: outcome.ok,
-    reply: outcome.reply ?? null,
+    reply: assistantMessage?.content ?? outcome.reply ?? null,
     error: outcome.ok ? null : outcome.error,
     error_code: outcome.ok ? null : outcome.errorCode,
     assistant_message: assistantMessage,
@@ -477,6 +492,12 @@ function chatOutcome(
   // nor drop a question the runtime stopped to ask.
   const asked = run.status === "succeeded" || run.status === "degraded" ? askedUserFromRunOutput(run.output_json) : null;
   if (asked) return { ok: true, reply: awaitingAnswerReply(asked, reply), awaitingAnswer: true };
+  if (run.status === "succeeded"
+    && recordValue(run.model_override_json).wechat_personal_reply === true
+    && recordValue(run.model_override_json).wechat_reply !== true
+    && !reply) {
+    return { ok: false, errorCode: "assistant_reply_missing", error: "The model ended the turn without a usable reply." };
+  }
   if (run.status === "succeeded" || (run.status === "degraded" && reply)) {
     return { ok: true, reply };
   }

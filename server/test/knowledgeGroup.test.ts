@@ -492,6 +492,57 @@ describe("knowledgeNoteScopeDb", () => {
       expect(listedIds).not.toContain(theirs.id);
     });
 
+    it("matches literal search text in Knowledge source titles and URIs", async (ctx) => {
+      if (!db.available || !app) return ctx.skip();
+      const repository = new PgKnowledgeRepository(db.pool);
+      const source = { source_type: "external_note", visibility: "space_shared" };
+      const titleMatch = await repository.createSource(identity, {
+        ...source, title: "Source report_2026",
+      }) as { id: string };
+      const uriMatch = await repository.createSource(identity, {
+        ...source, title: "Another report", uri: "https://example.test/report_2026",
+      }) as { id: string };
+      await repository.createSource(identity, {
+        ...source, title: "Source report-2026", uri: "https://example.test/report-2026",
+      });
+
+      const listed = await repository.listSources(identity, {
+        sourceType: null, status: null, q: "REPORT_2026", limit: 50, offset: 0,
+      }) as { items: Array<{ id: string }>; total: number };
+      expect(listed.total).toBe(2);
+      expect(listed.items.map((item) => item.id).sort()).toEqual([titleMatch.id, uriMatch.id].sort());
+    });
+
+    it("matches literal search text in Claim titles, bodies, and subjects", async (ctx) => {
+      if (!db.available || !app) return ctx.skip();
+      const repository = new PgKnowledgeRepository(db.pool);
+      const matchingIds = [randomUUID(), randomUUID(), randomUUID()];
+      const fixtures = [
+        [matchingIds[0], "report_2026", "Body", "Subject"],
+        [matchingIds[1], "Title", "report_2026", "Subject"],
+        [matchingIds[2], "Title", "Body", "report_2026"],
+        [randomUUID(), "report-2026", "report-2026", "report-2026"],
+      ];
+      for (const [id, title, body, subject] of fixtures) {
+        await db.pool.query(
+          `WITH obj AS (
+             INSERT INTO space_objects (id, space_id, object_type, title, visibility, owner_user_id, created_at, updated_at)
+             VALUES ($1, $2, 'claim', $3, 'space_shared', $4, now(), now())
+           )
+           INSERT INTO claims (object_id, space_id, claim_kind, claim_text, subject_text,
+                               normalized_claim_hash, confidence_method, resolution_state)
+           VALUES ($1, $2, 'fact', $5, $6, $1, 'imported', 'unreviewed')`,
+          [id, SPACE, title, USER, body, subject],
+        );
+      }
+
+      const results = await repository.listClaims(identity, {
+        claimKind: null, status: "active", subjectObjectId: null, q: "REPORT_2026", limit: 50, offset: 0,
+      }) as { items: Array<{ id: string }>; total: number };
+      expect(results.total).toBe(3);
+      expect(results.items.map((item) => item.id).sort()).toEqual(matchingIds.sort());
+    });
+
     it.for(["item", "source"] as const)("gates both endpoints when listing %s evidence links", async (parent, ctx) => {
       if (!db.available || !app) return ctx.skip();
       const viewer = randomUUID();

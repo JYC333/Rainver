@@ -984,6 +984,17 @@ describe('workspace baseline and mount lifecycle',()=>{
   expect(await readFile(join(workspaceDir,'next-schema.json'),'utf8')).toBe(untracked);
   expect(await readFile(join(workspaceDir,'.git','index'))).toEqual(index);expect(git(['rev-parse','HEAD'],workspaceDir)).toBe(head);
  });
+ it('reports a typed checkout refusal without launching or creating a worktree for a symlink',async()=>{
+  const {randomUUID}=await import('node:crypto');
+  await initRepository(workspaceDir);
+  await symlink('README.md',join(workspaceDir,'linked'));
+  const ref={id:randomUUID(),generation:1,baseline_mode:'snapshot' as const},run=collect();
+  await handleLaunch({run_id:randomUUID(),launch_id:randomUUID(),argv:[process.execPath,'-e',"process.stdout.write('MODEL_STARTED')"],
+   workspace:{kind:'location',workspace_location_id:'folder-1',execution_workspace:ref}},run.send as never,()=>{});
+  expect(await run.complete()).toMatchObject({exit_code:1,workspace_checkout_refusal:'workspace_checkout_symlink_unsupported'});
+  expect(run.output()).not.toContain('MODEL_STARTED');
+  expect(git(['branch','--list',`rainver/workspace-${ref.id}-g1`],workspaceDir)).toBe('');
+ });
  it.each(['file','total'] as const)('keeps a bounded snapshot %s budget before launching',async(kind)=>{
   const {randomUUID}=await import('node:crypto');await initRepository(workspaceDir);
   const bytes=Buffer.alloc(kind==='file'?16*1024*1024+1:13*1024*1024,97);

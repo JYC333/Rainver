@@ -40,6 +40,7 @@ export default function ResearchRunsTab({ projectId, revision = 0 }: { projectId
 function ProjectResearchRuns({ projectId, revision }: { projectId: string; revision: number }) {
   const [searchParams] = useSearchParams()
   const selectedOperationId = searchParams.get('open')
+  const workflowFilter = searchParams.get('workflow_id')
   const [read, setRead] = useState<RunRead>({ status: 'loading' })
   const [researchBusy, setResearchBusy] = useState<string | null>(null)
   const generation = useRef(0)
@@ -64,7 +65,7 @@ function ProjectResearchRuns({ projectId, revision }: { projectId: string; revis
 
     try {
       const [operations, workflows, threads] = await Promise.all([
-        projectsApi.operations(projectId),
+        projectsApi.operations(projectId, 'research'),
         readSupportingList(projectResearchApi.workflows(projectId)),
         readSupportingList(inquiryApi.listThreads(projectId)),
       ])
@@ -72,7 +73,7 @@ function ProjectResearchRuns({ projectId, revision }: { projectId: string; revis
 
       // Fetch checkpoints only for Workflows represented by a visible Operation.
       const workflowIds = [...new Set(
-        operations.filter(operation => operation.kind === 'research').map(operation => String(operation.progress_json.workflow_id ?? '')).filter(Boolean),
+        operations.filter(operation => operation.kind === 'research').map(operation => String(operation.progress_json.workflow_id ?? '')).filter(id => id && (!workflowFilter || id === workflowFilter)),
       )]
       const lists = await Promise.all(
         workflowIds.map(workflowId => readSupportingList(projectResearchApi.checkpoints(projectId, workflowId))),
@@ -93,7 +94,7 @@ function ProjectResearchRuns({ projectId, revision }: { projectId: string; revis
         records: accessDenied ? undefined : previous.records,
       }))
     }
-  }, [projectId])
+  }, [projectId, workflowFilter])
 
   useEffect(() => {
     void load()
@@ -164,7 +165,7 @@ function ProjectResearchRuns({ projectId, revision }: { projectId: string; revis
 
   const records = read.records
   const { operations = [], workflows = [], threads = [], checkpoints = [] } = records ?? {}
-  const researchOperations = operations.filter(operation => operation.kind === 'research'&&(!searchParams.get('workflow_id')||operation.progress_json.workflow_id===searchParams.get('workflow_id')||operation.progress_json.content_withheld===true))
+  const researchOperations = operations.filter(operation => operation.kind === 'research'&&(!workflowFilter||operation.progress_json.workflow_id===workflowFilter||operation.progress_json.content_withheld===true))
   const workflowById = new Map(workflows.map(workflow => [workflow.id, workflow]))
   const threadById = new Map(threads.map(thread => [thread.id, thread]))
   const checkpointsByWorkflowId = new Map<string, ProjectResearchCheckpoint[]>()

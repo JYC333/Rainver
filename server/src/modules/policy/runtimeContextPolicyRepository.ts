@@ -24,6 +24,10 @@ interface RuntimeContextPolicyIdentity {
   userId: string;
 }
 
+export function runtimeContextPolicyFence(spaceId: string, scopeType: RuntimeContextPolicyScope, scopeId: string): string {
+  return `runtime-context-policy:${spaceId}:${scopeType}:${scopeId}`;
+}
+
 interface VersionRow {
   id: string;
   space_id: string;
@@ -112,7 +116,7 @@ export class RuntimeContextPolicyRepository {
       await assertScopeMutable(client, identity, scopeType, scopeId);
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-        [`runtime-context-policy:${identity.spaceId}:${scopeType}:${scopeId}`],
+        [runtimeContextPolicyFence(identity.spaceId, scopeType, scopeId)],
       );
       const binding = await client.query<{ active_version_id: string }>(
         `SELECT active_version_id

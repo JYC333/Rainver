@@ -1,7 +1,8 @@
 import { JobEffectLeaseLost, performJobEffect } from '../jobs/effectAuthority.js';
 import { lockReaderWriteTarget } from './writeAuthority.js';
 import {assertResearchArtifactReadable,assertResearchReportCallReadable} from '../projectResearch/reportAccess.js';
-import {retrievalArtifactWithheld} from '../retrieval/artifactRelease.js';
+import {researchArtifactOriginSql} from "../projectResearch/researchArtifactAccess.js";
+import {releaseGatedArtifactType,retrievalArtifactWithheld} from '../retrieval/artifactRelease.js';
 import { sourceLineageReadable } from "../retrieval/sourcePolicy.js";
 import {SourceMaterialContentUnavailableReasonSchema,type SourceMaterialContentUnavailableReason,SourceMaterialReadingInfoSchema,type SourceMaterialReadingInfo} from '@rainver/protocol';
 import { readingVersionCurrentSql } from '../sources/readingIdentity.js';
@@ -14,7 +15,7 @@ import type { ServerConfig } from "../../config.js";
 import { isOperationTransaction } from "../../db/operationTransaction.js";
 import { HttpError, dateIso, objectValue, optionalString, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { normalizeSourceConnectionReadGovernance, enforceSourceDerivedImportTarget } from "../sources/sourceConsent.js";
-import type { SourceItemRow } from "../sources/sourceRepositoryRows.js";
+import type { SourceConnectionRow, SourceItemRow } from "../sources/sourceRepositoryRows.js";
 import { ITEM_COLUMNS } from "../sources/sourceRepositoryRows.js";
 import { isSpaceOwnerOrAdmin } from "../access/roles.js";
 import { sourceConnectionDeliveredToReaderClause, sourceConnectionLiveSubscriberClause, sourceConnectionReaderConsentClause, sourceDerivedArtifactReadableClause } from "../sources/sourceItemAccess.js";
@@ -25,25 +26,29 @@ import { contentDecisionFromDb } from "../access/contentAccessQuery.js";
 import { inheritContentAccessGrants } from "../access/contentAccessInheritance.js";
 import { insertProposalRow } from "../proposals/reviewPackets.js";
 import { canAccessProject } from "../memory/projectAccess.js";
-import { parseStructuredReaderContent, type ReaderPmDoc } from "../sources/contentParsing.js";
+import { parseStructuredReaderContent, readerNodeText, type ReaderPmDoc, type ReaderPmNode } from "../sources/contentParsing.js";
 import { upsertCanonicalEvidence } from "../sources/evidenceIdentity.js";
+import { annotationBodyProof } from "../retrieval/objectSourceConnections.js";
+import { normalizeReaderText, quoteAtRange } from "./annotationQuote.js";
+export { normalizeReaderText, quoteAtRange } from "./annotationQuote.js";
 
-/**
- * Normalizes raw plainText into the canonical form used by the Tiptap reader:
- * trim → split on double-newlines → trim each paragraph → rejoin with ' '.
- *
- * This is the same text the editor produces via `textBetween(0, size, ' ')`,
- * so text_range offsets, content_hash, before_context, and after_context must
- * all be computed from this normalized form.
+/** Match the Reader selection's textBetween(from, to, "\n") projection.
+ * The extraction plain text formats tables with pipes and block gaps with
+ * blank lines. Neither is present in a selection of the rendered document.
  */
-export function normalizeReaderText(text: string | null | undefined): string {
-  const trimmed = text?.trim() ?? "";
-  if (!trimmed) return "";
-  return trimmed
-    .split(/\n{2,}/)
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .join(" ");
+export function readerOriginalContainsSelection(raw: string, selection: string): boolean {
+  const original = parseStructuredReaderContent(raw);
+  if (!original || original.extraction_method === "agent_provided_v1" || !selection.trim()) return false;
+  const blocks: string[] = [];
+  const visit = (node: ReaderPmNode) => {
+    if (node.type === "paragraph" || node.type === "heading" || node.type === "codeBlock") {
+      blocks.push(readerNodeText(node));
+    } else {
+      node.content?.forEach(visit);
+    }
+  };
+  original.content_json.content.forEach(visit);
+  return blocks.join("\n").includes(selection);
 }
 
 function plainTextToPmDoc(text: string | null | undefined): ReaderPmDoc {
@@ -107,24 +112,61 @@ interface ArtifactTextRow {
   metadata_json: Record<string, unknown> | null;
 }
 
+const fullContentSql = (type: string, alias: string, userExpr: string) =>
+  `${contentReadSql(type, alias, userExpr)}
+    AND ${contentAccessLevelSql({ definition: contentResourceDefinition(type)!, alias, userExpr })} = 'full'`;
+
+function artifactReaderAccessSql(alias: string, user: string) {
+  return `${fullContentSql("artifact", alias, user)}
+    AND ${roomRunReadAccessSql(`${alias}.run_id`, `${alias}.space_id`, user)}
+    AND ${sourceDerivedArtifactReadableClause(alias, user, true)}`;
+}
+
+/** Batch ordinary Artifact admission. Run dynamic dependency gates only for
+ * candidates that have a research origin or a release-gated Artifact type. */
+export async function readableArtifactCitationTitles(db: Queryable, identity: SpaceUserIdentity, ids: string[]) {
+  const titles = new Map<string, () => Promise<string | undefined>>();
+  if (!ids.length) return titles;
+  const { rows } = await db.query<Pick<ArtifactTextRow, "id" | "title" | "artifact_type" | "metadata_json"> & { research_bound: boolean }>(
+    `SELECT a.id, a.title, a.artifact_type, a.metadata_json,
+            EXISTS (SELECT 1 FROM project_operations op WHERE op.research_call_json IS NOT NULL
+              AND ${researchArtifactOriginSql("a", "op")}) AS research_bound
+       FROM artifacts a
+      WHERE a.space_id=$1 AND a.id=ANY($2::varchar[]) AND ${artifactReaderAccessSql("a", "$3")}`,
+    [identity.spaceId, ids, identity.userId],
+  );
+  for (const row of rows) {
+    let result: Promise<string | undefined> | undefined;
+    titles.set(row.id, () => result ??= (async () => {
+      try {
+        if (row.research_bound) await assertResearchArtifactReadable(db, identity, row.id);
+        if (releaseGatedArtifactType(row.artifact_type) && await retrievalArtifactWithheld(db, identity, row, null)) return undefined;
+        return row.title;
+      } catch (error) {
+        if (error instanceof HttpError && error.statusCode === 404) return undefined;
+        throw error;
+      }
+    })());
+  }
+  return titles;
+}
+
 async function loadVisibleArtifactForReader(
   db: Queryable,
   spaceId: string,
   userId: string,
   artifactId: string,
+  auditReason: string | null = "reader artifact read",
 ): Promise<ArtifactTextRow | null> {
   const result = await db.query<ArtifactTextRow>(
     `SELECT a.id, a.space_id, a.artifact_type, a.title, a.content, a.storage_path, a.mime_type, a.visibility, a.owner_user_id, a.metadata_json
        FROM artifacts a
       WHERE a.id = $1 AND a.space_id = $2
-        AND ${contentReadSql("artifact", "a", "$3")}
-        AND ${contentAccessLevelSql({ definition: contentResourceDefinition("artifact")!, alias: "a", userExpr: "$3" })} = 'full'
-        AND ${roomRunReadAccessSql("a.run_id", "a.space_id", "$3")}
-        AND ${sourceDerivedArtifactReadableClause("a", "$3", true)}`,
+        AND ${artifactReaderAccessSql("a", "$3")}`,
     [artifactId, spaceId, userId],
   );
   if(result.rows[0])await assertResearchArtifactReadable(db,{spaceId,userId},artifactId);
-  if(result.rows[0]&&await retrievalArtifactWithheld(db,{spaceId,userId},result.rows[0],"reader artifact read"))return null;
+  if(result.rows[0]&&await retrievalArtifactWithheld(db,{spaceId,userId},result.rows[0],auditReason))return null;
   return result.rows[0] ?? null;
 }
 
@@ -133,8 +175,9 @@ export async function assertArtifactReadable(
   identity: SpaceUserIdentity,
   artifactId: string,
   notFoundMessage: string,
+  auditReason?: string | null,
 ): Promise<void> {
-  const artifact = await loadVisibleArtifactForReader(db, identity.spaceId, identity.userId, artifactId);
+  const artifact = await loadVisibleArtifactForReader(db, identity.spaceId, identity.userId, artifactId, auditReason);
   if (!artifact) throw new HttpError(404, notFoundMessage);
 }
 
@@ -162,6 +205,8 @@ async function readArtifactForReader(
   userId: string,
   artifactId: string,
   files?: ReaderFilePreparation,
+  /** The snapshot whose body this Artifact is, if any: with the Artifact, the version a file read is judged for. */
+  snapshotId: string | null = null,
 ): Promise<ArtifactReaderContent | null> {
   const row = await loadVisibleArtifactForReader(db, spaceId, userId, artifactId);
   if (!row) return null;
@@ -171,12 +216,14 @@ async function readArtifactForReader(
   const raw = row.content
     ? row.content
     : row.storage_path
-      ? await (files ? files.read(config, row.storage_path) : safeReadTextFile(config, row.storage_path))
+      ? await (files ? files.body(config, row.storage_path, { artifactId, snapshotId }) : safeReadTextFile(config, row.storage_path))
       : null;
   if (raw === null) return null;
 
   const structured = parseStructuredReaderContent(raw);
   if (structured) {
+    // The file whose text this version shows (none for an inline body).
+    if (!row.content && row.storage_path) files?.shown(row.storage_path, { artifactId, snapshotId });
     return {
       text: structured.plain_text,
       title: structured.title ?? row.title,
@@ -228,17 +275,52 @@ async function readBoundedTextFile(path: string): Promise<string | null> {
  * contract is a conflict (range CAS); a position write maps it to
  * `not_accepted` after its current access and claim checks. */
 export class ReaderPreparationStale extends HttpError {constructor(){super(409,'Reader body changed during preparation');this.name='ReaderPreparationStale';}}
+/** The body version a file would be read for: its Artifact and, for a snapshot's body, that snapshot. */
+export interface ReaderBodyCandidate { artifactId: string; snapshotId: string | null }
+/** One version's file: its Artifact, the snapshot it is the body of (if any) and its path. Two versions naming one path
+ * are two entries, each judged and read for itself. */
+const bodyKey = (path: string, candidate: ReaderBodyCandidate): string => JSON.stringify([candidate.artifactId, candidate.snapshotId, path]);
 /** Request-local FS preparation. Capture outside a transaction, then seal.
- * Settlement can resolve current DB pointers but cannot read another file. */
+ * Settlement can resolve current DB pointers but cannot read another file.
+ * What it captured, gave or refused is bound to the version it was read or refused for (`bodyKey`), never to the path
+ * alone: a version it did not prepare is `ReaderPreparationStale` once sealed, though another version's file sits at
+ * the same path. */
 export class ReaderFilePreparation {
   private readonly values = new Map<string,string|null>();
+  /** Versions `admit` refused while preparing: their files never read, given to no read settled on them. */
+  private readonly refused = new Set<string>();
   private sealed = false;
+  private unreadable = false;
+  /** A read settled on it asked for a body version it never captured (`inlineReaderDocument`): the body moved since. */
+  stale = false;
+  /**
+   * `stopAtUnreadable`: once a file cannot be read, none after it is (a model read withholds the document then).
+   * `admit`: whether the version a file would be read for may be read for this preparation's recipient, judged before
+   * any file of it is opened; a refused version's file is never read and stops the preparation as an unreadable one.
+   */
+  constructor(private readonly options:{stopAtUnreadable?:boolean;admit?:(candidate:ReaderBodyCandidate)=>Promise<boolean>}={}){}
   seal():void { this.sealed=true; }
-  async read(config:Pick<ServerConfig,'artifactStorageRoot'|'sandboxRoot'>,path:string):Promise<string|null> {
-    if(this.values.has(path))return this.values.get(path)!;
+  /** The file a resolved version's body is kept in (`readArtifactForReader`), read only once `admit` let that version through. */
+  async body(config:Pick<ServerConfig,'artifactStorageRoot'|'sandboxRoot'>,path:string,candidate:ReaderBodyCandidate):Promise<string|null> {
+    const key=bodyKey(path,candidate);
+    if(this.refused.has(key))return null;
+    if(this.values.has(key))return this.values.get(key)!;
+    // A version the sealed preparation never captured: the body moved since it was prepared.
     if(this.sealed)throw new ReaderPreparationStale();
-    const value=await safeReadTextFile(config,path);this.values.set(path,value);return value;
+    // Once a version was refused or its file unreadable, no later version is judged or read for this preparation.
+    if(this.unreadable&&this.options.stopAtUnreadable)return null;
+    if(this.options.admit&&!(await this.options.admit(candidate))){this.refused.add(key);this.unreadable=true;return null;}
+    const value=await this.read(config,path);this.values.set(key,value);
+    if(value===null)this.unreadable=true;
+    return value;
   }
+  /** One file's text, read now (`safeReadTextFile`); `body` keeps it for the version it was read for. */
+  async read(config:Pick<ServerConfig,'artifactStorageRoot'|'sandboxRoot'>,path:string):Promise<string|null> {
+    if(this.sealed)throw new ReaderPreparationStale();
+    return safeReadTextFile(config,path);
+  }
+  /** The file whose parsed text the resolved version shows (`readArtifactForReader`). */
+  shown(_path:string,_candidate:ReaderBodyCandidate):void {}
 }
 /** A direct caller on the pool may prepare here (before any transaction).
  * Inside a transaction a writer must receive its sealed preparation: no
@@ -249,10 +331,12 @@ export async function readerFilesOutsideTransaction(db:Queryable,config:ServerCo
   if(isOperationTransaction(db)||typeof pool.release==='function'||typeof pool.connect!=='function')throw new Error('Reader body preparation must run outside a transaction');
   return prepareReaderFiles(db,config,identity,type,id);
 }
-export async function prepareReaderFiles(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,type:string,id:string):Promise<ReaderFilePreparation> {
-  const files=new ReaderFilePreparation();
+/** `unresolved: "keep"`: a document that resolves to nothing still seals what was prepared (a model read's, whose row
+ * then names the version it refused); otherwise it is a 404, as a writer's preparation always was. */
+export async function prepareReaderFiles(db:Queryable,config:ServerConfig,identity:SpaceUserIdentity,type:string,id:string,options:ConstructorParameters<typeof ReaderFilePreparation>[0]={},{unresolved}:{unresolved?:'keep'}={}):Promise<ReaderFilePreparation> {
+  const files=new ReaderFilePreparation(options);
   const doc=await new PgReaderRepository(db,config,files).getDocument(identity,type,id,{recordOpen:false});
-  if(!doc)throw new HttpError(404,'Document not found');
+  if(!doc&&unresolved!=='keep')throw new HttpError(404,'Document not found');
   files.seal();return files;
 }
 
@@ -273,7 +357,8 @@ interface SourceSnapshotRow {
 
 // ── Reader document output ────────────────────────────────────────────────────
 
-interface ReaderDocumentOut {
+export interface ReaderDocumentOut {
+  can_capture_excerpt?: boolean;
   reading_role?: "original"|"analysis"|"legacy_analysis"|"unknown";
   result_provenance?:'agent_provided_unverified'|null;
   reading_info?:SourceMaterialReadingInfo|null;
@@ -329,6 +414,62 @@ interface ConsentCheckInput {
   item: SourceItemRow;
 }
 
+type ReaderConnectionConsentRow = Pick<SourceConnectionRow, "id" | "project_id" | "consent_json" | "policy_json" | "owner_user_id">;
+
+function readerConnectionConsent(spaceId: string, connection: ReaderConnectionConsentRow) {
+  return normalizeSourceConnectionReadGovernance({
+    ...connection,
+    space_id: spaceId,
+    provider_connector_id: undefined,
+    connector_key: null,
+    name: "",
+    status: "active",
+    visibility: "private",
+    access_level: "full",
+    capture_policy: "reference_only",
+    trust_level: "normal",
+    topic_hints_json: null,
+    config_json: null,
+    credential_id: null,
+    handler_kind: "built_in",
+    active_handler_version_id: null,
+    active_recipe_version_id: null,
+    repair_status: "ok",
+    last_handler_run_id: null,
+    created_at: null,
+    updated_at: null,
+  }).consent;
+}
+
+/** Shared full-content Source item admission for Reader document checks and Note links. */
+export async function readableSourceItemsForDocument(db: Queryable, identity: SpaceUserIdentity, ids: string[]) {
+  if (!ids.length) return [];
+  const { rows } = await db.query<{
+    id: string; title: string; project_id: string | null; connection_id: string | null; visibility: string; access_level: string;
+    connection: ReaderConnectionConsentRow | null; subscribed: boolean; space_admin: boolean;
+  }>(
+    `SELECT i.id, i.title, i.project_id, i.connection_id, i.visibility, i.access_level,
+            CASE WHEN c.id IS NOT NULL THEN jsonb_build_object('id', c.id, 'project_id', c.project_id,
+              'consent_json', c.consent_json, 'policy_json', c.policy_json, 'owner_user_id', c.owner_user_id) END AS connection,
+            (${sourceConnectionLiveSubscriberClause("c", "$3")}
+             OR ${sourceConnectionDeliveredToReaderClause("c", "$3", "date_trunc('milliseconds', i.first_seen_at)")}) AS subscribed,
+            EXISTS (SELECT 1 FROM space_memberships sm WHERE sm.space_id=$1 AND sm.user_id=$3
+              AND sm.status='active' AND sm.role IN ('owner','admin')) AS space_admin
+       FROM source_items i
+       LEFT JOIN source_connections c ON c.space_id=i.space_id AND c.id=i.connection_id
+         AND c.status<>'archived' AND c.deleted_at IS NULL
+      WHERE i.space_id=$1 AND i.id=ANY($2::varchar[]) AND i.deleted_at IS NULL AND ${fullContentSql("source_item", "i", "$3")}`,
+    [identity.spaceId, ids, identity.userId],
+  );
+  return rows.filter(row => {
+    if (!row.connection_id) return true;
+    if (!row.connection) return false;
+    const consent = readerConnectionConsent(identity.spaceId, row.connection);
+    return consent.owner_user_id === identity.userId || row.subscribed ||
+      consent.allowed_reader_user_ids.includes(identity.userId) || (consent.allow_space_admins && row.space_admin);
+  });
+}
+
 /**
  * The Reader's connection gate for content the connection delivered at
  * `deliveredAt` (an item's first sighting, or a connection-only snapshot's
@@ -359,30 +500,7 @@ async function enforceConnectionReadConsent(
   if (!conn.rows[0] || conn.rows[0].status === "archived" || conn.rows[0].deleted_at) {
     throw new HttpError(404, "Not found");
   }
-  const gov = normalizeSourceConnectionReadGovernance({
-    ...conn.rows[0],
-    id: connectionId,
-    space_id: identity.spaceId,
-    provider_connector_id: undefined,
-    connector_key: null,
-    name: "",
-    status: "active",
-    visibility: "private",
-    access_level: "full",
-    capture_policy: "reference_only",
-    trust_level: "normal",
-    topic_hints_json: null,
-    config_json: null,
-    credential_id: null,
-    handler_kind: "built_in",
-    active_handler_version_id: null,
-    active_recipe_version_id: null,
-    repair_status: "ok",
-    last_handler_run_id: null,
-    created_at: null,
-    updated_at: null,
-  });
-  const consent = gov.consent;
+  const consent = readerConnectionConsent(identity.spaceId, { ...conn.rows[0], id: connectionId });
   // The owner reads directly while the connection is live, as the shared
   // Source item gate decides (`sourceItemConnectionGateClause`).
   if (identity.userId === consent.owner_user_id) return;
@@ -462,7 +580,7 @@ async function markSourceItemOpened(
 export class PgReaderRepository {
   constructor(
     private readonly db: Queryable,
-    private readonly config: ServerConfig,
+    private readonly config: Pick<ServerConfig, "artifactStorageRoot" | "sandboxRoot">,
     private readonly files?: ReaderFilePreparation,
   ) {}
 
@@ -507,12 +625,12 @@ export class PgReaderRepository {
          FROM source_snapshots
         WHERE space_id = $1 AND source_item_id = $2 AND snapshot_type = 'extracted' AND artifact_id IS NOT NULL
           AND ${contentReadSql("source_snapshot", "source_snapshots", "$3")}
-        ORDER BY captured_at DESC LIMIT 1`,
+        ORDER BY captured_at DESC, id DESC LIMIT 1`,
       [identity.spaceId, item.id, identity.userId],
     );
     const snap = snapResult.rows[0];
     if (snap?.artifact_id) {
-      const content = await readArtifactForReader(this.db, this.config, identity.spaceId, identity.userId, snap.artifact_id, this.files);
+      const content = await readArtifactForReader(this.db, this.config, identity.spaceId, identity.userId, snap.artifact_id, this.files, snap.id);
       if (content) return { artifactId: snap.artifact_id, snapshotId: snap.id, content };
     }
     return null;
@@ -639,7 +757,7 @@ export class PgReaderRepository {
 
     if (!snap.artifact_id) return null;
 
-    const text = await readArtifactForReader(this.db, this.config, identity.spaceId, identity.userId, snap.artifact_id, this.files);
+    const text = await readArtifactForReader(this.db, this.config, identity.spaceId, identity.userId, snap.artifact_id, this.files, snapshotId);
     if (!text) return null;
 
     return this.buildDocOut({
@@ -788,6 +906,8 @@ export class PgReaderRepository {
       source_uri: args.sourceUri,
       content_state: args.contentState,
       retention_policy: args.retentionPolicy,
+      ...(args.documentType === "source_item" && args.artifactId && args.artifactId === args.extractedArtifactId
+        && !args.sourceSnapshotId && args.readingRole === "original" ? { can_capture_excerpt: true } : {}),
       ...(args.projectId&&args.readingRole?{reading_role:args.readingRole}:{}),
       result_provenance: args.resultProvenance??null,
       reading_info:args.agentReading??null,
@@ -954,19 +1074,12 @@ export async function assertDocumentReadable(
   documentId: string,
 ): Promise<DocumentAccessContext> {
   if (documentType === "source_item") {
-    if ((await contentDecisionFromDb(db, identity, "source_item", documentId)) !== "full") {
-      throw new HttpError(404, "Document not found");
-    }
-    const r = await db.query<SourceItemRow>(
-      `SELECT ${ITEM_COLUMNS} FROM source_items WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
-      [identity.spaceId, documentId],
-    );
-    if (!r.rows[0]) throw new HttpError(404, "Document not found");
-    await enforceSourceItemReadConsent({ db, identity, item: r.rows[0] });
+    const [item] = await readableSourceItemsForDocument(db, identity, [documentId]);
+    if (!item) throw new HttpError(404, "Document not found");
     return {
-      projectId: r.rows[0].project_id,
-      visibility: persistedVisibility(r.rows[0].visibility),
-      accessLevel: persistedAccessLevel(r.rows[0].access_level),
+      projectId: item.project_id,
+      visibility: persistedVisibility(item.visibility),
+      accessLevel: persistedAccessLevel(item.access_level),
     };
   }
   if (documentType === "source_snapshot") {
@@ -1039,9 +1152,138 @@ export async function assertDocumentReadable(
   throw new HttpError(400, `Unsupported document type: ${documentType}`);
 }
 
+/** A body the Reader would read from a file: an annotation is written inside a transaction that never reads one. */
+class ReaderBodyNotInline extends Error {}
+/** Bodies stored inline only; any file-backed body stops the read (`ReaderBodyNotInline`) rather than being skipped. */
+class InlineReaderBodies extends ReaderFilePreparation {
+  override async read(): Promise<string | null> { throw new ReaderBodyNotInline(); }
+}
+const INLINE_ONLY = { artifactStorageRoot: "", sandboxRoot: "" } as const;
+
 /**
- * Tries to verify that normalizedText.slice(start, end) === quoteText using only
- * inline artifact content (no file I/O). Returns 'verified' on match, 'unverified'
+ * A Reader document as the Reader would resolve it now from inline bodies alone — the same gates, parse and fallback
+ * choice as `getDocument`, never reading a file and never marking it opened — for a read inside a transaction or one
+ * that must leave no trace of the person's reading (the personal Assistant's model read and its card,
+ * `reader.documents.get`). `inFile`: the version the Reader shows is a file-backed body, so what came back (a fallback
+ * version or none) is not what the Reader shows; `candidate`: that version (its Artifact and snapshot), as this read
+ * resolved it, whose file was not given.
+ */
+export async function inlineReaderDocument(
+  db: Queryable, identity: SpaceUserIdentity, documentType: string, documentId: string, prepared?: ReaderFilePreparation,
+): Promise<{ document: ReaderDocumentOut | null; inFile: boolean; candidate?: ReaderBodyCandidate; fileDigest?: string; title?: string }> {
+  const probe = prepared ? new PreparedReaderBodies(prepared) : new InlineReaderBodyProbe();
+  let document: ReaderDocumentOut | null;
+  try {
+    document = await new PgReaderRepository(db, INLINE_ONLY, probe).getDocument(identity, documentType, documentId, { recordOpen: false });
+  } catch (error) {
+    // A body version the preparation never captured (its pointer moved since, or another version now names the same
+    // file): never read here (the caller may prepare and read again, `stale`). The version this snapshot resolved is
+    // kept as `candidate`, so the read's row is judged for it as for a body it gave.
+    if (prepared && error instanceof ReaderPreparationStale) {
+      prepared.stale = true;
+      return { document: null, inFile: true, ...(probe.missed && { candidate: probe.missed }) };
+    }
+    throw error;
+  }
+  const digest = probe instanceof PreparedReaderBodies ? probe.digest() : null;
+  // A document whose shown body is kept in a file and that has nothing inline to fall back on: a Source item's own title,
+  // which the Reader shows above any body; a Source snapshot's, its body Artifact's own title (the one the Reader shows
+  // for a body that names none). A body file is reached only once the document's Reader gates (its full read, the
+  // connection's read consent) and the Artifact's own visibility passed, so the title is read under them; nothing of
+  // the body is.
+  const title = !probe.inFile || document ? undefined
+    : documentType === "source_item"
+      ? (await db.query<{ title: string }>("SELECT title FROM source_items WHERE space_id=$1 AND id=$2 AND deleted_at IS NULL",
+        [identity.spaceId, documentId])).rows[0]?.title
+      : documentType === "source_snapshot" && probe.missed?.snapshotId === documentId
+        ? (await db.query<{ title: string }>("SELECT title FROM artifacts WHERE space_id=$1 AND id=$2",
+          [identity.spaceId, probe.missed.artifactId])).rows[0]?.title
+        : undefined;
+  return { document, inFile: probe.inFile, ...(probe.missed && { candidate: probe.missed }), ...(digest && { fileDigest: digest }), ...(title !== undefined && { title }) };
+}
+/**
+ * File-backed bodies from a sealed preparation alone (`prepareReaderFiles`, done outside any transaction): a version it
+ * never captured — by its Artifact, snapshot and path (`bodyKey`), though another version's file sits at that path — is
+ * `ReaderPreparationStale`, and one it could not read (missing, not a regular file, over the bound)
+ * marks the document `inFile` — never its fallback version, which the Reader may not show the person. `digest`: the
+ * texts it gave, so a version names the file's content and not only its row.
+ */
+class PreparedReaderBodies extends ReaderFilePreparation {
+  inFile = false;
+  missed?: ReaderBodyCandidate;
+  private readonly given = new Map<string, string>();
+  private shownBody: string | null = null;
+  constructor(private readonly prepared: ReaderFilePreparation) { super(); }
+  // A version the preparation refused (`admit`), could not read or never captured gives nothing; the first such version
+  // is the one this read resolved (`missed`).
+  override async body(config: Pick<ServerConfig, 'artifactStorageRoot' | 'sandboxRoot'>, path: string, candidate: ReaderBodyCandidate): Promise<string | null> {
+    // Once the shown body's file could not be read the document is withheld whole: no later version is read for it.
+    if (this.inFile) return null;
+    let value: string | null;
+    try { value = await this.prepared.body(config, path, candidate); } catch (error) {
+      if (error instanceof ReaderPreparationStale) { this.inFile = true; this.missed = candidate; }
+      throw error;
+    }
+    if (value === null) { this.inFile = true; this.missed = candidate; } else this.given.set(bodyKey(path, candidate), value);
+    return value;
+  }
+  override shown(path: string, candidate: ReaderBodyCandidate): void { this.shownBody = bodyKey(path, candidate); }
+  /** The text of the file the resolved version shows — never another file read on the way to it. */
+  digest(): string | null {
+    const text = this.shownBody === null ? undefined : this.given.get(this.shownBody);
+    return text === undefined ? null : createHash("sha256").update(JSON.stringify([text]), "utf8").digest("hex");
+  }
+}
+/** Notes a file-backed body instead of reading it, and gives none (`inlineReaderDocument`). */
+class InlineReaderBodyProbe extends ReaderFilePreparation {
+  inFile = false;
+  missed?: ReaderBodyCandidate;
+  override async body(_config: unknown, _path: string, candidate: ReaderBodyCandidate): Promise<string | null> {
+    if (!this.inFile) { this.inFile = true; this.missed = candidate; }
+    return null;
+  }
+}
+
+/**
+ * Checks a new Source item annotation on the body the Reader actually shows its writer now (`getDocument`: the same
+ * visibility, parse and fallback choice — the extracted Artifact if it parses, else the latest readable extracted
+ * snapshot whose Artifact parses, else the excerpt), never reading a file. The anchor is `verified` when the quote is
+ * that body's normalized text at its range (`quoteAtRange`: a whole range inside the text, whitespace runs compared
+ * collapsed as the Reader's selection sends them). The body version is proven only when, in addition, the writer's
+ * claim (`document_version`) names exactly that version: otherwise — a file-backed body, a claim of another version, a
+ * quote that is not that slice, no body at all — the annotation is kept with no proof, and its quote never reaches the
+ * personal Assistant's model. Other document types keep the inline check and quote no Source item version.
+ */
+async function sourceItemQuoteCheck(
+  db: Queryable, identity: SpaceUserIdentity, documentId: string, start: number, end: number, quote: string, claim: unknown,
+): Promise<{ anchorState: "verified" | "unverified"; bodyVersion: ReturnType<typeof annotationBodyProof> | null }> {
+  const none = { anchorState: "unverified" as const, bodyVersion: null };
+  let document: ReaderDocumentOut | null;
+  try {
+    document = await new PgReaderRepository(db, INLINE_ONLY, new InlineReaderBodies()).getDocument(identity, "source_item", documentId, { recordOpen: false });
+  } catch (error) {
+    if (error instanceof ReaderBodyNotInline || error instanceof HttpError) return none;
+    throw error;
+  }
+  if (!document || !quoteAtRange(document.normalized_text, { start, end }, quote)) return none;
+  const claimed = claim && typeof claim === "object" && !Array.isArray(claim) ? claim as Record<string, unknown> : null;
+  const proven = !!claimed && claimed.artifact_id === document.artifact_id && claimed.source_snapshot_id === document.source_snapshot_id;
+  return { anchorState: "verified", bodyVersion: proven ? annotationBodyProof({ artifact_id: document.artifact_id, snapshot_id: document.source_snapshot_id }, quote) : null };
+}
+
+/**
+ * The body version proof a range replacement writes: the replacement quote is the text, at its new range, of the
+ * document just read and checked against both hashes (`quoteAtRange`). Anything else keeps the replacement and
+ * records no proof.
+ */
+export function replacementBodyVersion(document: ReaderDocumentOut, range: { start: number; end: number }, quote: string) {
+  if (document.document_type !== "source_item" || !quoteAtRange(document.normalized_text, range, quote)) return null;
+  return annotationBodyProof({ artifact_id: document.artifact_id, snapshot_id: document.source_snapshot_id }, quote);
+}
+
+/**
+ * Tries to verify that normalizedText.slice(start, end) === quoteText for a document
+ * other than a Source item (`sourceItemQuoteCheck`), using only inline artifact content (no file I/O). Returns 'verified' on match, 'unverified'
  * if content is unavailable or the slice doesn't match.
  */
 async function tryVerifyAnchorRange(
@@ -1057,18 +1299,7 @@ async function tryVerifyAnchorRange(
     let artifactId: string | null = null;
     let inlineText: string | null = null;
 
-    if (documentType === "source_item") {
-      const r = await db.query<{ extracted_artifact_id: string | null; excerpt: string | null }>(
-        `SELECT extracted_artifact_id, excerpt FROM source_items WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
-        [identity.spaceId, documentId],
-      );
-      if (!r.rows[0]) return "unverified";
-      if (r.rows[0].extracted_artifact_id) {
-        artifactId = r.rows[0].extracted_artifact_id;
-      } else if (r.rows[0].excerpt) {
-        inlineText = r.rows[0].excerpt;
-      }
-    } else if (documentType === "source_snapshot") {
+    if (documentType === "source_snapshot") {
       const r = await db.query<{ artifact_id: string | null }>(
         `SELECT artifact_id FROM source_snapshots WHERE space_id = $1 AND id = $2`,
         [identity.spaceId, documentId],
@@ -1100,9 +1331,8 @@ async function tryVerifyAnchorRange(
     }
 
     if (!inlineText) return "unverified";
-    const normalizedText = normalizeReaderText(inlineText);
     // JS string indexing is UTF-16 code units, matching the anchor text_range.unit='utf16' contract.
-    return normalizedText.slice(start, end) === quoteText ? "verified" : "unverified";
+    return quoteAtRange(normalizeReaderText(inlineText), { start, end }, quoteText) ? "verified" : "unverified";
   } catch {
     return "unverified";
   }
@@ -1164,8 +1394,8 @@ export class PgAnnotationRepository {
       throw new HttpError(422, "anchor_json.quote_text must match quote_text");
     }
     const textRange = anchorObj.text_range as Record<string, unknown> | null | undefined;
-    if (!textRange || typeof textRange.start !== "number" || typeof textRange.end !== "number" || textRange.unit !== "utf16") {
-      throw new HttpError(422, "anchor_json.text_range must include start, end (numbers), and unit='utf16'");
+    if (!textRange || !Number.isInteger(textRange.start) || !Number.isInteger(textRange.end) || textRange.unit !== "utf16") {
+      throw new HttpError(422, "anchor_json.text_range must include start, end (integers), and unit='utf16'");
     }
     const rangeStart = textRange.start as number;
     const rangeEnd = textRange.end as number;
@@ -1190,9 +1420,9 @@ export class PgAnnotationRepository {
 
     // Attempt lightweight text verification using inline artifact content only (no file I/O).
     // Falls through to 'unverified' if content is not stored inline or doesn't match.
-    const anchorState = await tryVerifyAnchorRange(
-      this.db, identity, documentType, documentId, rangeStart, rangeEnd, quoteText,
-    );
+    const { anchorState, bodyVersion } = documentType === "source_item"
+      ? await sourceItemQuoteCheck(this.db, identity, documentId, rangeStart, rangeEnd, quoteText, body.document_version)
+      : { anchorState: await tryVerifyAnchorRange(this.db, identity, documentType, documentId, rangeStart, rangeEnd, quoteText), bodyVersion: null };
 
     // ADR 0013 decision 3a: an annotation is personal marginalia. Its Project
     // scope is the document's, but its visibility defaults to `private` even on
@@ -1222,16 +1452,16 @@ export class PgAnnotationRepository {
       `INSERT INTO reader_annotations (
          id, space_id, project_id, document_type, document_id,
          annotation_type, quote_text, anchor_json, color, label,
-         visibility, access_level, status, anchor_state, created_by_user_id, owner_user_id, created_at, updated_at
+         visibility, access_level, status, anchor_state, created_by_user_id, owner_user_id, created_at, updated_at, body_version_json
        ) VALUES (
          $1, $2, $3, $4, $5,
          $6, $7, $8::jsonb, $9, $10,
-         $11, $12, 'active', $13, $14, $14, $15, $15
+         $11, $12, 'active', $13, $14, $14, $15, $15, $16::jsonb
        ) RETURNING ${ANNOTATION_COLUMNS}`,
       [
         id, identity.spaceId, documentAccess.projectId, documentType, documentId,
         annotationType, quoteText, JSON.stringify(anchorObj), color, label,
-        visibility, documentAccess.accessLevel, anchorState, identity.userId, now,
+        visibility, documentAccess.accessLevel, anchorState, identity.userId, now, bodyVersion && JSON.stringify(bodyVersion),
       ],
     );
     const annotation = result.rows[0]!;

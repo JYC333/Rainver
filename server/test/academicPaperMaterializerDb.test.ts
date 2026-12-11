@@ -169,8 +169,18 @@ describe("Academic paper materialization from arXiv source items (real Postgres)
 
     expect(await materializeProjectSourceItemLinks(db.pool, { spaceId: SPACE, sourceItemId: itemId }))
       .toEqual({ created: 1, reactivated: 0, archived: 0 });
+    const originalMatch = "2000-01-01T00:00:00.000Z";
+    await db.pool.query(
+      "UPDATE project_source_item_links SET matched_at=$3 WHERE project_id=$1 AND source_item_id=$2",
+      [PROJECT, itemId, originalMatch],
+    );
+    const matchedAt = async () => (await db.pool.query<{ matched_at: Date }>(
+      "SELECT matched_at FROM project_source_item_links WHERE project_id=$1 AND source_item_id=$2",
+      [PROJECT, itemId],
+    )).rows[0]?.matched_at.toISOString();
     expect(await materializeProjectSourceItemLinks(db.pool, { spaceId: SPACE, sourceItemId: itemId }))
       .toEqual({ created: 0, reactivated: 0, archived: 0 });
+    expect(await matchedAt()).toBe(originalMatch);
     expect((await db.pool.query<{ source_item_ids_json: string[] }>(
       `SELECT source_item_ids_json FROM project_research_standing_batches WHERE project_id=$1`,
       [PROJECT],
@@ -182,6 +192,7 @@ describe("Academic paper materialization from arXiv source items (real Postgres)
     );
     expect(await materializeProjectSourceItemLinks(db.pool, { spaceId: SPACE, sourceItemId: itemId }))
       .toEqual({ created: 0, reactivated: 1, archived: 0 });
+    expect(Date.parse((await matchedAt()) ?? "")).toBeGreaterThan(Date.parse(originalMatch));
     expect((await db.pool.query<{ count: number }>(
       `SELECT count(*)::int AS count FROM project_research_standing_batches WHERE project_id=$1`,
       [PROJECT],

@@ -189,11 +189,11 @@ Task 页与问题页分别通过所属读边界读取另一端可见摘要和回
 | Task 读投影/展示 | `projectWork/boardReadModel.ts`、`agentAttention/repository.ts`、`readModel.ts`；协议 `projectWork.ts`/`agentAttention.ts`；`BoardCard.tsx`、`ProjectPulse.tsx`、`TaskWorkTab.tsx`、`TaskDetailPage.tsx`、`apps/web/src/api/client.ts` | P4 迁移读合同/历史；P5 回链；不恢复活动 Loop |
 | Agent 工具及策略 | `packages/protocol/src/systemActions.ts`、`policy.ts`；服务端 `systemActions/`、`projectWork/index.ts`、`skills/workSkill.ts`、`agents/spaceAssistantService.ts`、`policy/decisionCore.ts` | P4 注册/提示/许可同步退役，不只藏 UI |
 | 旧路由注册与重定向 | `apps/web/src/modules/projects/ProjectsModule.tsx` | P5 先解析目标再收导航，保留 report ID 与 operations 兼容 |
-| Research tab 分流/编辑入口 | `ResearchAreaPage.tsx`、`DeepResearchAreaPage.tsx`、`FocusResearchWorkbench.tsx`、`ResearchSetupDialog.tsx`、`QuestionRefinementPanel.tsx` | P5 移除重复焦点编辑，保留记录入口 |
+| Research tab 分流/编辑入口 | `ResearchAreaPage.tsx`、`DeepResearchAreaPage.tsx`、`problemWorkspace/ProblemResearch.tsx`、`QuestionRefinementPanel.tsx` | P5 移除重复焦点编辑，保留记录入口 |
 | 链接生产与返回 | `problemWorkspace/researchLinks.ts`、`ProjectPulse.tsx`、`ResearchReportPage.tsx`、`ResearchResultCard.tsx`、`ResearchOperationRow.tsx`、`ProjectResearchStandingPanel.tsx`、`researchArea/ResearchRunsTab.tsx` | P5 保留上下文与筛选；覆盖母导航、目的页和后退 |
 | schema/关系 | `server/src/db/schema/inquiry.ts`、`projectResearch.ts`、`tasks.ts`；`packages/protocol/src/projectResearch.ts` | P2/P3/P4 分属作者，不在 P1 预做迁移 |
 
-补充跨入口链接清单：`server/src/modules/projects/attentionService.ts` 生成提醒链接；`apps/web/src/modules/library/readingLinks.ts`、`LibraryItemReaderPage.tsx` 生成阅读/返回链接；项目目录内 `ResearchScanTimeline.tsx`、`useProjectResearch.ts`、`ProjectSourcesPage.tsx` 也消费或产生研究路径。P5 必须逐项核对，Library/Sources 的直接阅读路径保持原意。`apps/web/src/api/client.ts` 的 `/research` 是 API 调用，不能当页面重定向处理。
+补充跨入口链接清单：`server/src/modules/projects/attentionService.ts` 生成提醒链接；`apps/web/src/modules/library/readingLinks.ts`、`LibraryItemReaderPage.tsx` 生成阅读/返回链接；项目目录内 `ResearchOperationRow.tsx`、`ProjectSourcesPage.tsx` 也消费或产生研究路径。P5 必须逐项核对，Library/Sources 的直接阅读路径保持原意。`apps/web/src/api/client.ts` 的 `/research` 是 API 调用，不能当页面重定向处理。
 
 表中未带目录的 Inquiry/Research 文件归前列最近的领域目录；前端组件归 `apps/web/src/modules/projects/`。以实际路径为准。
 

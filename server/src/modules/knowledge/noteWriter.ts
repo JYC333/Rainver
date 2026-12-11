@@ -6,6 +6,7 @@ import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { assertProjectWriter } from "../projects/access.js";
 import { RetrievalProjectionService } from "../retrieval/index.js";
 import { knowledgeRetrievalRegistry } from "./retrievalAdapter.js";
+import { stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { blockIds, withBlockIds } from "./noteBlockIds.js";
 import { normalizePmText, type NoteOp } from "./noteDocument.js";
 import { ensureProjectNotesFolder, projectOwningCollection } from "./noteProjectFolders.js";
@@ -297,7 +298,7 @@ async function insertNote(
   // otherwise a note's first blocks would be the only ones in the system
   // without identity, and a capture that creates its marginalia note would
   // have nothing to anchor on.
-  const doc = withBlockIds(input.doc);
+  const doc = withBlockIds(stripNoteAtomPayloads(input.doc));
   const plainText = input.plainText !== undefined ? input.plainText : normalizePmText(doc);
   const ownerUserId = input.ownerUserId !== undefined ? input.ownerUserId : actorUserId;
   const createdByUserId = input.createdByUserId !== undefined ? input.createdByUserId : actorUserId;

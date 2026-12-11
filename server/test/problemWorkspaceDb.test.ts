@@ -52,6 +52,24 @@ it('reads paged problem summaries without mutation and preserves definition boun
     expect((await new InquiryThreadService(db.pool).getThread(identity(), project, thread)).question_state).toMatchObject({ answer_state: 'open' });
     expect((await new InquiryProblemEngineService(db.pool).projection(identity(), project, thread)).can_write).toBe(true);
 });
+it('matches punctuation literally when searching problem summaries', async () => {
+    const threads = new InquiryThreadService(db.pool);
+    const match = await threads.createThread(identity(), project, { kind: 'question', statement: 'Why is rate_100%?' });
+    await threads.createThread(identity(), project, { kind: 'question', statement: 'Why is rateX100X?' });
+    for (const q of ['rate_', '100%']) {
+        const response = await app.inject({ method: 'GET', url: url() + '/inquiry/workspace-threads?q=' + encodeURIComponent(q) });
+        expect(response.statusCode, response.body).toBe(200);
+        expect(response.json().items.map((item: { id: string }) => item.id)).toEqual([match.id]);
+    }
+});
+it('searches a repeated q as its joined string, as the route always did', async () => {
+    const threads = new InquiryThreadService(db.pool);
+    const match = await threads.createThread(identity(), project, { kind: 'question', statement: 'Compare alpha,beta options' });
+    await threads.createThread(identity(), project, { kind: 'question', statement: 'Only alpha here' });
+    const response = await app.inject({ method: 'GET', url: url() + '/inquiry/workspace-threads?q=alpha&q=beta' });
+    expect(response.statusCode, response.body).toBe(200);
+    expect(response.json().items.map((item: { id: string }) => item.id)).toEqual([match.id]);
+});
 it('paginates all matching readable Threads and refuses invalid filters without disclosing private judgment', async () => {
     const member = randomUUID();
     await seedSpaceMember(db.pool, { space, user: member, role: 'member' });

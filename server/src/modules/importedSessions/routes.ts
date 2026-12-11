@@ -1,4 +1,5 @@
 import { registerOperationAdapterRoutes } from "../projects/monitoring/operationRoutes.js";
+import { AmbientHistoryCursorSchema } from "@rainver/protocol";
 import type { FastifyInstance } from "fastify";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
@@ -6,6 +7,7 @@ import {
   HttpError,
   dbPool,
   params,
+  query,
   resolveIdentity,
   sendRouteError,
 } from "../routeUtils/common.js";
@@ -63,6 +65,30 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   });
 
 
+
+  app.get("/api/v1/workspace-locations/:locationId/ambient-sessions/candidates", async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
+    const identity = await resolveIdentity(context.config, request, reply);
+    if (!identity) return reply;
+    try {
+      const { runtime_key, installation, cursor } = query(request);
+      if (typeof runtime_key !== "string" || !runtime_key || typeof installation !== "string" || !installation || installation.length > 64) {
+        throw new HttpError(422, "runtime_key and installation are required");
+      }
+      let position = null;
+      if (cursor !== undefined) {
+        try {
+          if (typeof cursor !== "string" || cursor.length > 13_000) throw new Error();
+          position = AmbientHistoryCursorSchema.parse(JSON.parse(cursor));
+        } catch {
+          throw new HttpError(422, "Invalid local history cursor");
+        }
+      }
+      return reply.send(await service().listCandidates(identity, locationId(request), runtime_key, installation, position));
+    } catch (error) {
+      return sendRouteError(reply, error);
+    }
+  });
 
   app.get("/api/v1/workspace-locations/:locationId/ambient-sessions", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);

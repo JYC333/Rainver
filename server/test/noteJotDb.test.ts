@@ -89,7 +89,9 @@ describe("jot a note from an evidence card (real Postgres)", () => {
     expect(note.plain_text).toContain("residual connections");
     const links = await repository.noteLinks(identity, note.id) as Array<{ target_id: string; target_type: string; link_type: string }>;
     expect(links).toHaveLength(1);
-    expect(links[0]).toMatchObject({ target_id: sourceId, target_type: "source", link_type: "references" });
+    expect(links[0]).toMatchObject({ target_id: sourceId, target_type: "source", link_type: "references",
+      source_title: note.title, target_title: "Attention Is All You Need",
+    });
   });
 
   it("keeps the jot when refreshing the target's search index fails", async () => {

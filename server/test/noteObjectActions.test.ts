@@ -24,6 +24,14 @@ describe("note object actions", () => {
     expect(ids.sort()).toEqual([...NOTE_ACTION_IDS].sort());
   });
 
+  it("keeps browser menu bindings in registry order for every object kind", async () => {
+    const { SYSTEM_ACTION_REGISTRY, systemActionsForObjectType, objectActionIdsForType } = await import("@rainver/protocol");
+    const kinds = new Set(SYSTEM_ACTION_REGISTRY.flatMap(action => action.applies_to ?? []));
+    for (const kind of kinds) {
+      expect(objectActionIdsForType(kind)).toEqual(systemActionsForObjectType(kind).map(action => action.id));
+    }
+  });
+
   it("does not widen the agent's callable surface", async () => {
     const { SYSTEM_ACTION_REGISTRY } = await import("@rainver/protocol");
     for (const id of NOTE_ACTION_IDS) {
@@ -64,7 +72,7 @@ describe("note object actions", () => {
   });
 
   it("keeps the `note.` id prefix and the `applies_to` declaration in step", async () => {
-    // The web selection bar renders `systemActionsForObjectType('note')` and
+    // The web selection bar renders the protocol's object-bound Note actions and
     // types its label map on `NoteSystemActionId`, which TypeScript can only
     // derive from the id prefix. If a note action were registered without the
     // prefix it would appear in the menu with an undefined label; if a

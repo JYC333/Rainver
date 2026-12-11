@@ -9,14 +9,7 @@ import { contentReadSql } from "../access/contentAccessSql.js";
 import { reviewScopeValue, visibilityForReviewScope } from "../proposals/reviewPackets.js";
 import { RETRIEVAL_OBJECT_TYPE_VALUES } from "../retrieval/objectTypes.js";
 import { reportDependencyClosureMarker } from "../retrieval/reportClosureContract.js";
-import {
-  loadSourceConnectionIdsForTargets,
-  loadSourcePolicySnapshots,
-  loadViewerSpaceRole,
-  sourceConnectionIdsFromMetadata,
-  sourceConnectionIdsFromSourceRefs,
-  sourcePolicyAllowsRead,
-} from "../retrieval/sourcePolicy.js";
+import { objectSourceLineage, readableLineages, sourcedObjectKey } from "../retrieval/objectSourceConnections.js";
 
 const OBJECT_SCHEMA_SUGGESTION_REPORT_ARTIFACT_TYPE = "object_schema_suggestion_report";
 
@@ -41,7 +34,6 @@ interface UsageObjectRow {
   object_id: string;
   base_object_type: string;
   object_profile: string;
-  source_connection_ids: string[];
 }
 
 function readableClause(userParam: string, alias = "so"): string {
@@ -246,17 +238,10 @@ async function loadKnowledgeKindUsageObjects(db: Queryable, spaceId: string, use
       ORDER BY ki.object_id ASC`,
     [spaceId, userId],
   );
-  const sourceIds = await loadSourceConnectionIdsForTargets(
-    db,
-    spaceId,
-    "knowledge",
-    result.rows.map((row) => row.object_id),
-  );
   return result.rows.map((row) => ({
     object_id: row.object_id,
     base_object_type: "knowledge_item",
     object_profile: row.object_profile,
-    source_connection_ids: sourceIds.get(row.object_id) ?? [],
   }));
 }
 
@@ -276,20 +261,17 @@ async function loadClaimKindUsageObjects(db: Queryable, spaceId: string, userId:
       ORDER BY c.object_id ASC`,
     [spaceId, userId],
   );
-  const sourceIds = await loadClaimSourceConnectionIds(db, spaceId, result.rows.map((row) => row.object_id));
   return result.rows.map((row) => ({
     object_id: row.object_id,
     base_object_type: "claim",
     object_profile: row.object_profile,
-    source_connection_ids: sourceIds.get(row.object_id) ?? [],
   }));
 }
 
 async function loadSourceKindUsageObjects(db: Queryable, spaceId: string, userId: string): Promise<UsageObjectRow[]> {
-  const result = await db.query<{ object_id: string; object_profile: string; metadata_json: unknown }>(
+  const result = await db.query<{ object_id: string; object_profile: string }>(
     `SELECT s.object_id,
-            s.source_type AS object_profile,
-            s.metadata_json
+            s.source_type AS object_profile
        FROM sources s
        JOIN space_objects so
          ON so.id = s.object_id
@@ -306,7 +288,6 @@ async function loadSourceKindUsageObjects(db: Queryable, spaceId: string, userId
     object_id: row.object_id,
     base_object_type: "source",
     object_profile: row.object_profile,
-    source_connection_ids: sourceConnectionIdsFromMetadata(row.metadata_json),
   }));
 }
 
@@ -325,17 +306,10 @@ async function loadNoteKindUsageObjects(db: Queryable, spaceId: string, userId: 
       ORDER BY n.object_id ASC`,
     [spaceId, userId],
   );
-  const sourceIds = await loadSourceConnectionIdsForTargets(
-    db,
-    spaceId,
-    "note",
-    result.rows.map((row) => row.object_id),
-  );
   return result.rows.map((row) => ({
     object_id: row.object_id,
     base_object_type: "note",
     object_profile: "note",
-    source_connection_ids: sourceIds.get(row.object_id) ?? [],
   }));
 }
 
@@ -356,26 +330,19 @@ async function loadMemoryEntryKindUsageObjects(db: Queryable, spaceId: string, u
       ORDER BY me.id ASC`,
     [spaceId, userId],
   );
-  const sourceIds = await loadSourceConnectionIdsForTargets(
-    db,
-    spaceId,
-    "memory",
-    result.rows.map((row) => row.object_id),
-  );
   return result.rows.map((row) => ({
     object_id: row.object_id,
     base_object_type: "memory_entry",
     object_profile: row.object_profile,
-    source_connection_ids: sourceIds.get(row.object_id) ?? [],
   }));
 }
 
 async function loadProjectPublicSummaryKindUsageObjects(db: Queryable, spaceId: string): Promise<UsageObjectRow[]> {
-  // The published snapshot's own Source references are the summary's Source
-  // lineage (the same `source_refs_json` the Project retrieval adapter and the
-  // release closure read), so a withdrawn consent drops the row here as well.
-  const result = await db.query<{ object_id: string; source_refs_json: unknown }>(
-    `SELECT pub.project_id AS object_id, pub.source_refs_json
+  // The current publication's citations and everything the objects they cite
+  // carry are the summary's Source lineage (`filterUsageRowsBySourcePolicy`),
+  // so a withdrawn consent drops the row here as well.
+  const result = await db.query<{ object_id: string }>(
+    `SELECT pub.project_id AS object_id
        FROM project_public_summary_publications pub
        JOIN projects p
          ON p.id = pub.project_id
@@ -390,56 +357,33 @@ async function loadProjectPublicSummaryKindUsageObjects(db: Queryable, spaceId: 
     object_id: row.object_id,
     base_object_type: "project_public_summary",
     object_profile: "project_public_summary",
-    source_connection_ids: sourceConnectionIdsFromSourceRefs(row.source_refs_json),
   }));
 }
 
-async function loadClaimSourceConnectionIds(
-  db: Queryable,
-  spaceId: string,
-  claimIds: readonly string[],
-): Promise<Map<string, string[]>> {
-  const out = new Map(claimIds.map((id) => [id, [] as string[]]));
-  if (claimIds.length === 0) return out;
-  const rows = await db.query<{ claim_id: string; source_connection_id: string | null; source_metadata_json: unknown }>(
-    `SELECT cs.claim_id, cs.source_connection_id, s.metadata_json AS source_metadata_json
-       FROM claim_sources cs
-       LEFT JOIN sources s
-         ON s.object_id = cs.source_object_id
-        AND s.space_id = cs.space_id
-      WHERE cs.space_id = $1
-        AND cs.claim_id = ANY($2::varchar[])`,
-    [spaceId, claimIds],
-  );
-  for (const row of rows.rows) {
-    const current = out.get(row.claim_id) ?? [];
-    if (row.source_connection_id && !current.includes(row.source_connection_id)) current.push(row.source_connection_id);
-    for (const id of sourceConnectionIdsFromMetadata(row.source_metadata_json)) {
-      if (!current.includes(id)) current.push(id);
-    }
-    out.set(row.claim_id, current);
-  }
-  return out;
-}
+/** The lineage type each usage row is resolved by (`space_object` for every ontology subtype). */
+const USAGE_LINEAGE_TYPE: Record<string, string> = { memory_entry: "memory", project_public_summary: "project_public_summary" };
 
+/**
+ * Keeps the rows whose whole Source lineage the person reads now
+ * (`objectSourceLineage` + `readableLineages`, the rule browser reads and the
+ * model channel share): an object drawn from a Note, Memory or Artifact
+ * answers to that object's Sources as well, and a row whose lineage cannot be
+ * verified is not counted.
+ */
 async function filterUsageRowsBySourcePolicy(
   db: Queryable,
   spaceId: string,
   userId: string,
   rows: readonly UsageObjectRow[],
 ): Promise<UsageObjectRow[]> {
-  const sourceIds = [...new Set(rows.flatMap((row) => row.source_connection_ids))];
-  if (sourceIds.length === 0) return [...rows];
-  const snapshots = await loadSourcePolicySnapshots(db, spaceId, sourceIds);
-  const viewerSpaceRole = await loadViewerSpaceRole(db, spaceId, userId);
-  return rows.filter((row) =>
-    row.source_connection_ids.every((sourceId) => {
-      const snapshot = snapshots.get(sourceId);
-      return snapshot
-        ? sourcePolicyAllowsRead(snapshot, { viewerUserId: userId, viewerSpaceRole })
-        : false;
-    }),
-  );
+  if (!rows.length) return [];
+  const refs = rows.map((row) => ({
+    resource_type: Object.hasOwn(USAGE_LINEAGE_TYPE, row.base_object_type) ? USAGE_LINEAGE_TYPE[row.base_object_type]! : "space_object",
+    id: row.object_id,
+  }));
+  const lineage = await objectSourceLineage(db, spaceId, refs);
+  const readable = await readableLineages(db, { spaceId, userId }, refs.map((ref) => lineage.get(sourcedObjectKey(ref)) ?? null));
+  return rows.filter((_, index) => readable[index]);
 }
 
 function aggregateUsage(rows: readonly UsageObjectRow[]): UsageRow[] {

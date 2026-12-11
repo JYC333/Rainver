@@ -5,11 +5,12 @@ beforeEach(()=>{setSpaceContext('space');vi.stubGlobal('fetch',vi.fn());});
 afterEach(()=>vi.unstubAllGlobals());
 it('unwraps three configuration receipts and preserves explicit retry keys',async()=>{
  vi.mocked(fetch).mockImplementation(async()=>new Response(JSON.stringify({status:'succeeded',data:{id:'automation'}}),{status:200,headers:{'Content-Type':'application/json'}}));
- expect(await automationsApi.create({name:'Work',agent_id:'agent'},'create-key')).toEqual({id:'automation'});
+ expect(await automationsApi.create({name:'Work',agent_id:'agent'},'create-key',{spaceId:'form-space'})).toEqual({id:'automation'});
  expect(await automationsApi.update('automation',{name:'New'},'update-key')).toEqual({id:'automation'});
  expect(await automationsApi.configureAutonomy({agent_id:'agent'},'autonomy-key')).toEqual({id:'automation'});
  const calls=vi.mocked(fetch).mock.calls;
- expect(calls.map(([url])=>String(url))).toEqual(['/api/v1/spaces/space/automations','/api/v1/spaces/space/automations/automation','/api/v1/spaces/space/automations/autonomy']);
+ expect(calls.map(([url])=>String(url))).toEqual(['/api/v1/spaces/form-space/automations','/api/v1/spaces/space/automations/automation','/api/v1/spaces/space/automations/autonomy']);
+ expect(new Headers(calls[0][1]?.headers).get('X-Rainver-Space-Id')).toBe('form-space');
  expect(calls.map(([,init])=>init!.method)).toEqual(['POST','PATCH','PUT']);
  expect(calls.map(([,init])=>new Headers(init!.headers).get('Idempotency-Key'))).toEqual(['create-key','update-key','autonomy-key']);
 });

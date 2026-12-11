@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { seedSpaceMember } from "./support/domainSeeds.js";
 import { resetTables } from "./support/resetTables.js";
 import { PgFrontendSupportService } from "../src/modules/frontendSupport/service.js";
 import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
@@ -75,4 +76,91 @@ describe("home job queue retryable count (real Postgres Job transitions)", () =>
     await db.pool.query("UPDATE jobs SET scheduled_at = now() + interval '1 hour' WHERE id = $1", [stuck]);
     expect(await status()).toMatchObject({ retryable: 1 });
   });
+});
+
+
+it("selects recent reports before limiting artifacts when requested by Today", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  const projectId = "today-project";
+  await db.pool.query(
+    `INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+     VALUES ($1,$2,$3,'Today project','active',now(),now())`,
+    [projectId, SPACE, USER],
+  );
+  await db.pool.query(
+    `INSERT INTO artifacts (id, space_id, artifact_type, title, export_formats_json, owner_user_id, visibility, project_id, created_at, updated_at)
+     SELECT 'today-artifact-' || n, $1,
+            CASE n WHEN 1 THEN 'summary' WHEN 2 THEN 'daily_capture_report' ELSE 'project_document' END,
+            'Today artifact ' || n, '[]'::jsonb, $2, 'space_shared',
+            CASE WHEN n > 2 THEN $3::varchar END, now() + n * interval '1 second', now()
+       FROM generate_series(1, 12) AS entries(n)`,
+    [SPACE, USER, projectId],
+  );
+
+  const service = new PgFrontendSupportService(db.pool);
+  const identity = { spaceId: SPACE, userId: USER };
+  const defaults = await service.homeSummary(identity, {});
+  expect(defaults.recent_artifacts).toHaveLength(10);
+  expect(defaults.recent_artifacts.every(item => item.artifact_type === "project_document")).toBe(true);
+  const reports = await service.homeSummary(identity, { recent_artifacts: "reports" });
+  expect(reports.recent_artifacts.map(item => item.id)).toEqual(["today-artifact-2", "today-artifact-1"]);
+});
+
+
+it("counts only readable queued jobs and recent failures, excluding cancellations", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  await db.pool.query(
+    `INSERT INTO source_items (id, space_id, owner_user_id, visibility, item_type, title,
+       first_seen_at, last_seen_at, content_state, retention_policy, created_at, updated_at)
+     VALUES ('home-source', $1, $2, 'space_shared', 'external_url', 'Source',
+       now(), now(), 'metadata_only', 'full_text', now(), now())`,
+    [SPACE, USER],
+  );
+  await db.pool.query(
+    `INSERT INTO extraction_jobs (id, space_id, source_item_id, job_type, status, created_at, completed_at, error_code, metadata_json)
+     VALUES
+       ('late-failure', $1, 'home-source', 'connection_scan', 'failed', now() - interval '48 hours', now() - interval '1 hour', NULL, NULL),
+       ('old-failure', $1, 'home-source', 'connection_scan', 'failed', now() - interval '49 hours', now() - interval '48 hours', NULL, NULL),
+       ('legacy-failure', $1, 'home-source', 'connection_scan', 'failed', now() - interval '2 hours', NULL, NULL, NULL),
+       ('recent-success', $1, 'home-source', 'connection_scan', 'succeeded', now() - interval '2 hours', now() - interval '1 hour', NULL, NULL),
+       ('cancelled-material', $1, 'home-source', 'extract_text', 'failed', now() - interval '2 hours', now() - interval '1 hour', 'source_material_cancelled', NULL),
+       ('queued', $1, 'home-source', 'extract_text', 'pending', now(), NULL, NULL, NULL),
+       ('private-queued', $1, 'home-source', 'extract_text', 'pending', now(), NULL, NULL, '{"deep_project":"project","user_id":"someone-else"}'),
+       ('private-failure', $1, 'home-source', 'extract_text', 'failed', now(), now(), NULL, '{"deep_project":"project","user_id":"someone-else"}')`,
+    [SPACE],
+  );
+
+  const summary = await new PgFrontendSupportService(db.pool).homeSummary({ spaceId: SPACE, userId: USER }, {});
+  expect(summary.source_summary.pending_extraction_jobs).toBe(1);
+  expect(summary.source_summary.failed_extraction_jobs).toBe(2);
+});
+
+
+it("counts only evidence whose row and source are readable to the viewer", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  const viewer = "home-evidence-viewer";
+  await seedSpaceMember(db.pool, { space: SPACE, user: viewer, role: "member" });
+  await db.pool.query(
+    `INSERT INTO source_items (id, space_id, owner_user_id, visibility, item_type, title,
+       first_seen_at, last_seen_at, content_state, retention_policy, created_at, updated_at)
+     VALUES ('private-home-source', $1, $2, 'private', 'external_url', 'Source',
+       now(), now(), 'metadata_only', 'full_text', now(), now())`,
+    [SPACE, USER],
+  );
+  await db.pool.query(
+    `INSERT INTO extracted_evidence (id, space_id, owner_user_id, visibility, source_object_type,
+       source_item_id, evidence_type, title, content_excerpt, extraction_method, trust_level, confidence,
+       status, metadata_json, created_at, updated_at)
+     VALUES
+       ('readable-candidate', $1, $2, 'space_shared', 'source_item', NULL, 'excerpt', 'Evidence', 'Excerpt', 'manual', 'normal', 0.5, 'candidate', '{}', now(), now()),
+       ('private-candidate', $1, $2, 'private', 'source_item', NULL, 'excerpt', 'Evidence', 'Excerpt', 'manual', 'normal', 0.5, 'candidate', '{}', now(), now()),
+       ('hidden-provenance', $1, $2, 'space_shared', 'source_item', 'private-home-source', 'excerpt', 'Evidence', 'Excerpt', 'manual', 'normal', 0.5, 'active', '{}', now(), now())`,
+    [SPACE, USER],
+  );
+
+  const service = new PgFrontendSupportService(db.pool);
+  const summary = await service.homeSummary({ spaceId: SPACE, userId: viewer }, {});
+  expect(summary.source_summary).toMatchObject({ candidate_evidence: 1, active_evidence: 0 });
+  const ownerSummary = await service.homeSummary({ spaceId: SPACE, userId: USER }, {});
+  expect(ownerSummary.source_summary).toMatchObject({ candidate_evidence: 2, active_evidence: 1 });
 });

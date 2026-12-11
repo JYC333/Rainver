@@ -70,6 +70,12 @@ export interface RunContractSnapshotInput {
   route_hints_json?: unknown;
   /** Server-owned policy facts captured by trusted internal run creators. */
   policy_context_json?: unknown;
+  /**
+   * What Source post-processing actually rendered into this Run's instruction (`sources/postProcessing/service.ts`):
+   * the batch's Source items and evidence, the extracted text read with each body's digest, the connection and the
+   * retrieval context's objects. Frozen by that writer alone; the model channel derives the Run text's closure from it.
+   */
+  source_post_processing_inputs_json?: unknown;
   /** Immutable Git facts captured when this conversation Run was admitted. */
   git_snapshot?: RunGitSnapshot | null;
   /**
@@ -88,6 +94,8 @@ export interface RunContractSnapshotInput {
   execution_workspace_version?: 1;
   workspace_integration_id?: string;
   workspace_integration_attempt_id?: string;
+  /** The saved batch a native integration continuation is authorized to change. */
+  workspace_merge_change_set_id?: string;
 }
 
 interface RunContractSnapshot {
@@ -113,12 +121,14 @@ interface RunContractSnapshot {
   attachment_manifest_json: unknown;
   route_hints_json: unknown;
   policy_context_json: unknown;
+  source_post_processing_inputs_json?: unknown;
   git_snapshot: RunGitSnapshot | null;
   task_merge_id?: string;
   workspace_access?: "read" | "write";
   execution_workspace_version?: 1;
   workspace_integration_id?: string;
   workspace_integration_attempt_id?: string;
+  workspace_merge_change_set_id?: string;
   created_at: string;
 }
 
@@ -160,8 +170,11 @@ export function createRunContractSnapshot(
     attachment_manifest_json: cloneJson(input?.attachment_manifest_json),
     route_hints_json: cloneJson(input?.route_hints_json),
     policy_context_json: cloneJson(input?.policy_context_json),
+    ...(input?.source_post_processing_inputs_json !== undefined
+      ? { source_post_processing_inputs_json: cloneJson(input.source_post_processing_inputs_json) } : {}),
     git_snapshot: input?.git_snapshot ? cloneJson(input.git_snapshot) as RunGitSnapshot : null,
     ...(input?.workspace_integration_id?{workspace_integration_id:input.workspace_integration_id,workspace_integration_attempt_id:input.workspace_integration_attempt_id}:{}),
+    ...(input?.workspace_merge_change_set_id?{workspace_merge_change_set_id:input.workspace_merge_change_set_id}:{}),
     ...(input?.execution_workspace_version===1?{execution_workspace_version:1 as const}:{}),
     ...(input?.task_merge_id ? { task_merge_id: input.task_merge_id } : {}),
     ...(input?.workspace_access === "read" || input?.workspace_access === "write"

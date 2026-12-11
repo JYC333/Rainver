@@ -51,7 +51,10 @@ URL and `user_capture` otherwise.
 
 ## Destinations
 
-One floating composer serves every page and calls `POST /api/v1/actions/capture.create`.
+The floating composer and the Capture page's text form both use
+`POST /api/v1/actions/capture.create`. The dedicated page saves text and
+links to the personal inbox and opens the record named by the receipt.
+Its file and voice uploads still queue processing in the Activity Inbox.
 Outside a Project the only destination is the personal inbox; inside one there
 are three, plus `object_marginalia` when the composer has a target object. Ownership and pipeline are separate axes (ADR 0013 decision 4):
 
@@ -94,6 +97,8 @@ Consolidation and proposal creation are owned by the activity / memory
 modules, not by this capture entry.
 The View action follows the capture receipt to its note or exact Activity record.
 The dedicated Capture page uploads a recording only after Stop & save.
+If an upload cannot be confirmed, the page offers a retry with the same
+file or recording and request key until the user leaves or dismisses it.
 
 ## Invariants
 - Capture always creates an ActivityRecord first — never writes directly to
@@ -153,3 +158,30 @@ name: a Project destination takes its Space from the caller's `project_id`, so
 The preview offers rather than decides: the anchored block is preselected and
 the blocks after it, up to the next capture or heading, are listed unchecked.
 
+
+## Today and the weekly review
+
+Today’s **Quick note** submits through the same keyed capture command with
+`personal_inbox` and the caller’s Personal Space. The receipt opens the original
+Activity. The draft stays in tab memory under the account, browsing Space,
+and Personal Space. Returning to that scope restores the draft. Editing can
+continue across local midnight. A save that fails across midnight keeps the
+text and reuses its request key when retrying the same text.
+An in-flight save settles only its own draft. Authentication changes clear
+all drafts and fence late responses. Today links to Diary when the optional
+module is enabled and visible. Diary entries and reflections retain their
+existing owner-only surface.
+
+From Project Pulse, open **This week’s review**, then **Choose a personal
+capture**. The picker shows the current caller’s raw, private text captures
+from the local week. The confirmation shows an excerpt of the selected row.
+Confirming shares that capture’s full text as a Project Note through personal filing. The original remains in
+the Personal Space as provenance. The server checks ownership, full access and
+current Project writer authority again at filing time. A terminal filing
+refusal (404, 409 or 422) removes that choice from the open picker and refreshes
+the list. A retryable failure, including an in-progress idempotency conflict,
+keeps the choice and its request key for an explicit retry. Source-derived
+captures with Source lineage must use their Source sharing path. The
+real-PostgreSQL filing test exercises this guard using a synthetic provenance
+link to a Source item. The review picker
+does not enumerate Diary content, marginalia, or raw URL clips.

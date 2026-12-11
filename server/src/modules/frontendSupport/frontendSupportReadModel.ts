@@ -1,3 +1,4 @@
+import { sourceDecisionProposalPayloadSql } from "../retrieval/proposalReportRelease.js";
 import { HttpError, intQuery } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import type { HomeSummaryOut } from "./frontendSupportTypes.js";
@@ -27,7 +28,7 @@ export function taskReadSql(userParam: string): string {
 
 export function proposalVisibleSelect(): string {
   return `SELECT p.id, p.space_id, p.proposal_type, p.status, p.urgency,
-                 p.title, p.visibility, p.created_by_user_id,
+                 p.title, ${sourceDecisionProposalPayloadSql("p")}, p.visibility, p.created_by_user_id,
                  p.created_at, p.updated_at
             FROM proposals p
             JOIN space_memberships sm

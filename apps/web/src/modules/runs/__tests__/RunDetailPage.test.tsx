@@ -1,12 +1,14 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { toast } from 'sonner'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { artifactsApi } from '../../../api/client'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 
 const { runsApiMock, evolutionApiMock, useRunMock } = vi.hoisted(() => ({
   runsApiMock: {
     get: vi.fn(),
-    stop: vi.fn(),
+    requestStop: vi.fn(),
     activities: vi.fn(),
     artifacts: vi.fn(),
     proposals: vi.fn(),
@@ -109,6 +111,58 @@ describe('RunDetailPage route decision panel', () => {
     runsApiMock.evaluations.mockResolvedValue([])
     runsApiMock.verifications.mockResolvedValue([])
     runsApiMock.finalizations.mockResolvedValue([])
+  })
+
+  it('refreshes only the artifact list after export returns 404', async () => {
+    const artifact = { id: 'artifact-1', title: 'Run artifact', artifact_type: 'context_brief', exportable: true }
+    runsApiMock.routeDecision.mockResolvedValue({})
+    runsApiMock.artifacts.mockResolvedValue({ items: [artifact] })
+    vi.mocked(artifactsApi.export).mockRejectedValueOnce(Object.assign(new Error('Artifact not found'), { status: 404 }))
+    renderPage()
+    await userEvent.click(screen.getByRole('tab', { name: 'Artifacts' }))
+    const button = await screen.findByRole('button', { name: 'Export' })
+    expect(button).toBeEnabled()
+    const initialReads = runsApiMock.artifacts.mock.calls.length
+    const initialActivityReads = runsApiMock.activities.mock.calls.length
+    runsApiMock.artifacts.mockResolvedValueOnce({ items: [{ ...artifact, exportable: false }] })
+    await userEvent.click(button)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Export' })).toBeDisabled())
+    expect(runsApiMock.artifacts).toHaveBeenCalledTimes(initialReads + 1)
+    expect(runsApiMock.activities).toHaveBeenCalledTimes(initialActivityReads)
+  })
+
+  it('reports an export failure even after the same Run reloads', async () => {
+    const notify = vi.spyOn(toast, 'error')
+    let rejectExport!: (error: Error) => void
+    vi.mocked(artifactsApi.export).mockImplementationOnce(() => new Promise((_, reject) => { rejectExport = reject }))
+    useRunMock.mockReturnValue({ run: waitingRun, loading: false, error: null })
+    runsApiMock.authorizationRequests.mockRejectedValue(new Error('Authorization unavailable'))
+    runsApiMock.routeDecision.mockResolvedValue({})
+    runsApiMock.artifacts.mockResolvedValue({ items: [{ id: 'artifact', title: 'Artifact', artifact_type: 'context_brief', exportable: true }] })
+    try {
+      renderPage()
+      const retry = await screen.findByRole('button', { name: 'Retry authorization requests' })
+      await userEvent.click(screen.getByRole('tab', { name: 'Artifacts' }))
+      await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+      runsApiMock.authorizationRequests.mockResolvedValue([])
+      await userEvent.click(retry)
+      await waitFor(() => expect(retry).not.toBeInTheDocument())
+      rejectExport(Object.assign(new Error('Export unavailable'), { status: 404 }))
+      await waitFor(() => expect(notify).toHaveBeenCalledWith('Export unavailable'))
+    } finally {
+      notify.mockRestore()
+    }
+  })
+
+  it('disables export for summary-only artifacts', async () => {
+    runsApiMock.routeDecision.mockResolvedValue({})
+    runsApiMock.artifacts.mockResolvedValue({ items: [{
+      id: 'summary-only', title: 'Summary only', artifact_type: 'context_brief', exportable: false,
+    }] })
+    renderPage()
+    await userEvent.click(screen.getByRole('tab', { name: 'Artifacts' }))
+    expect(await screen.findByRole('link', { name: 'Summary only' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Export' })).toBeDisabled()
   })
 
   it('names a bounded provider task instead of leaving the Agent identifiers blank', async () => {

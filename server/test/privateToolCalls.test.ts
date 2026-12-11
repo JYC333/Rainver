@@ -61,3 +61,71 @@ describe("createPrivateToolCallFilter tracking bounds", () => {
     expect(filter(withIdOutput)).toBe(withIdOutput);
   });
 });
+
+describe("captured browser images", () => {
+  it("reduces a file-viewing call that names a Host-saved capture, including its image output", () => {
+    const filter = createPrivateToolCallFilter();
+    const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+    const start = event({ sessionUpdate: "tool_call", toolCallId: "read", title: `Read ${path}`, kind: "read", rawInput: { file_path: path } });
+    expect(updateOf(filter(start))).toEqual({ sessionUpdate: "tool_call", toolCallId: "read", kind: "read", title: "browser.page.use" });
+    const image = event({ sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed",
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: "iVBORw0KGgo" } }] });
+    expect(updateOf(filter(image))).toEqual({ sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", title: "browser.page.use" });
+  });
+
+  const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+  const reduced = { sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed", title: "browser.page.use" };
+
+  it("reduces a call that names the capture only in its locations, with its later raw output", () => {
+    const filter = createPrivateToolCallFilter();
+    const start = event({ sessionUpdate: "tool_call", toolCallId: "view", status: "pending", title: "View Image", kind: "read", locations: [{ path }] });
+    expect(updateOf(filter(start))).toEqual({ sessionUpdate: "tool_call", toolCallId: "view", status: "pending", kind: "read", title: "browser.page.use" });
+    const later = event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed",
+      rawOutput: { type: "image", mime_type: "image/png", data: "iVBORw0KGgo" }, content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: "iVBORw0KGgo" } }] });
+    expect(updateOf(filter(later))).toEqual(reduced);
+  });
+
+  it("reduces an update whose locations, content or raw output first names the capture, and every later update", () => {
+    for (const naming of [{ locations: [{ path, line: 1 }] }, { content: [{ type: "diff", path, oldText: null, newText: "x" }] },
+      { content: [{ type: "content", content: { type: "text", text: `saved ${path}` } }] }, { rawOutput: { output: `opened ${path}` } },
+      { raw_output: `${path}\n` }]) {
+      const filter = createPrivateToolCallFilter();
+      const start = event({ sessionUpdate: "tool_call", toolCallId: "view", status: "pending", title: "Tool" });
+      expect(filter(start)).toBe(start);
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "in_progress", ...naming }))))
+        .toEqual({ ...reduced, status: "in_progress" });
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed", rawOutput: { data: "iVBORw0KGgo" } }))))
+        .toEqual(reduced);
+    }
+  });
+
+  it("withholds image output before the call names any file, keeps the call reduced and titles it once the path arrives", () => {
+    for (const image of [{ content: [{ type: "content", content: { type: "image", mimeType: "image/jpeg", data: "/9j/4AAQ" } }] },
+      { rawOutput: { data: "iVBORw0KGgoPIXELS" } }, { raw_output: "R0lGODlhAQABAA" }, { _meta: { image: "data:image/webp;base64,UklGRiQAAABXRUJQ" } }]) {
+      const filter = createPrivateToolCallFilter();
+      const start = event({ sessionUpdate: "tool_call", toolCallId: "view", status: "pending", title: "Tool" });
+      expect(filter(start)).toBe(start);
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "in_progress", ...image }))))
+        .toEqual({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "in_progress" });
+      // Later output without image data stays reduced; a late path attributes the call.
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "in_progress", rawOutput: "done" }))))
+        .toEqual({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "in_progress" });
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed", locations: [{ path }] })))).toEqual(reduced);
+      expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed", rawOutput: { data: "iVBORw0KGgo" } })))).toEqual(reduced);
+    }
+  });
+
+  it("recognises a capture named only in a top-level error", () => {
+    const filter = createPrivateToolCallFilter();
+    filter(event({ sessionUpdate: "tool_call", toolCallId: "view", status: "pending", title: "Tool" }));
+    expect(updateOf(filter(event({ sessionUpdate: "tool_call_update", toolCallId: "view", status: "completed", error: { message: `cannot open ${path}` } }))))
+      .toEqual(reduced);
+  });
+
+  it("keeps ordinary output that names no capture file", () => {
+    const filter = createPrivateToolCallFilter();
+    filter(event({ sessionUpdate: "tool_call", toolCallId: "ls", title: "ls", locations: [{ path: "/tmp/screenshot.png" }] }));
+    const output = event({ sessionUpdate: "tool_call_update", toolCallId: "ls", status: "completed", rawOutput: { output: "browser-page-use-capture.png notes.txt" } });
+    expect(filter(output)).toBe(output);
+  });
+});

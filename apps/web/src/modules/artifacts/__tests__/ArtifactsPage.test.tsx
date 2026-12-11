@@ -48,6 +48,41 @@ describe('ArtifactsPage', () => {
     vi.mocked(artifactsApi.list).mockResolvedValue({ items: [artifact('a-1', 'Context brief', 'context_brief')], total: 1, limit: 100, offset: 0 })
   })
 
+  it('keeps known artifact types available after applying a filter', async () => {
+    const report = artifact('a-1', 'Research report', 'report')
+    const notes = artifact('a-2', 'Meeting notes', 'notes')
+    vi.mocked(artifactsApi.list).mockImplementation(async params => {
+      const items = [report, notes].filter(item => !params?.artifact_type || item.artifact_type === params.artifact_type)
+      return { items, total: items.length, limit: 100, offset: 0 }
+    })
+    renderPage()
+    await screen.findByText('Research report')
+    fireEvent.click(screen.getByRole('button', { name: 'All types' }))
+    fireEvent.click(screen.getByRole('option', { name: 'report' }))
+    await waitFor(() => expect(screen.queryByText('Meeting notes')).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: 'report' }))
+    fireEvent.click(screen.getByRole('option', { name: 'notes' }))
+    expect(await screen.findByText('Meeting notes')).toBeInTheDocument()
+  })
+
+  it('loads older artifacts and returns to the first page when the type changes', async () => {
+    vi.mocked(artifactsApi.list).mockImplementation(async params => {
+      const offset = params?.offset ?? 0
+      const item = offset
+        ? artifact('old', 'Older report', 'report')
+        : artifact('recent', 'Recent report', 'report')
+      return { items: [item], total: params?.artifact_type ? 1 : 101, limit: 100, offset }
+    })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('Older report')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'All types' }))
+    fireEvent.click(screen.getByRole('option', { name: 'report' }))
+    expect(await screen.findByText('Recent report')).toBeInTheDocument()
+    expect(artifactsApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0, artifact_type: 'report' }))
+  })
+
   it('tells the person when the eval delta cannot be parsed instead of failing silently', async () => {
     const { container } = renderPage()
     expect(await screen.findByText('Context brief')).toBeInTheDocument()
@@ -69,7 +104,7 @@ describe('ArtifactsPage', () => {
     expect(artifactsApi.export).not.toHaveBeenCalled()
   })
 
-  it('removes the stale artifact when export reports revoked access', async () => {
+  it('explains the export failure and removes the stale artifact when access is revoked', async () => {
     vi.mocked(artifactsApi.export).mockRejectedValue(Object.assign(new Error('Access denied'), { status: 404 }))
     renderPage()
     const button = await screen.findByRole('button', { name: 'Export' })
@@ -77,6 +112,7 @@ describe('ArtifactsPage', () => {
     fireEvent.click(button)
     await waitFor(() => expect(screen.queryByText('Context brief')).not.toBeInTheDocument())
     expect(artifactsApi.list).toHaveBeenCalledTimes(2)
+    expect(toast.error).toHaveBeenCalledWith('This artifact is no longer available to export.')
   })
 
   it('refreshes a downgraded row to readable summary metadata with export disabled', async () => {
@@ -86,7 +122,20 @@ describe('ArtifactsPage', () => {
     vi.mocked(artifactsApi.list).mockResolvedValue({ items: [{ ...artifact('a-1', 'Context brief', 'context_brief'), exportable: false }], total: 1, limit: 100, offset: 0 })
     fireEvent.click(button)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Export' })).toBeDisabled())
+    expect(toast.error).toHaveBeenCalledWith('This artifact is no longer available to export.')
     expect(screen.getByText('Context brief')).toBeInTheDocument()
+  })
+
+  it('prevents adding an eleventh calibration draft', async () => {
+    renderPage()
+    fireEvent.change(await screen.findByLabelText('access_safety_proof'), { target: { value: 'Reviewed' } })
+    const add = screen.getByRole('button', { name: 'Add' })
+    for (let index = 0; index < 10; index += 1) fireEvent.click(add)
+
+    expect(add).toBeDisabled()
+    fireEvent.click(add)
+    expect(toast.success).toHaveBeenCalledTimes(10)
+    expect(screen.getByRole('button', { name: 'Save (10)' })).toBeEnabled()
   })
 
   it('filters the list to the generated report type, writes it to the URL, and ignores the stale unfiltered reload', async () => {
@@ -104,7 +153,10 @@ describe('ArtifactsPage', () => {
     renderPage()
     expect(await screen.findByText('Context brief')).toBeInTheDocument()
 
+    fireEvent.change(screen.getByDisplayValue('30'), { target: { value: '0.5' } })
+    fireEvent.change(screen.getByDisplayValue('200'), { target: { value: '2000' } })
     fireEvent.click(screen.getByRole('button', { name: 'Generate' }))
+    expect(knowledgeApi.diagnosticsReport).toHaveBeenCalledWith(expect.objectContaining({ window_days: 1, limit: 1000 }))
 
     expect(await screen.findByText('Eval report')).toBeInTheDocument()
     expect(screen.getByTestId('location')).toHaveTextContent('artifact_type=retrieval_eval_report')

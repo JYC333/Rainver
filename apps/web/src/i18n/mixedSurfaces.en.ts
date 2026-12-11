@@ -13,6 +13,22 @@ export const mixedSurfacesEn = {
     proposal_accept_superseded: 'Not applied: this request changed after the proposal was made, so the old approval no longer applies. Review the current proposal instead.',
     proposal_accept_expired: 'Not applied: this proposal expired before it was approved. Ask for the change again if it is still needed.',
     proposal_accept_failed: 'Not applied: the approved request could not be carried out.',
+    proposal_accept_restricted: {
+      task: {
+        gmail_share_required: "Not applied: this conversation includes Gmail reads not covered by a live grant for this Project that allows saving them (the mailbox owner's own consent, or the mailbox shared with the whole Project). Start a new conversation in this Project and read the mail there under a Project-wide share, or make the change on the Project Board.",
+        gmail_other_project: "Not applied: a Gmail read in this conversation belongs to another Project. Start a new conversation in this Project and read the mail there under a Project-wide share, or make the change on the Project Board.",
+        restricted_source: "Not applied: this conversation also holds other restricted data, or a read whose source cannot be verified. Start a new conversation in this Project and read the mail there under a Project-wide share, or make the change on the Project Board.",
+        conversation_not_eligible: "Not applied: changes from mail are saved only in the person's own turn, in a conversation of this Project whose readers all work in it. A Project editor can make the change on the Project Board.",
+        linked_write: "Not applied: a Task saved from mail cannot carry links or references. Save it without them.",
+      },
+      application: {
+        gmail_share_required: "Not applied: this conversation includes Gmail reads not covered by a live grant for this Project that allows saving them (the mailbox owner's own consent, or the mailbox shared with the whole Project). Start a new conversation in this Project and read the mail there under a Project-wide share, or enter the verified change in Applications or Contacts.",
+        gmail_other_project: "Not applied: a Gmail read in this conversation belongs to another Project. Start a new conversation in this Project and read the mail there under a Project-wide share, or enter the verified change in Applications or Contacts.",
+        restricted_source: "Not applied: this conversation also holds other restricted data, or a read whose source cannot be verified. Start a new conversation in this Project and read the mail there under a Project-wide share, or enter the verified change in Applications or Contacts.",
+        conversation_not_eligible: "Not applied: changes from mail are saved only in the person's own turn, in a conversation of this Project whose readers all work in it. A Project editor can enter the verified change in Applications or Contacts.",
+        linked_write: "Not applied: a Task saved from mail cannot carry links or references. Save it without them.",
+      },
+    },
     security: {
       load_failed: 'Security information is temporarily unavailable.',
       verification_expired: 'Verification expired. Verify your identity again to continue.',

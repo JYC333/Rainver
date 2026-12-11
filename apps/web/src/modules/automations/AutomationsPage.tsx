@@ -1,16 +1,21 @@
+import { Textarea } from '../../components/ui/textarea'
 import { useState, useEffect, useId, useRef } from 'react'
 import { Archive, Clock, Loader2, Pause, Play, Plus, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
 import { AUTOMATION_TARGET_TYPES, automationTargetDefinition, type JsonValue } from '@rainver/protocol'
 import { automationsApi, agentsApi, evolutionApi, projectsApi } from '../../api/client'
 import type { AutomationOut, AutomationTargetType, AutomationTriggerType, AgentOut, EvolvableAsset, EvolvableAssetVersion, Project, WorkflowExecutionSummary } from '../../types/api'
+import { isCommandOutcomeUnknown } from '../../api/conversation'
+import { useMountedSession } from '../../hooks/useMountedSession'
 import { useSpace } from '../../contexts/SpaceContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { SpaceLink } from '../../core/spaceNav'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
+import { Select } from '../../components/ui/select'
 import { Input } from '../../components/ui/input'
 import { Badge, StatusBadge } from '../../components/ui/badge'
+import { loadAllPages } from '../../lib/loadAllPages'
 import { errMsg } from '../../lib/utils'
 import { formatDateTime } from '../../i18n/format'
 import i18n, { useAppTranslation } from '../../i18n'
@@ -26,10 +31,6 @@ const CRON_PRESETS: { label: string; expr: string }[] = [
 
 const fieldLabel = 'text-[11px] font-medium text-muted-foreground uppercase tracking-wider'
 const selectCls = 'flex h-9 w-full rounded-md border border-border bg-input px-3 text-sm'
-
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
-}
 
 function cfgString(cfg: Record<string, unknown> | null, key: string): string {
   const v = cfg?.[key]
@@ -71,16 +72,12 @@ function defaultName(target: AutomationTargetType): string {
   return 'Automation'
 }
 
-function isAutomationOut(value: unknown): value is AutomationOut {
-  return Boolean(value && typeof value === 'object' && 'id' in value && 'name' in value && 'status' in value)
-}
-
-function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreate }: {
+function AddAutomationForm({ agents, projects, workflowAssets, onAdded, spaceId }: {
   agents: AgentOut[]
   projects: Project[]
   workflowAssets: EvolvableAsset[]
   onAdded: (automation: AutomationOut) => void
-  canCreate: boolean
+  spaceId: string | null
 }) {
   const [expanded, setExpanded] = useState(false)
   const [name, setName] = useState('')
@@ -100,16 +97,20 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
   const [workflowVersions, setWorkflowVersions] = useState<EvolvableAssetVersion[]>([])
   const [saving, setSaving] = useState(false)
 
+  const inScope = useMountedSession()
+  const pending = useRef(false)
+  const retry = useRef<{ body: string; key: string } | null>(null)
   const selectedWorkflowAsset = workflowAssets.find(asset => asset.asset_key === workflowAssetKey) ?? null
 
   useEffect(() => {
     if (!selectedWorkflowAsset) { setWorkflowVersions([]); setWorkflowVersionId(''); return }
     let active = true
-    void evolutionApi.assetVersions(selectedWorkflowAsset.id).then(versions => { if (active) setWorkflowVersions(versions.filter(version => ['approved', 'candidate', 'testing'].includes(version.status))) }).catch(err => { if (active) toast.error(errMsg(err)) })
+    void evolutionApi.assetVersions(selectedWorkflowAsset.id).then(versions => { if (active && inScope()) setWorkflowVersions(versions.filter(version => ['approved', 'candidate', 'testing'].includes(version.status))) }).catch(err => { if (active && inScope()) toast.error(errMsg(err)) })
     return () => { active = false }
-  }, [selectedWorkflowAsset])
+  }, [selectedWorkflowAsset, inScope])
 
   function reset() {
+    retry.current = null
     setName(''); setAgentId(''); setProjectId(''); setTargetType('agent_run'); setTriggerType('schedule')
     setCron('0 9 * * *'); setTimezone(BROWSER_TZ); setPrompt(''); setCreatePacket(false); setIncludeMemoryMaintenance(true); setWorkflowAssetKey(''); setWorkflowVersionId(''); setWorkflowResolution('pin'); setWorkflowInputJson('{}'); setWorkflowVersions([]); setExpanded(false)
   }
@@ -133,7 +134,8 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!canCreate) { toast.error('Select an operational space first'); return }
+    if (pending.current || !inScope()) return
+    if (!spaceId) { toast.error('Select an operational space first'); return }
     if (!agentId) { toast.error('Pick an agent for this automation'); return }
     if (triggerType === 'schedule' && !cron.trim()) { toast.error('A cron expression is required'); return }
     if (targetType === 'workflow') {
@@ -163,28 +165,39 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
       config.input_json = JSON.parse(workflowInputJson)
     }
 
+    const body = {
+      name: name.trim() || defaultName(targetType),
+      agent_id: agentId,
+      project_id: bindsProject(targetType) && projectId ? projectId : undefined,
+      trigger_type: triggerType,
+      config_json: config,
+    }
+    const serialized = JSON.stringify(body)
+    const attempt = retry.current?.body === serialized
+      ? retry.current
+      : { body: serialized, key: crypto.randomUUID() }
+    retry.current = attempt
+    pending.current = true
     setSaving(true)
     try {
-      const automation = await automationsApi.create({
-        name: name.trim() || defaultName(targetType),
-        agent_id: agentId,
-        project_id: (targetType === 'agent_run' || targetType === 'workflow') && projectId ? projectId : undefined,
-        trigger_type: triggerType,
-        config_json: config,
-      })
+      const automation = await automationsApi.create(body, attempt.key, { spaceId })
+      if (!inScope()) return
       toast.success('Automation created')
       reset()
       onAdded(automation)
     } catch (err) {
+      if (!inScope()) return
+      if (!isCommandOutcomeUnknown(err)) retry.current = null
       toast.error(errMsg(err))
     } finally {
-      setSaving(false)
+      pending.current = false
+      if (inScope()) setSaving(false)
     }
   }
 
   if (!expanded) {
     return (
-      <Button variant="outline" size="sm" onClick={() => setExpanded(true)} disabled={!canCreate}>
+      <Button variant="outline" size="sm" onClick={() => setExpanded(true)} disabled={!spaceId}>
         <Plus className="size-3.5 mr-1.5" />
         New automation
       </Button>
@@ -192,10 +205,11 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-3 p-4 border border-border rounded-lg bg-accent/30">
+    <form onSubmit={handleSubmit}>
+      <fieldset disabled={saving} className="space-y-3 p-4 border border-border rounded-lg bg-accent/30">
       <div className="space-y-1.5">
         <label className={fieldLabel}>Agent</label>
-        <select value={agentId} onChange={e => setAgentId(e.target.value)} className={selectCls}>
+        <select aria-label="Agent" value={agentId} onChange={e => setAgentId(e.target.value)} className={selectCls}>
           <option value="">Select an agent…</option>
           {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
         </select>
@@ -209,12 +223,19 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
 
       <div className="space-y-1.5">
         <label className={fieldLabel}>Target</label>
-        <select value={targetType} onChange={e => handleTargetChange(e.target.value as AutomationTargetType)} className={selectCls}>
-          <option value="agent_run">Agent run</option>
-          <option value="knowledge_retrieval_maintenance">Knowledge maintenance scan</option>
-          <option value="context_ops_review_cycle">Context Review Cycle</option>
-          <option value="workflow">Workflow</option>
-        </select>
+        <Select
+          ariaLabel="Target"
+          overlay
+          value={targetType}
+          disabled={saving}
+          onChange={value => handleTargetChange(value as AutomationTargetType)}
+          options={[
+            { value: 'agent_run', label: 'Agent run' },
+            { value: 'knowledge_retrieval_maintenance', label: 'Knowledge maintenance scan' },
+            { value: 'context_ops_review_cycle', label: 'Context Review Cycle' },
+            { value: 'workflow', label: 'Workflow' },
+          ]}
+        />
       </div>
 
       {(targetType === 'agent_run' || targetType === 'workflow') && (
@@ -228,7 +249,45 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
         </div>
       )}
 
-      {targetType === 'workflow' && <div className="space-y-3 rounded-md border border-border p-3"><div className="space-y-1.5"><label className={fieldLabel}>Workflow template</label><select value={workflowAssetKey} onChange={e => { setWorkflowAssetKey(e.target.value); setWorkflowVersionId('') }} className={selectCls}><option value="">Select workflow…</option>{workflowAssets.map(asset => <option key={asset.id} value={asset.asset_key}>{asset.display_name}</option>)}</select></div><div className="grid gap-3 md:grid-cols-2"><div className="space-y-1.5"><label className={fieldLabel}>Resolution</label><select value={workflowResolution} onChange={e => setWorkflowResolution(e.target.value as 'pin' | 'follow')} className={selectCls} disabled={triggerType === 'schedule'}><option value="pin">Pin version</option><option value="follow">Follow approved version</option></select></div><div className="space-y-1.5"><label className={fieldLabel}>Version</label><select value={workflowVersionId} onChange={e => setWorkflowVersionId(e.target.value)} className={selectCls} disabled={workflowResolution !== 'pin'}><option value="">Select version…</option>{workflowVersions.map(version => <option key={version.id} value={version.id}>v{version.version} · {version.status}</option>)}</select></div></div><div className="space-y-1.5"><label className={fieldLabel}>Workflow input JSON</label><textarea value={workflowInputJson} onChange={e => setWorkflowInputJson(e.target.value)} rows={5} className="flex w-full rounded-md border border-border bg-input px-3 py-2 font-mono text-xs" /></div>{triggerType === 'schedule' && <p className="text-xs text-muted-foreground">Scheduled workflow automations are pinned so future executions remain reproducible.</p>}</div>}
+      {targetType === 'workflow' && (
+        <div className="space-y-3 rounded-md border border-border p-3">
+          <div className="space-y-1.5">
+            <label className={fieldLabel}>Workflow template</label>
+            <select aria-label="Workflow template" value={workflowAssetKey} onChange={e => { setWorkflowAssetKey(e.target.value); setWorkflowVersionId('') }} className={selectCls}>
+              <option value="">Select workflow…</option>
+              {workflowAssets.map(asset => <option key={asset.id} value={asset.asset_key}>{asset.display_name}</option>)}
+            </select>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className={fieldLabel}>Resolution</label>
+              <Select
+                ariaLabel="Resolution"
+                overlay
+                value={workflowResolution}
+                disabled={saving || triggerType === 'schedule'}
+                onChange={value => setWorkflowResolution(value as 'pin' | 'follow')}
+                options={[
+                  { value: 'pin', label: 'Pin version' },
+                  { value: 'follow', label: 'Follow approved version' },
+                ]}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className={fieldLabel}>Version</label>
+              <select aria-label="Version" value={workflowVersionId} onChange={e => setWorkflowVersionId(e.target.value)} className={selectCls} disabled={workflowResolution !== 'pin'}>
+                <option value="">Select version…</option>
+                {workflowVersions.map(version => <option key={version.id} value={version.id}>v{version.version} · {version.status}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <label className={fieldLabel}>Workflow input JSON</label>
+            <Textarea aria-label="Workflow input JSON" value={workflowInputJson} onChange={e => setWorkflowInputJson(e.target.value)} rows={5} className="font-mono text-xs" />
+          </div>
+          {triggerType === 'schedule' && <p className="text-xs text-muted-foreground">Scheduled workflow automations are pinned so future executions remain reproducible.</p>}
+        </div>
+      )}
 
       <div className="space-y-1.5">
         <label className={fieldLabel}>Name</label>
@@ -242,10 +301,17 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
 
       <div className="space-y-1.5">
         <label className={fieldLabel}>Trigger</label>
-        <select value={triggerType} onChange={e => handleTriggerChange(e.target.value as AutomationTriggerType)} className={selectCls}>
-          <option value="schedule">Schedule (cron)</option>
-          <option value="manual">Manual only</option>
-        </select>
+        <Select
+          ariaLabel="Trigger"
+          overlay
+          value={triggerType}
+          disabled={saving}
+          onChange={value => handleTriggerChange(value as AutomationTriggerType)}
+          options={[
+            { value: 'schedule', label: 'Schedule (cron)' },
+            { value: 'manual', label: 'Manual only' },
+          ]}
+        />
       </div>
 
       {triggerType === 'schedule' && (
@@ -267,7 +333,7 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
             <label className={fieldLabel}>Timezone</label>
             <Input value={timezone} onChange={e => setTimezone(e.target.value)} placeholder="UTC" className="font-mono text-sm" />
           </div>
-          {targetType === 'agent_run' ? (
+          {automationTargetDefinition(targetType)?.credential_grant_required ? (
             <div className="flex items-start gap-2 text-xs text-muted-foreground p-2 rounded-md bg-amber-500/10">
               <ShieldCheck className="size-3.5 mt-0.5 shrink-0 text-amber-600" />
               <span>Creating a schedule pre-authorizes this automation to run unattended with the agent's configured credentials. Archiving it revokes that authorization.</span>
@@ -284,11 +350,11 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
       {targetType === 'agent_run' ? (
         <div className="space-y-1.5">
           <label className={fieldLabel}>Prompt (optional)</label>
-          <textarea value={prompt} onChange={e => setPrompt(e.target.value)} rows={3}
+          <Textarea aria-label="Prompt (optional)" value={prompt} onChange={e => setPrompt(e.target.value)} rows={3}
             placeholder="What should the agent do on each run?"
-            className="flex w-full rounded-md border border-border bg-input px-3 py-2 text-sm" />
+            className="min-h-0" />
         </div>
-      ) : (
+      ) : (targetType === 'knowledge_retrieval_maintenance' || targetType === 'context_ops_review_cycle') && (
         <div className="space-y-2">
           <label className="flex items-start gap-2 text-sm">
             <input
@@ -317,32 +383,53 @@ function AddAutomationForm({ agents, projects, workflowAssets, onAdded, canCreat
         <Button type="submit" size="sm" disabled={saving}>{saving ? <Loader2 className="size-3.5 animate-spin" /> : 'Create'}</Button>
         <Button type="button" size="sm" variant="outline" onClick={reset}>Cancel</Button>
       </div>
+      </fieldset>
     </form>
   )
 }
 
-function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
+function AutomationCard({ auto, agentName, project, writableProjects, onChanged }: {
   auto: AutomationOut
   agentName: string
-  projectName: string | null
-  projects: Project[]
-  onChanged: (updated?: AutomationOut) => void
+  project: Project | undefined
+  writableProjects: Project[]
+  onChanged: (updated: AutomationOut) => void
 }) {
   const { t } = useAppTranslation()
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState<'fire' | 'status' | 'binding' | null>(null)
+  const detailRevision = useRef(0)
+  const inScope = useMountedSession()
   const fireWait = useRef<AbortController | null>(null)
   const [projectDraft, setProjectDraft] = useState(auto.project_id ?? '')
-  const [savingProject, setSavingProject] = useState(false)
   const [executions, setExecutions] = useState<WorkflowExecutionSummary[]>([])
   const isSchedule = auto.trigger_type === 'schedule'
   const archived = auto.status === 'archived'
   const target = automationTarget(auto)
   const { currentUser } = useAuth()
   // Only the owner changes an Automation's content, Project or enablement.
-  // A Space owner/admin who cannot read it gets the operations view: they may
-  // pause or archive it, and see nothing of what it runs.
   const isOwner = currentUser?.id === auto.owner_user_id
   const opsOnly = auto.access === 'ops'
+  const { spaces } = useSpace()
+  const role = spaces.find(space => space.id === auto.space_id)?.role
+  const admin = role === 'owner' || role === 'admin'
+  const projectName = project?.name ?? (auto.project_id ? t('activity_ui.queue.project') : undefined)
+  const projectActive = project?.status === 'active'
+  const projectWritable = projectActive && project.current_user_can_write === true
+  const canUseBinding = !auto.project_id || projectWritable
+  // Match the target branches of ruleAutomation, in addition to the service's
+  // Project writer and content-access checks. The server rechecks every write.
+  const selfService = isOwner && (role === 'member' || role === 'reviewer')
+    && (target === 'autonomous_tick' || target === 'information_digest')
+  const allowedTarget = admin || selfService || (target === 'agent_run' && projectWritable)
+  const canConfigure = isOwner && !opsOnly && canUseBinding && allowedTarget
+  const canRun = !opsOnly && (isOwner || !!auto.project_id) && canUseBinding && allowedTarget && auto.status === 'active'
+  // Only the non-owner administrator path returns a redacted update receipt.
+  // The repository requires any bound Project to be active in both paths.
+  const canStop = canConfigure || (!isOwner && admin && (!auto.project_id || projectActive))
+  // A member may bind a personal agent_run to a writable Project. Update
+  // evaluates the destination, or the old Project when clearing the binding.
+  const canEditBinding = !opsOnly && isOwner && canUseBinding && bindsProject(target)
+    && (admin || (target === 'agent_run' && writableProjects.length > 0))
 
   useEffect(() => () => fireWait.current?.abort(), [auto.id, auto.space_id])
 
@@ -357,27 +444,29 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
     return () => { active = false }
   }, [auto.id, target, opsOnly])
 
-  async function act(fn: () => Promise<unknown>, ok: string) {
-    setBusy(true)
+  async function refreshAfterFire() {
+    const revision = ++detailRevision.current
     try {
-      const result = await fn()
-      toast.success(ok)
-      onChanged(isAutomationOut(result) ? result : undefined)
+      const updated = await automationsApi.get(auto.id)
+      if (inScope() && revision === detailRevision.current) onChanged(updated)
+    } catch (err) {
+      if (inScope() && revision === detailRevision.current) toast.error(errMsg(err))
     }
-    catch (err) { toast.error(errMsg(err)) }
-    finally { setBusy(false) }
   }
 
-  async function saveProjectBinding() {
-    setSavingProject(true)
+  async function update(body: Parameters<typeof automationsApi.update>[1], ok: string) {
+    setBusy('project_id' in body ? 'binding' : 'status')
     try {
-      const updated = await automationsApi.update(auto.id, { project_id: projectDraft || null })
-      toast.success(projectDraft ? 'Project binding updated' : 'Project binding cleared')
+      const updated = await automationsApi.update(auto.id, body)
+      if (!inScope()) return
+      // A detail read started before this write can still describe the old row.
+      detailRevision.current++
       onChanged(updated)
+      toast.success(ok)
     } catch (err) {
-      toast.error(errMsg(err))
+      if (inScope()) toast.error(errMsg(err))
     } finally {
-      setSavingProject(false)
+      if (inScope()) setBusy(null)
     }
   }
 
@@ -385,7 +474,9 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
     <Card>
       <div className="flex items-start justify-between mb-2">
         <div className="flex items-center gap-2 flex-wrap">
-          <CardTitle>{opsOnly ? "Another member's automation" : auto.name}</CardTitle>
+          <CardTitle>{opsOnly
+            ? t(isOwner ? 'management_ui.automations.own_restricted' : 'management_ui.automations.other_restricted')
+            : auto.name}</CardTitle>
           <Badge variant="muted" className="text-[10px]">
             {shortTargetLabel(target)}
           </Badge>
@@ -401,8 +492,8 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
       {isSchedule && (
         <div className="text-xs text-muted-foreground space-y-0.5 mb-3">
           <p>Cron: <span className="font-mono text-foreground">{cfgString(auto.config_json, 'cron') || '—'}</span> <span className="font-mono">({cfgString(auto.config_json, 'timezone') || 'UTC'})</span></p>
-          <p>Next run: <span className="text-foreground">{fmt(auto.next_run_at)}</span></p>
-          <p>Last fired: {fmt(auto.last_fired_at)}</p>
+          <p>Next run: <span className="text-foreground">{formatDateTime(auto.next_run_at)}</span></p>
+          <p>Last fired: {formatDateTime(auto.last_fired_at)}</p>
         </div>
       )}
       {cfgString(auto.config_json, 'prompt') && (
@@ -410,25 +501,28 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
       )}
       {opsOnly && (
         <p className="text-xs mb-3 text-muted-foreground">
-          You can pause or archive this automation. Its prompt, configuration and results belong to its owner.
+          {t('management_ui.automations.details_restricted')}
         </p>
       )}
-      {bindsProject(target) && !archived && isOwner && (
+      {project?.status === 'archived' && (
+        <p className="text-xs mb-3 text-muted-foreground">{t('management_ui.automations.project_archived')}</p>
+      )}
+      {canEditBinding && !archived && (
         <div className="flex flex-wrap items-end gap-2 mb-3">
           <label className="min-w-48 flex-1 space-y-1">
             <span className={fieldLabel}>Project binding</span>
-            <select value={projectDraft} onChange={e => setProjectDraft(e.target.value)} className={selectCls}>
+            <select disabled={!!busy} value={projectDraft} onChange={e => setProjectDraft(e.target.value)} className={selectCls}>
               <option value="">No project</option>
-              {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              {writableProjects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </label>
           <Button
             size="sm"
             variant="outline"
-            disabled={savingProject || projectDraft === (auto.project_id ?? '')}
-            onClick={saveProjectBinding}
+            disabled={!!busy || projectDraft === (auto.project_id ?? '')}
+            onClick={() => update({ project_id: projectDraft || null }, projectDraft ? 'Project binding updated' : 'Project binding cleared')}
           >
-            {savingProject ? <Loader2 className="size-3.5 animate-spin" /> : 'Save'}
+            {busy === 'binding' ? <Loader2 className="size-3.5 animate-spin" /> : 'Save'}
           </Button>
         </div>
       )}
@@ -450,17 +544,17 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
       {target === 'workflow' && (
         <div className="mb-3 rounded-md border border-border p-3">
           <div className="flex items-center justify-between gap-2"><p className="text-xs font-medium">Workflow executions</p><span className="text-[10px] text-muted-foreground">{executions.length} recent</span></div>
-          {executions.length === 0 ? <p className="mt-2 text-xs text-muted-foreground">No Workflow Execution has been fired yet.</p> : <div className="mt-2 space-y-1.5">{executions.map(execution => <div key={execution.workflow_execution_id} className="flex flex-wrap items-center justify-between gap-2 text-xs"><span className="font-mono text-muted-foreground">{execution.workflow_execution_id.slice(0, 8)}…</span><span>{execution.completed_node_count}/{execution.node_count} nodes</span><StatusBadge status={execution.status} /><span className="text-muted-foreground">{fmt(execution.created_at)}</span>{execution.root_run_id && <SpaceLink to={`/runs/${execution.root_run_id}`} className="text-accent-foreground hover:underline">root run</SpaceLink>}</div>)}</div>}
+          {executions.length === 0 ? <p className="mt-2 text-xs text-muted-foreground">No Workflow Execution has been fired yet.</p> : <div className="mt-2 space-y-1.5">{executions.map(execution => <div key={execution.workflow_execution_id} className="flex flex-wrap items-center justify-between gap-2 text-xs"><span>{execution.completed_node_count}/{execution.node_count} nodes</span><StatusBadge status={execution.status} /><span className="text-muted-foreground">{formatDateTime(execution.created_at)}</span>{execution.root_run_id && <SpaceLink to={`/runs/${execution.root_run_id}`} className="text-accent-foreground hover:underline">root run</SpaceLink>}</div>)}</div>}
         </div>
       )}
 
       {!archived && (
         <div className="flex gap-2">
-          {!opsOnly && <Button size="sm" variant="outline" disabled={busy}
+          {canRun && <Button size="sm" variant="outline" disabled={!!busy}
             onClick={async () => {
               const wait = new AbortController()
               fireWait.current = wait
-              setBusy(true)
+              setBusy('fire')
               try {
                 // Nothing supplied: "Run now" runs the automation's own
                 // configured prompt, which the server reads from the
@@ -471,33 +565,34 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
                 if (wait.signal.aborted) return
                 if (result.skipped) toast.info(result.skip_reason ? `Skipped — ${result.skip_reason}` : 'Skipped')
                 else toast.success(spawnsRuns(target) ? t('management_ui.automations.run_queued') : t('management_ui.automations.completed'))
-                onChanged()
+                void refreshAfterFire()
               } catch (err) {
                 if (!wait.signal.aborted) toast.error(errMsg(err))
               } finally {
                 if (fireWait.current === wait) {
                   fireWait.current = null
-                  if (!wait.signal.aborted) setBusy(false)
+                  if (!wait.signal.aborted) setBusy(null)
                 }
               }
             }}>
             <Play className="size-3.5 mr-1" /> {t('management_ui.automations.run_now')}
           </Button>}
-          {auto.status === 'active' ? (
-            <Button size="sm" variant="outline" disabled={busy}
-              onClick={() => act(() => automationsApi.update(auto.id, { status: 'paused' }), 'Paused')}>
+          {canStop && auto.status === 'active' && (
+            <Button size="sm" variant="outline" disabled={!!busy}
+              onClick={() => update({ status: 'paused' }, 'Paused')}>
               <Pause className="size-3.5 mr-1" /> Pause
             </Button>
-          ) : isOwner && (
-            <Button size="sm" variant="outline" disabled={busy}
-              onClick={() => act(() => automationsApi.update(auto.id, { status: 'active' }), 'Resumed')}>
+          )}
+          {canConfigure && auto.status === 'paused' && (
+            <Button size="sm" variant="outline" disabled={!!busy}
+              onClick={() => update({ status: 'active' }, 'Resumed')}>
               <Play className="size-3.5 mr-1" /> Resume
             </Button>
           )}
-          <Button size="sm" variant="outline" disabled={busy} className="text-red-500"
-            onClick={() => act(() => automationsApi.update(auto.id, { status: 'archived' }), 'Archived')}>
+          {canStop && <Button aria-label="Archive" size="sm" variant="outline" disabled={!!busy} className="text-red-500"
+            onClick={() => update({ status: 'archived' }, 'Archived')}>
             <Archive className="size-3.5" />
-          </Button>
+          </Button>}
         </div>
       )}
     </Card>
@@ -506,6 +601,13 @@ function AutomationCard({ auto, agentName, projectName, projects, onChanged }: {
 
 export default function AutomationsPage() {
   const { activeSpaceId, activeSpaceName } = useSpace()
+  return <SpaceAutomationsPage key={activeSpaceId ?? ''} spaceId={activeSpaceId} spaceName={activeSpaceName} />
+}
+
+function SpaceAutomationsPage({ spaceId, spaceName }: { spaceId: string | null; spaceName?: string | null }) {
+  const { t } = useAppTranslation()
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [autos, setAutos] = useState<AutomationOut[]>([])
   const [agents, setAgents] = useState<AgentOut[]>([])
   const [projects, setProjects] = useState<Project[]>([])
@@ -521,39 +623,37 @@ export default function AutomationsPage() {
     })
   }
 
-  async function refreshAutomation(id: string) {
-    try {
-      upsertAutomation(await automationsApi.get(id))
-    } catch (error) {
-      toast.error(errMsg(error))
-    }
-  }
-
-  useEffect(() => { loadAll() }, [activeSpaceId])
-
-  async function loadAll() {
-    setLoading(true)
-    try {
-      if (!activeSpaceId) { setAutos([]); setAgents([]); setProjects([]); setWorkflowAssets([]); return }
-      const [a, ag, pr, assets] = await Promise.all([
-        automationsApi.list(),
-        agentsApi.list(),
-        projectsApi.list({ status: 'active' }),
-        evolutionApi.assets({ asset_type: 'workflow_template' }),
-      ])
-      setAutos(a)
-      setAgents(ag)
-      setProjects(pr.items)
-      setWorkflowAssets(assets)
-    } catch (err) {
-      toast.error(errMsg(err))
-    } finally {
+  useEffect(() => {
+    let current = true
+    if (!spaceId) {
       setLoading(false)
+      return
     }
-  }
 
-  const agentName = (id: string) => agents.find(a => a.id === id)?.name ?? id.slice(0, 8)
-  const projectName = (id: string | null) => (id ? projects.find(p => p.id === id)?.name ?? id.slice(0, 8) : null)
+    const controller = new AbortController()
+    void Promise.all([
+      automationsApi.list(),
+      agentsApi.list(),
+      loadAllPages<Project>((limit, offset) => projectsApi.list({ limit, offset }, { spaceId, signal: controller.signal })),
+      evolutionApi.assets({ asset_type: 'workflow_template' }),
+    ]).then(([automations, availableAgents, availableProjects, assets]) => {
+      if (!current) return
+      setAutos(automations)
+      setAgents(availableAgents)
+      setProjects(availableProjects)
+      setWorkflowAssets(assets)
+    }).catch(() => {
+      if (current) setLoadFailed(true)
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+
+    return () => { current = false; controller.abort() }
+  }, [spaceId, loadAttempt])
+
+  const agentName = (id: string) => agents.find(a => a.id === id)?.name ?? t('conversation_ui.preflight.unknown_agent')
+  const activeProjects = projects.filter(project => project.status === 'active')
+  const writableProjects = activeProjects.filter(project => project.current_user_can_write === true)
   const visible = autos.filter(a => a.status !== 'archived')
 
   return (
@@ -564,8 +664,8 @@ export default function AutomationsPage() {
         </div>
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Automations</h1>
-          <p className="text-sm text-muted-foreground">Schedule agent runs or Knowledge maintenance scans, or keep them manual-only.</p>
-          <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
+          <p className="text-sm text-muted-foreground">Run agents, workflows, Knowledge maintenance scans, and Context Review Cycles manually or on a schedule.</p>
+          <p className="text-xs text-muted-foreground">Viewing: {spaceName ?? 'No operational space name available'}</p>
         </div>
       </div>
 
@@ -573,14 +673,23 @@ export default function AutomationsPage() {
         <div className="flex items-center justify-center py-12 text-muted-foreground">
           <Loader2 className="size-5 animate-spin mr-2" /> Loading…
         </div>
+      ) : loadFailed ? (
+        <Card className="flex flex-wrap items-center gap-3 p-4">
+          <p role="alert" className="text-sm text-destructive">{t('management_ui.automations.load_failed')}</p>
+          <Button size="sm" variant="outline" onClick={() => {
+            setLoading(true)
+            setLoadFailed(false)
+            setLoadAttempt(attempt => attempt + 1)
+          }}>{t('pagination.retry')}</Button>
+        </Card>
       ) : (
         <div className="space-y-4">
-          <AddAutomationForm agents={agents} projects={projects} workflowAssets={workflowAssets} onAdded={upsertAutomation} canCreate={Boolean(activeSpaceId)} />
+          <AddAutomationForm agents={agents} projects={activeProjects} workflowAssets={workflowAssets} onAdded={upsertAutomation} spaceId={spaceId} />
           {visible.length === 0 ? (
             <Card>
               <p className="text-sm text-muted-foreground p-4">
-                {activeSpaceId
-                  ? 'No automations yet. Create one to run an agent or Knowledge maintenance scan.'
+                {spaceId
+                  ? 'No automations yet.'
                   : 'Select an operational space to manage automations.'}
               </p>
             </Card>
@@ -590,9 +699,9 @@ export default function AutomationsPage() {
                 key={a.id}
                 auto={a}
                 agentName={agentName(a.agent_id)}
-                projectName={projectName(a.project_id)}
-                projects={projects}
-                onChanged={updated => updated ? upsertAutomation(updated) : void refreshAutomation(a.id)}
+                project={projects.find(project => project.id === a.project_id)}
+                writableProjects={writableProjects}
+                onChanged={upsertAutomation}
               />
             ))
           )}

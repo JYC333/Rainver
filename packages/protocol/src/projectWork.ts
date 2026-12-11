@@ -113,6 +113,7 @@ export const PROJECT_WORK_EVENT_KINDS = [
   "agent.persona_revised",
   // The reversal, which is itself a row rather than a deletion.
   "memory.archived",
+  "opportunity.matched",
   "agent.persona_restored",
 ] as const;
 export const ProjectWorkEventKindSchema = z.enum(PROJECT_WORK_EVENT_KINDS);
@@ -182,6 +183,9 @@ export const ProjectBoardCardSchema = z
     priority: z.string(),
     risk_level: z.string(),
     due_at: ISODateTimeSchema.nullable(),
+    due_date_only: z.boolean().optional(),
+    /** The Task's existing earliest start, an instant; omitted by older servers. */
+    start_after: ISODateTimeSchema.nullable().optional(),
     updated_at: ISODateTimeSchema,
     completed_at: ISODateTimeSchema.nullable().optional(),
     /**
@@ -392,9 +396,10 @@ const ProjectWorkUpdateBaseSchema = z.object({
    * Agent did.
    */
   subject: z
-    .object({ type: z.enum(["task", "inquiry_thread", "memory_entry"]), id: IdSchema, title: z.string() })
+    .object({ type: z.enum(["task", "inquiry_thread", "memory_entry", "activity"]), id: IdSchema, title: z.string() })
     .strict()
     .nullable(),
+  target_path: z.string().optional(),
   undo: ProjectWorkUpdateUndoSchema.nullable(),
   /**
    * What this update replaced, when it replaced something a person would want

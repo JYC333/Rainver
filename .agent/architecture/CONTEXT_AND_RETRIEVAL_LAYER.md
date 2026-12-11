@@ -215,6 +215,8 @@ second-stage post-processing pass over those candidate items only.
 All run only over the already-revalidated visible set (invariant 2), route through
 ADR 0008 task policies, degrade to deterministic behavior on any failure, and
 write pointer-only audit.
+Single-attempt retrieval calls still select the first configured task provider
+and model. A failed send ends that stage without trying another provider.
 
 - **Reranker** — post-fusion relevance judge over the visible top-N; space-setting
   gated; native rerank endpoint with a chat-prompt fallback. The payload is bounded
@@ -226,6 +228,8 @@ write pointer-only audit.
   instead of spending the budget on the first few and leaving the rest
   title-only. The chat-prompt fallback cuts each excerpt further to its own
   snippet cap. `trace.rerank.moved` / `.truncated` record the aggregate outcome.
+  Only candidates that still revalidate the same just before the send are sent
+  (see the Source policy paragraph below); none left records `sent: 0`.
 - **Embedding backfill** — a claimed chunk whose sources' egress policy does not
   let it reach the embedding provider is set aside under the current policy
   generation (`retrieval_chunks.embedding_blocked_generation`). The claim passes
@@ -272,6 +276,204 @@ write pointer-only audit.
   artifacts; accepting that packet creates child pending proposals, not canonical
   claim rows. Memory and Project brief routes stay separate and are scoped to
   `memory_entry` and `project_public_summary` respectively.
+
+### Managed Project summary tool sends
+
+Managed Run tools `project.summary.search` and `project.summary.brief` use
+the physical send hook for each server-side query embedding, rerank and
+synthesis fetch. Admission takes the shared `runtime-egress-settings`
+lock and checks the current Space egress switch against the physical
+fetch's destination. A trusted local route can pass while external egress
+is off. Binding-time checks still apply.
+
+Query embedding sends the query alone. Hybrid search binds directly
+matched summaries to their live publication before embedding, so a republish
+during embedding makes an already selected candidate stale. The rerank and
+synthesis hooks carry the exact title, text, Source connections, publication
+ID and source draft version used to prepare the payload. The shared content
+send authority compares those inputs with the canonical revalidation under
+lock, including when a republish keeps the same title, text and publication ID.
+For both managed tools and Ask Space Think / Project Brief Jobs, the shared
+send authority pins the item, snapshot and evidence rows used to resolve each
+summary's indirect Sources, together with the resolved connections. A cited
+Knowledge Source resolves its connections from its `sources` row, so its root
+joins the same phase and the `sources` row joins the extension phase, even
+when the Source has no Project. Every Claim the canonical lineage walks (a
+summary's citation chain, or any other send candidate's lineage) carries its
+connections through `claim_sources`, so the Claim root joins the same phase,
+its `claims` row the extension phase and its `claim_sources` rows the lineage
+phase, and the locked recheck compares the walked Claim set, and each walked
+Claim's canonical edges (`claimEdges`: the `[source_connection_id,
+source_object_id, source_ref_type, source_ref_id]` tuples the walk read,
+sorted and de-duplicated, without row ids, quotes or policy snapshots), with
+the rest of the lineage. A formal Claim update that only moves one cited
+Claim's edge to a target another cited Claim already reaches leaves the Claim
+set, Source rows and connection union unchanged, but is still drift: the
+contribution admitted from the old edge is refused. Three different bounds
+apply here. The author route accepts at most 50 citations in one summary
+(`publicSourceRefs`), which is a write limit. The lineage walk resolves at
+most 250 roots per batch (`MAX_LINEAGE_ROOTS`), which is a parse batch size
+and not a citation limit: an Invocation Delivery that resolves several
+summaries' citation lists together can pass it. Each batch is also bounded at
+2,000 lineage nodes (`MAX_LINEAGE_NODES`, depth 12). A batch whose roots
+together pass the node bound is halved and resolved again, recursively, so
+two citations each reaching 1,100 Source items resolve root by root. Only a
+root whose own lineage passes the bound stays unverifiable, which makes
+publication refuse the draft. A citation list's union
+(`citedSourceLineages`) whose roots resolve in separate batches (past 250
+roots, or the halves a node-bound overflow splits into) keeps every distinct
+edge set its resolved batches read for one Claim, so a writer committing
+between two of them is never hidden by the later read under the same union;
+the consistent locked re-read cannot match it. Only a batch that resolved
+counts as an observation: an attempt that overflowed the node bound is
+discarded whole, edges it read included, and its roots are read again in the
+halves. The union lists its internal origins sorted by key
+(`sourcedObjectKey`), never in the order the citations' walks first reached
+them, so a moved edge that only changes that order leaves the union's
+`internalOrigins` unchanged. That ordering covers only that member: the moved
+edge still changes the Claim's observed edges (`claimEdges`), which the
+physical send compares. Pinning these ownership rows (`pinSourceOwnership`) and comparing the
+walked edges (`compareClaimEdges`) are separate options of the shared release
+closure. Only the physical send compares a summary's edges there: a report,
+read-only result or managed tool reply closure compares the summary's Claim
+set, Source rows, connections and internal origins, keeps its publication and
+current read rules, and is not refused for an edge moved within the same
+union. A directly
+released Claim records its evidence objects sorted, so a formal rewrite of the
+same edges with new row ids is not drift. Invocation Delivery and stored preview release pin the same roots
+and rows for ranked and instruction-bound summaries, ordinary and resumed
+Briefs and ranked Notes; a preview's ranked Notes join its own release closure
+as lock-only pins. Every ranked candidate's walked lineage, a ranked Note's
+included (connections, Source item/snapshot/evidence rows, Claim anchors,
+Knowledge Source records and every reached Space object, including each
+candidate's own Knowledge root), joins the same ordered plan before any
+per-item content lock or preview release closure (see the
+[Runtime Context guide](../modules/runtime-context.md#security-boundaries)). These rows join the ordinary Source lock phase
+before the publication and provenance rechecks. Source rows lock in item →
+snapshot → evidence order, all before any root or `sources` row: the formal
+document merge (`sources/documentMaterializer.ts`) takes the item `FOR UPDATE`
+and then updates the Knowledge Source's `sources` row, so a ranked Source item
+(or one a ranked Note or Evidence reaches) is never first locked after a
+ranked Knowledge Source's row. The manual URL rebind writer updates the item before
+its snapshots, Knowledge Source update locks the root before `sources`, the
+formal Claim update applier locks every referenced root (sorted) before
+`claims` and then replaces `claim_sources`, and post-processing (an
+`extract_evidence`-only batch too) locks items before upserting their Evidence.
+Send admission, the managed tool reply, Invocation Delivery and stored preview
+release also pin every Artifact whose canonical metadata a walked lineage read
+(`ObjectSourceLineage.artifacts`: an Artifact's own `source_connection_ids`
+among it), summary citations and non-summary refs alike. Its owning Project
+joins the Project phase as a lock-only dependency (never a content Project of
+an isolated Room), and the `artifacts` row this adds joins the extension phase
+after the Run, Source rows and roots (`discoverArtifactOwnership`; a Delivery
+or preview with no Note group takes the rows in its own plan with
+`holdArtifactOwnership` before its `claims`/`sources` rows, a Delivery with a
+Note group passes them to that release closure as `artifacts`). An Artifact the
+Reader Artifact plan already covers (a Note's captured Reader Artifact,
+`prepareArtifactReleaseClosure`) keeps that plan's earlier lock in the Source
+content phase, which sorts `artifact` refs before `run` refs of the same
+closure plan: the Reader Artifact precedes its producing Run, which the plan
+adds, and, for send admission and the managed tool reply, the calling Run they
+pass to the same plan (`additional`). Invocation Delivery has already locked the
+calling Run (`FOR SHARE OF run`, after its Projects and Rooms) when its Note
+group closure reaches this phase, so there the Reader Artifact follows the
+calling Run and precedes only the producing Run. The added extension-phase
+`artifacts` rows come after both Runs and the Source rows. The recheck also compares each
+pinned Artifact's owning Project with the snapshot taken before the Project
+phase (a Delivery's Note group closure receives that snapshot, never a re-read
+after the Run), so an owner moved to `NULL` or to another held Project is a
+409. No product writer changes `artifacts.project_id`; its regression uses a
+synthetic row update. Only these pinning closures compare the
+walked Artifact ids: a report or read-only closure compares a summary's
+connections, Source rows and Claims, so a formal Claim update moving evidence
+to another Artifact naming the same connections is not drift there. The formal
+Research Evidence Matrix writers rewrite another Project's matrix row and its
+`source_connection_ids` in place (`ensureEvidenceMatrix`) only after they hold
+that owning Project `FOR UPDATE`: the in-place synthesis requeue
+(`ProjectResearchSynthesisCoordinator.queue`, as a synthesis retry calls it)
+runs in `advanceOperation`, which takes the Project, then the Operation row
+(`lockOperationRow`); `startSynthesisOnlyExecution` takes the Project, then
+creates its Operation and a new matrix. Neither takes a Run, Source row or
+extension row first, and lineage reads no Artifact's Room, so the order
+Projects → Rooms → Run → Source rows → Artifact rows stays acyclic, with
+whichever of a reader and the formal writer takes the Project first going
+first: a reader holding the Project share makes the requeue wait at the
+Project, before its Operation and matrix rows, and a requeue holding the
+Project makes the reader wait in its Project phase, before its Run, and its
+committed rewrite is found by the locked lineage recheck (Delivery 409,
+preview withheld, a reply's summary withheld). Each entry's regressions cover
+both orders: Delivery with and without a Note group and stored preview
+(`runtimeContextPreviewReleaseDb.test.ts`); the managed tool reply, held
+directly through the reply guard or as a Brief reply already holding the
+cited row, and, requeue first, a lexical Search reply with no Provider stage
+and a Brief reply whose admitted synthesis request is parked in flight, both
+waiting in the reply closure's Project phase without the Space egress
+advisory lock; and the physical send admission, held first or, requeue first,
+a Brief's synthesis admission waiting at the same audience share after that
+advisory lock, which then sends nothing (`managedRetrievalSendDb.test.ts`). A rebind either waits for admission to commit,
+holds back until a committed admission releases its locks, or is detected by
+the locked lineage recheck. The gate checks the person's current read access, Agent read
+permission when applicable, and Source consent for the physical route.
+
+The Run's Project and the contributing Projects join one sorted lock set in
+the shared retrieval closure. The closure pins the Project audiences, active
+account and Space membership. When a cited Note reaches a Reader Artifact with
+a producing Room, the Artifact plan locks the Room before either Run. Within
+the same admission transaction the send gate checks read access to the Run's
+Project when bound, the Agent's context isolation, the running Run with the
+same actor and Project binding, the latest attempt, and the active tool
+identity. The attempt must still match the launch verified by the tool
+transport. Isolation reads the Agent's retained `access_project_id`, set at
+creation for standard Agents. Project links and Room execution grants leave
+that field untouched.
+
+The transaction commits before fetch, so an admitted request can finish in
+flight. Think and Project Brief Jobs lock their current claim before the Space
+settings lock and record irreversible start in the same admission transaction.
+Their existing receipt and unknown-outcome fence still govern settlement and
+replay. Managed Run tools use launch authority. Send admission requires its own
+Source ownership closure and refuses a sealed report release plan. Report
+preflight and read-only results retain their existing release closure and
+incomplete-summary handling. Search and Brief replies can return deterministic
+results when the Provider stage is refused and withhold synthesis when its
+inputs become stale.
+
+The managed tools' reply is authorized separately from Provider sends: it
+returns to the Agent and Host whose launch the transport verified, not to a
+Provider destination. After the search's own live recheck of the returned page
+and before its read audit, `createManagedRetrievalReplyGuard` (the search
+service's `replyAuthority`) authorizes the final page's content and its launch
+in one transaction. It pins the page's release closure
+(`lockRetrievalReleaseBatch`, each summary at its exact publication version)
+with the Run's Project and the Run in the shared order: Projects, Reader
+Artifact Rooms, the Run, the Source ownership rows, then extension
+(publication) and lineage rows. Like send admission it pins
+(`pinSourceOwnership`) the item, snapshot and evidence rows, Knowledge Source
+roots and `sources` rows, Claim anchors, and Artifacts (owning Project and
+`artifacts` row) through which each summary's lineage resolved its
+connections, because its final Source read check walks them. A formal
+`source.item.update` rebind or detach of a cited item, or a formal Evidence
+Matrix rewrite of a cited Artifact in another Project, therefore waits for the
+reply to commit, or commits first and is rediscovered, and the summary is
+withheld if its live connections changed. Unlike send admission it
+does not compare walked Claim edges (`compareClaimEdges`). It
+then checks the same launch facts as send admission (Project read access,
+Agent isolation, the running Run and its binding, the latest attempt's launch,
+status and cancellation, the active tool identity), and only then compares
+every returned object's publication version, title, text and live Source
+lineage under those locks. A formal publication revoke or republish therefore
+either waits for the reply to commit, or commits first and its summary is
+withheld; a summary whose lineage cannot be pinned is withheld too. A lineage
+that changed while the reply waited for the closure is rediscovered in a new
+transaction (at most three). Withheld objects leave the page without
+backfill, and any synthesized answer whose inputs include one is withheld
+with the deterministic Brief rebuilt from the remaining page, as after the
+search's own recheck. The guard takes no Space egress lock and judges no
+destination, Source egress consent or Job marker; no Provider call runs inside
+it. If the launch lost authority during the call (rebound attempt, replaced
+identity, committed cancellation), the reply carries no items, answer or brief
+artifact, even when an admitted Provider stage already finished in flight.
+Non-summary domains and the personal Assistant have no reply authority.
 
 ## Runtime Context boundary
 
@@ -343,8 +545,11 @@ is not a fully resumable job.
 (`runRelationDiscoveryScan`, route `POST /api/v1/knowledge/relations/discovery-scan`,
 Context Ops scan-gated) is the proposal-gated graph review path. It reads
 viewer-visible Knowledge item / Note text plus visible Activity
-and inline Artifact text. Source-connected Knowledge and Artifact rows also pass
-the source read gate; missing or denied source-policy snapshots fail closed.
+and inline Artifact text. Knowledge item, Note and Artifact rows also pass
+the source read gate over their whole lineage (`objectSourceLineage` +
+`readableLineages`: a Note or item drawn from another Note, Memory or Artifact
+carries that object's Sources too); an unverifiable lineage, missing or denied
+source-policy snapshot fails closed.
 Activity records have no canonical source-connection field. They are gated by
 Activity visibility. Do not invent a source-connection field on Activity to
 satisfy the source read gate. The deterministic pass extracts wikilinks plus typed hints such as
@@ -604,6 +809,11 @@ proposal authoring UI.
   Embedding backfill filters claimed chunks before sending text to an embedder.
   Query rewrite stays query-string-only but its provider destination is governed
   by the same external-egress switch.
+  The managed CLI Provider proxy checks the same Space switch at admission
+  for each request tied to a launch. The settings write and admission share
+  a transaction lock, so disabling external egress blocks new external sends
+  even after Delivery and launch. A local lease can still send on its bound
+  direct route, and a send already admitted can finish.
   Owners/admins can toggle this in Space Retrieval Settings; non-admin users see
   it read-only.
 - **Source / connector consent.** Source connections normalize
@@ -626,7 +836,35 @@ proposal authoring UI.
   drill-down, claim evidence rendering (`GET /knowledge/claims/:id/sources`),
   non-creator context artifact attachment, and DB-backed chat candidates apply
   source read policy after the canonical domain revalidation gate and before
-  surfacing content. Missing,
+  surfacing content. Knowledge revalidation resolves each object's live
+  Source lineage (`objectSourceLineage`) and search, rerank egress, create
+  safety and Context Brief use those connections (`liveSourceConnectionIds`),
+  not the projected ids written at index time; an unverifiable lineage or an
+  unreadable Note on it drops the result. Memory revalidation does the same
+  for an entry's lineage (`objectSourceLineage` on the `memory`), and a
+  Project public summary returns its published version's whole cited lineage
+  (`citedSourceLineages` over the `source_refs` read in the revalidating
+  statement, through any cited Note, Memory entry or Artifact; unverifiable,
+  or carrying a Note the viewer may not read, drops it). On its own pool,
+  Knowledge, Memory and Project summary revalidation read each object's text and its
+  lineage in one `REPEATABLE READ, READ ONLY` snapshot, so a concurrent claim
+  edit never pairs the old text with the new evidence; delivery additionally
+  holds the claim row `FOR SHARE`. Just before a rerank send the window is
+  revalidated live again, and a candidate whose title, text or lineage changed,
+  or that the viewer or Agent may no longer read, is not sent and leaves the
+  result; only the survivors of that rechecked window are sent, never a
+  candidate pulled in from past the window to fill a dropped one's place.
+  After ranking and provider work, search revalidates both return pages together
+  through the live gate, including primary results beyond the rerank window.
+  A Project summary's exact title or topic evidence must still match the
+  corresponding field in the live publication before seeding, ranking or return.
+  Rewrite keeps its own ranking and omits keys in the final primary page. A
+  revoked or changed hit is withheld from both sections. When another ranked
+  hit fills its place, the next check includes the surviving hits as well.
+  Each check uses one read snapshot when search owns the connection, and only
+  the final returned hits are audited.
+  A Brief falls back to its deterministic sources when any of the sources used
+  by synthesis becomes stale or unreadable during the call. Missing,
   deleted, malformed, or cross-space source refs fail closed for rows that name a
   source connection. There is no historical-data compatibility path for source
   refs. The connector→provenance→projection linkage is covered by a real-DB test
@@ -756,7 +994,10 @@ evidence; object schema config must not become a backdoor for ranking changes.
 
 Context Ops can run deterministic object-schema suggestion scans from visible
 aggregate usage and registry rows: missing registry definitions for used kinds,
-deprecated kind usage, and active kinds with no current visible usage. Suggestion
+deprecated kind usage, and active kinds with no current visible usage. A usage
+row counts only when the viewer reads its whole Source lineage
+(`objectSourceLineage` + `readableLineages`, indirect Note/Memory/Artifact hops
+included; an unverifiable lineage is not counted). Suggestion
 reports are artifacts/review surfaces; they do not call providers or mutate
 active config. Relation hints guide the injectable relation-discovery LLM
 extraction hook and required-hint gap findings without changing the deterministic
@@ -801,6 +1042,12 @@ and records B11 on the same client through commit. Stale projection Source ids
 are not release authority. The engine imports no Sources lock implementation;
 Sources composes it around the existing retrieval service.
 
+Before returning a Context Brief, search rechecks the selected result page and
+any replacements. The synthesis input window is part of that page. If any
+synthesis input becomes stale, the answer and its model findings are discarded.
+The deterministic Brief uses the rechecked page even when no provider takes
+part. The read audit covers the items that actually leave the service.
+
 
 ### Human Knowledge/Memory request Jobs (P5 continuation)
 
@@ -828,11 +1075,32 @@ ref's canonical root decision `full` (an Inquiry Thread at `summary` is
 search-visible but cannot release a derived body). `releaseContentRequest` and
 the Artifact gate share it. Details: [ARTIFACTS](ARTIFACTS.md#retrieval-derived-briefs-and-explain-reports).
 
+Captured Reader excerpts keep the original Artifact's release dependencies,
+including its snapshots and any producing Room and Run. The retrieval closure
+combines these Artifacts with report roots before taking the shared locks and
+checks the discovered dependencies again under lock. Preview release discovers
+the extra Projects and Rooms before locking its Run. They are lock
+dependencies and do not extend the isolated Room's content scope. An isolated
+preview checks the current Project ownership and shares of its retrieval
+inputs again under the content locks before releasing them.
+Delivery discovers the Reader dependencies for ranked Notes, summaries and
+ordinary or resumed Briefs before locking its Run. The Reader plan and the
+summary and Brief Source rows then use one ordered content lock phase.
+In an isolated Room, Delivery checks the locked content scope of ranked
+Notes and Notes cited by ranked summaries.
+
+Project summary text and its publication ID and source draft version are
+read in one snapshot. Brief and Ask Space carry that pair through
+provider sends, settlement, Job polling and stored lineage. An older publication can no
+longer be used once that pair stops matching, including when a republish
+keeps the same publication ID. Historical results missing the pair
+withhold their derived body.
+
 
 The retained Think formal entry now returns a keyed Job receipt and the web
 client polls its owner result reader. Final answer release, B11 and Job terminal
 receipt commit together; auxiliary calls opt into a single physical attempt.
-Each Think physical text, embedding or native-rerank fetch now invokes the
+Each Think and Project Brief physical text, embedding or native-rerank fetch invokes the
 server-only send authority after provider/SDK preparation. In a short transaction
 it locks the current Job claim, the canonical retrieval/Source closure and current
 egress settings, compares the payload's full canonical title/text and Source
@@ -840,6 +1108,13 @@ lineage, checks current audience/consent against the actual provider destination
 and marks irreversible start. The transaction commits before fetch. Combined
 synthesis inherits the original domain contributions rather than treating its
 synthetic answer ids as provenance. Unknown sends retain the one-attempt fence.
+The Project Brief Job also rechecks the result under its current claim before
+committing completion. If terminal commit confirmation is lost, both Job
+handlers wait for the settlement row lock before re-reading the exact completed
+receipt and reporting the outcome. They never rerun provider work during that
+check. A confirmation query failure is logged by the worker loop and leaves
+the Job for its recorded outcome or normal claim recovery. When the worker's
+failure update changes no row, it skips the failure event.
 Callers omitting this authority retain their established provider behavior.
 
 Both Context Ops formal entries discover all selected reports, packet inputs,

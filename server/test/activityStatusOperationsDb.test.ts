@@ -15,6 +15,8 @@ import {dailyReportsModule} from '../src/modules/dailyReports/index.js';
 import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {PgActivityRepository} from '../src/modules/activity/repository.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
+import {OperationalAlertService} from '../src/modules/notifications/operationalAlerts.js';
+import {RECOVERY_ALERT_KIND,RECOVERY_DEDUPE_PREFIX} from '../src/modules/sourceAnnotation/recoveryOrigins.js';
 const db=useTestDatabase(import.meta.filename),space=randomUUID(),user=randomUUID(),project=randomUUID();
 let app:ReturnType<typeof buildModuleServer>,activity:string;
 const config=()=>loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-activity-operation-test'});
@@ -214,4 +216,31 @@ it('serializes competing move intents without duplicating the selected Note bloc
  const request=()=>app.inject({method:'POST',url:`/api/v1/captures/${source.activity_id}/relocation`,payload:{destination:'project_raw',project_id:project,mode:'move',block_ids:[source.block_id]},headers:{'idempotency-key':randomUUID()}});
  const results=await Promise.all([request(),request()]);expect(results.map(r=>r.statusCode).sort()).toEqual([200,422]);
  expect((await db.pool.query("SELECT id FROM activity_records WHERE content='Only one move'")).rows).toHaveLength(2);
+});
+it('serves a Source annotation recovery notice without its internal attribution record on list, detail, review and archive, and every other payload whole',async()=>{
+ const alerts=new OperationalAlertService(db.pool),connection=randomUUID(),episode=randomUUID();
+ // The notifier's payload (`SourceAnnotationRecoveryNotifier`), and another alert whose payload happens to name an `attribution`.
+ const notice={episode_id:episode,reason:'retry_scheduled',affected_count:2,next_retry_at:null,connection_ids:[connection],attribution:{unconnected_items:0},retry_available:true,pointer:{surface:'library',path:'/library'}};
+ await alerts.emit({kind:RECOVERY_ALERT_KIND,title:'Source annotation will retry',message:'2 of your items wait',dedupeKey:`${RECOVERY_DEDUPE_PREFIX}${user}:${episode}:retry_scheduled`,spaceId:space,userId:user,payload:notice});
+ await alerts.emit({kind:'briefing_changes',title:'Other alert',message:'Other body',dedupeKey:randomUUID(),spaceId:space,userId:user,payload:{attribution:{kept:true}}});
+ const ids=Object.fromEntries((await db.pool.query<{id:string;title:string}>("SELECT id,title FROM activity_records WHERE space_id=$1 AND activity_type='operational_alert'",[space])).rows.map(row=>[row.title,row.id]));
+ const recovery=ids['Source annotation will retry']!,other=ids['Other alert']!;
+ const {attribution:_internal,...shown}=notice;
+ const expectNotice=(metadata:Record<string,unknown>)=>{expect(metadata).toMatchObject(shown);expect(metadata).not.toHaveProperty('attribution');};
+ const list=await app.inject({method:'GET',url:'/api/v1/activity?source_type=operational_alert'});
+ expect(list.statusCode,list.body).toBe(200);
+ const rows=Object.fromEntries((list.json() as Array<{id:string;metadata_json:Record<string,unknown>}>).map(row=>[row.id,row.metadata_json]));
+ expectNotice(rows[recovery]!);
+ expect(rows[other]).toMatchObject({attribution:{kept:true}});
+ const detail=await app.inject({method:'GET',url:`/api/v1/activity/${recovery}`});
+ expect(detail.statusCode,detail.body).toBe(200);
+ expectNotice(detail.json().metadata_json);
+ expect((await app.inject({method:'GET',url:`/api/v1/activity/${other}`})).json().metadata_json).toMatchObject({attribution:{kept:true}});
+ for(const action of ['review','archive']){
+  const changed=await send('PATCH',`/api/v1/activity/${recovery}/${action}`);
+  expect(changed.statusCode,changed.body).toBe(200);
+  expectNotice(changed.json().data.metadata_json);
+ }
+ // The record keeps it for the notice's internal source resolution (`annotationRecoveryOrigins`).
+ expect((await db.pool.query("SELECT payload_json->'attribution' AS a FROM activity_records WHERE id=$1",[recovery])).rows[0].a).toEqual({unconnected_items:0});
 });

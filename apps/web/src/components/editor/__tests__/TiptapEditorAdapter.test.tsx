@@ -12,6 +12,17 @@ const { setContentSpy, editorStub, liveDocRef } = vi.hoisted(() => {
     chain: () => ({ focus: () => ({ toggleBold: () => ({ run: vi.fn() }), toggleItalic: () => ({ run: vi.fn() }), toggleStrike: () => ({ run: vi.fn() }), setParagraph: () => ({ run: vi.fn() }), toggleHeading: () => ({ run: vi.fn() }), toggleBulletList: () => ({ run: vi.fn() }), toggleOrderedList: () => ({ run: vi.fn() }), toggleBlockquote: () => ({ run: vi.fn() }), toggleCode: () => ({ run: vi.fn() }), undo: () => ({ run: vi.fn() }), redo: () => ({ run: vi.fn() }) }) }),
     can: () => ({ undo: () => false, redo: () => false }),
     isActive: () => false,
+    state: {
+      tr: { setMeta: vi.fn() },
+      selection: { $from: { depth: 1, node: () => ({ attrs: { blockId: 'chosen-block' } }) } },
+      doc: {
+        forEach: (visit: (node: { attrs: { blockId: string } }, offset: number) => void) => {
+          visit({ attrs: { blockId: 'other-block' } }, 0)
+          visit({ attrs: { blockId: 'chosen-block' } }, 25)
+        },
+      },
+    },
+    view: { nodeDOM: vi.fn(), dispatch: vi.fn() },
     getJSON: () => liveDocRef.current,
   }
   return { setContentSpy, editorStub, liveDocRef }
@@ -44,6 +55,25 @@ function Harness({ content }: { content: unknown }) {
 }
 
 describe('TiptapEditorAdapter', () => {
+  it('copies the selected block identity and locates a shared block by identity', async () => {
+    const block = document.createElement('p')
+    block.scrollIntoView = vi.fn()
+    editorStub.view.nodeDOM.mockReturnValue(block)
+    const copy = vi.fn()
+    const missing = vi.fn()
+    const { rerender } = render(
+      <TiptapEditorAdapter initialContent={docA} targetBlockId="chosen-block" onCopyBlockLink={copy} onMissingBlock={missing} />,
+    )
+
+    expect(editorStub.view.nodeDOM).toHaveBeenCalledWith(25)
+    expect(block.scrollIntoView).toHaveBeenCalledWith({ block: 'center' })
+    await userEvent.click(screen.getByRole('button', { name: 'Copy block link' }))
+    expect(copy).toHaveBeenCalledWith('chosen-block')
+
+    rerender(<TiptapEditorAdapter initialContent={docA} targetBlockId="deleted-block" onMissingBlock={missing} />)
+    expect(missing).toHaveBeenCalledOnce()
+  })
+
   it('does not re-apply content on an unrelated re-render that only produces a new (but equal) initialContent reference', async () => {
     setContentSpy.mockClear()
     const { rerender } = render(<Harness content={docA} />)

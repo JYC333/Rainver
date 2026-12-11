@@ -109,7 +109,14 @@ export function registerProjectNotificationDelivery(registry: JobHandlerRegistry
         throw eligibilityError;
       });
       const row = delivery.rows[0];
-      if (!row) return { status: "skipped" };
+      if (!row) {
+        const existing = await db.query<{ status: string }>(
+          "SELECT status FROM project_notification_deliveries WHERE id=$1 AND space_id=$2 AND user_id=$3",
+          [id, job.space_id, userId],
+        );
+        const status = existing.rows[0]?.status ?? "skipped";
+        return status === "attempted" ? { status, outcome: "unknown" } : { status };
+      }
       let status = "skipped";
       try {
         if (row.secret_ref !== null) {

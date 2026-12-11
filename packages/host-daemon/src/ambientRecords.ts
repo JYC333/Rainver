@@ -12,6 +12,7 @@
  * child process.
  */
 
+import { AMBIENT_RECORD_MAX_IMAGES, AMBIENT_SESSION_IMAGE_MAX_CHARS, AmbientImageSchema, splitAmbientImageText, type AmbientImage } from "@rainver/protocol";
 import { clean, redactAmbientText } from "./ambientRedaction.js";
 import {
   DEFAULT_LIMITS,
@@ -44,6 +45,8 @@ interface RecordDraft {
   toolInput: string | null;
   toolOutput: string | null;
   raw: string | null;
+  images?: AmbientImage[];
+  imagesOmitted?: true;
 }
 
 /**
@@ -63,6 +66,28 @@ export function buildAmbientRecords(
   const usage: AmbientUsage[] = [];
   let sequence = 0;
   let unknownIndex = 0;
+  let remainingImageChars = AMBIENT_SESSION_IMAGE_MAX_CHARS;
+  const addImage = (draft: RecordDraft, image?: AmbientImage) => {
+    if (!image || image.data.length > remainingImageChars || (draft.images?.length ?? 0) >= AMBIENT_RECORD_MAX_IMAGES) {
+      draft.imagesOmitted = true;
+      return;
+    }
+    remainingImageChars -= image.data.length;
+    (draft.images ??= []).push(image);
+  };
+  const collectMessageImages = (draft: RecordDraft, content: unknown): void => {
+    if (Array.isArray(content)) {
+      content.forEach(part => collectMessageImages(draft, part));
+    } else if (content && typeof content === "object") {
+      const part = content as Record<string, unknown>;
+      if (part.type === "image") {
+        const image = AmbientImageSchema.safeParse({ mime_type: part.mimeType, data: part.data });
+        addImage(draft, image.success ? image.data : undefined);
+      } else {
+        collectMessageImages(draft, part.content);
+      }
+    }
+  };
   // Chunks of one message share a `messageId` in every runtime verified so
   // far. One that omits it would otherwise turn a single message into one
   // record per chunk, with keys that move whenever the text does — which
@@ -110,6 +135,7 @@ export function buildAmbientRecords(
           kind === "user_message_chunk" ? "user_message" : "agent_message",
         );
         draft.text += contentText(update.content);
+        collectMessageImages(draft, update.content);
         break;
       }
       case "tool_call": {
@@ -182,13 +208,14 @@ export function buildAmbientRecords(
   const records: AmbientRecord[] = [];
   for (const [key, draft] of drafts) {
     const state = { truncated: false };
-    const text = draft.kind === "user_message" || draft.kind === "agent_message"
-      ? clean(draft.text, limits.text_max_bytes, state)
-      : null;
+    const inline = splitAmbientImageText(draft.text);
+    for (const image of inline.images) addImage(draft, image);
+    if (inline.omitted) draft.imagesOmitted = true;
+    const text = clean(inline.text, limits.text_max_bytes, state);
     const toolInput = clean(draft.toolInput, limits.tool_input_max_bytes, state);
     const toolOutput = clean(draft.toolOutput, limits.tool_output_max_bytes, state);
     const raw = clean(draft.raw, limits.raw_max_bytes, state);
-    if (text === null && toolInput === null && toolOutput === null && raw === null && draft.toolName === null) continue;
+    if (text === null && toolInput === null && toolOutput === null && raw === null && draft.toolName === null && !draft.images?.length && !draft.imagesOmitted) continue;
     records.push({
       record_key: key.slice(0, 256),
       kind: draft.kind,
@@ -200,6 +227,8 @@ export function buildAmbientRecords(
       tool_input: toolInput,
       tool_output: toolOutput,
       raw_json: raw,
+      ...(draft.images ? { images: draft.images } : {}),
+      ...(draft.imagesOmitted ? { images_omitted: draft.imagesOmitted } : {}),
       truncated: state.truncated,
     });
   }

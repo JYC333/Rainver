@@ -27,7 +27,10 @@ it('bounds notebook context and keeps generated/review content out of their type
 });
 it('keeps public-summary drafts separate from owner-reviewed publication and preserves bounded normalization',()=>{
  const draft=PROJECT_MANAGEMENT_SCHEMAS['project.public_summary.save'].input;
- expect(draft.parse({project_id:'p',summary_text:'  Public words  ',topics:[' Research ','research',''],source_refs:[{source_type:' note ',source_id:'n'}]})).toMatchObject({summary_text:'Public words',topics:['Research'],highlights:[],redaction_version:'project_public_summary.v1',generated_by_run_id:null,source_refs:[{source_type:'note',source_id:'n'}]});
+ expect(draft.parse({project_id:'p',summary_text:'  Public words  ',topics:[' Research ','research',''],source_refs:[{source_type:' note ',source_id:'n'}]})).toEqual({project_id:'p',summary_text:'Public words',topics:['Research'],highlights:[],redaction_version:'project_public_summary.v1',source_refs:[{source_type:'note',source_id:'n'}]});
+ expect(draft.parse({project_id:'p',summary_text:'Public words',source_refs:null,generated_by_run_id:null})).toMatchObject({source_refs:[],generated_by_run_id:null});
+ expect(draft.parse({project_id:'p',summary_text:'Public words',expected_draft_version:0})).toMatchObject({expected_draft_version:0});
+ for(const version of [-1,0.5,2147483648,null])expect(draft.safeParse({project_id:'p',summary_text:'Public',expected_draft_version:version}).success).toBe(false);
  for(const extra of [{draft_version:1},{published_by_user_id:'u'},{source_refs:[{source_type:'note',source_id:'n',body:'Private'}]}])expect(draft.safeParse({project_id:'p',summary_text:'Public',...extra}).success).toBe(false);
  const publish=PROJECT_MANAGEMENT_SCHEMAS['project.public_summary.publish'].input;
  expect(publish.safeParse({project_id:'p',draft_version:0}).success).toBe(false);expect(publish.safeParse({project_id:'p',draft_version:1,summary_text:'Unreviewed'}).success).toBe(false);

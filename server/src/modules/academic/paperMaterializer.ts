@@ -190,6 +190,10 @@ async function materializeAcademicPaperInTransaction(
     // arrived separately (a preprint's arXiv id, the published DOI). The
     // earliest paper takes the link; an identity another paper already holds
     // stays with that paper rather than colliding on its unique index.
+    // Lock order shared with the model channel: the item (above), the identity
+    // locks, then this paper row — updated before the link is written, so a
+    // release or continuation holding the row (`holdMaterializedObjects`, after
+    // the Source items it judges) sees the merge whole or makes it wait.
     const unclaimed = (column: string, param: string): string =>
       `COALESCE(${column}, CASE WHEN NOT EXISTS (
          SELECT 1 FROM academic_papers other

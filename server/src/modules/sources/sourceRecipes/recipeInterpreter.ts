@@ -1,6 +1,7 @@
+import { resolveNextPageUrl, storeDownloadedAsset, storeFollowedPage } from "../sourceStepFiles.js";
 import { excerptHead } from "../../../text.js";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -8,7 +9,6 @@ import type {
   CustomSourcePolicyLimits,
   SourcePolicyEnvelope,
   SourceRecipeDefinition,
-  SourceRecipeNextPage,
   SourceRecipePaginateStep,
   SourceRecipeStep,
   SourceRecipeStepTrace,
@@ -17,16 +17,14 @@ import { redactSecretPatterns } from "../../runs/evidenceRedaction.js";
 import {
   fetchAllowedOriginResponse,
   guardedResponseText,
+  sourceStepFetchOptions,
   type CustomSourceFetchCredential,
 } from "../customSources/customSourceEndpointFetch.js";
 import type { GuardedResponse, OutboundGuard } from "../outboundUrlSafety.js";
 import {
-  bodyOnly,
   buildListItems,
   buildSinglePageItem,
-  extractTagText,
   resolveUrl,
-  stripTags,
   type CustomSourcePipelineItem,
 } from "../customSources/customSourceHtmlExtract.js";
 import { parseFeed, type ParsedFeedItem } from "../feedParser.js";
@@ -270,10 +268,6 @@ function checkDeadline(ctx: RecipeContext): void {
   if (Date.now() > ctx.deadlineAt) throw new RecipeTimeoutError("recipe exceeded its timeout budget");
 }
 
-function remainingMs(ctx: RecipeContext): number {
-  return Math.max(1, ctx.deadlineAt - Date.now());
-}
-
 function requireVar<K extends RecipeVar["kind"]>(
   ctx: RecipeContext,
   name: string,
@@ -287,22 +281,12 @@ function requireVar<K extends RecipeVar["kind"]>(
   return found as Extract<RecipeVar, { kind: K }>;
 }
 
-/** One place the two network-facing options are assembled, so no step forgets the body ceiling or the guard. */
 async function recipeFetch(ctx:RecipeContext,url:string):Promise<GuardedResponse>{
   if(ctx.controlledFetch){
     if(!ctx.policyEnvelope.allowed_network_origins.includes(new URL(url).origin))throw new Error("source_scope_refused");
-    return ctx.controlledFetch(url,AbortSignal.timeout(remainingMs(ctx)));
+    return ctx.controlledFetch(url,AbortSignal.timeout(Math.max(1, ctx.deadlineAt - Date.now())));
   }
-  return fetchAllowedOriginResponse(url,ctx.policyEnvelope.allowed_network_origins,fetchOptions(ctx));
-}
-
-function fetchOptions(ctx: { limits: { max_download_bytes: number }; credential: CustomSourceFetchCredential | null; guard?: OutboundGuard; deadlineAt: number }) {
-  return {
-    signal: AbortSignal.timeout(remainingMs(ctx as RecipeContext)),
-    credential: ctx.credential,
-    maxDownloadBytes: ctx.limits.max_download_bytes,
-    ...(ctx.guard ? { guard: ctx.guard } : {}),
-  };
+  return fetchAllowedOriginResponse(url,ctx.policyEnvelope.allowed_network_origins,sourceStepFetchOptions(ctx));
 }
 
 function errorMessage(error: unknown): string {
@@ -443,17 +427,7 @@ async function execFollowLink(
     }
     ctx.followedUrls.push(item.source_uri);
     followed += 1;
-    const detailTitle = extractTagText(text, "title");
-    if (detailTitle) item.title = excerptHead(detailTitle, 512);
-    const detailExcerpt = excerptHead(stripTags(bodyOnly(text)), 4000);
-    if (detailExcerpt) item.excerpt = detailExcerpt;
-    if (ctx.filesWritten < ctx.limits.max_files) {
-      const filePath = await writeSnapshotText(ctx, text, "html");
-      item.snapshots.push({ snapshot_type: "raw_html", file_path: filePath, mime_type: "text/html" });
-      ctx.filesWritten += 1;
-    } else {
-      ctx.warnings.push(`follow_link: ${item.source_uri} snapshot skipped, max_files reached`);
-    }
+    await storeFollowedPage(ctx, item, text);
   }
   trace.item_count = followed;
 }
@@ -485,25 +459,10 @@ async function execDownloadAsset(
       ctx.warnings.push(`download_asset: ${item.source_uri} failed: ${errorMessage(error)}`);
       continue;
     }
-    if (!response.ok) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} returned HTTP ${response.status}`);
-      continue;
+    if (await storeDownloadedAsset(ctx, item, response, step.mime_allowlist)) {
+      ctx.followedUrls.push(item.source_uri);
+      downloaded += 1;
     }
-    const mimeType = (response.headers.get("content-type") ?? "application/octet-stream").split(";")[0]!.trim();
-    if (step.mime_allowlist && step.mime_allowlist.length > 0 && !step.mime_allowlist.includes(mimeType)) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} mime type ${mimeType} not in mime_allowlist`);
-      continue;
-    }
-    if (response.truncated) {
-      ctx.warnings.push(`download_asset: ${item.source_uri} exceeded max_download_bytes, skipped`);
-      continue;
-    }
-    const buf = Buffer.from(response.bytes);
-    ctx.followedUrls.push(item.source_uri);
-    const filePath = await writeSnapshotBuffer(ctx, buf, extensionForMime(mimeType));
-    item.snapshots.push({ snapshot_type: "download", file_path: filePath, mime_type: mimeType });
-    ctx.filesWritten += 1;
-    downloaded += 1;
   }
   trace.item_count = downloaded;
 }
@@ -585,51 +544,4 @@ function execDedupe(
   }
   trace.item_count = deduped.length;
   ctx.vars.set(step.bind, { kind: "items", value: deduped });
-}
-
-function resolveNextPageUrl(
-  nextPage: SourceRecipeNextPage,
-  currentUrl: string | null,
-  currentHtml: string,
-  pageIndex: number,
-): string | null {
-  if (nextPage.mode === "query_param") {
-    if (!currentUrl) return null;
-    try {
-      const url = new URL(currentUrl);
-      url.searchParams.set(nextPage.param, String(nextPage.start_page + pageIndex - 1));
-      return url.toString();
-    } catch {
-      return null;
-    }
-  }
-  const match =
-    currentHtml.match(/<(?:a|link)[^>]*rel=["']next["'][^>]*href=["']([^"']+)["']/i) ??
-    currentHtml.match(/<(?:a|link)[^>]*href=["']([^"']+)["'][^>]*rel=["']next["']/i);
-  if (!match) return null;
-  return resolveUrl(match[1] ?? null, currentUrl);
-}
-
-async function writeSnapshotText(ctx: RecipeContext, text: string, extension: string): Promise<string> {
-  return writeSnapshotBuffer(ctx, Buffer.from(text, "utf8"), extension);
-}
-
-async function writeSnapshotBuffer(ctx: RecipeContext, buf: Buffer, extension: string): Promise<string> {
-  const fileName = `${createHash("sha256").update(buf).digest("hex")}.${extension}`;
-  await writeFile(join(ctx.filesRoot, fileName), buf);
-  return fileName;
-}
-
-const MIME_EXTENSIONS: Record<string, string> = {
-  "application/pdf": "pdf",
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "text/html": "html",
-  "text/plain": "txt",
-  "application/json": "json",
-};
-
-function extensionForMime(mimeType: string): string {
-  return MIME_EXTENSIONS[mimeType] ?? "bin";
 }

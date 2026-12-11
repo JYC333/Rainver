@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   AlertTriangle,
   FileText,
@@ -7,6 +7,9 @@ import {
   Send,
   Sparkles,
 } from 'lucide-react'
+import { useLocation } from 'react-router-dom'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 import { toast } from 'sonner'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { askSpaceApi, knowledgeApi } from '../../api/client'
@@ -148,26 +151,62 @@ function DomainSection({ section }: { section: AskSpaceDomainSection }) {
   )
 }
 
+interface AskEntry {
+  query: string
+  domains: AskSpaceDomain[]
+  persist: boolean
+  combine: boolean
+  combineIncludeMemory: boolean
+  includeTrajectory: boolean
+  result: AskSpaceResponse
+}
+
+// Completed answers live only in this tab and are released with the session.
+const entries = new Map<string, AskEntry>()
+registerInMemoryResidue(() => entries.clear())
+
 export default function AskSpacePage() {
-  const { activeSpaceId } = useSpace()
-  const [query, setQuery] = useState('')
-  const [domains, setDomains] = useState<AskSpaceDomain[]>(['knowledge'])
-  const [persist, setPersist] = useState(true)
-  const [combine, setCombine] = useState(false)
-  const [combineIncludeMemory, setCombineIncludeMemory] = useState(false)
-  const [includeTrajectory, setIncludeTrajectory] = useState(false)
+  const { activeSpaceId, userId } = useSpace()
+  const location = useLocation()
+  const epoch = useSyncExternalStore(registerInMemoryResidue, sessionEpoch)
+  const entryKey = JSON.stringify([epoch, userId, activeSpaceId, location.key])
+  return <AskSpaceEntry key={entryKey} entryKey={entryKey} activeSpaceId={activeSpaceId} />
+}
+
+function AskSpaceEntry({ entryKey, activeSpaceId }: { entryKey: string; activeSpaceId: string | null }) {
+  const saved = entries.get(entryKey)
+  const [query, setQuery] = useState(saved?.query ?? '')
+  const [domains, setDomains] = useState<AskSpaceDomain[]>(saved?.domains ?? ['knowledge'])
+  const [persist, setPersist] = useState(saved?.persist ?? true)
+  const [combine, setCombine] = useState(saved?.combine ?? false)
+  const [combineIncludeMemory, setCombineIncludeMemory] = useState(saved?.combineIncludeMemory ?? false)
+  const [includeTrajectory, setIncludeTrajectory] = useState(saved?.includeTrajectory ?? false)
+  const current = useMountedSession()
+  const controller = useRef<AbortController | null>(null)
+  useLayoutEffect(() => {
+    const lifetime = new AbortController()
+    controller.current = lifetime
+    return () => lifetime.abort()
+  }, [])
   const [busy, setBusy] = useState(false)
   // Enter reaches ask() without the button's disabled state, so the guard
   // against a second question in flight lives here.
   const asking = useRef(false)
   const [followUpBusy, setFollowUpBusy] = useState<string | null>(null)
-  const [result, setResult] = useState<AskSpaceResponse | null>(null)
+  const [result, setResult] = useState<AskSpaceResponse | null>(saved?.result ?? null)
+
+  useLayoutEffect(() => {
+    if (result && current()) {
+      entries.set(entryKey, { query, domains, persist, combine, combineIncludeMemory, includeTrajectory, result })
+    }
+  }, [entryKey, query, domains, persist, combine, combineIncludeMemory, includeTrajectory, result, current])
 
   const toggleDomain = useCallback((domain: AskSpaceDomain) => {
     setDomains(prev => (prev.includes(domain) ? prev.filter(d => d !== domain) : [...prev, domain]))
   }, [])
 
   const ask = useCallback(async () => {
+    if (!activeSpaceId || !current()) return
     const trimmed = query.trim()
     if (!trimmed) {
       toast.error('Enter a question to ask the space.')
@@ -183,23 +222,26 @@ export default function AskSpacePage() {
     try {
       // Keep the request domains in canonical order regardless of toggle order.
       const ordered = ALL_DOMAINS.filter(domain => domains.includes(domain))
-      setResult(await askSpaceApi.think({
+      const answer = await askSpaceApi.think({
         query: trimmed,
         domains: ordered,
         persist,
         combine,
         combine_include_memory: combine && combineIncludeMemory,
         include_claim_trajectory: includeTrajectory,
-      }))
+      }, undefined, { spaceId: activeSpaceId, signal: controller.current?.signal })
+      if (current() && answer.space_id === activeSpaceId) setResult(answer)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (current()) toast.error(errMsg(error))
     } finally {
       asking.current = false
-      setBusy(false)
+      if (current()) setBusy(false)
     }
-  }, [query, domains, persist, combine, combineIncludeMemory, includeTrajectory])
+  }, [activeSpaceId, current, query, domains, persist, combine, combineIncludeMemory, includeTrajectory])
 
   const runFollowUp = useCallback(async (followUp: AskSpaceFollowUp) => {
+    if (!activeSpaceId || !current()) return
+    const options = { spaceId: activeSpaceId, signal: controller.current?.signal }
     setFollowUpBusy(followUp.kind)
     try {
       if (followUp.kind === 'claim_candidate_packet') {
@@ -207,18 +249,18 @@ export default function AskSpacePage() {
           source_artifact_ids: followUp.source_artifact_ids.slice(0, 12),
           review_scope: 'private',
           promote_private_sources_to_space_ops: false,
-        })
-        toast.success(res.proposal_id ? 'Claim Candidate Packet created.' : 'Claim packet artifact created.')
+        }, options)
+        if (current()) toast.success(res.proposal_id ? 'Claim Candidate Packet created.' : 'Claim packet artifact created.')
       } else if (followUp.kind === 'maintenance_scan') {
-        const res = await knowledgeApi.maintenanceScan({ persist_report: true, create_packet: true })
-        toast.success(res.proposal_id ? 'Maintenance scan complete — review packet created.' : 'Maintenance scan complete.')
+        const res = await knowledgeApi.maintenanceScan({ persist_report: true, create_packet: true }, options)
+        if (current()) toast.success(res.proposal_id ? 'Maintenance scan complete — review packet created.' : 'Maintenance scan complete.')
       }
     } catch (error) {
-      toast.error(errMsg(error))
+      if (current()) toast.error(errMsg(error))
     } finally {
-      setFollowUpBusy(null)
+      if (current()) setFollowUpBusy(null)
     }
-  }, [])
+  }, [activeSpaceId, current])
 
   const provenanceByDomain = useMemo(() => {
     const grouped = new Map<AskSpaceDomain, AskSpaceResponse['provenance']>()

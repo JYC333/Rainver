@@ -42,3 +42,15 @@
     min-width: 42rem;
   }
 }
+
+.rainver-calendar .fc-event-main:has(.calendar-fold-label) {
+  padding: 0 2px;
+}
+
+.calendar-fold-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1;
+}

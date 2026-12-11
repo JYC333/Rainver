@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import type { ServerConfig } from "../../src/config.js";
+import type { Queryable } from "../../src/modules/routeUtils/common.js";
+import { ProposalApplierRegistry } from "../../src/modules/proposals/applierRegistry.js";
+import { insertProposalRow } from "../../src/modules/proposals/reviewPackets.js";
+import { registerKnowledgeProposalAppliers } from "../../src/modules/knowledge/proposalApplier.js";
 
 export async function insertKnowledgeItem(
   pool: Pool,
@@ -72,3 +77,32 @@ export async function insertNoteCollection(pool: Pool, input: { space: string; n
   return id;
 }
 
+
+/**
+ * Apply a Claim proposal through the formal Knowledge applier (authority
+ * replay, root `FOR UPDATE`, `claims`, then `claim_sources`). The proposal row
+ * is committed on `pool`; the apply runs on `db`, which may be a writer's open
+ * transaction a race test holds.
+ */
+export async function applyClaimProposal(
+  pool: Pool,
+  db: Queryable,
+  config: ServerConfig,
+  input: { spaceId: string; userId: string; proposalType: "claim_create" | "claim_update"; payload: Record<string, unknown> },
+): Promise<string> {
+  const title = `${input.proposalType} fixture`;
+  const row = await insertProposalRow(pool, {
+    spaceId: input.spaceId, proposalType: input.proposalType, title, payload: input.payload, rationale: "fixture",
+    createdByUserId: input.userId, ownerUserId: input.userId, visibility: "space_shared",
+  });
+  const registry = new ProposalApplierRegistry();
+  registerKnowledgeProposalAppliers(registry);
+  const applied = await registry.apply({
+    config, db, userId: input.userId,
+    proposal: {
+      id: row.id, space_id: input.spaceId, proposal_type: input.proposalType, title, payload_json: input.payload,
+      project_folder_id: null, visibility: "space_shared", created_by_user_id: input.userId, owner_user_id: input.userId, project_id: null,
+    },
+  });
+  return (applied.result as { claim: { id: string } }).claim.id;
+}

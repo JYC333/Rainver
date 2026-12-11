@@ -1,8 +1,11 @@
+import { countDueSourceConnections } from "../sources/sourceConnectionScheduler.js";
 import type { ServerConfig } from "../../config.js";
+import { sourceDecisionProposalPayloadSql, sourceDecisionProposalWithheld, withheldProposalTitle } from "../retrieval/proposalReportRelease.js";
 import { proposalChosenOnCardSql } from "../proposals/cardChoice.js";
 import { dbPool, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { artifactReadSql, contentOwnerOnlySql, proposalReadSql, runReadSql } from "../access/contentAccessSql.js";
-import { sourceItemReadableClause } from "../sources/sourceItemAccess.js";
+import { artifactReadSql, contentOwnerOnlySql, contentReadSql, proposalReadSql, runReadSql } from "../access/contentAccessSql.js";
+import { sourceJobReadableClause } from "../sources/sourceJobAccess.js";
+import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 import { JOB_RETRY_DUE_SQL } from "../jobs/repository.js";
 import {
   ACTIVE_RUN_STATUSES,
@@ -56,6 +59,7 @@ export class PgFrontendSupportService {
     const recentRunsLimit = boundedQueryInt(query.recent_runs_limit, 10, 1, 50);
     const activeTasksLimit = boundedQueryInt(query.active_tasks_limit, 10, 1, 50);
     const pendingPreviewLimit = boundedQueryInt(query.pending_preview_limit, 5, 0, 50);
+    const reportsOnly = query.recent_artifacts === "reports";
 
     const [
       recentRuns,
@@ -75,7 +79,7 @@ export class PgFrontendSupportService {
       this.listHomeRuns(identity, recentRunsLimit, false),
       this.listHomeRuns(identity, 10, true),
       this.pendingProposals(identity, pendingPreviewLimit),
-      this.recentArtifacts(identity, 10),
+      this.recentArtifacts(identity, reportsOnly ? 3 : 10, reportsOnly),
       this.taskSummary(identity),
       this.activeTasks(identity, activeTasksLimit),
       this.activitySummary(identity),
@@ -187,6 +191,7 @@ export class PgFrontendSupportService {
       status: string;
       urgency: string;
       title: string;
+      payload_json: unknown;
       visibility: string;
       created_by_user_id: string | null;
       created_at: unknown;
@@ -210,18 +215,23 @@ export class PgFrontendSupportService {
         LIMIT $2 OFFSET $3`,
       [userId, limit, offset],
     );
-    return result.rows.map((row) => ({
-      id: row.id,
-      space_id: row.space_id,
-      proposal_type: row.proposal_type,
-      status: row.status,
-      urgency: row.urgency,
-      title: row.title,
-      visibility: row.visibility,
-      created_by_user_id: row.created_by_user_id,
-      created_at: iso(row.created_at),
-      updated_at: iso(row.updated_at),
-    }));
+    const items: MePendingProposalItem[] = [];
+    for (const row of result.rows) {
+      const withheld = await sourceDecisionProposalWithheld(this.db, {spaceId:row.space_id,userId}, row);
+      items.push({
+        id: row.id,
+        space_id: row.space_id,
+        proposal_type: row.proposal_type,
+        status: row.status,
+        urgency: row.urgency,
+        title: withheld ? withheldProposalTitle(row.proposal_type) : row.title,
+        visibility: row.visibility,
+        created_by_user_id: row.created_by_user_id,
+        created_at: iso(row.created_at),
+        updated_at: iso(row.updated_at),
+      });
+    }
+    return items;
   }
 
   private async listHomeRuns(
@@ -293,6 +303,7 @@ export class PgFrontendSupportService {
       ? { rows: [] as Array<{
           id: string;
           title: string;
+          payload_json: unknown;
           proposal_type: string;
           status: string;
           risk_level: string;
@@ -309,6 +320,7 @@ export class PgFrontendSupportService {
       : await this.db.query<{
           id: string;
           title: string;
+          payload_json: unknown;
           proposal_type: string;
           status: string;
           risk_level: string;
@@ -322,7 +334,7 @@ export class PgFrontendSupportService {
           chosen_on_card: boolean;
           title_payload: Record<string, unknown> | null;
         }>(
-          `SELECT p.id, p.title, p.proposal_type, p.status, p.risk_level,
+          `SELECT p.id, p.title, ${sourceDecisionProposalPayloadSql("p")}, p.proposal_type, p.status, p.risk_level,
                   p.urgency, p.review_deadline, p.expires_at, p.preview,
                   p.created_by_run_id, p.visibility,
                   -- A maintenance update the person has not revised yet: its
@@ -344,34 +356,35 @@ export class PgFrontendSupportService {
           [...params, limit],
         );
     const now = Date.now();
-    return {
-      count: numeric(total.rows[0]?.total),
-      items: rows.rows.map((row) => {
-        const expiresAt = isoOrNull(row.expires_at);
-        return {
-          id: row.id,
-          title: row.title,
-          title_parts: proposalTitleParts(row.proposal_type, row.title_payload ?? {}),
-          proposal_type: row.proposal_type,
-          status: row.status,
-          risk_level: row.risk_level,
-          urgency: row.urgency,
-          review_deadline: isoOrNull(row.review_deadline),
-          expires_at: expiresAt,
-          expired: expiresAt !== null && Date.parse(expiresAt) < now,
-          preview: Boolean(row.preview),
-          created_by_run_id: row.created_by_run_id,
-          visibility: row.visibility,
-          awaiting_revision: Boolean(row.awaiting_revision),
-          chosen_on_card: Boolean(row.chosen_on_card),
-        };
-      }),
-    };
+    const items: HomeSummaryOut["pending_proposals"]["items"] = [];
+    for (const row of rows.rows) {
+      const withheld = await sourceDecisionProposalWithheld(this.db, identity, row);
+      const expiresAt = isoOrNull(row.expires_at);
+      items.push({
+        id: row.id,
+        title: withheld ? withheldProposalTitle(row.proposal_type) : row.title,
+        title_parts: withheld ? null : proposalTitleParts(row.proposal_type, row.title_payload ?? {}),
+        proposal_type: row.proposal_type,
+        status: row.status,
+        risk_level: row.risk_level,
+        urgency: row.urgency,
+        review_deadline: isoOrNull(row.review_deadline),
+        expires_at: expiresAt,
+        expired: expiresAt !== null && Date.parse(expiresAt) < now,
+        preview: Boolean(row.preview),
+        created_by_run_id: row.created_by_run_id,
+        visibility: row.visibility,
+        awaiting_revision: Boolean(row.awaiting_revision),
+        chosen_on_card: Boolean(row.chosen_on_card),
+      });
+    }
+    return { count: numeric(total.rows[0]?.total), items };
   }
 
   private async recentArtifacts(
     identity: SpaceUserIdentity,
     limit: number,
+    reportsOnly: boolean,
   ): Promise<HomeArtifactSummaryItem[]> {
     const result = await this.db.query<{
       id: string;
@@ -387,6 +400,7 @@ export class PgFrontendSupportService {
          FROM artifacts a
         WHERE a.space_id = $1
           AND ${artifactReadSql("$2")}
+          ${reportsOnly ? "AND a.artifact_type IN ('summary', 'daily_capture_report')" : ""}
         ORDER BY a.created_at DESC, a.id DESC
         LIMIT $3`,
       [identity.spaceId, identity.userId, limit],
@@ -610,14 +624,13 @@ export class PgFrontendSupportService {
   }
 
   private async sourceSummary(identity: SpaceUserIdentity): Promise<HomeSummaryOut["source_summary"]> {
-    const result = await this.db.query<{
+    const [result, dueConnections] = await Promise.all([this.db.query<{
       pending_reading_items: string | number;
       new_items_today: string | number;
       pending_extraction_jobs: string | number;
       failed_extraction_jobs: string | number;
       candidate_evidence: string | number;
       active_evidence: string | number;
-      due_connections: string | number;
     }>(
       `SELECT
          -- This person's reading, not the Space's: items they may read in the
@@ -635,18 +648,24 @@ export class PgFrontendSupportService {
          (SELECT count(*)::text FROM source_items si
            WHERE si.space_id = $1 AND si.deleted_at IS NULL AND si.created_at >= date_trunc('day', now())
              AND ${sourceItemReadableClause("si", "$2", true, { includeOversight: false })}) AS new_items_today,
-         (SELECT count(*)::text FROM extraction_jobs
-           WHERE space_id = $1 AND status = 'pending') AS pending_extraction_jobs,
-         (SELECT count(*)::text FROM extraction_jobs
-           WHERE space_id = $1 AND status = 'failed') AS failed_extraction_jobs,
-         (SELECT count(*)::text FROM extracted_evidence
-           WHERE space_id = $1 AND deleted_at IS NULL AND status = 'candidate') AS candidate_evidence,
-         (SELECT count(*)::text FROM extracted_evidence
-           WHERE space_id = $1 AND deleted_at IS NULL AND status = 'active') AS active_evidence,
-         (SELECT count(*)::text FROM source_connections
-           WHERE space_id = $1 AND deleted_at IS NULL AND status = 'active') AS due_connections`,
+         (SELECT count(*)::text FROM extraction_jobs ej
+           WHERE ej.space_id = $1 AND ej.status = 'pending'
+             AND ${sourceJobReadableClause("ej", "$2")}) AS pending_extraction_jobs,
+         (SELECT count(*)::text FROM extraction_jobs ej
+           WHERE ej.space_id = $1 AND ej.status = 'failed'
+             AND ${sourceJobReadableClause("ej", "$2")}
+             AND ej.error_code IS DISTINCT FROM 'source_material_cancelled'
+             AND COALESCE(ej.completed_at, ej.created_at) >= now() - interval '24 hours') AS failed_extraction_jobs,
+         (SELECT count(*)::text FROM extracted_evidence ee
+           WHERE ee.space_id = $1 AND ee.deleted_at IS NULL AND ee.status = 'candidate'
+             AND ${contentReadSql("extracted_evidence", "ee", "$2")}
+             AND ${evidenceProvenanceReadableClause("ee", "$2")}) AS candidate_evidence,
+         (SELECT count(*)::text FROM extracted_evidence ee
+           WHERE ee.space_id = $1 AND ee.deleted_at IS NULL AND ee.status = 'active'
+             AND ${contentReadSql("extracted_evidence", "ee", "$2")}
+             AND ${evidenceProvenanceReadableClause("ee", "$2")}) AS active_evidence`,
       [identity.spaceId, identity.userId],
-    );
+    ), countDueSourceConnections(this.db, identity)]);
     const row = result.rows[0];
     return {
       pending_reading_items: numeric(row?.pending_reading_items),
@@ -655,7 +674,7 @@ export class PgFrontendSupportService {
       failed_extraction_jobs: numeric(row?.failed_extraction_jobs),
       candidate_evidence: numeric(row?.candidate_evidence),
       active_evidence: numeric(row?.active_evidence),
-      due_connections: numeric(row?.due_connections),
+      due_connections: dueConnections,
     };
   }
 

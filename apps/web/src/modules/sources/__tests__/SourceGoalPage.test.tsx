@@ -1,3 +1,4 @@
+import {SourceGoalPreviewResult} from '../SourceGoalPreviewResult'
 import {clearSessionResidue} from '../../../lib/sessionResidue'
 import i18n from '../../../i18n'
 import {act,render,screen,fireEvent,waitFor,within} from '@testing-library/react'
@@ -7,7 +8,7 @@ import {SourceGoalBudgetSchema,type ReadingItem,type SourceGoalDetail,type Sourc
 import SourceGoalPage from '../SourceGoalPage'
 import {ApiRequestError,sourceGoalsApi,agentsApi,runsApi,proposalsApi,informationDigestsApi} from '../../../api/client'
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'s',userId:'u'})}))
-vi.mock('../../../api/client',async importOriginal=>({ApiRequestError:(await importOriginal<typeof import('../../../api/client')>()).ApiRequestError,proposalsApi:{get:vi.fn(),accept:vi.fn(),reject:vi.fn()},agentsApi:{list:vi.fn(),listRuntimeProfiles:vi.fn(),conversationBackends:vi.fn(),saveConversationSessionConfig:vi.fn()},sourceGoalsApi:{edit:vi.fn(async()=>({id:'edited',revision:2})),follow:vi.fn(async()=>({})),feedback:vi.fn(async()=>({applied:true})),nativeAvailability:vi.fn(async()=>({supported:false})),read:vi.fn(),begin:vi.fn(),message:vi.fn(),action:vi.fn(),check:vi.fn(),findLegacy:vi.fn(),sourceConfirmation:vi.fn(),confirmSource:vi.fn()},runsApi:{streamTurn:vi.fn(),stop:vi.fn(async()=>({}))},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()}}))
+vi.mock('../../../api/client',async importOriginal=>({ApiRequestError:(await importOriginal<typeof import('../../../api/client')>()).ApiRequestError,proposalsApi:{get:vi.fn(),accept:vi.fn(),reject:vi.fn()},agentsApi:{get:vi.fn(async (id:string)=>({id,name:'Research Agent',status:'active'})),list:vi.fn(),listRuntimeProfiles:vi.fn(),conversationBackends:vi.fn(),saveConversationSessionConfig:vi.fn()},sourceGoalsApi:{edit:vi.fn(async()=>({id:'edited',revision:2})),follow:vi.fn(async()=>({})),feedback:vi.fn(async()=>({applied:true})),nativeAvailability:vi.fn(async()=>({supported:false})),read:vi.fn(),begin:vi.fn(),message:vi.fn(),action:vi.fn(),check:vi.fn(),findLegacy:vi.fn(),sourceConfirmation:vi.fn(),confirmSource:vi.fn()},runsApi:{streamTurn:vi.fn(),requestStop:vi.fn(async()=>({}))},informationDigestsApi:{reading:vi.fn(),readingState:vi.fn()}}))
 vi.mock('../../conversation/ConversationView',()=>({ConversationView:(p:{entries:{id:string;role:string;content:string;extra:import('react').ReactNode}[];input:string;onInputChange:(s:string)=>void;onSend:()=>void;composerDisabled:boolean;pendingControls?:import('react').ReactNode})=><div>{p.entries.map(e=><div key={e.id} data-role={e.role}>{e.content}{e.extra}</div>)}{p.pendingControls}<input aria-label="Goal message" value={p.input} onChange={e=>p.onInputChange(e.target.value)} disabled={p.composerDisabled}/><button disabled={p.composerDisabled} onClick={p.onSend}>Send goal</button></div>}))
 const results=(over:Partial<SourceGoalFollowState['results']>={}):SourceGoalFollowState['results']=>({items_total:2,important_total:1,unjudged_total:0,not_selected_total:1,judgment_failed_total:0,baseline_total:1,new_publication_total:1,evidenced_change_total:0,unknown_freshness_total:0,changes_total:0,last_outcome:'new_items',last_new_items:1,last_checked_at:'2026-10-28T10:00:00Z',last_success_at:'2026-10-28T10:00:00Z',next_check_at:'2026-10-29T10:00:00Z',...over})
 const following=(over:Partial<SourceGoalFollowState>={}):SourceGoalFollowState=>({intent:'following',collections:{queued:0,running:0},pending_adjustment:false,phase:'scheduled',blocked_reason:null,health:'ok',sources:[{binding_id:'b',source_connection_id:'c',status:'active',health:'ok',error:null,failures:0,last_success_at:'2026-10-28T10:00:00Z',retry_at:null}],results:results(),...over})
@@ -214,6 +215,79 @@ it.each(['latest', 'historical'] as const)('resumes an interrupted submission an
   else expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   fireEvent.click(await screen.findByRole('button', { name: 'Resume submitted message' }))
   await waitFor(() => expect(sourceGoalsApi.message).toHaveBeenCalledWith('g', 'Follow robotics', 'recover-key', { spaceId: 's' }, { search_path: 'api' }))
+})
+it('gives fixed recovery copy without a retry when the goal conversation needs an isolated launch',async()=>{
+ vi.mocked(sourceGoalsApi.message).mockRejectedValue({status:409,code:'source_goal_isolated_conversation_required',message:'stored server text'});show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced()
+ fireEvent.change(screen.getByRole('textbox',{name:'Goal message'}),{target:{value:'Refine robotics'}});fireEvent.click(screen.getByRole('button',{name:'Send goal'}))
+ await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent('Create a new topic to continue'))
+ const alert=screen.getByRole('alert');expect(alert).not.toHaveTextContent(/Reload its current state|stored server text/);expect(within(alert).queryByRole('button',{name:'Retry'})).not.toBeInTheDocument()
+})
+it('withdraws the resume entry once a submitted message is refused for an isolated launch, and a refresh keeps the recovery without resubmitting',async()=>{
+ const pending=(blocked:boolean)=>{const d=detail();d.messages=[{id:'message',role:'user',content:'Follow robotics',run_id:null,
+  metadata_json:{source_goal_message_key:'recover-key',source_goal_dispatch_pending:true,source_goal_search_path:'api',
+   // What the server's topic read reports for this message while its dispatch is refused.
+   ...(blocked?{source_goal_dispatch_failed:true,source_goal_dispatch_error:'source_goal_isolated_conversation_required'}:{})}}];return d}
+ vi.mocked(sourceGoalsApi.read).mockResolvedValueOnce(pending(false)).mockResolvedValue(pending(true))
+ vi.mocked(sourceGoalsApi.message).mockRejectedValue({status:409,code:'source_goal_isolated_conversation_required',message:'stored server text'})
+ const recovery='Create a new topic to continue'
+ const dialogAlert=()=>within(screen.getByRole('dialog')).getByRole('alert')
+ const view=show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced()
+ fireEvent.click(await screen.findByRole('button',{name:'Resume submitted message'}))
+ // Stated inside the adjustment dialog, where the page's own alert sits behind the modal.
+ await waitFor(()=>expect(dialogAlert()).toHaveTextContent(recovery))
+ expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1)
+ expect(screen.queryByRole('button',{name:'Resume submitted message'})).not.toBeInTheDocument()
+ expect(screen.getByRole('button',{name:'Send goal'})).toBeDisabled()
+ // A refresh reads the topic again: the page states the recovery before the dialog is opened, with no retry.
+ view.unmount();show();await screen.findByRole('heading',{name:'Follow robotics'})
+ await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent(recovery))
+ expect(screen.getByRole('alert')).not.toHaveTextContent(/stored server text/)
+ expect(within(screen.getByRole('alert')).queryByRole('button',{name:'Retry'})).not.toBeInTheDocument()
+ openAdvanced()
+ await waitFor(()=>expect(dialogAlert()).toHaveTextContent(recovery))
+ expect(screen.queryByRole('button',{name:'Resume submitted message'})).not.toBeInTheDocument()
+ expect(screen.getByRole('button',{name:'Send goal'})).toBeDisabled()
+ expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1)
+})
+it('clears a lasting refusal once a fresh read no longer reports it, and offers the resume again',async()=>{
+ const pending=(blocked:boolean)=>{const d=detail();d.messages=[{id:'message',role:'user',content:'Follow robotics',run_id:null,
+  metadata_json:{source_goal_message_key:'recover-key',source_goal_dispatch_pending:true,source_goal_search_path:'api',
+   ...(blocked?{source_goal_dispatch_failed:true,source_goal_dispatch_error:'source_goal_isolated_conversation_required'}:{})}}];return d}
+ // The resume is refused while the planning Run lasts, but the read made right after it no longer reports that state
+ // (the Run started or ended): the returned copy is stale, so it is withdrawn and the resume offered again.
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(pending(false))
+ vi.mocked(sourceGoalsApi.message).mockRejectedValueOnce({status:409,code:'source_goal_isolated_conversation_required'}).mockResolvedValue({run_id:'run',status:'queued'} as never)
+ show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced()
+ fireEvent.click(await screen.findByRole('button',{name:'Resume submitted message'}))
+ await waitFor(()=>expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1))
+ const resume=await screen.findByRole('button',{name:'Resume submitted message'})
+ expect(screen.queryByText(/Create a new topic to continue/)).not.toBeInTheDocument()
+ fireEvent.click(resume)
+ await waitFor(()=>expect(sourceGoalsApi.message).toHaveBeenCalledTimes(2))
+ // While a fresh read does report it, the copy stays (the previous test), so only the read decides.
+ expect(pending(true).messages?.[0]?.metadata_json).toMatchObject({source_goal_dispatch_error:'source_goal_isolated_conversation_required'})
+})
+it.each([['recover-key',false],['another-key',true]] as const)('withdraws an isolated-launch refusal once the read after it shows the same message already bound by another tab (bound %s)',async(boundKey,stands)=>{
+ const pending=detail();pending.messages=[{id:'message',role:'user',content:'Follow robotics',run_id:null,
+  metadata_json:{source_goal_message_key:'recover-key',source_goal_dispatch_pending:true,source_goal_search_path:'api'}}]
+ // Another tab resumed the message first; this tab's resume is refused, and the read made right after it shows the
+ // message bound to that tab's Run. Only the same message supersedes the refusal.
+ const bound=detail();bound.messages=[{id:'message',role:'user',content:'Follow robotics',run_id:'other-tab-run',metadata_json:{source_goal_message_key:boundKey}}]
+ bound.agent_runs=[{id:'other-tab-run',status:'succeeded',chat_completed:true}]
+ vi.mocked(sourceGoalsApi.read).mockResolvedValueOnce(pending).mockResolvedValue(bound)
+ vi.mocked(sourceGoalsApi.message).mockRejectedValue({status:409,code:'source_goal_isolated_conversation_required'})
+ show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced()
+ fireEvent.click(await screen.findByRole('button',{name:'Resume submitted message'}))
+ await waitFor(()=>expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1))
+ await waitFor(()=>expect(sourceGoalsApi.read).toHaveBeenCalledTimes(2))
+ await waitFor(()=>expect(screen.queryByRole('button',{name:'Resume submitted message'})).not.toBeInTheDocument())
+ if(stands)await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent('Create a new topic to continue'))
+ else{
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Send goal'})).not.toBeDisabled())
+  expect(screen.queryByText(/Create a new topic to continue/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+ }
+ expect(sourceGoalsApi.message).toHaveBeenCalledTimes(1)
 })
 it.each([[429,'source_goal_exploration_budget_exhausted','This planning round or account budget is exhausted.'],[409,'source_goal_run_in_progress','A planning run is still in progress.'],[409,'source_goal_stopped','This goal has stopped or is no longer accessible.']])('gives actionable guidance for %s/%s',async(status,code,expected)=>{vi.mocked(sourceGoalsApi.message).mockRejectedValue({status,code});show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();fireEvent.change(screen.getByRole('textbox',{name:'Goal message'}),{target:{value:'Refine robotics'}});fireEvent.click(screen.getByRole('button',{name:'Send goal'}));await waitFor(()=>expect(screen.getByRole('alert')).toHaveTextContent(String(expected)))})
 it('shows actual failed planning and its time-limit reason',async()=>{const d=detail();d.goal.execution={run_id:'failed-run',status:'failed',phase:'failed',last_action:'source.goal.write_version',pending_approvals:0,failure_reason:'time_limit',updated_at:'2026-10-27T14:30:00Z'};vi.mocked(sourceGoalsApi.read).mockResolvedValue(d);show();await screen.findByRole('heading',{name:'Follow robotics'});openAdvanced();expect(screen.getByText('Planning failed. The goal and conversation are saved.')).toBeInTheDocument();expect(screen.getByText('The planning run reached its time limit. No completed plan was published.')).toBeInTheDocument()})
@@ -427,15 +501,54 @@ it('shows live collection tool activity at the status entry and stops through th
  expect(screen.queryByText('Earlier public update')).not.toBeInTheDocument();
  expect(screen.queryByText('Web search')).not.toBeInTheDocument();
  expect(screen.getByText('Read source').compareDocumentPosition(screen.getByText('Check coverage')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
- await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Stop collection'}))});await waitFor(()=>expect(runsApi.stop).toHaveBeenCalledWith('collect-run',{spaceId:'s'}));
+ await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Stop collection'}))});await waitFor(()=>expect(runsApi.requestStop).toHaveBeenCalledWith('collect-run',{spaceId:'s'}));
 });
+
+it('preserves the stop confirmation when the topic read fails and recovers',async()=>{
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(collectingDetail())
+ vi.mocked(runsApi.streamTurn).mockImplementation(async(_id,options)=>{
+  await new Promise<void>(resolve=>options.signal?.addEventListener('abort',()=>resolve()))
+ })
+ show()
+ const stop=await screen.findByRole('button',{name:'Stop collection'})
+ vi.mocked(sourceGoalsApi.read).mockRejectedValueOnce(new Error('Read unavailable'))
+ await act(async()=>{fireEvent.click(stop)})
+ expect(await screen.findByRole('alert')).toBeInTheDocument()
+ expect(screen.getByRole('status')).toHaveTextContent(/Stopping/)
+ expect(screen.queryByRole('button',{name:'Stop collection'})).not.toBeInTheDocument()
+ fireEvent.click(screen.getByRole('button',{name:'Retry'}))
+ const progress=await screen.findByRole('region',{name:'Collection progress'})
+ expect(within(progress).getByRole('button',{name:/Stopping/})).toBeDisabled()
+})
+
+it('keeps a stop request pending through a temporary topic read failure',async()=>{
+ vi.mocked(sourceGoalsApi.read).mockResolvedValue(collectingDetail())
+ vi.mocked(runsApi.streamTurn).mockImplementation(async(_id,options)=>{
+  await new Promise<void>(resolve=>options.signal?.addEventListener('abort',()=>resolve()))
+ })
+ let failStop!:()=>void
+ vi.mocked(runsApi.requestStop).mockImplementationOnce(()=>new Promise((_resolve,reject)=>{
+  failStop=()=>reject(new Error('Stop unavailable'))
+ }))
+ show()
+ fireEvent.click(await screen.findByRole('button',{name:'Stop collection'}))
+ vi.mocked(sourceGoalsApi.read).mockRejectedValueOnce(new Error('Read unavailable'))
+ await act(async()=>{window.dispatchEvent(new Event('online'))})
+ expect(await screen.findByRole('alert')).toBeInTheDocument()
+ fireEvent.click(screen.getByRole('button',{name:'Retry'}))
+ const progress=await screen.findByRole('region',{name:'Collection progress'})
+ expect(within(progress).getByRole('button',{name:/Stopping/})).toBeDisabled()
+ await act(async()=>failStop())
+ expect(within(progress).getByRole('alert')).toBeInTheDocument()
+ expect(within(progress).getByRole('button',{name:'Stop collection'})).toBeEnabled()
+})
 
 it('treats silence as uncertain activity and never stops a long collection automatically',async()=>{
  vi.mocked(sourceGoalsApi.read).mockResolvedValue(collectingDetail());
  vi.mocked(runsApi.streamTurn).mockImplementation(async(_id,options)=>{
   options.onTurn({...collectionTurn([]),updated_at:new Date(Date.now()-10*60_000).toISOString()});await new Promise<void>(resolve=>options.signal?.addEventListener('abort',()=>resolve()))
  });
- show();expect(await screen.findByText(/silence alone does not mean it is stuck/)).toBeVisible();expect(runsApi.stop).not.toHaveBeenCalled();
+ show();expect(await screen.findByText(/silence alone does not mean it is stuck/)).toBeVisible();expect(runsApi.requestStop).not.toHaveBeenCalled();
 });
 
 it('clears live collection details after a refused stream and does not subscribe to withheld collections',async()=>{
@@ -459,7 +572,7 @@ it('reconnects interrupted and closed waiting streams and resumes visible activi
  })
  const {act}=await import('@testing-library/react');await act(async()=>{show()});expect(screen.getByText('Activity connection interrupted; reconnecting…')).toBeVisible()
  await act(async()=>{await vi.advanceTimersByTimeAsync(5000)});expect(screen.getByText('Waiting for authorization or resources')).toBeVisible()
- await act(async()=>{await vi.advanceTimersByTimeAsync(5000)});expect(screen.getByText('Resumed public search')).toBeVisible();expect(attempts).toBe(3);expect(runsApi.stop).not.toHaveBeenCalled()
+ await act(async()=>{await vi.advanceTimersByTimeAsync(5000)});expect(screen.getByText('Resumed public search')).toBeVisible();expect(attempts).toBe(3);expect(runsApi.requestStop).not.toHaveBeenCalled()
 });
 
 it('offers an explicit collection retry for recoverable failure without sending the user to Source setup',async()=>{
@@ -469,3 +582,22 @@ it('offers an explicit collection retry for recoverable failure without sending 
  const {act}=await import('@testing-library/react');await act(async()=>{fireEvent.click(retry)});
  expect(sourceGoalsApi.check).toHaveBeenCalledWith('g',{expected_version_id:'v',retry_failed:true},expect.objectContaining({spaceId:'s'}));expect(sourceGoalsApi.action).not.toHaveBeenCalled();
 });
+
+it('updates preview timestamps when the interface language changes',async()=>{
+ const preview=detail().previews[0]
+ const checkedAt='2026-10-28T09:00:00'
+ preview.result_json.observed_at=checkedAt
+ const publishedAt=preview.result_json.contributions[0].output!.items[0].published_at!
+ const expected=(locale:string,value:string)=>new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'short'}).format(new Date(value))
+ const view=render(<SourceGoalPreviewResult preview={preview} pending={false} sources={[]}/>)
+ try{
+  expect(screen.getByText(`Checked at: ${expected('en',checkedAt)}`)).toBeVisible()
+  expect(screen.getByText(expected('en',publishedAt))).toBeVisible()
+  await act(async()=>{await i18n.changeLanguage('zh-CN')})
+  expect(screen.getByText(`检查时间: ${expected('zh-CN',checkedAt)}`)).toBeVisible()
+  expect(screen.getByText(expected('zh-CN',publishedAt))).toBeVisible()
+ }finally{
+  view.unmount()
+  await i18n.changeLanguage('en')
+ }
+})

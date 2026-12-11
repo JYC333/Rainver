@@ -13,6 +13,7 @@ import {OperationBusinessError} from '../systemActions/operations/errors.js';
 import {authorizedWorkspaceChange} from './workspaceOperations.js';
 import {processNativeWorkspaceRequest} from '../hosts/workspaceNativeIntegration.js';
 import {admitPublicationPlan,isPlanSwitch,switchedPlanDetail} from './workspacePublicationPlan.js';
+import {workspaceVerificationPauseSql} from './workspaceIntegrationProgress.js';
 
 /** Reads exactly what `workspace.change.list` lists and `workspace.change.abandon` may close for
  * the caller (`retainedClosure`: its conversation tree, delegated at any depth), through the same
@@ -24,12 +25,13 @@ export function workspaceChangeGetRegistration(definitions:ReadonlyMap<string,Re
   async authorizeResult(db,raw,actor){await authorizedWorkspaceChange(db,(raw as {change_set_id:string}).change_set_id,actor,false,true,true,true);},
   async execute(db,raw,actor){
    const c=await authorizedWorkspaceChange(db,WorkspaceChangeGetInputSchema.parse(raw).change_set_id,actor,false,true,true,true);
-   const row=(await db.query<{progress:unknown;integration_id:string|null;integration_revision:number|null;lifecycle:unknown}>(`SELECT c.verification_json->'native_progress' AS progress,m.id AS integration_id,m.revision AS integration_revision,m.detail_json->'lifecycle' AS lifecycle FROM workspace_change_sets c LEFT JOIN task_merges m ON m.change_set_id=c.id AND m.space_id=c.space_id WHERE c.id=$1 AND c.space_id=$2`,[c.id,actor.space_id])).rows[0]!;
+   const row=(await db.query<{progress:unknown;integration_id:string|null;integration_revision:number|null;lifecycle:unknown;verification_pause:string|null}>(`SELECT c.verification_json->'native_progress' AS progress,m.id AS integration_id,m.revision AS integration_revision,m.detail_json->'lifecycle' AS lifecycle,${workspaceVerificationPauseSql} AS verification_pause FROM workspace_change_sets c LEFT JOIN task_merges m ON m.change_set_id=c.id AND m.space_id=c.space_id WHERE c.id=$1 AND c.space_id=$2`,[c.id,actor.space_id])).rows[0]!;
    const progress=WorkspaceNativeProgressSchema.safeParse(row.progress);
    const lifecycle=WorkspaceLifecycleSchema.safeParse(row.lifecycle);
    const origin=await new PgRunRepository(db).getVisibleRun(actor.space_id,actor.on_behalf_of_user_id!,c.originating_run_id);
    const target=(await db.query<{room_id:string|null;name:string;status:string|null;source_commit:string|null}>(`SELECT s.room_id,f.name,m.status,c.source_commit FROM workspace_change_sets c JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN workspace_locations wl ON wl.id=w.workspace_location_id AND wl.space_id=c.space_id JOIN project_folders f ON f.id=wl.project_folder_id AND f.space_id=c.space_id AND f.project_id=w.project_id LEFT JOIN sessions s ON s.id=$2 AND s.space_id=c.space_id LEFT JOIN task_merges m ON m.change_set_id=c.id AND m.space_id=c.space_id WHERE c.id=$1`,[c.id,origin?.session_id??null])).rows[0];
    return {diagnostics:await workspaceRecoveryDiagnostics(db,c.workspace_id,c.id),lifecycle:lifecycle.success?lifecycle.data:null,actions:await workspaceActionApplicability(db,c.id,actor),change_set_id:c.id,revision:c.revision,state:c.state,integration_id:row.integration_id,integration_revision:row.integration_revision,progress:progress.success?progress.data:null,
+    ...(row.verification_pause?{verification_pause:row.verification_pause}:{}),
     // Delegated and cross-conversation cleanup access are inspection/closure
     // only: the retry hint follows the actual write authorizer.
     can_retry:['open','blocked'].includes(c.state)&&!['delegated','project_cleanup'].includes(c.access),integration_status:target?.status??null,conversation_id:origin?.session_id??null,room_id:target?.room_id??null,agent_id:origin?.agent_id??null,folder_name:target?.name??'',source_commit:target?.source_commit??null};
@@ -49,6 +51,9 @@ export function nativeWorkspaceRegistration(definitions:ReadonlyMap<string,Regis
    if(blocker)throw workspaceStateRefusal(blocker);
    if(action==='publish'&&!input.verification)throw new OperationBusinessError('operation_invalid_input',422,'workspaces');
    const previous=(await db.query<{detail_json:Record<string,unknown>;status:string}>('SELECT detail_json,status FROM task_merges WHERE change_set_id=$1 FOR UPDATE',[c.id])).rows[0];
+   if(previous?.status==='queued'&&previous.detail_json.background_merge_run_id
+    &&!previous.detail_json.native_publication_handoff&&previous.detail_json.background_merge_run_id!==actor.run_id)
+    throw workspaceStateRefusal('integration_active');
    if(input.commit&&previous)throw new OperationBusinessError('operation_conflict',409,'workspaces');
    const publication=await admitPublicationPlan(db,c,input.publication,previous,actor);
    // A refused chain switched to rebase or squash: the integration's frozen plan changes with it.

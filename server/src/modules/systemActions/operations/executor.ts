@@ -18,10 +18,10 @@ import { operationTransaction, runOperationWork } from '../../../db/operationTra
 import { enforce } from '../../policy/service.js';
 import { loadActionRegistry } from '../../policy/actionRegistry.js';
 import { assertCurrentActor, assertOperationGrant } from './actor.js';
-import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, hidden } from './errors.js';
+import { OperationError, OperationInputError, OperationBusinessError, OperationRefusal, OperationReleaseRefusal, hidden } from './errors.js';
 import { reserve, record, reconcile, requestScope, fingerprint } from './repository.js';
 import type { OperationRegistration } from './types.js';
-import { classifyRegisteredError, executeRegistered, registeredPolicyRequest, resolveRegisteredInput } from './registrationSteps.js';
+import { classifyRegisteredError, executeRegistered, gmailDerivedPolicyRefusal, registeredPolicyRequest, resolveRegisteredInput } from './registrationSteps.js';
 
 const taskStatusSensitiveReadMessages = new Map([
   ['task_status_not_cancellation', 'Only eligible duplicate-task cancellations can change Task status from this conversation after a restricted data read. Review the status change on the Project Board.'],
@@ -175,24 +175,21 @@ export class OperationExecutor {
               message ?? 'This conversation cannot change the Task status under its current data-access restrictions. Review the Task on the Project Board.',
               {code: message ? blocker : 'task_status_restricted_context'});
           }
-          if ((id === 'plugin.phd_application.application.update_status' || id === 'plugin.phd_application.contact.log_event')
-            && actor.principal.kind === 'agent'
-            && policy.decision?.decision === 'deny'
-            && policy.decision.policy_rule_id === 'hard_invariant_sensitive_plugin_read_egress') {
-            // Project write authority passed. This refusal depends on the Run's context, never on the target record.
-            throw new OperationRefusal(409, 'plugins',
-              'This conversation includes restricted data from a current or earlier read, so the Agent cannot save this change. '
-              + 'For Gmail-derived changes, the mailbox owner can confirm access for the same mailbox and Project, then continue in this conversation while all its readers can read the Project. '
-              + 'A Project editor can also enter the verified change in Applications or Contacts.',
-              {code: 'phd_application_restricted_context'});
-          }
+          // Project write authority passed. This refusal depends on the Run's context, never on the target record.
+          const gmailRefusal = gmailDerivedPolicyRefusal(id, actor, policyRequest, policy.decision);
+          if (gmailRefusal) throw gmailRefusal;
           if (policy.decision?.decision === 'deny') throw hidden();
           if (policy.status === 'error' || !decisionId) throw new OperationError('operation_audit_unavailable', 503, true);
           const hash = fingerprint(version ?? d.version, item.fingerprintInput ? await runOperationWork(async()=>item.fingerprintInput!(input)) : input, scope.targets);
           if (previous) {
             previous = await reconcile(client, previous);
             if (previous.operation_version !== d.version) throw new OperationError('operation_version_unsupported', 409);
-            if (previous.fingerprint !== hash) throw new OperationError('idempotency_key_reused', 422);
+            if (previous.fingerprint !== hash) {
+              const legacyHash = item.legacyFingerprintInput
+                ? fingerprint(version ?? d.version, item.legacyFingerprintInput(input), scope.targets)
+                : null;
+              if (previous.fingerprint !== legacyHash) throw new OperationError('idempotency_key_reused', 422);
+            }
             if (previous.state === 'pending_approval') return finish(response({
               status: 'pending_approval',
               proposal_id: previous.proposal_id!
@@ -305,8 +302,10 @@ export class OperationExecutor {
             }
             await item.releaseGate!(audit, {input, data: pending.data, facts: pending.facts, actor, replayed: pending.replayed});
           });
-        } catch {
+        } catch (error) {
           if (unadmitted) return response(unadmitted.body(requestId), unadmitted.httpStatus);
+          // The gate named why it withheld the result (its transaction rolled back): answer with that refusal.
+          if (error instanceof OperationReleaseRefusal) return response(error.refusal.body(requestId), error.refusal.httpStatus);
           return response(new OperationError('operation_audit_unavailable', 503, true).body(requestId), 503);
         }
       }

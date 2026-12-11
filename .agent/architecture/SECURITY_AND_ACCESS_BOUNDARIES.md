@@ -38,7 +38,7 @@ All other routes, including system-metadata endpoints, are auth-gated:
 - `POST /api/v1/invitations/accept` (core `space.invitation.accept`) — an active account may consume only an unexpired, available invitation addressed to its own normalized email; Space membership (if present) and token consumption commit together. Instance-only invitations grant no membership. The token reaches the idempotency store only as a keyed digest, and a replayed receipt is released only while the person is still an active member of that Space.
 - `GET /api/v1/skill-packages`, its content/binding reads, and `/api/v1/skills/*` selection/overlay APIs
 - `GET /api/v1/server/catalog`, `/catalog/capabilities`, `/catalog/agent-roles`
-- `GET /api/v1/server/notifications/webhooks/policy`, `POST .../webhooks/dispatch` (`notification.webhook.dispatch`: a keyed system command; the send runs after commit and its result is the issuer's status read)
+- `GET /api/v1/server/notifications/webhooks/policy` (shared with the personal Assistant as `notifications.webhook_policy`: any active member, attributed to one `server_setting`), `POST .../webhooks/dispatch` (`notification.webhook.dispatch`: a keyed system command; the send runs after commit and its result is the issuer's status read)
 - `GET /api/v1/jobs/handlers`
 - `GET /api/v1/system/backups`, `POST /api/v1/system/backups/manual` — instance-admin gated (the manual backup is `system.backup.create`, a keyed system command; non-admins get the hidden 404)
 - `POST /api/v1/hosts/{hostId}/installations/{runtimeKey}`, `.../rollback`, `DELETE .../{installation}` — instance-admin gated for the built-in host, owner-gated for a paired machine
@@ -181,6 +181,9 @@ A summary viewer is withheld, on these surfaces:
 - **Artifacts:** inline bodies and export. Source-derived copies also require
   full access to their live item/snapshot origin for body reads, including
   through Reader; historical artifact permissions do not bypass a demotion.
+  Where such a copy is judged as an internal origin for a model release or a
+  member's notice, that origin must be read in full as the person alone (no
+  oversight), and a release pins and locks it with the copy.
 - **Runs:**
   - `output_json`, and the turn / turn-stream body;
   - in `contract_snapshot_json`, the inputs the Run was given (workflow
@@ -269,7 +272,9 @@ object's own detail reader: `runReadSql` plus the Run's full level;
 and retrieval/report release); `proposalTitleReleased` (Proposal ACL, Run Room,
 report-derived release). A revoked grant, a move to private, a lost Project
 membership, a withdrawn Source consent or a withheld report therefore leaves
-only the pointer, while an ordinary summary-level output keeps its title.
+only the pointer, while an ordinary summary-level output keeps its title. An
+Artifact whose research origin is unavailable or requires reconciliation also
+keeps only its pointer so the disclosure can proceed.
 Creation and readback each run in one transaction. That transaction
 share-locks the named objects' whole read closure in one global order
 (`lockDemotionReleaseClosure`, see DATABASE_AND_TRANSACTIONS), taking a Room
@@ -451,7 +456,8 @@ before the decision reads the members or waits until it commits.
 inherited from the Notes its text was derived from, with any pinned connections)
 answers for its body on every read, as retrieval's Source gate does:
 Knowledge's single-Note entries (`getNoteRow`: detail, history, links, shares and
-the mutation gate), the plugin Note read/release gate (`referenceReadable`), the
+the mutation gate), the plugin Note read/release gate (`referenceReadable`), a Project's Knowledge
+review summary counting a Note's revalidation results, a content-egress notice naming a Note, the
 Reader `research_notebook` document with its annotations, comments and positions,
 the Project Research notebook (`getArea`; ask-AI and notebook-chat context, rechecked
 before each provider attempt of a queued Run, retries and corrections included) refuse
@@ -606,9 +612,9 @@ membership is not a Project readership. Which gate answers for which kind of
 source is [modules/rooms.md](../modules/rooms.md)'s to state, and stating it
 twice is how the two drift.
 
-Generating an imported session's summary is a metered model call charged to
-that session's **owner**, so both gates — source readability and destination
-reachability — run before anything is spent, under the caller's identity.
+Reading original records from an imported reference requires full source
+access for the Run's instructor and all current conversation readers.
+Admin oversight does not grant this access.
 
 See [modules/rooms.md](../modules/rooms.md) and
 [ADR 0018](../decisions/0018-room-as-visibility-boundary.md).
@@ -663,6 +669,11 @@ are readable/writable only through `/rooms/{roomId}/conversations/*`.
 - `GET /sessions/{id}` requires authentication. `space_id` and `user_id` are extracted from
   the request identity and forwarded to `PgSessionRepository.getSession()` as SQL filters.
 - `GET /sessions/{id}/messages` follows the same pattern.
+- `GET /sessions` lists only the caller's own active direct sessions in the
+  request Space (Project-bound ones only while that Project is readable). Each
+  row's `agent_id` names the Agent the chat is held with (recorded Agent, else
+  its bound backend, else its latest Agent reply's Run), or null. It grants no
+  Agent read: opening the chat still reads that Agent through its own gate.
 - A cross-space request returns 404 (session not found in that space).
 - A same-space non-owner request returns 404 (session belongs to a different user).
 - A Room session returns 404 on every public `/sessions/{id}` read, message
@@ -835,7 +846,11 @@ generator bounds and filters the source context before the model call: no
 Project Folder files, no artifact file bodies, no `highly_restricted` memory, and no
 sensitive/restricted memory content. Model-returned source refs are accepted
 only when they match source IDs that were actually supplied to the prompt. The
-generator writes a best-effort `policy_decision_records` audit row
+worker rechecks the requester's read consent on both frozen and live Source
+connections, the frozen objects' read access and Project write authority
+under closure locks before saving the draft and succeeding the Run. A change
+to Provider destination consent applies to subsequent sends. The generator
+writes a best-effort `policy_decision_records` audit row
 (`action = project.public_summary.generate`, `decision = allow`) recording that
 authorized project context was sent to a provider — pointer metadata only
 (counts, provider id, model, prompt version), never project content.
@@ -900,8 +915,15 @@ join in `server/src/modules/frontendSupport/`).
 Visibility filters are applied to tasks and proposals. No raw
 artifact payloads or full memory content is returned — pointer metadata only in timeline.
 
-`GET /me/agent-attention` and `/me/agent-attention/item` are also intentional
-user-level cross-Space readers, as are `GET /me/agents` (My Agents: each Agent through its own Space's
+`GET /me/agent-attention`, `/me/agent-attention/item`, `/me/agent-attention/item/results`
+and `/me/agent-attention/conversation` are also intentional
+user-level cross-Space readers (the last two read one explicit source Space; the
+conversation read resolves only the session person (`resolvePerson`), so its
+`space_id` never meets the browsed-Space check's 403, and first passes the source Space's active-membership gate, the
+conversation channel's own visibility with WeChat personal conversations excluded
+and the Session's own attention read gate, each refusal the same 404 and all
+before any data is read, then returns only reasons owned by authorized Runs in
+that Session; the last two never create the personal attention baseline), as are `GET /me/agents` (My Agents: each Agent through its own Space's
 Agent content gate or Room execution gate in an active Project; a Room-only entry carries only its
 name and the person's admitting Rooms, with no description, plugin source or plugin state, and every
 Project/Room named is one they read; the route resolves only the session person (`resolvePerson`),
@@ -918,6 +940,12 @@ supply authority. Summary-only members cannot expose messages or human questions
 counts never include hidden members. Reading rows do not restore revoked access
 and grant no business write authority. See [Agent Attention](../modules/agent-attention.md).
 
+The Web personal Assistant may request an account display through the
+Run tool gateway. The project list is resolved when the signed-in account
+reads the private conversation and uses live Space membership and Project
+visibility. The Run records the query selector only. Project rows do not
+enter the tool response, persisted conversation text or WeChat delivery.
+
 The WeChat connector is also person-scoped. The active binding identifies one
 person independently of any browsed Space. Project names, Task status counts and visible unfinished titles
 come from each source Space's current membership and Project/Task visibility.
@@ -926,16 +954,14 @@ access through the bound account. Enterable conversations additionally require t
 roster, the Conversation audience and initialized execution context. The bridge
 checks source authority before sending, including between parts. The managed
 personal Run receives no cross-Space authority from these reads. A selected
-Room handles the person's message under its own existing authority. A structured
-personal-model intent supplies only the requested operation and a name from the
-current input. For Project request forwarding, the numbered offer holds the sealed original.
+Room handles the person's message under its own existing authority. For Project request forwarding, the numbered offer holds the sealed original.
 Only a successfully delivered offer can be consumed. Consumption, receipt
 deduplication, permission revalidation and Room enqueue share the receive
 transaction, and the usual Room dispatch authority applies at release. See
 [Notifications](../modules/notifications.md#personal-and-project-conversations-over-wechat).
 
 Named WeChat lookup uses the server's personal lexical registry. A lexical
-command or a validated personal-model intent can identify the lookup. The
+command can identify the lookup. The
 server applies the original input's no-export restriction before retrieval.
 The lookup confirmation phrase applies only on the personal route. Only short
 results with current source and Space permission can leave the server, under
@@ -1036,6 +1062,167 @@ user's Personal Space with lineage. The same transaction writes one
 notifications contain only actor/time/source-pointer metadata, never conclusion
 text.
 
+The ledger has three exclusive targets: a stored fused-conclusion Artifact
+with its disclosure, a WeChat lookup receipt, or a Web personal Assistant Run
+(`target_run_id`, migration `0037_person_read_run_egress`). A Run target is
+written when `personal.account.read` releases a non-Personal Space's rows to
+that Run's model: one row per Run and source Space, later releases in the same
+Run merging their pointers. Each release also appends its own delivery to the
+row's `deliveries_json` (migration `0049_content_egress_deliveries`): its
+receipt id, the notification setting read live for that release and its
+pointers, so a setting changed between releases of one Run is recorded per
+release; `notification_enabled` keeps the first release's setting, and rows
+written before 0047 have an empty list. Pointers are the canonical B11 keys each catalog
+read declares from its route's body (a Board's cards as `task`, a Thread as
+`space_object`); a released row without them is not released. When the Team's
+setting is on, every release notifies its members row by row
+(`crossSpaceRetrieval/egressNotificationPointers.ts`): each released row is one
+group, rooted in the row's own object (the Room of a Room detail, the Project
+of an overview) with everything else it carries or names attached. A member is
+told of a row only when they may read its root, by their own read gate without
+oversight: a limited Room by its roster and Project, a Project-scoped row by its
+Project, an Inquiry step or closeout by its Thread, a relation by both objects
+it joins, a Source item by its connection and the reader's subscription (as
+its own routes read it; one copied from an internal origin — an Activity, a
+Run's event, an Artifact — only while every origin is read as the member alone,
+`unreadableOriginCopies` without oversight), a Project's Source item link as the Project's item
+list shows it (`projectSourceItemLinkGateSql`: link and binding active, item
+live and readable, and delivered to Project members by its binding or
+admitted by connection and subscription), a WeChat-released conversation by its Room and frozen
+audience, evidence by B11 and the Source item, snapshot and Space object its
+text was derived from (`evidenceProvenanceReadableClause`, as its own routes
+and a Relations source link list it) and, for a copy of an internal origin, that
+origin read as the member alone (as its detail route refuses otherwise), a content object by B11 and its Run's Room
+(a Note also by its Source lineage, `sourceLineageReadableTargets`, as its detail reads it — at generation and when
+listed, so a Source reader grant withdrawn later withdraws the Note's pointer). A row that is a Reader body the
+personal Assistant's model was given (`reader.documents.get`, `EgressGroup.reader`, notices marked `reader_groups` 1;
+an earlier unmarked notice when its receipt proves that read) has its Source item, Artifact and snapshot judged by that
+read's own release gates instead (`readerBodyRootsReadable`: the Reader's document gate for the item — a reader its
+Source's consent names, subscribed or not, but no consent admin admission — and the Artifact with its whole Source
+context and the snapshot with its connection's consent, each in full), at generation, read back and dedupe alike; a
+research Note section that read gives (its Note alone, no Source item, Artifact or snapshot) is a general-gate group,
+new or recovered. Attached pointers are
+shown as far as the member reads each; a type without a gate there is not
+shown, and participant pointers (a Room's users) appear only beside a row
+whose other pointers the member reads whole. A row that is a Task–Inquiry
+Thread link (`EgressGroup.association`) is shown only to a member who reads
+the whole link as its browser reads serve it — the link still recorded, the
+Project, the Thread live and its content in full and the Task in full, as the
+member alone (`readableTaskInquiryLinks`), at generation and when listed — and
+is otherwise dropped whole, never reduced to the Thread or Task the member
+reads, which would tell them the link; a link counts as told only by an
+earlier notice still showing it. Each link group names the link records that
+linked its ends when the notice was written (`EgressAssociation.records`; an
+older notice is anchored to the records existing at its row's `created_at`),
+and is shown only while one of them still does, so a link removed and made
+again never revives an old notice or suppresses the new one. A row that tells
+nothing but its link (a Task history's `task.entity_linked`,
+`PersonReadEntry.linkOnly`) is announced only as that link group, named by its
+own link record alone, never as a group of its Task alone; a link group never
+counts a group bound to no link as told. An unmarked (earlier build's) history
+notice keeps a group naming no Thread only when its receipt's page could hold
+no link event, since such a group may be a link event's with its Thread
+filtered out. A grouped notice written before groups named
+their link (`storedNoticeGroups`) has it recovered from the notice's trusted
+receipt (the successful account read event of the ledger's Run that delivered
+rows of the Space): each group of a link read is judged as the link its read
+and root name, one whose link cannot be named is dropped, and a receipt of any
+other read leaves the notice as it was, except a Task's work view or history
+(`tasks.work`, `tasks.work_history`), whose Threads beside one Task root are
+split into their own link groups; a notice with no such receipt drops each group naming a Task
+beside an Inquiry Thread, and — because its writer filtered each group to what
+the recipient read, which may leave one end of a link alone — each group
+naming a Task or a Thread unless the ledger Run's trusted read events prove no
+delivered read of the Space carried links (`linkReadsPossible`); a flattened
+personal Assistant notice follows the same rules. The same judgement gates the link
+for the model (`personalSourceRelease`): released only while the person reads
+the whole link, pinned with its Thread's grant generation and the link's own
+record (`task_inquiry_links`), and judged again on every continuation, so a
+link removed or remade or a Thread deleted, demoted, revoked or re-granted
+stops the context. A Task's work view or history gives the model an event
+naming a Thread (a link event, or one referring to the Thread) only as that
+whole link — current, its own link record for a link event, both ends read in
+full with no oversight — so a Task held at summary or only through oversight
+never tells the model a link through its events. A Task the model was served through is pinned under the
+Task's own read-policy revision (`tasks.access_revision`, migration 0050) with
+the reader's grant, so a share withdrawn and restored between two checks stops
+it too. Groups are judged before anything
+is left out as already told: a later release in the same Run omits a group
+only when the member's earlier notices of that ledger record still show,
+judged now as the listing judges them (`visibleNoticePointers`), every
+pointer of it they see under the same kind of gate — a general group by
+earlier general groups, a link group by an earlier group of its link record,
+a Reader body group only by an earlier Reader body group of the same whole
+root (item and body version) — and otherwise announces it whole, root
+included; a group of one kind never tells one of another, since either may be
+withdrawn while the other still shows — a notice withdrawn since (a Room the
+member left) has told nothing. The
+listing pages stored notices by their stored time at full precision (a
+separate `created_at::text` key), so none in the millisecond a batch ends in
+is skipped; the public `created_at` is unchanged. A member who may read none gets no notice, so a limited Room gives
+no existence signal (ADR 0018 decision 3) — not even through the Project its
+detail names; the ledger row keeps every pointer. The release pins the
+Projects and Rooms the person reads in each consulted Team Space with their
+grant generations, and the Room-backed Runs its rows came from
+(`access/readerAuthority.ts`), so a Room or Project revocation commits before
+the release's snapshot (and the read runs again) or waits for its commit;
+only the person's own readable Projects and Rooms are locked. A Session's
+retained model context is not resumed for a turn in which a Space whose rows
+it holds would no longer pass the gate, a Team Space's recorded Projects or
+Rooms are no longer read by the person under the same grant (a revocation
+followed by a re-grant counts; so does a Run output now outside its
+conversation's frozen audience, after a re-invitation without history), its
+authority is missing, of an earlier form or pinned under two different
+grants (counted as revoked until the vendor session is retired, never
+filled in by a later read), a Source its released rows carried (any Space,
+the Personal Space included) is no longer released to the person, the Agent
+and the destination, or no longer at the grant revision it was released
+under (`source_connections.access_revision`; a withdrawal followed by a
+re-grant counts; a record that is missing, of another version or pinned at
+two revisions counts as withdrawn and is never filled in), a Run whose own
+text its rows carried is no longer read by the person, at the level its text
+was served at, under the same grant generation (`runs.access_revision`,
+migration 0040, with the person's grant row; a revocation, full to summary,
+or a revocation followed by a re-grant counts) — or an upstream Run, Artifact
+or Source snapshot that text was derived from, judged by its own read gate in
+full under its own generation (`artifacts`/`source_snapshots.access_revision`,
+migration 0042; a body rewritten in place counts too, and, migration 0043, a
+matrix's or Archive's version proof in its metadata; the generation is judged
+again once the Artifact is held `FOR SHARE`, and only the critique
+settlement's own append is continued past; a Note, Memory entry, evidence,
+Activity or imported conversation a Proposal's text was copied from by its own
+formal gate at `access_revision`, migration 0044, with the person's grant row,
+and a Source item at its own generation), or whose rows
+have no recorded source: the settled vendor session is retired when the turn
+is queued, and a revocation committed after queueing fails the launch
+(`model_sources_changed`) before anything is sent. The launch is judged by
+the destination it actually reaches: the proxy lease minted for that launch
+on the binding its executor resolved, with its grant still active, never the
+editable Provider row alone. Managed search records its
+source as an account read does, and a reply written from rows that no longer
+pass is not replayed as history to a fresh model session, nor returned by the
+Session's history tools (which also never return its tool activity). Each
+Run keeps the Source dependencies of what reached its model, which no
+retirement clears: a Personal-drawn reply is given back by those tools only
+while every recorded Source is released again, at its recorded revision, to
+the receiving launch's Agent and destination, and the receiving Run inherits
+them; a Run recorded without them stays out (also when a later launch of the
+same Run records Sources: the missing record is stored as unverifiable
+first). A continuation that finds a Source newly attached to a delivered
+object, and releasing, records it at its current revision for the receiving
+Run and the retained context, so a later withdrawal and re-grant stops the
+next one. Delivered Source items and Project links are judged by the gate
+and body level they were delivered through, and a first delivery holds those
+gate rows and the Artifacts on their lineage (`artifacts.lineage_revision`)
+so a concurrent writer either commits first or waits. The account read and
+the history read commit only while the launch's proxy lease that was judged
+is still the launch's. While a Session's
+retained context holds Team rows, the Assistant's Memory writes are refused, so
+they are not copied into the person's own Memory. The per-read checks (live
+membership and each source Space's own model egress setting; no per-turn
+disclosure, confirmation or Space-type exclusion, Household included) are
+described in [agents](../modules/agents.md#account-personal-assistant).
+
 `spaces.egress_notifications_enabled` is mutable; Team Space creation sets it
 on, while Personal/Household creation leaves it off. A real setting change
 through `PATCH /spaces/{spaceId}/egress-notifications` creates a notification
@@ -1045,7 +1232,14 @@ fused-store disclosure returns each source Space's captured setting before the
 explicit store action; a setting change invalidates that disclosure and requires
 redisclosure. Enabled source Spaces broadcast the resulting pointer-only egress
 notification. `/me/notifications` returns only notifications for Spaces where
-the recipient remains an active member.
+the recipient remains an active member, and judges each content egress notice's
+groups again as the recipient now: a row whose root's Room or Project read was
+revoked since is dropped whole, and a notice with none left is not returned;
+older visible notices fill the page of 100 in its place (up to 2,000 stored
+notices read per listing). A notice written before groups were kept shows each
+pointer on its own, except a Web personal Assistant notice, which flattened its
+rows: it is shown only to a member who reads every pointer its ledger record
+holds. Its groups stay server-side: the listing returns `source_pointers`.
 
 The retained setting PATCH is a formal adapter for
 `space.egress_notifications.update`, with a strict target DTO and the named
@@ -1134,7 +1328,98 @@ it too refuses outward writes and materializes nothing, and `memory.remember` /
 `memory.revise` refuse outright: mail-derived history never leaves its Project
 through Memory or an outward action. For PhD Application writes within that
 Project, the mailbox owner's manual turn can use their renewed on-demand
-consent for the same mailbox connection and Project. The original read
+consent for the same mailbox connection and Project (Applications and contact
+writes; Task writes need the original consent live). A Project editor's manual
+turn can use a live Project-wide share only for reads made under that share:
+a later share never covers reads made under an individual or owner-only grant
+or an ended share. Which shared mailbox a member's read uses is one server
+resolution for the call, every send and the release (`resolveSharedMailbox`;
+the tool offer only needs some live share). Its refusal reports an ended share
+only to a current member with server evidence that it covered them (an
+individual grant naming them, or their own delegated read under it), else
+`gmail_delegation_unavailable`, so it is no oracle for past sharing; a named
+address matches a past share only on the connection generation it was bound
+to, so a reconnect to another address never confirms the new address to a
+member the old share covered. A share that changed mid-read is not reported as
+ended, and a change committed between the last send and the release keeps its
+own refusal (`OperationReleaseRefusal`, the release rolled back). A person's own mailbox is never read under their
+own share but under their own consent, and an owner's private grant list
+(`source.gmail.delegation.list`) is never taken as the Project's sharing state. Coverage is decided only from the read provenance recorded
+at each release, never from a source the Agent names, and covers only the reads
+themselves: the mailbox owner's other private content in the same context is
+recorded apart (`ordinary_owner_user_ids`) and still blocks, and a taint
+summary written before that field counts all its other owners as such.
+A conversation's history is protected by source facts, not by who asked: every
+Run's taint also records each owner of ordinary private content it held,
+its own instructing person included (`ordinary_source_owner_user_ids`; the
+turn's own framing — its message without attachments, run and Room
+instructions, the Agent's and Project's instructions, Skills and the
+conversation's continuity — is not such content), beside its personal
+Memory grants and its plugin reads of every data class with their owners.
+A message's attachments are what dispatch actually delivers with it, by the
+same predicates (`loadConversationMessageContext`): every input resource
+(`input_resource_ids`), a claimed image and a file reference with its snapshot
+(`attachment_part_ids`); a message carrying any of them, or whose recorded
+item cannot say (a field missing or malformed), is its sender's content.
+A Run that joins the conversation later (`conversationInheritance`, at Run
+creation and when a queued Run is bound to a conversation) inherits all of
+them, and they are weighed against that Run's own instructing person: their
+own content is no restriction on their own turn, while another person's —
+including what the mailbox owner's own earlier turn brought in — restricts it,
+and a grant or read keeps its provenance whoever instructs. So the restriction
+lasts as long as the resumed session that holds the content, whichever turn
+brought it in. Copies carry the same facts across conversations: a Room
+history reference (`thread`, `messages`) and the owner's shared Gmail excerpt
+record the source conversation's source facts besides its reads
+(`source_facts`, `source_facts_version: 2`), so every later Run where the copy
+lands inherits them exactly as a later Run of the source would, even when the
+copy reaches the same audience. A copy whose facts cannot all be determined is
+refused; an older reference without them is answered by its source, and one
+marked `1` (recorded from summaries taken at their word before the attachment
+classification below) keeps its record and is answered by its source as well
+(older shared text counts its sender). A source purged from the Room recycle
+bin answers nothing even when its row stays as a tombstone for its Runs: the
+purge removed its attachment history and its copies' records, so a copy
+answered by it is unverifiable (incomplete), never "no owner". Each aggregate
+checks again, after it has read all the evidence, that every source it answered
+with is still unpurged (`stillAnswerable`), and takes no lock on a source: a
+purge is one transaction that stamps `purged_at` before it removes anything, so
+one committed anywhere between a source's state and its evidence is seen by that
+check and the answer is incomplete (a copy refused, an unknown-owner read
+inherited), and one committed after it left every earlier read the whole
+history. A source's turns, restore, deletion and purge never wait on a reader,
+whatever transaction the read runs in. This inheritance record
+(`source_project_id`, `sensitive_reads`, `source_facts` and their versions) is
+the server's alone: no message read returns it (`readableMessageMetadata`), so
+a Room reader of a copy never learns whose reads, grants or private content its
+source conversation held. Every
+outward gate that admits the instructing person's own content asks one
+predicate (`holdsRestrictedOrdinarySource`: a personal Memory grant, another
+person's private content, or a non-sensitive plugin read of anybody else's or
+of unknown owner) — Gmail-derived Project writes on every path, Calendar
+household writes, browser interaction, public original reads and workspace
+publication. Only a source-owner list marked with the current classification
+(`ordinary_source_owners_version: 2`) is complete as written. Older summaries
+took a message's images and file snapshots for its framing — an unmarked list
+and the Room turn baseline (`room_reply_baseline_only`) alike — so an empty
+answer there proves nothing: the conversation's attachment history decides
+(message parts of kind image, file reference or input resource sent by that
+Run's instructing person, which only purging the whole conversation removes),
+and a reader that cannot consult it counts that person. A summary written
+before source owners were recorded also counts its instructing person whenever
+they owned any of its input, unless it proves a Room turn baseline and the
+history shows they attached nothing; a summary carrying any malformed owner
+list never proves a baseline (`isRoomReplyBaseline`). Rewriting an older summary records that
+answer under the current mark. A base owner list (`input_owner_user_ids`,
+`non_instructing_owner_user_ids`, `personal_memory_grant_ids`) that is present
+but malformed makes the whole summary unparseable, so protections read it
+conservatively and the conversation's facts are incomplete, never dropped
+entries read as "nobody".
+Unknown, other-Project or non-Gmail restricted reads, or reads outside a share,
+still block the conversation; a new conversation that reads again under the
+share is the isolated recovery. An approval-gated write
+(`application.propose_status`) is decided again from the requester's Run when
+its proposal applies, under the same grant locks in the applying transaction. The original read
 provenance stays in the conversation and every Run reader must still read the
 Project. For a person's explicit request to cancel
 a duplicate, a manual Run may cancel a shared, unstarted Task within the
@@ -1186,7 +1471,12 @@ besides the owner's own mail of that Project, and never a person's decision,
 deletion or anything sent. Its ledger (`mail_fact.list`) is answered only to the
 owner or into their private conversation, and a Run that receives it (or the
 automation's `.list`) holds it as a sensitive read of the owner's mail, so its
-outward writes stay refused; only a new card resumes it. General application
+outward writes stay refused. Changing it, or resuming a private automation or one
+paused for a reason, is a new owner card; a shared automation (enabled from a Room
+or the mainline) is visible content-free to every Project reader while its consent
+is live, and a Project editor may pause it or resume one paused by hand under that
+same consent — never across Projects, after the consent ended, or by ending,
+reconnecting or widening it ([ADR 0034 §8](../decisions/0034-gmail-application-updates.md#8-management-and-results)). General application
 history in detail and Overview excludes these effects and Applications writes
 from Runs with sensitive reads. Project-shared facts and ADR 0034
 notices retain their respective audience checks. A conversation in which a
@@ -1387,6 +1677,18 @@ helper.** A list must not answer something the detail page refuses.
   the context window and the agent-group timeline all leave it out; the group a
   continuation opens is named after the event, not after the machine's own
   prompt.
+- **Room message text to a personal model** — the personal Assistant's model
+  is given a Room message only through `modelRoomMessageSql`
+  (`rooms/modelTranscript.ts`), by what the server recorded when it wrote the
+  message: a person's message (no Agent sender) shown in the conversation, on
+  the branch the reader reads, with no marker of text a server writer copied
+  from a private source (a shared Gmail summary, a Source goal's request), and
+  never its attachments. The composer's `text_origin` describes how the text
+  was entered and admits or refuses nothing: a client's word is not proof. A
+  new server writer that copies private-source text into a person's message
+  must mark it so the predicate leaves it out. Pages count only admitted
+  messages and tell the model nothing of what they left out. See
+  [ROOMS](../modules/rooms.md#message-text-origin) and [AGENTS](../modules/agents.md).
 - **Notes and Knowledge** — one read (the content predicate plus the
   disclosure access level) and one write check, `assertWritableSpaceObject`: anything but
   `space_shared` belongs to its owner, a Project-bound object also needs writer

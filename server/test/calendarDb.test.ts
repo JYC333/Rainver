@@ -74,6 +74,23 @@ afterEach(async () => {
   await app?.close();
 });
 
+it("continues past 200 tied starts when the first event is deleted between reads", async () => {
+  const ids = Array.from({ length: 201 }, () => randomUUID()).sort();
+  await db.pool.query(
+    `INSERT INTO calendar_events (id, space_id, title, start_date, end_date)
+     SELECT id, $1, 'Synthetic event', $2::date, $3::date FROM unnest($4::varchar[]) AS fixture(id)`,
+    [personal, allDay.start_date, allDay.end_date, ids],
+  );
+  const read = (page: string) => readRange(allDay.start_date, allDay.end_date, "Europe/London", page);
+  const first = await read("&limit=200&cursor=");
+  expect(first.items.map(event => event.id)).toEqual(ids.slice(0, 200));
+  expect(first.next_cursor).toEqual(expect.any(String));
+  expect((await write("DELETE", ids[0]!)).statusCode).toBe(200);
+  const second = await read(`&limit=200&cursor=${encodeURIComponent(first.next_cursor!)}`);
+  expect(second.items.map(event => event.id)).toEqual(ids.slice(200));
+  expect(second.next_cursor).toBeNull();
+});
+
 it("reads date overlap across midnight and a spring DST transition with exclusive boundaries", async () => {
   const overnight = await create("Overnight", timed);
   const day = await create("All day");
@@ -85,6 +102,7 @@ it("reads date overlap across midnight and a spring DST transition with exclusiv
   });
   const first = await readRange("2026-03-29", "2026-03-30", "Europe/London", "&limit=1");
   expect(first.items.map(event => event.id)).toEqual([overnight]);
+  expect(first).not.toHaveProperty("next_cursor");
   expect(first.next_offset).toBe(1);
   const second = await readRange("2026-03-29", "2026-03-30", "Europe/London", "&limit=1&offset=1");
   expect(second.items.map(event => event.id)).toEqual([day]);
@@ -96,6 +114,19 @@ it("reads date overlap across midnight and a spring DST transition with exclusiv
   expect(fetched.schedule).toEqual({
     ...timed, starts_at: "2026-03-28T23:30:00.000Z", ends_at: "2026-03-29T01:00:00.000Z",
   });
+});
+
+it("lists only overlapping all-day dates on Apia's skipped day", async () => {
+  const zone = "Pacific/Apia";
+  const skipped = await create("Skipped date", {
+    kind: "all_day", start_date: "2011-12-30", end_date: "2011-12-31",
+  });
+  const crossing = await create("Crossing the date change", {
+    kind: "timed", starts_at: "2011-12-30T09:30:00Z", ends_at: "2011-12-30T10:30:00Z", time_zone: zone,
+  });
+  expect((await readRange("2011-12-29", "2011-12-30", zone)).items.map(event => event.id)).toEqual([crossing]);
+  expect((await readRange("2011-12-30", "2011-12-31", zone, "&cursor=")).items.map(event => event.id)).toEqual([skipped]);
+  expect((await readRange("2011-12-31", "2012-01-01", zone)).items.map(event => event.id)).toEqual([crossing]);
 });
 
 it("uses the first Azores midnight as both the inclusive start and exclusive end", async () => {

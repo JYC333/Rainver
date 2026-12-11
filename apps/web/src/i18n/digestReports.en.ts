@@ -35,6 +35,8 @@ export const digestReportsEn = {
   annotation_retry_done_one: '{{count}} item queued for annotation',
   annotation_retry_done_other: '{{count}} items queued for annotation',
   annotation_retry_nothing: 'Nothing could be retried yet; the waiting condition still holds.',
+  daily_recent_reports: 'Recent reports',
+  daily_reports_load_failed: 'Could not load recent reports.',
   daily_run_title: "Generate the last complete day's report",
   daily_run_hint: 'Reports cover one whole day in {{timezone}}; a day still in progress cannot be reported.',
 }

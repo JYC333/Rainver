@@ -1,11 +1,10 @@
 /**
- * Standing read-only delegated Gmail access (ADR 0035 §4): the mailbox owner lets one member of one Project read
- * and search one mailbox, confined to a Gmail search scope the owner states, from that member's own turns in the
- * Project's conversations, until it ends.
+ * Standing Gmail read access: the owner may share one mailbox with the entire Project,
+ * or share with a named member within a fixed search scope (ADR 0035 §4).
  *
  * - **Given once, on the owner's card.** `source.gmail.delegation.propose` drafts the owner-only
  *   `gmail_read_delegation` card in the owner's own turn of a conversation of the Project (every reader inside
- *   it); the card names the mailbox, Project, member, scope and who reads the answers. Acceptance (the owner
+ *   it); the card names the mailbox, Project, who may search and who reads the answers. Acceptance (the owner
  *   deciding directly) writes one `gmail_read_delegations` row bound to the connection's generation; a new card for
  *   the same member replaces the earlier one (another scope). No Google authorization is added: the connection is
  *   read-only and stays so.
@@ -18,21 +17,21 @@
  *   re-authorization; forgetting deletes it) and when either person leaves the Project or is disabled
  *   (`endProjectDataConsents`). A read in flight then delivers nothing.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   GmailDelegationProposalPayloadSchema, type GmailDelegationProposeInput, type SystemActionId,
 } from "@rainver/protocol";
 import type { ServerConfig } from "../../../config.js";
 import { getDbPool } from "../../../db/pool.js";
 import { lockActivePeople, lockActivePerson } from "../../access/activePerson.js";
-import { assertProjectReadableLocked, canReadProject } from "../../projects/access.js";
+import { assertProjectReadableLocked, canReadProject, projectReaderIds } from "../../projects/access.js";
 import type { ProposalApplierRegistry } from "../../proposals/applierRegistry.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
 import { withQueryableTransaction, type Queryable } from "../../routeUtils/common.js";
 import type { RunRecord } from "../../runs/repository.js";
 import type { SystemActionExecutor } from "../../systemActions/gateway.js";
 import { hidden, OperationError } from "../../systemActions/operations/errors.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailConnections.js";
 import { ownerOnlyConversation, ownerTurn } from "./gmailApplicationUpdates.js";
 import { gmailCardAudience, gmailCardAudienceText } from "./gmailApplicationSharedConversation.js";
 
@@ -42,6 +41,7 @@ const END = "source.gmail.delegation.end" as const;
 const result = (tool: string, modelResult: Record<string, unknown>) => ({ modelResult, summary: { tool_name: tool, ok: modelResult.ok === true, ...(modelResult.ok === true ? {} : { error: modelResult.error }) } });
 const refusal = (tool: string, code: string, message: string, extra: Record<string, unknown> = {}) => result(tool, { ok: false, error: code, message, ...extra });
 const OWNER_TURN = "Only the mailbox owner lets others read their Gmail, in their own turn, in a conversation of this Project whose readers all work in it. Ask them to continue there.";
+const NO_OWNED_MAILBOX = "The instructing person has no Gmail connection, so there are no grants of theirs to list. This list never shows mailboxes others shared with this Project: use source.gmail.delegated.read when this turn offers it.";
 
 /** Gmail search grouping a scope may use: balanced parentheses and quotes, no braces (they would change what OR binds). */
 export function gmailDelegationScopeValid(scope: string): boolean {
@@ -65,6 +65,11 @@ async function projectMember(db: Queryable, input: { spaceId: string; projectId:
   return readers;
 }
 
+async function projectAudienceHash(db: Queryable, spaceId: string, projectId: string) {
+  const readers = await projectReaderIds(db, spaceId, projectId);
+  return createHash("sha256").update(JSON.stringify(readers.sort())).digest("hex");
+}
+
 export async function proposeGmailDelegation(db: Queryable, runId: string, spaceId: string, input: GmailDelegationProposeInput, idempotencyKey: string | null) {
   return withQueryableTransaction(db, async (tx) => {
     const turn = await ownerTurn(tx, runId, spaceId, "SHARE", true);
@@ -77,42 +82,51 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
         [spaceId, run.id, idempotencyKey])).rows[0];
       if (existing) return result(PROPOSE, { ok: true, proposal_id: existing.id, status: existing.status });
     }
-    if (!gmailDelegationScopeValid(input.query_scope))
+    if ("member" in input && !gmailDelegationScopeValid(input.query_scope))
       return refusal(PROPOSE, "gmail_delegation_scope_invalid", "Use Gmail search words with balanced parentheses and quotes and no braces, for example label:applications or from:@uni.example.");
     const connections = (await tx.query<{ id: string; mailbox_email: string; generation: number }>(
       `SELECT id,mailbox_email,generation FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2 AND status='active' AND agent_read_enabled ORDER BY connected_at FOR SHARE`,
       [spaceId, owner])).rows;
     const chosen = input.mailbox_email ? connections.filter((row) => row.mailbox_email.toLowerCase() === input.mailbox_email) : connections;
-    if (!chosen.length) return refusal(PROPOSE, "gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Sources → Access and Gmail first.");
+    if (!chosen.length) return refusal(PROPOSE, "gmail_not_connected", "No Gmail connection here allows Agent reads. The owner connects Gmail and turns on Agent reads under Connectors → Gmail first.");
     if (chosen.length > 1) return refusal(PROPOSE, "gmail_digest_mailbox_ambiguous", "Ask the owner which mailbox, then pass mailbox_email.", shared ? {} : { mailboxes: chosen.map((row) => row.mailbox_email) });
     const connection = chosen[0]!;
-    const members = await projectMember(tx, { spaceId, projectId, owner, member: input.member });
-    if (!members.length) return refusal(PROPOSE, "gmail_delegation_member_unknown", "No active member of this Project has that name or email. Ask the owner who exactly, as shown in the Project's members.");
-    if (members.length > 1) return refusal(PROPOSE, "gmail_delegation_member_ambiguous", "Several Project members match; ask the owner for the member's email address.", { candidates: members.map((row) => row.display_name) });
-    const grantee = members[0]!;
-    const scope = input.query_scope.trim();
-    const current = (await tx.query<{ query_scope: string }>(`SELECT query_scope FROM gmail_read_delegations WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id=$3 AND status='active' AND connection_generation=$4`,
-      [connection.id, projectId, grantee.id, connection.generation])).rows[0];
-    if (current?.query_scope === scope) return result(PROPOSE, { ok: true, already_allowed: true, next_step: `${grantee.display_name} can already read this mailbox within that scope in this Project; nothing new needs confirming.` });
+    let granteeId: string | null = null;
+    let granteeName = "All Project members";
+    let scope: string | null = null;
+    if ("member" in input) {
+      const members = await projectMember(tx, { spaceId, projectId, owner, member: input.member });
+      if (!members.length) return refusal(PROPOSE, "gmail_delegation_member_unknown", "No active member of this Project matches that name or email.");
+      if (members.length > 1) return refusal(PROPOSE, "gmail_delegation_member_ambiguous", "Several Project members match; ask the owner for the member's email address.", { candidates: members.map((row) => row.display_name) });
+      granteeId = members[0]!.id;
+      granteeName = members[0]!.display_name;
+      scope = input.query_scope.trim();
+    }
+    const current = (await tx.query<{ query_scope: string | null }>(`SELECT query_scope FROM gmail_read_delegations WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NOT DISTINCT FROM $3 AND status='active' AND connection_generation=$4`,
+      [connection.id, projectId, granteeId, connection.generation])).rows[0];
+    if (current?.query_scope === scope) return result(PROPOSE, { ok: true, already_allowed: true, next_step: `${granteeName} already has this read access in this Project.` });
     const audience = shared ? await gmailCardAudience(tx, { spaceId, sessionId: run.session_id!, readers: turn.conversation.readers, isMainline: turn.conversation.isMainline }) : null;
     const summary = [
-      `Lets ${grantee.display_name} read and search ${connection.mailbox_email} on request, from their own turns in this Project's conversations, only mail matching “${scope}” (added to every search they make).`,
+      scope === null
+        ? `Lets current members of this Project read and search ${connection.mailbox_email} without a required search filter. Project editors can save application facts in that Project. You will be asked to approve new invitations made by others before those members can join.`
+        : `Lets ${granteeName} read and search ${connection.mailbox_email} in this Project, only mail matching “${scope}”.`,
       "Read-only: nothing is sent, labelled, archived or deleted.",
       `Their answers are visible to whoever reads the conversation they ask in (everyone in it works in this Project), including people who join later and can read its history.`,
-      "You see how often and when they read under Sources → Access and Gmail and can end it at once; it ends by itself when either of you leaves the Project, or this mailbox is disconnected, reconnected or Agent reads are turned off.",
+      `You see how often and when they read under Connectors → Gmail and can end it at once; ${granteeId === null ? "members lose access when they leave the Project, and this grant ends when you leave the Project" : "it ends by itself when either of you leaves the Project"}, or this mailbox is disconnected, reconnected or Agent reads are turned off.`,
       ...(current ? [`This replaces their current scope “${current.query_scope}”.`] : []),
       ...(audience ? [gmailCardAudienceText(audience).replace("Posted in", "This card was drafted in")] : []),
     ].join(" ");
     const payload = GmailDelegationProposalPayloadSchema.parse({
       proposal_type: "gmail_read_delegation", action_id: PROPOSE, connection_id: connection.id, connection_generation: connection.generation,
-      mailbox_email: connection.mailbox_email, project_id: projectId, session_id: run.session_id, grantee_user_id: grantee.id,
-      grantee_name: grantee.display_name.slice(0, 200), query_scope: scope,
+      mailbox_email: connection.mailbox_email, project_id: projectId, session_id: run.session_id, grantee_user_id: granteeId,
+      grantee_name: granteeName.slice(0, 200), query_scope: scope,
+      ...(scope === null ? {project_audience_hash: await projectAudienceHash(tx, spaceId, projectId)} : {}),
     });
     const proposal = await insertProposalRow(tx, {
       spaceId, proposalType: "gmail_read_delegation",
-      title: `Let ${grantee.display_name} read Gmail · ${connection.mailbox_email}`,
+      title: `Let ${granteeName} read Gmail · ${connection.mailbox_email}`,
       summary,
-      rationale: "Drafted from the mailbox owner's request. Accepting gives one Project member standing read-only access within the stated search scope; it is checked on every read.",
+      rationale: "Drafted from the mailbox owner's request. Accepting gives the stated audience standing read-only access; it is checked on every read.",
       payload,
       createdByUserId: null, createdByAgentId: run.agent_id, createdByRunId: run.id, ownerUserId: owner,
       visibility: "private", riskLevel: "high", projectId: null, actionIdempotencyKey: idempotencyKey,
@@ -124,38 +138,62 @@ export async function proposeGmailDelegation(db: Queryable, runId: string, space
 /**
  * Accepting the card (the owner deciding directly): rechecks the owner and member are active and read the Project,
  * the connection is active, opted in and at the shown generation, then writes the delegation, replacing the
- * member's earlier one in this Project. Locks: Project → people → owner + Space mutex → connection → delegation.
+ * member's earlier one in this Project. Locks: Project → people → owner mutex → connection → delegation.
  */
 export function registerGmailDelegationProposalApplier(registry: ProposalApplierRegistry): void {
   registry.register("gmail_read_delegation", async ({ db, proposal, userId, ownerCardDecision }) => {
     const payload = GmailDelegationProposalPayloadSchema.parse(proposal.payload_json);
     if (!ownerCardDecision || !proposal.owner_user_id || proposal.owner_user_id !== userId || proposal.visibility !== "private") throw hidden();
-    if (payload.grantee_user_id === userId || !gmailDelegationScopeValid(payload.query_scope)) throw new OperationError("operation_conflict", 409);
+    if ((payload.grantee_user_id === null) !== (payload.query_scope === null) || payload.grantee_user_id === userId || (payload.query_scope !== null && !gmailDelegationScopeValid(payload.query_scope))) throw new OperationError("operation_conflict", 409);
     const spaceId = proposal.space_id;
     try { await assertProjectReadableLocked(db, spaceId, payload.project_id, userId); } catch { throw new OperationError("operation_conflict", 409); }
-    try { await lockActivePeople(db, spaceId, [userId, payload.grantee_user_id]); } catch { throw new OperationError("operation_conflict", 409); }
-    if (!await canReadProject(db, spaceId, payload.project_id, payload.grantee_user_id)) throw new OperationError("operation_conflict", 409);
-    await lockGmailOwnerSpace(db, { spaceId, userId });
+    if (payload.grantee_user_id === null && payload.project_audience_hash !== await projectAudienceHash(db, spaceId, payload.project_id))
+      throw new OperationError("operation_conflict", 409);
+    try { await lockActivePeople(db, spaceId, payload.grantee_user_id ? [userId, payload.grantee_user_id] : [userId]); } catch { throw new OperationError("operation_conflict", 409); }
+    if (payload.grantee_user_id && !await canReadProject(db, spaceId, payload.project_id, payload.grantee_user_id)) throw new OperationError("operation_conflict", 409);
+    await lockGmailOwner(db, { spaceId, userId });
     const connection = (await db.query<{ status: string; agent_read_enabled: boolean; generation: number }>(
       `SELECT status,agent_read_enabled,generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
       [payload.connection_id, spaceId, userId])).rows[0];
     if (!connection) throw hidden();
     if (connection.status !== "active" || !connection.agent_read_enabled || connection.generation !== payload.connection_generation) throw new OperationError("operation_conflict", 409);
-    await db.query(`UPDATE gmail_read_delegations SET status='revoked',revoked_at=now(),revoked_by_user_id=$4,end_reason='gmail_delegation_replaced'
-      WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id=$3 AND status='active'`, [payload.connection_id, payload.project_id, payload.grantee_user_id, userId]);
-    const id = randomUUID();
-    await db.query(`INSERT INTO gmail_read_delegations (id,space_id,owner_user_id,gmail_connection_id,connection_generation,project_id,grantee_user_id,query_scope,proposal_id,status,created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',now())`,
-      [id, spaceId, userId, payload.connection_id, payload.connection_generation, payload.project_id, payload.grantee_user_id, payload.query_scope, proposal.id]);
+    const id = await grantGmailReadDelegation(db, { spaceId, userId, connectionId: payload.connection_id,
+      generation: payload.connection_generation, projectId: payload.project_id,
+      grant: { granteeUserId: payload.grantee_user_id, queryScope: payload.query_scope, proposalId: proposal.id } });
     return { result_type: "gmail_read_delegation" as const, result: { delegation_id: id, connection_id: payload.connection_id } };
   });
+}
+
+/** Caller has verified the owner's direct consent and holds the Project and connection locks. */
+export async function grantGmailReadDelegation(db: Queryable, input: {
+  spaceId: string; userId: string; connectionId: string; generation: number; projectId: string;
+  grant: { proposalId: string; granteeUserId: string | null; queryScope: string | null }
+    | { proposalId: null; granteeUserId: null; queryScope: null };
+}): Promise<string> {
+  const { spaceId, userId, connectionId, generation, projectId, grant } = input;
+  const { granteeUserId, queryScope, proposalId } = grant;
+  if (proposalId === null) {
+    // Re-saving settings keeps the existing grant and its read audit history.
+    const existing = (await db.query<{ id: string }>(`SELECT id FROM gmail_read_delegations
+      WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NULL
+        AND status='active' AND connection_generation=$3 FOR UPDATE`, [connectionId, projectId, generation])).rows[0];
+    if (existing) return existing.id;
+  }
+  await db.query(`UPDATE gmail_read_delegations SET status='revoked',revoked_at=now(),revoked_by_user_id=$4,end_reason='gmail_delegation_replaced'
+    WHERE gmail_connection_id=$1 AND project_id=$2 AND grantee_user_id IS NOT DISTINCT FROM $3 AND status='active'`,
+    [connectionId, projectId, granteeUserId, userId]);
+  const id = randomUUID();
+  await db.query(`INSERT INTO gmail_read_delegations (id,space_id,owner_user_id,gmail_connection_id,connection_generation,project_id,grantee_user_id,query_scope,proposal_id,status,created_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',now())`,
+    [id, spaceId, userId, connectionId, generation, projectId, granteeUserId, queryScope, proposalId]);
+  return id;
 }
 
 /** The owner ends one delegation now (narrowing; no card). Locks: person → mutex → delegation. */
 export async function revokeGmailDelegation(db: Queryable, identity: { spaceId: string; userId: string }, delegationId: string, reason = "gmail_delegation_revoked") {
   return withQueryableTransaction(db, async (tx) => {
     try { await lockActivePerson(tx, identity.spaceId, identity.userId); } catch { throw hidden(); }
-    await lockGmailOwnerSpace(tx, identity);
+    await lockGmailOwner(tx, identity);
     const row = (await tx.query<{ id: string; status: string }>(`SELECT id,status FROM gmail_read_delegations WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR UPDATE`,
       [delegationId, identity.spaceId, identity.userId])).rows[0];
     if (!row) throw hidden();
@@ -165,9 +203,10 @@ export async function revokeGmailDelegation(db: Queryable, identity: { spaceId: 
 }
 
 /** Ends every active delegation of a connection, in the caller's connection writer transaction (`endGmailAgentReadGrants`). */
-export async function endGmailConnectionDelegations(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string }): Promise<void> {
+export async function endGmailConnectionDelegations(db: Queryable, input: { spaceId: string; ownerUserId: string; connectionId: string; projectId?: string }): Promise<void> {
   await db.query(`UPDATE gmail_read_delegations SET status='revoked',revoked_at=now(),revoked_by_user_id=$2,end_reason='gmail_delegation_connection_ended'
-    WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status='active'`, [input.spaceId, input.ownerUserId, input.connectionId]);
+    WHERE space_id=$1 AND owner_user_id=$2 AND gmail_connection_id=$3 AND status='active' AND ($4::varchar IS NULL OR project_id=$4)`,
+    [input.spaceId, input.ownerUserId, input.connectionId, input.projectId ?? null]);
 }
 
 /** Ends the delegations a person gave or received in a Project (or everywhere), when they leave it or are disabled. */
@@ -178,16 +217,16 @@ export async function endPersonGmailDelegations(db: Queryable, input: { spaceId?
 }
 
 interface DelegationRow {
-  id: string; status: "active" | "revoked"; project_id: string; grantee_user_id: string; grantee_name: string; mailbox_email: string;
-  query_scope: string; read_count: number; last_used_at: Date | string | null; created_at: Date | string; end_reason: string | null;
+  id: string; status: "active" | "revoked"; project_id: string; grantee_user_id: string | null; grantee_name: string; mailbox_email: string;
+  query_scope: string | null; read_count: number; last_used_at: Date | string | null; created_at: Date | string; end_reason: string | null;
 }
 const iso = (value: Date | string) => new Date(value).toISOString();
 
 /** The owner's delegations (optionally of one Project), content-free. */
 export async function listGmailDelegations(db: Queryable, identity: { spaceId: string; userId: string }, projectId?: string) {
   const rows = (await db.query<DelegationRow>(
-    `SELECT d.id,d.status,d.project_id,d.grantee_user_id,u.display_name AS grantee_name,c.mailbox_email,d.query_scope,d.read_count,d.last_used_at,d.created_at,d.end_reason
-       FROM gmail_read_delegations d JOIN users u ON u.id=d.grantee_user_id JOIN gmail_connections c ON c.id=d.gmail_connection_id
+    `SELECT d.id,d.status,d.project_id,d.grantee_user_id,COALESCE(u.display_name, 'All Project members') AS grantee_name,c.mailbox_email,d.query_scope,d.read_count,d.last_used_at,d.created_at,d.end_reason
+       FROM gmail_read_delegations d LEFT JOIN users u ON u.id=d.grantee_user_id JOIN gmail_connections c ON c.id=d.gmail_connection_id
       WHERE d.space_id=$1 AND d.owner_user_id=$2 AND ($3::varchar IS NULL OR d.project_id=$3)
       ORDER BY (d.status='active') DESC,d.created_at DESC,d.id LIMIT 100`, [identity.spaceId, identity.userId, projectId ?? null])).rows;
   return rows.map((row) => ({
@@ -204,6 +243,9 @@ export function registerGmailDelegationTools(executors: Map<SystemActionId, Syst
   executors.set(LIST as SystemActionId, async () => withQueryableTransaction(db(), async (tx) => {
     const turn = await ownerTurn(tx, run.id, run.space_id, "SHARE", true);
     if (!turn) return refusal(LIST, "gmail_delegation_owner_turn_required", OWNER_TURN);
+    // An empty list of someone who owns no mailbox would read as "nothing is shared here"; it says nothing of others' shares.
+    if (!(await tx.query(`SELECT 1 FROM gmail_connections WHERE space_id=$1 AND owner_user_id=$2 LIMIT 1`, [run.space_id, turn.owner])).rows.length)
+      return refusal(LIST, "gmail_delegation_no_owned_mailbox", NO_OWNED_MAILBOX);
     // A mailbox address is named only to a conversation only its owner reads.
     const own = ownerOnlyConversation(turn);
     const delegations = (await listGmailDelegations(tx, { spaceId: run.space_id, userId: turn.owner }, turn.projectId))

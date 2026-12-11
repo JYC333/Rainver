@@ -11,7 +11,7 @@ const summaryRef=z.object({source_type:z.string().trim().min(1).transform(value=
 export const ProjectReviewSessionReceiptSchema=ProjectManagementReceiptSchema.extend({inquiry_packet_id:id.nullable(),knowledge_packet_id:id,created_at:z.string().datetime({offset:true})}).strict();
 export const NotebookChatReceiptSchema=ProjectManagementReceiptSchema.extend({session_id:id,run_id:id,job_id:id,daily_limit:z.number().int().positive(),daily_used:z.number().int().nonnegative()}).strict();
 export const PROJECT_MANAGEMENT_SCHEMAS={
- 'project.public_summary.save':{input:z.object({...project,summary_text:z.string().trim().min(1).max(4000),topics:summaryStrings,highlights:summaryStrings,source_refs:z.array(summaryRef).max(50).nullish().transform(value=>value??[]),redaction_version:z.string().trim().nullish().transform(value=>value||'project_public_summary.v1'),generated_by_run_id:id.nullable().default(null)}).strict(),output},
+ 'project.public_summary.save':{input:z.object({...project,summary_text:z.string().trim().min(1).max(4000),topics:summaryStrings,highlights:summaryStrings,source_refs:z.array(summaryRef).max(50).nullable().transform(value=>value??[]).optional(),redaction_version:z.string().trim().nullish().transform(value=>value||'project_public_summary.v1'),generated_by_run_id:id.nullish(),expected_draft_version:z.number().int().min(0).max(2147483647).optional()}).strict(),output},
  'project.public_summary.publish':{input:z.object({...project,draft_version:z.number().int().positive()}).strict(),output},
  'project.public_summary.revoke':{input:z.object(project).strict(),output},
  'project.update':{input:z.object({...project,name:z.string().trim().nullable().optional(),description:optionalText,current_focus:optionalText,status:z.enum(['active','archived']).nullable().optional(),settings_json:z.record(z.unknown()).nullable().optional()}).strict(),output},
@@ -22,7 +22,7 @@ export const PROJECT_MANAGEMENT_SCHEMAS={
  'project.update.report':{input:z.object({...project,summary:z.string().trim().min(1).max(8000)}).strict(),output},
  'project.update.undo':{input:z.object({...project,event_id:id}).strict(),output},
  'project.create':{input:z.object({name:text,setup:z.literal('phd_application').optional(),description:optionalText,current_focus:optionalText,settings_json:z.record(z.unknown()).nullish().transform(v=>v??{}),goal:optionalText,scope_included:optionalText,scope_excluded:optionalText,success_definition:optionalText,constraints:optionalText,assumptions:optionalText}).strict(),output},
- 'project.member.add':{input:z.object({...project,user_id:id,role:z.enum(['viewer','member','owner']).default('member')}).strict(),output},
+ 'project.member.add':{input:z.object({...project,user_id:id,role:z.enum(['viewer','member','owner']).default('member')}).strict(),output:output.extend({pending_mailbox_approval:z.literal(true).optional()})},
  'project.member.remove':{input:z.object({...project,user_id:id}).strict(),output},
  'project.brief.create':{input:ProjectBriefVersionWriteRequestSchema.extend(project).strict(),output},
  'project.brief.submit_review':{input:z.object({...project,version_id:id}).strict(),output},

@@ -8,7 +8,10 @@ import {
 // Runtime imports name their own files, not the retrieval barrel: registries register this adapter at
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
-import { loadSourceConnectionIdsForTargets } from "../retrieval/sourcePolicy.js";
+import { noteCaptureReadableTargets } from "../retrieval/sourcePolicy.js";
+import { lineageConnectionsById } from "../retrieval/objectSourceConnections.js";
+import { objectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import { independentPoolOrNull, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import {
   shouldRedactMemoryContent,
   type MemoryAuthFields,
@@ -94,12 +97,9 @@ export const memoryRetrievalAdapter: RetrievalDomainAdapter = {
     const row = result.rows[0];
     if (!row || row.status !== "active" || !isMemoryRetrievalProjectable(row)) return null;
     const title = row.title ?? "";
-    const sourceConnectionIds = (await loadSourceConnectionIdsForTargets(
-      db,
-      spaceId,
-      "memory",
-      [row.id],
-    )).get(row.id) ?? [];
+    // The entry's whole Source lineage; one that cannot be verified is not projected, delivered or embedded.
+    const sourceConnectionIds = (await lineageConnectionsById(db, spaceId, "memory", [row.id])).get(row.id);
+    if (!sourceConnectionIds) return null;
     return {
       objectType: "memory_entry",
       objectId: row.id,
@@ -138,8 +138,30 @@ export const memoryRetrievalAdapter: RetrievalDomainAdapter = {
   },
 };
 
+/**
+ * The live entries this viewer reads, each with its Source lineage now
+ * (`objectSourceLineage` on the `memory` entry): later gates judge those
+ * connections, not the projected ones, and an entry whose lineage cannot be
+ * verified or crosses a Note the viewer does not read is dropped. On its own
+ * pool the entry and its lineage are read in one snapshot, so a concurrent
+ * edit never pairs the old content with the new lineage.
+ */
 async function revalidateMemoryMany(
-  db: Parameters<RetrievalDomainAdapter["revalidate"]>[0],
+  db: Queryable,
+  spaceId: string,
+  objectIds: readonly string[],
+  viewerUserId: string,
+): Promise<Map<string, RevalidatedObject>> {
+  const pool = independentPoolOrNull(db);
+  if (!pool) return revalidateMemorySnapshot(db, spaceId, objectIds, viewerUserId);
+  return withQueryableTransaction(pool, async (tx) => {
+    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    return revalidateMemorySnapshot(tx, spaceId, objectIds, viewerUserId);
+  });
+}
+
+async function revalidateMemorySnapshot(
+  db: Queryable,
   spaceId: string,
   objectIds: readonly string[],
   viewerUserId: string,
@@ -160,11 +182,18 @@ async function revalidateMemoryMany(
         AND ${memorySensitivityReadSql("me", "$3")}`,
     [spaceId, ids, viewerUserId],
   );
+  if (!result.rows.length) return new Map();
+  const lineage = await objectSourceLineage(db, spaceId, result.rows.map(row => ({ resource_type: "memory", id: row.id })));
+  const notes = [...new Set([...lineage.values()].flatMap(found => found?.notes ?? []))];
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
   const rows = new Map<string, RevalidatedObject>();
   for (const row of result.rows) {
+    const found = lineage.get(`memory:${row.id}`);
+    if (!found || !found.notes.every(note => readableNotes.has(note))) continue;
     rows.set(row.id, {
       title: row.title ?? "",
       text: shouldRedactMemoryContent(row, viewerUserId) ? null : row.content,
+      sourceConnectionIds: found.connections,
     });
   }
   return rows;

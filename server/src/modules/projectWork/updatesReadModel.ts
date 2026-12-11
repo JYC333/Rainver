@@ -1,3 +1,5 @@
+import type { ServerConfig } from "../../config.js";
+import { operationalAlertTargets, phdMatchNotificationSql, type OperationalAlertTargetRow } from "../notifications/operationalAlertTarget.js";
 import { referenceReadableSql } from "../inquiry/problemReferences.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import type { ProjectWorkUpdate, ProjectWorkUpdateUndo, ProjectWorkUpdatesResponse } from "@rainver/protocol";
@@ -41,6 +43,7 @@ const UPDATE_KINDS = [
   "memory.remembered",
   "memory.revised",
   "memory.archived",
+  "opportunity.matched",
   // What an Agent concluded about itself with nobody in the turn. It applies
   // unasked, so this is the surface that makes it conditional (ADR 0003 §3).
   "agent.persona_revised",
@@ -143,6 +146,9 @@ interface UpdateRow {
   thread_id: string | null;
   thread_statement: string | null;
   thread_lifecycle: string | null;
+  notice_id: string | null;
+  notice_title: string | null;
+  notice_target: OperationalAlertTargetRow | null;
   memory_id: string | null;
   memory_title: string | null;
   memory_status: string | null;
@@ -168,6 +174,7 @@ function summaryOf(row: UpdateRow): string {
     case "thread.archived": return "Question archived";
     case "thread.reopened": return "Question reopened";
     case "thread.concluded": return str(row.data_json?.change_summary) ?? "Concluded";
+    case "opportunity.matched": return row.notice_title ?? "New PhD opportunities";
     case "memory.remembered": return "Remembered something";
     case "memory.revised": return "Revised a memory";
     // No undo of its own: the entry is archived, and putting it back is done
@@ -207,7 +214,9 @@ function toUpdate(row: UpdateRow): Omit<ProjectWorkUpdate, "members"> {
         ? { type: "inquiry_thread" as const, id: row.thread_id, title: row.thread_statement ?? "" }
         : row.memory_id
           ? { type: "memory_entry" as const, id: row.memory_id, title: row.memory_title ?? "" }
-          : null,
+          : row.notice_id
+            ? { type: "activity" as const, id: row.notice_id, title: "" }
+            : null,
     // An undone update keeps its shape but offers no second undo: the reversal
     // is itself a row, and undoing an undo is done from that row.
     //
@@ -301,6 +310,7 @@ export async function getProjectUpdates(
   projectId: string,
   cursor: string | null,
   limit: number = PAGE_SIZE,
+  config?: ServerConfig,
 ): Promise<ProjectWorkUpdatesResponse> {
   await assertProjectReadable(db, identity.spaceId, projectId, identity.userId);
   const after = decodeCursor(cursor);
@@ -319,6 +329,11 @@ export async function getProjectUpdates(
             t.id AS task_id, t.title AS task_title,
             th.object_id AS thread_id, th.statement AS thread_statement,
             th.lifecycle_status AS thread_lifecycle,
+            ar.id AS notice_id,ar.title AS notice_title,
+            CASE WHEN ar.id IS NOT NULL THEN jsonb_build_object(
+              'project_id',ar.project_id,'owner_user_id',ar.owner_user_id,'source_trust',ar.source_trust,
+              'source_task_id',ar.source_task_id,'payload_json',ar.payload_json
+            ) END AS notice_target,
             me.id AS memory_id, me.title AS memory_title, me.status AS memory_status,
             undone.id AS undone_by_event_id,child.id AS iteration_event_id,child.data_json AS iteration_event_data,child_undo.id AS iteration_undone_by
        FROM project_work_events e
@@ -339,6 +354,10 @@ export async function getProjectUpdates(
        LEFT JOIN memory_entries me ON me.id = e.subject_id AND me.space_id = e.space_id
                         AND e.subject_type = 'memory_entry' AND me.owner_user_id = $2
                         AND me.deleted_at IS NULL
+       LEFT JOIN activity_records ar ON ar.id = e.subject_id AND ar.space_id = e.space_id
+                        AND ar.project_id = e.project_id AND ar.owner_user_id = $2
+                        AND e.subject_type = 'activity' AND e.event_kind = 'opportunity.matched'
+                        AND ${phdMatchNotificationSql("ar")}
        -- Lateral, so an event named by more than one reversal cannot
        -- duplicate its own row: a duplicate consumes a slot of the page
        -- budget, breaks the keyset cursor, and makes the fold's adjacency
@@ -365,6 +384,7 @@ export async function getProjectUpdates(
         AND (e.subject_type <> 'task' OR t.id IS NOT NULL)
         AND (e.subject_type <> 'inquiry_thread' OR tho.id IS NOT NULL)
         AND (e.subject_type <> 'memory_entry' OR me.id IS NOT NULL)
+        AND (e.subject_type <> 'activity' OR ar.id IS NOT NULL)
         AND ($5::timestamptz IS NULL
              OR (e.occurred_at, e.seq) < ($5::timestamptz, $6::bigint))
       ORDER BY e.occurred_at DESC, e.seq DESC
@@ -377,6 +397,15 @@ export async function getProjectUpdates(
 
   const page = rows.rows.slice(0, pageSize);
   const items = fold(page);
+  if (config) {
+    const notices = page.flatMap(row => row.notice_id && row.notice_target ? [{id: row.id, ...row.notice_target}] : []);
+    const targets = await operationalAlertTargets(db, config, identity, notices);
+    const paths = new Map(notices.map(notice => [notice.id, targets.get(notice)]));
+    for (const item of items) {
+      const path = paths.get(item.id);
+      if (path) item.target_path = path;
+    }
+  }
   const last = page[page.length - 1];
   return {
     items,

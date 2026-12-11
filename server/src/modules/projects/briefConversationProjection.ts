@@ -28,6 +28,32 @@ export function projectBriefConversationProjection(
   return projected;
 }
 
+/**
+ * A Brief version row's semantic fields under their reference names (the
+ * `*_json` columns as `confirmed_decisions`, `workspace_identity`, ...).
+ */
+export function projectBriefVersionFields(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    goal: row.goal, scope_included: row.scope_included, scope_excluded: row.scope_excluded,
+    success_definition: row.success_definition, constraints: row.constraints, assumptions: row.assumptions,
+    current_focus: row.current_focus, confirmed_decisions: row.confirmed_decisions_json,
+    workspace_identity: row.workspace_identity_json, workspace_boundary: row.workspace_boundary_json,
+    source_refs: row.source_refs_json,
+  };
+}
+
+/**
+ * The one model-visible text of a Project Brief version: its semantic
+ * projection, serialized. Every Brief context item (the Run's direct Brief, a
+ * pinned or one-off reference) carries exactly this text, and Delivery
+ * compares the envelope with it byte for byte, so no field outside the
+ * projection (status, project status, ids, reviewers, timestamps) reaches a
+ * prompt, and none can drift past the check.
+ */
+export function projectBriefContextText(brief: Record<string, unknown>): string {
+  return JSON.stringify(projectBriefConversationProjection(brief));
+}
+
 function hasConversationValue(value: unknown): boolean {
   if (value === null || value === undefined || value === "") return false;
   if (Array.isArray(value)) return value.length > 0;

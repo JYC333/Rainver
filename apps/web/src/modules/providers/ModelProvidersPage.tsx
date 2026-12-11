@@ -19,10 +19,18 @@ import { isRetrievalOnlyVendor } from './providerMetadata'
 
 export default function ModelProvidersPage() {
   const { activeSpaceId, activeSpaceName } = useSpace()
+  return <ScopedModelProvidersPage key={activeSpaceId} {...{ activeSpaceId, activeSpaceName }} />
+}
+
+function ScopedModelProvidersPage({ activeSpaceId, activeSpaceName }: {
+  activeSpaceId: string | null
+  activeSpaceName: string | null
+}) {
   const { currentUser } = useAuth()
   const [configs, setConfigs] = useState<ModelProviderOut[]>([])
   const [spaces, setSpaces] = useState<SpaceWithMembership[]>([])
   const [presets, setPresets] = useState<ProviderPresetOut[]>([])
+  const [presetError, setPresetError] = useState<string | null>(null)
   const [vendors, setVendors] = useState<ProviderVendorOut[]>([])
   const [runtimeDefault, setRuntimeDefault] = useState<Awaited<ReturnType<typeof agentsApi.getSpaceRuntimeDefault>>>(null)
   const [runtimeDefaultProviderId, setRuntimeDefaultProviderId] = useState('runtime_native')
@@ -31,6 +39,7 @@ export default function ModelProvidersPage() {
   // The runtime default is one card on this page, not the page: a transient
   // failure reports itself here and leaves the Providers list readable.
   const [runtimeDefaultError, setRuntimeDefaultError] = useState<string | null>(null)
+  const [loadedDefaultSpaceId, setLoadedDefaultSpaceId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   // "Could not read my role" is not "not permitted". Do not downgrade a
   // Space owner to the read-only branch on a transient failure. The control
@@ -55,12 +64,16 @@ export default function ModelProvidersPage() {
     setLoading(true)
     setConfigs([])
     setNewProviderId(null)
+    setAddingMode(null)
+    setPresetError(null)
     setSpaces([])
     setPresets([])
     setVendors([])
     // The runtime default is per Space. Clear it with the Space. Do not leave
     // it: a Space whose providers fail to load would show the previous
     // Space's default.
+    setLoadedDefaultSpaceId(null)
+    setSavingRuntimeDefault(false)
     applyRuntimeDefault(null)
     setRuntimeDefaultError(null)
     try {
@@ -71,7 +84,7 @@ export default function ModelProvidersPage() {
         setVendors([])
         return
       }
-      const [providers, nextSpaces, nextPresets, nextVendors, nextRuntimeDefault] = await Promise.all([
+      const [providers, nextSpaces, nextVendors, nextRuntimeDefault] = await Promise.all([
         providersApi.list(),
         authApi.mySpaces().then(spaces => {
           if (loadRequestId.current === requestId) setSpaceRolesUnknown(false)
@@ -80,31 +93,40 @@ export default function ModelProvidersPage() {
           if (loadRequestId.current === requestId) setSpaceRolesUnknown(true)
           return [] as SpaceWithMembership[]
         }),
-        providersApi.presets().catch(() => [] as ProviderPresetOut[]),
         providersApi.vendors().catch(error => {
           if (loadRequestId.current === requestId) {
             toast.error(`Provider catalog unavailable: ${errMsg(error)}`)
           }
           return [] as ProviderVendorOut[]
         }),
-        agentsApi.getSpaceRuntimeDefault().then(result => {
-          if (loadRequestId.current === requestId) setRuntimeDefaultError(null)
-          return result
-        }).catch(error => {
+        agentsApi.getSpaceRuntimeDefault().catch(error => {
           if (loadRequestId.current === requestId) setRuntimeDefaultError(errMsg(error))
-          return null
+          return undefined
         }),
+        loadPresets(requestId),
       ])
       if (loadRequestId.current !== requestId) return
       setConfigs(providers)
       setSpaces(nextSpaces)
-      setPresets(nextPresets)
       setVendors(nextVendors)
-      applyRuntimeDefault(nextRuntimeDefault)
+      if (nextRuntimeDefault !== undefined) {
+        applyRuntimeDefault(nextRuntimeDefault)
+        setLoadedDefaultSpaceId(activeSpaceId)
+      }
     } catch (error) {
       if (loadRequestId.current === requestId) toast.error(errMsg(error))
     } finally {
       if (loadRequestId.current === requestId) setLoading(false)
+    }
+  }
+
+  async function loadPresets(requestId: number) {
+    setPresetError(null)
+    try {
+      const catalog = await providersApi.presets()
+      if (loadRequestId.current === requestId) setPresets(catalog)
+    } catch (error) {
+      if (loadRequestId.current === requestId) setPresetError(errMsg(error))
     }
   }
 
@@ -117,11 +139,15 @@ export default function ModelProvidersPage() {
   }
 
   async function reloadRuntimeDefault() {
+    const requestId = loadRequestId.current
     setRuntimeDefaultError(null)
     try {
-      applyRuntimeDefault(await agentsApi.getSpaceRuntimeDefault())
+      const next = await agentsApi.getSpaceRuntimeDefault()
+      if (loadRequestId.current !== requestId) return
+      applyRuntimeDefault(next)
+      setLoadedDefaultSpaceId(activeSpaceId)
     } catch (error) {
-      setRuntimeDefaultError(errMsg(error))
+      if (loadRequestId.current === requestId) setRuntimeDefaultError(errMsg(error))
     }
   }
 
@@ -166,7 +192,12 @@ export default function ModelProvidersPage() {
     setRuntimeDefaultModel(provider?.default_model ?? provider?.available_models[0] ?? '')
   }
 
+  const canSaveRuntimeDefault = Boolean(activeSpaceId && loadedDefaultSpaceId === activeSpaceId)
+    && canChangeRuntimeDefault && !savingRuntimeDefault
+
   async function saveRuntimeDefault() {
+    if (!canSaveRuntimeDefault) return
+    const requestId = loadRequestId.current
     const provider = runtimeDefaultProviderId === 'runtime_native'
       ? null
       : chatProviders.find(candidate => candidate.id === runtimeDefaultProviderId) ?? null
@@ -189,12 +220,13 @@ export default function ModelProvidersPage() {
             model_provider_id: null,
             model_name: null,
           })
+      if (loadRequestId.current !== requestId) return
       applyRuntimeDefault(updated)
       toast.success('Default for future Agent Profiles updated')
     } catch (error) {
-      toast.error(errMsg(error))
+      if (loadRequestId.current === requestId) toast.error(errMsg(error))
     } finally {
-      setSavingRuntimeDefault(false)
+      if (loadRequestId.current === requestId) setSavingRuntimeDefault(false)
     }
   }
 
@@ -223,6 +255,12 @@ export default function ModelProvidersPage() {
         </div>
       ) : (
         <div className="space-y-4">
+          {presetError !== null && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
+              <span>Provider presets could not be loaded: {presetError}</span>
+              <Button size="sm" variant="outline" onClick={() => void loadPresets(loadRequestId.current)}>Retry presets</Button>
+            </div>
+          )}
           <AddProviderForm
             onAdded={provider => { setNewProviderId(provider.id); addProvider(provider) }}
             canCreate={Boolean(activeSpaceId && vendors.length)}
@@ -255,6 +293,7 @@ export default function ModelProvidersPage() {
                 <div className="space-y-1.5">
                   <span className="block text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Backend mode</span>
                   <Select
+                    disabled={!canSaveRuntimeDefault}
                     ariaLabel="OpenCode backend mode"
                     value={runtimeDefaultProviderId}
                     onChange={changeRuntimeDefaultProvider}
@@ -275,6 +314,7 @@ export default function ModelProvidersPage() {
                   <label className="block space-y-1.5">
                     <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Model</span>
                     <Input
+                      disabled={!canSaveRuntimeDefault}
                       aria-label="OpenCode default model"
                       value={runtimeDefaultModel}
                       onChange={event => setRuntimeDefaultModel(event.target.value)}
@@ -291,7 +331,7 @@ export default function ModelProvidersPage() {
                 <p className="text-xs text-muted-foreground">
                   Server Runtime uses instance-wide native account state shared by authorized Agent runners. A Provider-backed Profile sends calls through Rainver&apos;s proxy; its upstream key is not exposed to OpenCode.
                 </p>
-                <Button size="sm" onClick={saveRuntimeDefault} disabled={savingRuntimeDefault || Boolean(runtimeDefaultError)}>
+                <Button size="sm" onClick={saveRuntimeDefault} disabled={!canSaveRuntimeDefault}>
                   {savingRuntimeDefault ? 'Saving…' : 'Save default for future Agents'}
                 </Button>
               </>

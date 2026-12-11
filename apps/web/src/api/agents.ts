@@ -50,6 +50,7 @@ import type {
   MyAgentsQuery,
   UsageAccuracy,
   UsageBudgetPreviewResponse,
+  UsageDashboardResponse,
   UsageDimensionsResponse,
   UsageEventsResponse,
   UsageExecutionChannel,
@@ -207,6 +208,11 @@ export const agentsApi = {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { settingsSaved: true })
     }
   },
+  saveConversationQuotaAutoContinue: async (agentId: string, sessionId: string, enabled: boolean, options: RequestOptions = {}) => {
+    await commandReceipt('conversation.session_config.save', {
+      agent_id: agentId, session_id: sessionId, allow_quota_auto_continue: enabled,
+    }, options.idempotencyKey ?? crypto.randomUUID(), options)
+  },
   // Assistant preferences (soft UI/context layer — never edits prompt or hard policy).
   // `projectId` names a Project's Assistant; without it, the Space's own.
   getAssistantSettings: (projectId?: string | null) =>
@@ -349,7 +355,8 @@ export const contextOpsApi = {
 }
 
 export const askSpaceApi = {
-  think: (data: AskSpaceRequest,key:string=crypto.randomUUID()) => contentRequest<AskSpaceResponse>('ask_space.think',data,key),
+  think: (data: AskSpaceRequest, key?: string, options?: RequestOptions) =>
+    contentRequest<AskSpaceResponse>('ask_space.think', data, key, options),
 }
 
 export interface UsageApiQuery {
@@ -387,8 +394,10 @@ function usageQuery(params: UsageApiQuery = {}): string {
 }
 
 export const usageApi = {
-  summary: (params: UsageApiQuery = {}) =>
-    get<UsageSummaryResponse>(`/usage/summary${usageQuery(params)}`),
+  dashboard: (params: UsageApiQuery & { custom_dimension_key?: string }, options: RequestOptions = {}) =>
+    get<UsageDashboardResponse>(`/usage/dashboard${usageQuery(params)}`, options),
+  summary: (params: UsageApiQuery = {}, options: RequestOptions = {}) =>
+    get<UsageSummaryResponse>(`/usage/summary${usageQuery(params)}`, options),
   timeseries: (params: UsageApiQuery = {}) =>
     get<UsageTimeseriesResponse>(`/usage/timeseries${usageQuery(params)}`),
   events: (params: UsageApiQuery = {}) =>

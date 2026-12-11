@@ -189,8 +189,14 @@ export function buildItems(
     if (excludeKeys?.has(candidateKey(candidate))) continue;
     const revalidated = cache.get(candidateKey(candidate));
     if (!revalidated) continue;
-    const result = resultFromCandidate(candidate, revalidated.title, revalidated.text, query);
-    items.push(includeTrace ? { ...result, trace: { arms: candidate.matchedFields } } : result);
+    // Delivered with the Source connections it was judged by: the live lineage when the adapter resolved one.
+    const result = resultFromCandidate(
+      revalidated.sourceConnectionIds ? { ...candidate, sourceConnectionIds: revalidated.sourceConnectionIds } : candidate,
+      revalidated.title, revalidated.text, query,
+    );
+    items.push({ ...result, ...revalidated.summaryPublication,
+      ...(includeTrace ? { trace: { arms: candidate.matchedFields } } : {}),
+    });
     if (items.length >= maxResults) break;
   }
   return items;

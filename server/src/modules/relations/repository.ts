@@ -1,7 +1,7 @@
 import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { objectStatusScalarSql } from "../../db/objectStatusSql.js";
 import { randomUUID } from "node:crypto";
-import { countFromRow, HttpError, type Queryable } from "../routeUtils/common.js";
+import { countFromRow, escapeLikePattern, HttpError, type Queryable } from "../routeUtils/common.js";
 import { contentAccessLevelSql, contentOwnerFilterSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import type { ContentAccessLevel } from "../access/contentAccessTypes.js";
@@ -190,8 +190,8 @@ export class RelationsRepository {
     const params: unknown[] = [spaceId, userId];
     const clauses = ["so.space_id = $1", "rp.status <> 'deleted'", contentReadSql("space_object", "so", "$2")];
     if (filters.q) {
-      params.push(`%${filters.q}%`);
-      clauses.push(`so.title ILIKE $${params.length}`);
+      params.push(`%${escapeLikePattern(filters.q)}%`);
+      clauses.push(`so.title ILIKE $${params.length} ESCAPE '\\'`);
     }
     const where = clauses.join(" AND ");
     const limitParamIndex = params.length + 1;
@@ -202,7 +202,7 @@ export class RelationsRepository {
            FROM space_objects so
            JOIN relation_people rp ON rp.object_id = so.id AND rp.space_id = so.space_id
           WHERE ${where}
-          ORDER BY so.title ASC
+          ORDER BY so.title ASC, so.id ASC
           LIMIT $${limitParamIndex} OFFSET $${offsetParamIndex}`,
         [...params, filters.limit, filters.offset],
       ),
@@ -336,8 +336,8 @@ export class RelationsRepository {
     const params: unknown[] = [spaceId, userId];
     const clauses = ["so.space_id = $1", "ro.status <> 'deleted'", contentReadSql("space_object", "so", "$2")];
     if (filters.q) {
-      params.push(`%${filters.q}%`);
-      clauses.push(`so.title ILIKE $${params.length}`);
+      params.push(`%${escapeLikePattern(filters.q)}%`);
+      clauses.push(`so.title ILIKE $${params.length} ESCAPE '\\'`);
     }
     const where = clauses.join(" AND ");
     const limitParamIndex = params.length + 1;
@@ -348,7 +348,7 @@ export class RelationsRepository {
            FROM space_objects so
            JOIN relation_organizations ro ON ro.object_id = so.id AND ro.space_id = so.space_id
           WHERE ${where}
-          ORDER BY so.title ASC
+          ORDER BY so.title ASC, so.id ASC
           LIMIT $${limitParamIndex} OFFSET $${offsetParamIndex}`,
         [...params, filters.limit, filters.offset],
       ),
@@ -677,10 +677,10 @@ export class RelationsRepository {
           AND so.object_type IN ('person', 'organization')
           AND ${objectStatusScalarSql("so")} <> 'deleted'
           AND ${contentReadSql("space_object", "so", "$2")}
-          AND so.title ILIKE $3
-        ORDER BY so.title ASC
+          AND so.title ILIKE $3 ESCAPE '\\'
+        ORDER BY so.title ASC, so.id ASC
         LIMIT $4`,
-      [spaceId, userId, `%${q}%`, limit],
+      [spaceId, userId, `%${escapeLikePattern(q)}%`, limit],
     );
     return result.rows;
   }

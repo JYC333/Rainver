@@ -133,5 +133,8 @@ export async function sendNotificationWebhook(
     return { statusCode: upstream.statusCode };
   });
   const upstream = await send(decision.normalizedTargetUrl, outboundBody, timeoutMs);
-  return { ok: true, result: { delivered: upstream.statusCode >= 200 && upstream.statusCode < 300, target_origin: decision.targetOrigin, upstream_status: upstream.statusCode } };
+  if (upstream.statusCode < 200 || upstream.statusCode >= 300) {
+    return { ok: false, code: "notification_webhook_http_error", detail: `Webhook target returned HTTP ${upstream.statusCode}.` };
+  }
+  return { ok: true, result: { delivered: true, target_origin: decision.targetOrigin, upstream_status: upstream.statusCode } };
 }

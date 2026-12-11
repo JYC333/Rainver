@@ -140,10 +140,12 @@ export function probeVersion(bin: string, timeoutMs = 4000, options: { args?: st
 const OPTIONS_TTL_MS = 15 * 60 * 1000;
 const FAILED_OPTIONS_TTL_MS = 60 * 1000;
 const optionsCache = new Map<string, { at: number; value: RuntimeOptions | null }>();
+const optionsInFlight = new Map<string, Promise<RuntimeOptions | null>>();
 
 /** Exported for tests: the next `detectCapabilities` re-asks every runtime. */
 export function __clearRuntimeOptionsCache(): void {
   optionsCache.clear();
+  optionsInFlight.clear();
   cliLoginSupport.clear();
 }
 
@@ -156,12 +158,16 @@ export function clearFailedRuntimeOptionsCache(): void {
 
 /** Authentication changes this copy's session probe immediately. */
 export function clearRuntimeOptionsCache(runtimeKey: string, installation: string): void {
-  for (const key of optionsCache.keys()) if (key === `${runtimeKey}@${installation}` || key.startsWith(`${runtimeKey}@${installation}:`)) optionsCache.delete(key);
+  const copy = `${runtimeKey}@${installation}`;
+  for (const key of new Set([...optionsCache.keys(), ...optionsInFlight.keys()])) {
+    if (key !== copy && !key.startsWith(`${copy}:`)) continue;
+    optionsCache.delete(key);
+    optionsInFlight.delete(key);
+  }
 }
 
-function loginState(home: string, state: ToolStateBoundary | null | undefined, options: RuntimeOptions | null): boolean | null {
-  const fileState = loggedIn(home, state);
-  if (fileState !== null) return fileState;
+async function loginState(runtimeKey: string, home: string, state: ToolStateBoundary | null | undefined, options: RuntimeOptions | null): Promise<boolean | null> {
+  if (state) return loggedIn(runtimeKey, home, state);
   return options?.auth_methods?.length ? options.session_available ?? null : null;
 }
 
@@ -236,18 +242,27 @@ async function withManagedCliLogin(manifest: ToolManifest, options: RuntimeOptio
 
 async function runtimeOptions(
   key: string,
-  ask: () => Promise<RuntimeOptions | null>,
+  ask: () => Promise<RuntimeOptions | null | undefined>,
 ): Promise<RuntimeOptions | null> {
   const cached = optionsCache.get(key);
   const ttl = cached?.value === null ? FAILED_OPTIONS_TTL_MS : OPTIONS_TTL_MS;
   if (cached && Date.now() - cached.at < ttl) return cached.value;
-  const value = await ask();
-  optionsCache.set(key, { at: Date.now(), value });
-  return value;
+  const prior = optionsInFlight.get(key);
+  if (prior) return prior;
+  const pending = Promise.resolve().then(ask).then((value) => {
+    if (optionsInFlight.get(key) !== pending) return optionsCache.get(key)?.value ?? null;
+    if (value === undefined) return cached?.value ?? null;
+    optionsCache.set(key, { at: Date.now(), value });
+    return value;
+  }).finally(() => {
+    if (optionsInFlight.get(key) === pending) optionsInFlight.delete(key);
+  });
+  optionsInFlight.set(key, pending);
+  return pending;
 }
 
-/** Asks one copy for its options; the caller decides how (`api.ts`). */
-export type AskRuntimeOptions = (lookup: RuntimeLookup, installation: string) => Promise<RuntimeOptions | null>;
+/** Undefined defers the probe while retaining the copy's last options. */
+export type AskRuntimeOptions = (lookup: RuntimeLookup, installation: string) => Promise<RuntimeOptions | null | undefined>;
 type EnsureRuntime = (lookup: RuntimeLookup) => Promise<boolean>;
 
 export async function detectCapabilities(
@@ -277,7 +292,7 @@ export async function detectCapabilities(
           id: OWN_INSTALLATION,
           version,
           runtime_version: version,
-          logged_in: loginState(homedir(), lookup.state, asked),
+          logged_in: await loginState(lookup.runtime_key, homedir(), lookup.state, asked),
           options: reportedOptions(lookup.login, asked),
           ...(ownAccounts ? { accounts: ownAccounts } : {}),
         });
@@ -295,7 +310,7 @@ export async function detectCapabilities(
           version: copy.version,
           runtime_version: copy.version,
           health_check_protocol: "acp",
-          logged_in: loginState(homedir(), lookup.state, asked),
+          logged_in: await loginState(lookup.runtime_key, homedir(), lookup.state, asked),
           options: reportedOptions(lookup.login, asked),
         });
       }
@@ -311,7 +326,7 @@ export async function detectCapabilities(
         version: manifest.version,
         runtime_version: manifest.runtime_version ?? null,
         health_check_protocol: manifest.health_check_protocol ?? null,
-        logged_in: loginState(manifest.home, lookup.state, asked),
+        logged_in: await loginState(lookup.runtime_key, manifest.home, lookup.state, asked),
         options: reportedOptions(manifest.login, await withManagedCliLogin(manifest, asked)),
         ...(managedAccounts ? { accounts: managedAccounts } : {}),
         // Only the current copy offers a rollback; the target itself is not one.

@@ -17,6 +17,8 @@ import {
 import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
 import { PgRunRepository, type RunRecord } from "./repository.js";
 import {
+  BOUNDED_TASK_OWNERSHIP_EXITS,
+  BOUNDED_TASK_PERMANENT_REFUSALS,
   failBoundedProviderTaskRunUnderClaim,
   runBoundedProviderTask,
   type BoundedProviderTaskInput,
@@ -209,8 +211,32 @@ async function handleProviderTaskRun(
       });
     }
     if (!result.ok) {
-      // Still retryable: throwing is what gives the job its next attempt.
-      if (!terminal || !isTerminalRun(terminal.status)) throw new Error(result.error);
+      if (!terminal || !isTerminalRun(terminal.status)) {
+        // Stable outcomes a Job retry cannot change are settled here, whatever budget the Job has
+        // left: another owner holds the Job (its reclaim or cancel settles the Run); another
+        // authority took the Run out of `queued`/`running` (a cancel, whose canceller settles it,
+        // never this worker); an authorization refusal or refused redirect fails the Run now, so
+        // no retry sends the content to that destination again.
+        if (result.errorCode === "job_claim_lost") throw new JobEffectLeaseLost(result.error);
+        if (BOUNDED_TASK_OWNERSHIP_EXITS.has(result.errorCode)) {
+          return { run_id: runId, status: terminal?.status ?? "missing", error_code: result.errorCode, skipped: true };
+        }
+        if (BOUNDED_TASK_PERMANENT_REFUSALS.has(result.errorCode)) {
+          await failBoundedProviderTaskRunUnderClaim(db, job.space_id, runId, { code: result.errorCode, message: result.error }, job);
+          const settled = await repository.getRun(job.space_id, runId);
+          if (settled && isTerminalRun(settled.status)) {
+            await enqueueRunTerminalReconcilers(db, {
+              space_id: job.space_id,
+              user_id: job.user_id,
+              run_id: runId,
+              workflow_input_json: workflowInput(settled),
+            });
+          }
+          return { run_id: runId, status: settled?.status ?? "failed", error_code: result.errorCode };
+        }
+        // Still retryable: throwing is what gives the job its next attempt.
+        throw new Error(result.error);
+      }
       return { run_id: runId, status: terminal.status, error_code: result.errorCode };
     }
     return { run_id: runId, status: terminal?.status ?? "succeeded" };
@@ -220,7 +246,8 @@ async function handleProviderTaskRun(
     if (error instanceof JobEffectLeaseLost) throw error;
     if (job.attempts >= job.max_attempts) {
       const current = await repository.getRun(job.space_id, runId);
-      if (current && !isTerminalRun(current.status)) {
+      // A `cancelling` Run is its canceller's to settle: `job_exhausted` never overwrites a cancellation.
+      if (current && !isTerminalRun(current.status) && current.status !== "cancelling") {
         // `failed`, not `agent_run`'s `orphaned`: a bounded ProviderTask Run
         // has one failure terminal, and `orphaned` means a Run that was
         // running when the server lost its execution registry — which a Run

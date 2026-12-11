@@ -32,6 +32,15 @@ It records missing message IDs once, keeps other rules' mailbox cursor intact,
 and exposes incomplete recovery. The next batch waits for that recovery to
 settle before taking the pending mail.
 
+A mailbox owner can also confirm a one-time backfill of the exact incoming and authorized
+sent messages (including archived mail) selected by their own on-demand reads in the current launch.
+The private card identifies the size of that selection, its Project destination,
+effects and execution choice. Acceptance revalidates the source reads and adds
+missing IDs to the existing ledger. The ordinary coverage window stays in force
+for other messages. The private execution and fact checks below apply to each
+selected message. The owner's private conversation can retrieve the outcomes
+of the accepted batch.
+
 ### 2. Private execution and shared results
 
 The mailbox owner's own manual turn may draft or manage the automation in an
@@ -73,7 +82,7 @@ continues to govern isolated vendor sessions and sensitive plugin launches.
 
 ### 4. Model refusal and fallback
 
-A retained session uses the ordinary model-switch rule and may be reopened
+A retained automation session uses the cold-cache occupancy rule and may be reopened
 through the owner's thread reset. A launch reporting
 `runtime_model_handoff_required` refused the switch before sending the prompt.
 The next round retires that exact retained session and opens a fresh session
@@ -96,13 +105,18 @@ The next round uses the approved configuration.
 ### 5. Structured facts
 
 Sync stages eligible new inbox messages and authorized sent correspondence
-by Gmail ID and receipt time. Each batch freezes an ordered set of IDs.
+by Gmail ID and receipt time. Each new batch freezes an ordered set of IDs
+that fits one bounded Gmail read. The scheduler drains the remaining backlog
+in subsequent Runs, using the same consent and configuration.
 The Agent interprets the messages as untrusted data, matches an application,
 and submits one fact per call. Allowed effects are receipt of submission,
 external status, a deadline, or inbound or outbound contact. Contact can be
 recorded independently of a status change, including an automatic reply.
-Institutional facts require incoming mail. A new email contact stays private
-to the mailbox owner.
+Institutional facts require incoming mail. Application-update cards that disclose sharing a correspondent’s name, role, email
+address and structured correspondence with Project members create contacts with the visibility
+of their application. Previously accepted cards keep new addresses private and may record new
+events on an existing shared contact linked to the shared application. Earlier private events
+and the original mail retain their audience.
 
 The host checks the current rule, approved effect, Project, consent,
 owner-only audience, runtime binding, and the exact frozen message and its
@@ -134,7 +148,11 @@ A delivery failure charges only mail actually released to that Run, subject
 to the fallback rule in §4. Repeated per-message failures settle that message
 separately. Superseding a delivery charges neither the message nor the rule.
 The digest pauses after repeated delivery failures and resumes on a new card
-as described in §1.
+as described in §1 (never by the manual resume in §8).
+
+A Google credential refusal ends the corresponding Project grants and records
+`gmail_reauth_required`. It does not charge a mail attempt during settlement.
+Restarting Rainver leaves live credentials and grants in place.
 
 ### 8. Management and results
 
@@ -142,6 +160,20 @@ Only the owner or an Agent in their private Project conversation sees
 per-message outcomes and the fact ledger. Their release records sensitive
 Gmail provenance and constrains later writes. In a shared conversation,
 owner management tools return only the rule's content-free status.
+
+A rule enabled from a Room or the mainline is shared with its Project.
+While its consent is live for that Project and mailbox, every Project reader
+sees its content-free status: owner, Agent and model, last round, failure
+code and retry time. No mailbox address, counts, per-message outcomes or
+ledger. A Project editor may pause it, or resume it after a manual pause.
+A resume keeps the same card, Agent, model and consent and starts coverage
+at the resume, as after any manual pause. It is refused across Projects,
+after the consent ended, after a pause with a reason, and when the owner can no
+longer run it (write access, package binding, Agent, private execution
+conversation). Ending (which revokes the consent), changing the rule,
+resuming a private rule or one paused for a reason, reconnecting and widening
+access remain the owner's. A private rule stays visible and manageable only
+by its owner.
 
 ## Details
 

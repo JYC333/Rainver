@@ -84,6 +84,8 @@ export const projectBriefVersions = pgTable("project_brief_versions", {
 	workspaceIdentityJson: jsonb("workspace_identity_json").default({}).notNull(),
 	workspaceBoundaryJson: jsonb("workspace_boundary_json").default({}).notNull(),
 	sourceRefsJson: jsonb("source_refs_json").default([]).notNull(),
+	summaryCitationBindingsJson: jsonb("summary_citation_bindings_json").default([]).notNull(),
+	expectedActiveBriefVersionId: varchar("expected_active_brief_version_id", { length: 36 }),
 	status: varchar({ length: 32 }).default('draft').notNull(),
 	reviewedByUserId: varchar("reviewed_by_user_id", { length: 36 }),
 	reviewedAt: timestamp("reviewed_at", { withTimezone: true, mode: 'string' }),
@@ -119,6 +121,7 @@ export const projectBriefVersions = pgTable("project_brief_versions", {
 	check("ck_project_brief_versions_workspace_identity_object", sql`jsonb_typeof(workspace_identity_json) = 'object'`),
 	check("ck_project_brief_versions_workspace_boundary_object", sql`jsonb_typeof(workspace_boundary_json) = 'object'`),
 	check("ck_project_brief_versions_source_refs_array", sql`jsonb_typeof(source_refs_json) = 'array'`),
+	check("ck_project_brief_versions_summary_bindings_array", sql`jsonb_typeof(summary_citation_bindings_json) = 'array'`),
 ]);
 
 export const projectInstructionVersions = pgTable("project_instruction_versions", {

@@ -53,10 +53,13 @@ describe("test hygiene", () => {
     expect(offenders((name, text) => name.endsWith(".suite.ts") && text.includes("vi.mock("))).toEqual([]);
   });
 
-  it("clears rows with resetTables, never TRUNCATE", () => {
+  it("uses resetTables for fixture cleanup and reserves TRUNCATE for database contract tests", () => {
     expect(offenders((_, text) => /\bTRUNCATE\b(?![^\n]*\/\/)/.test(text.replace(/\/\/[^\n]*/g, "")), [
       // Asserts the TRUNCATE *privilege* a runtime role must not hold (ADR 0031); it clears no rows.
       "runtimeRolesDb.test.ts",
+      // Verify invalidation when an operator truncates a table, without using it for fixture cleanup.
+      "agentAttentionInvalidationDb.test.ts",
+      "roomConversationAudienceDb.test.ts",
     ])).toEqual([]);
   });
 

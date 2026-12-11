@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { AudioLines, Keyboard, Loader2, Mic, Send, Square } from 'lucide-react'
 import { ApiRequestError, get, post } from '../../api/transport'
 import { Button } from '../../components/ui/button'
@@ -7,11 +7,11 @@ import { createShortcutCapture, shortcutLabel, signature, useShortcut } from '..
 import { useAppTranslation } from '../../i18n'
 import { mergeAbortSignals } from '../../lib/mergeAbortSignals'
 import { useConversationScope } from './ConversationScope'
+import { useVoiceContinuation, VoiceDestinationContext, voiceWaveformBars } from './VoiceContinuation'
 
 const path = '/conversation-inputs/voice'
 const maxBytes = 10 * 1024 * 1024
 const maxDuration = 5 * 60_000
-const waveformBars = 25
 const recordingTypes = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4']
 
 export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, onFinished }: {
@@ -22,6 +22,10 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
 }) {
   const { t } = useAppTranslation()
   const scope = useConversationScope()
+  const continuation = useVoiceContinuation()
+  const destination = useContext(VoiceDestinationContext)
+  const keepOnNavigation = useRef(false)
+  const continued = useRef<ReturnType<NonNullable<typeof continuation>['claim']> | null>(null)
   const userId = useCurrentUserId()
   const shortcut = useShortcut(userId, 'voice_record')
   const [available, setAvailable] = useState(false)
@@ -29,6 +33,7 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   const [holdMode, setHoldMode] = useState(false)
   const [slideCancel, setSlideCancel] = useState(false)
   const hold = useRef<{ pointerId: number; startY: number } | null>(null)
+  const [retry, setRetry] = useState<{ run: () => void; discard: () => void } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const active = useRef<AbortController | null>(null)
   const transcript = useRef(onTranscript)
@@ -52,19 +57,106 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
 
   useLayoutEffect(() => {
     if (disabled) {
+      retry?.discard()
+      continued.current?.close()
       active.current?.abort()
       setPhase('idle')
     }
-    return () => active.current?.abort()
-  }, [disabled, scope])
+  }, [disabled])
+
+  useLayoutEffect(() => () => {
+    if (keepOnNavigation.current && continued.current) continued.current.detach()
+    else {
+      continued.current?.close()
+      active.current?.abort()
+    }
+  }, [scope])
 
   async function start() {
     if (active.current) return
+    if (continuation?.busy()) { setError('voice_in_progress'); return }
     const controller = new AbortController()
+    const session = destination ? continuation?.claim(destination, controller) : undefined
+    keepOnNavigation.current = Boolean(session && !holdMode && !sendDisabled)
+    continued.current = session ?? null
     active.current = controller
-    const signal = mergeAbortSignals(scope.signal, controller.signal)
+    const signal = session ? controller.signal : mergeAbortSignals(scope.signal, controller.signal)
     setError(null)
     setPhase('permission')
+    let retryPending = false
+
+    function finishSession() {
+      stop.current = null
+      active.current = null
+      continued.current = null
+      keepOnNavigation.current = false
+      if (!session?.detached) {
+        if (!signal?.aborted) {
+          setPhase('idle')
+          onFinished()
+        }
+        session?.close()
+        controller.abort()
+      }
+    }
+
+    async function transcribe(audio: Blob, send: boolean) {
+      const form = new FormData()
+      form.append('file', audio, 'recording')
+      session?.phase('transcribing')
+      if (!session?.detached) {
+        setRetry(null)
+        setError(null)
+        setPhase('transcribing')
+      }
+      let result: { text: string }
+      try {
+        if (session?.detached && !await session.verifyWritable()) return
+        result = await post<{ text: string }>(path, form, { ...scope, spaceId: destination?.spaceId ?? scope.spaceId, signal })
+      } catch (error) {
+        if (signal?.aborted) return
+        const retriable = error instanceof ApiRequestError
+          ? (error.status === 429 || error.status >= 500) && !['voice_key_rejected', 'voice_key_unavailable'].includes(error.code ?? '')
+          : error instanceof TypeError
+        if (!retriable) throw error
+        retryPending = true
+        if (session) keepOnNavigation.current = true
+        const run = () => {
+          if (!retryPending || signal?.aborted) return
+          retryPending = false
+          void transcribe(audio, send).catch(reportError).finally(() => {
+            if (!retryPending) finishSession()
+          })
+        }
+        session?.fail(error, run)
+        if (!session?.detached) {
+          const discard = () => {
+            if (!retryPending) return
+            retryPending = false
+            setRetry(null)
+            setError(null)
+            finishSession()
+          }
+          setRetry({ run, discard })
+          reportError(error)
+          setPhase('idle')
+        }
+        return
+      }
+      if (signal?.aborted) return
+      if (!result.text.trim()) throw new Error('voice_empty')
+      if (session?.detached) session.complete(result.text, send)
+      else transcript.current(result.text, send)
+    }
+
+    function reportError(error: unknown) {
+      if (signal?.aborted) return
+      if (session?.detached) { session.fail(error); return }
+      if (error instanceof ApiRequestError) setError(error.code ?? 'voice_failed')
+      else if (error instanceof Error && error.message.startsWith('voice_')) setError(error.message)
+      else setError('voice_record_failed')
+    }
+
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       let audio: Blob
@@ -78,11 +170,12 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
         const finish = (sendOnCompletion = false) => {
           if (recorder.state === 'inactive') return
           send = sendOnCompletion
+          if (send) keepOnNavigation.current = Boolean(session)
           recorder.stop()
         }
         const timer = window.setTimeout(finish, maxDuration)
         stop.current = finish
-        const stopMeter = monitorVoiceLevel(stream, () => waveform.current)
+        const stopMeter = monitorVoiceLevel(stream, () => session?.detached ? session.waveform() ?? null : waveform.current)
         try {
           audio = await new Promise<Blob>((resolve, reject) => {
             signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
@@ -94,7 +187,8 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
             recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || chunks[0]?.type }))
             recorder.onerror = () => reject(new Error('voice_record_failed'))
             recorder.start(1000)
-            setPhase('recording')
+            session?.phase('recording', finish)
+            if (!session?.detached) setPhase('recording')
           })
         } finally {
           stopMeter()
@@ -106,30 +200,16 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
       }
       if (signal?.aborted) return
       if (!audio.size) throw new Error('voice_empty')
-      const form = new FormData()
-      form.append('file', audio, 'recording')
-      setPhase('transcribing')
-      const result = await post<{ text: string }>(path, form, { ...scope, signal })
-      if (signal?.aborted) return
-      if (!result.text.trim()) throw new Error('voice_empty')
-      transcript.current(result.text, send)
+      await transcribe(audio, send)
     } catch (error) {
-      if (signal?.aborted) return
-      if (error instanceof ApiRequestError) setError(error.code ?? 'voice_failed')
-      else if (error instanceof Error && error.message.startsWith('voice_')) setError(error.message)
-      else setError('voice_record_failed')
+      reportError(error)
     } finally {
-      stop.current = null
-      active.current = null
-      if (!signal?.aborted) {
-        setPhase('idle')
-        onFinished()
-      }
-      controller.abort()
+      if (!retryPending) finishSession()
     }
   }
 
   function cancel() {
+    continued.current?.close()
     active.current?.abort()
     setPhase('idle')
     onFinished()
@@ -150,23 +230,32 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   useLayoutEffect(() => { startRecording.current = start })
   const shortcutSignature = shortcut ? signature(shortcut) : null
   useEffect(() => {
-    if (!shortcutSignature || !available || disabled || holdMode || phase !== 'idle') return
+    if (!shortcutSignature || !available || disabled || holdMode || retry || phase !== 'idle') return
     const composer = trigger.current?.closest('[data-conversation-input]')
     const surfaceSelector = '[data-conversation-shortcut-scope]'
     const surface = composer?.closest<HTMLElement>(surfaceSelector)
     if (!composer || !surface) return
+    const dialogSelector = '[role="dialog"]'
+    const owningDialog = surface.closest(dialogSelector)
     const capture = createShortcutCapture()
     const isCurrentConversation = (target: EventTarget | null) => {
       if (!(target instanceof Element) || !trigger.current?.getClientRects().length) return false
-      if (target.closest('[role="dialog"],[role="menu"],[role="listbox"]')
-        || document.querySelector('[role="dialog"][data-state="open"]')) return false
+      if (target.closest('[role="menu"],[role="listbox"]')) return false
+      if (owningDialog
+        ? target.closest(dialogSelector) !== owningDialog
+        : target.closest(dialogSelector) || document.querySelector('[role="dialog"][data-state="open"]:not([aria-modal="false"])')) return false
       if (target.closest('input,textarea,select,[contenteditable="true"],[role="textbox"]')
         && !composer.contains(target)) return false
       const focusedSurface = target.closest(surfaceSelector)
       if (focusedSurface) return focusedSurface === surface
       const context = target.closest('[data-conversation-shortcut-context]')
+      const visible = Array.from((context ?? document).querySelectorAll(surfaceSelector))
+        .filter(element => element.closest(dialogSelector) === owningDialog
+          && element.getClientRects().length && getComputedStyle(element).visibility === 'visible')
+      // Agent Work knows which detail is open even when focus stays on the app toolbar.
+      const activeSurfaces = visible.filter(element => element.closest('[data-conversation-shortcut-active]'))
+      if (activeSurfaces.length) return activeSurfaces.length === 1 && activeSurfaces[0] === surface
       if (!context && target !== document.body && target !== document.documentElement) return false
-      const visible = Array.from((context ?? document).querySelectorAll(surfaceSelector)).filter(element => element.getClientRects().length)
       return visible.length === 1 && visible[0] === surface
     }
     const startOnShortcut = (event: KeyboardEvent) => {
@@ -184,18 +273,18 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
     }
     document.addEventListener('keydown', startOnShortcut, true)
     document.addEventListener('keyup', startOnShortcut, true)
-    surface.addEventListener('focusout', resetWhenLeaving)
+    document.addEventListener('focusout', resetWhenLeaving, true)
     window.addEventListener('blur', capture.reset)
     return () => {
       document.removeEventListener('keydown', startOnShortcut, true)
       document.removeEventListener('keyup', startOnShortcut, true)
-      surface.removeEventListener('focusout', resetWhenLeaving)
+      document.removeEventListener('focusout', resetWhenLeaving, true)
       window.removeEventListener('blur', capture.reset)
     }
-  }, [available, disabled, holdMode, phase, scope, shortcutSignature, userId])
+  }, [available, disabled, holdMode, phase, retry, scope, shortcutSignature, userId])
 
   useLayoutEffect(() => {
-    if (phase === 'idle') return
+    if (phase === 'idle' && !retry) return
     const cancelOnEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
       const controller = active.current
@@ -204,7 +293,8 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
       event.stopPropagation()
       hold.current = null
       setSlideCancel(false)
-      cancel()
+      if (retry) retry.discard()
+      else cancel()
     }
     // Claim Escape before the enclosing conversation handles it, even if focus fell back to body.
     document.addEventListener('keydown', cancelOnEscape, true)
@@ -232,6 +322,7 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   const label = t(phase === 'recording' ? 'conversation_ui.voice.stop' : 'conversation_ui.voice.start')
   const busy = phase === 'permission' || phase === 'transcribing'
   const errors = {
+    voice_in_progress: t('conversation_ui.voice.in_progress'),
     voice_record_failed: t('conversation_ui.voice.record_failed'),
     voice_empty: t('conversation_ui.voice.empty'),
     voice_too_large: t('conversation_ui.voice.too_large'),
@@ -243,10 +334,14 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
   }
   const meter = (
     <span ref={waveform} className={`pointer-events-none absolute left-1/2 z-10 flex w-[30%] max-w-52 -translate-x-1/2 items-center justify-center gap-0.5 text-primary sm:gap-1 ${holdMode ? 'top-1 h-4' : 'top-1/2 h-6 -translate-y-1/2'}`} aria-hidden="true">
-      {Array.from({ length: waveformBars }, (_, index) => <span key={index} className="h-full min-w-0 max-w-1 flex-1 rounded-full bg-current"
+      {Array.from({ length: voiceWaveformBars }, (_, index) => <span key={index} className="h-full min-w-0 max-w-1 flex-1 rounded-full bg-current"
         style={{ transform: 'scaleY(0.12)' }} />)}
     </span>
   )
+  const retryControls = retry && <div className="flex flex-wrap gap-1">
+    <Button type="button" size="sm" disabled={disabled} onClick={retry.run}>{t('conversation_ui.voice.retry_transcription')}</Button>
+    <Button type="button" size="sm" variant="outline" onClick={retry.discard}>{t('conversation_ui.voice.cancel_continuation')}</Button>
+  </div>
   if (holdMode) return (
     <div data-voice-stop className="flex w-full items-center gap-1 p-1" data-voice-hold>
       <Button ref={keyboardMode} type="button" variant="ghost" size="icon" className="size-11" disabled={phase !== 'idle'}
@@ -257,7 +352,7 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
         <Button type="button" variant="secondary"
           className="min-h-11 flex-1 touch-none select-none flex-col gap-0 [-webkit-touch-callout:none]"
           aria-label={t('conversation_ui.voice.hold')}
-          aria-disabled={disabled || sendDisabled || busy}
+          aria-disabled={disabled || sendDisabled || busy || Boolean(retry)}
           onContextMenu={event => event.preventDefault()}
           onPointerDown={event => {
             if (!event.isPrimary || event.button !== 0 || disabled || sendDisabled || active.current) return
@@ -285,6 +380,7 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
           </> : t(phase === 'permission' ? 'conversation_ui.voice.permission' : phase === 'transcribing'
             ? 'conversation_ui.voice.transcribing' : 'conversation_ui.voice.hold')}
         </Button>
+        {retryControls}
         {error && <span role="alert" className="text-xs text-destructive">{errors[error as keyof typeof errors] ?? t('conversation_ui.voice.failed')}</span>}
       </div>
     </div>
@@ -317,14 +413,15 @@ export function ConversationVoiceInput({ disabled, sendDisabled, onTranscript, o
     <Button ref={trigger} type="button" variant="ghost" size="icon-sm" aria-label={label}
       aria-description={shortcutText}
       title={shortcutText ? `${label} (${shortcutText})` : label}
-      disabled={disabled || busy} onClick={() => void start()}>
+      disabled={disabled || busy || Boolean(retry)} onClick={() => void start()}>
       {busy ? <Loader2 className="size-4 animate-spin" /> : <Mic className="size-4" />}
     </Button>
-    {phase === 'idle' && !disabled && <Button type="button" variant="ghost" size="icon-sm"
+    {phase === 'idle' && !disabled && !retry && <Button type="button" variant="ghost" size="icon-sm"
       className="hidden [@media(pointer:coarse)]:max-lg:inline-flex" aria-label={t('conversation_ui.voice.hold_mode')}
       onClick={() => setHoldMode(true)}>
       <AudioLines className="size-4" aria-hidden="true" />
     </Button>}
+    {retryControls}
     {busy && <span role="status" className="text-xs text-muted-foreground">
       {phase === 'permission' ? t('conversation_ui.voice.permission') : t('conversation_ui.voice.transcribing')}
     </span>}
@@ -346,7 +443,7 @@ function monitorVoiceLevel(stream: MediaStream, element: () => HTMLSpanElement |
     source.connect(analyser)
     void context.resume().catch(() => {})
     const samples = new Float32Array(analyser.fftSize)
-    const levels = Array<number>(waveformBars).fill(0.12)
+    const levels = Array<number>(voiceWaveformBars).fill(0.12)
     let lastSample = -Infinity
     const update = (time: number) => {
       const bars = element()?.children

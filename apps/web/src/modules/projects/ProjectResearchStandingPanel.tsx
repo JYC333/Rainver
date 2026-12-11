@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ArrowUpRight, Inbox, Lightbulb, RefreshCw, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { systemActionsForObjectType, type SourceSystemActionId } from '@rainver/protocol'
+import { objectActionIdsForType, type SourceSystemActionId } from '@rainver/protocol'
 import { projectResearchApi } from '../../api/client'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
@@ -23,9 +23,9 @@ const SOURCE_ACTION_LABELS = {
 } satisfies Record<StandingSourceActionId, string>
 
 const SOURCE_ACTIONS = new Map(
-  systemActionsForObjectType('source').map(definition => [
-    definition.id as StandingSourceActionId,
-    SOURCE_ACTION_LABELS[definition.id as StandingSourceActionId],
+  objectActionIdsForType('source').map(id => [
+    id,
+    SOURCE_ACTION_LABELS[id],
   ]),
 )
 

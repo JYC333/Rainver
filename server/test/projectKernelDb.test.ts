@@ -846,6 +846,8 @@ describe("Project Kernel (real Postgres)", () => {
       basis: "published_brief_goal",
       goal_or_problem: "Ship the Project Kernel",
     });
+    const guidance = await overview.getGuidance(ownerIdentity, project.id as string, "shared");
+    expect(guidance).toEqual({ brief: result.brief, definition_status: result.definition_status, attention: [] });
     // A fresh Project has no Folder; the front page says so until one is connected.
     expect(result.has_project_folder).toBe(false);
     expect(result.attention).toEqual([]);

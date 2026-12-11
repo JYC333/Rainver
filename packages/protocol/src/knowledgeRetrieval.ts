@@ -61,6 +61,8 @@ export const RetrievalSearchResultSchema = z
   .object({
     object_type: RetrievalObjectTypeSchema,
     object_id: IdSchema,
+    publication_id: IdSchema.optional(),
+    source_draft_version: z.number().int().positive().max(2147483647).optional(),
     object_profile: RetrievalObjectProfileSchema.nullish(),
     object_profile_label: z.string().min(1).max(160).nullish(),
     title: z.string(),

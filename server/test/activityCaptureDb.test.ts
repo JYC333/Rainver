@@ -376,18 +376,24 @@ for(const withdrawal of ['membership','claim','cancel'] as const)it(`refuses ${w
  };
  syncBuiltinESMExports();
  try{
-  expect(await uploadWorker()).toMatchObject({status:'failed'});
+  // A member withdrawal fails this owner's attempt. After a claim or cancel
+  // withdrawal this worker no longer owns the Job, so it reports no failure.
+  expect(await uploadWorker()).toMatchObject({status:withdrawal==='membership'?'failed':'skipped',job_id:first.json().data.job_id});
   expect(wrote).toBe(true);
   const current=(await new PgJobQueueRepository(db.pool).getJob(first.json().data.job_id))!;
+  // The owner's single attempt is exhausted; cancel is already terminal; the
+  // new claimant still holds a running Job until reclaim fails it.
+  expect(current.status).toBe({membership:'failed',cancel:'cancelled',claim:'running'}[withdrawal]);
   if(withdrawal==='claim')expect(current.payload_json.input).toEqual(uploadInput);
   else expect(current.payload_json.input).toBeUndefined();
   if(withdrawal==='claim'){
    await db.pool.query("UPDATE jobs SET heartbeat_at=now()-interval '1 hour',updated_at=now()-interval '1 hour' WHERE id=$1",[current.id]);
    await new PgJobQueueRepository(db.pool).reclaimStuckJobs();
-   expect((await new PgJobQueueRepository(db.pool).getJob(current.id))!.payload_json.input).toBeUndefined();
+   const reclaimed=(await new PgJobQueueRepository(db.pool).getJob(current.id))!;
+   expect(reclaimed.status).toBe('failed');
+   expect(reclaimed.payload_json.input).toBeUndefined();
   }
   expect((await db.pool.query('SELECT id FROM activity_records')).rows).toHaveLength(0);
-  expect((await db.pool.query('SELECT status FROM jobs WHERE id=$1',[first.json().data.job_id])).rows[0].status).not.toBe('completed');
   expect(await storedUploadFiles()).toEqual([]);
  }finally{fsPromises.writeFile=write;syncBuiltinESMExports();await app.close();}
 });

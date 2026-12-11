@@ -20,14 +20,14 @@ it('folds every earlier message, including buffered prose after the last tool',(
  expect([...progressTextIndexes(parts)]).toEqual([0,1]);
 });
 
-it('shows one Gmail rate-limit failure and keeps unrelated failures', () => {
+it('keeps separate calls even when their tool names and errors match', () => {
   const failure = (index: number, name: string, output: string): TurnPart =>
     ({type: 'tool_call', index, name, call_id: null, kind: null, status: 'failed', input: null, output})
   const first = failure(0, 'source.gmail.mail.read', 'gmail quota exhausted')
-  const repeated = failure(1, 'source.gmail.mail.read', 'gmail_rate_limited')
+  const repeated = failure(1, 'source.gmail.mail.read', 'gmail quota exhausted')
   const different = failure(2, 'source.gmail.mail.read', 'gmail connection unavailable')
   const unrelated = failure(3, 'other_tool', 'gmail quota exhausted')
   const parts = [first, repeated, different, unrelated]
-  expect(presentConversationParts(parts)).toEqual([first, different, unrelated])
+  expect(presentConversationParts(parts)).toEqual(parts)
   expect(parts).toHaveLength(4)
 })

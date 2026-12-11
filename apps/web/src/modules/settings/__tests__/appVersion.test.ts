@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { dismissUpdateNotApplied, fetchLatestBuild, finishUpdateAfterReload, readCurrentBuild, readUpdateNotApplied, reloadLatestBuild, subscribeUpdateNotApplied } from '../appVersion'
+import { currentBuild, dismissUpdateNotApplied, fetchLatestBuild, finishUpdateAfterReload, readCurrentBuild, readUpdateNotApplied, reloadLatestBuild, requiresAppUpdate, subscribeUpdateNotApplied } from '../appVersion'
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 // A reload that the browser carries out: the page goes.
 const leave = () => window.dispatchEvent(new Event('pagehide'))
@@ -12,19 +12,47 @@ function stubReload(onReload: () => void = () => {}) {
 }
 describe('build verification', () => {
   it('reads the running build from its HTML, not from any JavaScript chunk', () => {
-    const doc = new DOMParser().parseFromString(`<head><meta name="rainver-build-id" content="20261122T1-abc123"><meta name="rainver-build-at" content="2026-11-22T00:00:00.000Z"><meta name="rainver-build-inputs" content="${'b'.repeat(64)}"></head>`, 'text/html')
-    expect(readCurrentBuild(doc)).toEqual({ id: '20261122T1-abc123', builtAt: '2026-11-22T00:00:00.000Z', inputsHash: 'b'.repeat(64) })
-    expect(readCurrentBuild(new DOMParser().parseFromString('<head></head>', 'text/html'))).toEqual({ id: 'development', builtAt: '' })
+    const doc = new DOMParser().parseFromString(`<head><meta name="rainver-build-id" content="20261122T1-abc123"><meta name="rainver-build-at" content="2026-11-22T00:00:00.000Z"><meta name="rainver-compatibility-epoch" content="2"><meta name="rainver-build-inputs" content="${'b'.repeat(64)}"></head>`, 'text/html')
+    expect(readCurrentBuild(doc)).toEqual({ id: '20261122T1-abc123', builtAt: '2026-11-22T00:00:00.000Z', inputsHash: 'b'.repeat(64), compatibilityEpoch: 2 })
+    expect(readCurrentBuild(new DOMParser().parseFromString('<head></head>', 'text/html'))).toEqual({ id: 'development', builtAt: '', compatibilityEpoch: 0 })
   })
   it('reads a fresh manifest without HTTP cache', async () => {
     const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ id: 'next', builtAt: 'today' }) })
     vi.stubGlobal('fetch', fetch)
-    expect(await fetchLatestBuild()).toEqual({ id: 'next', builtAt: 'today' })
+    expect(await fetchLatestBuild()).toEqual({ id: 'next', builtAt: 'today', compatibilityEpoch: 0, minimumCompatibilityEpoch: 0 })
     expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/^\/version.json\?check=/), expect.objectContaining({ cache: 'no-store' }))
   })
   it('rejects malformed manifests', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ version: 'x' }) }))
     await expect(fetchLatestBuild()).rejects.toThrow('Invalid build version')
+  })
+  it('applies the served floor across release IDs and follows a rollback', async () => {
+    const next = (id: string, compatibilityEpoch: number, minimumCompatibilityEpoch: number) =>
+      new Response(JSON.stringify({ id, builtAt: 'today', compatibilityEpoch, minimumCompatibilityEpoch }))
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(next('r2', 1, 1))
+      .mockResolvedValueOnce(next('r3', 1, 1))
+      .mockResolvedValueOnce(next('r1', 0, 0)))
+    const running = { id: 'r1', builtAt: 'yesterday', compatibilityEpoch: 0 }
+    const r2 = await fetchLatestBuild()
+    const r3 = await fetchLatestBuild()
+    const r1 = await fetchLatestBuild()
+    expect(requiresAppUpdate(running, r2)).toBe(true)
+    expect(requiresAppUpdate(running, r3)).toBe(true)
+    expect(requiresAppUpdate(r2, r3)).toBe(false)
+    expect(requiresAppUpdate(running, r1)).toBe(false)
+  })
+  it.each([
+    { minimumCompatibilityEpoch: 1 },
+    { compatibilityEpoch: 1 },
+    { compatibilityEpoch: 1, minimumCompatibilityEpoch: 2 },
+    { compatibilityEpoch: 1, minimumCompatibilityEpoch: '1' },
+    { compatibilityEpoch: 1, minimumCompatibilityEpoch: -1 },
+    { compatibilityEpoch: 1.5, minimumCompatibilityEpoch: 1 },
+    { compatibilityEpoch: 2 ** 53, minimumCompatibilityEpoch: 1 },
+  ])('rejects an invalid compatibility policy %j', async policy => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 'next', builtAt: '', ...policy }))))
+    await expect(fetchLatestBuild()).rejects.toThrow('Invalid build compatibility policy')
   })
   it('waits for worker activation before reloading a page without unsaved input', async () => {
     const worker = Object.assign(new EventTarget(), { state: 'installing', postMessage: vi.fn() })
@@ -42,6 +70,56 @@ describe('build verification', () => {
     vi.stubGlobal('navigator', { serviceWorker: { getRegistration: async () => ({ update: async () => { throw new Error('offline') } }) } })
     await expect(reloadLatestBuild()).rejects.toThrow('offline')
     expect(reload).not.toHaveBeenCalled()
+  })
+
+  it('activates the installed update if checking the worker script fails', async () => {
+    const worker = Object.assign(new EventTarget(), { state: 'installed', postMessage: vi.fn() })
+    worker.postMessage.mockImplementation(() => { worker.state = 'activated'; worker.dispatchEvent(new Event('statechange')) })
+    vi.stubGlobal('navigator', { serviceWorker: { getRegistration: async () => ({
+      waiting: worker, update: async () => { throw new Error('Worker script unavailable') },
+    }) } })
+    const reload = stubReload(leave)
+    void reloadLatestBuild()
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce())
+    expect(worker.postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' })
+  })
+
+  describe('confirming the build after an update reload', () => {
+    const key = 'rainver:update-target'
+    afterEach(() => { sessionStorage.clear(); dismissUpdateNotApplied() })
+
+    it('clears the target when the expected HTML loaded, even offline', async () => {
+      const fetch = vi.fn()
+      vi.stubGlobal('fetch', fetch)
+      sessionStorage.setItem(key, currentBuild.id)
+      await expect(finishUpdateAfterReload()).resolves.toBe('nothing')
+      expect(sessionStorage.getItem(key)).toBeNull()
+      expect(readUpdateNotApplied()).toBe(false)
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('reports a stale reload and keeps the latest target for an explicit retry', async () => {
+      vi.stubGlobal('navigator', {})
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ id: 'later-build', builtAt: '' }) }))
+      const reload = stubReload(leave)
+      sessionStorage.setItem(key, 'offered-build')
+      await expect(finishUpdateAfterReload()).resolves.toBe('failed')
+      expect(readUpdateNotApplied()).toBe(true)
+      expect(sessionStorage.getItem(key)).toBeNull()
+      await expect(finishUpdateAfterReload()).resolves.toBe('nothing')
+      expect(reload).not.toHaveBeenCalled()
+      void reloadLatestBuild()
+      await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce())
+      expect(sessionStorage.getItem(key)).toBe('later-build')
+    })
+
+    it('accepts the running build when the server rolled back to it during the update', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ id: currentBuild.id, builtAt: '' }) }))
+      sessionStorage.setItem(key, 'withdrawn-build')
+      await expect(finishUpdateAfterReload()).resolves.toBe('nothing')
+      expect(readUpdateNotApplied()).toBe(false)
+      expect(sessionStorage.getItem(key)).toBeNull()
+    })
   })
 
   describe('overlapping update requests', () => {
@@ -214,13 +292,15 @@ describe('build verification', () => {
       vi.useFakeTimers()
       const worker = waitingWorker()
       const reload = stubReload(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))
-      const outcome = reloadLatestBuild()
+      const outcome = reloadLatestBuild('offered-build')
       await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce())
       expect(sessionStorage.getItem('rainver:update-after-reload')).toBe('1')
+      expect(sessionStorage.getItem('rainver:update-target')).toBe('offered-build')
       await vi.advanceTimersByTimeAsync(2000)
       await expect(outcome).resolves.toBe('kept')
       expect(worker.postMessage).not.toHaveBeenCalled()
       expect(sessionStorage.getItem('rainver:update-after-reload')).toBeNull()
+      expect(sessionStorage.getItem('rainver:update-target')).toBeNull()
       const again = reloadLatestBuild()
       await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(2))
       await vi.advanceTimersByTimeAsync(2000)

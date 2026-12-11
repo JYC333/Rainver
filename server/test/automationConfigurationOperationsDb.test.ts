@@ -6,6 +6,8 @@ import {seedSpaceOwnerProject,seedAgentWithVersion,seedSpaceMember} from './supp
 import {buildModuleServer} from './support/moduleServer.js';
 import {lockAutomationConfiguration,lockAutomationFire} from '../src/modules/automations/configurationAuthority.js';
 import {AutomationService} from '../src/modules/automations/service.js';
+import {PgAutomationRepository} from '../src/modules/automations/repository.js';
+import {PgProjectRepository} from '../src/modules/projects/repository.js';
 import {waitForBlockedBy} from './support/lockWait.js';
 import {loadConfig} from '../src/config.js';
 import {__setAuthIdentityForTests} from '../src/modules/auth/identity.js';
@@ -30,6 +32,61 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
 describe('Automation configuration formal operations',()=>{
+ it('rejects an administrator archiving another person’s Automation after its Project is archived', async () => {
+  const admin = randomUUID();
+  await db.pool.query("UPDATE spaces SET type = 'team' WHERE id = $1", [space]);
+  await seedSpaceMember(db.pool, { space, user: admin, role: 'admin' });
+  const repository = new PgAutomationRepository(db.pool);
+  const automation = await repository.create({
+   spaceId: space, ownerUserId: owner, agentId: agent, projectId: project,
+   name: 'Project automation', triggerType: 'manual',
+   configJson: { target_type: 'agent_run', prompt: 'Synthetic input' }, preflightSnapshot: {},
+  });
+  await new PgProjectRepository(db.pool).archive({ spaceId: space, userId: owner }, project);
+  __setAuthIdentityForTests({ spaceId: space, userId: admin });
+  const url = base() + '/' + automation.id;
+  const visible = await app.inject({ method: 'GET', url });
+  expect(visible.statusCode, visible.body).toBe(200);
+  expect(visible.json()).toMatchObject({ access: 'ops', status: 'paused' });
+
+  const response = await send('PATCH', url, { status: 'archived' });
+  expect(response.statusCode, response.body).toBe(409);
+  expect(response.json()).toMatchObject({ error: { code: 'operation_conflict' } });
+  await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'paused' });
+ });
+
+ it('rolls back a status change on an administrator’s own restricted Automation', async () => {
+  const admin = randomUUID(), adminAgent = randomUUID();
+  await db.pool.query("UPDATE spaces SET type = 'team' WHERE id = $1", [space]);
+  await seedSpaceMember(db.pool, { space, user: admin, role: 'admin' });
+  await seedAgentWithVersion(db.pool, { space, owner: admin, agent: adminAgent, version: randomUUID(), name: 'Admin agent' });
+  await db.pool.query(
+   `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
+    VALUES ($1, $2, $3, $4, 'member', 'active', now(), now())`,
+   [randomUUID(), space, project, admin],
+  );
+  const repository = new PgAutomationRepository(db.pool);
+  const automation = await repository.create({
+   spaceId: space, ownerUserId: admin, agentId: adminAgent, projectId: project,
+   name: 'Restricted automation', triggerType: 'manual',
+   configJson: { target_type: 'agent_run', prompt: 'Synthetic input' }, preflightSnapshot: {},
+  });
+  __setAuthIdentityForTests({ spaceId: space, userId: admin });
+  const url = base() + '/' + automation.id;
+  const readable = await app.inject({ method: 'GET', url });
+  expect(readable.statusCode, readable.body).toBe(200);
+  expect(readable.json()).toMatchObject({ access: 'full', status: 'active' });
+  await db.pool.query('DELETE FROM project_members WHERE project_id = $1 AND user_id = $2', [project, admin]);
+  const restricted = await app.inject({ method: 'GET', url });
+  expect(restricted.statusCode, restricted.body).toBe(200);
+  expect(restricted.json()).toMatchObject({ access: 'ops', status: 'active', name: null });
+
+  const response = await send('PATCH', url, { status: 'paused' });
+  expect(response.statusCode, response.body).toBe(404);
+  expect(response.json()).toMatchObject({ error: { code: 'operation_not_found' } });
+  await expect(repository.get(space, automation.id)).resolves.toMatchObject({ status: 'active' });
+ });
+
  it('prepares fire under its caller transaction without executing a target or creating work',async()=>{
   const configured=await send('PUT',base()+'/autonomy',{agent_id:agent,observe_only:true});
   expect(configured.statusCode,configured.body).toBe(200);

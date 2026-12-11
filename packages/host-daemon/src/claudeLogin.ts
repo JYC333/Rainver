@@ -8,6 +8,7 @@ import { filterAmbientEnv } from "./providerBinding.js";
 
 const exec = promisify(execFile);
 const REFRESH_WINDOW_MS = 5 * 60_000;
+const PROBE_RENEWAL_MARGIN_MS = 10 * 60_000;
 const REFRESH_TIMEOUT_MS = 35_000;
 const RETRY_DELAY_MS = 30_000;
 const MAX_FILE_BYTES = 128 * 1024;
@@ -26,7 +27,23 @@ interface LoginMetadata {
   canRefresh: boolean;
 }
 
-const pending = new Map<string, Promise<ClaudeLoginReadiness>>();
+interface RefreshDiagnostics {
+  command: "completed" | "timed_out" | "output_limit" | "failed_to_start" | "exit_nonzero";
+  exit_code?: number;
+  http_status?: number;
+  vendor_reason?: "invalid_grant" | "refresh_token_invalid";
+}
+
+interface LoginCheck {
+  readiness: ClaudeLoginReadiness;
+  reason: "missing_login" | "expired_login" | "valid_access" | "retry_delay" | "credentials_updated"
+    | "credentials_removed" | "refresh_refused" | "refresh_unconfirmed" | "check_unavailable";
+  prior_access_expires_in_ms?: number | null;
+  credentials_changed?: boolean;
+  refresh?: RefreshDiagnostics;
+}
+
+const pending = new Map<string, Promise<LoginCheck>>();
 const recentFailures = new Map<string, { generation: string; until: number; result: ReadinessFailure }>();
 
 async function readLogin(storage: string): Promise<LoginMetadata | null> {
@@ -56,27 +73,67 @@ async function readLogin(storage: string): Promise<LoginMetadata | null> {
   }
 }
 
-async function vendorRefusedRefresh(path: string): Promise<boolean> {
+function hasUsableLogin(login: LoginMetadata | null, now: number): login is LoginMetadata {
+  return login !== null && (login.accessExpiresAt > now || login.canRefresh);
+}
+
+export function claudeLoginStorage(
+  home: string,
+  state: { home_subdir: string; credential_file: string } | null | undefined,
+): string | null {
+  return state?.home_subdir === ".claude" && state.credential_file === ".credentials.json" ? join(home, ".claude") : null;
+}
+
+/** Passive status; an unreadable file leaves the login unconfirmed. */
+export async function claudeLoginStatus(storage: string): Promise<boolean | null> {
+  try {
+    const login = await readLogin(storage);
+    return hasUsableLogin(login, Date.now());
+  } catch {
+    return null;
+  }
+}
+
+/** A catalog probe uses a fresh grant or waits for a Run to prepare it. */
+export async function claudeProbeReadiness(storage: string): Promise<"ready" | "deferred" | "unavailable"> {
+  try {
+    const login = await readLogin(storage);
+    const now = Date.now();
+    if (!hasUsableLogin(login, now)) return "unavailable";
+    return login.canRefresh && login.accessExpiresAt <= now + PROBE_RENEWAL_MARGIN_MS ? "deferred" : "ready";
+  } catch {
+    return "unavailable";
+  }
+}
+
+async function readRefreshDiagnostics(path: string): Promise<Pick<RefreshDiagnostics, "http_status" | "vendor_reason">> {
   try {
     const file = await open(path, "r");
     try {
       const { size } = await file.stat();
       const tail = Buffer.alloc(Math.min(size, MAX_FILE_BYTES));
       const { bytesRead } = await file.read(tail, 0, tail.length, Math.max(0, size - tail.length));
-      // Claude 2.1.332 can exit zero and print loggedIn=true after the
-      // OAuth endpoint rejected renewal. Only use its explicit auth
-      // diagnostics; generic network and storage failures stay retryable.
-      return /OAuth refresh failed(?: \(expected\))?:[^\n]*(?:\binvalid_grant\b|\bstatus code (?:400|401)\b)|OAuth refresh token is no longer valid/i
-        .test(tail.toString("utf8", 0, bytesRead));
+      // Native auth status can exit zero even after a failed renewal.
+      // Only recognize explicit rejection of the grant. A bare HTTP status
+      // also occurs without a confirmed token rejection.
+      const result: Pick<RefreshDiagnostics, "http_status" | "vendor_reason"> = {};
+      for (const line of tail.toString("utf8", 0, bytesRead).split("\n")) {
+        if (/OAuth refresh token is no longer valid/i.test(line)) result.vendor_reason ??= "refresh_token_invalid";
+        if (!/OAuth refresh failed(?: \(expected\))?:/i.test(line)) continue;
+        if (/\binvalid_grant\b/i.test(line)) result.vendor_reason = "invalid_grant";
+        const status = /\b(?:status code |HTTP )([45]\d\d)\b/i.exec(line);
+        if (status) result.http_status = Number(status[1]);
+      }
+      return result;
     } finally {
       await file.close();
     }
   } catch {
-    return false;
+    return {};
   }
 }
 
-async function refreshWithClaude(executable: string, storage: string): Promise<boolean> {
+async function refreshWithClaude(executable: string, storage: string): Promise<RefreshDiagnostics> {
   const scratch = await mkdtemp(join(tmpdir(), "rainver-claude-auth-"));
   const diagnostics = join(scratch, "auth.log");
   const env = filterAmbientEnv(process.env);
@@ -87,7 +144,7 @@ async function refreshWithClaude(executable: string, storage: string): Promise<b
   try {
     // A fixed authentication command gets only its installation's credential
     // store. Agent settings, workspaces and tool channels are outside this call.
-    await exec(executable, ["--setting-sources", "", "--debug-file", diagnostics, "auth", "status", "--json"], {
+    const commandResult = await exec(executable, ["--setting-sources", "", "--debug-file", diagnostics, "auth", "status", "--json"], {
       cwd: scratch,
       env: {
         ...env,
@@ -100,43 +157,70 @@ async function refreshWithClaude(executable: string, storage: string): Promise<b
       timeout: REFRESH_TIMEOUT_MS,
       killSignal: "SIGKILL",
       maxBuffer: MAX_FILE_BYTES,
-    }).catch(() => undefined);
-    return await vendorRefusedRefresh(diagnostics);
+    }).then<RefreshDiagnostics, RefreshDiagnostics>(() => ({ command: "completed", exit_code: 0 }), error => {
+      if (typeof error.code === "number") return { command: "exit_nonzero", exit_code: error.code };
+      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return { command: "output_limit" };
+      if (error.killed && error.signal === "SIGKILL") return { command: "timed_out" };
+      return { command: "failed_to_start" };
+    });
+    return { ...commandResult, ...await readRefreshDiagnostics(diagnostics) };
   } finally {
     await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
-async function ensureReady(storage: string, executable: string): Promise<ClaudeLoginReadiness> {
+async function ensureReady(storage: string, executable: string): Promise<LoginCheck> {
   const before = await readLogin(storage);
   const now = Date.now();
-  if (!before || (!before.canRefresh && before.accessExpiresAt <= now)) return "login_required";
-  if (before.accessExpiresAt > now + REFRESH_WINDOW_MS || !before.canRefresh) return "ready";
+  const context = { prior_access_expires_in_ms: before?.accessExpiresAt ? before.accessExpiresAt - now : null };
+  if (!before) return { ...context, readiness: "login_required", reason: "missing_login" };
+  if (before.accessExpiresAt <= now && !before.canRefresh) return { ...context, readiness: "login_required", reason: "expired_login" };
+  if (before.accessExpiresAt > now + REFRESH_WINDOW_MS || !before.canRefresh) {
+    return { ...context, readiness: "ready", reason: "valid_access" };
+  }
 
   const recent = recentFailures.get(storage);
   if (recent && recent.generation === before.generation && recent.until > now) {
-    return before.accessExpiresAt > now ? "ready" : recent.result;
+    return { ...context, readiness: before.accessExpiresAt > now ? "ready" : recent.result, reason: "retry_delay" };
   }
   recentFailures.delete(storage);
-  const refused = await refreshWithClaude(executable, storage);
+  const refresh = await refreshWithClaude(executable, storage);
   // The canonical file is the authority, including when a native CLI or an
   // interactive sign-in updated it while this command held its native lock.
-  const after = await readLogin(storage);
-  if (!after) return "login_required";
-  if (after.generation !== before.generation && after.accessExpiresAt > Date.now()) return "ready";
-  const result = refused || !after.canRefresh ? "login_required" : "login_refresh_unavailable";
+  let after: LoginMetadata | null;
+  try {
+    after = await readLogin(storage);
+  } catch {
+    return { ...context, readiness: "login_refresh_unavailable", reason: "check_unavailable", refresh };
+  }
+  if (!after) return { ...context, readiness: "login_required", reason: "credentials_removed", credentials_changed: true, refresh };
+  const credentialsChanged = after.generation !== before.generation;
+  const evidence = { ...context, credentials_changed: credentialsChanged, refresh };
+  const validAccess = after.accessExpiresAt > Date.now();
+  if (credentialsChanged && validAccess) return { ...evidence, readiness: "ready", reason: "credentials_updated" };
+  const result = refresh.vendor_reason || !after.canRefresh ? "login_required" : "login_refresh_unavailable";
   recentFailures.set(storage, { generation: after.generation, until: Date.now() + RETRY_DELAY_MS, result });
-  return after.accessExpiresAt > Date.now() ? "ready" : result;
+  return {
+    ...evidence,
+    readiness: validAccess ? "ready" : result,
+    reason: refresh.vendor_reason ? "refresh_refused" : after.canRefresh ? "refresh_unconfirmed" : "expired_login",
+  };
 }
 
-/** Called before bubblewrap binds the credential file's current inode. */
-export async function prepareClaudeLogin(storage: string, executable: string): Promise<ClaudeLoginReadiness> {
+/** One preparation per native credential directory, before any eligible Run. */
+export async function prepareClaudeLogin(
+  storage: string,
+  executable: string,
+  report?: (check: LoginCheck & { joined: boolean; elapsed_ms: number }) => void,
+): Promise<ClaudeLoginReadiness> {
+  const started = performance.now();
   const canonical = await realpath(storage).catch(() => storage);
   const prior = pending.get(canonical);
-  if (prior) return prior;
-  const preparation = ensureReady(canonical, executable)
-    .catch(() => "login_refresh_unavailable" as const)
+  const preparation = prior ?? ensureReady(canonical, executable)
+    .catch((): LoginCheck => ({ readiness: "login_refresh_unavailable", reason: "check_unavailable" }))
     .finally(() => pending.delete(canonical));
-  pending.set(canonical, preparation);
-  return preparation;
+  if (!prior) pending.set(canonical, preparation);
+  const check = await preparation;
+  report?.({ ...check, joined: !!prior, elapsed_ms: Math.round(performance.now() - started) });
+  return check.readiness;
 }

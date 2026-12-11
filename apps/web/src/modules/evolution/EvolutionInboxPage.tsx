@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Inbox, Loader2, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { ApiRequestError } from '../../api/transport'
 import { evolutionApi, proposalsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
@@ -23,6 +24,11 @@ type InboxTab = 'signals' | 'bundles' | 'evidence' | 'approval'
 
 
 export default function EvolutionInboxPage() {
+  const { activeSpaceId, preferredSpaceId, userId } = useSpace()
+  return <ScopedEvolutionInbox key={JSON.stringify([activeSpaceId ?? preferredSpaceId, userId])} />
+}
+
+function ScopedEvolutionInbox() {
   const { t } = useAppTranslation()
   const { activeSpaceId, preferredSpaceId, userId } = useSpace()
   const spaceId = activeSpaceId ?? preferredSpaceId
@@ -35,26 +41,44 @@ export default function EvolutionInboxPage() {
   const [bundleTitle, setBundleTitle] = useState('')
   const [tab, setTab] = useState<InboxTab>('signals')
   const [loading, setLoading] = useState(true)
+  const [hasLoaded, setHasLoaded] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const listRequest = useRef(0)
+  const mounted = useRef(false)
   const [busy, setBusy] = useState<string | null>(null)
 
   const pendingProposals = useMemo(() => proposals.filter(proposal => proposal.status === 'pending'), [proposals])
 
   const load = useCallback(async () => {
-    if (!spaceId) { setSignals([]); setBundles([]); setProposals([]); setEvaluations([]); setLoading(false); return }
+    if (!mounted.current) return
+    const request = ++listRequest.current
+    const current = () => request === listRequest.current
+    setLoadError(null)
+    if (!spaceId) { setHasLoaded(true); setSignals([]); setBundles([]); setProposals([]); setEvaluations([]); setLoading(false); return }
     setLoading(true)
     try {
       const [nextSignals, nextBundles, nextProposals, nextAssets] = await Promise.all([
         evolutionApi.signals({ limit: 100 }), evolutionApi.bundles({ limit: 100 }), evolutionApi.proposals({ limit: 100 }), evolutionApi.assets(),
       ])
+      if (!current()) return
       setSignals(nextSignals); setBundles(nextBundles); setProposals(nextProposals)
       // A proposal bundled elsewhere since it was ticked cannot be unticked
       // (its box is disabled), so it leaves the selection here.
       setSelectedProposalIds(current => current.filter(id => nextProposals.some(proposal => proposal.id === id && proposal.status === 'pending' && !proposal.bundle_id)))
       const nextEvaluations = await Promise.all(nextAssets.slice(0, 20).map(async asset => ({ asset, runs: await evolutionApi.assetEvaluationRuns(asset.id).catch(() => []) })))
-      setEvaluations(nextEvaluations.filter(item => item.runs.length > 0))
+      if (current()) {
+        setEvaluations(nextEvaluations.filter(item => item.runs.length > 0))
+        setHasLoaded(true)
+      }
     } catch (error) {
-      toast.error(errMsg(error)); setSignals([]); setBundles([]); setProposals([]); setEvaluations([])
-    } finally { setLoading(false) }
+      if (current()) {
+        if (error instanceof ApiRequestError && [401, 403, 404].includes(error.status)) {
+          setHasLoaded(false)
+          setSelectedBundle(null)
+        }
+        setLoadError(errMsg(error))
+      }
+    } finally { if (current()) setLoading(false) }
   }, [spaceId])
 
   const loadBundle = useCallback(async (id: string) => {
@@ -62,7 +86,11 @@ export default function EvolutionInboxPage() {
     try { setSelectedBundle(await evolutionApi.bundle(id)) } catch (error) { toast.error(errMsg(error)) } finally { setBusy(null) }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => { mounted.current = false; listRequest.current += 1 }
+  }, [load])
 
   async function triage(signal: EvolutionSignal, status: 'acknowledged' | 'dismissed') {
     setBusy(`signal:${signal.id}`)
@@ -150,7 +178,14 @@ export default function EvolutionInboxPage() {
   return (
     <div className="max-w-7xl space-y-6 p-6">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4"><div className="flex items-center gap-3"><div className="flex size-11 items-center justify-center rounded-xl border border-primary/35 bg-primary/10"><Inbox className="size-5 text-accent-foreground" /></div><div><h1 className="text-xl font-semibold">{t('evolution.inbox')}</h1><p className="text-sm text-muted-foreground">{t('evolution.inbox_page.flow')}</p><p className="text-xs text-muted-foreground">{t('evolution.inbox_page.boundary')}</p></div></div><Button size="sm" variant="outline" onClick={() => void load()} disabled={loading || !spaceId}><RefreshCw className={loading ? 'size-3.5 animate-spin' : 'size-3.5'} /> {t('evolution.inbox_page.refresh')}</Button></div>
-      {loading ? <div className="space-y-3"><Skeleton className="h-12 w-full" /><Skeleton className="h-48 w-full" /></div> : (
+      {loading && !hasLoaded && <div className="space-y-3"><Skeleton className="h-12 w-full" /><Skeleton className="h-48 w-full" /></div>}
+      {loadError !== null && (
+        <div role="alert" className="space-y-2 text-sm text-destructive">
+          <p>{loadError}</p>
+          <Button size="sm" variant="outline" onClick={() => void load()}>{t('pagination.retry')}</Button>
+        </div>
+      )}
+      {hasLoaded && (
         <Tabs value={tab} onValueChange={value => setTab(value as InboxTab)}>
           <TabsList className="flex h-auto flex-wrap justify-start"><TabsTrigger value="signals">{t('evolution.inbox_page.tab_signals', { count: signals.filter(signal => signal.triage_status !== 'dismissed').length })}</TabsTrigger><TabsTrigger value="bundles">{t('evolution.inbox_page.tab_bundles', { count: bundles.length })}</TabsTrigger><TabsTrigger value="evidence">{t('evolution.inbox_page.tab_evidence', { count: proposals.length })}</TabsTrigger><TabsTrigger value="approval">{t('evolution.inbox_page.tab_approval')}</TabsTrigger></TabsList>
           <TabsContent value="signals" className="mt-4"><div className="space-y-2">{signals.length === 0 ? <EmptyState title={t('evolution.inbox_page.no_signals')} description={t('evolution.inbox_page.no_signals_description')} /> : signals.map(signal => <Card key={signal.id} className="mb-0 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="flex flex-wrap gap-1.5"><Badge variant="outline">{signal.signal_type}</Badge><Badge variant={signal.severity === 'critical' ? 'destructive' : signal.severity === 'high' ? 'default' : 'secondary'}>{signal.severity}</Badge><StatusBadge status={signal.triage_status ?? 'new'} /></div><p className="mt-2 text-sm">{signal.summary ?? t('evolution.inbox_page.no_summary')}</p><p className="mt-1 text-xs text-muted-foreground">{signal.source_type} · {formatDateTime(signal.created_at)}</p></div><div className="flex gap-1.5">{signal.triage_status !== 'acknowledged' && <Button size="sm" variant="outline" disabled={busy === `signal:${signal.id}`} onClick={() => void triage(signal, 'acknowledged')}><Check className="size-3.5" /> {t('evolution.inbox_page.acknowledge')}</Button>}{signal.triage_status !== 'dismissed' && <Button size="sm" variant="outline" disabled={busy === `signal:${signal.id}`} onClick={() => void triage(signal, 'dismissed')}><X className="size-3.5" /> {t('evolution.inbox_page.dismiss')}</Button>}</div></div></Card>)}</div></TabsContent>

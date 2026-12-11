@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { ArrowRight, Clock } from 'lucide-react'
-import { toast } from 'sonner'
 import { knowledgeApi, notesApi, knowledgeSourcesApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
-import { errMsg } from '../../lib/utils'
 import type { KnowledgeItemSummary, KnowledgeSourceSummary, KnowledgeSummary, NoteSummary } from '../../types/api'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Badge } from '../../components/ui/badge'
@@ -15,8 +13,6 @@ import KnowledgeSectionHeader from './KnowledgeSectionHeader'
 import RetrievalBriefPanel from './RetrievalBriefPanel'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
-
-const fmt = (dt: string | null | undefined) => formatDateTime(dt)
 
 function recent<T extends { updated_at: string }>(items: T[], n: number): T[] {
   return [...items].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)).slice(0, n)
@@ -34,36 +30,44 @@ function needsReview(s: KnowledgeSourceSummary): boolean {
  * compete with the Notes/Wiki/Sources/Cards sections.
  */
 export default function KnowledgeOverviewPage() {
-  const { t } = useAppTranslation()
   const { activeSpaceId } = useSpace()
+  return <SpaceKnowledgeOverview key={activeSpaceId ?? ''} activeSpaceId={activeSpaceId} />
+}
+
+function SpaceKnowledgeOverview({ activeSpaceId }: { activeSpaceId: string | null }) {
+  const { t } = useAppTranslation()
   const [summary, setSummary] = useState<KnowledgeSummary | null>(null)
   const [notes, setNotes] = useState<NoteSummary[]>([])
   const [wiki, setWiki] = useState<KnowledgeItemSummary[]>([])
   const [sources, setSources] = useState<KnowledgeSourceSummary[]>([])
   const [loading, setLoading] = useState(true)
 
-  const load = useCallback(async () => {
-    if (!activeSpaceId) {
-      setSummary(null); setNotes([]); setWiki([]); setSources([]); setLoading(false)
-      return
-    }
-    setLoading(true)
-    try {
-      const [s, n, w, src] = await Promise.all([
-        knowledgeApi.summary().catch(() => null),
-        notesApi.list({ limit: 50 }).then(p => p.items).catch(() => [] as NoteSummary[]),
-        knowledgeApi.list({ status: 'active', limit: 50 }).then(p => p.items).catch(() => [] as KnowledgeItemSummary[]),
-        knowledgeSourcesApi.list({ limit: 50 }).then(p => p.items).catch(() => [] as KnowledgeSourceSummary[]),
-      ])
-      setSummary(s); setNotes(n); setWiki(w); setSources(src)
-    } catch (e) {
-      toast.error(errMsg(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [activeSpaceId])
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [loadAttempt, setLoadAttempt] = useState(0)
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    if (!activeSpaceId) return
+    let current = true
+
+    void Promise.all([
+      knowledgeApi.summary(),
+      notesApi.list({ limit: 50 }),
+      knowledgeApi.list({ status: 'active', limit: 50 }),
+      knowledgeSourcesApi.list({ limit: 50 }),
+    ]).then(([overview, recentNotes, recentWiki, recentSources]) => {
+      if (!current) return
+      setSummary(overview)
+      setNotes(recentNotes.items)
+      setWiki(recentWiki.items)
+      setSources(recentSources.items)
+    }).catch(() => {
+      if (current) setLoadFailed(true)
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+
+    return () => { current = false }
+  }, [activeSpaceId, loadAttempt])
 
   const resume = recent(notes, 1)[0] ?? null
   const reviewSources = sources.filter(needsReview)
@@ -88,6 +92,15 @@ export default function KnowledgeOverviewPage() {
         </Card>
       ) : loading ? (
         <Skeleton className="h-40 w-full" />
+      ) : loadFailed ? (
+        <Card className="flex flex-wrap items-center gap-3 p-4">
+          <p role="alert" className="text-sm text-destructive">{t('knowledge_ui.overview.load_failed')}</p>
+          <Button size="sm" variant="outline" onClick={() => {
+            setLoading(true)
+            setLoadFailed(false)
+            setLoadAttempt(attempt => attempt + 1)
+          }}>{t('pagination.retry')}</Button>
+        </Card>
       ) : (
         <>
           {/* Counts */}
@@ -109,7 +122,7 @@ export default function KnowledgeOverviewPage() {
               >
                 <div className="min-w-0">
                   <p className="font-medium text-sm truncate">{resume.title}</p>
-                  <p className="text-xs text-muted-foreground">{t('knowledge_ui.overview.edited', { time: fmt(resume.updated_at) })}</p>
+                  <p className="text-xs text-muted-foreground">{t('knowledge_ui.overview.edited', { time: formatDateTime(resume.updated_at) })}</p>
                 </div>
                 <ArrowRight className="size-4 text-muted-foreground shrink-0" />
               </Link>
@@ -118,16 +131,13 @@ export default function KnowledgeOverviewPage() {
             )}
           </Card>
 
-          {/* Compact status sections */}
-          <RetrievalBriefPanel hasOperationalSpace={Boolean(activeSpaceId)} />
-
           <div className="grid gap-3 lg:grid-cols-2">
             <SectionCard title={t('knowledge_ui.overview.recent_notes')} to="/knowledge/notes" actionLabel={t('knowledge_ui.overview.all_notes')}>
               {recent(notes, 5).length === 0 ? (
                 <EmptyText>{t('knowledge_ui.overview.no_notes')}</EmptyText>
               ) : (
                 recent(notes, 5).map(n => (
-                  <RowLink key={n.id} to={`/knowledge/notes/${n.id}`} title={n.title} meta={fmt(n.updated_at)} badge={n.status} />
+                  <RowLink key={n.id} to={`/knowledge/notes/${n.id}`} title={n.title} meta={formatDateTime(n.updated_at)} badge={n.status} />
                 ))
               )}
             </SectionCard>
@@ -137,7 +147,7 @@ export default function KnowledgeOverviewPage() {
                 <EmptyText>{t('knowledge_ui.overview.no_wiki')}</EmptyText>
               ) : (
                 recent(wiki, 5).map(w => (
-                  <RowLink key={w.id} to={`/knowledge/wiki/${w.id}`} title={w.title} meta={fmt(w.updated_at)} badge={w.knowledge_kind} />
+                  <RowLink key={w.id} to={`/knowledge/wiki/${w.id}`} title={w.title} meta={formatDateTime(w.updated_at)} badge={w.knowledge_kind} />
                 ))
               )}
             </SectionCard>
@@ -147,7 +157,7 @@ export default function KnowledgeOverviewPage() {
                 <EmptyText>{t('knowledge_ui.overview.no_sources_review')}</EmptyText>
               ) : (
                 recent(reviewSources, 5).map(s => (
-                  <RowLink key={s.id} to="/knowledge/sources" title={s.title} meta={fmt(s.created_at)} badge={s.status} />
+                  <RowLink key={s.id} to="/knowledge/sources" title={s.title} meta={formatDateTime(s.created_at)} badge={s.status} />
                 ))
               )}
             </SectionCard>
@@ -168,6 +178,7 @@ export default function KnowledgeOverviewPage() {
           </div>
         </>
       )}
+      {activeSpaceId && <RetrievalBriefPanel hasOperationalSpace />}
     </div>
   )
 }

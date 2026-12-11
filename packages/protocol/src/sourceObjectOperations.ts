@@ -59,7 +59,7 @@ export const NoteLinkDeleteInputSchema=z.object({note_id:id,link_id:id}).strict(
 export const NoteLinkReceiptSchema=z.object({id,space_id:id,note_id:id}).strict();
 /** Atomic Note + link capture: with a target, one team Note per target; without
  * one, the Project inbox Note. */
-export const NoteJotInputSchema=z.object({text:z.string().trim().min(1).max(100000),target_id:id.nullable().default(null),note_id:id.nullable().default(null),project_id:id.nullable().default(null),collection_id:id.nullable().default(null),link_type:noteLinkType.default('references')}).strict().refine(v=>!!v.target_id||!!v.project_id,{message:'A jot without a target requires project_id'});
+export const NoteJotInputSchema=z.object({text:z.string().trim().min(1).max(100000),reader_excerpt:z.object({item_id:id,artifact_id:id}).strict().optional(),target_id:id.nullable().default(null),note_id:id.nullable().default(null),project_id:id.nullable().default(null),collection_id:id.nullable().default(null),link_type:noteLinkType.default('references')}).strict().refine(v=>!!v.target_id||!!v.project_id,{message:'A jot without a target requires project_id'}).refine(v=>!v.reader_excerpt||!!v.project_id&&!v.target_id&&!v.note_id&&!v.collection_id,{message:'Reader excerpts create a Project Note'});
 export const NoteJotReceiptSchema=z.object({id,space_id:id}).strict();
 export const SOURCE_OBJECT_SCHEMAS={
   'source.item.save_url':{input:SourceItemSaveUrlInputSchema,output:SourceItemReceiptSchema},

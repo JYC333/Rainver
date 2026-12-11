@@ -49,6 +49,7 @@ interface TaskRow {
   project_id: string | null;
   status: string;
   title: string;
+  required_outputs_json: unknown;
 }
 
 /**
@@ -71,7 +72,7 @@ export async function requireProjectTask(
   // the status it decides on must be the status it then changes, or two
   // closes both pass the gate, and a cancel made meanwhile is overwritten.
   const read=async(lock:boolean)=>db.query<TaskRow>(
-    `SELECT t.id, t.project_id, t.status, t.title
+    `SELECT t.id, t.project_id, t.status, t.title, t.required_outputs_json
        FROM tasks t
       WHERE t.space_id = $1 AND t.id = $2 AND t.deleted_at IS NULL
         AND ${contentReadSql("task", "t", "$3")}
@@ -358,15 +359,11 @@ export async function completeTask(
     const task = await requireProjectTask(tx, context.spaceId, input.task_id, context.instructedByUserId, context.projectId, { lock: true });
     if (task.status === "done") throw new TaskControlError(409, "Task is already done");
     if (task.status === "cancelled") throw new TaskControlError(409, "Task is cancelled and cannot be completed");
-    const outputs = await tx.query<{ required_outputs_json: unknown }>(
-      `SELECT required_outputs_json FROM tasks WHERE space_id = $1 AND id = $2`,
-      [context.spaceId, task.id],
-    );
     const completion = await taskCompletionState(
       tx,
       context.spaceId,
       task.id,
-      outputs.rows[0]?.required_outputs_json ?? null,
+      task.required_outputs_json,
       context.instructedByUserId,
     );
     const missingOutputs = completion.missing.filter((reason) => reason.startsWith("required_output:"));

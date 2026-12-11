@@ -1,4 +1,5 @@
 import { canSwitchRetainedSessionModel } from "../runs/retainedModelSwitch.js";
+import { clearRetainedContext } from "../agents/personalModelSources.js";
 import {randomUUID} from 'node:crypto';
 import {withQueryableTransaction,HttpError,type Queryable} from '../routeUtils/common.js';
 import {ConversationTurnInProgressError,PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
@@ -89,6 +90,8 @@ export async function reconcileWechatPersonalRuntime(db: Queryable, input: {
     || thread.runtime_key !== backend.runtime_key || thread.runtime_installation !== backend.runtime_installation
     || thread.workspace_mode !== backend.workspace_mode || thread.workspace_location_id !== backend.workspace_location_id)) {
     if (!await threads.closeForRuntimeReplacement(thread.id)) throw new ConversationTurnInProgressError();
+    // The new session starts with nothing retained: the received list starts empty with it.
+    await clearRetainedContext(db, sessionId);
   } else if (thread?.runtime_key === "opencode" && thread.vendor_session_id && thread.last_run_id) {
     const last = (await db.query<{ model: string | null; unavailable: boolean }>(
       `SELECT COALESCE(model_override_json->>'wechat_reply_model_evidence', (
@@ -108,6 +111,7 @@ export async function reconcileWechatPersonalRuntime(db: Queryable, input: {
       if (thread.dispatch_lock_id || !await threads.resetConversationAgent(thread.id, thread.vendor_session_id)) {
         throw new ConversationTurnInProgressError();
       }
+      await clearRetainedContext(db, sessionId);
     }
   }
   await new PgConversationExecutionContextRepository(db).moveWechatPersonalManagedHost(spaceId, sessionId, backend.execution_host_id);

@@ -292,7 +292,15 @@ capture/cursor projection in the same transaction. Noncritical capture failures
 create explicit gap rows that stay on record; nothing extracts from the ledger
 or replays into it afterwards.
 
-A public-summary draft's attempt and publication transactions first admit the
+Public-summary draft admission already holds the Operation actor and target
+Project locks. It discovers lineage from the prompt candidates and uses
+`lockSourceLineageRows` to hold the discovered items, snapshots and evidence in
+that order before reading the prompt bodies. A fresh lineage resolution and
+candidate comparison gate the Run and Job writes. Admission reads other
+Projects' lineage metadata without acquiring their Project locks, and the
+provider call runs in the worker after its send authorization commits.
+
+A public-summary draft's attempt, physical send and successful settlement transactions first admit the
 closure's whole Project set (`lockPublicSummaryProjects`): every Project it
 names — the draft's own, the Projects of a research Artifact's Operations,
 Thread (and every Project the Thread is shared into), requesting Run, Source
@@ -306,7 +314,8 @@ its waits refuses with 409. They then share-lock the frozen sources' closure
 (`projects/publicSummarySourceClosure.ts`) before re-reading it: the viewer's
 audience in every admitted Project → research Operations → Source
 connections → channels → the viewer's subscriptions → windows → Source items
-(Notebook admission's order, shared as `lockSourceReadClosure`) → research
+(Notebook admission's order, shared as `lockSourceReadClosure`) → lineage
+snapshots and evidence → research
 Threads → their Project shares → content rows → the viewer's content grants →
 Folder scope (sources', Threads', requesting Runs') → Run → research Runs'
 grants → session/group → Room → Room member. The requesting Run is held to the
@@ -319,7 +328,12 @@ current Project shares, requesting Run with its Project and Folder, Source
 items/channels/connections;
 `projectResearch/researchArtifactClosure.ts`) is discovered before these locks
 and again after them; a changed closure refuses the request with 409 instead
-of resting on rows it never locked. A question-refinement completion share-locks
+of resting on rows it never locked. The physical send and settlement discover
+formal lineage with the frozen connection IDs before admitting Projects. Once
+the closure is locked, they resolve lineage again and read current Source
+policy for the requester. Settlement keeps those locks through the running
+Run and current Job claim checks and the atomic draft and success writes.
+A question-refinement completion share-locks
 its Job row (`running`, same claim and attempt) before the session lock, so
 cancel, reclaim and fail serialize against the answer write.
 
@@ -390,29 +404,12 @@ reference carries the newest such Artifact. Runtime Context gives an
 API-provider Run only the uncaptured recent tail (6,000-token floor); a CLI
 Run gets nothing of the transcript.
 
-## Imported history summary boundary
+## Imported history originals
 
-`imported_history_summaries` is the deliberately simpler counterpart: one row
-per imported session, unique on `imported_session_id`, holding the short
-account a whole-session reference carries. It has no version chain, cursor or
-lease, because an imported session's records are fixed until its folder is
-re-synced. There is no growing thread to compact incrementally.
-
-Its integrity rests on two properties instead. The upsert is **monotonic**: it
-declines to write when the incoming `covered_through_record_at` is older than
-the stored one, so two overlapping runs cannot walk coverage backwards. And
-staleness is compared as an *instant*, never by identity — `pg` decodes
-`timestamptz` to a JS `Date`, so `===` between two reads is always false and
-would re-summarize, and re-bill, on every sync. A session its runtime does
-not date has no instant to compare (`last_record_at` stays null), so for it
-the covered record count against the session's record count is the
-staleness test instead.
-
-Writes happen on demand, never eagerly at import: the attach path resolves any
-missing summary *before* opening its transaction, precisely because doing so
-makes a model call and the attach holds the Room row lock. That ordering is the
-contract — a summary is never generated inside a transaction, and a reference
-never waits on one that a background worker may or may not have reached.
+Whole-session references identify the imported source for on-demand history
+reads. A live Run reads original records only after the current audience and
+source checks. Previously attached summaries remain part of their conversation
+messages after the legacy summary table is retired.
 
 ## Transaction hold rules
 
@@ -1103,12 +1100,30 @@ whole hit set's actual Evidence/item/snapshot/ontology provenance, Source
 connections and Project/share/folder scopes without releasing content. It locks
 Projects/audiences in id order, the active viewer (users before Space membership),
 Space/folders, all resource roots and grants in type/id order, then channels,
-subscriptions and historical windows in id order. Discovery is compared again
+subscriptions and historical windows in id order. The type order places
+Evidence directly after snapshots, so Source rows follow every Source writer's
+item → snapshot → evidence order (post-processing locks its batch items in id
+order before upserting their existing Evidence, including an
+`extract_evidence`-only batch whose candidates arrive in model order). Discovery is compared again
 under those locks; scope/lineage drift returns 409 for a fresh read. Archived or
 missing origins remain a canonical-gate withholding, not an ACL fallback. The
 adapter, canonical Source policy lineage and B11 insert use that same client;
 locks end only after the audit commits. This is the two Source retrieval types'
 release closure, not a new generic authorization authority.
+
+Personal Assistant lexical search uses that closure inside a repeatable-read
+transaction with the account, settings and policy fences held before the
+snapshot. In the closure's before-content phase it pins the Agent, Run,
+Session, current attempt, tool identity and provider grant. A row changed
+since discovery fails the release lock with `40001`. A polymorphic
+`provenance_links` insert versions the target ontology or Memory row in the
+same statement, including when the inserted edge was absent from discovery.
+The Claim update writer already updates the root and Claim extension before
+replacing `claim_sources`. Archived or revoked authorities remain subject to
+the owning read gate. A dependency without a release lock stays out of the
+lexical response. This includes Artifacts with reverse links to retained
+Source items, snapshots or research origins whose writers lack a common
+target-row versioning contract.
 
 Custom Source repair's final transaction takes Project audience, active caller
 (users then active membership), Project writer authority, Source and channels.
@@ -1130,6 +1145,10 @@ Job together under `lockCurrentJobClaim`. The queue worker recognizes an atomic
 settlement only after `confirmCompletedJob` independently matches persisted
 completed status, worker, attempt and exact result. A handler flag or a different
 terminal receipt cannot substitute for that check. No effect is re-executed.
+If the confirmation query throws during handler recovery or the worker's independent
+check, the worker leaves settlement and expired-claim recovery to the queue's
+existing rules. Its loop logs a fixed description, a category and any validated
+PostgreSQL SQLSTATE. The underlying database error stays out of this log.
 
 Briefing content queries retain the read-only data transaction. The existing
 host audit callback receives the validated DTO plus an optional original result
@@ -1170,10 +1189,14 @@ Agent/Run/grant validation and receipt reauthorization remain unchanged.
 
 
 Daily report worker admission, provider-attempt admission, send admission and
-settlement take the existing Source/current-authority closure before the Job
-claim row, then the Run row. Failure cleanup takes Job claim before Run too.
-This matches `PgJobQueueRepository.cancelJob`: its conditional Job UPDATE owns
-that row before `endRunBehindJob` invokes the canonical Run terminal writer.
+settlement take the existing Source/current-authority closure before the Run
+row, then the Job claim row. Failure cleanup takes Run before Job claim too.
+This matches `PgJobQueueRepository.cancelJob` and final `failJob`: each locks
+the backing Run (`lockBackingRun`) before its conditional Job UPDATE and
+`endRunBehindJob`'s canonical Run terminal write.
+Under that held Run row, both failure writers (`failBoundedProviderTaskRun` in
+the cleanup and `endRunBehindJob` for a failure) leave a `cancelling` Run whose
+reconcile Job is active (`cancellationOwnsRun`); the stop settles it.
 `withRunTerminalOwner` pre-admits linked request/Proposal transitions; unlinked
 shared advisory admission does not lock the Run row. It must not be mistaken
 for Run-before-Job serialization. The reclaim owner remains nonwaiting (Run

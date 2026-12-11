@@ -153,6 +153,11 @@ function AssetEvaluationList({ evaluations }: { evaluations: EvolvableAssetEvalu
 }
 
 export default function EvolutionPage() {
+  const { activeSpaceId, preferredSpaceId, userId } = useSpace()
+  return <ScopedEvolutionPage key={JSON.stringify([activeSpaceId ?? preferredSpaceId, userId])} />
+}
+
+function ScopedEvolutionPage() {
   const { t, locale } = useAppTranslation()
   const { activeSpaceId, preferredSpaceId, spaces } = useSpace()
   // A link from elsewhere (a Run saved as a workflow) names the asset to open.
@@ -185,6 +190,7 @@ export default function EvolutionPage() {
   const [assetLoading, setAssetLoading] = useState(false)
   const [detailTab, setDetailTab] = useState<DetailTab>('definition')
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [runningTargetId, setRunningTargetId] = useState<string | null>(null)
   const [signalOpen, setSignalOpen] = useState(false)
   const [savingSignal, setSavingSignal] = useState(false)
@@ -201,6 +207,7 @@ export default function EvolutionPage() {
   const selectedAssetIdRef = useRef(selectedAssetId)
   selectedAssetIdRef.current = selectedAssetId
   const loadSequence = useRef(0)
+  const mounted = useRef(false)
 
   const targets = useMemo(
     () => [...activeTargets, ...archivedTargets],
@@ -244,7 +251,9 @@ export default function EvolutionPage() {
   )
 
   const load = useCallback(async () => {
+    if (!mounted.current) return
     const sequence = ++loadSequence.current
+    setLoadError(null)
     if (!viewSpaceId) {
       setSummary(EMPTY_SUMMARY)
       setActiveTargets([])
@@ -315,7 +324,7 @@ export default function EvolutionPage() {
       })
     } catch (e) {
       if (sequence !== loadSequence.current) return
-      toast.error(errMsg(e))
+      setLoadError(errMsg(e))
       setSummary(EMPTY_SUMMARY)
       setActiveTargets([])
       setArchivedTargets([])
@@ -337,7 +346,11 @@ export default function EvolutionPage() {
     }
   }, [viewSpaceId])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    mounted.current = true
+    void load()
+    return () => { mounted.current = false; loadSequence.current += 1 }
+  }, [load])
 
   // The linked asset sits below the targets; bring it into view once.
   const assetSectionRef = useRef<HTMLDivElement>(null)
@@ -598,6 +611,11 @@ export default function EvolutionPage() {
           <Skeleton className="h-48 w-full" />
           <Skeleton className="h-48 w-full" />
         </div>
+      ) : loadError !== null ? (
+        <div role="alert" className="space-y-2 text-sm text-destructive">
+          <p>{loadError}</p>
+          <Button size="sm" variant="outline" onClick={() => void load()}>{t('pagination.retry')}</Button>
+        </div>
       ) : (
         <>
           <OverviewCards summary={summary} />
@@ -776,7 +794,7 @@ export default function EvolutionPage() {
                       <TabsTrigger value="evaluations">{t('evolution.evaluations')}</TabsTrigger>
                     </TabsList>
                     <TabsContent value="versions" className="mt-4">
-                      <AssetLifecyclePanel asset={selectedAsset} versions={assetVersions} evaluations={assetEvaluations} onReload={() => loadAssetDetails(selectedAsset.id)} />
+                      <AssetLifecyclePanel key={selectedAsset.id} asset={selectedAsset} versions={assetVersions} evaluations={assetEvaluations} onReload={() => loadAssetDetails(selectedAsset.id)} />
                     </TabsContent>
                     <TabsContent value="pins" className="mt-4">
                       <AssetPinList pins={assetPins} />

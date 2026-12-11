@@ -1,3 +1,5 @@
+import {contentAccessLevelSql,contentAccessSql} from '../../access/contentAccessSql.js';
+import {contentResourceDefinition} from '../../access/contentAccessRegistry.js';
 import type {ServerConfig} from '../../../config.js';
 import {enforce} from '../../policy/index.js';
 import {loadActionRegistry} from '../../policy/actionRegistry.js';
@@ -45,11 +47,28 @@ export type GoalSourceRow=SourceConnectionRow & {endpoint_url:string;provider_qu
  * read without any gate (callers apply their own). `activeOnly` keeps only an
  * active Source and channel (or paused ones with `allowPausedChannel`).
  */
-export async function goalSourceRow(db:Queryable,spaceId:string,spec:Pick<SourceGoalBindingSpec,'source_connection_id'|'source_channel_id'>,options:{activeOnly?:boolean;allowPausedChannel?:boolean}={}):Promise<GoalSourceRow|undefined>{
- const rows=await db.query<GoalSourceRow>(`SELECT sc.*,ch.id AS channel_id,ch.endpoint_url,CASE WHEN ch.channel_type='search' THEN ss.compiled_provider_query_json ELSE ch.provider_query_json END AS provider_query_json,ch.query_json,ch.status AS channel_status,co.connector_key
+const GOAL_SOURCE_SELECT = `SELECT sc.*,ch.id AS channel_id,ch.endpoint_url,CASE WHEN ch.channel_type='search' THEN ss.compiled_provider_query_json ELSE ch.provider_query_json END AS provider_query_json,ch.query_json,ch.status AS channel_status,co.connector_key
  FROM source_connections sc JOIN source_channels ch ON ch.source_connection_id=sc.id AND ch.space_id=sc.space_id
  JOIN source_provider_connectors pc ON pc.id=sc.provider_connector_id JOIN source_connectors co ON co.id=pc.connector_id
- LEFT JOIN source_search_specs ss ON ss.source_channel_id=ch.id AND ss.space_id=ch.space_id
+ LEFT JOIN source_search_specs ss ON ss.source_channel_id=ch.id AND ss.space_id=ch.space_id`;
+
+/** Batched read side of requireGoalSource for already-admitted goal rows.
+ * Full direct access implies the connection's read gate. Owner, Project and
+ * the connection/channel pair are still matched to each goal by the caller. */
+export async function readableGoalSources(db: Queryable, identity: SpaceUserIdentity, channelIds: string[]) {
+ if (!channelIds.length) return new Map<string,GoalSourceRow>();
+ const definition=contentResourceDefinition('source_connection')!;
+ const policy={definition,alias:'sc',userExpr:'$3',includeOversight:false};
+ const {rows}=await db.query<GoalSourceRow>(`${GOAL_SOURCE_SELECT}
+  WHERE sc.space_id=$1 AND ch.id=ANY($2::varchar[]) AND sc.deleted_at IS NULL
+    AND ${definition.activePredicate?.('sc')??'true'}
+    AND ${contentAccessSql(policy)} AND ${contentAccessLevelSql(policy)}='full'`,
+  [identity.spaceId,[...new Set(channelIds)],identity.userId]);
+ return new Map(rows.map(row=>[row.channel_id,row]));
+}
+
+export async function goalSourceRow(db:Queryable,spaceId:string,spec:Pick<SourceGoalBindingSpec,'source_connection_id'|'source_channel_id'>,options:{activeOnly?:boolean;allowPausedChannel?:boolean}={}):Promise<GoalSourceRow|undefined>{
+ const rows=await db.query<GoalSourceRow>(`${GOAL_SOURCE_SELECT}
  WHERE sc.space_id=$1 AND sc.id=$2 AND ch.id=$3 AND sc.deleted_at IS NULL AND ($4=false OR ((sc.status='active' OR ($5=true AND sc.status='paused')) AND (ch.status='active' OR ($5=true AND ch.status='paused'))))`,[spaceId,spec.source_connection_id,spec.source_channel_id,options.activeOnly??false,options.allowPausedChannel??false]);
  return rows.rows[0];
 }

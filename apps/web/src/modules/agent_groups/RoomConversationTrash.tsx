@@ -8,7 +8,7 @@ import { errMsg } from '../../lib/utils'
 import type { RoomConversation as RoomConversationRecord } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { Card } from '../../components/ui/card'
-import { loadAllPages } from './loadAllPages'
+import { loadAllPages } from '../../lib/loadAllPages'
 
 /**
  * A Room's recycle bin: conversations deleted within the last 30 days, each

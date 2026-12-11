@@ -111,6 +111,24 @@ explicit ADR 0025 offline history conversion with a verified backup. This source
 change applies no SQL to existing databases. It reuses the managed archive and
 exact SQL composition tools without a new dependency.
 
+## December 11, 2026 migration consolidation
+
+The replacement for commit `ce19b75a3` combines its 36 core migrations
+(`0024`–`0059`) into `0024_research_assistant_and_workspace_workflows.sql`.
+It preserves the ordered SQL, backfills and offline maintenance requirement.
+The SQL and snapshots through `0023` are unchanged. Append new migrations at
+`0025`.
+
+Fresh databases use the formal chain. For an installation at `0023`, use the
+maintenance upgrade. For an installation that applied any of the former suffix,
+use the explicit offline cutover with managed source/target archive
+`5c58ba7732782a16e193d6dea4e0bf8c3aadf2d9c113b715992549897c435035`.
+External installations and retained backups need access to the same archive.
+
+The bundled `phd_application` plugin consolidates its former `0005` and
+`0006` into `0005_meeting_attendance`. The merged file includes the original
+attendance-column and meeting-backfill steps for the plugin history cutover.
+
 ## Changing the schema
 
 ```bash
@@ -670,3 +688,22 @@ the maintenance upgrade. Preparation did not change any database.
 
 Reuse / Dependency Check: the managed squash tool preserves ordered SQL,
 maintenance markers and Drizzle metadata. No new migration dependencies.
+
+### Agent Attention and Room conversation list revisions
+
+The former `0032_projection_source_revisions` step in the consolidated `0024` installs the database triggers and
+revision tables used by the two live readers. Each writer records its full
+transaction ID in its PostgreSQL backend slot. Changes commit and roll back
+with the source rows. The revision tables start empty, so an upgrade can serve
+existing data on the first authorized read without backfilling history.
+
+Its former `0033_scope_attention_revisions` step scopes the Attention revisions to the viewer and
+their current Spaces. Existing revision entries carry forward as global
+entries. A server running the preceding reader can still select its original
+columns during a rolling upgrade.
+
+When the source queries or their authorization predicates gain a dependency,
+review the associated trigger tables, watched columns and row filters in a
+new migration. The reader behavior is documented in the
+[Agent Attention](../../.agent/modules/agent-attention.md) and
+[Rooms](../../.agent/modules/rooms.md) guides.

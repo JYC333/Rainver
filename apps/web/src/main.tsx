@@ -10,8 +10,15 @@ import './index.css'
 // requests activation and reload, so a worker installed by another tab cannot
 // reload this one. A tab that reloaded for that action past its unsaved-input
 // prompt activates the update now, before it holds any input.
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  void navigator.serviceWorker.register('/sw.js').then(() => finishUpdateAfterReload()).catch(() => {})
+if (import.meta.env.PROD) {
+  // Retain an existing registration, including a versioned script that was
+  // installed to recover an update. Registering a different URL at boot
+  // would start another installation for the same release.
+  const registration = 'serviceWorker' in navigator
+    ? navigator.serviceWorker.getRegistration().then(existing =>
+      existing ?? navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }))
+    : Promise.resolve()
+  void registration.then(finishUpdateAfterReload, finishUpdateAfterReload)
 }
 
 // Before anything asks who is signed in. The service worker must not cache

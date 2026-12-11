@@ -1,3 +1,4 @@
+import { useMountedSession } from '../../../hooks/useMountedSession'
 import { useState, type FormEvent } from 'react'
 import ProviderDeploymentSelect from './ProviderDeploymentSelect'
 import { Loader2, Plus } from 'lucide-react'
@@ -36,6 +37,7 @@ export default function AddProviderForm({
   vendors: readonly ProviderVendorOut[]
 }) {
   const { t } = useAppTranslation()
+  const inScope = useMountedSession()
   const [presetId, setPresetId] = useState(CUSTOM_PRESET_ID)
   const [name, setName] = useState('')
   const [providerType, setProviderType] = useState<ProviderType>('openai')
@@ -162,13 +164,14 @@ export default function AddProviderForm({
           is_default: isDefault,
         })
       }
+      if (!inScope()) return
       toast.success('Provider added')
       reset()
       onAdded(provider)
     } catch (error) {
-      toast.error(errMsg(error))
+      if (inScope()) toast.error(errMsg(error))
     } finally {
-      setSaving(false)
+      if (inScope()) setSaving(false)
     }
   }
 
@@ -182,11 +185,11 @@ export default function AddProviderForm({
           <Plus className="size-3.5 mr-1.5" />
           Add chat provider
         </Button>
-        <Button variant="outline" size="sm" onClick={() => startAdd('embedding')} disabled={!canCreate}>
+        <Button variant="outline" size="sm" onClick={() => startAdd('embedding')} disabled={!canCreate || !firstPresetForMode('embedding')}>
           <Plus className="size-3.5 mr-1.5" />
           Add embedding provider
         </Button>
-        <Button variant="outline" size="sm" onClick={() => startAdd('rerank')} disabled={!canCreate}>
+        <Button variant="outline" size="sm" onClick={() => startAdd('rerank')} disabled={!canCreate || !firstPresetForMode('rerank')}>
           <Plus className="size-3.5 mr-1.5" />
           Add rerank provider
         </Button>
@@ -283,8 +286,8 @@ export default function AddProviderForm({
         <ProviderDeploymentSelect providerType={providerType} vendors={vendors} value={deployment} onChange={setDeployment} />
       )}
       <div className="space-y-1.5">
-        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Network</label>
-        <NetworkProfileSelector value={networkProfileId} onChange={setNetworkProfileId} />
+        <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">{t('workspace_ui.providers.card.network_label')}</label>
+        <NetworkProfileSelector ariaLabel={t('workspace_ui.providers.card.network_label')} value={networkProfileId} onChange={setNetworkProfileId} />
       </div>
       <div className="space-y-1.5">
         <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">

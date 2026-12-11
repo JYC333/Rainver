@@ -58,7 +58,31 @@ describe('ArtifactDetailPage', () => {
     vi.mocked(artifactsApi.get).mockResolvedValue({ ...initial, exportable: false, content: null })
     fireEvent.click(button)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Export' })).toBeDisabled())
+    await screen.findByText('Research report archive')
+    expect(screen.getByRole("status")).toHaveTextContent('This artifact is no longer available to export.')
     expect(screen.getByText('Research report archive')).toBeInTheDocument()
+  })
+
+  it('reports the failed attempt while allowing another export', async () => {
+    vi.mocked(artifactsApi.export).mockRejectedValueOnce(new ApiRequestError('Access denied', 404))
+    render(<MemoryRouter initialEntries={['/artifacts/archive-1']}><Routes><Route path="/artifacts/:artifactId" element={<ArtifactDetailPage/>}/></Routes></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('button', { name: 'Export' }))
+    await waitFor(() => expect(artifactsApi.get).toHaveBeenCalledTimes(2))
+    expect(await screen.findByRole('button', { name: 'Export' })).toBeEnabled()
+    expect(screen.getByText('Export failed. The artifact could not be downloaded.')).toBeVisible()
+  })
+
+  it('allows only one export while the download is pending', async () => {
+    let finish!: () => void
+    vi.mocked(artifactsApi.export).mockReturnValue(new Promise(resolve => { finish = () => resolve(undefined) }))
+    render(<MemoryRouter initialEntries={['/artifacts/archive-1']}><Routes><Route path="/artifacts/:artifactId" element={<ArtifactDetailPage/>}/></Routes></MemoryRouter>)
+    const button = await screen.findByRole('button', { name: 'Export' })
+    fireEvent.click(button)
+    fireEvent.click(button)
+    expect(button).toBeDisabled()
+    expect(artifactsApi.export).toHaveBeenCalledTimes(1)
+    await act(async () => finish())
+    expect(button).toBeEnabled()
   })
 
   it('ignores an old export rejection after navigating to another artifact', async () => {
@@ -74,6 +98,7 @@ describe('ArtifactDetailPage', () => {
     await act(async () => { reject(Object.assign(new Error('Access denied'), { status: 404 })) })
     expect(screen.getByText('Current archive')).toBeInTheDocument()
     expect(artifactsApi.get).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/available to export|could not be downloaded/)).not.toBeInTheDocument()
   })
 
   it('distinguishes an unavailable detail read from an inaccessible artifact', async () => {

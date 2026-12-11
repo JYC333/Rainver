@@ -1,3 +1,4 @@
+import {AffiliationArchiveDateError} from "../knowledge/knowledgeObjectErrors.js";
 import {lockSourceRetrievalRelease} from '../sources/retrievalReleaseLocks.js';
 import {RelationInputError} from './operationErrors.js';
 import {RELATION_OPERATION_SCHEMAS,type OperationActor,type RegisteredSystemActionDefinition} from '@rainver/protocol';
@@ -46,7 +47,7 @@ export function relationRegistrations(defs:ReadonlyMap<string,RegisteredSystemAc
   if(out.kind==='proposal'){if(await contentDecisionFromDb(db,person(a),'proposal',out.id,{includeOversight:false})==='deny')throw hidden();}
   if(out.object_id){const repo=new RelationsRepository(db);if(!await repo.isOwnedRelationObject(a.space_id,out.object_id,a.on_behalf_of_user_id!))throw hidden();const row=(await db.query<{primary_project_id:string|null}>('SELECT primary_project_id FROM space_objects WHERE id=$1 AND space_id=$2',[out.object_id,a.space_id])).rows[0];if(row?.primary_project_id)await assertProjectWriterForMutation(db,a.space_id,row.primary_project_id,a.on_behalf_of_user_id!);}
  },
- classifyError(error){return error instanceof RelationInputError&&[409,422].includes(error.statusCode)?new OperationBusinessError(error.statusCode===409?'operation_conflict':'operation_invalid_input',error.statusCode as 409|422,'relations'):undefined;},
+ classifyError(error){return (error instanceof RelationInputError || error instanceof AffiliationArchiveDateError)&&[409,422].includes(error.statusCode)?new OperationBusinessError(error.statusCode===409?'operation_conflict':'operation_invalid_input',error.statusCode as 409|422,'relations'):undefined;},
  async execute(db,raw,a){const i=raw as Input,p=person(a),s=new RelationsService(db,new RelationsRepository(db));let result:any,kind='proposal',object=i.object_id??i.person_object_id??null;
   if(id==='relation.person.create'){result=await s.createPerson(p,{...i,visibility:i.project_id?'space_shared':'private'});kind='person';object=result.object_id;}
   else if(id==='relation.organization.create'){result=await s.createOrganization(p,{...i,visibility:i.project_id?'space_shared':'private'});kind='organization';object=result.object_id;}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { GmailApplicationExecutionConfiguration, GmailApplicationExecutionOptions } from '@rainver/protocol'
+import { GMAIL_DIGEST_LIMITS, type GmailApplicationExecutionConfiguration, type GmailApplicationExecutionOptions } from '@rainver/protocol'
 import { gmailApi } from '../../../api/gmail'
 import { Button } from '../../../components/ui/button'
 import { Select } from '../../../components/ui/select'
@@ -229,7 +229,7 @@ export function GmailApplicationExecutionChoice({ proposalId, scope, onState, re
         <p className="text-xs font-medium">{t('gmail_ui.execution.scope_title')}</p>
         <ul className="space-y-1 text-xs text-muted-foreground">
           <li>{t('gmail_ui.execution.mailbox', { email: s.mailbox_email })}</li>
-          <li>{t(s.include_sent ? 'gmail_ui.execution.reads_inbox_and_sent' : 'gmail_ui.execution.reads')}</li>
+          <li>{t(s.include_sent ? 'gmail_ui.execution.reads_inbox_and_sent' : 'gmail_ui.execution.reads', { count: GMAIL_DIGEST_LIMITS.messagesPerCall })}</li>
           <li>{t('gmail_ui.execution.updates', { facts })}</li>
           <li>{s.results_to === 'private' ? t('gmail_ui.execution.results_private') : t('gmail_ui.execution.results_shared', { where, readers })}</li>
         </ul>

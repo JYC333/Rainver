@@ -6,12 +6,23 @@ import tailwindcss from '@tailwindcss/vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import { BUILD_INPUTS_FILE, collectBuildInputs } from './buildInputs.ts'
 import { bundledPluginAliases } from './bundledPluginDeps.ts'
+import release from './release.json'
 
 // Browser code calls same-origin /api/v1/*; in dev the Vite proxy forwards
 // those requests to the server service inside the compose network. API_URL is
 // only a local-shell override; compose does not inject a backend URL.
 const apiProxyTarget = process.env.API_URL || 'http://server:8010'
-const appBuild = { id: `${new Date().toISOString().replace(/[-:.]/g, '')}-${randomUUID().slice(0, 6)}`, builtAt: new Date().toISOString() }
+const { compatibilityEpoch, minimumCompatibilityEpoch } = release
+if (!Number.isSafeInteger(compatibilityEpoch) || !Number.isSafeInteger(minimumCompatibilityEpoch)
+  || minimumCompatibilityEpoch < 0 || minimumCompatibilityEpoch > compatibilityEpoch) {
+  throw new Error('Invalid release.json compatibility epochs')
+}
+const appBuild = {
+  id: `${new Date().toISOString().replace(/[-:.]/g, '')}-${randomUUID().slice(0, 6)}`,
+  builtAt: new Date().toISOString(),
+  compatibilityEpoch,
+  minimumCompatibilityEpoch,
+}
 const projectRoot = process.cwd()
 const repoRoot = resolve(projectRoot, '../..')
 
@@ -71,7 +82,7 @@ function pwaPlugins(): PluginOption[] {
         // server. Do not fall through to the SPA fallback. It serves the cached
         // index.html for it, the app loads at that URL, sees a 401 from /me,
         // and bounces to /login without ever leaving the browser.
-        navigateFallbackDenylist: [/^\/api\//, /^\/version\.json$/, /^\/viewport-test(?:\/|$)/],
+        navigateFallbackDenylist: [/^\/api\//, /^\/version\.json$/, /^\/web-release\/stream$/, /^\/viewport-test(?:\/|$)/],
         globPatterns: ['index.html', 'assets/**/*'],
         manifestTransforms: [(entries) => {
           const manifest = entries.filter(entry => shellFiles.has(entry.url))
@@ -137,6 +148,21 @@ export default defineConfig(({ mode }) => ({
   },
   plugins: [
     {
+      name: 'rainver-graph-optional-dependencies',
+      apply: 'build',
+      enforce: 'pre',
+      transform(_code, id) {
+        // G6's public ESM exports file is pure re-exports. One required transform
+        // imports idOf through it, otherwise retaining every unrelated plugin.
+        // html2canvas similarly exports one function. G's optional ImageExporter
+        // imports it, while G6's canvas renderer supplies its own toDataURL.
+        if (/\/@antv\/g6\/esm\/(?:exports|elements\/(?:nodes\/|edges\/|combos\/)?index)\.js$/.test(id)
+          || id.endsWith('/html2canvas/dist/html2canvas.esm.js')) {
+          return { moduleSideEffects: false }
+        }
+      },
+    },
+    {
       name: 'rainver-plugin-fixture-boundary',
       apply: 'build',
       moduleParsed(info) {
@@ -159,6 +185,7 @@ export default defineConfig(({ mode }) => ({
       transformIndexHtml: () => [
         { tag: 'meta', attrs: { name: 'rainver-build-id', content: appBuild.id }, injectTo: 'head' },
         { tag: 'meta', attrs: { name: 'rainver-build-at', content: appBuild.builtAt }, injectTo: 'head' },
+        { tag: 'meta', attrs: { name: 'rainver-compatibility-epoch', content: String(compatibilityEpoch) }, injectTo: 'head' },
       ],
       configureServer(server) {
         server.middlewares.use('/version.json', (_req, res) => {

@@ -4,7 +4,7 @@
  * physical send (and each hop's credential resolution), and again inside the
  * final release transaction that writes the owner-read audit row.
  *
- * Lock order, consistent with the Phase 2 writers (person → owner + Space mutex →
+ * Lock order, consistent with the Phase 2 writers (person → owner mutex →
  * connection) and the Project rule (Project audience before person):
  * Project, Space and the caller's Project membership `FOR SHARE`
  * (`assertProjectReadableLocked`) → active person (`lockActivePerson`) → the
@@ -19,7 +19,7 @@
 import { lockActivePerson } from "../../access/activePerson.js";
 import { assertProjectReadableLocked } from "../../projects/access.js";
 import type { Queryable } from "../../routeUtils/common.js";
-import { lockGmailOwnerSpace, type GmailConnectionRow } from "./gmailConnections.js";
+import { lockGmailOwner, type GmailConnectionRow } from "./gmailConnections.js";
 import { gmailWindowKey } from "./gmailCursor.js";
 import { GmailReadError } from "./gmailReadErrors.js";
 import { withGmailReadTransaction, type GmailPageScope } from "./gmailReadDeadline.js";
@@ -67,7 +67,7 @@ export async function lockGmailReadAuthority(db: Queryable, target: GmailReadTar
   } catch {
     throw new GmailReadError(404, "gmail_not_found");
   }
-  await lockGmailOwnerSpace(db, { spaceId: target.spaceId, userId: target.ownerUserId });
+  await lockGmailOwner(db, { spaceId: target.spaceId, userId: target.ownerUserId });
   const connection = (await db.query<GmailConnectionRow>(
     `SELECT * FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
     [target.connectionId, target.spaceId, target.ownerUserId],

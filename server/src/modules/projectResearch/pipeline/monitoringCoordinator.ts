@@ -75,6 +75,7 @@ interface ProjectResearchMonitoringPorts {
   backfillPlanForItems(spaceId: string, itemIds: string[]): Promise<Map<string, { last_plan_id: string | null; created_plan_id: string | null }>>;
   operationByIdempotency(spaceId: string, projectId: string, key: string): Promise<MonitoringOperationRow | null>;
   activeIncremental(spaceId: string, projectId: string, workflowId: string): Promise<MonitoringOperationRow | null>;
+  activeResearchOperation(spaceId: string, projectId: string, workflowId: string): Promise<MonitoringOperationRow | null>;
   createIncrementalOperation(input: {
     identity: SpaceUserIdentity;
     projectId: string;
@@ -191,26 +192,21 @@ export class ProjectResearchMonitoringCoordinator {
     if (!operation) return;
     const state = researchState(operation.progress_json);
     if (state.run_kind !== "incremental" || !state.awaiting_source_scan) return;
-    const otherPending = await this.db.query<{ count: string }>(
-      `SELECT count(*)::text AS count FROM extraction_jobs
-        WHERE space_id=$1 AND id<>$2 AND job_type='connection_scan'
-          AND status IN ('pending','running')
-          AND metadata_json->>'source_channel_id' = ANY(
-            ARRAY(SELECT jsonb_array_elements_text($3::jsonb))
-          )`,
-      [input.spaceId, input.scanJobId, JSON.stringify(state.channel_ids)],
-    );
-    if (Number(otherPending.rows[0]?.count ?? 0) > 0) return;
+    if (await this.hasUnfinishedRegularScans(input.spaceId, state.channel_ids, input.scanJobId)) return;
     const pendingPostProcessing = await this.db.query<{ count: string }>(
       `SELECT (
          (SELECT count(*) FROM source_post_processing_runs
-           WHERE space_id=$1 AND source_channel_id=ANY($2::text[]) AND status IN ('queued','running'))
+           WHERE space_id=$1 AND source_channel_id=ANY($2::text[])
+             AND (status IN ('queued','running')
+               OR (status='succeeded' AND project_id=$3 AND research_reconciled_at IS NULL
+                 AND CASE WHEN jsonb_typeof(input_item_ids_json)='array'
+                          THEN jsonb_array_length(input_item_ids_json)>0 ELSE false END)))
          +
          (SELECT count(*) FROM jobs
            WHERE space_id=$1 AND job_type='source_post_processing_event' AND status IN ('pending','claimed','running')
              AND payload_json->>'source_channel_id'=ANY($2::text[]))
        )::text AS count`,
-      [input.spaceId, state.channel_ids],
+      [input.spaceId, state.channel_ids, operation.project_id],
     );
     if (Number(pendingPostProcessing.rows[0]?.count ?? 0) > 0) return;
     const progress = await this.ports.screeningProgressFor(
@@ -287,26 +283,49 @@ export class ProjectResearchMonitoringCoordinator {
       await this.markPostProcessingReconciled(spaceId, runId);
       return;
     }
+    const workflows = await this.db.query<{ id: string; state_json: unknown }>(
+      `SELECT workflow.object_id AS id,workflow.state_json FROM project_research_workflows workflow
+        WHERE workflow.space_id=$1 AND workflow.project_id=$2 AND workflow.status='active'
+          AND COALESCE(workflow.state_json->'channel_ids','[]'::jsonb) ? $3
+        ORDER BY workflow.object_id`,
+      [spaceId, run.project_id, run.source_channel_id],
+    );
+    const projectId = run.project_id;
+    // Defer the entire run before applying any Workflow effects. Otherwise
+    // a retry for one waiting Workflow can deliver the same items to another.
+    for (const workflow of workflows.rows) {
+      const active = await this.ports.activeIncremental(spaceId, projectId, workflow.id);
+      if (!active) continue;
+      const waiting = researchState(active.progress_json);
+      if (waiting.awaiting_source_scan && waiting.source_item_ids.length === 0
+        && await this.hasUnfinishedRegularScans(spaceId, waiting.channel_ids)) return;
+    }
+
     try {
       for (const sourceItemId of processedSourceItemIds) {
-        await syncProjectCorpusDecisionForSourceItem(this.db, { spaceId, sourceItemId, projectId: run.project_id });
+        await syncProjectCorpusDecisionForSourceItem(this.db, { spaceId, sourceItemId, projectId });
       }
-      // A Project may run several one-Question Workflows; every one that
-      // watches this channel gets the run's items, not only the newest.
-      const workflows = await this.db.query<{ id: string; state_json: unknown }>(
-        `SELECT workflow.object_id AS id,workflow.state_json FROM project_research_workflows workflow
-          WHERE workflow.space_id=$1 AND workflow.project_id=$2 AND workflow.status='active'
-            AND COALESCE(workflow.state_json->'channel_ids','[]'::jsonb) ? $3
-          ORDER BY workflow.object_id`,
-        [spaceId, run.project_id, run.source_channel_id],
-      );
-      const projectId = run.project_id;
       for (const workflow of workflows.rows) {
         await this.reconcileRunForWorkflow(spaceId, { ...run, project_id: projectId }, workflow, processedSourceItemIds);
       }
     } finally {
       await this.markPostProcessingReconciled(spaceId, runId);
     }
+  }
+
+  private async hasUnfinishedRegularScans(spaceId: string, channelIds: string[], completedJobId?: string): Promise<boolean> {
+    const result = await this.db.query<{ pending: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM extraction_jobs
+          WHERE space_id = $1 AND job_type = 'connection_scan'
+            AND metadata_json->>'source_channel_id' = ANY($2::text[])
+            AND id IS DISTINCT FROM $3
+            AND NULLIF(metadata_json->>'source_backfill_plan_id', '') IS NULL
+            AND status IN ('pending', 'running')
+       ) AS pending`,
+      [spaceId, channelIds, completedJobId ?? null],
+    );
+    return result.rows[0]?.pending ?? false;
   }
 
   /**
@@ -432,19 +451,16 @@ export class ProjectResearchMonitoringCoordinator {
       overlapHours: state.watermark.overlap_hours,
     });
     if (sourceItemIds.length === 0) {
-      await this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
-      return;
+      return this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
     }
     if (await this.ports.hasResearchQuestionDrift(spaceId, run.project_id, workflow.state_json)) {
       await this.ports.appendPendingIncrementalItems(spaceId, run.project_id, workflow.id, sourceItemIds);
-      await this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
-      return;
+      return this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
     }
     const idempotencyKey = `source-post-processing:${run.source_channel_id}:${workflow.id}:${sourceItemIds[0]}`;
     const prior = await this.ports.operationByIdempotency(spaceId, run.project_id, idempotencyKey);
     if (prior && prior.status !== "failed" && prior.status !== "cancelled") {
-      await this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
-      return;
+      return this.releaseIncrementalWaitingForScan(spaceId, run.project_id, workflow.id, watermarkAfter);
     }
     const active = await this.ports.activeIncremental(spaceId, run.project_id, workflow.id);
     if (active) {
@@ -454,6 +470,10 @@ export class ProjectResearchMonitoringCoordinator {
         current.watermark = { before: current.watermark.after, after: watermarkAfter, overlap_hours: current.watermark.overlap_hours };
       });
       await this.ports.reconcileOperation(spaceId, active.id);
+      return;
+    }
+    if (await this.ports.activeResearchOperation(spaceId, run.project_id, workflow.id)) {
+      await this.ports.appendPendingIncrementalItems(spaceId, run.project_id, workflow.id, sourceItemIds);
       return;
     }
     const actor = run.triggered_by_user_id ?? await this.ports.projectWriterActor(spaceId, run.project_id);

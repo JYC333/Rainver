@@ -27,6 +27,8 @@ const inquiryAttentionAdapter: ProjectAttentionAdapter = {
       area_kind: "inquiry",
       source_type: "inquiry_candidate",
       source_id: c.id,
+      // A candidate is raised from its Thread's work.
+      subject_refs: [{ resource_type: "inquiry_thread", id: c.thread_id }],
       severity: c.candidate_kind === "contradiction" ? "high" : "normal",
       title: c.title,
       summary: c.summary,

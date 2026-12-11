@@ -15,8 +15,11 @@ installation icons. The main entry's static JavaScript is the sign-in
 screen's: React, the router, i18next with the sign-in strings, the public auth
 pages, the error and update panels and the update action. The signed-in app
 (`AuthenticatedApp.tsx`: the Shell, the module registry and plugin manifests,
-every signed-in route and the full string set) is one lazy chunk loaded once
-someone is signed in. The sign-in form starts loading it on first focus or
+and the signed-in route declarations) loads alongside the active language
+dictionary once someone is signed in. Browser plugin validation imports the
+shared gate schema. Note and Source action menus read the protocol's object
+bindings directly, keeping the full server operation registry out of the
+signed-in app. The sign-in form starts loading it on first focus or
 press, unless the browser reports no network. One Suspense boundary that is
 already on screen keeps the sign-in page up during that navigation, so only
 the destination page shows a loading state. Other Inter subsets load when the
@@ -29,6 +32,24 @@ offline; signing in, product data and the signed-in chunk on a clean
 installation still use the network. The independent viewport diagnostic is
 served separately.
 
+Web pages and PWAs show a narrow release banner below the Shell header, or at
+the top of public pages. After Later, a compact top entry reopens the offer.
+The dismissal is scoped to this tab and release and survives a reload of the
+same tab. A different release gets its own banner. When the running HTML's
+compatibility epoch is below the served minimum, the persistent banner asks
+the person to update. Navigation, saving, and copying drafts stay available.
+
+Only a visible, online tab holds a release stream. Returning to the foreground,
+regaining connectivity, and restoring a page from the back/forward cache each
+enter the same active session. Overlapping lifecycle events share that session's
+first check. The watcher reads the uncached manifest after the stream connects,
+or falls back to one check if that first handshake fails or times out.
+Background tabs release the connection and pending work. Repeated disconnects,
+including successful handshakes followed immediately by closure, back off up
+to 30 seconds and reset after 25 seconds on a stable connection. Heartbeats
+carry no build data. See [Deployment](deployment.md#web-release-notification)
+for the frontend replacement signal and compatibility policy.
+
 An update can install while tabs are open. It activates automatically when the
 last tab controlled by the previous worker closes. Settings can also activate
 the waiting worker and reload the requesting tab immediately. Existing tabs
@@ -40,7 +61,8 @@ falls back to the one build that ran before it (see
 an instance without the volume, still leave that tab with a failed lazy load.
 
 The build id and time are `rainver-build-id` / `rainver-build-at` meta tags in
-the uncached HTML (and `version.json`), never inlined into JavaScript, so a
+the uncached HTML (and `version.json`), alongside the compatibility epoch.
+These fields stay out of JavaScript, so a
 rebuild of unchanged web source keeps every hashed asset name. A release that
 changes no web code therefore leaves open tabs' lazy chunks and the hashed
 runtime cache valid without the retained volume. Any web source change still
@@ -55,10 +77,15 @@ and reload"; the same build offers a reload of this tab; an unreachable server
 offers only "Check again". Nothing reloads by itself, and a requested reload
 still goes through the page's own `beforeunload` draft guards.
 
-The panel, Settings and the viewport probe share one update action
-(`reloadLatestBuild` in `modules/settings/appVersion.ts`). It first asks the
-page's own guards with a synthetic, cancelable `beforeunload`. Without unsaved
-input it activates the waiting worker and reloads. With unsaved input it does
+The banner, panel, Settings and the viewport probe share one update action
+(`reloadLatestBuild` in `modules/settings/appVersion.ts`). A failed worker
+script check still allows an already installed waiting worker to apply. If
+none is ready and the target build is known, try its versioned worker URL once
+in the same scope, bypassing HTTP caches. Keep the current worker until the
+replacement is ready. Before
+activating it, the action asks the page's own guards with a synthetic,
+cancelable `beforeunload`. Without unsaved input it activates the worker and
+reloads. With unsaved input it does
 not activate anything first: it marks the tab in `sessionStorage` and reloads,
 so the browser shows its prompt. Staying clears the mark, keeps the input and
 the open document, and shows a "reload cancelled" status with the same action
@@ -67,17 +94,19 @@ worker registration settles, that document runs an update check, activates
 the waiting worker (also offline, when it already installed) and reloads once
 more into the new build. Activating before the prompt would have moved the
 tab off its own worker and cached build even when the person kept the input.
-If that start-up activation times out (20 s) or the worker becomes redundant,
-the tab stays on its build and a notice above every page, sign-in included
-(`core/UpdateNotAppliedNotice.tsx`), says the update was not applied. It
-offers the same explicit update action and Dismiss. Nothing retries or reloads
-by itself, so a failing worker cannot cause a reload loop.
+The banner, Settings and the failed-feature panel carry the target build ID
+through the reload. The fresh document checks its HTML build ID against the
+target and, on a mismatch, re-reads the uncached manifest to account for a
+new deployment or rollback. If activation fails or the loaded version cannot
+be confirmed, a notice above every page, sign-in included
+(`core/UpdateNotAppliedNotice.tsx`), offers retry and Dismiss. The verification
+mark is consumed once, so a stale reload does not cause a reload loop.
 Within one document, the update action and the start-up continuation
 (`finishUpdateAfterReload`) share a single in-flight run: a request made while
 one is in progress (Settings, the panel, the notice or start-up overlapping)
 joins it and gets its outcome instead of checking, activating or reloading
 again. Outcomes are distinct: nothing to apply (only the start-up
-continuation: no mark, no registration or no waiting worker), cancelled
+continuation: no work needed, including when the target is confirmed), cancelled
 (`'kept'`: the person stayed at the prompt, or the page left into the
 back/forward cache and came back), failed (explicit callers reject; the
 continuation also raises the notice) and reloaded (explicit callers never

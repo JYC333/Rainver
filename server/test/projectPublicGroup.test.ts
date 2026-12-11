@@ -14,14 +14,21 @@ import { type RetrievalEmbedder, RetrievalEmbeddingBackfillService } from "../sr
 import { normalizeAlias } from "../src/modules/retrieval/normalize.js";
 import { type QueryEmbedder } from "../src/modules/retrieval/types.js";
 import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
-import type { QueryResult, Queryable, SpaceUserIdentity } from "../src/modules/routeUtils/common.js";
+import { objectSourceLineage, sourcedObjectKey } from "../src/modules/retrieval/objectSourceConnections.js";
+import { withQueryableTransaction, type QueryResult, type Queryable, type SpaceUserIdentity } from "../src/modules/routeUtils/common.js";
+import { ProjectKernelService } from "../src/modules/projects/kernelService.js";
+import { registerProjectDefinitionProposalAppliers } from "../src/modules/projects/projectDefinitionProposalApplier.js";
+import { ProposalApplierRegistry } from "../src/modules/proposals/applierRegistry.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { resetTables } from "./support/resetTables.js";
 import { useTestDatabase } from "./support/testDatabase.js";
+import { waitForBlockedBy } from "./support/lockWait.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 import { jobsModule } from "../src/modules/jobs/index.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
-import { PROJECT_SUMMARY_BRIEF_JOB, registerProjectSummaryBriefJob } from "../src/modules/projects/summaryBriefOperation.js";
+import { PROJECT_SUMMARY_BRIEF_JOB } from "@rainver/protocol";
+import { registerProjectSummaryBriefJob } from "../src/modules/projects/summaryBriefOperation.js";
 import { seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 
 describe("projectPublicSummariesDb", () => {
@@ -89,6 +96,57 @@ describe("projectPublicSummariesDb", () => {
   function repo(): PgProjectRepository {
     return new PgProjectRepository(db.pool);
   }
+
+  it("rejects a goal edit if the active Brief changed before save or during review", async () => {
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const kernel = new ProjectKernelService(db.pool);
+    const create = async (body: Record<string, unknown>) => String((await kernel.createBriefVersion(identity, PROJECT, body)).id);
+    const first = await create({ goal: "First goal", constraints: "First constraints" });
+    await kernel.submitBriefForReview(identity, PROJECT, first);
+    await kernel.publishBrief(identity, PROJECT, first);
+
+    const replacement = await create({ goal: "New goal", constraints: "New constraints" });
+    await kernel.submitBriefForReview(identity, PROJECT, replacement);
+    const edit = { goal: "Goal edited from the original Brief", constraints: "First constraints", expected_active_brief_version_id: first };
+    const draft = await create({ ...edit, base_brief_version_id: first });
+    const corrected = await create({ goal: "Corrected goal", constraints: "First constraints", base_brief_version_id: draft });
+    expect((await kernel.listBriefVersions(identity, PROJECT)).find(row => row.id === corrected))
+      .toMatchObject({ expected_active_brief_version_id: first });
+    await kernel.submitBriefForReview(identity, PROJECT, corrected);
+    await kernel.publishBrief(identity, PROJECT, replacement);
+
+    const conflict = { statusCode: 409, responseBody: { code: "project_brief_active_version_changed" } };
+    const app = buildModuleServer(loadConfig({ SERVER_DATABASE_URL: db.connectionUri }), [projectsModule, systemActionsModule]);
+    __setAuthIdentityForTests(identity);
+    try {
+      const url = `/api/v1/projects/${PROJECT}/brief-versions`;
+      const save = await app.inject({
+        method: "POST", url, payload: { ...edit, base_brief_version_id: first }, headers: { "idempotency-key": randomUUID() },
+      });
+      const publish = await app.inject({
+        method: "POST", url: `${url}/${corrected}/publish`, headers: { "idempotency-key": randomUUID() },
+      });
+      for (const response of [save, publish]) {
+        expect(response.statusCode, response.body).toBe(conflict.statusCode);
+        expect(response.json()).toMatchObject({ error: { metadata: conflict.responseBody } });
+      }
+    } finally {
+      __setAuthIdentityForTests(null);
+      await app.close();
+    }
+    await expect(create({ goal: "Late correction", base_brief_version_id: corrected, expected_active_brief_version_id: replacement }))
+      .rejects.toMatchObject(conflict);
+    expect(await kernel.getActiveBriefVersion(identity, PROJECT))
+      .toMatchObject({ id: replacement, goal: "New goal", constraints: "New constraints" });
+    expect(await kernel.listBriefVersions(identity, PROJECT)).toHaveLength(4);
+
+    const fresh = await create({
+      goal: "Goal edited from the new Brief", constraints: "New constraints",
+      base_brief_version_id: replacement, expected_active_brief_version_id: replacement,
+    });
+    await kernel.submitBriefForReview(identity, PROJECT, fresh);
+    expect(await kernel.publishBrief(identity, PROJECT, fresh)).toMatchObject({ id: fresh, constraints: "New constraints" });
+  });
 
   describe("Project public summaries (real Postgres)", () => {
     it("stages member drafts, gates publish and revoke to the owner, and rejects viewers", async () => {
@@ -232,6 +290,407 @@ describe("projectPublicSummariesDb", () => {
         .toMatchObject({ total: 0, items: [] });
     });
 
+    it("withholds a published summary's text from a reader who does not read a Source it cites", async () => {
+      if (!db.available) return;
+      const connection = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER, readers: [WRITER] });
+      await repo().upsertPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, {
+        summary_text: "Findings restated from a private feed.",
+        topics: ["Feed findings"],
+        source_refs: [{ source_type: "source_connection", source_id: connection, label: "Private feed" }],
+      });
+      await repo().publishPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, 1);
+      const withheld = { project_id: PROJECT, summary_text: "", topics: [], highlights: [], source_refs: [], content_withheld: true };
+      const shown = { project_id: PROJECT, summary_text: "Findings restated from a private feed.", topics: ["Feed findings"] };
+
+      expect(await repo().getPublicSummary({ spaceId: SPACE, userId: READER }, PROJECT)).toMatchObject(withheld);
+      expect(await repo().listPublicSummaries({ spaceId: SPACE, userId: READER }, { limit: 10, offset: 0 }))
+        .toMatchObject({ total: 1, items: [withheld] });
+      for (const userId of [OWNER, WRITER]) {
+        const summary = await repo().getPublicSummary({ spaceId: SPACE, userId }, PROJECT);
+        expect(summary).toMatchObject(shown);
+        expect(summary).not.toHaveProperty("content_withheld");
+      }
+      // A writer who lost the Source sees the editor's published snapshot withheld too.
+      await setSourceConnectionPolicy(db.pool, connection, { spaceId: SPACE, ownerUserId: OWNER });
+      expect((await repo().getPublicSummaryEditorState({ spaceId: SPACE, userId: WRITER }, PROJECT)).published).toMatchObject(withheld);
+    });
+
+    it("judges a summary's text by the citations of the very version returned, across a republish between the two reads", async () => {
+      if (!db.available) return;
+      // Version 1 restates a feed only the owner reads; version 2 cites nothing restricted.
+      const locked = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER });
+      const publishVersion = async (text: string, refs: unknown[], version: number) => {
+        await repo().upsertPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, { summary_text: text, topics: ["Feed"], source_refs: refs });
+        await repo().publishPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, version);
+      };
+      await publishVersion("Version one restates the locked feed.", [{ source_type: "source_connection", source_id: locked, label: "Locked" }], 1);
+
+      // A repository whose every read of a publication row is followed, before
+      // its next statement, by a republish to version 2 on another connection:
+      // the gate always runs after the text was read and the version changed.
+      const interleaved = (): PgProjectRepository => {
+        let republished = false;
+        const proxy: Queryable = {
+          async query(text: string, params?: unknown[]) {
+            const result = await db.pool.query(text, params as unknown[]);
+            if (!republished && /FROM project_public_summary_publications pub/.test(text) && /SELECT\s+pub\.id/.test(text)) {
+              republished = true;
+              await publishVersion("Version two cites nothing restricted.", [], 2);
+            }
+            return result as unknown as QueryResult<never>;
+          },
+        } as Queryable;
+        return new PgProjectRepository(proxy);
+      };
+      const reset = async () => {
+        await db.pool.query("DELETE FROM project_public_summary_publications WHERE project_id=$1", [PROJECT]);
+        await db.pool.query("DELETE FROM project_public_summaries WHERE project_id=$1", [PROJECT]);
+        await publishVersion("Version one restates the locked feed.", [{ source_type: "source_connection", source_id: locked, label: "Locked" }], 1);
+      };
+      const leaked = (value: unknown) => JSON.stringify(value).includes("locked feed");
+
+      // Detail: version 1's text was read; version 2 is current when the gate runs. Version 1 is judged, and withheld.
+      const detail = await interleaved().getPublicSummary({ spaceId: SPACE, userId: READER }, PROJECT);
+      expect(detail).toMatchObject({ source_draft_version: 1, content_withheld: true, summary_text: "" });
+      expect(leaked(detail)).toBe(false);
+      // Afterwards version 2 is current and readable.
+      expect(await repo().getPublicSummary({ spaceId: SPACE, userId: READER }, PROJECT))
+        .toMatchObject({ source_draft_version: 2, summary_text: "Version two cites nothing restricted." });
+
+      // List: page, total and gate of one state; the page's version 1 text is judged by its own citations.
+      await reset();
+      const list = await interleaved().listPublicSummaries({ spaceId: SPACE, userId: READER }, { limit: 10, offset: 0 });
+      expect(list).toMatchObject({ total: 1, items: [{ source_draft_version: 1, content_withheld: true }] });
+      expect(leaked(list)).toBe(false);
+
+      // Editor's published side, for a writer who does not read the feed.
+      await reset();
+      const editor = await interleaved().getPublicSummaryEditorState({ spaceId: SPACE, userId: WRITER }, PROJECT);
+      expect(editor.published).toMatchObject({ source_draft_version: 1, content_withheld: true });
+      expect(leaked(editor.published)).toBe(false);
+      // The owner, who reads the feed, sees version 1 through the same interleaving.
+      await reset();
+      expect(await interleaved().getPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT))
+        .toMatchObject({ source_draft_version: 1, summary_text: "Version one restates the locked feed." });
+    });
+
+    it("withholds a summary whose citation reaches a restricted Source through a cited Artifact, and an unverifiable citation", async () => {
+      if (!db.available) return;
+      const locked = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER });
+      const artifact = randomUUID();
+      await db.pool.query(
+        `INSERT INTO artifacts(id,space_id,owner_user_id,artifact_type,title,visibility,metadata_json,export_formats_json,created_at,updated_at)
+         VALUES($1,$2,$3,'evidence_matrix','Evidence Matrix','space_shared',$4::jsonb,'[]'::jsonb,now(),now())`,
+        [artifact, SPACE, OWNER, JSON.stringify({ source_connection_ids: [locked] })],
+      );
+      await repo().upsertPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, {
+        summary_text: "Restates the matrix.", source_refs: [{ source_type: "artifact", source_id: artifact }],
+      });
+      await repo().publishPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, 1);
+      expect(await repo().getPublicSummary({ spaceId: SPACE, userId: READER }, PROJECT)).toMatchObject({ content_withheld: true, summary_text: "" });
+      expect(await repo().getPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT)).toMatchObject({ summary_text: "Restates the matrix." });
+      // Search judges the same whole lineage: the reader who may not read the matrix's Source does not find the summary.
+      const search = (viewerUserId: string) => new RetrievalSearchService(db.pool, projectRetrievalRegistry).search({
+        spaceId: SPACE, viewerUserId, objectTypes: ["project_public_summary"], query: "matrix", maxResults: 5,
+      });
+      expect((await search(READER)).items).toEqual([]);
+      expect((await search(OWNER)).items.map((item) => item.object_id)).toEqual([PROJECT]);
+      await repo().upsertPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, {
+        summary_text: "Restates a missing matrix.", source_refs: [{ source_type: "artifact", source_id: randomUUID() }],
+      });
+      await repo().publishPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT, 2);
+      expect(await repo().getPublicSummary({ spaceId: SPACE, userId: OWNER }, PROJECT)).toMatchObject({ content_withheld: true, summary_text: "" });
+    });
+
+    it("keeps the preceding public version when the new draft exhausts the citation budget", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const repository = repo();
+      let briefVersion = 0;
+      async function brief(refs: object[]) {
+        const id = randomUUID();
+        await db.pool.query(
+          `INSERT INTO project_brief_versions
+            (id,space_id,project_id,version,goal,project_status,source_refs_json,status,created_at)
+           VALUES ($1,$2,$3,$4,'Brief','active',$5::jsonb,'published',now())`,
+          [id, SPACE, PROJECT, `budget-${++briefVersion}`, JSON.stringify(refs)],
+        );
+        return { source_type: "project_brief_version", source_id: id };
+      }
+      let ref = await brief([]);
+      for (let depth = 1; depth < 12; depth++) ref = await brief([ref]);
+      const readable = "Readable summary at the depth limit";
+      const topic = "Budget lineage original marker";
+      const first = await repository.upsertPublicSummary(identity, PROJECT, { summary_text: readable, topics: [topic], source_refs: [ref] });
+      await repository.publishPublicSummary(identity, PROJECT, Number(first.draft_version));
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: readable, source_draft_version: first.draft_version });
+
+      const deeper = await brief([ref]);
+      const tasks = Array.from({ length: 2000 }, () => ({ source_type: "task", source_id: randomUUID() }));
+      const wider = await brief(tasks);
+      const atLimit = await brief(tasks.slice(1));
+      const self = { source_type: "project_public_summary", source_id: PROJECT };
+      const rejectsPublication = async (citations: object[], preceding: Record<string, unknown>,
+        code = "project_public_summary_citation_budget_exceeded") => {
+        const draft = await repository.upsertPublicSummary(identity, PROJECT, { summary_text: "Exhausted citation budget", source_refs: citations });
+        await expect(repository.publishPublicSummary(identity, PROJECT, Number(draft.draft_version))).rejects.toMatchObject({
+          statusCode: 409, responseBody: { code },
+        });
+        expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({
+          summary_text: preceding.summary_text, source_draft_version: preceding.draft_version,
+        });
+        const indexed = await new RetrievalSearchService(db.pool, projectRetrievalRegistry).search({
+          spaceId: SPACE, viewerUserId: OWNER, objectTypes: ["project_public_summary"], query: topic, maxResults: 5,
+        });
+        expect(indexed.items).toEqual([expect.objectContaining({ object_id: PROJECT, evidence: expect.objectContaining({ matched_text: topic }) })]);
+      };
+      for (const citation of [deeper, wider]) await rejectsPublication([citation], first);
+      const within = await repository.upsertPublicSummary(identity, PROJECT, {
+        summary_text: "Readable after splitting the citation batch", source_refs: [ref, atLimit],
+      });
+      await repository.publishPublicSummary(identity, PROJECT, Number(within.draft_version));
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: within.summary_text });
+      const shallow = await repository.upsertPublicSummary(identity, PROJECT, {
+        summary_text: "Previous summary has no deep references", topics: [topic], source_refs: [],
+      });
+      await repository.publishPublicSummary(identity, PROJECT, Number(shallow.draft_version));
+      await rejectsPublication([self, atLimit], shallow, "project_public_summary_citation_version_unavailable");
+    });
+
+    it("rechecks a cross-Project publication after a concurrent publisher commits", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const repository = repo();
+      const otherProject = String((await repository.create(identity, { name: "Other Budget Project" })).id);
+      const projects = [PROJECT, otherProject];
+      for (const projectId of projects) {
+        await repository.upsertPublicSummary(identity, projectId, { summary_text: "Older readable summary" });
+        await repository.publishPublicSummary(identity, projectId, 1);
+      }
+      for (const projectId of projects) {
+        let citations: object[] = [];
+        for (let level = 1; level <= 12; level++) {
+          const id = randomUUID();
+          await db.pool.query(
+            `INSERT INTO project_brief_versions
+             (id,space_id,project_id,version,goal,project_status,source_refs_json,status,created_at)
+             VALUES ($1,$2,$3,$4,'Brief','active',$5::jsonb,'published',now())`,
+            [id, SPACE, projectId, `cross-${level}`, JSON.stringify(citations)],
+          );
+          citations = [{ source_type: "project_brief_version", source_id: id }];
+        }
+        await repository.upsertPublicSummary(identity, projectId, {
+          summary_text: "New cross-Project summary",
+          source_refs: [...citations, { source_type: "project_public_summary", source_id: projectId === PROJECT ? otherProject : PROJECT }],
+        });
+      }
+      const first = await db.pool.connect();
+      let second: Promise<unknown> | undefined;
+      let settled = false;
+      try {
+        await first.query("BEGIN");
+        const pid = (await first.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+        await new PgProjectRepository(first).publishPublicSummary(identity, PROJECT, 2);
+        second = repository.publishPublicSummary(identity, otherProject, 2)
+          .then(() => null, (error: unknown) => error).finally(() => { settled = true; });
+        await waitForBlockedBy(db.pool, pid, { settled: () => settled });
+        expect(settled).toBe(false);
+        await first.query("COMMIT");
+      } finally {
+        await first.query("ROLLBACK");
+        first.release();
+        await second;
+      }
+      expect(await second).toMatchObject({
+        statusCode: 409, responseBody: { code: "project_public_summary_citation_version_unavailable" },
+      });
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: "New cross-Project summary" });
+      expect(await repository.getPublicSummary(identity, otherProject)).toMatchObject({ summary_text: "Older readable summary" });
+    });
+
+    it("never releases a dependent summary against a newer source publication or an unbound historical citation", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const reader = { spaceId: SPACE, userId: READER };
+      const repository = repo();
+      const sourceProject = String((await repository.create(identity, { name: "Restricted Source Project" })).id);
+      const connection = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER });
+      const original = await repository.upsertPublicSummary(identity, sourceProject, {
+        summary_text: "Restricted original", source_refs: [{ source_type: "source_connection", source_id: connection }],
+      });
+      await repository.publishPublicSummary(identity, sourceProject, Number(original.draft_version));
+      const ref = { source_type: "project_public_summary", source_id: sourceProject };
+      const body = { summary_text: "Restatement of the restricted original", source_refs: [ref] };
+      const dependent = await repository.upsertPublicSummary(identity, PROJECT, body);
+      const snapshot = await repository.publishPublicSummary(identity, PROJECT, Number(dependent.draft_version));
+      expect(snapshot.source_refs).toEqual([expect.objectContaining({ ...ref, source_draft_version: original.draft_version })]);
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: body.summary_text });
+      expect(await repository.getPublicSummary(reader, PROJECT)).toMatchObject({ summary_text: "", content_withheld: true });
+      const next = await repository.upsertPublicSummary(identity, sourceProject, { summary_text: "Independent public text", source_refs: [] });
+      const newerPublication = await repository.publishPublicSummary(identity, sourceProject, Number(next.draft_version));
+      expect(await repository.getPublicSummary(reader, sourceProject)).toMatchObject({ summary_text: "Independent public text" });
+      expect(await repository.getPublicSummary(reader, PROJECT)).toMatchObject({ summary_text: "", content_withheld: true });
+      expect((await new RetrievalSearchService(db.pool, projectRetrievalRegistry).search({
+        spaceId: SPACE, viewerUserId: READER, objectTypes: ["project_public_summary"], query: "Restatement of the restricted original",
+      })).items.map(item => item.object_id)).not.toContain(PROJECT);
+      await expect(repository.publishPublicSummary(identity, PROJECT, Number(dependent.draft_version))).rejects.toMatchObject({
+        statusCode: 409, responseBody: { code: "project_public_summary_citation_version_unavailable" },
+      });
+      const resent = await repository.upsertPublicSummary(identity, PROJECT, body);
+      expect(resent.source_refs).toEqual(dependent.source_refs);
+      await expect(repository.publishPublicSummary(identity, PROJECT, Number(resent.draft_version))).rejects.toMatchObject({
+        statusCode: 409, responseBody: { code: "project_public_summary_citation_version_unavailable" },
+      });
+      await expect(repository.upsertPublicSummary(identity, PROJECT, { ...body, source_refs: [] })).rejects.toMatchObject({
+        statusCode: 409, responseBody: { code: "project_public_summary_source_review_provenance_required" },
+      });
+
+      await db.pool.query("UPDATE project_public_summary_publications SET source_refs_json=$2::jsonb WHERE project_id=$1",
+        [PROJECT, JSON.stringify([ref])]);
+      expect(await repository.getPublicSummary(reader, PROJECT)).toMatchObject({ summary_text: "", content_withheld: true });
+
+      const brief = randomUUID();
+      await db.pool.query(
+        `INSERT INTO project_brief_versions
+         (id,space_id,project_id,version,goal,project_status,source_refs_json,status,created_at)
+         VALUES ($1,$2,$3,'binding-fixture','Historical Brief','active',$4::jsonb,'published',now())`,
+        [brief, SPACE, PROJECT, JSON.stringify([{
+          ...ref, publication_id: newerPublication.id, source_draft_version: next.draft_version,
+        }])],
+      );
+      await db.pool.query("UPDATE project_public_summary_publications SET source_refs_json=$2::jsonb WHERE project_id=$1",
+        [PROJECT, JSON.stringify([{ source_type: "project_brief_version", source_id: brief }])]);
+      expect(await repository.getPublicSummary(reader, PROJECT)).toMatchObject({ summary_text: "", content_withheld: true });
+    });
+
+    it("refuses historical Briefs with server-internal citation types even when the version exists", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const draft = await repo().upsertPublicSummary(identity, PROJECT, { summary_text: "Synthetic published reference" });
+      await repo().publishPublicSummary(identity, PROJECT, Number(draft.draft_version));
+      const publication = (await db.pool.query<{ id: string }>(
+        "SELECT id FROM project_public_summary_publications WHERE project_id=$1", [PROJECT],
+      )).rows[0]!.id;
+      const brief = randomUUID();
+      await db.pool.query(
+        `INSERT INTO project_brief_versions
+         (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_at)
+         VALUES ($1,$2,$3,'citation-test','Synthetic Brief','active',$4,'published',now(),now())`,
+        [brief, SPACE, PROJECT, JSON.stringify([{ source_type: "project", source_id: PROJECT }])],
+      );
+      const ref = { resource_type: "project_brief_version", id: brief };
+      const read = async () => (await objectSourceLineage(db.pool, SPACE, [ref])).get(sourcedObjectKey(ref));
+      expect(await read()).not.toBeNull();
+      for (const type of ["project_public_summary_version", "project_public_summary_publication"]) {
+        await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+          [brief, JSON.stringify([{ type, id: `${PROJECT}:${publication}:${draft.draft_version}` }])]);
+        expect(await read()).toBeNull();
+      }
+    });
+
+    it("keeps Brief summary citations on the selected publication across definition edits and republication", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const reader = { spaceId: SPACE, userId: VIEWER };
+      const repository = repo();
+      const kernel = new ProjectKernelService(db.pool);
+      const sourceProject = String((await repository.create(identity, { name: "Brief citation source" })).id);
+      const connection = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: OWNER });
+      const original = await repository.upsertPublicSummary(identity, sourceProject, {
+        summary_text: "Restricted publication",
+        source_refs: [{ source_type: "source_connection", source_id: connection }],
+      });
+      const publication = await repository.publishPublicSummary(identity, sourceProject, Number(original.draft_version));
+      const version = { project_id: sourceProject, publication_id: publication.id, source_draft_version: original.draft_version };
+      const citation = { type: "project_public_summary", id: sourceProject };
+      const contents = { goal: "Restates the selected publication", source_refs: [citation] };
+
+      const legacy = String((await kernel.createBriefVersion(identity, PROJECT, {
+        ...contents, source_refs: [{ ...citation, ...version }],
+      })).id);
+      const brief = String((await kernel.createBriefVersion(identity, PROJECT, {
+        ...contents, summary_citation_expectations: [version],
+      })).id);
+      await kernel.submitBriefForReview(identity, PROJECT, brief);
+      await kernel.publishBrief(identity, PROJECT, brief);
+      const bindings = async (id: string) => (await db.pool.query(
+        "SELECT summary_citation_bindings_json AS bindings FROM project_brief_versions WHERE id=$1", [id],
+      )).rows[0]?.bindings;
+      expect(await bindings(legacy)).toEqual([]);
+      expect(await bindings(brief)).toEqual([version]);
+      expect(await kernel.getActiveBriefVersion(identity, PROJECT)).toMatchObject({ goal: contents.goal, source_refs: [citation] });
+      expect(await kernel.getActiveBriefVersion(identity, PROJECT)).not.toHaveProperty("summary_citation_bindings_json");
+      expect(await kernel.getActiveBriefVersion(reader, PROJECT)).toMatchObject({ goal: null, content_withheld: true });
+      expect((await kernel.listBriefVersions(identity, PROJECT)).find(row => row.id === legacy))
+        .toMatchObject({ goal: null, content_withheld: true });
+      const dependent = await repository.upsertPublicSummary(identity, PROJECT, {
+        summary_text: "Summary derived through the Brief",
+        source_refs: [{ source_type: "project_brief_version", source_id: brief }],
+      });
+      await repository.publishPublicSummary(identity, PROJECT, Number(dependent.draft_version));
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: dependent.summary_text });
+
+      const next = await repository.upsertPublicSummary(identity, sourceProject, { summary_text: "New independent publication" });
+      const republished = await repository.publishPublicSummary(identity, sourceProject, Number(next.draft_version));
+      const replacement = { project_id: sourceProject, publication_id: republished.id, source_draft_version: next.draft_version };
+      expect(await repository.getPublicSummary(identity, PROJECT)).toMatchObject({ summary_text: "", content_withheld: true });
+      await expect(kernel.createBriefVersion(identity, PROJECT, { ...contents, summary_citation_expectations: [version] }))
+        .rejects.toMatchObject({ statusCode: 409, responseBody: { code: "project_public_summary_citation_version_unavailable" } });
+      const edited = String((await kernel.createBriefVersion(identity, PROJECT, {
+        ...contents, base_brief_version_id: brief,
+      })).id);
+      expect(await bindings(edited)).toEqual([version]);
+      expect((await kernel.listBriefVersions(identity, PROJECT)).find(row => row.id === edited))
+        .toMatchObject({ goal: null, content_withheld: true });
+
+      const registry = new ProposalApplierRegistry();
+      registerProjectDefinitionProposalAppliers(registry);
+      const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+      const accept = (payload: Record<string, unknown>) => withQueryableTransaction(db.pool, tx => registry.apply({
+        config, db: tx, userId: OWNER,
+        proposal: {
+          id: randomUUID(), space_id: SPACE, project_id: PROJECT, proposal_type: "project_brief_publish",
+          title: null, visibility: "space_shared", project_folder_id: null, created_by_user_id: OWNER, owner_user_id: OWNER,
+          payload_json: { proposal_type: "project_brief_publish", action_id: "project.propose_definition", project_id: PROJECT, ...payload },
+        },
+      }));
+      const inherited = await accept({ goal: "Reviewed definition", base_brief_version_id: brief, summary_citation_expectations: [replacement] });
+      expect(await bindings(String(inherited.result.project_brief_version_id))).toEqual([version]);
+      expect(await kernel.getActiveBriefVersion(identity, PROJECT)).toMatchObject({ goal: null, content_withheld: true });
+
+      const old = await accept({ ...contents, summary_citation_expectations: [replacement] });
+      expect(await bindings(String(old.result.project_brief_version_id))).toEqual([]);
+      expect(await kernel.getActiveBriefVersion(identity, PROJECT)).toMatchObject({ goal: null, content_withheld: true });
+      const inheritedUnbound = await accept({ goal: "Edited legacy definition", base_brief_version_id: old.result.project_brief_version_id });
+      expect(await bindings(String(inheritedUnbound.result.project_brief_version_id))).toEqual([]);
+      expect(await kernel.getActiveBriefVersion(identity, PROJECT)).toMatchObject({ goal: null, content_withheld: true });
+    });
+
+    it("drops an old topic hit when a new public version commits after exact recall", async () => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const previousTopic = "Historical alias only";
+      const currentTopic = "Current marker only";
+      async function publish(summaryText: string, topic: string) {
+        const draft = await repo().upsertPublicSummary(identity, PROJECT, { summary_text: summaryText, topics: [topic] });
+        await repo().publishPublicSummary(identity, PROJECT, Number(draft.draft_version));
+      }
+      await publish("Historical summary", previousTopic);
+      let crossed = false;
+      const proxy: Queryable = {
+        async query(sql: string, params?: unknown[]) {
+          const result = await db.pool.query(sql, params);
+          if (!crossed && sql.includes("ra.alias AS matched_text") && result.rows.some(row => row.matched_text === previousTopic)) {
+            crossed = true;
+            await publish("New publication text", currentTopic);
+          }
+          return result as unknown as QueryResult<never>;
+        },
+      };
+      const search = (query: string, db: Queryable = proxy) => new RetrievalSearchService(db, projectRetrievalRegistry).search({
+        spaceId: SPACE, viewerUserId: READER, objectTypes: ["project_public_summary"], query, maxResults: 5,
+      });
+      expect((await search(previousTopic)).items).toEqual([]);
+      expect(crossed).toBe(true);
+      expect((await search(currentTopic, db.pool)).items[0]).toMatchObject({
+        object_id: PROJECT, evidence: { kind: "alias_hit", matched_text: currentTopic },
+      });
+    });
+
     it("keeps approved summaries space-public and searchable through project retrieval", async () => {
       if (!db.available) return;
 
@@ -360,6 +819,7 @@ describe("projectPublicSummaryRelational", () => {
           summary_text: "Redacted project summary for cross-project discovery.",
           topics_json: ["Cross Project Discovery"],
           highlights_json: ["Approved public summary only."],
+          source_refs_json: [],
         }] as Row[]);
       }
       throw new Error(`unexpected SQL: ${norm}`);

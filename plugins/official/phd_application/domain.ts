@@ -48,7 +48,12 @@ export const MAIL_FACT_CONFLICTS = ['application_archived', 'revision_conflict',
 export const CLOSED_STATUSES: readonly ApplicationStatus[] = ['rejected', 'accepted', 'declined', 'withdrawn'];
 export const IN_PROGRESS_STATUSES = APPLICATION_STATUSES.filter(status => !CLOSED_STATUSES.includes(status));
 
-export const DEADLINE_KINDS = ['application', 'funding', 'references', 'supervisor_contact', 'interview', 'decision', 'other'] as const;
+export function isMeetingKind(kind: string) {
+  return kind === 'meeting' || kind === 'interview';
+}
+export const DEADLINE_FORM_KINDS = ['application', 'funding', 'references', 'supervisor_contact', 'meeting', 'decision', 'other'] as const;
+// Keep the formal interview kind for existing Gmail facts and their rescheduling and replay rules.
+export const DEADLINE_KINDS = [...DEADLINE_FORM_KINDS, 'interview'] as const;
 export const MATERIAL_KINDS = ['cv', 'statement', 'research_proposal', 'transcript', 'reference', 'writing_sample', 'language_test', 'portfolio', 'outreach_email', 'other'] as const;
 export const MATERIAL_STATUSES = ['todo', 'drafting', 'ready', 'submitted', 'waived'] as const;
 /** A material item counts as done when nothing more is needed for it. */

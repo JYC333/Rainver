@@ -19,7 +19,7 @@ const subjectKey = (state: AgentAttentionReadState) => JSON.stringify(state.subj
  * and authorizations this page itself rendered, and remembers which messages
  * were shown so a manual unread targets them.
  */
-export function useWorkReading(item: AgentWorkItem, onConflict: () => void, onUnread: () => void, onState: (state: AgentAttentionReadState) => void, onReadError: (cause: unknown) => void, additionalSubjects: AgentAttentionReadState[] = EMPTY_SUBJECTS) {
+export function useWorkReading(item: AgentWorkItem, onConflict: () => void, onUnread: () => void, onState: (state: AgentAttentionReadState) => void, onReadError: (cause: unknown) => void, onReportFailure: () => void, additionalSubjects: AgentAttentionReadState[] = EMPTY_SUBJECTS) {
   const scope = useConversationScope()
   const views = useOptionalAttention()?.views
   // A background item refresh may precede the transcript's own refresh. Keep
@@ -37,7 +37,7 @@ export function useWorkReading(item: AgentWorkItem, onConflict: () => void, onUn
   const paused = useRef(false)
   const pausedView = useRef<{ spaceId: string; sessionId: string } | null>(null)
   // This open's own conversation surfaces; a manual unread pauses only them.
-  const [viewingGroup] = useState(() => ({}))
+  const [viewingGroup] = useState(() => ({ onReportFailure }))
   const queue = useRef(Promise.resolve())
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)

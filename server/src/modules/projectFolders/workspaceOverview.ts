@@ -1,10 +1,11 @@
+import { decodeKeyset, encodeKeyset } from '../routeUtils/keyset.js';
 import {AgentWorkspaceItemSchema,type AgentWorkspaceDetail,type AgentWorkspaceItem,type AgentWorkspacePage,type AgentWorkspaceState} from '@rainver/protocol';
 import {assertProjectReadable} from '../projects/access.js';
 import {HttpError,type Queryable} from '../routeUtils/common.js';
 import {contentReadSql} from '../access/contentAccessSql.js';
 import {runBodyReadableSql} from '../runs/runBodyReadSql.js';
 import {workspaceContributorsReadableSql} from './workspaceContributors.js';
-import {currentRetention,decodeKeyset,encodeKeyset,readVisibleWorkspaceChanges,retentionView} from './workspaceReadModel.js';
+import {currentRetention,readVisibleWorkspaceChanges,retentionView} from './workspaceReadModel.js';
 
 /**
  * Project overview of Agent execution workspaces: one row per workspace

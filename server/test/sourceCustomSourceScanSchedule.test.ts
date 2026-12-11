@@ -1,3 +1,5 @@
+import { seedSpaceMember } from "./support/domainSeeds.js";
+import { countDueSourceConnections } from "../src/modules/sources/sourceConnectionScheduler.js";
 import type { CustomSourcePipelineDefinition } from "@rainver/protocol";
 import { randomUUID } from "node:crypto";
 import { customSourcePolicyEnvelope, CUSTOM_SOURCE_LIST_PIPELINE } from "./support/customSourceFixtures.js";
@@ -129,6 +131,7 @@ const POLICY_ENVELOPE = customSourcePolicyEnvelope({ language: "declarative_pipe
 async function insertConnection(input: {
   id: string;
   handlerKind: "built_in" | "generated_custom";
+  ownerId?: string;
   status?: string;
   fetchFrequency?: string;
   activeHandlerVersionId?: string | null;
@@ -136,13 +139,14 @@ async function insertConnection(input: {
   nextCheckAt?: string | null;
   endpointUrl?: string;
 }): Promise<void> {
+  const owner = input.ownerId ?? "user-1";
   await db.pool.query(
     `INSERT INTO source_connections (
        id, space_id, provider_connector_id, owner_user_id, name, status,
        capture_policy, trust_level, consent_json, policy_json, config_json,
        handler_kind, active_handler_version_id, repair_status,
        created_at, updated_at
-     ) VALUES ($1, $2, $3, 'user-1', 'Test source', $4,
+     ) VALUES ($1, $2, $3, $8, 'Test source', $4,
        'extract_text', 'normal', '{}'::jsonb, '{}'::jsonb, '{}'::jsonb,
        $5, $6, $7, now(), now())`,
     [
@@ -153,6 +157,7 @@ async function insertConnection(input: {
       input.handlerKind,
       input.activeHandlerVersionId ?? null,
       input.repairStatus ?? "ok",
+      owner,
     ],
   );
   const status = input.status ?? "active";
@@ -162,7 +167,7 @@ async function insertConnection(input: {
        id, space_id, source_connection_id, created_by_user_id, name, channel_type,
        endpoint_url, query_json, provider_query_json, query_fingerprint, status,
        fetch_frequency, schedule_rule_json, created_at, updated_at
-     ) VALUES ($1,$2,$1,'user-1','Test channel',$3,$4,'{}'::jsonb,'{}'::jsonb,$1,$5,$6,$7::jsonb,now(),now())`,
+     ) VALUES ($1,$2,$1,$8,'Test channel',$3,$4,'{}'::jsonb,'{}'::jsonb,$1,$5,$6,$7::jsonb,now(),now())`,
     [
       input.id,
       SPACE_A,
@@ -171,12 +176,13 @@ async function insertConnection(input: {
       status === "archived" ? "archived" : status,
       fetchFrequency,
       JSON.stringify(fetchFrequency === "manual" ? null : { frequency: fetchFrequency, ...(fetchFrequency === "hourly" ? { minute: 0 } : { hour: 0, minute: 0 }) }),
+      owner,
     ],
   );
   await db.pool.query(
     `INSERT INTO source_channel_user_subscriptions (id, space_id, source_channel_id, user_id, status, created_at, updated_at)
-     VALUES ($1,$2,$3,'user-1','subscribed',now(),now())`,
-    [randomUUID(), SPACE_A, input.id],
+     VALUES ($1,$2,$3,$4,'subscribed',now(),now())`,
+    [randomUUID(), SPACE_A, input.id, owner],
   );
   const nextRunAt =
     status === "active" && fetchFrequency !== "manual"
@@ -187,7 +193,7 @@ async function insertConnection(input: {
        id, task_type, task_key, scope_type, scope_id, space_id, user_id, status,
        next_run_at, last_run_at, state_json, metadata_json, created_at, updated_at
      ) VALUES (
-       $1, 'source_channel_scan', $2, 'space', $3, $3, 'user-1', $4,
+       $1, 'source_channel_scan', $2, 'space', $3, $3, $7, $4,
        $5, NULL, '{}'::jsonb, $6::jsonb, now(), now()
      )`,
     [
@@ -197,9 +203,27 @@ async function insertConnection(input: {
       status === "archived" ? "archived" : status === "active" ? "active" : "paused",
       nextRunAt,
       JSON.stringify({ source_channel_id: input.id }),
+      owner,
     ],
   );
 }
+
+it("counts only readable connections with a runnable due channel", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  for (const user of ["due-owner", "future-owner", "scan-viewer"]) {
+    await seedSpaceMember(db.pool, { space: SPACE_A, user });
+  }
+  await insertConnection({ id: "due-source", handlerKind: "built_in", ownerId: "due-owner" });
+  await insertConnection({ id: "future-source", handlerKind: "built_in", ownerId: "future-owner", nextCheckAt: "2099-01-01T00:00:00Z" });
+  await insertConnection({ id: "manual-source", handlerKind: "built_in", ownerId: "scan-viewer", fetchFrequency: "manual" });
+  await insertConnection({ id: "private-source", handlerKind: "built_in" });
+  await db.pool.query("UPDATE source_connections SET visibility = 'private' WHERE id = 'private-source'");
+  await db.pool.query("UPDATE source_connections SET visibility = 'space_shared' WHERE id = ANY($1)", [
+    ["due-source", "future-source", "manual-source"],
+  ]);
+  expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "scan-viewer" })).toBe(1);
+  expect(await countDueSourceConnections(db.pool, { spaceId: SPACE_A, userId: "user-1" })).toBe(2);
+});
 
 const PIPELINE = CUSTOM_SOURCE_LIST_PIPELINE as CustomSourcePipelineDefinition;
 
@@ -220,9 +244,9 @@ async function insertActiveHandlerVersion(
        id, space_id, source_connection_id, version_number, language, entrypoint,
        handler_artifact_id, manifest_json, policy_envelope_json, checksum, status,
        created_at, activated_at
-     ) VALUES ($1, $2, $3, 1, $7, $8, $4, $9::jsonb, $5::jsonb, $6, 'active', now(), now())`,
+     ) VALUES ($1, $2, $3, 1, $7, $8, $4, $9::jsonb, $5::jsonb, $6, 'active', $10, $10)`,
     [versionId, SPACE_A, connectionId, artifactId, JSON.stringify(envelope), sha256(source),
-      envelope.language, options.legacy ? "handler.cjs" : "pipeline", JSON.stringify(options.legacy ? {} : { pipeline })],
+      envelope.language, options.legacy ? "handler.cjs" : "pipeline", JSON.stringify(options.legacy ? {} : { pipeline }), new Date().toISOString()],
   );
   await db.pool.query(`UPDATE source_connections SET active_handler_version_id = $1 WHERE id = $2`, [versionId, connectionId]);
   return versionId;
@@ -369,7 +393,7 @@ describe("enqueueDueCustomSourceHandlerRuns", () => {
     const versionId = await insertActiveHandlerVersion(connId);
     const repo = new PgSourcesRepository(db.pool, config, fixtureServerGuard);
 
-    const job = await repo.scanChannel(
+    const job = await new SourceChannelService(db.pool, config).scan(
       { spaceId: SPACE_A, userId: "user-1" },
       connId,
     );
@@ -398,6 +422,43 @@ describe("enqueueDueCustomSourceHandlerRuns", () => {
 });
 
 describe("runPendingCustomSourceHandlerRuns", () => {
+  it.for(["scheduled", "manual"] as const)("preserves a committed Handler outcome when writing the paired job fails (%s)", async (mode, ctx) => {
+    if (!db.available || !config) return ctx.skip();
+    const connection = randomUUID();
+    await insertConnection({ id: connection, handlerKind: "generated_custom" });
+    await insertActiveHandlerVersion(connection);
+    const repo = new PgSourcesRepository(db.pool, config, fixtureServerGuard);
+    const identity = { spaceId: SPACE_A, userId: "user-1" };
+    const manualJob = mode === "manual" ? await repo.scanChannel(identity, connection) : null;
+    if (!manualJob) expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    const sends = fetchCount;
+
+    const realQuery = db.pool.query.bind(db.pool);
+    const query = vi.spyOn(db.pool, "query").mockImplementation(((sql: string, params?: unknown[]) => {
+      if (typeof sql === "string" && sql.includes("items_seen = $4") && params?.[1] === "succeeded") {
+        throw new Error("Synthetic job write failure");
+      }
+      return realQuery(sql, params);
+    }) as typeof db.pool.query);
+    try {
+      if (manualJob) {
+        expect(await repo.runJob(identity, manualJob.id)).toMatchObject({ status: "succeeded" });
+        expect(fetchCount).toBe(sends + 1);
+      } else {
+        expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
+      }
+    } finally {
+      query.mockRestore();
+    }
+
+    const receipt = await db.pool.query(
+      "SELECT status, failure_class FROM source_handler_runs WHERE source_connection_id = $1", [connection],
+    );
+    expect(receipt.rows[0]).toMatchObject({ status: "succeeded", failure_class: null });
+    const job = await db.pool.query("SELECT status FROM extraction_jobs WHERE connection_id = $1", [connection]);
+    expect(job.rows[0]).toMatchObject({ status: manualJob ? "succeeded" : "running" });
+  });
+
   it("settles the ExtractionJob from a committed Handler receipt without repeating the fetch", async (ctx) => {
     if (!db.available || !config) return ctx.skip();
     const connection = randomUUID();
@@ -501,6 +562,15 @@ describe("runPendingCustomSourceHandlerRuns", () => {
       [connId],
     );
     expect(run.rows[0]?.status).toBe("failed");
+
+    const job = await db.pool.query(
+      `SELECT error_code, error_message FROM extraction_jobs WHERE connection_id = $1`,
+      [connId],
+    );
+    expect(job.rows[0]).toMatchObject({
+      error_code: "endpoint_fetch_failed",
+      error_message: "Custom Source scan failed (endpoint_fetch_failed).",
+    });
 
     const scheduleTask = await db.pool.query<{ next_run_at: string | null }>(
       `SELECT next_run_at
@@ -675,11 +745,11 @@ describe("runPendingCustomSourceHandlerRuns", () => {
       [connId],
     );
     expect(run.rows[0]).toMatchObject({ status: "failed", failure_class: "timeout" });
-    const job = await db.pool.query<{ status: string; error_code: string | null }>(
-      `SELECT status, error_code FROM extraction_jobs WHERE connection_id = $1`,
+    const job = await db.pool.query<{ status: string; error_code: string | null; error_message: string | null }>(
+      `SELECT status, error_code, error_message FROM extraction_jobs WHERE connection_id = $1`,
       [connId],
     );
-    expect(job.rows[0]).toMatchObject({ status: "failed", error_code: "timeout" });
+    expect(job.rows[0]).toMatchObject({ status: "failed", error_code: "timeout", error_message: "Custom Source scan failed (timeout)." });
   });
 });
 
@@ -690,6 +760,78 @@ describe("automatic Custom Source repair status transitions", () => {
       [connId, new Date(0).toISOString()],
     );
   }
+
+  it.for(["running", "failed"] as const)("does not count unpaired %s Handler runs toward repair", async (status, ctx) => {
+    if (!db.available || !config) return ctx.skip();
+    const connection = randomUUID();
+    await insertConnection({
+      id: connection, handlerKind: "generated_custom", endpointUrl: "http://127.0.0.1:1",
+    });
+    const version = await insertActiveHandlerVersion(connection);
+    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    await db.pool.query(
+      `INSERT INTO source_handler_runs (id, space_id, source_connection_id, handler_version_id, status, created_at, started_at)
+       SELECT gen_random_uuid()::text, $1, $2, $3, $4, now() + interval '1 second', now()
+       FROM generate_series(1, 2)`,
+      [SPACE_A, connection, version, status],
+    );
+
+    expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
+    const source = await db.pool.query("SELECT repair_status FROM source_connections WHERE id = $1", [connection]);
+    expect(source.rows[0]).toMatchObject({ repair_status: "ok" });
+  });
+
+  it.for(["direct", "reconcile"] as const)("skips a superseded activation without fetching or advancing its schedule (%s)", async (mode, ctx) => {
+    if (!db.available || !config) return ctx.skip();
+    const connection = randomUUID();
+    await insertConnection({ id: connection, handlerKind: "generated_custom" });
+    const version = await insertActiveHandlerVersion(connection);
+    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    await db.pool.query(
+      "UPDATE source_handler_runs SET created_at = created_at - interval '1 day' WHERE handler_version_id = $1",
+      [version],
+    );
+    const schedule = () => db.pool.query(
+      "SELECT next_run_at FROM scheduler_tasks WHERE task_type = 'source_channel_scan' AND task_key = $1", [connection],
+    );
+    const before = await schedule();
+    const sends = fetchCount;
+    if (mode === "reconcile") {
+      await db.pool.query(
+        "UPDATE source_handler_runs SET status = 'blocked', failure_class = 'handler_activation_changed', completed_at = now() - interval '2 minutes' WHERE handler_version_id = $1",
+        [version],
+      );
+    }
+    expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(mode === "direct" ? 1 : 0);
+    expect((await db.pool.query("SELECT status FROM source_handler_runs WHERE handler_version_id = $1", [version])).rows)
+      .toEqual([{ status: "blocked" }]);
+    expect(fetchCount).toBe(sends);
+    expect((await schedule()).rows).toEqual(before.rows);
+    expect((await db.pool.query("SELECT status, error_code FROM extraction_jobs WHERE connection_id = $1", [connection])).rows)
+      .toEqual([{ status: "skipped", error_code: "handler_activation_changed" }]);
+    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+  });
+
+  it("starts a new repair failure window when the same version is reactivated", async (ctx) => {
+    if (!db.available || !config) return ctx.skip();
+    const connection = randomUUID();
+    await insertConnection({ id: connection, handlerKind: "generated_custom", endpointUrl: "http://127.0.0.1:1" });
+    const version = await insertActiveHandlerVersion(connection);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+      expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
+      await resetForNextRun(connection);
+    }
+
+    // Reactivation preserves history but starts a fresh failure window.
+    await db.pool.query("UPDATE source_handler_versions SET activated_at = $2 WHERE id = $1", [version, new Date().toISOString()]);
+    expect(await enqueueDueCustomSourceHandlerRuns(db.pool, 25)).toBe(1);
+    expect(await runPendingCustomSourceHandlerRuns(db.pool, config, 10, fixtureServerGuard)).toBe(1);
+
+    const source = await db.pool.query("SELECT repair_status FROM source_connections WHERE id = $1", [connection]);
+    expect(source.rows[0]).toMatchObject({ repair_status: "ok" });
+  });
 
   it("flips repair_status to repair_required after 3 consecutive failing runs, and back to ok on the next success", async () => {
     if (!db.available) return;

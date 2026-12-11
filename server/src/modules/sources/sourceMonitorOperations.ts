@@ -3,6 +3,7 @@ import type {OperationActor,OperationInput,RegisteredSystemActionDefinition} fro
 import type {ServerConfig} from '../../config.js';
 import {SourceChannelService,SourceChannelMutationError} from './channels/sourceChannelService.js';
 import {SourceGoalSchedulingConflict} from './goals/compatibility.js';
+import {HttpError} from '../routeUtils/common.js';
 import {hidden,OperationBusinessError} from '../systemActions/operations/errors.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 const ids=['source.channel.update','source.channel.scan'] as const;
@@ -25,6 +26,10 @@ export function sourceMonitorRegistrations(config:ServerConfig,definitions:Reado
     },
     async execute(db,raw,actor){const input=raw as Input,service=new SourceChannelService(db,config);return 'changes' in input?service.update(person(actor),input.source_channel_id,input.changes):service.scan(person(actor),input.source_channel_id);},
     classifyError(error){
+      if(id==='source.channel.scan'&&error instanceof HttpError){
+        if(error.statusCode===404)return hidden();
+        if(error.statusCode===409)return new OperationBusinessError('operation_conflict',409,'sources');
+      }
       if(error instanceof SourceMonitorScopeConflict||error instanceof SourceGoalSchedulingConflict||error instanceof SourceChannelMutationError)return new OperationBusinessError(error.statusCode===409?'operation_conflict':'operation_invalid_input',error.statusCode===409?409:422,'sources');
       const pg=error as {code?:string;constraint?:string};if(pg?.code==='23505'&&['uq_source_connections_active_owner_mapping_personal','uq_source_connections_active_owner_mapping_project'].includes(pg.constraint??''))return new OperationBusinessError('operation_conflict',409,'sources');
       return undefined;

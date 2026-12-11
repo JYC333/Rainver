@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { takeReferences } from './pendingReferences'
-import { useParams, useSearchParams } from 'react-router-dom'
+import { useLocation, useParams, useSearchParams } from 'react-router-dom'
 import { Archive, ArchiveRestore, Trash2, ArrowLeft, Loader2, MessageSquare, MessageSquarePlus, RefreshCw, Users } from 'lucide-react'
 import { toast } from 'sonner'
 import { agentsApi, projectFoldersApi, projectsApi, roomsApi, spacesApi } from '../../api/client'
@@ -34,12 +35,13 @@ import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { RoomRosterPanel } from './RoomRosterPanel'
 import { RoomsIndex } from './RoomsIndex'
 import { RoomConversationTrash } from './RoomConversationTrash'
-import { LIST_PAGE_SIZE, loadAllPages } from './loadAllPages'
+import { LIST_PAGE_SIZE, loadAllPages } from '../../lib/loadAllPages'
 import { audienceLabel, conversationAudienceLabel, rosterCountsLabel, roomVisibilityLabel } from './audience'
 import { displayRoomTitle as roomTitle } from './roomTitle'
 import { CREATED_AGENT_PARAM } from '../projects/agentCreationReturn'
+import { ROOM_RECIPIENT_PARAM, atRecipientTarget, roomRecipientTarget, type RoomRecipientTarget } from './roomRecipient'
 import { ConversationSurface } from '../conversation/ConversationSurface'
-import { sortRoomConversations, useRoomConversationRefresh } from '../conversation/useRoomConversationRefresh'
+import { readRoomConversations, sortRoomConversations, useRoomConversationRefresh, type RoomConversationRefresh } from '../conversation/useRoomConversationRefresh'
 import { useUnreadConversations } from '../conversation/useUnreadConversations'
 import { ConversationStatusIndicator } from '../conversation/ConversationUnreadDot'
 import { ConversationExecutionPreflight } from '../conversation/ConversationExecutionPreflight'
@@ -69,25 +71,113 @@ export default function AgentGroupsPage() {
   const { activeSpaceId, userId } = useSpace()
   const { projectId: projectRouteId } = useParams()
   const [search, setSearch] = useSearchParams()
+  const location = useLocation()
+  /**
+   * The new-conversation draft this entry of the browser's history holds, or
+   * the draft the conversation it shows became; null for any other entry.
+   * Every draft of a Room has the same address (`new=1`), but each entry is
+   * its own draft: going back or forward to another entry is another draft,
+   * even at the same address. The identity is kept in the entry's history
+   * state, so the page's own in-place address changes (taking up a handoff,
+   * the draft becoming its conversation) keep it, and a reload or a return
+   * to the entry finds the same draft. What is handed to a draft — a
+   * recipient, picked content, a setup — and what is written in it belong to
+   * it alone.
+   */
+  const entryState = location.state !== null && typeof location.state === 'object' ? location.state as Record<string, unknown> : {}
+  const entryDraft = typeof entryState[ROOM_DRAFT_STATE] === 'string' ? entryState[ROOM_DRAFT_STATE] as string : null
+  // The first entry of a page load has no key of its own ("default").
+  const [unkeyedDraft] = useState(() => crypto.randomUUID())
+  const draftInstance = search.get('new') === '1'
+    ? entryDraft ?? (location.key === 'default' ? unkeyedDraft : location.key)
+    : entryDraft
+  const draftInstanceRef = useRef(draftInstance)
+  draftInstanceRef.current = draftInstance
+  const entryStateRef = useRef(entryState)
+  entryStateRef.current = entryState
   /**
    * References handed over by another page — an imported session's "Continue
    * in Rainver" — for the Conversation draft the user will explicitly open.
    *
    * Passed through session storage rather than the URL because it is a list,
    * not an id, and read once so a reload does not resurrect a pick the person
-   * abandoned. Keyed by **Room** until the user explicitly opens a draft;
-   * keying it at all is what stops this
-   * state — which outlives every conversation switch on the page — from
-   * attaching to the next Room someone opens.
+   * abandoned. Keyed by **Room** and by the draft it was made for; keying it
+   * at all is what stops this state — which outlives every conversation
+   * switch on the page — from attaching to the next Room or draft someone
+   * opens.
    */
-  const [pendingReferences, setPendingReferences] = useState<{ roomId: string; picks: ThreadReferencePick[] } | null>(() => {
+  const [pendingReferences, setPendingReferences] = useState<{ roomId: string; draft: string | null; picks: ThreadReferencePick[] } | null>(() => {
     const referencedRoomId = search.get('room')
     if (search.get('reference') !== '1' || !referencedRoomId) return null
     const picks = takeReferences(referencedRoomId)
-    return picks ? { roomId: referencedRoomId, picks } : null
+    return picks ? { roomId: referencedRoomId, draft: draftInstance, picks } : null
   })
   const roomId = search.get('room')
   const conversationId = search.get('conversation')
+  /**
+   * The Agent the person chose elsewhere (the personal Assistant's Room
+   * handoff) to receive their next messages, read once from the address with
+   * the destination it was chosen for: this Room and one of its
+   * conversations, or the new conversation (`conversationId: null`, then the
+   * conversation that draft becomes). The shared conversation shows it,
+   * refuses the send while it is not a participant, and its send is the
+   * Room's own. Leaving that destination drops it; it never follows the
+   * person to another conversation, draft or Room. `choice` counts the
+   * handoffs, so choosing the same Agent again is still a new choice;
+   * `handoffs` is the latest count, which a verdict on the destination is
+   * bound to. A new conversation's recipient belongs to the draft its address
+   * opened (`draft`), and to the conversation that draft becomes.
+   */
+  const [recipient, setRecipient] = useState<(RoomRecipientTarget & { choice: number; draft: string | null }) | null>(null)
+  const [handoffs, setHandoffs] = useState(0)
+  /**
+   * When the page began asking about the conversation the address names: the
+   * handoff to it, or the latest of its own reads (`performance.now()`). A
+   * whole list asked for before then does not answer for it — see
+   * `listJudgesTarget`. Retrying keeps it, since the earlier read was asked
+   * all the same; leaving the conversation drops it.
+   */
+  const [targetAsked, setTargetAsked] = useState<{ roomId: string; conversationId: string; at: number } | null>(null)
+  const requestedRecipient = search.get(ROOM_RECIPIENT_PARAM)
+  // When this address was first rendered: a handoff it carries was made by then.
+  const addressAt = useMemo(() => performance.now(), [search])
+  /**
+   * The address whose handoff has been taken up. It is taken up while that
+   * address renders, in one update with everything it binds — the recipient,
+   * the handoff count and when the page began asking about its conversation —
+   * so nothing rendered or run for the address sees the page without it: a
+   * whole list asked for before the handoff never judges its conversation
+   * first, and a refusal can only come after it. On a page that was already
+   * open, `searchRef` still holds the previous address; this render's
+   * `search` is the one the handoff navigated to, and Room, conversation or
+   * `new=1`, and the Agent are taken together from it.
+   */
+  const [handoffAddress, setHandoffAddress] = useState<URLSearchParams | null>(null)
+  if (requestedRecipient && handoffAddress !== search) {
+    const target = roomRecipientTarget(search)
+    const choice = handoffs + 1
+    setHandoffAddress(search)
+    setHandoffs(choice)
+    setRecipient(target && { ...target, choice, draft: target.conversationId === null ? draftInstance : null })
+    if (target?.conversationId) setTargetAsked({ roomId: target.roomId, conversationId: target.conversationId, at: addressAt })
+  }
+  useEffect(() => {
+    // Only the request itself leaves the address, and the entry keeps the
+    // draft it holds: the same draft before and after.
+    const keepDraft = draftInstance !== null && entryDraft !== draftInstance
+    if (!requestedRecipient && !keepDraft) return
+    setSearch(current => { const next = new URLSearchParams(current); next.delete(ROOM_RECIPIENT_PARAM); return next },
+      { replace: true, state: draftInstance === null ? location.state : { ...entryStateRef.current, [ROOM_DRAFT_STATE]: draftInstance } })
+  }, [requestedRecipient, search, setSearch, draftInstance, entryDraft, location.state])
+  /**
+   * A refusal of a Room's reads drops every handoff made for that Room up to
+   * it — the one on screen and a new conversation's that has no conversation
+   * yet — so a later successful read does not bring it back. A handoff made
+   * after it (the person choosing again) is a new one.
+   */
+  const dropRoomHandoffs = useCallback((refusedRoomId: string) => {
+    setRecipient(current => current?.roomId === refusedRoomId ? null : current)
+  }, [])
   const membersView = search.get('view') === 'members'
   const archivedView = search.get('view') === 'archived'
   const trashView = search.get('view') === 'trash'
@@ -124,14 +214,98 @@ export default function AgentGroupsPage() {
   const [archiveError, setArchiveError] = useState<string | null>(null)
   const [changingArchive, setChangingArchive] = useState<string | null>(null)
   const [conversations, setConversations] = useState<RoomConversationRecord[]>([])
-  const [draftConversationId, setDraftConversationId] = useState<string | null>(null)
-  const locallyCommittedConversations = useRef(new Map<string, RoomConversationRecord>())
+  useEffect(() => {
+    if (!recipient || requestedRecipient) return
+    if (recipient.roomId === roomId && recipient.conversationId === null && conversationId && recipient.draft === draftInstance) {
+      // The draft it was chosen for has become this conversation.
+      setRecipient({ ...recipient, conversationId })
+    } else if (!atRecipientTarget(recipient, roomId, conversationId, draftInstance)) {
+      setRecipient(null)
+    }
+  }, [recipient, requestedRecipient, roomId, conversationId, draftInstance])
+  /**
+   * Conversations the page knows exist as of a moment (`performance.now()`)
+   * that no whole list asked for since has answered: one it created, sent
+   * into or read (a send, a setup, the open conversation's read-back) as of
+   * when it learned of it, and one a partial read held (a target's own read,
+   * a first page) as of when that read was asked for.
+   */
+  const locallyCommittedConversations = useRef(new Map<string, { conversation: RoomConversationRecord; at: number }>())
+  /**
+   * When the newest whole list of a Room the page applied was asked for. Every
+   * list read is ordered against it: one asked for earlier — whole, partial or
+   * incomplete — has been answered by it and changes nothing.
+   */
+  const wholeListAt = useRef<{ roomId: string; at: number } | null>(null)
   const [executionReady, setExecutionReady] = useState(false)
   const [executionSummary, setExecutionSummary] = useState<ConversationExecutionSummary | null>(null)
   const catalogRequestSequence = useRef(0)
   const roomRequestSequence = useRef(0)
   const [roomLoading, setRoomLoading] = useState(false)
   const [roomLoadError, setRoomLoadError] = useState<string | null>(null)
+  /**
+   * Whether the conversation list the page holds is whole — the one fact every
+   * list read (the Room's load, the background refresh, a target's own read)
+   * reports through `applyConversationList` or `listIncomplete`. `loading`: a
+   * whole list is still to come — none has been read of this Room yet, a
+   * conversation the address named was shown once the Room and its first page
+   * were authorized while the older pages are read, or the background
+   * refresh's pages kept disagreeing and it reads again. `failed`:
+   * the older pages could not be read this time (a 503 or a dropped
+   * connection, not a refusal); what was read stays and only the remainder is
+   * retried. Only a `complete` list can say a conversation is not there, and
+   * only of a conversation the page was not yet asking about when that list
+   * was asked for (`requestedAt`): see `listJudgesTarget`.
+   */
+  const [conversationList, setConversationList] = useState<ConversationListFact>(LIST_LOADING)
+  /**
+   * Puts one read of `listRoomId`'s conversations, asked for at `read.at`, on
+   * the page. The newest request is the answer: a read asked for before the
+   * whole list already applied changes nothing. A whole list replaces what is
+   * held and settles the list as complete; a partial one only adds to it,
+   * since what it did not reach says nothing, and vouches for what it holds as
+   * of when it was asked for. Neither takes back a conversation the page knows
+   * of as of a later moment — one it created, sent into or read, or one a
+   * later partial read (a target's own read) held — nor a held copy newer than
+   * the read's. A whole list asked for later than that is the answer,
+   * including that a conversation is gone.
+   */
+  const applyConversationList = useCallback((listRoomId: string, items: RoomConversationRecord[], read: { at: number; whole: boolean }) => {
+    if (answeredSince(wholeListAt.current, listRoomId, read.at)) return
+    const known = locallyCommittedConversations.current
+    if (read.whole) wholeListAt.current = { roomId: listRoomId, at: read.at }
+    const observed = new Set(items.map(conversation => conversation.id))
+    const pending: RoomConversationRecord[] = []
+    for (const [id, local] of known) {
+      if (read.whole && local.at < read.at) known.delete(id)
+      else if (!observed.has(id) && local.conversation.room_id === listRoomId) pending.push(local.conversation)
+    }
+    if (!read.whole) {
+      for (const conversation of items) {
+        if ((known.get(conversation.id)?.at ?? -Infinity) < read.at) known.set(conversation.id, { conversation, at: read.at })
+      }
+    }
+    const listed = [...items, ...pending]
+    const listedIds = new Set(listed.map(conversation => conversation.id))
+    setConversations(current => {
+      const held = new Map(current.map(item => [item.id, item]))
+      const kept = read.whole ? [] : current.filter(item => item.room_id === listRoomId && !listedIds.has(item.id))
+      return sortConversationsNewestFirst([...listed, ...kept].map(conversation => {
+        const local = held.get(conversation.id)
+        return local && Date.parse(local.updated_at) > Date.parse(conversation.updated_at) ? local : conversation
+      }))
+    })
+    if (read.whole) setConversationList({ state: 'complete', requestedAt: read.at })
+  }, [])
+  /**
+   * A read asked for at `at` found the list incomplete: still being read
+   * (`loading`) or its older pages not read this time (`failed`). A whole list
+   * asked for after it has already answered, and stands.
+   */
+  const listIncomplete = useCallback((listRoomId: string, at: number, state: 'loading' | 'failed') => {
+    if (answeredSince(wholeListAt.current, listRoomId, at)) return
+    setConversationList(current => state === 'failed' ? LIST_FAILED : current.state === 'complete' ? LIST_LOADING : current)
+  }, [])
   const loadCatalog = useCallback(async () => {
     if (!activeSpaceId) return
     const requestSequence = ++catalogRequestSequence.current
@@ -178,32 +352,83 @@ export default function AgentGroupsPage() {
       setDetail(null)
       setConversations([])
       locallyCommittedConversations.current.clear()
+      wholeListAt.current = null
       setBoundFolderName(null)
       setOverview(null)
       setExecutionReady(false)
-      setDraftConversationId(null)
+      setConversationList(LIST_LOADING)
       return
     }
-    const conversationsRequest = loadAllPages((limit, offset) =>
-      roomsApi.conversations(roomId, { limit, offset }))
-    // Awaited below. When the Room read fails first, this one's failure is
-    // the same news and must not surface a second time as unhandled.
-    conversationsRequest.catch(() => undefined)
-    const nextDetail = await roomsApi.get(roomId)
-    const allConversations = await conversationsRequest
-    if (requestSequence !== roomRequestSequence.current) return
+    // A refusal of this Room's reads drops everything read of it under the
+    // earlier access, including a recipient handed over for it: reading the
+    // Room again later is a new visit, not the old handoff coming back.
+    // The page then says so with a retry, whichever caller started the read.
+    const dropRoom = (error: unknown) => {
+      setRoomLoadError(errMsg(error))
+      setDetail(null)
+      setConversations([])
+      locallyCommittedConversations.current.clear()
+      wholeListAt.current = null
+      setConversationList(LIST_LOADING)
+      dropRoomHandoffs(roomId)
+    }
+    const current = () => requestSequence === roomRequestSequence.current
+    // The Room and its conversation list are read together, and each one's
+    // refusal is acted on when it arrives: the other failing first for the
+    // moment (a 503) or not having answered yet does not hide it. Only this
+    // Room's current read can drop anything.
+    const refusalDrops = <T,>(read: Promise<T>) => {
+      read.catch(error => {
+        if (current() && isConversationAccessRefusal(error)) dropRoom(error)
+      })
+      return read
+    }
+    const detailRead = refusalDrops(roomsApi.get(roomId))
+    // The list is read as the background refresh reads it: every page at one
+    // visible revision, or no whole list this time. `first` is the latest
+    // attempt's first page, which says what it holds as of when it was asked for.
+    const first: { page?: { items: RoomConversationRecord[]; at: number }; openedEarly?: boolean } = {}
+    const listRead = refusalDrops(readRoomConversations(roomId, {
+      onFirstPage: async (items, at, more) => {
+        first.page = { items, at }
+        // Entering the Room at a conversation (or a new one), it is shown as
+        // soon as the Room and its first page are authorized: from that page,
+        // or — older than it — by its own read, which neither the older pages'
+        // failure for the moment nor their not having answered yet holds back.
+        if (!more || roomHeld.current || !(searchRef.current.get('conversation') || searchRef.current.get('new') === '1')) return
+        const nextDetail = await detailRead.catch(() => null)
+        if (!nextDetail || !current()) return
+        first.openedEarly = true
+        setDetail(nextDetail)
+        applyConversationList(roomId, items, { at, whole: false })
+        listIncomplete(roomId, at, 'loading')
+      },
+    })).catch(error => {
+      // A read a newer one replaced, or one for a Room since left, changes
+      // nothing. A refusal is about the whole Room's list, and the first page
+      // failing is the Room's load failing.
+      if (!current()) return { state: 'superseded' as const }
+      if (isConversationAccessRefusal(error) || !first.page) throw error
+      // Anything else is the moment, not the access: a conversation opened
+      // early stays open with what was read, and only the rest is retried.
+      listIncomplete(roomId, first.page.at, 'failed')
+      if (!first.openedEarly) throw error
+      return { state: 'failed' as const }
+    })
+    const [nextDetail, list] = await Promise.all([detailRead, listRead])
+    if (!current() || list.state === 'superseded') return
     setDetail(nextDetail)
-    const observedConversationIds = new Set(allConversations.map(conversation => conversation.id))
-    for (const conversationId of observedConversationIds) locallyCommittedConversations.current.delete(conversationId)
-    const pendingConversations = [...locallyCommittedConversations.current.values()].filter(conversation => conversation.room_id === roomId)
-    const mergedConversations = [...allConversations, ...pendingConversations.filter(conversation => !observedConversationIds.has(conversation.id))]
-    setConversations(current => sortConversationsNewestFirst(mergedConversations.map(conversation => {
-      const locallyUpdated = current.find(item => item.id === conversation.id)
-      return locallyUpdated
-        && Date.parse(locallyUpdated.updated_at) > Date.parse(conversation.updated_at)
-        ? locallyUpdated
-        : conversation
-    })))
+    if (list.state === 'complete') {
+      // A whole list the background refresh asked for after this load stands.
+      applyConversationList(roomId, list.snapshot.items, { at: list.requestedAt, whole: true })
+    } else {
+      // An incomplete list says nothing of what it did not reach: a
+      // conversation held beyond it (one the target's own read joined) stays.
+      // Pages that kept disagreeing end this read; the background refresh
+      // reads the whole list again.
+      if (first.page) applyConversationList(roomId, first.page.items, { at: first.page.at, whole: false })
+      if (list.state === 'incomplete') listIncomplete(roomId, list.requestedAt, 'loading')
+    }
 
     const [folderPage, nextOverview] = await Promise.all([
       nextDetail.room.project_folder_id
@@ -227,7 +452,7 @@ export default function AgentGroupsPage() {
           ?? t('collab_ui.conversation.folder_unavailable')
         : null,
     )
-  }, [roomId, t])
+  }, [applyConversationList, dropRoomHandoffs, listIncomplete, roomId, t])
 
   useEffect(() => {
     loadCatalog().catch(error => toast.error(errMsg(error)))
@@ -266,7 +491,7 @@ export default function AgentGroupsPage() {
     setBoundFolderName(null)
     setOverview(null)
     setExecutionReady(false)
-    setDraftConversationId(null)
+    setConversationList(LIST_LOADING)
     void loadRoomReporting(() => !cancelled)
     return () => { cancelled = true }
   }, [loadRoomReporting])
@@ -292,18 +517,37 @@ export default function AgentGroupsPage() {
     // the page holds nothing of the Room for a second report to be about.
     if (!roomId || !isConversationAccessRefusal(error) || !roomHeld.current) return
     roomHeld.current = false
+    // Its handoffs go with it, a new conversation's too: reading the Room
+    // again is a new visit, not the old handoff coming back.
+    dropRoomHandoffs(roomId)
     setDetail(null)
     setConversations([])
     locallyCommittedConversations.current.clear()
+    wholeListAt.current = null
     setBoundFolderName(null)
     setOverview(null)
     setExecutionReady(false)
-    setDraftConversationId(null)
+    setConversationList(LIST_LOADING)
     if (searchRef.current.get('conversation')) setSearch({ room: roomId })
     void loadRoomReporting()
-  }, [loadRoomReporting, roomId, setSearch])
+  }, [dropRoomHandoffs, loadRoomReporting, roomId, setSearch])
+  /**
+   * The background refresh's reads, through the same list fact as the Room's
+   * load. A whole list settles whether the list is complete, so a target it
+   * does not hold is unavailable at once, and one that pages kept
+   * disagreeing about is not an empty list: nothing is dropped, and a target
+   * not held is judged by its own read until a whole list arrives. The
+   * server saying the list is unchanged is that list again, as of when this
+   * read was asked for: the list the server returned for that revision, not
+   * the one on the page, which may hold what other reads added.
+   */
+  const refreshConversations = useCallback((refresh: RoomConversationRefresh) => {
+    if (!roomId) return
+    if (refresh.state === 'incomplete') listIncomplete(roomId, refresh.requestedAt, 'loading')
+    else applyConversationList(roomId, refresh.items, { at: refresh.requestedAt, whole: true })
+  }, [applyConversationList, listIncomplete, roomId])
   // Only while the Room is held: a refused Room is not listed again until it loads.
-  useRoomConversationRefresh(detail ? roomId : null, setConversations, undefined, roomUnreadable)
+  useRoomConversationRefresh(detail ? roomId : null, refreshConversations, undefined, roomUnreadable)
 
   useEffect(() => {
     if (!archivedView || !roomId) return
@@ -337,22 +581,22 @@ export default function AgentGroupsPage() {
    * Start a thread, optionally carrying picked content into it.
    *
    * Deselect, rather than create: the explicit preflight opens a draft only
-   * after the user asks for it, so this only clears the composer and setup
-   * state; `upsertConversation` still binds any server-created conversation.
+   * after the user asks for it, so this opens a new draft — an entry of its
+   * own in the browser's history — and clears the setup state; its setup
+   * later makes it a conversation (`promoteDraft`).
    *
    * Starting one *without* picks drops any that were held — they were made
    * for a thread the person then abandoned, and re-arming them later would
-   * attach content to a thread nobody chose it for. Except when the unstarted
-   * thread they were made for is the one already open: pressing "New" there
-   * is a no-op, and a no-op must not destroy the draft it is looking at.
+   * attach content to a thread nobody chose it for. Pressing "New" on the
+   * unstarted draft already open is a no-op: it keeps that draft, with what
+   * is written and picked in it.
    */
   function startConversation(picks?: ThreadReferencePick[]) {
     if (!roomId) return
-    setDraftConversationId(null)
-    const alreadyOnTheirThread = !currentConversation && pendingReferences?.roomId === roomId
-    if (picks?.length) setPendingReferences({ roomId, picks })
-    else if (!alreadyOnTheirThread) setPendingReferences(null)
-    setSearch({ room: roomId, new: '1' })
+    if (startingNew && !conversationId && !picks?.length) return
+    const draft = crypto.randomUUID()
+    setPendingReferences(picks?.length ? { roomId, draft, picks } : null)
+    setSearch({ room: roomId, new: '1' }, { state: { [ROOM_DRAFT_STATE]: draft } })
     setExecutionReady(false)
   }
 
@@ -380,11 +624,98 @@ export default function AgentGroupsPage() {
   function openConversation(id: string) {
     if (!roomId) return
     setExecutionReady(false)
-    setDraftConversationId(null)
     setSearch({ room: roomId, conversation: id })
   }
 
   const currentConversation = conversations.find(item => item.id === conversationId) ?? null
+  /**
+   * A conversation the address names that the Room's list does not hold
+   * while the list is incomplete — its older pages are still being read or
+   * failed for the moment, or the refresh's pages disagreed — may simply not
+   * be loaded yet, so that alone never calls it unavailable. Its own read
+   * decides: readable and active, it joins the list and opens; refused
+   * (401/403/404) or no longer active, it is unavailable; otherwise it is not
+   * loaded this time, with a retry.
+   *
+   * A verdict belongs to one read: of this target, at this retry, for the
+   * handoffs made up to it. Leaving the target, retrying, or a new handoff
+   * (even of the same target) asks again, and a verdict for anything else —
+   * a late answer, or one from an earlier visit — is not this target's.
+   *
+   * The whole list answers only for a target the page was not yet asking
+   * about when that list was asked for (`targetAsked`): one handed over since,
+   * or whose own read was sent since — on any retry — is judged by its own
+   * read (or a whole list asked for after it). A retry ends the earlier
+   * read's verdict, not that it was asked. A refusal is never held back by this.
+   */
+  type TargetRead = { roomId: string; conversationId: string; attempt: number; handoff: number }
+  const [unlistedTarget, setUnlistedTarget] = useState<TargetRead & { state: 'checking' | 'failed' | 'unavailable' } | null>(null)
+  const [unlistedAttempt, setUnlistedAttempt] = useState(0)
+  useEffect(() => {
+    setTargetAsked(current => current?.roomId === roomId && current.conversationId === conversationId ? current : null)
+  }, [roomId, conversationId])
+  const targetVerdict = unlistedTarget && unlistedTarget.roomId === roomId && unlistedTarget.conversationId === conversationId
+    && unlistedTarget.attempt === unlistedAttempt && unlistedTarget.handoff === handoffs ? unlistedTarget : null
+  const targetAskedAt = targetAsked && targetAsked.roomId === roomId && targetAsked.conversationId === conversationId
+    ? targetAsked.at : -Infinity
+  const listJudgesTarget = conversationList.state === 'complete' && conversationList.requestedAt > targetAskedAt
+  const unlistedTargetNeedsRead = Boolean(roomId && conversationId && detail?.room.id === roomId && !currentConversation && !listJudgesTarget)
+  useEffect(() => {
+    if (!unlistedTargetNeedsRead || !roomId || !conversationId) {
+      setUnlistedTarget(null)
+      return
+    }
+    let cancelled = false
+    const requestedAt = performance.now()
+    const read: TargetRead = { roomId, conversationId, attempt: unlistedAttempt, handoff: handoffs }
+    setUnlistedTarget({ ...read, state: 'checking' })
+    setTargetAsked({ roomId, conversationId, at: requestedAt })
+    roomsApi.messages(roomId, conversationId, { limit: 1, offset: 0 }).then(page => {
+      if (cancelled) return
+      const found = page.conversation
+      if (found?.id === conversationId && found.room_id === roomId && found.status === 'active') {
+        // It exists as of this read: a whole list asked for before it does
+        // not take it back, one asked for after it is the answer.
+        applyConversationList(roomId, [found], { at: requestedAt, whole: false })
+        setUnlistedTarget(null)
+      } else {
+        setUnlistedTarget({ ...read, state: 'unavailable' })
+      }
+    }, error => {
+      if (cancelled) return
+      setUnlistedTarget({ ...read, state: isConversationAccessRefusal(error) ? 'unavailable' : 'failed' })
+    })
+    return () => { cancelled = true }
+  }, [unlistedTargetNeedsRead, roomId, conversationId, unlistedAttempt, handoffs, applyConversationList])
+  // What the page says of a named conversation it does not hold: unavailable
+  // (its own read, or the whole list, says so), not loaded this time, or
+  // still loading (no whole list yet, or its own read is out). A whole list
+  // that answers for it is the answer however many other reads of the Room
+  // are still out.
+  const missingConversation: null | 'loading' | 'failed' | 'unavailable' = !conversationId || currentConversation ? null
+    : targetVerdict?.state === 'unavailable' ? 'unavailable'
+    : !listJudgesTarget && targetVerdict?.state === 'failed' ? 'failed'
+    : !listJudgesTarget ? 'loading'
+    : 'unavailable'
+  /**
+   * A recipient handed over for a conversation found unavailable here is
+   * dropped with it — whether its own read refused it or the Room's whole
+   * list does not hold it. A later read that lists it again (a focus refresh)
+   * is not that handoff coming back; the person chooses again. A failure for
+   * the moment keeps it. Its own read judges only the handoffs made up to it:
+   * a newer handoff of the same conversation is asked about again, never
+   * dropped by an earlier answer. A whole list that answers for the target
+   * judges every handoff of it; one asked for before this page created or
+   * read the conversation, or before the handoff, keeps it.
+   */
+  const unavailableThrough = missingConversation !== 'unavailable' ? null
+    : !listJudgesTarget ? targetVerdict?.handoff ?? null
+    : Number.POSITIVE_INFINITY
+  useEffect(() => {
+    if (unavailableThrough === null || !roomId || !conversationId || detail?.room.id !== roomId) return
+    setRecipient(current => current?.roomId === roomId && current.conversationId === conversationId
+      && current.choice <= unavailableThrough ? null : current)
+  }, [unavailableThrough, roomId, conversationId, detail])
   /**
    * The picks this render hands to the composer, if any.
    *
@@ -395,17 +726,22 @@ export default function AgentGroupsPage() {
    */
   const referencesForThisThread = detail && pendingReferences
     && pendingReferences.roomId === detail.room.id
-    && (!currentConversation || draftConversationId === currentConversation.id)
+    && pendingReferences.draft !== null && pendingReferences.draft === draftInstance
     ? pendingReferences.picks
     : undefined
-  const upsertConversation = useCallback((conversation: RoomConversationRecord) => {
-    locallyCommittedConversations.current.set(conversation.id, conversation)
+  /** Records a conversation the page created, sent into or read, without opening it. */
+  const listConversation = useCallback((conversation: RoomConversationRecord) => {
+    locallyCommittedConversations.current.set(conversation.id, { conversation, at: performance.now() })
     // A send or draft that finishes after a switch belongs to the Room it was
     // made in: loadRoom restores it there, and it must not bind to this one.
-    if (conversation.room_id !== searchRef.current.get('room')) return
+    if (conversation.room_id !== searchRef.current.get('room')) return false
     setConversations(current => sortConversationsNewestFirst(current.some(item => item.id === conversation.id)
       ? current.map(item => item.id === conversation.id ? { ...item, ...conversation } : item)
       : [...current, conversation]))
+    return true
+  }, [])
+  const upsertConversation = useCallback((conversation: RoomConversationRecord) => {
+    if (!listConversation(conversation)) return
     // Bind the server-returned Conversation so subsequent sends continue the
     // selected thread rather than changing the URL on every refresh.
     //
@@ -419,7 +755,31 @@ export default function AgentGroupsPage() {
       next.delete('new')
       return next
     }, { replace: true })
-  }, [setSearch])
+  }, [listConversation, setSearch])
+  /**
+   * The one place a new-conversation draft becomes a conversation: its own
+   * setup answered with `conversation`, and `draft` — the draft that setup
+   * was started in — is still the one shown. Its entry of the history is
+   * rewritten in place and keeps the draft's identity, so what was handed to
+   * the draft and what was written in it go with it. A setup that answers
+   * after the person left that draft — back or forward in the history, to
+   * another conversation or a new draft — only lists the conversation: it
+   * never rewrites the address now shown, nor what is shown there.
+   */
+  const promoteDraft = useCallback((conversation: RoomConversationRecord, draft: string | null) => {
+    if (draft === null || draft !== draftInstanceRef.current || searchRef.current.get('new') !== '1') {
+      listConversation(conversation)
+      return
+    }
+    if (!listConversation(conversation)) return
+    setSearch(current => {
+      const next = new URLSearchParams(current)
+      next.set('conversation', conversation.id)
+      next.delete('new')
+      return next
+    }, { replace: true, state: { ...entryStateRef.current, [ROOM_DRAFT_STATE]: draft } })
+    setExecutionReady(false)
+  }, [listConversation, setSearch])
 
   const projectName = projects.find(project => project.id === (detail?.room.project_id ?? projectFilter))?.name
   const titleOf = (target: Pick<Room, 'title'>) => roomTitle(target, projectName)
@@ -509,6 +869,16 @@ export default function AgentGroupsPage() {
     </header>
   )
 
+  // The list is incomplete, said beside it, with a retry of the list alone.
+  const olderConversationsNotice = conversationList.state === 'failed' && (
+    <div role="alert" className="flex flex-wrap items-center gap-2 px-2 py-1 text-xs">
+      <span className="min-w-0 flex-1 text-destructive">{t('collab_ui.room.older_conversations_failed')}</span>
+      <Button variant="outline" size="sm" className="max-md:min-h-[44px]" disabled={roomLoading} onClick={() => void loadRoomReporting()}>
+        {t('collab_ui.common.retry')}
+      </Button>
+    </div>
+  )
+
   // ── One Room: its conversations, or its members ─────────────────────────
   if (!inConversation) {
     // Only someone who can delete here sees the bin; the server refuses others too.
@@ -579,6 +949,7 @@ export default function AgentGroupsPage() {
             />
           </Card>
         ) : (
+          <>
           <nav aria-label={t('collab_ui.room.tab_conversations')} className="flex flex-col gap-3">
             {conversations.map(conversation => (
               <Card key={conversation.id} className="mb-0 flex items-center gap-1 py-0 pl-0 pr-2">
@@ -605,6 +976,8 @@ export default function AgentGroupsPage() {
               </Card>
             ))}
           </nav>
+          {olderConversationsNotice}
+          </>
         )}
         <ConfirmDialog
           open={conversationToDelete?.room_id === detail.room.id}
@@ -630,7 +1003,9 @@ export default function AgentGroupsPage() {
   return (
     <div data-conversation-shortcut-context className="project-room-conversation flex min-w-0 flex-col gap-4 p-4 md:p-6 lg:h-full lg:min-h-0 lg:overflow-hidden">
       {mobile && <MobileConversationNavigation
-        title={currentConversation?.title || t('collab_ui.conversation.new')}
+        title={currentConversation?.title || t(missingConversation === 'unavailable' ? 'collab_ui.conversation.unavailable_title'
+          : missingConversation === 'failed' ? 'collab_ui.conversation.target_not_loaded_title'
+          : missingConversation ? 'collab_ui.common.loading' : 'collab_ui.conversation.new')}
         room={titleOf(detail.room)} audience={visibility} conversationAudience={conversationAudience}
         conversations={conversations} selected={conversationId} unread={unreadConversations}
         onSelect={openConversation} onNew={() => startConversation()}
@@ -640,6 +1015,7 @@ export default function AgentGroupsPage() {
       >
         <Button asChild size="sm" variant="ghost"><Link to={roomListHref()}>{t('collab_ui.room.tab_conversations')}</Link></Button>
         <Button asChild size="sm" variant="ghost"><Link to={roomListHref('members')}><Users className="size-4" />{t('collab_ui.conversation.members_link')}</Link></Button>
+        {olderConversationsNotice}
         <RoomProjectStatePanel overview={overview} />
       </MobileConversationNavigation>}
       {(overview?.attention.length ?? 0) > 0 && <div className="conversation-mobile-attention max-h-[20dvh] shrink-0 overflow-y-auto px-2 lg:hidden"><RoomProjectStatePanel overview={overview} /></div>}
@@ -683,6 +1059,7 @@ export default function AgentGroupsPage() {
                 </button>
               ))}
             </nav>
+            {!mobile && olderConversationsNotice}
           </Card>
           <aside aria-label={t('collab_ui.conversation.project_state')} className="hidden max-h-[20dvh] shrink-0 overflow-y-auto overscroll-y-contain lg:block xl:hidden">
             <RoomProjectStatePanel overview={overview} />
@@ -691,7 +1068,29 @@ export default function AgentGroupsPage() {
 
         <main aria-label="Conversation" className="conversation-main min-w-0 lg:min-h-0 lg:overflow-hidden">
           <Card className="conversation-card mb-0 flex h-[calc(100dvh-12rem)] min-h-[280px] flex-col overflow-hidden lg:h-full lg:min-h-0">
-            {!currentConversation && conversations.length > 0 && !startingNew ? (
+            {missingConversation === 'loading' ? (
+              <div role="status" className="m-auto flex items-center gap-2 p-4 text-sm text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />{t('collab_ui.conversation.target_loading')}
+              </div>
+            ) : missingConversation === 'failed' ? (
+              // Not read this time, which says nothing about access: no editor
+              // until its own read succeeds, and a retry of that read.
+              <div role="alert" className="m-auto max-w-sm space-y-3 p-4 text-center text-sm">
+                <p>{t('collab_ui.conversation.target_not_loaded')}</p>
+                <Button size="sm" variant="outline" className="max-md:min-h-[44px]" onClick={() => setUnlistedAttempt(attempt => attempt + 1)}>
+                  {t('collab_ui.common.retry')}
+                </Button>
+              </div>
+            ) : missingConversation === 'unavailable' ? (
+              // A conversation the address names but this person cannot see
+              // here — archived, deleted, refused or never theirs. Never a new
+              // draft in its place: what they write would go somewhere they
+              // did not choose. They go back and choose again.
+              <div role="alert" className="m-auto max-w-sm space-y-3 p-4 text-center text-sm">
+                <p>{t('collab_ui.conversation.unavailable')}</p>
+                <Button asChild size="sm" variant="outline"><Link to={roomListHref()}>{t('collab_ui.conversation.unavailable_back')}</Link></Button>
+              </div>
+            ) : !currentConversation && conversations.length > 0 && !startingNew ? (
               <div className="m-auto text-sm text-muted-foreground">{t('collab_ui.conversation.choose')}</div>
             ) : (
               <>
@@ -729,11 +1128,19 @@ export default function AgentGroupsPage() {
                     )}
                   </div>
                 </div>
+                {currentConversation?.status === 'active' && <div className="shrink-0 border-b border-border px-4 py-2">
+                  <ObjectNoteReferences kind="conversation" id={currentConversation.id}
+                    path={`/projects/${encodeURIComponent(detail.room.project_id)}/rooms?room=${encodeURIComponent(detail.room.id)}&conversation=${encodeURIComponent(currentConversation.id)}`} />
+                </div>}
                 {/* The conversation itself is the shared module the Project
                     chat panel also renders; this page adds only what is the
                     page's — run settings and per-agent backends. Where a
                     message goes is shown and chosen in the composer. */}
                 <ConversationSurface
+                  // Each draft is its own: another draft, or a conversation
+                  // this draft did not become, starts with nothing written,
+                  // chosen or set up in it.
+                  draftId={draftInstance ?? undefined}
                   spaceId={detail?.room.space_id}
                   roomId={detail.room.id}
                   // Null while the user is choosing the execution context
@@ -749,11 +1156,9 @@ export default function AgentGroupsPage() {
                       roomId={detail.room.id}
                       sessionId={currentConversation?.id ?? null}
                       detail={detail}
-                      onConversationCreated={conversation => {
-                        setDraftConversationId(conversation.id)
-                        upsertConversation(conversation)
-                        setExecutionReady(false)
-                      }}
+                      // `draftInstance` is this render's: the draft the setup
+                      // was started in.
+                      onConversationCreated={conversation => promoteDraft(conversation, draftInstance)}
                       onNewConversation={() => startConversation()}
                       onReadyChange={setExecutionReady}
                       onSummaryChange={setExecutionSummary}
@@ -769,6 +1174,11 @@ export default function AgentGroupsPage() {
                   onConversationUpdated={upsertConversation}
                   onReadError={roomUnreadable}
                   siblingConversations={conversations}
+                  recipientAgentId={recipient && recipient.roomId === detail.room.id
+                    && atRecipientTarget(recipient, roomId, currentConversation?.id ?? null, draftInstance)
+                    ? recipient.agentId : undefined}
+                  recipientChoice={recipient?.choice}
+                  onClearRecipient={() => setRecipient(null)}
                   // The same handoff import continuation uses: the picks
                   // remain in the Room-keyed draft until the user sends or
                   // discards them. Abandoning an unstarted draft leaves no
@@ -779,7 +1189,6 @@ export default function AgentGroupsPage() {
                     // `currentConversation` back to null and the same reference
                     // silently attaches to a second thread nobody picked it for.
                     if (referencesForThisThread) setPendingReferences(null)
-                    if (referencesForThisThread) setDraftConversationId(null)
                   }}
                   onBeforeContinue={async () => {
                     const refreshed = await projectsApi.getOverview(detail.room.project_id).catch(() => null)
@@ -799,6 +1208,23 @@ export default function AgentGroupsPage() {
     </div>
   )
 }
+
+/**
+ * Whether the page's conversation list is whole: still to come (`loading`),
+ * its older pages not read this time (`failed`), or every conversation the
+ * viewer may see as of when it was asked for (`complete`).
+ */
+type ConversationListFact = { state: 'loading' | 'failed' } | { state: 'complete'; requestedAt: number }
+const LIST_LOADING: ConversationListFact = { state: 'loading' }
+const LIST_FAILED: ConversationListFact = { state: 'failed' }
+
+/** Whether `whole`, the newest whole list applied, is of `roomId` and was asked for after `at`. */
+function answeredSince(whole: { roomId: string; at: number } | null, roomId: string, at: number) {
+  return whole?.roomId === roomId && whole.at > at
+}
+
+/** The entry's history state naming the new-conversation draft it holds (see `draftInstance`). */
+const ROOM_DRAFT_STATE = 'roomDraft'
 
 function BackToRooms({ href, label }: { href: string; label: string }) {
   return (

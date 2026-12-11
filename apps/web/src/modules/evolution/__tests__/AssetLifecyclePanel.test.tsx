@@ -30,6 +30,16 @@ const asset = {
 }
 
 describe('AssetLifecyclePanel', () => {
+  it('allows retry when evaluation cases cannot be loaded', async () => {
+    evolutionApiMock.evaluationCases.mockRejectedValueOnce(new Error('Cases unavailable')).mockResolvedValue([])
+    render(<AssetLifecyclePanel asset={asset} versions={[]} evaluations={[]} onReload={vi.fn()} />)
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('Cases unavailable')
+    await userEvent.click(within(alert).getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText(/No evaluation cases/i)).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('creates a draft candidate from the version lifecycle UI', async () => {
     const user = userEvent.setup({ delay: null })
     const onReload = vi.fn().mockResolvedValue(undefined)

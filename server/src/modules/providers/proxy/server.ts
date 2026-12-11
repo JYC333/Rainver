@@ -1,15 +1,17 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
-import { connect, type AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { Duplex, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ServerConfig } from "../../../config.js";
 import {
   ProviderCommandValidationError,
+  ProviderSendBindingChangedError,
   resolveProviderCommandStore,
   type ProviderCommandStore,
 } from "../commands/store.js";
 import {
+  leaseSendBindingHolds,
   providerProxyLeases,
   setProviderProxyBaseUrlForProcess,
   type ResolvedProviderProxyLease,
@@ -19,9 +21,16 @@ import {
 import { subscriptionEgressLeases } from "./subscriptionEgress.js";
 import { modelOnlyRequestRefusal, parseRequestJson } from "./modelOnlyPolicy.js";
 import {
+  directFetch,
   fetchWithNetworkProfile,
-  resolveNetworkProfileRepository,
+  providerNetworkBinding,
+  type NetworkRoute,
+  type ResolvedNetworkProfile,
 } from "../../networkProfiles/index.js";
+import type { Queryable } from "../../routeUtils/common.js";
+import { CredentialSpendDeniedError, lockAutomationCredentialSpend } from "../../policy/credentialSpend.js";
+import { SpaceExternalEgressDenied } from "../../retrieval/egress/egressPolicy.js";
+import { readSpaceRetrievalSettings } from "../../retrieval/settings.js";
 import {
   recordAttributedUsageObservation as recordUsage,
   resolveUsageObservationAttribution as resolveUsageAttribution,
@@ -63,6 +72,9 @@ interface ProviderProxyServerDeps {
     attribution: UsageAttribution,
   ) => Promise<void>;
   fetch?: typeof fetch;
+  /** The Provider's network binding now (`providerNetworkBinding`); a test may supply its own. */
+  networkBinding?: NetworkBindingReader;
+  connectSubscription?: (options: { host: string; port: number }) => ReturnType<typeof connect>;
 }
 
 export async function startProviderProxyServer(
@@ -77,7 +89,9 @@ export async function startProviderProxyServer(
       resolveUsageAttribution: deps.resolveUsageAttribution,
       recordUsageObservation: deps.recordUsageObservation,
       fetch: deps.fetch,
+      networkBinding: deps.networkBinding,
     }).catch(() => {
+      if (response.destroyed) return;
       if (!response.headersSent) {
         sendJson(response, 502, { error: "provider_proxy_failed" });
       } else {
@@ -85,7 +99,12 @@ export async function startProviderProxyServer(
       }
     });
   });
-  server.on("connect", (request, client, head) => handleSubscriptionConnect(request, client, head));
+  const clients = new Set<Socket>();
+  server.on("connection", (client) => {
+    clients.add(client);
+    client.once("close", () => clients.delete(client));
+  });
+  server.on("connect", (request, client, head) => handleSubscriptionConnect(request, client, head, deps.connectSubscription ?? connect));
 
   const host = config.providerProxyListenHost;
   // Port 0 is the OS-assigned port. A published, therefore
@@ -99,34 +118,56 @@ export async function startProviderProxyServer(
     config.providerProxyExternalBaseUrl,
   );
   subscriptionEgressLeases.setBaseUrl(`http://${config.sandboxRunnerServerHost}:${address.port}`);
+  let closing: Promise<void> | undefined;
   return {
     baseUrl,
-    close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((err) => {
-          setProviderProxyBaseUrlForProcess(null, null);
-          subscriptionEgressLeases.setBaseUrl(null);
-          return err ? reject(err) : resolve();
-        }),
-      ),
+    close: () => closing ??= new Promise<void>((resolve, reject) => {
+      server.close((err) => {
+        setProviderProxyBaseUrlForProcess(null, null);
+        subscriptionEgressLeases.setBaseUrl(null);
+        return err ? reject(err) : resolve();
+      });
+      // Includes CONNECT sockets, which HTTP's closeAllConnections skips.
+      for (const client of clients) client.destroy();
+    }),
   };
 }
 
-function handleSubscriptionConnect(request: IncomingMessage, client: Duplex, head: Buffer): void {
+const SUBSCRIPTION_CONNECT_TIMEOUT_MS = 15_000;
+
+function handleSubscriptionConnect(
+  request: IncomingMessage,
+  client: Duplex,
+  head: Buffer,
+  dial: NonNullable<ProviderProxyServerDeps["connectSubscription"]>,
+): void {
+  // The HTTP server hands ownership of the socket to the CONNECT handler.
+  client.on("error", () => client.destroy());
   const auth = basicProxyAuth(request.headers["proxy-authorization"]);
   const target = connectTarget(request.url);
   if (!auth || !target || !subscriptionEgressLeases.authorize(auth.id, auth.token, target.host, target.port)) {
     client.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=subscription-egress\r\n\r\n");
     return;
   }
-  const upstream = connect({ host: target.host, port: target.port });
+  const upstream = dial({ host: target.host, port: target.port });
+  const connectDeadline = setTimeout(() => upstream.destroy(), SUBSCRIPTION_CONNECT_TIMEOUT_MS);
+  connectDeadline.unref();
   upstream.once("connect", () => {
+    clearTimeout(connectDeadline);
+    if (client.destroyed) {
+      upstream.destroy();
+      return;
+    }
     client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
     if (head.length) upstream.write(head);
     client.pipe(upstream); upstream.pipe(client);
   });
   upstream.once("error", () => client.destroy());
-  client.once("error", () => upstream.destroy());
+  client.once("close", () => upstream.destroy());
+  upstream.once("close", () => {
+    clearTimeout(connectDeadline);
+    if (!upstream.readableEnded) client.destroy();
+  });
 }
 
 function basicProxyAuth(value: string | undefined): { id: string; token: string } | null {
@@ -160,6 +201,7 @@ async function handleProviderProxyRequest(
       attribution: UsageAttribution,
     ) => Promise<void>;
     fetch?: typeof fetch;
+    networkBinding?: NetworkBindingReader;
   },
 ): Promise<void> {
   const parsed = new URL(request.url ?? "/", "http://provider-proxy.local");
@@ -183,16 +225,8 @@ async function handleProviderProxyRequest(
   }
   const usageSequence = ++lease.usage_sequence;
 
-  let apiKey: string;
-  try {
-    const commandStore = deps.commandStore ?? resolveProviderCommandStore(config);
-    apiKey = await commandStore.resolveProviderApiKey(lease.space_id, lease.provider_id);
-  } catch (error) {
-    const status = error instanceof ProviderCommandValidationError ? 400 : 404;
-    sendJson(response, status, { error: "provider_proxy_credential_unavailable" });
-    return;
-  }
-
+  // The body first: a client may hold it back for as long as it likes, so nothing that authorizes the send is
+  // read before it is complete. The send admission below runs after it and after every check of the request.
   const body = await readBody(request);
   const upstreamPath = `/${parts.slice(2).join("/")}`;
   // Parsed once, only for a lease that judges the body; an ordinary lease forwards it untouched.
@@ -226,40 +260,180 @@ async function handleProviderProxyRequest(
     ? await deps.resolveUsageAttribution(attributionObservation)
     : await resolveUsageAttribution(config, attributionObservation);
   const upstreamUrl = upstreamRequestUrl(lease.upstream_base_url, upstreamPath, parsed.search);
-  const fetchImpl = await fetchForLease(config, lease, deps.fetch);
-  const upstream = await fetchImpl(upstreamUrl, {
-    method: request.method ?? "GET",
-    headers: upstreamHeaders(route, request, apiKey),
-    body: methodMayHaveBody(request.method) ? body : undefined,
-  });
+  // The lease itself, first: revoked (its Host, its Run, by id) or expired while the body was awaited, nothing is sent.
+  if (!deps.leaseRegistry.isLive(lease)) {
+    sendJson(response, 401, { error: "provider_proxy_token_invalid" });
+    return;
+  }
+  // The send admission, read last before the request leaves and after the body and every check of it, in one short
+  // transaction (`resolveProviderApiKey` with an admission): the Provider and its grant in the lease's Space held as
+  // they stand now and still resolving to the lease's own target (`leaseSendBindingHolds`), then — on the same
+  // transaction, in the send gates' order Provider → grant → profile — the network profile the grant names held and
+  // the transport the send takes chosen from it (`leaseSendTransport`), then the credential. The request leaves on
+  // that transport alone, after the commit, with the lease live once more. A change of the endpoint, model, route or
+  // key committed while the body was awaited is seen here and nothing is sent; one committed after this admission
+  // does not recall a send already admitted. No transaction is held across the upstream wait.
+  const readBinding = deps.networkBinding ?? ((tx, spaceId, providerId, url) => providerNetworkBinding(tx, spaceId, providerId, url, { lock: true }));
+  const launchId = lease.launch_id;
+  let transport: typeof fetch | null = null;
+  let apiKey: string;
+  try {
+    const commandStore = deps.commandStore ?? resolveProviderCommandStore(config);
+    apiKey = await commandStore.resolveProviderApiKey(lease.space_id, lease.provider_id, {
+      ...(launchId !== null && {
+        beforeProvider: async tx => {
+          // Use Delivery's lock order so the Space settings writer and this
+          // admission are ordered before any Run or Provider rows are held.
+          await tx.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`runtime-egress-settings:${lease.space_id}`]);
+          // Claim, cancellation and settlement change the Run before the attempt. Hold the Run
+          // before Provider and route rows, as reads that hold both already do.
+          const { rows } = await tx.query<{ status: string }>(
+            "SELECT status FROM runs WHERE space_id = $1 AND id = $2 FOR SHARE",
+            [lease.space_id, lease.run_id],
+          );
+          if (rows[0]?.status !== "running") throw new ProviderProxyLaunchInactiveError();
+          // Automation archive/fire take the exclusive settings lock before
+          // their Automation and grant rows. Hold only the qualifying grant
+          // here, before any Provider rows, for the rest of this admission.
+          if (lease.automation_grant_root_run_id !== null) {
+            await lockAutomationCredentialSpend(tx, lease.space_id, lease.automation_grant_root_run_id);
+          }
+        },
+      }),
+      holds: provider => leaseSendBindingHolds(lease, provider),
+      route: async tx => {
+        const selected = leaseSendTransport(lease, await readBinding(tx, lease.space_id, lease.provider_id, lease.upstream_base_url));
+        if (launchId !== null) {
+          // Resume bind can hold Provider rows before writing the attempt. Read the latest committed
+          // binding here without an attempt row lock. This read admits the launch as of its snapshot.
+          const { rows } = await tx.query<{ launch_id: string | null; status: string; cancel_requested_at: Date | null }>(
+            `SELECT launch_id, status, cancel_requested_at FROM run_attempts
+              WHERE space_id = $1 AND run_id = $2 ORDER BY attempt_number DESC LIMIT 1`,
+            [lease.space_id, lease.run_id],
+          );
+          const attempt = rows[0];
+          if (attempt?.launch_id !== launchId || attempt.status !== "running" || attempt.cancel_requested_at !== null) {
+            throw new ProviderProxyLaunchInactiveError();
+          }
+          // leaseSendTransport already proved a local lease still takes its
+          // bound direct route. An external lease lacks the local model and
+          // redirect guarantees even if its current profile sends directly.
+          if (!lease.local_destination && !(await readSpaceRetrievalSettings(tx, lease.space_id)).externalEgressEnabled) {
+            throw new SpaceExternalEgressDenied();
+          }
+        }
+        transport = selected;
+      },
+    });
+  } catch (error) {
+    if (error instanceof CredentialSpendDeniedError) {
+      sendJson(response, 403, { error: "provider_proxy_automation_grant_missing" });
+      return;
+    }
+    if (error instanceof ProviderProxyLaunchInactiveError) {
+      sendJson(response, 403, { error: "provider_proxy_launch_inactive" });
+      return;
+    }
+    if (error instanceof SpaceExternalEgressDenied) {
+      sendJson(response, 403, { error: "provider_proxy_external_egress_disabled" });
+      return;
+    }
+    if (error instanceof ProviderSendRouteChangedError) {
+      sendJson(response, 403, { error: "provider_proxy_route_changed" });
+      return;
+    }
+    if (error instanceof ProviderSendBindingChangedError) {
+      sendJson(response, 403, { error: "provider_proxy_binding_changed" });
+      return;
+    }
+    const status = error instanceof ProviderCommandValidationError ? 400 : 404;
+    sendJson(response, status, { error: "provider_proxy_credential_unavailable" });
+    return;
+  }
+  // No route was admitted with the credential (a store that did not run the admission): nothing is sent.
+  const admitted = transport as typeof fetch | null;
+  if (!admitted) {
+    sendJson(response, 403, { error: "provider_proxy_binding_changed" });
+    return;
+  }
+  const fetchImpl = deps.fetch ?? admitted;
+  const client = new AbortController();
+  const onClose = () => {
+    if (!response.writableFinished) client.abort();
+  };
+  response.once("close", onClose);
+  try {
+    if (response.destroyed) return;
+    // The last check before the request leaves, with no await between it and the send: a lease revoked or expired
+    // while the credential was being resolved sends nothing.
+    if (!deps.leaseRegistry.isLive(lease)) {
+      sendJson(response, 401, { error: "provider_proxy_token_invalid" });
+      return;
+    }
+    const upstream = await fetchImpl(upstreamUrl, {
+      signal: client.signal,
+      method: request.method ?? "GET",
+      headers: upstreamHeaders(route, request, apiKey),
+      body: methodMayHaveBody(request.method) ? body : undefined,
+      // A local destination is the upstream it names: a redirect elsewhere is not followed, nor passed on.
+      ...(lease.local_destination ? { redirect: "manual" as const } : {}),
+    });
+    if (lease.local_destination && (upstream.type === "opaqueredirect" || (upstream.status >= 300 && upstream.status < 400))) {
+      await upstream.body?.cancel().catch(() => undefined);
+      sendJson(response, 502, { error: "provider_proxy_redirect_refused" });
+      return;
+    }
 
-  await forwardUpstreamResponse(
-    config,
-    response,
-    upstream,
-    lease,
-    usageSequence,
-    attribution,
-    deps.recordUsageObservation,
-  );
+    await forwardUpstreamResponse(
+      config,
+      response,
+      upstream,
+      lease,
+      usageSequence,
+      attribution,
+      deps.recordUsageObservation,
+    );
+  } finally {
+    response.off("close", onClose);
+  }
 }
 
-async function fetchForLease(
-  config: ServerConfig,
-  lease: { space_id: string; network_profile_id: string | null },
-  override?: typeof fetch,
-): Promise<typeof fetch> {
-  if (override) return override;
-  // A lease without a network profile is intentionally a direct egress route.
-  // Do not ask the network-profile repository to resolve a null profile: that
-  // turns local provider proxy tests (and local development) into a database
-  // dependency and can hang before the upstream request is made.
-  if (!lease.network_profile_id) return globalThis.fetch;
-  const profile = await resolveNetworkProfileRepository(config).resolve(
-    lease.space_id,
-    lease.network_profile_id,
-  );
-  return fetchWithNetworkProfile(profile);
+class ProviderProxyLaunchInactiveError extends Error {}
+
+type NetworkBindingReader = (db: Queryable, spaceId: string, providerId: string, url: string) => Promise<{
+  profileId: string | null; digest: string | null; route: NetworkRoute; profile: ResolvedNetworkProfile | null;
+}>;
+
+/** A send refused because the route its lease was admitted on no longer holds (`leaseSendTransport`). */
+class ProviderSendRouteChangedError extends Error {
+  constructor() {
+    super("The Provider's network route changed since this lease was minted");
+    this.name = "ProviderSendRouteChangedError";
+  }
+}
+
+/**
+ * The transport one send takes, chosen from the network binding read (and held) in the send's own admission
+ * transaction. A lease judged local holds only on the route it was judged on: the profile the Provider's grant names
+ * still the one it was minted on, with the same values, reaching the upstream directly — and it then goes over an
+ * explicit direct connection (`directFetch`), never a proxy the process environment sets. Rerouted since (another
+ * profile, a changed proxy or bypass list, a deleted profile) it is refused, never sent over the new route under the
+ * old local authorization; a local lease is never turned into a proxied send. Any other lease takes the route its
+ * grant's profile gives now (`fetchWithNetworkProfile` on the values just held), never one read before the admission;
+ * a profile named but no longer readable vouches for no route and is refused.
+ */
+function leaseSendTransport(
+  lease: Pick<ResolvedProviderProxyLease, "local_destination" | "network_profile_id" | "network_profile_digest">,
+  network: Awaited<ReturnType<NetworkBindingReader>>,
+): typeof fetch {
+  if (lease.local_destination) {
+    if (network.route !== "direct" || network.profileId !== lease.network_profile_id || network.digest !== lease.network_profile_digest) {
+      throw new ProviderSendRouteChangedError();
+    }
+    return directFetch;
+  }
+  if (network.profileId && !network.profile) throw new ProviderSendRouteChangedError();
+  return fetchWithNetworkProfile(network.profile);
 }
 
 function providerProxyRoute(value: string | undefined): ProviderProxyRoute | null {
@@ -428,8 +602,12 @@ async function recordProviderProxyUsage(
 ): Promise<void> {
   if (!upstream.ok) return;
   const observation = providerProxyUsageObservation(lease, metadata, usageSequence);
-  if (recordUsageObservation) await recordUsageObservation(observation, attribution);
-  else await recordUsage(config, observation, attribution);
+  try {
+    if (recordUsageObservation) await recordUsageObservation(observation, attribution);
+    else await recordUsage(config, observation, attribution);
+  } catch {
+    console.warn("[provider-proxy] failed to record upstream usage");
+  }
 }
 
 function providerProxyUsageObservation(

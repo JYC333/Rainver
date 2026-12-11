@@ -6,19 +6,29 @@ import { resetTables } from "./support/resetTables.js";
 import {
   PgSourcePostProcessingRepository,
   SOURCE_POST_PROCESSING_TASK_TYPE,
+  SOURCE_POST_PROCESSING_EVENT_JOB_TYPE,
   normalizeActions,
   normalizeInputConfig,
   normalizeTriggerConfig,
+  sourceRuleExecutionFingerprint,
   type SourcePostProcessingRunOut,
 } from "../src/modules/sources/postProcessing/repository.js";
+import type { CredentialSpendBasis } from "../src/modules/policy/credentialSpend.js";
 import { withQueryableTransaction } from "../src/modules/routeUtils/common.js";
+import { PgArtifactRepository } from "../src/modules/artifacts/repository.js";
+import { PgRunRepository } from "../src/modules/runs/repository.js";
+import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
+import { PgJobQueueRepository } from "../src/modules/jobs/repository.js";
+import { registerSourcePostProcessingHandler } from "../src/modules/sources/postProcessing/job.js";
 import type { SourceConnectionRow } from "../src/modules/sources/sourceRepositoryRows.js";
 import { loadConfig, type ServerConfig } from "../src/config.js";
 import { SourcePostProcessingService } from "../src/modules/sources/postProcessing/service.js";
+import { SourceExtractionWorker } from "../src/modules/sources/extractionWorker.js";
 import { PgSourcesRepository } from "../src/modules/sources/repository.js";
 import { enqueueDueSourcePostProcessingRules } from "../src/modules/sources/postProcessing/scheduler.js";
 import { ProjectResearchInitialIntakeCoordinator } from "../src/modules/projectResearch/pipeline/initialIntakeCoordinator.js";
 import { seedMainlineRoomsForAllProjects, seedRun, seedSpaceMember } from "./support/domainSeeds.js";
+import { claimJobForHandler } from "./support/jobClaim.js";
 
 const SPACE = "11111111-1111-4111-8111-111111111111";
 const OWNER = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -240,6 +250,242 @@ describe("source post-processing repository queue helpers", () => {
 });
 
 describe("source post-processing repository (real Postgres)", () => {
+  it("queues a deep-analysis follow-up appended after extraction was claimed", async () => {
+    if (!db.available) return;
+    const itemId = await seedItem("Follow-up candidate", "2026-07-01T00:00:00.000Z");
+    const jobId = randomUUID();
+    async function setupFollowUp(name: string, trigger: "schedule" | "manual", pinConfiguration: boolean) {
+      const rule = await repo().createRule({
+        spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+        name, triggerType: trigger,
+        triggerConfig: normalizeTriggerConfig(trigger === "schedule" ? { cron: "0 9 * * *", timezone: "UTC" } : null, trigger),
+        inputConfig: normalizeInputConfig(null), actions: normalizeActions(null), createdByUserId: OWNER,
+      });
+      const run = await repo().createRun({
+        spaceId: SPACE, ruleId: rule.id, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+        triggeredByUserId: OWNER, triggerType: trigger, inputItemIds: [itemId],
+        inputEvidenceIds: [], cursorBefore: null, cursorAfter: null,
+      });
+      const fingerprint = pinConfiguration ? sourceRuleExecutionFingerprint((await repo().getRule(SPACE, rule.id))!) : undefined;
+      return {
+        phase: "deep_analysis",
+        source_post_processing_rule_id: rule.id,
+        source_post_processing_run_id: run.id,
+        trigger_type: trigger,
+        triggered_by_user_id: OWNER,
+        expected_rule_fingerprint: fingerprint,
+      };
+    }
+    const original = await setupFollowUp("Original", "schedule", false);
+    const appended = await setupFollowUp("Appended", "manual", true);
+    const legacy = await setupFollowUp("Legacy follow-up", "manual", true);
+    let mergedJobIds: string[] | undefined;
+    await db.pool.query(
+      `INSERT INTO extraction_jobs (id, space_id, connection_id, source_item_id, job_type, status, metadata_json, created_at)
+       VALUES ($1, $2, $3, $4, 'extract_text', 'pending', $5, now())`,
+      [jobId, SPACE, CONNECTION, itemId, {
+        source_post_processing_followups: [
+          { ...original, trigger_type: "manual" },
+          original,
+          { ...legacy, trigger_type: undefined, triggered_by_user_id: undefined },
+        ],
+      }],
+    );
+    const extraction = vi.spyOn(
+      SourceExtractionWorker.prototype as unknown as { executeTextExtraction: () => Promise<void> },
+      "executeTextExtraction",
+    ).mockImplementationOnce(async () => {
+      mergedJobIds = await repo().queueFullTextExtractionForItems({
+        spaceId: SPACE,
+        connection: sourceConnection(),
+        itemIds: [itemId],
+        metadata: {
+          source_post_processing_followups: [appended],
+        },
+      });
+    });
+    try {
+      const worker = new SourceExtractionWorker(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+      const result = await worker.runPendingJob(jobId, SPACE);
+      expect(result).toMatchObject({ status: "succeeded" });
+      expect(mergedJobIds).toEqual([jobId]);
+      const followUps = await db.pool.query(
+        "SELECT id, user_id, payload_json FROM jobs WHERE space_id = $1 AND job_type = $2",
+        [SPACE, SOURCE_POST_PROCESSING_EVENT_JOB_TYPE],
+      );
+      expect(followUps.rows).toHaveLength(3);
+      for (const followup of [original, appended, legacy]) {
+        const job = followUps.rows.find(row => row.payload_json.rule_id === followup.source_post_processing_rule_id);
+        expect(job?.user_id).toBe(OWNER);
+        expect(job?.payload_json).toMatchObject({
+          phase: "deep_analysis", source_channel_id: CONNECTION, source_item_ids: [itemId],
+          trigger_type: followup.trigger_type, source_post_processing_run_id: followup.source_post_processing_run_id,
+          expected_rule_fingerprint: followup.expected_rule_fingerprint ?? null,
+        });
+        const parent = await db.pool.query("SELECT output_job_ids_json FROM source_post_processing_runs WHERE id=$1", [followup.source_post_processing_run_id]);
+        expect(parent.rows[0]?.output_job_ids_json).toEqual([job?.id]);
+      }
+    } finally {
+      extraction.mockRestore();
+    }
+  });
+
+  it("admits legacy and pinned deep-analysis jobs only for their parent Run's rule, channel, and Project", async () => {
+    if (!db.available) return;
+    const item = await seedItem("Deep analysis candidate", "2026-07-01T00:00:00.000Z");
+    const inputConfig = normalizeInputConfig({ deep_analysis: { enabled: true } });
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null,
+      name: "Deep analysis", triggerType: "manual",
+      triggerConfig: normalizeTriggerConfig(null, "manual"),
+      inputConfig, actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const parent = await repo().createRun({
+      spaceId: SPACE, ruleId: rule.id, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null,
+      triggeredByUserId: OWNER, triggerType: "manual", inputItemIds: [item],
+      inputEvidenceIds: [], cursorBefore: null, cursorAfter: null,
+    });
+    const fingerprint = sourceRuleExecutionFingerprint((await repo().getRule(SPACE, rule.id))!);
+    const registry = new JobHandlerRegistry();
+    registerSourcePostProcessingHandler(registry, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+    async function dispatch(overrides: Record<string, unknown> = {}, userId: string | null = OWNER) {
+      const job = await new PgJobQueueRepository(db.pool).enqueue({
+        job_type: SOURCE_POST_PROCESSING_EVENT_JOB_TYPE, space_id: SPACE, user_id: userId,
+        payload: {
+          phase: "deep_analysis", trigger_type: "manual", rule_id: rule.id, source_channel_id: CONNECTION,
+          source_item_ids: [item], source_post_processing_run_id: parent.id, ...overrides,
+        },
+      });
+      expect(await registry.dispatch(await claimJobForHandler(db.pool, job.id))).toMatchObject({
+        status: "skipped", source_post_processing_run_id: null,
+      });
+    }
+    const collectInputBatch = PgSourcePostProcessingRepository.prototype.collectInputBatch;
+    const collect = vi.spyOn(PgSourcePostProcessingRepository.prototype, "collectInputBatch")
+      .mockResolvedValue({ items: [], evidence: [], cursorBefore: null, cursorAfter: null });
+    const create = vi.spyOn(PgRunRepository.prototype, "createQueuedRun").mockRejectedValue(new Error("Unexpected Agent Run creation"));
+    try {
+      await dispatch({ source_post_processing_run_id: randomUUID() });
+      await dispatch({ source_channel_id: randomUUID() });
+      await dispatch({ trigger_type: "schedule" });
+      await seedSpaceMember(db.pool, {space: SPACE, user: OTHER, role: "member"});
+      await dispatch({}, OTHER);
+      expect(collect).not.toHaveBeenCalled();
+      await dispatch({ trigger_type: null }, null);
+      expect(collect).toHaveBeenLastCalledWith(expect.objectContaining({viewerUserId: OWNER}));
+      await dispatch({ expected_rule_fingerprint: fingerprint });
+      expect(collect).toHaveBeenCalledTimes(2);
+      collect.mockImplementationOnce(async function (this: PgSourcePostProcessingRepository, input) {
+        const batch = await collectInputBatch.call(this, input);
+        expect(batch.items.map(candidate => candidate.id)).toEqual([item]);
+        await repo().updateRule(SPACE, rule.id, { projectId: PROJECT });
+        return batch;
+      });
+      await dispatch({ expected_rule_fingerprint: fingerprint });
+      await repo().updateRule(SPACE, rule.id, { projectId: null });
+      await repo().updateRule(SPACE, rule.id, { inputConfig: normalizeInputConfig({ ...inputConfig, summary_goal: "New criteria" }) });
+      await dispatch({ expected_rule_fingerprint: fingerprint });
+      await repo().updateRule(SPACE, rule.id, { projectId: PROJECT });
+      await dispatch();
+      expect(collect).toHaveBeenCalledTimes(3);
+      expect(create).not.toHaveBeenCalled();
+      expect((await db.pool.query("SELECT id FROM source_post_processing_runs WHERE rule_id=$1", [rule.id])).rows).toEqual([{ id: parent.id }]);
+    } finally {
+      collect.mockRestore();
+      create.mockRestore();
+    }
+  });
+
+  it.each(["scheduled", "bound follow-up"] as const)("revokes %s retrieval spend when the rule changes after Run creation", async kind => {
+    if (!db.available) return;
+    const item = await seedItem("Retrieval candidate", new Date().toISOString());
+    const projectId = kind === "scheduled" ? PROJECT : null;
+    const inputConfig = normalizeInputConfig({deep_analysis: {enabled: true}});
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId,
+      name: "Retrieval rule", triggerType: "schedule",
+      triggerConfig: normalizeTriggerConfig({cron: "0 9 * * *", timezone: "UTC"}, "schedule"),
+      inputConfig, actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const stored = (await repo().getRule(SPACE, rule.id))!;
+    const service = new SourcePostProcessingService(db.pool, loadConfig({SERVER_DATABASE_URL: db.connectionUri}));
+    const granted: boolean[] = [];
+    const retrieval = vi.spyOn(service as unknown as {buildRetrievalContext: (input: {spend: CredentialSpendBasis}) => Promise<unknown>}, "buildRetrievalContext")
+      .mockImplementation(async ({spend}) => {
+        if (spend.kind !== "setup") throw new Error("Expected unattended spend");
+        granted.push(await spend.still_authorized());
+        await repo().updateRule(SPACE, rule.id, kind === "scheduled"
+          ? {inputConfig: normalizeInputConfig({...inputConfig, summary_goal: "Changed after admission"})}
+          : {projectId: PROJECT});
+        granted.push(await spend.still_authorized());
+        return {enabled:false,query:null,domains:[],pinned:[],items:[]};
+      });
+    const create = vi.spyOn(PgRunRepository.prototype, "createQueuedRun").mockRejectedValue(new Error("Fixture stops before Agent Run creation"));
+    try {
+      if (kind === "scheduled") {
+        await expect(service.fireScheduledRule(stored)).resolves.toMatchObject({status:"skipped",agent_run_id:null});
+        expect(create).not.toHaveBeenCalled();
+      } else {
+        const parent = await repo().createRun({
+          spaceId: SPACE, ruleId: rule.id, sourceChannelId: CONNECTION, agentId: AGENT, projectId,
+          triggeredByUserId: OWNER, triggerType: "schedule", inputItemIds: [item], inputEvidenceIds: [],
+          cursorBefore: null, cursorAfter: null,
+        });
+        await expect(service.runDeepAnalysisForItems({
+          spaceId: SPACE, ruleId: rule.id, itemIds: [item], actorUserId: null, sourceRunId: parent.id,
+          followup: {channelId: CONNECTION, fingerprint: sourceRuleExecutionFingerprint(stored)},
+        })).resolves.toMatchObject({status:"skipped"});
+        expect(create).not.toHaveBeenCalled();
+      }
+      expect(retrieval).toHaveBeenCalledOnce();
+      expect(granted).toEqual([true,false]);
+    } finally {
+      retrieval.mockRestore();
+      create.mockRestore();
+    }
+  });
+
+  it.each([false, true])("publishes scheduled outputs and advances the cursor only if the rule still matches (changed: %s)", async changed => {
+    if (!db.available) return;
+    const item = await seedItem("Scheduled output candidate", new Date().toISOString());
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: null,
+      name: "Scheduled digest", triggerType: "schedule",
+      triggerConfig: normalizeTriggerConfig({cron: "0 9 * * *", timezone: "UTC"}, "schedule"),
+      inputConfig: normalizeInputConfig(null), actions: normalizeActions({batch_digest:true}), createdByUserId: OWNER,
+    });
+    const agentRunId = randomUUID();
+    await seedRun(db.pool, {id:agentRunId,space:SPACE,owner:OWNER,agent:randomUUID(),version:randomUUID()});
+    const output = {schema:"source_post_processing.result.v1",digest_markdown:"# Scheduled digest",item_decisions:[]};
+    const {rows:[agentRun]} = await db.pool.query(
+      "UPDATE runs SET status='succeeded',output_json=$2::jsonb WHERE id=$1 RETURNING *",
+      [agentRunId, JSON.stringify({schema_version:"run_output.v1",result:{output_text:JSON.stringify(output)}})],
+    );
+    const service = new SourcePostProcessingService(db.pool, loadConfig({SERVER_DATABASE_URL:db.connectionUri}));
+    const execute = vi.spyOn(service as unknown as {createAndExecuteAgentRun: () => Promise<unknown>}, "createAndExecuteAgentRun")
+      .mockImplementation(async () => {
+        if (changed) await repo().updateRule(SPACE, rule.id, {status:"paused"});
+        return agentRun;
+      });
+    try {
+      const admitted = (await repo().getRule(SPACE, rule.id))!;
+      const run = await service.fireScheduledRule(admitted);
+      expect(execute).toHaveBeenCalledOnce();
+      const current = (await repo().getRule(SPACE, rule.id))!;
+      if (changed) {
+        expect(run).toMatchObject({status:"skipped",output_artifact_ids:[]});
+        expect(current.cursor_json).toEqual(admitted.cursor_json);
+        expect((await db.pool.query("SELECT id FROM artifacts WHERE space_id=$1",[SPACE])).rows).toEqual([]);
+      } else {
+        expect(run?.status, JSON.stringify(run?.error_json)).toBe("succeeded");
+        expect(run?.output_artifact_ids).toHaveLength(1);
+        expect(current.cursor_json).toMatchObject({source_watermark:{id:item}});
+      }
+    } finally {
+      execute.mockRestore();
+    }
+  });
+
   it("leaves an active Material extraction and its source item untouched", async () => {
     if (!db.available) return;
     const itemId = await seedItem("Material in progress", "2026-07-01T00:00:00.000Z");
@@ -478,7 +724,7 @@ describe("source post-processing repository (real Postgres)", () => {
       actions_json: { batch_digest: true, create_proposals: false },
     });
 
-    const listed = await repo().listRules(SPACE, CONNECTION);
+    const listed = await repo().listRules(SPACE, CONNECTION, OWNER);
     expect(listed.map((rule) => rule.id)).toEqual([created.id]);
 
     const updated = await repo().updateRule(SPACE, created.id, {
@@ -780,7 +1026,7 @@ describe("source post-processing repository (real Postgres)", () => {
       createdByUserId: OWNER,
     });
 
-    const before = await repo().backlog(SPACE, CONNECTION);
+    const before = await repo().backlog(SPACE, CONNECTION, OWNER);
     expect(before.rules.find((row) => row.rule_id === rule.id)).toMatchObject({
       pending_item_count: 2,
       batch_size: 1,
@@ -792,20 +1038,20 @@ describe("source post-processing repository (real Postgres)", () => {
       ruleId: rule.id,
       cursor: { id: first, created_at: "2026-07-01T00:00:00.000Z" },
     });
-    const after = await repo().backlog(SPACE, CONNECTION);
+    const after = await repo().backlog(SPACE, CONNECTION, OWNER);
     expect(after.rules.find((row) => row.rule_id === rule.id)?.pending_item_count).toBe(1);
     await repo().advanceRuleCursor({
       spaceId: SPACE,
       ruleId: rule.id,
       cursor: { id: second, created_at: "2026-07-02T00:00:00.000Z" },
     });
-    const drained = await repo().backlog(SPACE, CONNECTION);
+    const drained = await repo().backlog(SPACE, CONNECTION, OWNER);
     expect(drained.rules.find((row) => row.rule_id === rule.id)?.pending_item_count).toBe(0);
 
     // A run over an empty batch has no last item; it keeps the watermark
     // rather than sending the next run back to the oldest item.
     await repo().advanceRuleCursor({ spaceId: SPACE, ruleId: rule.id, cursor: null });
-    const afterEmptyRun = await repo().backlog(SPACE, CONNECTION);
+    const afterEmptyRun = await repo().backlog(SPACE, CONNECTION, OWNER);
     expect(afterEmptyRun.rules.find((row) => row.rule_id === rule.id)?.pending_item_count).toBe(0);
   });
 
@@ -934,7 +1180,13 @@ describe("source post-processing repository (real Postgres)", () => {
       const manual = service.runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id);
       await firstEntered;
 
+      const schedule = normalizeTriggerConfig({ cron: "0 9 * * *", timezone: "UTC" }, "schedule");
+      await repo().updateRule(SPACE, rule.id, { triggerType: "schedule", triggerConfig: schedule });
       await expect(service.fireScheduledRule((await repo().getRule(SPACE, rule.id))!)).resolves.toBeNull();
+      await repo().updateRule(SPACE, rule.id, {
+        triggerType: "items_materialized",
+        triggerConfig: normalizeTriggerConfig({ min_new_items: 1, cooldown_seconds: 0 }, "items_materialized"),
+      });
       const event = await service.fireSourceEvent({ spaceId: SPACE, sourceChannelId: CONNECTION, newItemCount: 1 });
       expect(event.skipped).toContainEqual({ rule_id: rule.id, reason: "run_in_flight" });
       await expect(service.runRuleNow({ spaceId: SPACE, userId: OWNER }, CONNECTION, rule.id))
@@ -943,13 +1195,139 @@ describe("source post-processing repository (real Postgres)", () => {
 
       releaseFirst();
       await expect(manual).resolves.toMatchObject({ status: "succeeded" });
-      // The claim went with the run: the next fire proceeds.
+      // The claim went with the run: a scheduled rule can now fire.
+      await repo().updateRule(SPACE, rule.id, {
+        triggerType: "schedule",
+        triggerConfig: schedule,
+      });
       await expect(service.fireScheduledRule((await repo().getRule(SPACE, rule.id))!)).resolves.toMatchObject({ status: "succeeded" });
       expect(executeRule).toHaveBeenCalledTimes(2);
     } finally {
       releaseFirst();
       executeRule.mockRestore();
     }
+  });
+
+  it.each([
+    { hasItems: false, change: { status: "paused" as const } },
+    { hasItems: true, change: { status: "paused" as const } },
+    { hasItems: false, change: { name: "Auto Research: Scheduled rule" } },
+  ])("skips a scheduled rule changed while finding inputs (%j)", async ({ hasItems, change }) => {
+    if (!db.available) return;
+    if (hasItems) await seedItem("Scheduled candidate", new Date().toISOString());
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      name: "Scheduled rule", triggerType: "schedule",
+      triggerConfig: normalizeTriggerConfig({ cron: "0 9 * * *", timezone: "UTC" }, "schedule"),
+      inputConfig: normalizeInputConfig(null), actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const collect = PgSourcePostProcessingRepository.prototype.collectInputBatch;
+    const findingInputs = vi.spyOn(PgSourcePostProcessingRepository.prototype, "collectInputBatch")
+      .mockImplementationOnce(async function (this: PgSourcePostProcessingRepository, input) {
+        const batch = await collect.call(this, input);
+        expect(batch.items.length > 0).toBe(hasItems);
+        await repo().updateRule(SPACE, rule.id, change);
+        return batch;
+      });
+    try {
+      const service = new SourcePostProcessingService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+      await expect(service.fireScheduledRule((await repo().getRule(SPACE, rule.id))!)).resolves.toBeNull();
+      expect(findingInputs).toHaveBeenCalledOnce();
+      const runs = await db.pool.query("SELECT id FROM source_post_processing_runs WHERE rule_id = $1", [rule.id]);
+      expect(runs.rows).toEqual([]);
+    } finally {
+      findingInputs.mockRestore();
+    }
+  });
+
+  it("keeps research recovery writes bound to the Project and channel they were admitted for", async () => {
+    if (!db.available) return;
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      name: "Research recovery rule", triggerType: "manual",
+      triggerConfig: normalizeTriggerConfig(null, "manual"),
+      inputConfig: normalizeInputConfig(null), actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const expectedRuleFingerprint = sourceRuleExecutionFingerprint((await repo().getRule(SPACE, rule.id))!);
+    const input = {
+      spaceId: SPACE, ruleId: rule.id, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      triggeredByUserId: OWNER, triggerType: "items_materialized" as const, inputItemIds: [],
+      inputEvidenceIds: [], cursorBefore: null, cursorAfter: null, expectedBoundProjectId: PROJECT, expectedRuleFingerprint,
+    };
+    const run = await repo().createRun(input);
+    expect(run.project_id).toBe(PROJECT);
+    const item = await seedItem("Overlapping item", "2026-07-01T00:00:00.000Z");
+    await withQueryableTransaction(db.pool, async ordinary => {
+      await new PgSourcePostProcessingRepository(ordinary).lockBatchContentStates(SPACE, [item]);
+      await withQueryableTransaction(db.pool, async recovery => {
+        await new PgSourcePostProcessingRepository(recovery).lockActiveBoundRule(SPACE, PROJECT, rule.id, CONNECTION, expectedRuleFingerprint);
+        // An output that already holds the item may still check its Project FK.
+        await expect(ordinary.query("SELECT id FROM projects WHERE id=$1 FOR KEY SHARE NOWAIT", [PROJECT])).resolves.toMatchObject({
+          rows: [{ id: PROJECT }],
+        });
+      });
+    });
+    await repo().updateRule(SPACE, rule.id, { inputConfig: normalizeInputConfig({ summary_goal: "New criteria" }) });
+    await expect(repo().createRun(input)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(withQueryableTransaction(db.pool, tx =>
+      new PgSourcePostProcessingRepository(tx).lockActiveBoundRule(SPACE, PROJECT, rule.id, CONNECTION, expectedRuleFingerprint),
+    )).rejects.toMatchObject({ statusCode: 409 });
+    await repo().updateRule(SPACE, rule.id, { projectId: null });
+    await expect(repo().createRun(input)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(withQueryableTransaction(db.pool, tx =>
+      new PgSourcePostProcessingRepository(tx).lockActiveBoundRule(SPACE, PROJECT, rule.id, CONNECTION),
+    )).rejects.toMatchObject({ statusCode: 409 });
+    expect((await db.pool.query("SELECT id FROM source_post_processing_runs WHERE rule_id = $1", [rule.id])).rows)
+      .toEqual([{ id: run.id }]);
+  });
+
+  it("does not create an Agent Run when a recovery rule changes after its processing Run was created", async () => {
+    if (!db.available) return;
+    const item = await seedItem("Research recovery candidate", "2026-07-01T00:00:00.000Z");
+    const rule = await repo().createRule({
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      name: "Research recovery rule", triggerType: "manual",
+      triggerConfig: normalizeTriggerConfig(null, "manual"),
+      inputConfig: normalizeInputConfig({ content_source: "prefer_extracted_text_for_candidates" }),
+      actions: normalizeActions(null), createdByUserId: OWNER,
+    });
+    const inputs = vi.spyOn(PgSourcePostProcessingRepository.prototype, "loadExtractedTextInputs").mockImplementationOnce(async () => {
+      await repo().updateRule(SPACE, rule.id, { status: "paused" });
+      return { snippets: new Map(), sources: [] };
+    });
+    const create = vi.spyOn(PgRunRepository.prototype, "createQueuedRun").mockRejectedValue(new Error("Unexpected Agent Run creation"));
+    try {
+      const service = new SourcePostProcessingService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }));
+      const result = await service.runRuleForItems({
+        spaceId: SPACE, ruleId: rule.id, itemIds: [item],
+        recoveryScope: { projectId: PROJECT, channelId: CONNECTION },
+      });
+      expect(inputs).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ status: "skipped", agent_run_id: null });
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      inputs.mockRestore();
+      create.mockRestore();
+    }
+  });
+
+  it("updates a retry batch size only after every rule is confirmed in the expected Project", async () => {
+    if (!db.available) return;
+    const inputs = {
+      spaceId: SPACE, sourceChannelId: CONNECTION, agentId: AGENT, projectId: PROJECT,
+      triggerType: "manual" as const, triggerConfig: normalizeTriggerConfig(null, "manual"),
+      inputConfig: normalizeInputConfig({ item_limit: 3, summary_goal: "Current criteria" }),
+      actions: normalizeActions(null), createdByUserId: OWNER,
+    };
+    const valid = await repo().createRule({ ...inputs, name: "Bound rule" });
+    const moved = await repo().createRule({ ...inputs, name: "Moved rule", projectId: null });
+    const coordinator = new ProjectResearchInitialIntakeCoordinator(db.pool, loadConfig({}));
+    const user = { spaceId: SPACE, userId: OWNER };
+    await expect(coordinator.ensureProcessingBatchSize(user, PROJECT, [valid.id, moved.id])).rejects.toMatchObject({ statusCode: 409 });
+    expect((await repo().getRule(SPACE, valid.id))?.input_config_json).toMatchObject({ item_limit: 3, summary_goal: "Current criteria" });
+    expect((await repo().getRule(SPACE, moved.id))?.input_config_json).toMatchObject({ item_limit: 3 });
+    await coordinator.ensureProcessingBatchSize(user, PROJECT, [valid.id]);
+    expect((await repo().getRule(SPACE, valid.id))?.input_config_json).toMatchObject({ item_limit: 10, summary_goal: "Current criteria" });
   });
 
   it("persists item decisions as a review read model", async () => {
@@ -1024,6 +1402,17 @@ describe("source post-processing repository (real Postgres)", () => {
     });
     expect(updated.review_status).toBe("queued");
     expect(updated.action_json).toMatchObject({ queue_content: { job_ids: ["job-1"] } });
+    const unrelatedId = await seedItem("Unrelated paper", "2026-07-02T00:00:00.000Z");
+    await repo().persistItemDecisions({
+      spaceId: SPACE, sourceChannelId: CONNECTION, ruleId: rule.id, runId: run.id, projectId: PROJECT,
+      decisions: [{ source_item_id: unrelatedId, relevance: "not_relevant", confidence: 0.9, reason: null, matched_context_refs: [] }],
+    });
+    const filtered = await repo().listDecisions({
+      spaceId: SPACE, userId: OWNER, projectId: PROJECT, excludeNotRelevant: true, limit: 1, offset: 0,
+    });
+    expect(filtered.total).toBe(1);
+    expect(filtered.items.map(item => item.source_item_id)).toEqual([itemId]);
+
   });
 
   it("hides another member's private item decisions from list and get", async () => {
@@ -1094,7 +1483,8 @@ describe("source post-processing repository (real Postgres)", () => {
     });
     expect(asOwner.items).toHaveLength(1);
     expect(asOwner.items[0]).toMatchObject({
-      reason: "Contains a private locator.",
+      reason: null,
+      relevance: "relevant",
       item: { title: "Private paper" },
     });
     expect(asOwner.items[0]?.item.source_uri).toContain("example.org/paper/");
@@ -1107,11 +1497,19 @@ describe("source post-processing repository (real Postgres)", () => {
     expect(await repo().getDecision(SPACE, OTHER, asOwner.items[0]!.id)).toBeNull();
     expect(await repo().getDecision(SPACE, OWNER, asOwner.items[0]!.id)).toMatchObject({
       source_item_id: itemId,
+      reason: null,
     });
   });
 
   it("aggregates the briefing stream by the rule's local day, not UTC", async () => {
     if (!db.available) return;
+    await db.pool.query(
+      `UPDATE source_connections SET
+         consent_json = jsonb_build_object('schema_version', 1, 'owner_user_id', $2::text, 'allowed_reader_user_ids', ARRAY[$3::text]),
+         policy_json = '{"schema_version":1,"source_egress_class":"internal_only"}'
+       WHERE id = $1`,
+      [CONNECTION, OWNER, OTHER],
+    );
     const itemA = await seedItem("Relevant paper", "2026-07-01T00:00:00.000Z");
     const itemB = await seedItem("Maybe paper", "2026-07-01T00:00:00.000Z");
     const rule = await repo().createRule({
@@ -1140,6 +1538,13 @@ describe("source post-processing repository (real Postgres)", () => {
       cursorBefore: null,
       cursorAfter: { id: itemB, created_at: "2026-07-01T00:00:00.000Z" },
     });
+    const briefingContext = {
+      generated_by: "source_post_processing",
+      source_post_processing_run_id: run.id,
+      input_item_ids: [itemA],
+      input_evidence_ids: [],
+      retrieval_context_refs: [],
+    };
     const digestArtifactId = await repo().insertArtifact({
       spaceId: SPACE,
       runId: null,
@@ -1148,7 +1553,7 @@ describe("source post-processing repository (real Postgres)", () => {
       artifactType: "summary",
       title: "Briefing digest",
       content: "# Digest\n\n**Relevant paper** is a strong match.\n",
-      metadata: { action: "batch_digest" },
+      metadata: { ...briefingContext, action: "batch_digest" },
     });
     const summaryArtifactId = await repo().insertArtifact({
       spaceId: SPACE,
@@ -1158,7 +1563,7 @@ describe("source post-processing repository (real Postgres)", () => {
       artifactType: "summary",
       title: "Summary: Relevant paper",
       content: "Concise per-item summary.",
-      metadata: { action: "per_item_summary", source_item_id: itemA },
+      metadata: { ...briefingContext, action: "per_item_summary", source_item_id: itemA },
     });
     await repo().markRunFinished({
       runId: run.id,
@@ -1166,6 +1571,8 @@ describe("source post-processing repository (real Postgres)", () => {
       status: "succeeded",
       outputArtifactIds: [digestArtifactId, summaryArtifactId],
       summary: "Digest complete",
+      retrievalContext: { diagnostic: "Private retrieval input" },
+      itemDecisions: [{ source_item_id: itemA, reason: "Private model reasoning" }],
     });
     await repo().persistItemDecisions({
       spaceId: SPACE,
@@ -1199,6 +1606,10 @@ describe("source post-processing repository (real Postgres)", () => {
       digest_artifact_id: digestArtifactId,
     });
     expect(summary.digest_preview).toBe("Digest Relevant paper is a strong match.");
+    const listOn = (date: string, userId = OWNER) =>
+      repo().listBriefings({ spaceId: SPACE, userId, date, limit: 10, offset: 0 });
+    expect((await listOn("2026-07-08")).items).toEqual([summary]);
+    expect(await listOn("2026-07-07")).toMatchObject({ total: 0, items: [] });
 
     const detail = await repo().getBriefing({ spaceId: SPACE, userId: OWNER, connectionId: CONNECTION, date: "2026-07-08" });
     expect(detail).toMatchObject({
@@ -1216,9 +1627,12 @@ describe("source post-processing repository (real Postgres)", () => {
 
     // A subscriber who cannot read the private digest sees the day, not its text.
     const now = new Date().toISOString();
-    await db.pool.query(`UPDATE artifacts SET visibility = 'private', owner_user_id = $2 WHERE id = ANY($1::text[])`, [[digestArtifactId, summaryArtifactId], OWNER]);
+    await db.pool.query(`UPDATE source_connections SET visibility = 'space_shared' WHERE space_id = $1 AND id = $2`, [SPACE, CONNECTION]);
+    await db.pool.query(`UPDATE artifacts SET visibility = 'private', owner_user_id = $2 WHERE id = $1`, [digestArtifactId, OWNER]);
+    await db.pool.query(`UPDATE artifacts SET visibility = 'space_shared' WHERE id = $1`, [summaryArtifactId]);
     await db.pool.query(`INSERT INTO users (id,display_name,status,created_at,updated_at, email, registration_source) VALUES ($1,$1,'active',$2,$2, lower(gen_random_uuid()::text || '@test.invalid'), 'system')`, [OTHER, now]);
     await db.pool.query(`INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at) VALUES ($1,$2,$3,'member','active',$4,$4)`, [randomUUID(), SPACE, OTHER, now]);
+    expect(await listOn("2026-07-08", OTHER)).toMatchObject({ total: 0, items: [] });
     await db.pool.query(
       `INSERT INTO source_channel_user_subscriptions (id,space_id,source_channel_id,user_id,status,library_enabled,digest_enabled,created_at,updated_at)
        VALUES ($1,$2,$3,$4,'subscribed',true,true,$5,$5)`,
@@ -1229,12 +1643,133 @@ describe("source post-processing repository (real Postgres)", () => {
     await db.pool.query(`UPDATE source_items SET visibility = 'private', owner_user_id = $2 WHERE id = $1`, [itemB, OWNER]);
     const theirDetail = await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" });
     expect(theirDetail?.runs).toEqual([expect.objectContaining({ run_id: run.id, summary: null })]);
+    expect(theirDetail?.item_summaries.map(item => item.artifact_id)).toContain(summaryArtifactId);
     // A decision names its item, so one on an item the reader cannot read is left out.
     expect(theirDetail!.item_decisions.map((d) => d.source_item_id)).not.toContain(itemB);
+    expect((await listOn("2026-07-08", OTHER)).items[0]?.item_decision_counts).toEqual({ relevant: 1, maybe: 0, not_relevant: 0 });
+
+    // Even a shared digest does not release the body of a now-private input.
+    await db.pool.query(
+      `UPDATE artifacts SET visibility = 'space_shared', metadata_json = metadata_json || jsonb_build_object('input_item_ids', ARRAY[$2::text]) WHERE id = $1`,
+      [digestArtifactId, itemB],
+    );
+    expect((await listOn("2026-07-08", OTHER)).items[0]?.digest_preview).toBeNull();
+    const theirSharedDigest = await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" });
+    expect(theirSharedDigest?.digests).toEqual([]);
+    expect(theirSharedDigest?.runs).toEqual([expect.objectContaining({ summary: null })]);
+
+    // Retrieved context is still part of each generated output, even when
+    // that source item was not in the run's direct candidate batch.
+    const ref = `source:source_item:${itemB}`;
+    await db.pool.query(
+      `UPDATE artifacts SET metadata_json = metadata_json || $2::jsonb WHERE id = ANY($1::text[])`,
+      [[digestArtifactId, summaryArtifactId], JSON.stringify({ ...briefingContext, retrieval_context_refs: [ref] })],
+    );
+    await db.pool.query(
+      `UPDATE source_post_processing_item_decisions SET matched_context_refs_json = $2::jsonb WHERE run_id = $1 AND source_item_id = $3`,
+      [run.id, JSON.stringify([{ ref: `  ${ref}  ` }]), itemA],
+    );
+    const restricted = await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" });
+    expect(restricted).toMatchObject({ digests: [], item_summaries: [], runs: [expect.objectContaining({ summary: null })],
+      item_decisions: [expect.objectContaining({ source_item_id: itemA, reason: null, matched_context_refs: [] })] });
+    expect((await listOn("2026-07-08", OTHER)).items[0]).toMatchObject({
+      digest_preview: null, item_decision_counts: { relevant: 1, maybe: 0, not_relevant: 0 },
+    });
+    const ownerWithContext = await repo().getBriefing({ spaceId: SPACE, userId: OWNER, connectionId: CONNECTION, date: "2026-07-08" });
+    expect(ownerWithContext?.item_decisions.find(decision => decision.source_item_id === itemA))
+      .toMatchObject({ reason: "Strong match.", matched_context_refs: [{ ref }] });
+    const decisions = (userId: string) => repo().listDecisions({ spaceId: SPACE, userId, connectionId: CONNECTION, limit: 10, offset: 0 });
+    expect((await decisions(OTHER)).items).toEqual([expect.objectContaining({
+      source_item_id: itemA, relevance: "relevant", reason: null, matched_context_refs: [],
+    })]);
+    expect((await decisions(OWNER)).items.find(decision => decision.source_item_id === itemA))
+      .toMatchObject({ reason: "Strong match.", matched_context_refs: [{ ref }] });
+
+    const evidenceId = await seedEvidence(itemA, "Evidence used to generate the digest");
+    const evidenceContext = { ...briefingContext, input_evidence_ids: [evidenceId] };
+    await db.pool.query(
+      `UPDATE artifacts SET metadata_json = metadata_json || $2::jsonb WHERE id = ANY($1::text[])`,
+      [[digestArtifactId, summaryArtifactId], JSON.stringify(evidenceContext)],
+    );
+    await db.pool.query(`UPDATE source_post_processing_item_decisions SET matched_context_refs_json = '[]' WHERE run_id = $1`, [run.id]);
+    expect((await listOn("2026-07-08", OTHER)).items[0]?.digest_preview).toBeTruthy();
+    const readableDecision = (await decisions(OTHER)).items[0]!;
+    expect(readableDecision.reason).toBe("Strong match.");
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const service = new SourcePostProcessingService(db.pool, config);
+    const artifactRepo = new PgArtifactRepository(db.pool, config);
+    const reader = { spaceId: SPACE, userId: OTHER };
+    expect((await artifactRepo.getVisible(SPACE, OTHER, digestArtifactId, true, null, false))?.content).toContain("strong match");
+    expect((await artifactRepo.exportVisible(SPACE, OTHER, digestArtifactId))?.body).toBeTruthy();
+    const extract = await service.decisionAction(reader, readableDecision.id, { action: "extract_evidence" });
+    const reviewEvidence = await db.pool.query<{ content_excerpt: string }>(
+      `SELECT content_excerpt FROM extracted_evidence WHERE id = $1`,
+      [(extract.decision.action_json.extract_evidence as { evidence_id: string }).evidence_id],
+    );
+    expect(reviewEvidence.rows[0]?.content_excerpt).toBe("Paper abstract");
+    const proposal = await service.decisionAction(reader, readableDecision.id, { action: "create_proposal" });
+    const reviewProposal = await db.pool.query<{ summary: string }>(`SELECT summary FROM proposals WHERE id = $1`, [proposal.proposal_id]);
+    expect(reviewProposal.rows[0]?.summary).toContain("Excerpt: Paper abstract");
+    expect(reviewProposal.rows[0]?.summary).not.toContain("Strong match.");
+    await db.pool.query(`UPDATE extracted_evidence SET access_level = 'summary' WHERE id = $1`, [evidenceId]);
+    expect((await artifactRepo.getVisible(SPACE, OTHER, digestArtifactId, true, null, false))?.content).toBeNull();
+    expect(await artifactRepo.exportVisible(SPACE, OTHER, digestArtifactId)).toBeNull();
+    expect((await listOn("2026-07-08", OTHER)).items[0]?.digest_preview).toBeNull();
+    const restrictedEvidence = await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" });
+    expect(restrictedEvidence).toMatchObject({ digests: [], item_summaries: [], runs: [expect.objectContaining({ summary: null })] });
+    expect((await decisions(OTHER)).items[0]).toMatchObject({ reason: null, matched_context_refs: [] });
+    const status = {
+      id: run.id, status: "succeeded", item_decisions_json: [], retrieval_context_json: {}, summary: null,
+      input_item_ids: [], output_artifact_ids: [],
+    };
+    expect(await service.listRuns(reader, CONNECTION, 10, 0)).toMatchObject({ total: 1, items: [status] });
+    expect(await service.backlog(reader, CONNECTION)).toMatchObject({ rules: [{ last_run: status }] });
+
+    await db.pool.query(`UPDATE spaces SET type = 'team' WHERE id = $1`, [SPACE]);
+    await db.pool.query(`UPDATE source_post_processing_runs SET project_id = $2 WHERE id = $1`, [run.id, PROJECT]);
+    expect(await service.listRuns(reader, CONNECTION, 10, 0)).toMatchObject({ total: 0, items: [] });
+    expect(await service.backlog(reader, CONNECTION)).toMatchObject({ rules: [{ last_run: null }] });
+    expect(await listOn("2026-07-08", OTHER)).toMatchObject({ total: 0, items: [] });
+    expect(await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" })).toBeNull();
+    expect((await listOn("2026-07-08")).items).toHaveLength(1);
+    await db.pool.query(`UPDATE source_post_processing_runs SET project_id = NULL WHERE id = $1`, [run.id]);
+    await db.pool.query(`UPDATE spaces SET type = 'personal' WHERE id = $1`, [SPACE]);
     // A proposals-only run has no Artifact to establish summary read access.
     await db.pool.query(`UPDATE source_post_processing_runs SET output_artifact_ids_json='[]'::jsonb,summary='Private model narrative' WHERE id=$1`, [run.id]);
     const withoutOutputs = await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" });
     expect(withoutOutputs?.runs).toEqual([expect.objectContaining({ run_id: run.id, summary: null })]);
+
+    // Fill the unfiltered recency window with later runs. The requested day
+    // still has to be found, using the rule's local day before the limit.
+    await db.pool.query(
+      `INSERT INTO source_post_processing_runs
+         (id, space_id, rule_id, source_channel_id, agent_id, trigger_type, status, created_at)
+       SELECT 'newer-briefing-' || seq, space_id, rule_id, source_channel_id, agent_id,
+              trigger_type, status, created_at + interval '2 days'
+         FROM source_post_processing_runs CROSS JOIN generate_series(1, 500) AS seq
+        WHERE id = $1`,
+      [run.id],
+    );
+    const recent = await repo().listBriefings({ spaceId: SPACE, userId: OWNER, limit: 10, offset: 0 });
+    expect(recent.items.map(item => item.date)).toEqual(["2026-07-10"]);
+    expect((await listOn("2026-07-08")).items).toEqual([expect.objectContaining({ run_ids: [run.id] })]);
+
+    // Narrowing the connection does not remove the subscriber's existing row.
+    await db.pool.query(`UPDATE source_connections SET visibility = 'private' WHERE space_id = $1 AND id = $2`, [SPACE, CONNECTION]);
+    expect(await listOn("2026-07-08", OTHER)).toMatchObject({ total: 0, items: [] });
+    expect(await repo().getBriefing({ spaceId: SPACE, userId: OTHER, connectionId: CONNECTION, date: "2026-07-08" })).toBeNull();
+    expect((await listOn("2026-07-08")).items).toHaveLength(1);
+
+    await db.pool.query(`UPDATE source_connections SET status = 'archived' WHERE space_id = $1 AND id = $2`, [SPACE, CONNECTION]);
+    expect(await listOn("2026-07-08")).toMatchObject({ total: 0, items: [] });
+    expect(await repo().getBriefing({ spaceId: SPACE, userId: OWNER, connectionId: CONNECTION, date: "2026-07-08" })).toBeNull();
+    await db.pool.query(`UPDATE source_connections SET status = 'active' WHERE space_id = $1 AND id = $2`, [SPACE, CONNECTION]);
+
+    await db.pool.query(`UPDATE source_channels SET status = 'archived' WHERE space_id = $1 AND id = $2`, [SPACE, CONNECTION]);
+    expect(await listOn("2026-07-08")).toMatchObject({ total: 0, items: [] });
+    expect(await repo().getBriefing({ spaceId: SPACE, userId: OWNER, connectionId: CONNECTION, date: "2026-07-08" })).toBeNull();
+    expect(await repo().listDecisions({ spaceId: SPACE, userId: OWNER, limit: 10, offset: 0 })).toMatchObject({ total: 0, items: [] });
+    expect(await repo().getDecision(SPACE, OWNER, readableDecision.id)).toBeNull();
   });
 
   it("tells a shared source's current digest subscribers about its briefing, and nobody else", async () => {
@@ -1554,7 +2089,7 @@ describe("source post-processing repository (real Postgres)", () => {
 
     const due = await repo().listDueRules("2026-07-01T09:00:01.000Z", 10);
     expect(due.map((row) => row.id)).toEqual([rule.id]);
-    expect(await repo().listRules(SPACE, CONNECTION)).toContainEqual(
+    expect(await repo().listRules(SPACE, CONNECTION, OWNER)).toContainEqual(
       expect.objectContaining({ id: rule.id, next_run_at: "2026-07-01T09:00:00.000Z" }),
     );
 
@@ -1634,6 +2169,13 @@ describe("source post-processing repository (real Postgres)", () => {
 
 describe("post-processing decision responses carry the reader's level", () => {
   it("returns a decision's reason to the owner who reviews it", async () => {
+    await db.pool.query(
+      `UPDATE source_connections SET
+         consent_json = jsonb_build_object('schema_version', 1, 'owner_user_id', $2::text, 'allowed_reader_user_ids', '[]'::jsonb),
+         policy_json = '{"schema_version":1,"source_egress_class":"internal_only"}'
+       WHERE id = $1`,
+      [CONNECTION, OWNER],
+    );
     const itemId = await seedItem("Owned paper", "2026-07-01T00:00:00.000Z");
     const rule = await repo().createRule({
       spaceId: SPACE,
@@ -1662,6 +2204,15 @@ describe("post-processing decision responses carry the reader's level", () => {
       cursorBefore: null,
       cursorAfter: { id: itemId, created_at: "2026-07-01T00:00:00.000Z" },
     });
+    const artifactId = await repo().insertArtifact({
+      spaceId: SPACE, runId: null, ownerUserId: OWNER, projectId: PROJECT, artifactType: "summary",
+      title: "Review output", content: "A review summary.",
+      metadata: {
+        action: "batch_digest", generated_by: "source_post_processing", source_post_processing_run_id: run.id,
+        input_item_ids: [itemId], input_evidence_ids: [], retrieval_context_refs: [],
+      },
+    });
+    await repo().markRunFinished({ runId: run.id, spaceId: SPACE, status: "succeeded", outputArtifactIds: [artifactId] });
     await repo().persistItemDecisions({
       spaceId: SPACE,
       sourceChannelId: CONNECTION,

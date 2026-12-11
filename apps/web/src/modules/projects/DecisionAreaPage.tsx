@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { Plus } from 'lucide-react'
 import { decisionCasesApi, inquiryApi, type DecisionCase } from '../../api/client'
@@ -26,7 +26,11 @@ export default function DecisionAreaPage() {
   const [threads, setThreads] = useState<InquiryThread[]>([])
   const [sourceThreadIds, setSourceThreadIds] = useState<string[]>([])
 
+  const detailRequest = useRef(0)
+  const selectedCaseId = useRef<string | null>(null)
+
   const load = useCallback(async (caseId?: string) => {
+    const request = ++detailRequest.current
     const [rows, threadRows] = await Promise.all([
       decisionCasesApi.list(projectId),
       inquiryApi.listThreads(projectId),
@@ -35,10 +39,27 @@ export default function DecisionAreaPage() {
     setThreads(threadRows)
     // `?open=` lands the first load on a Case; once a Case is selected the
     // selection wins, or every action's reload would jump back to the link.
-    const id = caseId ?? selected?.id ?? searchParams.get('open') ?? rows[0]?.id
-    setSelected(id ? await decisionCasesApi.get(projectId, id) : null)
-  }, [projectId, searchParams, selected?.id])
-  useEffect(() => { load().catch(error => toast.error(err(error))) }, [projectId])
+    const id = caseId ?? selectedCaseId.current ?? searchParams.get('open') ?? rows[0]?.id
+    if (request !== detailRequest.current) return
+    selectedCaseId.current = id ?? null
+    const detail = id ? await decisionCasesApi.get(projectId, id) : null
+    if (request === detailRequest.current) setSelected(detail)
+  }, [projectId, searchParams])
+  useEffect(() => {
+    load().catch(error => toast.error(err(error)))
+    return () => { detailRequest.current += 1 }
+  }, [projectId])
+
+  async function selectCase(id: string) {
+    selectedCaseId.current = id
+    const request = ++detailRequest.current
+    try {
+      const detail = await decisionCasesApi.get(projectId, id)
+      if (request === detailRequest.current) setSelected(detail)
+    } catch (error) {
+      if (request === detailRequest.current) toast.error(err(error))
+    }
+  }
 
   async function run(action: () => Promise<unknown>) {
     try { await action(); await load() } catch (error) { toast.error(err(error)) }
@@ -73,7 +94,7 @@ export default function DecisionAreaPage() {
       </div>
     </Card>
     <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
-      <Card className="p-3 space-y-2">{cases.map(item => <button key={item.id} onClick={() => decisionCasesApi.get(projectId, item.id).then(setSelected)} className={`w-full text-left rounded-md border p-3 ${selected?.id === item.id ? 'border-primary bg-muted' : ''}`}><div className="flex justify-between"><span className="font-medium text-sm">{item.title}</span><Badge variant="outline">{item.status}</Badge></div><p className="text-xs text-muted-foreground mt-1">{item.framing}</p></button>)}{cases.length === 0 && <p className="p-3 text-sm text-muted-foreground">No Decision Cases yet. Frame the first one above: a title and, if it helps, the framing.</p>}</Card>
+      <Card className="p-3 space-y-2">{cases.map(item => <button key={item.id} onClick={() => selectCase(item.id)} className={`w-full text-left rounded-md border p-3 ${selected?.id === item.id ? 'border-primary bg-muted' : ''}`}><div className="flex justify-between"><span className="font-medium text-sm">{item.title}</span><Badge variant="outline">{item.status}</Badge></div><p className="text-xs text-muted-foreground mt-1">{item.framing}</p></button>)}{cases.length === 0 && <p className="p-3 text-sm text-muted-foreground">No Decision Cases yet. Frame the first one above: a title and, if it helps, the framing.</p>}</Card>
       <Card className="p-5 space-y-5">{selected ? <>
         <div><h2 className="font-semibold">{selected.title}</h2><p className="text-sm text-muted-foreground">{selected.framing}</p>{(selected.source_thread_ids?.length ?? 0) > 0 && <div className="mt-2 flex flex-wrap gap-1.5">{selected.source_thread_ids?.map(id => { const thread = threads.find(item => item.id === id); return <Button key={id} size="sm" variant="outline" asChild><Link to={`/projects/${projectId}/inquiry`}>{thread?.statement ?? 'Related Inquiry Thread'}</Link></Button> })}</div>}</div>
         {selected.status === 'open' && <><div className="flex gap-2"><Input placeholder="Add option" value={option} onChange={e => setOption(e.target.value)} /><Button disabled={!option.trim()} onClick={() => run(async () => { await decisionCasesApi.addOption(projectId, selected.id, { title: option }); setOption('') })}>Add option</Button></div><div className="flex gap-2"><Input placeholder="Add criterion" value={criterion} onChange={e => setCriterion(e.target.value)} /><Button disabled={!criterion.trim()} onClick={() => run(async () => { await decisionCasesApi.addCriterion(projectId, selected.id, { name: criterion, weight: 3 }); setCriterion('') })}>Add criterion</Button></div></>}

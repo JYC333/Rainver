@@ -6,5 +6,4 @@ export const relationsModule: ServerModule = {
   registerRoutes,
 };
 
-export { __setRelationsServiceFactoryForTests } from "./routes.js";
 export { RelationsService } from "./service.js";

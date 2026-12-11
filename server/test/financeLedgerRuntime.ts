@@ -91,6 +91,7 @@ export interface FinanceLedgerRuntime {
       listDirectives(db: unknown, spaceId: string, bookId: string, filters?: Record<string, string>): Promise<Array<Record<string, unknown>>>;
       createTransactionDraft(db: unknown, spaceId: string, bookId: string, userId: string, input: Record<string, unknown>): Promise<Record<string, string>>;
       postDirective(db: unknown, spaceId: string, bookId: string, directiveId: string): Promise<Record<string, string>>;
+      validateBook(db: unknown, spaceId: string, bookId: string, viewerUserId?: string): Promise<{ errors: unknown[] }>;
       computeBalances(db: unknown, spaceId: string, bookId: string, options: { viewerUserId: string; scope?: string }): Promise<Array<Record<string, unknown>>>;
       closeAccount(db: unknown, spaceId: string, bookId: string, accountId: string, date: string, viewerUserId: string): Promise<Record<string, string>>;
       importBeancount(db: unknown, spaceId: string, bookId: string, userId: string, input: Record<string, unknown>): Promise<ImportResultForTest>;

@@ -17,6 +17,8 @@ export class HostRunToolChannel {
     private readonly accepts: (frame: Correlation) => boolean,
     private readonly send: (frame: HostRunToolResultFrame) => void,
     private readonly reportFailure: (error: unknown) => void,
+    /** This connection's hello declared HOST_RUN_TOOL_IMAGE_FILES. */
+    private readonly imageFiles: () => boolean = () => false,
   ) {}
 
   request(frame: HostRunToolRequestFrame): void {
@@ -48,7 +50,7 @@ export class HostRunToolChannel {
           : await dispatchRunTool(scope, request.kind === "list" ? request
             : request.kind === "describe" ? { kind: "describe", actionId: request.action_id }
             : { kind: "call", actionId: request.action_id, idempotencyKey: request.idempotency_key, arguments: () => request.arguments },
-          pending.abort.signal);
+          pending.abort.signal, { imageFiles: this.imageFiles() });
       if (pending.abort.signal.aborted || !this.accepts(ref)) return;
       // Wait for the Host to publish the durable wait receipt to the local bridge before yielding the Run.
       pending.afterReply = "afterReply" in result ? result.afterReply : undefined;

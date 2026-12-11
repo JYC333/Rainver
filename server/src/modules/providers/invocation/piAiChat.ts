@@ -114,7 +114,8 @@ function defaultModel(providerType: string): string {
   return "gpt-4o-mini";
 }
 
-function resolveModelName(provider: ProviderInfo, requested?: string | null): string {
+/** The model a chat request to `provider` actually carries: the Provider's and this transport's defaults applied. */
+export function resolveModelName(provider: Pick<ProviderInfo, "provider_type" | "default_model" | "available_models">, requested?: string | null): string {
   return bareModelName(
     provider.provider_type,
     requested ?? provider.default_model ?? provider.available_models[0] ?? defaultModel(provider.provider_type),

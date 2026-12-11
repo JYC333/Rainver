@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ToolCallDetails } from "@rainver/protocol";
+import type { HostToolCallDetails } from "../runs/turnProjection.js";
 import type { Pool } from "../../db/pool.js";
 import { withDbTransaction, serializeCalls } from "../routeUtils/common.js";
 
@@ -41,7 +41,7 @@ interface HostThreadEvent {
   tool_input_summary: string | null;
   tool_kind: string | null;
   tool_result_summary: string | null;
-  tool_details_json: ToolCallDetails | null;
+  tool_details_json: HostToolCallDetails | null;
   status: string | null;
   created_at: string;
 }
@@ -54,7 +54,7 @@ interface NewHostThreadEvent {
   tool_input_summary?: string | null;
   tool_kind?: string | null;
   tool_result_summary?: string | null;
-  tool_details_json?: ToolCallDetails | null;
+  tool_details_json?: HostToolCallDetails | null;
   status?: string | null;
 }
 
@@ -105,13 +105,17 @@ export class PgHostThreadEventRepository {
       for (const event of events) {
         const result = await client.query<HostThreadEvent>(
           `INSERT INTO host_thread_events (
-             id, host_task_thread_id, run_id, attempt_number, project_id, event_index, event_type,
+             id, host_task_thread_id, run_id, attempt_number, launch_id, project_id, event_index, event_type,
              text, tool_call_id, tool_name, tool_input_summary, tool_kind,
              tool_result_summary, tool_details_json, status, created_at
            )
            SELECT
              $1, $2, $3,
              current_attempt.attempt_number,
+             -- The launch writing now: a resumed attempt's next launch rebinds
+             -- the nonce only after this one's exit is confirmed.
+             (SELECT a.launch_id FROM run_attempts a
+               WHERE a.run_id = $3::varchar AND a.attempt_number = current_attempt.attempt_number),
              (SELECT pf.project_id
                 FROM host_threads t
                 JOIN workspace_locations wl ON wl.id = t.workspace_location_id

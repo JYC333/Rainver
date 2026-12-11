@@ -94,4 +94,6 @@ RUN chmod 0755 /docker-entrypoint.d/40-rainver-retain-previous-assets.sh
 
 EXPOSE 80
 
-CMD ["nginx", "-g", "daemon off;"]
+# The base image's SIGQUIT lets in-flight requests finish. A release stream
+# remains open by design, so put a bound on draining before Compose replaces us.
+CMD ["nginx", "-g", "daemon off; worker_shutdown_timeout 3s;"]

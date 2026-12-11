@@ -194,6 +194,47 @@ async function seedConnectionOnlySnapshot(): Promise<string> {
 }
 
 describe("Evidence→project auto-link (real Postgres)", () => {
+  it("matches Library search punctuation literally", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const match = await seedItemWithEvidence();
+    const other = await seedItemWithEvidence();
+    await db.pool.query(
+      "UPDATE source_items SET title = CASE WHEN id = $1 THEN 'rate_100%' ELSE 'rateX100X' END WHERE id IN ($1, $2)",
+      [match.itemId, other.itemId],
+    );
+    const repository = new PgSourcesRepository(db.pool, {} as ServerConfig);
+    for (const q of ["rate_", "100%"]) {
+      const result = await repository.listItems({ spaceId: SPACE, userId: OWNER }, {
+        libraryStatus: null, readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
+        libraryType: null, sourceDomain: null, createdAfter: null, occurredAfter: null, q, limit: 10, offset: 0,
+      });
+      expect(result.total).toBe(1);
+      expect(result.items.map(item => item.id)).toEqual([match.itemId]);
+    }
+  });
+
+  it("pages Library items with equal timestamps in descending ID order", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const ids = [];
+    for (let index = 0; index < 5; index += 1) {
+      ids.push((await seedItemWithEvidence()).itemId);
+    }
+    await db.pool.query(
+      "UPDATE source_items SET last_seen_at=$2, created_at=$2 WHERE id=ANY($1::varchar[])",
+      [ids, new Date().toISOString()],
+    );
+    const repository = new PgSourcesRepository(db.pool, {} as ServerConfig);
+    const seen: string[] = [];
+    for (const offset of [0, 2, 4]) {
+      const page = await repository.listItems({ spaceId: SPACE, userId: OWNER }, {
+        libraryStatus: null, readStatus: null, contentState: null, connectionId: CONNECTION, itemType: null,
+        libraryType: null, sourceDomain: null, createdAfter: null, occurredAfter: null, q: null, limit: 2, offset,
+      });
+      seen.push(...page.items.map(item => item.id));
+    }
+    expect(seen).toEqual([...ids].sort().reverse());
+  });
+
   it("rejects duplicate post-processing evidence for the same source content", async () => {
     if (!db.available) return;
     const { itemId } = await seedItemWithEvidence();
@@ -899,4 +940,33 @@ describe("Source extraction inside a Project", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+});
+
+
+it("keeps Project source health history scoped to the binding's channel", async (ctx) => {
+  if (!db.available) return ctx.skip();
+  await seedBinding(PROJECT);
+  await db.pool.query(
+    `INSERT INTO source_channels (
+       id, space_id, source_connection_id, created_by_user_id, name, channel_type, endpoint_url,
+       query_json, provider_query_json, query_fingerprint, status, fetch_frequency, schedule_rule_json, created_at, updated_at
+     )
+     SELECT 'sibling-channel', space_id, source_connection_id, created_by_user_id, 'Sibling', channel_type, endpoint_url,
+            query_json, provider_query_json, 'sibling-fingerprint', status, fetch_frequency, schedule_rule_json, now(), now()
+       FROM source_channels WHERE id = $1 AND space_id = $2`,
+    [CONNECTION, SPACE],
+  );
+  await db.pool.query(
+    `INSERT INTO extraction_jobs (id, space_id, connection_id, job_type, status, metadata_json, created_at, completed_at, error_message)
+     VALUES
+       ('bound-success', $1, $2, 'connection_scan', 'succeeded', jsonb_build_object('source_channel_id', $2::varchar), now() - interval '4 hours', now() - interval '4 hours', NULL),
+       ('bound-failure', $1, $2, 'connection_scan', 'failed', jsonb_build_object('source_channel_id', $2::varchar), now() - interval '3 hours', now() - interval '3 hours', 'Bound failure'),
+       ('sibling-success', $1, $2, 'connection_scan', 'succeeded', '{"source_channel_id":"sibling-channel"}', now() - interval '2 hours', now() - interval '2 hours', NULL),
+       ('sibling-failure', $1, $2, 'connection_scan', 'failed', '{"source_channel_id":"sibling-channel"}', now() - interval '1 hour', now() - interval '1 hour', 'Sibling failure')`,
+    [SPACE, CONNECTION],
+  );
+
+  const health = await new ProjectSourceBindingRepository(db.pool).projectSourceHealth({ spaceId: SPACE, userId: OWNER }, PROJECT);
+  expect(health).toHaveLength(1);
+  expect(health[0]).toMatchObject({ source_channel_id: CONNECTION, status: "attention", consecutive_failures: 1, last_error: "Bound failure" });
 });

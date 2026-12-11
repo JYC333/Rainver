@@ -127,6 +127,11 @@ export interface RunListFilters {
   exclude_system_assistants?: boolean;
   limit: number;
   offset: number;
+  /**
+   * Filled with how far the list advanced before its domain gate dropped rows (`domainRunReadable`): `raw`, the rows its
+   * `limit`/`offset` page read; `at`, each returned Run's index among them (`PersonReadInput.scan`).
+   */
+  scan?: { raw?: number; at?: number[] };
 }
 
 export interface ModelProviderSummaryRecord {

@@ -1,7 +1,7 @@
 import { useAppTranslation } from '../../i18n'
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useSpaceNavigate as useNavigate } from '../../core/spaceNav'
-import { FolderKanban, Plus, Target } from 'lucide-react'
+import { FolderKanban, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { projectsApi } from '../../api/client'
 import { refusalCode } from '../../api/transport'
@@ -13,10 +13,12 @@ import { errMsg } from '../../lib/utils'
 import type { Project } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
-import { Badge, StatusBadge } from '../../components/ui/badge'
 import { Label } from '../../components/ui/label'
 import { Input } from '../../components/ui/input'
-import { formatDateTime } from '../../i18n/format'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
+import { AllSpaceProjects } from './AllSpaceProjects'
+import { ProjectListCard } from './ProjectListCard'
+import { Pagination } from '../../components/ui/pagination'
 import { Select } from '../../components/ui/select'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
@@ -29,15 +31,28 @@ import {
   DialogFooter,
 } from '../../components/ui/dialog'
 
+const PAGE_SIZE = 100
+
 const PROJECT_TYPES = [{ id: 'phd', plugin: 'phd_application', label: 'plugin_phd_application.phd_project_type' }] as const
 
 export default function ProjectsPage() {
   const { t } = useAppTranslation()
   const navigate = useNavigate()
-  const { activeSpaceId, activeSpaceName } = useSpace()
+  const { activeSpaceId, activeSpaceName, userId, spaces } = useSpace()
   const [projects, setProjects] = useState<Project[]>([])
   const [loading, setLoading] = useState(true)
+  const [listError, setListError] = useState<string | null>(null)
+  const [listRetry, setListRetry] = useState(0)
+  const [allSpaceScope, setAllSpaceScope] = useState<string | null>(null)
+  const browseScope = JSON.stringify([userId, activeSpaceId])
+  const showSpaceTabs = spaces.length > 1
+  const allSpaces = showSpaceTabs && allSpaceScope === browseScope
   const [statusFilter, setStatusFilter] = useState('active')
+  const listScope = JSON.stringify([activeSpaceId, userId, statusFilter])
+  const [position, setPosition] = useState({ scope: listScope, offset: 0 })
+  const [total, setTotal] = useState(0)
+  const offset = position.scope === listScope ? position.offset : 0
+  if (position.scope !== listScope) setPosition({ scope: listScope, offset: 0 })
   const [createMode, setCreateMode] = useState<'project' | 'phd' | null>(null)
   const { isEnabled } = useEffectivePlugins(createMode !== null)
   const availableTypes = PROJECT_TYPES.filter(type => activeSpaceId && bundledPlugin(type.plugin) && isEnabled(type.plugin))
@@ -51,25 +66,32 @@ export default function ProjectsPage() {
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
 
-  const loadProjects = useCallback(async () => {
+  useEffect(() => {
     if (!activeSpaceId) {
       setProjects([])
+      setTotal(0)
       setLoading(false)
       return
     }
+    let active = true
+    const epoch = sessionEpoch()
+    const isCurrent = () => active && epoch === sessionEpoch()
     setLoading(true)
-    try {
-      const page = await projectsApi.list({ status: statusFilter, limit: 100 })
-      setProjects(page.items)
-    } catch (e) {
-      toast.error(errMsg(e))
-      setProjects([])
-    } finally {
-      setLoading(false)
-    }
-  }, [statusFilter, activeSpaceId])
-
-  useEffect(() => { loadProjects() }, [loadProjects])
+    setListError(null)
+    projectsApi.list({ status: statusFilter, limit: PAGE_SIZE, offset })
+      .then(page => {
+        if (!isCurrent()) return
+        setProjects(page.items)
+        setTotal(page.total)
+      })
+      .catch(error => {
+        if (!isCurrent()) return
+        setListError(errMsg(error))
+        setProjects([])
+      })
+      .finally(() => { if (isCurrent()) setLoading(false) })
+    return () => { active = false }
+  }, [statusFilter, activeSpaceId, userId, offset, listRetry])
 
   async function createProject() {
     if (!newName.trim()) {
@@ -139,7 +161,7 @@ export default function ProjectsPage() {
             <h1 className="text-xl font-semibold tracking-tight">{t('project_list.title')}</h1>
             <p className="text-sm text-muted-foreground">{t('project_list.intro')}</p>
             <p className="text-xs text-muted-foreground">
-              {activeSpaceId ? t('project_list.space', {space: activeSpaceName ?? activeSpaceId}) : t('project_list.no_space')}
+              {activeSpaceId ? t('project_list.space', {space: activeSpaceName ?? t('project_list.current_space')}) : t('project_list.no_space')}
             </p>
           </div>
         </div>
@@ -152,69 +174,70 @@ export default function ProjectsPage() {
         </div>
       </div>
 
-      {/* Status filter */}
-      <div className="flex items-end gap-3">
-        <div className="flex flex-col gap-1 min-w-[140px]">
-          <Label className="text-xs">{t('project_list.status')}</Label>
-          <Select
-            value={statusFilter}
-            options={['active', 'archived'].map(value => ({value, label: t('project_list.' + value)}))}
-            onChange={setStatusFilter}
-          />
-        </div>
-      </div>
+      <Tabs value={allSpaces ? 'all' : 'current'} onValueChange={value => setAllSpaceScope(value === 'all' ? browseScope : null)}>
+        {showSpaceTabs && (
+          <TabsList className="mb-4 max-md:h-auto" aria-label={t('project_list.scope')}>
+            <TabsTrigger value="current" className="max-md:min-h-11">{t('project_list.current_space')}</TabsTrigger>
+            <TabsTrigger value="all" className="max-md:min-h-11">{t('project_list.all_spaces')}</TabsTrigger>
+          </TabsList>
+        )}
 
-      {/* List */}
-      {loading ? (
-        <Card className="p-6 space-y-3">
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
-        </Card>
-      ) : !activeSpaceId ? (
-        <EmptyState
-          title={t('project_list.no_space')}
-          description={t('project_list.select_space')}
-        />
-      ) : projects.length === 0 ? (
-        <EmptyState
-          title={t('project_list.empty')}
-          description={t('project_list.empty_hint')}
-          action={
-            <Button onClick={() => setCreateMode('project')} className="gap-1.5">
-              <Plus className="size-4" />
-              {t('project_list.create')}
-            </Button>
-          }
-        />
-      ) : (
-        <div className="grid gap-3 md:grid-cols-2">
-          {projects.map(project => (
-            <Card
-              key={project.id}
-              className="p-4 cursor-pointer hover:bg-accent/30 transition-colors"
-              onClick={() => navigate(`/projects/${project.id}`)}
-            >
-              <div className="flex items-start justify-between gap-2 mb-2">
-                <span className="font-medium text-sm leading-snug">{project.name}</span>
-                <StatusBadge status={project.status} label={t('project_list.' + project.status, {defaultValue: project.status})} />
-                {project.current_user_can_read === false && <Badge variant="outline">{t('management_ui.project_members.limited')}</Badge>}
-              </div>
-              {project.description && (
-                <p className="text-xs text-muted-foreground mb-2 line-clamp-2">{project.description}</p>
-              )}
-              {project.current_focus && (
-                <div className="flex items-start gap-1.5 mb-2">
-                  <Target className="size-3 text-accent-foreground mt-0.5 shrink-0" />
-                  <p className="text-xs text-accent-foreground line-clamp-1">{project.current_focus}</p>
-                </div>
-              )}
-              <div className="flex items-center gap-2 mt-2 text-xs text-muted-foreground">
-                <span>{t('project_list.updated', {date: formatDateTime(project.updated_at)})}</span>
-              </div>
-            </Card>
-          ))}
+        {/* Status filter */}
+        <div className="flex items-end gap-3">
+          <div className="flex flex-col gap-1 min-w-[140px]">
+            <Label className="text-xs">{t('project_list.status')}</Label>
+            <Select
+              value={statusFilter}
+              options={['active', 'archived'].map(value => ({value, label: t('project_list.' + value)}))}
+              onChange={setStatusFilter}
+            />
+          </div>
         </div>
-      )}
+
+        <TabsContent value="all" className="mt-4">
+          <AllSpaceProjects key={JSON.stringify([userId, spaces.map(space => space.id)])} archived={statusFilter === 'archived'} />
+        </TabsContent>
+        <TabsContent value="current" className="mt-4 space-y-4">
+          {/* List */}
+          {loading ? (
+            <Card className="p-6 space-y-3">
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-24 w-full" />
+            </Card>
+          ) : !activeSpaceId ? (
+            <EmptyState
+              title={t('project_list.no_space')}
+              description={t('project_list.select_space')}
+            />
+          ) : listError !== null ? (
+            <div role="alert" className="space-y-2 text-sm text-destructive">
+              <p>{listError}</p>
+              <Button size="sm" variant="outline" onClick={() => setListRetry(value => value + 1)}>{t('pagination.retry')}</Button>
+            </div>
+          ) : projects.length === 0 && offset === 0 ? (
+            <EmptyState
+              title={t('project_list.empty')}
+              description={t('project_list.empty_hint')}
+              action={
+                <Button onClick={() => setCreateMode('project')} className="gap-1.5">
+                  <Plus className="size-4" />
+                  {t('project_list.create')}
+                </Button>
+              }
+            />
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {projects.map(project => <ProjectListCard key={project.id} project={project} spaceId={activeSpaceId} />)}
+            </div>
+          )}
+
+          {!loading && listError === null && activeSpaceId && (
+            <Pagination total={total} limit={PAGE_SIZE} offset={offset}
+              onChange={next => setPosition({ scope: listScope, offset: next })} />
+          )}
+
+        </TabsContent>
+      </Tabs>
 
       {/* Create dialog */}
       <Dialog open={createMode !== null} onOpenChange={v => { if (!v && !creating) { setCreateMode(null); resetForm() } }}>

@@ -71,26 +71,6 @@ export class GraphProjectionRepository {
     return rows.rows[0] ?? null;
   }
 
-  async countVisibleObjects(
-    identity: SpaceUserIdentity,
-    options: Pick<FilterOptions, "nodeKinds" | "projectId"> = {},
-  ): Promise<number> {
-    const params: unknown[] = [identity.spaceId, identity.userId];
-    const kindClause = pushArrayClause(params, "so.object_type", options.nodeKinds);
-    const projectCorpusClause = pushProjectCorpusClause(params, "so", options.projectId);
-    const row = await this.db.query<{ total: string }>(
-      `SELECT count(*)::text AS total
-         FROM space_objects so
-        WHERE so.space_id = $1
-          AND ${activeObjectClause("so")}
-          AND ${contentReadSql("space_object", "so", "$2")}
-          ${kindClause}
-          ${projectCorpusClause}`,
-      params,
-    );
-    return numberFromPg(row.rows[0]?.total);
-  }
-
   async listKindCounts(
     identity: SpaceUserIdentity,
     options: Pick<FilterOptions, "nodeKinds" | "projectId"> = {},
@@ -287,7 +267,7 @@ export class GraphProjectionRepository {
     const nodeKindClause = pushArrayClause(params, "so.object_type", options.nodeKinds);
     const projectCorpusClause = pushProjectCorpusClause(params, "so", options.projectId);
     const rows = await this.db.query<GraphObjectRow & { total_count: string; cap_hit: boolean }>(
-      `WITH visible_objects AS (
+      `WITH visible_objects AS NOT MATERIALIZED (
          SELECT so.id, so.object_type, so.title, so.summary, ${objectStatusScalarSql("so")} AS status, so.updated_at
            FROM space_objects so
           WHERE so.space_id = $1
@@ -296,7 +276,7 @@ export class GraphProjectionRepository {
             ${nodeKindClause ? `AND (so.id = $3 OR ${nodeKindClause.replace(/^ AND /, "")})` : ""}
             ${projectCorpusClause}
        ),
-       visible_edges AS (
+       visible_edges AS NOT MATERIALIZED (
          SELECT r.from_object_id, r.to_object_id, r.updated_at
            FROM object_relations r
            JOIN visible_objects from_so ON from_so.id = r.from_object_id
@@ -360,21 +340,15 @@ export class GraphProjectionRepository {
            FROM walk
           GROUP BY node_id
        ),
-       degree_counts AS (
-         SELECT object_id, count(*)::int AS degree
-           FROM (
-             SELECT from_object_id AS object_id FROM visible_edges
-             UNION ALL
-             SELECT to_object_id AS object_id FROM visible_edges
-           ) edges
-          GROUP BY object_id
-       ),
        filtered AS (
          SELECT vo.id, vo.object_type, vo.title, vo.summary, vo.status, vo.updated_at,
                 COALESCE(dc.degree, 0)::int AS degree, mw.depth
            FROM min_walk mw
           JOIN visible_objects vo ON vo.id = mw.node_id
-           LEFT JOIN degree_counts dc ON dc.object_id = vo.id
+           LEFT JOIN LATERAL (
+             SELECT count(*)::int AS degree FROM visible_edges e
+              WHERE e.from_object_id = mw.node_id OR e.to_object_id = mw.node_id
+           ) dc ON true
        ),
        cap_state AS (
          SELECT (
@@ -465,7 +439,7 @@ export class GraphProjectionRepository {
     const nodeKindClause = pushArrayClause(params, "so.object_type", options.nodeKinds);
     const projectCorpusClause = pushProjectCorpusClause(params, "so", options.projectId);
     const rows = await this.db.query<GraphObjectRow & { total_count: string; cap_hit: boolean }>(
-      `WITH visible_objects AS (
+      `WITH visible_objects AS NOT MATERIALIZED (
          SELECT so.id, so.object_type, so.title, so.summary, ${objectStatusScalarSql("so")} AS status, so.updated_at
            FROM space_objects so
           WHERE so.space_id = $1
@@ -486,7 +460,7 @@ export class GraphProjectionRepository {
            FROM matched_ranked
           WHERE rn <= $5
        ),
-       visible_edges AS (
+       visible_edges AS NOT MATERIALIZED (
          SELECT r.from_object_id, r.to_object_id, r.updated_at
            FROM object_relations r
            JOIN visible_objects from_so ON from_so.id = r.from_object_id
@@ -521,21 +495,15 @@ export class GraphProjectionRepository {
            FROM candidate_ids
           GROUP BY node_id
        ),
-       degree_counts AS (
-         SELECT object_id, count(*)::int AS degree
-           FROM (
-             SELECT from_object_id AS object_id FROM visible_edges
-             UNION ALL
-             SELECT to_object_id AS object_id FROM visible_edges
-           ) edges
-          GROUP BY object_id
-       ),
        filtered AS (
          SELECT vo.id, vo.object_type, vo.title, vo.summary, vo.status, vo.updated_at,
                 COALESCE(dc.degree, 0)::int AS degree, d.matched
            FROM deduped d
            JOIN visible_objects vo ON vo.id = d.node_id
-           LEFT JOIN degree_counts dc ON dc.object_id = vo.id
+           LEFT JOIN LATERAL (
+             SELECT count(*)::int AS degree FROM visible_edges e
+              WHERE e.from_object_id = d.node_id OR e.to_object_id = d.node_id
+           ) dc ON true
        )
        SELECT *, count(*) OVER()::text AS total_count
               , (

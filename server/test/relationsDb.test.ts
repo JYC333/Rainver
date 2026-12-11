@@ -153,6 +153,29 @@ describe("relations module (real Postgres)", () => {
     expect(secondPage.items.map((p) => p.title)).toEqual(["Person C", "Person D"]);
   });
 
+  it.each(["people", "organizations"] as const)("paginates same-name %s by ID", async (kind) => {
+    if (!db.available) return;
+    const relations = service();
+    const identity = { spaceId: SPACE, userId: USER };
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) {
+      const input = { title: "Shared name" };
+      const record = kind === "people"
+        ? await relations.createPerson(identity, input)
+        : await relations.createOrganization(identity, input);
+      ids.push(record.object_id);
+    }
+    const expected = ids.toSorted();
+    for (const offset of [0, 2]) {
+      const filters = { q: null, limit: 2, offset };
+      const page = kind === "people"
+        ? await relations.listPeople(identity, filters)
+        : await relations.listOrganizations(identity, filters);
+      expect(page.total).toBe(3);
+      expect(page.items.map(({ object_id }) => object_id)).toEqual(expected.slice(offset, offset + 2));
+    }
+  });
+
   it("rejects reading a person from another space", async () => {
     if (!db.available) return;
     const person = await service().createPerson({ spaceId: SPACE, userId: USER }, { title: "Alan Turing" });
@@ -251,13 +274,18 @@ describe("relations module (real Postgres)", () => {
          confidence, metadata_json, created_by_user_id, created_at, updated_at
        ) VALUES (gen_random_uuid()::varchar,$1,$2,$3,'affiliated_with','active',0.9,$4::jsonb,$5,now(),now())
        RETURNING id`,
-      [SPACE, person.object_id, org.object_id, JSON.stringify({ role: "professor", source: "manual" }), USER],
+      [SPACE, person.object_id, org.object_id, JSON.stringify({ role: "professor", source: "manual", start_date: "2019-01-01T00:00:00.000Z" }), USER],
     );
     await expect(service().listAffiliations(
       { spaceId: SPACE, userId: USER },
       { personObjectId: person.object_id, organizationObjectId: org.object_id },
     )).resolves.toEqual([expect.objectContaining({ id: approved.rows[0]!.id, role: "professor" })]);
 
+    await expect(service().endAffiliation(
+      { spaceId: SPACE, userId: USER },
+      approved.rows[0]!.id,
+      "2018-01-01",
+    )).rejects.toMatchObject({ statusCode: 422 });
     const archiveProposal = await service().endAffiliation(
       { spaceId: SPACE, userId: USER },
       approved.rows[0]!.id,
@@ -400,6 +428,27 @@ describe("relations module (real Postgres)", () => {
 
     const results = await service().search({ spaceId: SPACE, userId: USER }, "Perlman", 20);
     expect(results.map((r) => r.title).sort()).toEqual(["Perlman Labs", "Radia Perlman"]);
+  });
+
+  it("treats percent, underscore and backslash as literal title characters", async () => {
+    if (!db.available) return;
+    const relations = service();
+    const identity = { spaceId: SPACE, userId: USER };
+    const title = "A_100%\\Lab";
+    for (const name of [title, "Ax100xLab"]) {
+      await relations.createPerson(identity, { title: name });
+      await relations.createOrganization(identity, { title: name });
+    }
+    for (const q of ["_", "%", "\\"]) {
+      const filters = { q, limit: 20, offset: 0 };
+      const people = await relations.listPeople(identity, filters);
+      const organizations = await relations.listOrganizations(identity, filters);
+      expect(people.total).toBe(1);
+      expect(organizations.total).toBe(1);
+      expect(people.items.map(row => row.title)).toEqual([title]);
+      expect(organizations.items.map(row => row.title)).toEqual([title]);
+      expect((await relations.search(identity, q, 20)).map(row => row.title)).toEqual([title, title]);
+    }
   });
 
   it("archives a person via soft delete", async () => {

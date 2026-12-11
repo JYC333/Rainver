@@ -1,4 +1,5 @@
 import type { ContextItem, RuntimeContextEnvelope, TurnContextRequest } from "@rainver/protocol";
+import { stableJson } from "./invocationSnapshotService.js";
 import { RuntimeContextPlanner } from "./planner.js";
 import { RuntimeContextPlanningError } from "./windowPlanner.js";
 import type { ModelWindowOverride } from "../usage/modelCatalog.js";
@@ -185,13 +186,4 @@ function staticWindow(envelope: RuntimeContextEnvelope): Record<string, unknown>
     reserved_output_tokens: plan.reserved_output_tokens,
     provider_overhead_tokens: plan.provider_overhead_tokens,
   };
-}
-
-function stableJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
 }

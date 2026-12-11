@@ -41,7 +41,7 @@ export function CalendarEditor({ spaceId, target, canWrite, timeZone, onClose, o
 
   function toggleAllDay(checked: boolean) {
     const startDay = start.slice(0, 10)
-    const endDay = checked ? timedLastDay(start, end, original) : end.slice(0, 10)
+    const endDay = checked ? timedLastDay(end, original) : end.slice(0, 10)
     setStart(checked || !startDay ? startDay : `${startDay}T09:00`)
     setEnd(checked || !endDay ? endDay : `${endDay}T10:00`)
     setAllDay(checked)

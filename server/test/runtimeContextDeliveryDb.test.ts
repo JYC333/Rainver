@@ -1,3 +1,4 @@
+import { retrievalProjectsByItem } from "../src/modules/runtimeContext/retrievalProjects.js";
 import { waitForBlockedBy } from "./support/lockWait.js";
 import { seedSpaceMember } from "./support/domainSeeds.js";
 import { assertSelectedSkillBindings } from "../src/modules/skills/selectedSkills.js";
@@ -12,19 +13,32 @@ import { createHash, randomUUID } from "node:crypto";
 import { seedServerHost, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PgRuntimeSkillProvider } from "../src/modules/skills/runtimeSkillProvider.js";
-import type { ExecutionControlSnapshot } from "@rainver/protocol";
+import type { ContextItem, ExecutionControlSnapshot } from "@rainver/protocol";
 import { InvocationSnapshotService, SealedPayloadService } from "../src/modules/runtimeContext/invocationSnapshotService.js";
 import { PgInvocationDeliveryAuthorizer, createProductionRuntimeContextInvocationGateway } from "../src/modules/runtimeContext/gateway.js";
 import { RuntimeContextContinuityService } from "../src/modules/runtimeContext/continuity/service.js";
 import { RuntimeContextPlanner } from "../src/modules/runtimeContext/planner.js";
 import { SealedPayloadCipher } from "../src/modules/runtimeContext/sealedPayloadCrypto.js";
-import { createProductionRuntimeContextPlanningService } from "../src/modules/runtimeContext/productionAcquisition.js";
+import { createProductionRetrievalAuthorization, createProductionRuntimeContextPlanningService } from "../src/modules/runtimeContext/productionAcquisition.js";
+import { releaseRuntimeContextPreview } from "../src/modules/runtimeContext/previewRequests.js";
 import { loadConversationContinuityThroughMessage } from "../src/modules/runtimeContext/conversationContinuity.js";
 import { normalizeContextItem } from "../src/modules/runtimeContext/itemNormalizer.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { buildRunToolGrants } from "../src/modules/systemActions/runToolGrants.js";
 import { seedConversationMessages } from "./support/domainSeeds.js";
+import { resolveExplicitReferences } from "../src/modules/runtimeContext/workContextService.js";
+import { projectBriefContextText, projectBriefVersionFields } from "../src/modules/projects/briefConversationProjection.js";
+import { PgProjectRepository } from "../src/modules/projects/repository.js";
+import { PgSourcesRepository } from "../src/modules/sources/repository.js";
+import { PgKnowledgeRepository } from "../src/modules/knowledge/repository.js";
+import { applyClaimProposal, insertKnowledgeItem } from "./support/knowledgeFixtures.js";
+import { knowledgeRetrievalAdapter } from "../src/modules/knowledge/retrievalAdapter.js";
+import { excerptAroundQuery } from "../src/modules/retrieval/normalize.js";
+import { projectRetrievalRegistry } from "../src/modules/projects/retrievalAdapter.js";
+import { RetrievalProjectionService } from "../src/modules/retrieval/projectionService.js";
+import { RetrievalSearchService } from "../src/modules/retrieval/searchService.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 import { syncBuiltinSkillPackages } from "../src/modules/skills/builtinPackages.js";
 import { builtinSkillFixture } from "./support/builtinSkillFixture.js";
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
@@ -177,7 +191,7 @@ function control(retention = 60): ExecutionControlSnapshot {
   };
 }
 
-function envelope(trust: "domain_approved" | "user_confirmed" = "domain_approved") {
+function envelope(trust: "domain_approved" | "user_confirmed" = "domain_approved", explicitItems: ContextItem[] = []) {
   const message = normalizeContextItem({
     sourceRef: { type: "message", id: MESSAGE },
     acquisition: "direct",
@@ -190,7 +204,8 @@ function envelope(trust: "domain_approved" | "user_confirmed" = "domain_approved
     spaceId: SPACE,
     egressEligible: true,
     text: "Private question",
-    revalidation: { status: "live", checked_at: "2026-08-09T00:00:00.000Z" },
+    // As the production acquisition records a message that carried no attachment.
+    revalidation: { status: "live", checked_at: "2026-08-09T00:00:00.000Z", input_resource_ids: [], attachment_part_ids: [] },
   });
   return new RuntimeContextPlanner().plan({
     executionControlSnapshotId: CONTROL,
@@ -204,6 +219,7 @@ function envelope(trust: "domain_approved" | "user_confirmed" = "domain_approved
     },
     model: "gpt-4o",
     directItems: [message],
+    explicitItems,
   });
 }
 
@@ -282,6 +298,8 @@ describe("Context Event continuity and checkpoints", () => {
       context_taint_json: {
         narrowest_visibility: "private",
         input_owner_user_ids: [USER],
+        // The instructing person's own question is the turn's framing, not a source fact of theirs.
+        ordinary_source_owner_user_ids: [],
       },
     });
     const acknowledged = await snapshots.acknowledge({
@@ -306,6 +324,22 @@ describe("Context Event continuity and checkpoints", () => {
       `SELECT count(*)::int AS count FROM jobs WHERE space_id=$1 AND job_type LIKE 'runtime_context%'`,
       [SPACE],
     )).rows[0]?.count).toBe(0);
+  });
+
+  it("records the instructing person's own private content as a source fact whoever later reads the conversation, never the turn's framing", async () => {
+    if (!db.available) return;
+    const snapshots = new InvocationSnapshotService(db.pool, undefined, undefined, new RuntimeContextContinuityService(db.pool));
+    // A Note the person pinned is their content, though it is attributed to them as the instructing person.
+    const pinned = normalizeContextItem({
+      sourceRef: { type: "note", id: randomUUID() }, acquisition: "explicit", selection: "pinned", semanticRole: "reference_data",
+      trust: "user_confirmed", sensitivity: "normal", visibility: "private", ownerUserId: USER, spaceId: SPACE, egressEligible: true,
+      text: "A private note", revalidation: { status: "live", checked_at: "2026-08-09T00:00:00.000Z" },
+    });
+    await snapshots.createAttempt({ spaceId: SPACE, invocationId: RUN, envelope: envelope("domain_approved", [pinned]), control: control(),
+      runtimeKey: "opencode", providerId: PROVIDER, model: "gpt-4o", usageSourceId: "source-owner" });
+    expect((await db.pool.query(`SELECT context_taint_json FROM runs WHERE id=$1`, [RUN])).rows[0].context_taint_json).toMatchObject({
+      non_instructing_owner_user_ids: [], ordinary_owner_user_ids: [], ordinary_source_owner_user_ids: [USER],
+    });
   });
 
   it("rejects canonical Messages that belong to a different work scope", async () => {
@@ -1105,6 +1139,7 @@ describe("Invocation Delivery and Snapshot persistence", () => {
     authoritative.project_folder_id = FOLDER;
     authoritative.readable_scope.retrieval_enabled = true;
     authoritative.readable_scope.retrieval_max_candidates = 10;
+    authoritative.egress.sensitivity_ceiling = "highly_restricted";
     await db.pool.query(
       `INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
        VALUES ($1,$2,$3,'Delivery Project','active',now(),now())`,
@@ -1306,12 +1341,22 @@ describe("Invocation Delivery and Snapshot persistence", () => {
 
     await db.pool.query(`UPDATE project_folders SET status='active',updated_at=now() WHERE id=$1`, [FOLDER]);
     const sourceUpdatedAt = "2026-08-09T01:00:00.000Z";
+    const repo = new PgProjectRepository(db.pool);
+    const identity = { spaceId: SPACE, userId: USER };
+    const cited = String((await repo.create(identity, { name: "Cited Delivery Project" })).id);
+    await repo.upsertPublicSummary(identity, cited, { summary_text: "Cited version" });
+    await repo.publishPublicSummary(identity, cited, 1);
+    const citedPublication = (await db.pool.query<{ id: string }>(
+      "SELECT id FROM project_public_summary_publications WHERE project_id=$1", [cited],
+    )).rows[0]!.id;
+    const publication = randomUUID();
+    const citation = { source_type: "project_public_summary", source_id: cited, publication_id: citedPublication, source_draft_version: 1 };
     await db.pool.query(
       `INSERT INTO project_public_summary_publications (
          id,space_id,project_id,summary_text,topics_json,highlights_json,source_refs_json,
          redaction_version,source_draft_version,published_by_user_id,published_at
-       ) VALUES ($1,$2,$3,'Current summary','[]','[]','[]','v1',1,$4,$5)`,
-      [randomUUID(), SPACE, PROJECT, USER, sourceUpdatedAt],
+       ) VALUES ($1,$2,$3,'Current summary','[]','[]',$6,'v1',1,$4,$5)`,
+      [publication, SPACE, PROJECT, USER, sourceUpdatedAt, JSON.stringify([citation])],
     );
     const retrieved = normalizeContextItem({
       sourceRef: { type: "project_public_summary", id: PROJECT },
@@ -1331,6 +1376,8 @@ describe("Invocation Delivery and Snapshot persistence", () => {
         checked_at: sourceUpdatedAt,
         source_updated_at: sourceUpdatedAt,
         source_connection_ids: [],
+        publication_id: publication,
+        source_draft_version: 1,
       },
     });
     const sourcePlan = new RuntimeContextPlanner().plan({
@@ -1341,10 +1388,10 @@ describe("Invocation Delivery and Snapshot persistence", () => {
       directItems: planned.items,
       retrievalItems: [retrieved],
     });
-    const createWithSource = () => snapshots.createAttempt({
+    const createWithSource = (sourceEnvelope = sourcePlan) => snapshots.createAttempt({
       spaceId: SPACE,
       invocationId: RUN,
-      envelope: sourcePlan,
+      envelope: sourceEnvelope,
       control: authoritative,
       runtimeKey: "opencode",
       providerId: PROVIDER,
@@ -1354,6 +1401,58 @@ describe("Invocation Delivery and Snapshot persistence", () => {
       requireLiveAuthorization: true,
     });
     await expect(createWithSource()).resolves.toBeDefined();
+    if (setupFolder) {
+      await new RetrievalProjectionService(db.pool, projectRetrievalRegistry).reindex(SPACE, "project_public_summary", PROJECT);
+      const search = await new RetrievalSearchService(db.pool, projectRetrievalRegistry).search({
+        spaceId: SPACE, viewerUserId: USER, query: "Current summary", objectTypes: ["project_public_summary"], mode: "lexical",
+      });
+      const hit = search.items.find(item => item.object_id === PROJECT)!;
+      expect(hit).toMatchObject({ publication_id: publication, source_draft_version: 1 });
+      const authorize = (result = hit) => createProductionRetrievalAuthorization(db.pool).authorize({
+        request: {
+          spaceId: SPACE, userId: USER, agentId: authoritative.agent_id!,
+          executionControlSnapshotId: CONTROL, query: "Current summary", objectTypes: ["project_public_summary"],
+          maxResults: 1, mode: "hybrid",
+        },
+        result,
+      });
+      const first = await authorize();
+      expect(first.egressEligible).toBe(true);
+      expect(first.revalidation).toMatchObject({ publication_id: publication, source_draft_version: 1 });
+      const preview = (sourceEnvelope = sourcePlan) => releaseRuntimeContextPreview(db.pool, identity, sourceEnvelope, undefined);
+      expect((await preview()).withheld).toBe(0);
+      const { publication_id: _publication, source_draft_version: _draft, ...unboundHit } = hit;
+      expect(await authorize(unboundHit)).toMatchObject({ egressEligible: false });
+      const unboundEnvelope = structuredClone(sourcePlan);
+      const unboundItem = unboundEnvelope.items.find(item => item.source_ref.type === "project_public_summary")!;
+      delete unboundItem.revalidation.publication_id;
+      delete unboundItem.revalidation.source_draft_version;
+      await expect(createWithSource(unboundEnvelope)).rejects.toMatchObject({ statusCode: 409 });
+      await expect(preview(unboundEnvelope)).resolves.toEqual({ result: null, withheld: 1 });
+      // Same published timestamp, visible body and Source connections, but a different citation and draft version.
+      await db.pool.query("UPDATE project_public_summary_publications SET source_draft_version=2,source_refs_json='[]' WHERE project_id=$1", [PROJECT]);
+      expect(await authorize()).toMatchObject({ egressEligible: false });
+      await expect(createWithSource()).rejects.toMatchObject({ statusCode: 409, message: "Invocation Delivery Project summary changed after planning" });
+      await expect(preview()).resolves.toEqual({ result: null, withheld: 1 });
+      await db.pool.query("UPDATE project_public_summary_publications SET source_draft_version=1,source_refs_json=$2 WHERE project_id=$1", [PROJECT, JSON.stringify([citation])]);
+    }
+    const writer = await db.pool.connect();
+    let finished = false;
+    let delivery: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await writer.query("BEGIN");
+      const pid = Number((await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await new PgProjectRepository(writer).revokePublicSummary(identity, cited);
+      delivery = Promise.allSettled([createWithSource().finally(() => { finished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => finished });
+      expect(finished, "ranked Delivery must wait on the cited Project's publication writer").toBe(false);
+      await writer.query("COMMIT");
+      expect((await delivery)[0]).toMatchObject({ status: "rejected", reason: { statusCode: 409 } });
+    } finally {
+      await writer.query("ROLLBACK").catch(() => {});
+      writer.release();
+      await delivery;
+    }
     await db.pool.query(
       `DELETE FROM project_public_summary_publications WHERE project_id=$1`,
       [PROJECT],
@@ -1612,6 +1711,13 @@ describe("Invocation Delivery and Snapshot persistence", () => {
        VALUES ($1,$2,$3,$4,$5,now(),now())`,
       [randomUUID(), SPACE, CLAIM, SHARED_TO, OTHER],
     );
+    const scoped = await retrievalProjectsByItem(db.pool, SPACE, [
+      { objectType: "claim", objectId: CLAIM }, { objectType: "claim", objectId: "absent-claim" },
+      { objectType: "project_public_summary", objectId: PROJECT },
+    ]);
+    expect(scoped.get(`claim:${CLAIM}`)?.sort()).toEqual([PROJECT, SHARED_TO].sort());
+    expect(scoped.get("claim:absent-claim")).toEqual([]);
+    expect(scoped.get(`project_public_summary:${PROJECT}`)).toEqual([PROJECT]);
     await db.pool.query(
       `INSERT INTO model_providers (
          id,space_id,owner_user_id,name,provider_type,base_url,enabled,
@@ -2074,6 +2180,463 @@ describe("Invocation Delivery and Snapshot persistence", () => {
       runtimeKey: "opencode", providerId: null, model: null, usageSourceId: "renamed-agent",
       viewerUserId: USER, requireLiveAuthorization: true,
     })).rejects.toMatchObject({ statusCode: 409 });
+  });
+
+  it("plans and delivers a Project Brief only while its cited Source lineage reaches this Run's Agent and model destination", async () => {
+    if (!db.available) return;
+    const brief = randomUUID();
+    const decisionId = randomUUID();
+    const otherAgent = randomUUID();
+    await db.pool.query(
+      `INSERT INTO projects (id,space_id,owner_user_id,name,status,created_at,updated_at)
+       VALUES ($1,$2,$3,'Brief Project','active',now(),now())`,
+      [PROJECT, SPACE, USER],
+    );
+    const connectionPolicy = { spaceId: SPACE, ownerUserId: USER };
+    const connection = await seedSourceConnection(db.pool, connectionPolicy);
+    await db.pool.query(
+      `INSERT INTO project_brief_versions (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES ($1,$2,$3,'v1','Ship the private launch','active',$4::jsonb,'published',now(),$5,now())`,
+      [brief, SPACE, PROJECT, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: connection }]), USER],
+    );
+    await db.pool.query(`UPDATE projects SET active_brief_version_id=$2 WHERE id=$1`, [PROJECT, brief]);
+    await db.pool.query(`UPDATE runs SET project_id=$2,prompt='Review the plan.' WHERE id=$1`, [RUN, PROJECT]);
+    await db.pool.query(
+      `INSERT INTO policy_decision_records (
+         id,space_id,actor_type,actor_id,action,resource_type,resource_id,
+         decision,risk_level,policy_source,metadata_json,created_at
+       ) VALUES ($1,$2,'user',$3,'work_context_setup.change','work_context_setup',$4,
+                 'allow','medium','test','{}',now())`,
+      [decisionId, SPACE, USER, SETUP],
+    );
+    await db.pool.query(
+      `INSERT INTO work_context_setups (
+         id,space_id,work_context_scope_id,scope_kind,version,user_id,
+         project_id,project_folder_id,agent_id,runtime_ref_json,pinned_refs_json,
+         excluded_refs_json,retrieval_preferences_json,continuity_preferences_json,
+         project_brief_version_id,project_instruction_version_id,project_instruction_enabled,
+         governing_policy_refs_json,setup_fingerprint,base_version,typed_diff_json,reason,
+         policy_decision_record_id,created_by_user_id,created_at
+       ) VALUES ($1,$2,$3,'root_task',1,$4,$7,NULL,$5,NULL,'[]','[]',
+                 '{"enabled":false}','{}',$8,NULL,TRUE,'[]','brief-setup',NULL,'{}',
+                 'test',$6,$4,now())`,
+      [SETUP, SPACE, RUN, USER, AGENT, decisionId, PROJECT, brief],
+    );
+    const authoritative = control();
+    authoritative.project_id = PROJECT;
+    authoritative.work_context_setup_ref = { type: "work_context_setup", id: SETUP, version: "1" };
+    authoritative.project_brief_ref = { type: "project_brief_version", id: brief, version: "v1" };
+    authoritative.egress = {
+      destination_type: "local_cli",
+      destination_id: "opencode",
+      sensitivity_ceiling: "highly_restricted",
+      external_egress_allowed: true,
+      allowed_provider_ids: [],
+    };
+    authoritative.readable_scope.sensitivity_ceiling = "highly_restricted";
+    await db.pool.query(
+      `UPDATE execution_control_snapshots SET snapshot_json=$2::jsonb WHERE id=$1`,
+      [CONTROL, JSON.stringify(authoritative)],
+    );
+    const turn = {
+      work_context_scope_id: RUN,
+      expected_setup_version: 1,
+      current_message_ref: { type: "run_request" as const, id: RUN },
+      one_off_refs: [],
+      invocation_purpose: "agent_task" as const,
+    };
+    const plan = async () => (await createProductionRuntimeContextPlanningService(db.pool).planExecution({
+      identity: { spaceId: SPACE, userId: USER }, invocationId: RUN, deliveryId: randomUUID(), turn,
+    })).envelope;
+    const briefText = (envelope: Awaited<ReturnType<typeof plan>>) => envelope.items
+      .filter((item) => item.source_ref.type === "project_brief_version")
+      .map((item) => String(item.payload.text)).join("\n");
+
+    // Released to this person, this Agent and this external CLI destination.
+    const released = await plan();
+    expect(briefText(released)).toContain("Ship the private launch");
+
+    // The connection names another Agent: this Run's Agent may not receive the Brief.
+    await setSourceConnectionPolicy(db.pool, connection, { ...connectionPolicy, consent: { allowed_agent_ids: [otherAgent] } });
+    expect(briefText(await plan())).toBe("");
+    // The connection keeps its content out of an external model: the CLI destination may not receive it.
+    await setSourceConnectionPolicy(db.pool, connection, { ...connectionPolicy, egress: "local_provider_allowed" });
+    expect(briefText(await plan())).toBe("");
+    // An unverifiable citation (a type no lineage records) withholds it too.
+    await db.pool.query(`UPDATE project_brief_versions SET source_refs_json=$2::jsonb WHERE id=$1`,
+      [brief, JSON.stringify([{ source_type: "knowledge", source_id: PROJECT }])]);
+    await setSourceConnectionPolicy(db.pool, connection, connectionPolicy);
+    expect(briefText(await plan())).toBe("");
+    await db.pool.query(`UPDATE project_brief_versions SET source_refs_json=$2::jsonb WHERE id=$1`,
+      [brief, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: connection }])]);
+
+    // Planned while released, then withdrawn from this Agent before the final envelope is delivered.
+    const snapshots = new InvocationSnapshotService(db.pool, undefined, new PgInvocationDeliveryAuthorizer());
+    const attempt = (envelope: Awaited<ReturnType<typeof plan>>, usageSourceId: string) => snapshots.createAttempt({
+      spaceId: SPACE, invocationId: RUN, envelope, control: authoritative,
+      runtimeKey: "opencode", providerId: null, model: null, usageSourceId,
+      viewerUserId: USER, requireLiveAuthorization: true,
+    });
+    const planned = await plan();
+    expect(briefText(planned)).toContain("Ship the private launch");
+    await setSourceConnectionPolicy(db.pool, connection, { ...connectionPolicy, consent: { allowed_agent_ids: [otherAgent] } });
+    await expect(attempt(planned, "brief-agent-withdrawn")).rejects.toMatchObject({ statusCode: 409 });
+    await setSourceConnectionPolicy(db.pool, connection, { ...connectionPolicy, egress: "internal_only" });
+    await expect(attempt(planned, "brief-egress-withdrawn")).rejects.toMatchObject({ statusCode: 409 });
+    // Restored, the same envelope is delivered, and what the renderer sends
+    // for the Brief is exactly its version's one canonical text.
+    await setSourceConnectionPolicy(db.pool, connection, connectionPolicy);
+    const canonicalBrief = async (id: string) => projectBriefContextText(projectBriefVersionFields(
+      (await db.pool.query("SELECT * FROM project_brief_versions WHERE id=$1", [id])).rows[0]));
+    const renderedBriefs = (draft: Awaited<ReturnType<typeof attempt>>, envelope: Awaited<ReturnType<typeof plan>>) => {
+      const ids = new Map(envelope.items.filter((item) => item.source_ref.type === "project_brief_version")
+        .map((item) => [item.id, item.source_ref.id]));
+      return draft.delivery.message_blocks.filter((block) => block.source_item_ids.some((id) => ids.has(id)))
+        .map((block) => ({ id: ids.get(block.source_item_ids.find((id) => ids.has(id))!)!, content: block.content }));
+    };
+    const restored = await attempt(planned, "brief-restored");
+    expect(renderedBriefs(restored, planned)).toEqual([{ id: brief, content: await canonicalBrief(brief) }]);
+    expect(renderedBriefs(restored, planned)[0]!.content).not.toMatch(/project_status|published_at|"version"/);
+    const citedItem = randomUUID();
+    await db.pool.query(
+      `INSERT INTO source_items(id,space_id,owner_user_id,connection_id,item_type,title,source_uri,canonical_uri,
+        first_seen_at,last_seen_at,content_state,retention_policy,metadata_json,created_at,updated_at)
+       VALUES($1,$2,$3,$4,'external_url','Cited URL','https://example.test/brief','https://example.test/brief',
+        now(),now(),'metadata_only','metadata_only','{"created_by":"manual_url"}',now(),now())`,
+      [citedItem, SPACE, USER, connection],
+    );
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "source_item", source_id: citedItem }])]);
+    const writer = await db.pool.connect();
+    let finished = false;
+    let racing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await writer.query("BEGIN");
+      const pid = Number((await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await new PgSourcesRepository(writer, loadConfig({ SERVER_DATABASE_URL: db.connectionUri }))
+        .updateItem({ spaceId: SPACE, userId: USER }, citedItem, { connection_id: null });
+      racing = Promise.allSettled([attempt(planned, "brief-source-changed").finally(() => { finished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => finished });
+      expect(finished).toBe(false);
+      await writer.query("COMMIT");
+      expect((await racing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery Project Brief source lineage changed; read again" },
+      });
+    } finally {
+      await writer.query("ROLLBACK").catch(() => {});
+      writer.release();
+      await racing;
+    }
+    // A cited Knowledge Source names its connection in its `sources` row. The
+    // formal Source writer (root, then that row) rebinding it to a connection
+    // this Agent may not read is waited for, refused as lineage drift, and
+    // then refused as a stable loss of Source authority.
+    const record = await new PgKnowledgeRepository(db.pool).createSource({ spaceId: SPACE, userId: USER }, {
+      source_type: "webpage", title: "Launch reference", visibility: "space_shared", metadata: { source_connection_id: connection },
+    }) as { id: string };
+    const deniedConnection = await seedSourceConnection(db.pool, { ...connectionPolicy, consent: { allowed_agent_ids: [otherAgent] } });
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "source", source_id: record.id }])]);
+    const sourcePlanned = await plan();
+    expect(briefText(sourcePlanned)).toContain("Ship the private launch");
+    await expect(attempt(sourcePlanned, "brief-knowledge-source")).resolves.toBeTruthy();
+    const sourceWriter = await db.pool.connect();
+    let sourceFinished = false;
+    let sourceRacing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await sourceWriter.query("BEGIN");
+      const pid = Number((await sourceWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await new PgKnowledgeRepository(sourceWriter).updateSource({ spaceId: SPACE, userId: USER }, record.id,
+        { metadata: { source_connection_id: deniedConnection } });
+      sourceRacing = Promise.allSettled([attempt(sourcePlanned, "brief-knowledge-source-changed").finally(() => { sourceFinished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => sourceFinished });
+      expect(sourceFinished).toBe(false);
+      await sourceWriter.query("COMMIT");
+      expect((await sourceRacing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery Project Brief source lineage changed; read again" },
+      });
+    } finally {
+      await sourceWriter.query("ROLLBACK").catch(() => {});
+      sourceWriter.release();
+      await sourceRacing;
+    }
+    await expect(attempt(sourcePlanned, "brief-knowledge-source-denied")).rejects.toMatchObject({
+      statusCode: 409, message: "Invocation Delivery Project Brief source policy is no longer authorized",
+    });
+    // A cited Claim carries its evidence's connection through `claim_sources`.
+    // The formal Claim writer (roots, `claims`, then the replaced edges)
+    // rebinding it to a connection this Agent may not read is waited for,
+    // refused as lineage drift, then refused as a stable loss of authority.
+    const claimConfig = loadConfig({ SERVER_DATABASE_URL: db.connectionUri });
+    const claimInput = (writer: Parameters<typeof applyClaimProposal>[1], proposalType: "claim_create" | "claim_update", payload: Record<string, unknown>) =>
+      applyClaimProposal(db.pool, writer, claimConfig, { spaceId: SPACE, userId: USER, proposalType, payload });
+    const claim = await withTransaction(db.pool, tx => claimInput(tx, "claim_create", {
+      operation: "claim_create", claim_kind: "fact", claim_text: "The launch stays private", subject_text: "Launch",
+      sources: [{ source_connection_id: connection }],
+    }));
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "claim", source_id: claim }])]);
+    const claimPlanned = await plan();
+    expect(briefText(claimPlanned)).toContain("Ship the private launch");
+    await expect(attempt(claimPlanned, "brief-claim")).resolves.toBeTruthy();
+    const claimWriter = await db.pool.connect();
+    let claimFinished = false;
+    let claimRacing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await claimWriter.query("BEGIN");
+      const pid = Number((await claimWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await claimInput(claimWriter, "claim_update", {
+        operation: "claim_update", target_claim_id: claim, sources: [{ source_connection_id: deniedConnection }],
+      });
+      claimRacing = Promise.allSettled([attempt(claimPlanned, "brief-claim-changed").finally(() => { claimFinished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => claimFinished });
+      expect(claimFinished).toBe(false);
+      await claimWriter.query("COMMIT");
+      expect((await claimRacing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery Project Brief source lineage changed; read again" },
+      });
+    } finally {
+      await claimWriter.query("ROLLBACK").catch(() => {});
+      claimWriter.release();
+      await claimRacing;
+    }
+    await expect(attempt(claimPlanned, "brief-claim-denied")).rejects.toMatchObject({
+      statusCode: 409, message: "Invocation Delivery Project Brief source policy is no longer authorized",
+    });
+    // Claims A and B cited together: A names the connection, B names it and a
+    // Knowledge Source whose `sources` row names the same connection. The formal
+    // writer moving A's edge to that Source leaves the Brief's Claims, Source
+    // records and connections unchanged; only A's actual edge moved, and the
+    // Delivery planned from the old edge is still refused as drift.
+    const sharedRecord = await new PgKnowledgeRepository(db.pool).createSource({ spaceId: SPACE, userId: USER }, {
+      source_type: "webpage", title: "Shared launch reference", visibility: "space_shared", metadata: { source_connection_id: connection },
+    }) as { id: string };
+    const movedClaim = await withTransaction(db.pool, tx => claimInput(tx, "claim_create", {
+      operation: "claim_create", claim_kind: "fact", claim_text: "The launch has one reviewer", subject_text: "Launch",
+      sources: [{ source_connection_id: connection }],
+    }));
+    const keptClaim = await withTransaction(db.pool, tx => claimInput(tx, "claim_create", {
+      operation: "claim_create", claim_kind: "fact", claim_text: "The launch review is recorded", subject_text: "Launch",
+      sources: [{ source_connection_id: connection }, { source_object_id: sharedRecord.id }],
+    }));
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "claim", source_id: movedClaim }, { source_type: "claim", source_id: keptClaim }])]);
+    const edgePlanned = await plan();
+    await expect(attempt(edgePlanned, "brief-claim-edge")).resolves.toBeTruthy();
+    const edgeWriter = await db.pool.connect();
+    let edgeFinished = false;
+    let edgeRacing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await edgeWriter.query("BEGIN");
+      const pid = Number((await edgeWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await claimInput(edgeWriter, "claim_update", {
+        operation: "claim_update", target_claim_id: movedClaim, sources: [{ source_object_id: sharedRecord.id }],
+      });
+      edgeRacing = Promise.allSettled([attempt(edgePlanned, "brief-claim-edge-moved").finally(() => { edgeFinished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => edgeFinished });
+      expect(edgeFinished).toBe(false);
+      await edgeWriter.query("COMMIT");
+      expect((await edgeRacing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery Project Brief source lineage changed; read again" },
+      });
+    } finally {
+      await edgeWriter.query("ROLLBACK").catch(() => {});
+      edgeWriter.release();
+      await edgeRacing;
+    }
+    // The moved edge reaches only the consented connection: a fresh plan delivers.
+    await expect(attempt(await plan(), "brief-claim-edge-replanned")).resolves.toBeTruthy();
+    // The plan with ranked Knowledge candidates, each restating its live text
+    // and walked connections as ranked retrieval does.
+    const rankedEnvelope = async (refs: { type: "claim" | "knowledge_item"; id: string }[]) => {
+      const base = await plan();
+      const retrievalItems = [];
+      for (const [index, ref] of refs.entries()) {
+        const live = await knowledgeRetrievalAdapter.loadCanonical(db.pool, SPACE, ref.type, ref.id);
+        const readable = await knowledgeRetrievalAdapter.revalidate(db.pool, SPACE, ref.type, ref.id, USER);
+        if (!live || !readable) throw new Error(`ranked ${ref.type} fixture is not readable`);
+        retrievalItems.push(normalizeContextItem({
+          sourceRef: { type: ref.type, id: ref.id }, acquisition: "retrieval", selection: "ranked", rank: index + 1,
+          semanticRole: "reference_data", trust: "derived", sensitivity: "normal", visibility: "space_shared",
+          ownerUserId: USER, spaceId: SPACE, egressEligible: true,
+          text: [readable.title, readable.text ? excerptAroundQuery(readable.text, "") : null].filter(Boolean).join("\n"),
+          revalidation: {
+            status: "live", checked_at: live.updatedAt ?? "", source_updated_at: live.updatedAt,
+            source_connection_ids: [...live.sourceConnectionIds].sort(),
+          },
+        }));
+      }
+      return new RuntimeContextPlanner().plan({
+        executionControlSnapshotId: CONTROL, setupRef: base.setup_ref, turn: base.turn_request, model: null,
+        directItems: base.items, retrievalItems,
+      });
+    };
+    const rebindClaim = (sources: Record<string, unknown>[]) => withTransaction(db.pool, tx => claimInput(tx, "claim_update", {
+      operation: "claim_update", target_claim_id: claim, sources,
+    }));
+    // A ranked Claim A citing Claim B (`claim_sources.source_object_id`):
+    // its per-item gate reads B's edges, so B's anchor joins the ordered plan
+    // even when no summary, Brief or Note cites B. The formal writer
+    // rebinding B is waited for and refused as ranked lineage drift.
+    await rebindClaim([{ source_connection_id: connection }]);
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: connection }])]);
+    const citing = await withTransaction(db.pool, tx => claimInput(tx, "claim_create", {
+      operation: "claim_create", claim_kind: "fact", claim_text: "The launch follows the private review", subject_text: "Launch",
+      sources: [{ source_object_id: claim }],
+    }));
+    const rankedClaim = await rankedEnvelope([{ type: "claim", id: citing }]);
+    expect(rankedClaim.items.some(item => item.acquisition === "retrieval" && item.source_ref.id === citing)).toBe(true);
+    await expect(attempt(rankedClaim, "ranked-claim")).resolves.toBeTruthy();
+    const transitiveWriter = await db.pool.connect();
+    let transitiveFinished = false;
+    let transitiveRacing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await transitiveWriter.query("BEGIN");
+      const pid = Number((await transitiveWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await claimInput(transitiveWriter, "claim_update", {
+        operation: "claim_update", target_claim_id: claim, sources: [{ source_connection_id: deniedConnection }],
+      });
+      transitiveRacing = Promise.allSettled([attempt(rankedClaim, "ranked-claim-changed").finally(() => { transitiveFinished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => transitiveFinished });
+      expect(transitiveFinished, "ranked Claim A's Delivery must wait on the writer of the Claim B it cites").toBe(false);
+      await transitiveWriter.query("COMMIT");
+      expect((await transitiveRacing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery ranked source lineage changed; read again" },
+      });
+    } finally {
+      await transitiveWriter.query("ROLLBACK").catch(() => {});
+      transitiveWriter.release();
+      await transitiveRacing;
+    }
+    await expect(attempt(rankedClaim, "ranked-claim-denied")).rejects.toMatchObject({ statusCode: 409 });
+    // A Brief citing Claim B beside an ordinary ranked Knowledge root A whose
+    // id sorts first: a formal `claim_update` making A B's evidence locks A,
+    // then B, `FOR UPDATE`. Delivery is held right after its roots (a lock on
+    // B's `claims` row) while that writer queues; it must already hold A
+    // with B in one sorted order, never B while it waits for A.
+    await rebindClaim([{ source_connection_id: connection }]);
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "claim", source_id: claim }])]);
+    const knowledgeRoot = "00000000-0000-4000-8000-00000000000a";
+    expect(knowledgeRoot < claim).toBe(true);
+    await insertKnowledgeItem(db.pool, {
+      id: knowledgeRoot, spaceId: SPACE, title: "Launch window", content: "The launch window opens in May.",
+      ownerUserId: USER, createdByUserId: USER,
+    });
+    const mixed = await rankedEnvelope([{ type: "knowledge_item", id: knowledgeRoot }]);
+    expect(briefText(mixed)).toContain("Ship the private launch");
+    await expect(attempt(mixed, "brief-claim-ranked-root")).resolves.toBeTruthy();
+    const holder = await db.pool.connect();
+    const rootWriter = await db.pool.connect();
+    let mixedFinished = false;
+    let mixedRacing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    let rootWriting: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await holder.query("BEGIN");
+      const holderPid = Number((await holder.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await holder.query("SELECT object_id FROM claims WHERE space_id=$1 AND object_id=$2 FOR UPDATE", [SPACE, claim]);
+      mixedRacing = Promise.allSettled([attempt(mixed, "brief-claim-ranked-root-race").finally(() => { mixedFinished = true; })]);
+      await waitForBlockedBy(db.pool, holderPid, { settled: () => mixedFinished });
+      expect(mixedFinished).toBe(false);
+      await rootWriter.query("BEGIN");
+      const writerPid = Number((await rootWriter.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      rootWriting = Promise.allSettled([claimInput(rootWriter, "claim_update", {
+        operation: "claim_update", target_claim_id: claim, sources: [{ source_object_id: knowledgeRoot }],
+      })]);
+      await vi.waitUntil(async () => (await db.pool.query<{ blocked: boolean }>(
+        "SELECT cardinality(pg_blocking_pids($1::int)) > 0 AS blocked", [writerPid])).rows[0]!.blocked,
+      { timeout: 10_000, interval: 20 });
+      await holder.query("ROLLBACK");
+      // Neither side is a deadlock victim: Delivery passes, then the writer applies.
+      for (const [settled] of [await mixedRacing, await rootWriting]) {
+        expect(settled!.status, settled!.status === "rejected" ? String(settled!.reason) : "").toBe("fulfilled");
+      }
+      await rootWriter.query("COMMIT");
+    } finally {
+      await holder.query("ROLLBACK").catch(() => {});
+      holder.release();
+      await rootWriter.query("ROLLBACK").catch(() => {});
+      rootWriter.release();
+      await mixedRacing;
+      await rootWriting;
+    }
+    await db.pool.query("UPDATE project_brief_versions SET source_refs_json=$2 WHERE id=$1",
+      [brief, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: connection }])]);
+    // The envelope must restate exactly this version: altered Brief text is
+    // refused, a semantic field or any field outside the canonical text alike.
+    const tamper = (change: (parsed: Record<string, unknown>) => Record<string, unknown>) => {
+      const tampered = structuredClone(planned);
+      for (const item of tampered.items) {
+        if (item.source_ref.type !== "project_brief_version") continue;
+        item.payload.text = JSON.stringify(change(JSON.parse(String(item.payload.text))));
+      }
+      return tampered;
+    };
+    await expect(attempt(tamper((parsed) => ({ ...parsed, goal: "Ship the private launch and the secret plan" })), "brief-tampered"))
+      .rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("does not match its version") });
+    await expect(attempt(tamper((parsed) => ({ ...parsed, project_status: "the secret plan" })), "brief-tampered-status"))
+      .rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("does not match its version") });
+    // A runtime this server does not know is judged an external destination,
+    // as the run's own classification judges it: an internal-only Source may
+    // not reach it, while a Source that allows external egress still does.
+    const unknownControl = { ...authoritative, egress: { ...authoritative.egress, destination_id: "unregistered-runtime" } };
+    const persistControl = (snapshot: ExecutionControlSnapshot) => db.pool.query(
+      `UPDATE execution_control_snapshots SET snapshot_json=$2::jsonb WHERE id=$1`, [CONTROL, JSON.stringify(snapshot)]);
+    await db.pool.query(`UPDATE runs SET runtime_key='unregistered-runtime' WHERE id=$1`, [RUN]);
+    await persistControl(unknownControl);
+    const unknownAttempt = (usageSourceId: string) => snapshots.createAttempt({
+      spaceId: SPACE, invocationId: RUN, envelope: planned, control: unknownControl,
+      runtimeKey: "unregistered-runtime", providerId: null, model: null, usageSourceId,
+      viewerUserId: USER, requireLiveAuthorization: true,
+    });
+    await expect(unknownAttempt("brief-unknown-runtime")).resolves.toBeTruthy();
+    await setSourceConnectionPolicy(db.pool, connection, { ...connectionPolicy, egress: "internal_only" });
+    await expect(unknownAttempt("brief-unknown-runtime-internal-only")).rejects.toMatchObject({ statusCode: 409 });
+    await setSourceConnectionPolicy(db.pool, connection, connectionPolicy);
+    await db.pool.query(`UPDATE runs SET runtime_key='opencode' WHERE id=$1`, [RUN]);
+    await persistControl(authoritative);
+
+    // A pinned earlier Brief version whose Source the person has since lost is
+    // left out at run time; the active Brief and the rest of the plan continue.
+    const pinned = randomUUID();
+    const pinnedConnection = await seedSourceConnection(db.pool, connectionPolicy);
+    await db.pool.query(
+      `INSERT INTO project_brief_versions (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES ($1,$2,$3,'v0','Pinned earlier launch goal','active',$4::jsonb,'archived',now(),$5,now())`,
+      [pinned, SPACE, PROJECT, JSON.stringify([{ source_type: "project", source_id: PROJECT, source_connection_id: pinnedConnection }]), USER],
+    );
+    await db.pool.query(`UPDATE work_context_setups SET pinned_refs_json=$2::jsonb WHERE id=$1`,
+      [SETUP, JSON.stringify([{ type: "project_brief_version", id: pinned }])]);
+    authoritative.readable_scope.explicit_reference_max = 5;
+    await db.pool.query(`UPDATE execution_control_snapshots SET snapshot_json=$2::jsonb WHERE id=$1`,
+      [CONTROL, JSON.stringify(authoritative)]);
+    const withPin = await plan();
+    expect(briefText(withPin)).toContain("Pinned earlier launch goal");
+    // A pinned Brief is sent as its canonical text too, and Delivery accepts exactly that.
+    expect(renderedBriefs(await attempt(withPin, "brief-pinned"), withPin)).toEqual(expect.arrayContaining([
+      { id: brief, content: await canonicalBrief(brief) }, { id: pinned, content: await canonicalBrief(pinned) },
+    ]));
+    // So is a one-off reference the controls admit.
+    await db.pool.query(`UPDATE work_context_setups SET pinned_refs_json='[]'::jsonb WHERE id=$1`, [SETUP]);
+    authoritative.readable_scope.explicit_reference_types = [...authoritative.readable_scope.explicit_reference_types, "project_brief_version"];
+    await persistControl(authoritative);
+    const oneOff = (await createProductionRuntimeContextPlanningService(db.pool).planExecution({
+      identity: { spaceId: SPACE, userId: USER }, invocationId: RUN, deliveryId: randomUUID(),
+      turn: { ...turn, one_off_refs: [{ type: "project_brief_version" as const, id: pinned }] },
+    })).envelope;
+    expect(renderedBriefs(await attempt(oneOff, "brief-one-off"), oneOff)).toEqual(expect.arrayContaining([
+      { id: pinned, content: await canonicalBrief(pinned) },
+    ]));
+    await db.pool.query(`UPDATE work_context_setups SET pinned_refs_json=$2::jsonb WHERE id=$1`,
+      [SETUP, JSON.stringify([{ type: "project_brief_version", id: pinned }])]);
+    await db.pool.query(`UPDATE source_connections SET status='archived' WHERE id=$1`, [pinnedConnection]);
+    const withoutPin = await plan();
+    expect(briefText(withoutPin)).toContain("Ship the private launch");
+    expect(briefText(withoutPin)).not.toContain("Pinned earlier launch goal");
+    // Pinning it anew is still refused.
+    await expect(resolveExplicitReferences(db.pool, { spaceId: SPACE, userId: USER },
+      [{ type: "project_brief_version", id: pinned }], PROJECT)).rejects.toMatchObject({ statusCode: 404 });
   });
 
   it("fails closed when retention disables raw persistence and deletes expired ciphertext", async () => {

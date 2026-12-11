@@ -1,3 +1,4 @@
+import { BROWSER_INTERACTION_ACTION, BrowserInteractionSchema, BrowserInteractionOutputSchema, BROWSER_PAGE_ACTION, BrowserPageCommandSchema, BrowserPageOutputSchema } from './browserPage.js';
 import {
   DevelopmentVerificationGetSchema, DevelopmentVerificationReceiptSchema,
   DevelopmentVerificationRequestSchema, DevelopmentVerificationStatusSchema,
@@ -230,6 +231,8 @@ const BASE_OPERATION_SCHEMA_TABLE = {
   "workspace.branch.align":{input:WorkspaceBranchAlignInputSchema,output:WorkspaceBranchAlignReceiptSchema},
   "workspace.development_verification.request": { input: DevelopmentVerificationRequestSchema, output: DevelopmentVerificationReceiptSchema },
   "workspace.development_verification.get": { input: DevelopmentVerificationGetSchema, output: DevelopmentVerificationStatusSchema },
+  [BROWSER_INTERACTION_ACTION]: { input: BrowserInteractionSchema, output: BrowserInteractionOutputSchema },
+  [BROWSER_PAGE_ACTION]: { input: BrowserPageCommandSchema, output: BrowserPageOutputSchema },
   "workspace.change.get":{input:WorkspaceChangeGetInputSchema,output:WorkspaceChangeStatusSchema},
   "workspace.change.complete":{input:WorkspaceChangeCompleteInputSchema,output:WorkspaceChangeReceiptSchema},
 

@@ -13,6 +13,9 @@ import type { Queryable } from "../routeUtils/common.js";
 import { contentAccessLevelSql, contentReadSql } from "../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "./sourceItemAccess.js";
+import { evidenceNeedsOriginCheckSql, itemHasInternalOriginSql } from "./normalizedSourceReads.js";
+import { objectSourceLineage, readableLineages } from "../retrieval/objectSourceConnections.js";
+import { modelOutputLineagesReadable } from "../retrieval/lineageRelease.js";
 
 const SOURCE_RETRIEVAL_OBJECT_TYPES = ["source_item", "extracted_evidence"] as const;
 const INDEXABLE_EVIDENCE_STATUSES = ["candidate", "active"] as const;
@@ -21,6 +24,7 @@ const EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 
 interface SourceItemProjectionRow {
   id: string;
+  check_origin: boolean;
   owner_user_id: string | null;
   visibility: string;
   access_level: string;
@@ -43,6 +47,7 @@ interface SourceItemProjectionRow {
 
 interface EvidenceProjectionRow {
   id: string;
+  check_origin: boolean;
   owner_user_id: string | null;
   visibility: string;
   access_level: string;
@@ -142,13 +147,28 @@ export const sourceRetrievalAdapter: RetrievalDomainAdapter = {
 export const sourceRetrievalRegistry = new RetrievalRegistry();
 sourceRetrievalRegistry.register(sourceRetrievalAdapter);
 
+/** Normalized copies keep their origin through both indexing and live retrieval.
+ * The Library's browser read retains its independent, person-only permission. */
+async function normalizedRetrievalLineages(
+  db: Queryable, spaceId: string, resource_type: "source_item" | "extracted_evidence",
+  rows: readonly { id: string; check_origin: boolean }[], viewerUserId?: string,
+): Promise<Map<string, string[] | null>> {
+  const refs = rows.filter(row => row.check_origin).map(({ id }) => ({ resource_type, id }));
+  if (!refs.length) return new Map();
+  const found = await objectSourceLineage(db, spaceId, refs);
+  const lineages = refs.map(ref => found.get(`${resource_type}:${ref.id}`) ?? null);
+  const model = await modelOutputLineagesReadable(db, spaceId, lineages);
+  const person = viewerUserId ? await readableLineages(db, { spaceId, userId: viewerUserId }, lineages) : model;
+  return new Map(refs.map(({ id }, index) => [id, model[index] && person[index] ? lineages[index]!.connections : null]));
+}
+
 async function loadSourceItem(
   db: Parameters<RetrievalDomainAdapter["loadCanonical"]>[0],
   spaceId: string,
   itemId: string,
 ): Promise<CanonicalObject | null> {
   const result = await db.query<SourceItemProjectionRow>(
-    `SELECT id, owner_user_id, visibility, access_level,
+    `SELECT id, owner_user_id, visibility, access_level, ${itemHasInternalOriginSql("source_items")} AS check_origin,
             connection_id, item_type, title, source_uri, canonical_uri,
             source_domain, source_external_id, author, occurred_at, excerpt,
             content_state, retention_policy, metadata_json,
@@ -160,6 +180,8 @@ async function loadSourceItem(
   );
   const row = result.rows[0];
   if (!row) return null;
+  const normalized = (await normalizedRetrievalLineages(db, spaceId, "source_item", [row])).get(row.id);
+  if (normalized === null) return null;
   return {
     objectType: "source_item",
     objectId: row.id,
@@ -172,7 +194,7 @@ async function loadSourceItem(
     objectProfile: row.item_type,
     aliases: stringValues([row.source_uri, row.canonical_uri, row.source_domain, row.source_external_id, row.author]),
     text: sourceItemText(row),
-    sourceConnectionIds: row.connection_id ? [row.connection_id] : [],
+    sourceConnectionIds: normalized ?? (row.connection_id ? [row.connection_id] : []),
     updatedAt: isoOrNull(row.updated_at ?? row.last_seen_at ?? row.occurred_at),
   };
 }
@@ -194,6 +216,8 @@ async function loadExtractedEvidence(
   );
   const row = result.rows[0];
   if (!row) return null;
+  const normalized = (await normalizedRetrievalLineages(db, spaceId, "extracted_evidence", [row])).get(row.id);
+  if (normalized === null) return null;
   return {
     objectType: "extracted_evidence",
     objectId: row.id,
@@ -206,7 +230,7 @@ async function loadExtractedEvidence(
     objectProfile: row.evidence_type,
     aliases: stringValues([row.source_title, row.source_author, row.source_uri]),
     text: evidenceText(row),
-    sourceConnectionIds: stringValues([row.item_connection_id, row.source_snapshot_connection_id]),
+    sourceConnectionIds: normalized ?? stringValues([row.item_connection_id, row.source_snapshot_connection_id]),
     updatedAt: isoOrNull(row.updated_at ?? row.occurred_at),
   };
 }
@@ -222,7 +246,7 @@ async function revalidateSourcesMany(
   if (ids.length === 0) return new Map();
   if (objectType === "source_item") {
     const result = await db.query<SourceItemProjectionRow>(
-      `SELECT id, owner_user_id, visibility, access_level,
+      `SELECT id, owner_user_id, visibility, access_level, ${itemHasInternalOriginSql("source_items")} AS check_origin,
               connection_id, item_type, title, source_uri, canonical_uri,
               source_domain, source_external_id, author, occurred_at, excerpt,
               content_state, retention_policy, metadata_json,
@@ -235,7 +259,11 @@ async function revalidateSourcesMany(
           AND ${contentAccessLevelSql({ definition: SOURCE_ITEM_ACCESS, alias: "source_items", userExpr: "$3" })} = 'full'`,
       [spaceId, ids, viewerUserId],
     );
-    return new Map(result.rows.map((row) => [row.id, { title: row.title, text: sourceItemText(row) }]));
+    const normalized = await normalizedRetrievalLineages(db, spaceId, objectType, result.rows, viewerUserId);
+    return new Map(result.rows.flatMap(row => {
+      const sourceConnectionIds = normalized.get(row.id);
+      return sourceConnectionIds === null ? [] : [[row.id, { title: row.title, text: sourceItemText(row), sourceConnectionIds }]];
+    }));
   }
   if (objectType === "extracted_evidence") {
     const result = await db.query<EvidenceProjectionRow>(
@@ -251,7 +279,11 @@ async function revalidateSourcesMany(
       ),
       [spaceId, ids, [...INDEXABLE_EVIDENCE_STATUSES], viewerUserId],
     );
-    return new Map(result.rows.map((row) => [row.id, { title: row.title, text: evidenceText(row) }]));
+    const normalized = await normalizedRetrievalLineages(db, spaceId, objectType, result.rows, viewerUserId);
+    return new Map(result.rows.flatMap(row => {
+      const sourceConnectionIds = normalized.get(row.id);
+      return sourceConnectionIds === null ? [] : [[row.id, { title: row.title, text: evidenceText(row), sourceConnectionIds }]];
+    }));
   }
   return new Map();
 }
@@ -313,7 +345,7 @@ async function evidenceSourceItemEdge(
 }
 
 function evidenceSelectSql(whereClause: string): string {
-  return `SELECT ee.id, ee.owner_user_id, ee.visibility, ee.access_level,
+  return `SELECT ee.id, ee.owner_user_id, ee.visibility, ee.access_level, ${evidenceNeedsOriginCheckSql("ee")} AS check_origin,
                  COALESCE(ee.source_item_id, ee.origin_source_item_id) AS source_item_id,
                  ss.connection_id AS source_snapshot_connection_id,
                  ii.connection_id AS item_connection_id, ee.evidence_type, ee.title,

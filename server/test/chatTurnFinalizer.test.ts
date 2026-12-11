@@ -66,6 +66,23 @@ function continuity(onFinalize?: () => void) {
 }
 
 describe("finalizeChatTurn", () => {
+  it("records a visible failure when the Web personal assistant returns no reply", async () => {
+    const events: RunEventInput[] = [];
+    const current = run({ output_json: { summary: " ", result: { output_text: "" } } });
+    current.model_override_json = { ...current.model_override_json as object, wechat_personal_reply: true };
+    const completion = await finalizeChatTurn(loadConfig({ SERVER_DATABASE_URL: "postgresql://unused/test" }), {
+      async listRunEventsPage() { return { items: [], total: 0, limit: 1, offset: 0 }; },
+      async appendRunEvent(event) { events.push(event); return {} as never; },
+    }, current, {
+      sessions: {
+        async addAssistantMessageForRun() { throw new Error("An unusable reply must not be persisted"); },
+      },
+      resolveAgentActorId: async () => "agent-1", continuity: continuity(), async loadActionPreviews() { return []; },
+    });
+    expect(completion).toMatchObject({ ok: false, error_code: "assistant_reply_missing", assistant_message: null });
+    expect(events[0]).toMatchObject({ event_type: "chat_completed", status: "failed", error_code: "assistant_reply_missing" });
+  });
+
   it.each([false, true])("keeps a completed reply visible after verification fails (Room=%s)", async room => {
     const messages: Array<{ content: string; metadata?: unknown }> = [], events: RunEventInput[] = [];
     const current = run({ status: 'failed', error_json: { error_code: 'verification_failed', error_text: 'test command could not run: Host unavailable' } });

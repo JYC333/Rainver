@@ -6,7 +6,7 @@ export function announcePluginStateChanged() {
 }
 
 /** Subscribe to plugin install/enablement changes announced in this tab; returns the unsubscribe. */
-export function onPluginStateChanged(listener: () => void): () => void {
+export function onPluginStateChanged(listener: (event: Event) => void): () => void {
   window.addEventListener(CHANGED, listener)
   return () => window.removeEventListener(CHANGED, listener)
 }

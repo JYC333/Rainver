@@ -238,6 +238,57 @@ describe("providerCommandStoreDb", () => {
     expect(destination(granted, other)).toBe("external_provider");
   });
 
+  it("keeps the legacy home network binding when editing a grant in a different Space", async ctx => {
+    if (!db.available) return ctx.skip();
+    const id = await createdProviderId({ name: "Shared provider" });
+    const other = randomUUID();
+    const homeProfile = randomUUID();
+    await db.pool.query(
+      `INSERT INTO spaces (id,name,type,created_at,updated_at) VALUES ($1,'Other','team',now(),now())`, [other],
+    );
+    await db.pool.query(
+      `INSERT INTO space_memberships (id,space_id,user_id,role,status,created_at,updated_at)
+       VALUES ($1,$2,$3,'owner','active',now(),now())`, [randomUUID(), other, USER],
+    );
+    await db.pool.query(
+      `INSERT INTO network_profiles (id,space_id,name,mode,proxy_url,enabled,created_at,updated_at)
+       VALUES ($1,$2,'Home proxy','http_proxy','http://127.0.0.1:7890',true,now(),now())`, [homeProfile, SPACE],
+    );
+    await db.pool.query("UPDATE model_providers SET network_profile_id=$2 WHERE id=$1", [id, homeProfile]);
+    await store().grantProviderToSpace(SPACE, USER, id, { space_id: other });
+
+    const reader = resolveProvidersDbPort({ databaseUrl: db.connectionUri } as ServerConfig)!;
+    await expect(reader.listProviders(other, USER)).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ id, network_profile_id: null }),
+    ]));
+    await expect(store().updateProvider(other, USER, id, { name: "Renamed" }))
+      .resolves.toMatchObject({ name: "Renamed", network_profile_id: null });
+    const teamProfile = randomUUID();
+    await db.pool.query(
+      `INSERT INTO network_profiles (id,space_id,name,mode,proxy_url,enabled,created_at,updated_at)
+       VALUES ($1,$2,'Team proxy','http_proxy','http://127.0.0.1:7891',true,now(),now())`, [teamProfile, other],
+    );
+    await expect(store().updateProvider(other, USER, id, { network_profile_id: teamProfile }))
+      .resolves.toMatchObject({ network_profile_id: teamProfile });
+    await expect(store().getInvocationTarget(other, id))
+      .resolves.toMatchObject({ provider: { network_profile_id: teamProfile } });
+    await expect(store().updateProvider(other, USER, id, { enabled: false }))
+      .resolves.toMatchObject({ enabled: false, space_id: other, network_profile_id: teamProfile });
+    await expect(store().updateProvider(other, USER, id, { enabled: true }))
+      .resolves.toMatchObject({ enabled: true, network_profile_id: teamProfile });
+    await expect(store().updateProvider(other, USER, id, { network_profile_id: null }))
+      .resolves.toMatchObject({ network_profile_id: null });
+    await expect(reader.getProvider(SPACE, USER, id)).resolves.toMatchObject({ network_profile_id: homeProfile });
+    await db.pool.query("DELETE FROM model_provider_space_grants WHERE provider_id=$1 AND space_id=$2", [id, other]);
+    await expect(store().updateProvider(other, USER, id, { name: "Renamed without a Team grant" }))
+      .resolves.toMatchObject({
+        enabled: false, grant_enabled: false, is_default: false, has_api_key: true, network_profile_id: null,
+      });
+    await expect(store().updateProvider(SPACE, USER, id, { network_profile_id: null }))
+      .resolves.toMatchObject({ network_profile_id: null });
+    await expect(reader.getProvider(SPACE, USER, id)).resolves.toMatchObject({ network_profile_id: null });
+  });
+
   it("keeps a disabled provider listed for its owner, who can enable it again, and for nobody else", async () => {
     if (!db.available) return;
     const id = await createdProviderId({ name: "Paused provider" });

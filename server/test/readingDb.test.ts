@@ -265,6 +265,34 @@ describe('unified reading', () => {
     expect(state).toEqual({read_status:'skimmed',read_origin:'project'});
     expect((await list('pending',30,undefined,project)).items).toHaveLength(0);
   });
+  it('searches Project Source item punctuation literally', async () => {
+    const connection = randomUUID(), channel = randomUUID();
+    await seedArxivSourceChain(db.pool, { connector: randomUUID(), connection, channel, space, owner, now: past });
+    const binding = await new ProjectSourceBindingService(db.pool).createBinding(identity, {
+      project_id: project, source_channel_id: channel, standing_comparison_enabled: false,
+    });
+    const match = await item({ title: "rate_100%" });
+    const other = await item({ title: "rateX100X" });
+    await db.pool.query("UPDATE source_items SET connection_id = $1 WHERE id IN ($2, $3)", [connection, match, other]);
+    for (const id of [match, other]) {
+      await db.pool.query(
+        `INSERT INTO project_source_item_links (id, space_id, project_id, project_source_binding_id, source_channel_id,
+          source_connection_id, source_item_id, matched_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now(), now())`,
+        [randomUUID(), space, project, binding.id, channel, connection, id],
+      );
+    }
+    const sources = new PgSourcesRepository(db.pool, config());
+    for (const q of ["rate_", "100%"]) {
+      const page = await sources.listProjectItems(identity, {
+        projectId: project, sourceChannelId: channel, itemType: null, sourceDomain: null,
+        matchedDayBounds: null, createdAfter: null, occurredAfter: null, q, limit: 10, offset: 0,
+      });
+      expect(page.total).toBe(1);
+      expect(page.items.map(row => row.source_item_id)).toEqual([match]);
+    }
+  });
+
   it('finds binding-linked and directly saved material without turning the Project library into personal backlog', async () => {
     const connection=randomUUID(),channel=randomUUID();
     await seedArxivSourceChain(db.pool,{connector:randomUUID(),connection,channel,space,owner,now:past});

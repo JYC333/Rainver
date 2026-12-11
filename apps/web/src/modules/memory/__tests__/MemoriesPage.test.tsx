@@ -7,6 +7,7 @@ import type { Memory } from '../../../types/api'
 import { agentsApi, knowledgeApi, memoryApi, spacesApi } from '../../../api/client'
 import i18n from '../../../i18n'
 
+let activeSpaceId = 'space-1'
 const toastCalls: string[] = []
 vi.mock('sonner', () => {
   const toast = Object.assign(
@@ -21,11 +22,70 @@ vi.mock('sonner', () => {
 // proposal you file with yourself.
 describe('MemoriesPage, memory an Agent wrote', () => {
   beforeEach(() => {
+    activeSpaceId = 'space-1'
     vi.clearAllMocks()
     toastCalls.length = 0
     vi.mocked(memoryApi.list).mockResolvedValue({ items: [memoryRow()], limit: 50, offset: 0, total: 1 })
     vi.mocked(spacesApi.getRetrievalSettings).mockResolvedValue(baseSettings)
     vi.mocked(agentsApi.list).mockResolvedValue([{ id: 'agent-1', name: 'Research Agent' }] as never)
+  })
+
+  it('shows loading before reporting an empty memory list', async () => {
+    type Page = Awaited<ReturnType<typeof memoryApi.list>>
+    let finish!: (page: Page) => void
+    vi.mocked(memoryApi.list).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    renderPage()
+
+    expect(screen.getByText('Loading memories…')).toBeInTheDocument()
+    expect(screen.queryByText('No active memories.')).not.toBeInTheDocument()
+    await act(async () => finish({ items: [], limit: 50, offset: 0, total: 0 }))
+    expect(screen.queryByText('Loading memories…')).not.toBeInTheDocument()
+    expect(screen.getByText('No active memories.')).toBeInTheDocument()
+  })
+
+  it('keeps search cleared when a pending result arrives', async () => {
+    type Result = Awaited<ReturnType<typeof memoryApi.retrievalSearch>>
+    const empty = { items: [], total: 0 } as Result
+    let finish!: (result: Result) => void
+    vi.mocked(memoryApi.retrievalSearch).mockResolvedValueOnce(empty)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    renderPage()
+    const input = await screen.findByPlaceholderText('Search memory…')
+    fireEvent.change(input, { target: { value: 'first' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+    const clear = await screen.findByRole('button', { name: 'Clear' })
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+    fireEvent.click(clear)
+
+    await act(async () => finish(empty))
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument()
+    expect(input).toHaveValue('')
+    expect(screen.getByText('Meeting times')).toBeInTheDocument()
+  })
+
+  it('discards the previous space’s search when the space changes', async () => {
+    type Result = Awaited<ReturnType<typeof memoryApi.retrievalSearch>>
+    const empty = { items: [], total: 0 } as Result
+    let finish!: (result: Result) => void
+    vi.mocked(memoryApi.retrievalSearch).mockResolvedValueOnce(empty)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const page = <MemoryRouter><MemoriesPage /></MemoryRouter>
+    const { rerender } = render(page)
+    const input = await screen.findByPlaceholderText('Search memory…')
+    fireEvent.change(input, { target: { value: 'first' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+    await screen.findByRole('button', { name: 'Clear' })
+    fireEvent.change(input, { target: { value: 'second' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }))
+
+    activeSpaceId = 'space-2'
+    rerender(<MemoryRouter><MemoriesPage /></MemoryRouter>)
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument()
+    await act(async () => finish(empty))
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument()
+    expect(screen.getByPlaceholderText('Search memory…')).toHaveValue('')
+    expect(await screen.findByText('Meeting times')).toBeInTheDocument()
   })
 
   it('asks for what the Agents wrote, and marks those rows', async () => {
@@ -68,6 +128,54 @@ describe('MemoriesPage, memory an Agent wrote', () => {
     await waitFor(() => {
       expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }))
     })
+  })
+
+  it('retries the first page when a filter change fails from a later page', async () => {
+    const page = { items: [memoryRow()], limit: 50, offset: 0, total: 120 }
+    let finish!: (result: typeof page) => void
+    vi.mocked(memoryApi.list)
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce({ ...page, offset: 50 })
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    renderPage()
+    await screen.findByText('1–50 of 120')
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+    await screen.findByText('51–100 of 120')
+    fireEvent.click(screen.getByRole('button', { name: 'Written by an Agent' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+    expect(screen.getByText('Loading memories…')).toBeInTheDocument()
+    expect(screen.queryByText('No active memories.')).not.toBeInTheDocument()
+    await act(async () => finish(page))
+    expect(await screen.findByText('1–50 of 120')).toBeInTheDocument()
+    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent', offset: 0 }))
+  })
+
+  it('refreshes the current filter after an archive finishes', async () => {
+    type Result = Awaited<ReturnType<typeof memoryApi.delete>>
+    let finish!: (result: Result) => void
+    vi.mocked(memoryApi.delete).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    type Page = Awaited<ReturnType<typeof memoryApi.list>>
+    let finishRefresh!: (page: Page) => void
+    renderPage()
+    const archive = await screen.findByRole('button', { name: 'Archive Meeting times' })
+    fireEvent.click(archive)
+    expect(archive).toBeDisabled()
+    fireEvent.click(archive)
+    expect(memoryApi.delete).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Written by an Agent' }))
+    await waitFor(() => expect(memoryApi.list).toHaveBeenCalledTimes(2))
+
+    vi.mocked(memoryApi.list).mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve }))
+    await act(async () => finish(memoryRow({ status: 'archived' })))
+    expect(memoryApi.list).toHaveBeenCalledTimes(3)
+    expect(memoryApi.list).toHaveBeenLastCalledWith(expect.objectContaining({ created_by: 'agent' }))
+    const refreshingArchive = screen.getByRole('button', { name: 'Archive Meeting times' })
+    expect(refreshingArchive).toBeDisabled()
+    fireEvent.click(refreshingArchive)
+    expect(memoryApi.delete).toHaveBeenCalledTimes(1)
+    await act(async () => finishRefresh({ items: [memoryRow()], limit: 50, offset: 0, total: 1 }))
+    expect(await screen.findByRole('button', { name: 'Archive Meeting times' })).toBeEnabled()
   })
 
   it('carries a paused session straight into the list', async () => {
@@ -152,7 +260,7 @@ vi.mock('../../../contexts/AuthContext', () => ({
 
 vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({
-    activeSpaceId: 'space-1',
+    activeSpaceId,
     activeSpaceName: 'Space One',
   }),
 }))
@@ -304,6 +412,27 @@ describe('MemoriesPage maintenance UI', () => {
     fireEvent.click(screen.getByRole('button', { name: 'private' }))
 
     expect(screen.queryByRole('button', { name: 'space_ops' })).not.toBeInTheDocument()
+  })
+
+  it('prevents duplicate proposal submissions and keeps the draft available after failure', async () => {
+    let fail!: (error: Error) => void
+    vi.mocked(memoryApi.create).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    renderPage()
+    const title = screen.getByPlaceholderText('Short title…')
+    fireEvent.change(title, { target: { value: 'Project convention' } })
+    fireEvent.change(screen.getByPlaceholderText('Memory content…'), { target: { value: 'Use the checklist.' } })
+    const submit = screen.getByRole('button', { name: 'Submit proposal' })
+    fireEvent.click(submit)
+    expect(submit).toBeDisabled()
+    fireEvent.click(submit)
+    expect(memoryApi.create).toHaveBeenCalledTimes(1)
+
+    await act(async () => fail(new Error('Unavailable')))
+    expect(submit).toBeEnabled()
+    expect(title).toHaveValue('Project convention')
+    fireEvent.click(submit)
+    await waitFor(() => expect(title).toHaveValue(''))
+    expect(memoryApi.create).toHaveBeenCalledTimes(2)
   })
 
   it('derives Memory scope from the project context instead of exposing a scope picker', async () => {

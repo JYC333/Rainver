@@ -23,6 +23,7 @@ export default function ProjectMembersDialog({ project, open, onOpenChange, onCh
   const [role, setRole] = useState<Role>('member')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [pendingApproval, setPendingApproval] = useState(false)
   const [removeId, setRemoveId] = useState<string | null>(null)
   const requestVersion = useRef(0)
   const mounted = useRef(false)
@@ -46,6 +47,7 @@ export default function ProjectMembersDialog({ project, open, onOpenChange, onCh
     setSelected('')
     setError('')
     setRemoveId(null)
+    setPendingApproval(false)
     void load().catch(error => { if (mounted.current) setError(errMsg(error)) })
     return () => { requestVersion.current++ }
   }, [open, canManage, load])
@@ -54,10 +56,15 @@ export default function ProjectMembersDialog({ project, open, onOpenChange, onCh
     if (busy || !canManage) return
     setBusy(true)
     setError('')
+    setPendingApproval(false)
     try {
-      await action()
+      const result = await action()
       if (!mounted.current) return
       setSelected('')
+      if (result && typeof result === 'object' && 'pending_mailbox_approval' in result && result.pending_mailbox_approval === true) {
+        setPendingApproval(true)
+        return
+      }
       // Re-read the canonical roster; a refused request never changes the UI optimistically.
       setMembers(null)
       await load()
@@ -84,6 +91,7 @@ export default function ProjectMembersDialog({ project, open, onOpenChange, onCh
         <DialogTitle>{t('management_ui.project_members.title')}</DialogTitle>
         <DialogDescription>{t('management_ui.project_members.description')}</DialogDescription>
       </DialogHeader>
+      {pendingApproval && <p role="status" className="text-sm text-muted-foreground">{t('management_ui.project_members.pending_mailbox_approval')}</p>}
       {error && <div role="alert" className="space-y-2 text-sm text-destructive"><p>{error}</p>{members === null && <Button variant="outline" size="sm" disabled={busy} onClick={() => void load().catch(error => setError(errMsg(error)))}>{t('management_ui.project_members.retry')}</Button>}</div>}
       {members === null ? <p className="text-sm text-muted-foreground">{t('management_ui.project_members.loading')}</p> : <div className="space-y-4">
         {ownerLabel && <div className="space-y-1 border-b border-border pb-3"><p className="break-words text-sm font-medium">{ownerLabel}</p><p className="text-xs text-muted-foreground">{t('management_ui.project_members.creator')}</p></div>}

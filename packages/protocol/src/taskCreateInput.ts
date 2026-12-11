@@ -1,5 +1,12 @@
 import {z} from "zod";
 import {BoardColumnSelectionSchema} from "./projectWork.js";
+export const TaskScheduleDateSchema = z.string().trim().max(64).pipe(
+  z.union([z.string().date(), z.string().datetime({ offset: true })]),
+).refine(value => {
+  const utcYear = new Date(value).getUTCFullYear();
+  return !value.startsWith("0000-") && utcYear >= 1 && utcYear <= 9999;
+}, "Task scheduling date must fall within UTC years 0001–9999");
+
 export const TaskCreateInputSchema = z.object({
   /**
    * Optional, and only ever the Run's own Project. It is accepted so a model
@@ -16,8 +23,8 @@ export const TaskCreateInputSchema = z.object({
   priority: z.enum(["low", "normal", "high", "urgent"]).optional(),
   risk_level: z.enum(["low", "medium", "high", "critical"]).optional(),
   /** The scheduling fields; timing the person gave belongs here, not in the description. */
-  due_at: z.string().trim().min(1).max(64).nullable().optional().describe("When the Task is due, as an ISO 8601 date or datetime."),
-  start_after: z.string().trim().min(1).max(64).nullable().optional().describe("The earliest the Task should start, as an ISO 8601 date or datetime."),
+  due_at: TaskScheduleDateSchema.nullable().optional().describe("When the Task is due. A date-only value covers the entire UTC day. An ISO datetime with a timezone specifies an exact instant."),
+  start_after: TaskScheduleDateSchema.nullable().optional().describe("The earliest the Task should start, as an ISO date or an ISO datetime with a timezone."),
   links: z.array(z.object({
     entity_type: z.string().trim().min(1).max(32),
     entity_id: z.string().min(1),

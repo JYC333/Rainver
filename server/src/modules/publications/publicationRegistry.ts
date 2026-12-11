@@ -68,6 +68,7 @@ const taskSnapshotSchema = z.object({
     definition_of_done: nullableString,
     required_outputs_json: z.unknown(),
     due_at: nullableString,
+    due_date_only: z.boolean().default(false),
     start_after: nullableString,
     estimated_effort: nullableString,
     max_runs: z.number().int().nullable(),
@@ -181,7 +182,7 @@ const taskAdapter: PublicationAdapter = {
     const result = await db.query<Record<string, unknown>>(
       `SELECT title, description, task_type, priority, risk_level,
               acceptance_criteria_json, definition_of_done, required_outputs_json,
-              due_at::text, start_after::text, estimated_effort, max_runs,
+              due_at::text, due_date_only, start_after::text, estimated_effort, max_runs,
               max_cost, max_duration_seconds, tags
          FROM tasks
         WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL
@@ -212,7 +213,7 @@ const taskAdapter: PublicationAdapter = {
          definition_of_done, required_outputs_json, due_at, start_after,
          completed_at, cancelled_at, blocked_reason, estimated_effort, actual_effort,
          max_runs, max_cost, max_duration_seconds, policy_json, metadata_json, tags,
-         created_at, updated_at, deleted_at, owner_user_id, visibility, access_level
+         created_at, updated_at, deleted_at, owner_user_id, visibility, access_level, due_date_only
        ) VALUES (
          $1, $2, NULL, NULL, NULL, NULL, NULL,
          $3, $4, $5, 'inbox', $6, $7,
@@ -222,14 +223,14 @@ const taskAdapter: PublicationAdapter = {
          $10, $11::jsonb, $12::timestamptz, $13::timestamptz,
          NULL, NULL, NULL, $14, NULL,
          $15, $16, $17, NULL, NULL, $18::jsonb,
-         $19, $19, NULL, $8, 'private', 'full'
+         $19, $19, NULL, $8, 'private', 'full', $20
        )`,
       [
         id, context.targetSpaceId, p.title, p.description, p.task_type, p.priority,
         p.risk_level, context.ownerUserId, json(p.acceptance_criteria_json),
         p.definition_of_done, json(p.required_outputs_json), p.due_at, p.start_after,
         p.estimated_effort, p.max_runs, p.max_cost, p.max_duration_seconds,
-        json(p.tags), now,
+        json(p.tags), now, p.due_date_only,
       ],
     );
     return { resource_type: "task", resource_id: id };

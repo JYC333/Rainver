@@ -10,7 +10,7 @@ import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
-import type {OperationActor} from '@rainver/protocol';
+import {BROWSER_PAGE_READ,type OperationActor} from '@rainver/protocol';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject,seedSpaceMember,seedProjectMainlineRoom} from './support/domainSeeds.js';
@@ -20,6 +20,11 @@ import {ensureExecutionWorkspace} from '../src/modules/projectFolders/executionW
 import {assessWorkspaceRetention,configureWorkspaceRetention,reclaimProofCommits,classifyLocationRefs} from '../src/modules/hosts/workspaceRetention.js';
 import {reconcileWorkspaceAdoption} from '../src/modules/hosts/workspaceAdoption.js';
 import {reconcileExecutionWorkspaces} from '../src/modules/hosts/workspaceReconcile.js';
+import {settlePublishedSquashPredecessors} from '../src/modules/hosts/workspaceSquashSettlement.js';
+import {backfillWorkspaceLifecycle} from '../src/modules/hosts/workspaceLifecycle.js';
+import {postWorkspaceIntegrationNotice} from '../src/modules/projectFolders/workspaceIntegrationNotices.js';
+import {conversationIntegrationSummaries} from '../src/modules/projectFolders/workspaceIntegrationSummary.js';
+import {PgSessionRepository} from '../src/modules/sessions/repository.js';
 import {listWorkspaceChanges} from '../src/modules/projectFolders/workspaceChangeList.js';
 import {listAgentWorkspaces} from '../src/modules/projectFolders/workspaceOverview.js';
 import {advanceWorkspaceCleanup,enqueueWorkspaceCleanup} from '../src/modules/hosts/workspaceCleanup.js';
@@ -102,6 +107,92 @@ async function landedMerge(saved:{workspace:string;change:string},source:string,
 }
 
 describe('automatic closure of adopted and unchanged work',()=>{
+ it('clears a blocked predecessor and its stale notice only after the same squash input lands',async()=>{
+  const base=await commitFile('app.txt','base\n','base');
+  git('checkout','-qb','work');
+  const source=await commitFile('app.txt','work\n','saved work');
+  const tree=git('rev-parse',`${source}^{tree}`);
+  const squash=git('commit-tree',tree,'-p',base,'-m','squash input');
+  git('checkout','-q','main');
+  const target=await commitFile('app.txt','target\n','target edit');
+  const merged=await commitFile('app.txt','resolved\n','resolved publication');
+  const saved=await savedBatch(base,source);
+  const failedId=await landedMerge(saved,source,'no_changes','verification_failed');
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[saved.change]);
+  const attempt=(await db.pool.query("SELECT attempt_id FROM task_merges WHERE id=$1",[failedId])).rows[0].attempt_id;
+  await postWorkspaceIntegrationNotice(db.pool,failedId,attempt,'verification_failed');
+  const publishedChange=randomUUID();
+  await db.pool.query(`INSERT INTO workspace_change_sets (id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state)
+    SELECT $2,workspace_id,space_id,generation,sequence+1,originating_run_id,root_run_id,source_commit,$3,'integrated'
+    FROM workspace_change_sets WHERE id=$1`,[saved.change,publishedChange,merged]);
+  const publishedId=await landedMerge({workspace:saved.workspace,change:publishedChange},merged,'integrated');
+  await db.pool.query(`UPDATE task_merges SET source_commit=$2,base_commit=$3,detail_json=detail_json||'{"publication_plan":{"strategy":"squash"}}'
+    WHERE id=$1`,[publishedId,target,base]);
+  const publicationAttempt=(await db.pool.query("SELECT attempt_id FROM task_merges WHERE id=$1",[publishedId])).rows[0].attempt_id;
+  await postWorkspaceIntegrationNotice(db.pool,publishedId,publicationAttempt,'integrated');
+  const messages=new PgSessionRepository(db.pool);
+  const notices=()=>messages.listRoomMessages(SPACE,OWNER,roomId,saved.row.session_id,50,0);
+  const settle=()=>settlePublishedSquashPredecessors(db.pool,saved.row,OWNER,gitHosts(),'/workspace');
+  expect(await notices()).toHaveLength(2);
+  // A successful receipt for a different input tree cannot clear the prior decision.
+  expect(await settle()).toBe(0);
+  await db.pool.query("UPDATE task_merges SET source_commit=$2 WHERE id=$1",[publishedId,squash]);
+  git('reset','--hard',target);
+  expect(await settle()).toBe(0);
+  expect((await state(saved.change)).state).toBe('blocked');
+  git('reset','--hard',merged);
+  expect(await settle()).toBe(1);
+  expect(await settle()).toBe(0);
+  await backfillWorkspaceLifecycle(db.pool,saved.workspace);
+  expect(await state(saved.change)).toMatchObject({state:'no_changes',verification_json:{adopted_by_change_id:publishedChange}});
+  const oldMerge=(await db.pool.query('SELECT status,detail_json FROM task_merges WHERE id=$1',[failedId])).rows[0];
+  expect(oldMerge).toMatchObject({status:'no_changes',detail_json:{adopted_by_integration_id:publishedId,already_present_at:merged}});
+  expect(oldMerge.detail_json).not.toHaveProperty('lifecycle');
+  expect((await state(publishedChange)).state).toBe('integrated');
+  expect(await notices()).toEqual([expect.objectContaining({content:expect.stringContaining('Changes integrated into main.')})]);
+ });
+ it('settles an earlier failed attempt when its continued, verified worktree lands on an advanced target',async()=>{
+  const base=await commitFile('app.txt','base\n','base');
+  git('checkout','-qb','work');
+  const attempted=await commitFile('app.txt','work\n','first attempt');
+  const savedTip=await commitFile('fix.txt','fix\n','save more work');
+  git('checkout','-q','main');
+  const target=await commitFile('target.txt','target\n','advance target');
+  git('checkout','-q','work');
+  git('merge','-q','--no-edit','main');
+  const checked=await commitFile('fix.txt','verified fix\n','finish candidate');
+  git('checkout','-q','main');
+  git('merge','--squash','work');
+  git('commit','-qm','publish verified candidate');
+  const landed=git('rev-parse','HEAD');
+
+  const saved=await savedBatch(base,savedTip);
+  const failedId=await landedMerge(saved,savedTip,'no_changes','failed');
+  await db.pool.query("UPDATE workspace_change_sets SET state='blocked' WHERE id=$1",[saved.change]);
+  const next=randomUUID();
+  await db.pool.query(`INSERT INTO workspace_change_sets (id,workspace_id,space_id,generation,sequence,originating_run_id,root_run_id,base_commit,source_commit,state)
+    SELECT $2,workspace_id,space_id,generation,sequence+1,originating_run_id,root_run_id,source_commit,$3,'integrated'
+    FROM workspace_change_sets WHERE id=$1`,[saved.change,next,checked]);
+  const published=await landedMerge({workspace:saved.workspace,change:next},checked,'integrated');
+  const receipt=async(candidate:string)=>db.pool.query(`UPDATE task_merges SET base_commit=$2,source_commit=$3,merged_commit=$4,
+    detail_json=detail_json||$5::jsonb WHERE id=$1`,[published,target,savedTip,candidate,
+    JSON.stringify({publication_plan:{strategy:'squash'},verification:{status:'passed',checked_commit:checked,candidate_commit:candidate}})]);
+  const settle=()=>settlePublishedSquashPredecessors(db.pool,saved.row,OWNER,gitHosts(),'/workspace');
+
+  await receipt(landed);
+  await db.pool.query("UPDATE task_merges SET source_commit=$2 WHERE id=$1",[failedId,target]);
+  expect(await settle()).toBe(0); // A failed attempt outside the saved branch.
+  await db.pool.query("UPDATE task_merges SET source_commit=$2 WHERE id=$1",[failedId,attempted]);
+  await receipt(target);
+  expect(await settle()).toBe(0); // Reachable on main, but not the verified tree.
+  await receipt(landed);
+  expect(await settle()).toBe(1);
+  expect(await settle()).toBe(0);
+  expect(await state(saved.change)).toMatchObject({state:'no_changes',verification_json:{adopted_by_change_id:next}});
+  const times=await db.pool.query(`SELECT old.completed_at=p.completed_at AS same_publication_time FROM task_merges old,task_merges p
+    WHERE old.id=$1 AND p.id=$2`,[failedId,published]);
+  expect(times.rows[0].same_publication_time).toBe(true);
+ });
  it('closes saved work after an external squash rewrite only on exact target content, then offers it to retention',async ctx=>{
   if(!db.available)return ctx.skip();
   const base=await commitFile('app.txt','v1\n','base');
@@ -150,9 +241,9 @@ describe('automatic closure of adopted and unchanged work',()=>{
   if(!db.available)return ctx.skip();
   const base=await commitFile('app.txt','base\n','base');
   git('checkout','-q','-b','work');const source=await commitFile('app.txt','adopted\n','work');
-  git('checkout','-q','main');await commitFile('other.txt','target only','unrelated');
+  git('checkout','-q','main');await commitFile('app.txt','target edit\n','target edit');
   git('checkout','work','--','app.txt');git('commit','-qm','manual squash');const adopted=git('rev-parse','HEAD');
-  await commitFile('app.txt','later edit\n','later');
+  const tip=await commitFile('app.txt','later edit\n','later');
   const c=await savedBatch(base,source);
   expect(await reconcileWorkspaceAdoption(db.pool,c.row,OWNER,gitHosts(),'/workspace')).toBe(true);
   expect(await state(c.change)).toMatchObject({state:'no_changes',verification_json:{already_present_at:adopted,adoption_base:base,adoption_source:source,adoption_generation:1}});
@@ -160,6 +251,18 @@ describe('automatic closure of adopted and unchanged work',()=>{
   const lost=await savedBatch(base,source,{session:OTHER_CONVERSATION});
   expect(await reconcileWorkspaceAdoption(db.pool,lost.row,OWNER,gitHosts(),'/workspace')).toBe(false);
   expect((await state(lost.change)).state).toBe('open');
+
+  // The post-squash batch has equal trees but can close only once its exact commit is back on main.
+  const followUp=await savedBatch(source,adopted);
+  const badges=async()=>[...(await conversationIntegrationSummaries(db.pool,OWNER,[[SPACE,followUp.row.session_id]])).values()];
+  expect(await reconcileWorkspaceAdoption(db.pool,followUp.row,OWNER,gitHosts(),'/workspace')).toBe(false);
+  expect(await badges()).toMatchObject([{status:'unmerged'}]);
+  git('merge','-q','--ff-only',tip);
+  // Reproduce the refusal cached by the old server for this target tip.
+  await db.pool.query(`UPDATE execution_workspaces SET retention_json=jsonb_set(retention_json,'{adoption_check}',
+   jsonb_build_object('source',$2::text,'target',$3::text,'at',now())) WHERE id=$1`,[followUp.workspace,adopted,tip]);
+  expect(await reconcileWorkspaceAdoption(db.pool,await row(followUp.workspace),OWNER,gitHosts(),'/workspace')).toBe(true);
+  expect(await badges()).toEqual([]);
  });
 
  it('closes a settled batch with nothing saved without asking the Host',async ctx=>{
@@ -308,16 +411,19 @@ describe('records whose branch was removed outside Rainver',()=>{
 });
 
 describe('Active management for Agents and people',()=>{
- it('reports the sensitive-data blocker for otherwise available workspace completion',async ctx=>{
-  if(!db.available)return ctx.skip();
+ it.each([
+  {pluginId:'core:gmail',available:false,blocker:'workspace_sensitive_read_egress'},
+  {pluginId:BROWSER_PAGE_READ,available:true,blocker:null},
+ ])('applies workspace completion policy after a $pluginId read',async ({pluginId,available,blocker})=>{
+  if(!db.available)return;
   const c=await savedBatch('a'.repeat(40),'b'.repeat(40),{session:CONVERSATION,status:'running'});
   await db.pool.query(`UPDATE runs SET permission_snapshot_json=$2::jsonb, context_taint_json=$3::jsonb WHERE id=$1`,[
    c.run.id,JSON.stringify({tool_grants:[{action_id:'workspace.change.complete'}]}),
-   JSON.stringify({schema_version:1,narrowest_visibility:'private',plugin_reads:[{plugin_id:'core:gmail',data_class:'sensitive',owner_user_id:OWNER}]}),
+   JSON.stringify({schema_version:1,narrowest_visibility:'private',plugin_reads:[{plugin_id:pluginId,data_class:'sensitive',owner_user_id:OWNER}]}),
   ]);
   const actions=await workspaceActionApplicability(db.pool,c.change,agent(c.run.id));
   expect(actions).toEqual(expect.arrayContaining(['prepare','publish'].map(action=>
-   expect.objectContaining({action,available:false,blocker:'workspace_sensitive_read_egress'}))));
+   expect.objectContaining({action,available,blocker}))));
   expect(actions.find(action=>action.action==='checkpoint')?.blocker).not.toBe('workspace_sensitive_read_egress');
  });
 

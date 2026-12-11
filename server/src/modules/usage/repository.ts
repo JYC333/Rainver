@@ -174,6 +174,15 @@ interface AggregateRow {
   last_seen_at: string | null;
 }
 
+type UsageDimensions = {
+  providers: Array<{ id: string | null; label: string; total_tokens: number }>;
+  models: Array<{ model: string; total_tokens: number }>;
+  tasks: Array<{ task: string; total_tokens: number }>;
+  execution_channels: Array<{ execution_channel: string; total_tokens: number }>;
+  accuracies: Array<{ usage_accuracy: string; event_count: number }>;
+  custom_dimension_keys: string[];
+}
+
 interface TimeseriesAggregateRow extends AggregateRow {
   bucket_start: string;
 }
@@ -193,6 +202,11 @@ export class PgUsageRepository {
   }
 
   async getOrCreateInstanceId(): Promise<string> {
+    const existing = await this.db.query<{ instance_id: string }>(
+      "SELECT instance_id FROM instance_identity WHERE id = 'local'",
+    );
+    if (existing.rows[0]) return existing.rows[0].instance_id;
+    // Concurrent first writers get the same committed identity via RETURNING.
     const now = new Date();
     const result = await this.db.query<{ instance_id: string }>(
       `INSERT INTO instance_identity (id, instance_id, created_at, updated_at)
@@ -610,43 +624,26 @@ export class PgUsageRepository {
   async aggregate(filters: UsageQueryFilters): Promise<{ totals: UsageTotals; items: UsageBreakdownRow[]; total: number }> {
     const group = groupExpression(filters.groupBy ?? "provider", effectiveAccessLevelSql(filters));
     const where = buildWhere(filters);
-    const params = where.params;
-    const rows = await this.db.query<AggregateRow>(
-      `SELECT
-        ${group.keySql} AS group_key,
-        ${group.labelSql} AS group_label,
-        ${aggregateSelectSql()}
-       FROM token_usage_events e
-       ${where.sql}
-       GROUP BY 1, 2
-       ORDER BY total_tokens DESC, event_count DESC
-       LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}`,
-      params,
+    const { rows } = await this.db.query<{ page: AggregateRow[]; totals: AggregateRow; total: number }>(
+      `WITH visible AS (
+         SELECT e.*, ${group.keySql} AS group_key, ${group.labelSql} AS group_label
+         FROM token_usage_events e ${where.sql}
+       ), grouped AS MATERIALIZED (
+         SELECT group_key,group_label,GROUPING(group_key) AS rollup, ${aggregateSelectSql()}
+           FROM visible e GROUP BY GROUPING SETS ((group_key,group_label), ())
+       ), page AS (
+         SELECT * FROM grouped WHERE rollup=0
+         ORDER BY total_tokens DESC,event_count DESC,group_key,group_label
+         LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}
+       )
+       SELECT (SELECT to_jsonb(g) FROM grouped g WHERE rollup=1) AS totals,
+              (SELECT count(*)::int FROM grouped WHERE rollup=0) AS total,
+              COALESCE((SELECT jsonb_agg(p ORDER BY total_tokens DESC,event_count DESC,group_key,group_label) FROM page p),'[]') AS page`,
+      where.params,
     );
-    const totalRows = await this.db.query<AggregateRow>(
-      `SELECT
-        'all' AS group_key,
-        'All usage' AS group_label,
-        ${aggregateSelectSql()}
-       FROM token_usage_events e
-       ${where.sql}`,
-      params,
-    );
-    // The number of groups matched, counted apart from the page: a page past
-    // the end still knows how many there are.
-    const groupCount = await this.db.query<{ total: string | number }>(
-      `SELECT count(*) AS total
-         FROM (SELECT ${group.keySql}, ${group.labelSql}
-                 FROM token_usage_events e
-                 ${where.sql}
-                GROUP BY 1, 2) matched`,
-      params,
-    );
-    return {
-      totals: aggregateRowToBreakdown(totalRows.rows[0]).totals,
-      items: rows.rows.map(aggregateRowToBreakdown),
-      total: intValue(groupCount.rows[0]?.total ?? 0),
-    };
+    const result = rows[0]!;
+    return { totals: aggregateRowToBreakdown(result.totals).totals,
+      items: result.page.map(aggregateRowToBreakdown), total: result.total };
   }
 
   async timeseries(
@@ -677,11 +674,11 @@ export class PgUsageRepository {
     }));
   }
 
-  async listEvents(filters: UsageQueryFilters): Promise<{ items: UsageEventRecord[]; total: number }> {
+  async eventPage(filters: UsageQueryFilters): Promise<UsageEventRecord[]> {
     const where = buildWhere(filters, { fullOnly: true });
     const limit = safeLimit(filters.limit ?? 50);
     const offset = safeOffset(filters.offset ?? 0);
-    const items = await this.db.query<UsageEventRecord>(
+    const { rows } = await this.db.query<UsageEventRecord>(
       `SELECT
         id, space_id, owner_user_id, visibility, access_level,
         event_type, source_type, source_resource_type, source_resource_id,
@@ -701,99 +698,50 @@ export class PgUsageRepository {
        LIMIT ${limit} OFFSET ${offset}`,
       where.params,
     );
+    return rows;
+  }
+
+  async listEvents(filters: UsageQueryFilters): Promise<{ items: UsageEventRecord[]; total: number }> {
+    const items = await this.eventPage(filters);
+    const where = buildWhere(filters, { fullOnly: true });
     const total = await this.db.query<{ total: string | number }>(
       `SELECT count(*)::int AS total FROM token_usage_events e ${where.sql}`,
       where.params,
     );
-    return { items: items.rows, total: countFromRow(total.rows[0]) };
+    return { items, total: countFromRow(total.rows[0]) };
   }
 
-  async dimensions(filters: UsageQueryFilters): Promise<{
-    providers: Array<{ id: string | null; label: string; total_tokens: number }>;
-    models: Array<{ model: string; total_tokens: number }>;
-    tasks: Array<{ task: string; total_tokens: number }>;
-    execution_channels: Array<{ execution_channel: string; total_tokens: number }>;
-    accuracies: Array<{ usage_accuracy: string; event_count: number }>;
-    custom_dimension_keys: string[];
-  }> {
+  async dimensions(filters: UsageQueryFilters): Promise<UsageDimensions> {
     const where = buildWhere(filters, { fullOnly: true });
-    const params = where.params;
-    const totalExpr = effectiveTotalSql();
-    const providers = await this.db.query<{ id: string | null; label: string; total_tokens: string | number }>(
-      `SELECT ${usageProviderSourceSql.keySql} AS id,
-              ${usageProviderSourceSql.labelSql} AS label,
-              COALESCE(sum(${totalExpr}), 0)::bigint AS total_tokens
-         FROM token_usage_events e
-         ${where.sql}
-        GROUP BY 1, 2
-        ORDER BY total_tokens DESC
-        LIMIT 100`,
-      params,
+    const { rows } = await this.db.query<UsageDimensions>(
+      `WITH visible AS MATERIALIZED (
+        SELECT ${usageProviderSourceSql.keySql} AS id,${usageProviderSourceSql.labelSql} AS label,
+          COALESCE(model,'unknown') AS model,COALESCE(task,'unknown') AS task,
+          execution_channel,usage_accuracy,dimensions_json,${effectiveTotalSql()} AS tokens
+        FROM token_usage_events e ${where.sql}
+       ), grouped AS MATERIALIZED (
+         SELECT id,label,model,task,execution_channel,usage_accuracy,
+                GROUPING(id,model,task,execution_channel,usage_accuracy) AS mask,
+                COALESCE(sum(tokens),0)::bigint AS total_tokens,count(*)::int AS event_count
+           FROM visible
+           GROUP BY GROUPING SETS ((id,label),(model),(task),(execution_channel),(usage_accuracy))
+       )
+       SELECT
+         COALESCE((SELECT jsonb_agg(p ORDER BY total_tokens DESC,label,id) FROM
+           (SELECT id,label,total_tokens FROM grouped WHERE mask=15 ORDER BY total_tokens DESC,label,id LIMIT 100) p),'[]') AS providers,
+         COALESCE((SELECT jsonb_agg(m ORDER BY total_tokens DESC,model) FROM
+           (SELECT model,total_tokens FROM grouped WHERE mask=23 ORDER BY total_tokens DESC,model LIMIT 100) m),'[]') AS models,
+         COALESCE((SELECT jsonb_agg(t ORDER BY total_tokens DESC,task) FROM
+           (SELECT task,total_tokens FROM grouped WHERE mask=27 ORDER BY total_tokens DESC,task LIMIT 100) t),'[]') AS tasks,
+         COALESCE((SELECT jsonb_agg(c ORDER BY total_tokens DESC,execution_channel) FROM
+           (SELECT execution_channel,total_tokens FROM grouped WHERE mask=29) c),'[]') AS execution_channels,
+         COALESCE((SELECT jsonb_agg(a ORDER BY event_count DESC,usage_accuracy) FROM
+           (SELECT usage_accuracy,event_count FROM grouped WHERE mask=30) a),'[]') AS accuracies,
+         ARRAY(SELECT DISTINCT k.key FROM visible v CROSS JOIN LATERAL jsonb_object_keys(v.dimensions_json) k(key)
+           ORDER BY k.key LIMIT 200) AS custom_dimension_keys`,
+      where.params,
     );
-    const models = await this.db.query<{ model: string; total_tokens: string | number }>(
-      `SELECT COALESCE(model, 'unknown') AS model,
-              COALESCE(sum(${totalExpr}), 0)::bigint AS total_tokens
-         FROM token_usage_events e
-         ${where.sql}
-        GROUP BY COALESCE(model, 'unknown')
-        ORDER BY total_tokens DESC
-        LIMIT 100`,
-      params,
-    );
-    const tasks = await this.db.query<{ task: string; total_tokens: string | number }>(
-      `SELECT COALESCE(task, 'unknown') AS task,
-              COALESCE(sum(${totalExpr}), 0)::bigint AS total_tokens
-         FROM token_usage_events e
-         ${where.sql}
-        GROUP BY COALESCE(task, 'unknown')
-        ORDER BY total_tokens DESC
-        LIMIT 100`,
-      params,
-    );
-    const channels = await this.db.query<{ execution_channel: string; total_tokens: string | number }>(
-      `SELECT execution_channel,
-              COALESCE(sum(${totalExpr}), 0)::bigint AS total_tokens
-         FROM token_usage_events e
-         ${where.sql}
-        GROUP BY execution_channel
-        ORDER BY total_tokens DESC`,
-      params,
-    );
-    const accuracies = await this.db.query<{ usage_accuracy: string; event_count: string | number }>(
-      `SELECT usage_accuracy, count(*)::int AS event_count
-         FROM token_usage_events e
-         ${where.sql}
-        GROUP BY usage_accuracy
-        ORDER BY event_count DESC`,
-      params,
-    );
-    const dimensionKeys = await this.db.query<{ key: string }>(
-      `SELECT DISTINCT dims.key
-         FROM token_usage_events e
-         CROSS JOIN LATERAL jsonb_object_keys(e.dimensions_json) AS dims(key)
-         ${where.sql}
-        ORDER BY dims.key
-        LIMIT 200`,
-      params,
-    );
-    return {
-      providers: providers.rows.map((row) => ({
-        id: row.id,
-        label: row.label,
-        total_tokens: intValue(row.total_tokens),
-      })),
-      models: models.rows.map((row) => ({ model: row.model, total_tokens: intValue(row.total_tokens) })),
-      tasks: tasks.rows.map((row) => ({ task: row.task, total_tokens: intValue(row.total_tokens) })),
-      execution_channels: channels.rows.map((row) => ({
-        execution_channel: row.execution_channel,
-        total_tokens: intValue(row.total_tokens),
-      })),
-      accuracies: accuracies.rows.map((row) => ({
-        usage_accuracy: row.usage_accuracy,
-        event_count: intValue(row.event_count),
-      })),
-      custom_dimension_keys: dimensionKeys.rows.map((row) => row.key),
-    };
+    return rows[0]!;
   }
 
   async subjects(filters: UsageQueryFilters): Promise<{ items: UsageBreakdownRow[]; total: number }> {
@@ -815,31 +763,29 @@ export class PgUsageRepository {
     totals: UsageTotals;
   }> {
     const where = buildWhere(filters, { fullOnly: true });
-    const rows = await this.db.query<AggregateRow & {
-      session_id: string | null;
-      external_session_id: string | null;
-      session_path: string | null;
-      session_name: string | null;
-      run_ids: string[] | null;
-    }>(
-      `SELECT
-        COALESCE(session_id, external_session_id, 'unknown') AS group_key,
-        COALESCE(session_name, session_path, session_id, external_session_id, 'Unknown session') AS group_label,
-        session_id,
-        external_session_id,
-        session_path,
-        session_name,
-        array_remove(array_agg(DISTINCT run_id), NULL) AS run_ids,
-        ${aggregateSelectSql()}
-       FROM token_usage_events e
-       ${where.sql}
-       GROUP BY session_id, external_session_id, session_path, session_name
-       ORDER BY total_tokens DESC, event_count DESC
-       LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}`,
+    type SessionRow = AggregateRow & {
+      session_id: string | null; external_session_id: string | null; session_path: string | null;
+      session_name: string | null; run_ids: string[] | null;
+    };
+    const order = "total_tokens DESC, event_count DESC, session_id ASC NULLS LAST, external_session_id ASC NULLS LAST, session_path ASC NULLS LAST, session_name ASC NULLS LAST";
+    const measured = ["event_count", "observed_events", "request_count", "unknown_request_count_events", "input_tokens", "output_tokens",
+      "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "reasoning_tokens", "total_tokens", "estimated_cost_usd"];
+    const { rows: [result] } = await this.db.query<{ page: SessionRow[]; total: number } & AggregateRow>(
+      `WITH grouped AS MATERIALIZED (
+         SELECT session_id, external_session_id, session_path, session_name,
+                array_remove(array_agg(DISTINCT run_id), NULL) AS run_ids, ${aggregateSelectSql()}
+           FROM token_usage_events e ${where.sql}
+          GROUP BY session_id, external_session_id, session_path, session_name
+       ), page AS (
+         SELECT * FROM grouped ORDER BY ${order}
+         LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}
+       )
+       SELECT count(*)::int AS total, ${measured.map(column => `sum(${column}) AS ${column}`).join(", ")},
+              COALESCE((SELECT jsonb_agg(p ORDER BY ${order}) FROM page p), '[]') AS page FROM grouped`,
       where.params,
     );
     return {
-      items: rows.rows.map((row) => ({
+      items: result!.page.map((row) => ({
         session_id: row.session_id,
         external_session_id: row.external_session_id,
         session_path: row.session_path,
@@ -848,21 +794,8 @@ export class PgUsageRepository {
         totals: aggregateRowToBreakdown(row).totals,
         last_seen_at: dateIsoOrNull(row.last_seen_at),
       })),
-      total: intValue((await this.db.query<{ total: string | number }>(
-        `SELECT count(*) AS total
-           FROM (SELECT 1
-                   FROM token_usage_events e
-                   ${where.sql}
-                  GROUP BY session_id, external_session_id, session_path, session_name) matched`,
-        where.params,
-      )).rows[0]?.total ?? 0),
-      // Same rows and access level as the sessions themselves.
-      totals: aggregateRowToBreakdown((await this.db.query<AggregateRow>(
-        `SELECT 'all' AS group_key, 'All sessions' AS group_label, ${aggregateSelectSql()}
-           FROM token_usage_events e
-           ${where.sql}`,
-        where.params,
-      )).rows[0]).totals,
+      total: result!.total,
+      totals: aggregateRowToBreakdown(result).totals,
     };
   }
 
@@ -888,8 +821,9 @@ export class PgUsageRepository {
       1,
       (new Date(filters.to).getTime() - new Date(filters.from).getTime()) / (24 * 60 * 60 * 1000),
     );
-    const rows = await this.db.query<BudgetPreviewRow>(
-      `SELECT
+    const order = "estimated_cost_usd DESC NULLS LAST, total_tokens DESC, meter_subject_type, meter_subject_id";
+    const { rows: [result] } = await this.db.query<{ page: BudgetPreviewRow[]; total_cost: string | number | null }>(
+      `WITH grouped AS MATERIALIZED (SELECT
         e.meter_subject_type,
         e.meter_subject_id,
         e.meter_subject_type || ':' || e.meter_subject_id AS group_key,
@@ -899,11 +833,14 @@ export class PgUsageRepository {
        FROM token_usage_events e
        ${where.sql}
        GROUP BY e.meter_subject_type, e.meter_subject_id
-       ORDER BY estimated_cost_usd DESC NULLS LAST, total_tokens DESC
-       LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}`,
+       ), page AS (
+         SELECT * FROM grouped ORDER BY ${order}
+         LIMIT ${safeLimit(filters.limit ?? 100)} OFFSET ${safeOffset(filters.offset ?? 0)}
+       ) SELECT sum(estimated_cost_usd) AS total_cost,
+                COALESCE((SELECT jsonb_agg(p ORDER BY ${order}) FROM page p), '[]') AS page FROM grouped`,
       where.params,
     );
-    const items = rows.rows.map((row) => {
+    const items = result!.page.map((row) => {
       const breakdown = aggregateRowToBreakdown(row);
       const currentCost = numberOrNull(row.estimated_cost_usd);
       const projected = currentCost === null
@@ -924,13 +861,7 @@ export class PgUsageRepository {
     // The total is over every subject the filters match, not the page of
     // subjects returned: the page is the top N, the total is what the
     // Space is projected to spend.
-    const total = await this.db.query<{ estimated_cost_usd: string | number | null }>(
-      `SELECT sum(e.estimated_cost_usd) AS estimated_cost_usd
-         FROM token_usage_events e
-         ${where.sql}`,
-      where.params,
-    );
-    const totalCost = numberOrNull(total.rows[0]?.estimated_cost_usd ?? null);
+    const totalCost = numberOrNull(result!.total_cost);
     return {
       observed_days: observedDays,
       projection_window_days: projectionWindowDays,

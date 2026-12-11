@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Eye, Import, RotateCcw, Share2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { ContentPublication, PublicationResourceType } from '@rainver/protocol'
@@ -26,6 +26,11 @@ function resourceHref(resourceType: PublicationResourceType, resourceId: string)
 }
 
 export default function PublicationsPage() {
+  const { activeSpaceId, userId } = useSpace()
+  return <ScopedPublications key={JSON.stringify([activeSpaceId, userId])} />
+}
+
+function ScopedPublications() {
   const { activeSpaceId, spaces } = useSpace()
   const { t } = useAppTranslation()
   const [view, setView] = useState<PublicationView>('received')
@@ -34,32 +39,34 @@ export default function PublicationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [preview, setPreview] = useState<ContentPublication | null>(null)
 
-  const load = useCallback(async () => {
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [refresh, setRefresh] = useState(0)
+
+  useEffect(() => {
+    let current = true
+    setLoadError(null)
     if (!activeSpaceId) {
       setItems([])
       setLoading(false)
       return
     }
     setLoading(true)
-    try {
-      const response = await publicationsApi.list(view)
-      setItems(response.items)
-    } catch (error) {
-      toast.error(errMsg(error))
-      setItems([])
-    } finally {
-      setLoading(false)
-    }
-  }, [activeSpaceId, view])
-
-  useEffect(() => { void load() }, [load])
+    void publicationsApi.list(view).then(response => {
+      if (current) setItems(response.items)
+    }).catch(error => {
+      if (current) setLoadError(errMsg(error))
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
+    return () => { current = false }
+  }, [activeSpaceId, refresh, view])
 
   async function importPublication(publicationId: string) {
     setBusyId(publicationId)
     try {
       await publicationsApi.import(publicationId)
       toast.success(t('sessions_ui.publications.imported'))
-      await load()
+      setRefresh(value => value + 1)
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -72,7 +79,7 @@ export default function PublicationsPage() {
     try {
       await publicationsApi.revoke(publicationId)
       toast.success(t('sessions_ui.publications.revoked_toast'))
-      await load()
+      setRefresh(value => value + 1)
     } catch (error) {
       toast.error(errMsg(error))
     } finally {
@@ -87,7 +94,11 @@ export default function PublicationsPage() {
           <h1 className="text-xl font-semibold tracking-tight">{t('sessions_ui.publications.title')}</h1>
           <p className="mt-1 text-xs text-muted-foreground">{spaces.find(space => space.id === activeSpaceId)?.name ?? activeSpaceId}</p>
         </div>
-        <Tabs value={view} onValueChange={value => setView(value as PublicationView)}>
+        <Tabs value={view} onValueChange={value => {
+          setLoading(true)
+          setPreview(null)
+          setView(value as PublicationView)
+        }}>
           <TabsList>
             <TabsTrigger value="received">{t('sessions_ui.publications.received')}</TabsTrigger>
             <TabsTrigger value="published">{t('sessions_ui.publications.published')}</TabsTrigger>
@@ -102,14 +113,21 @@ export default function PublicationsPage() {
         </div>
       )}
 
-      {!loading && items.length === 0 && (
+      {!loading && loadError !== null && (
+        <div role="alert" className="space-y-2 text-sm text-destructive">
+          <p>{loadError}</p>
+          <Button size="sm" variant="outline" onClick={() => setRefresh(value => value + 1)}>{t('pagination.retry')}</Button>
+        </div>
+      )}
+
+      {!loading && loadError === null && items.length === 0 && (
         <EmptyState
           title={view === 'received' ? t('sessions_ui.publications.empty_received') : t('sessions_ui.publications.empty_published')}
           description={view === 'received' ? t('sessions_ui.publications.empty_received_description') : t('sessions_ui.publications.empty_published_description')}
         />
       )}
 
-      {!loading && items.map(publication => {
+      {!loading && loadError === null && items.map(publication => {
         const imported = publication.import
         const targetNames = publication.target_space_ids.map(spaceId =>
           spaces.find(space => space.id === spaceId)?.name ?? spaceId)

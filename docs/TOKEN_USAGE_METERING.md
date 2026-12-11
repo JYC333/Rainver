@@ -105,7 +105,17 @@ by protocol and schema and have no product endpoint. Aggregations query the
 append-only ledger directly. There is no persisted daily or monthly rollup
 table.
 
-Current user-facing routes include summary, timeseries, event, dimension,
+Recorded consumption opens with `GET /api/v1/usage/dashboard`. It resolves the
+authenticated identity and the date range once for all panels. The response
+contains `summary`, daily `timeseries`, `dimensions`, `subjects`, `sessions`, up
+to 25 recent `events`, and an eight-subject, 30-day `budget_preview`. An optional
+`custom_dimension_key` adds a 50-group `dimension_summary`. Sessions and subjects
+each return up to 100 rows; group pagination uses the existing summary endpoint.
+Panels grouped by the same key share their first-page aggregation. The event
+preview reads its rows directly, and session and budget totals include matching
+groups beyond the displayed rows.
+
+Current user-facing routes also include summary, timeseries, event, dimension,
 subject, session, and budget-preview; historical usage arrives through ambient
 session import, not an import endpoint.
 Instance operations have only the de-identified totals route.

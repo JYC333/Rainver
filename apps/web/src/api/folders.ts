@@ -19,7 +19,7 @@ import { ApiRequestError, _spaceId, get } from './transport'
 import type { OperationInput } from '@rainver/protocol'
 
 // ── Project Folders ──────────────────────────────────────────────────────
-function folderRefusalMetadata(error:unknown):Record<string,unknown>|null{
+export function folderRefusalMetadata(error:unknown):Record<string,unknown>|null{
   if(!(error instanceof ApiRequestError))return null;
   const failure=error.payload?.error as {metadata?:Record<string,unknown>}|undefined;
   return failure?.metadata??null;
@@ -43,9 +43,9 @@ async function readPrivateFolderDraft(receipt:{id:string;space_id:string;project
 }
 
 /** Read-only polling of one durable Folder request. Never resubmits its command. */
-async function waitForFolderIo(receipt:import('@rainver/protocol').OperationOutput<'project.folder.scan'>,epoch:number):Promise<import('@rainver/protocol').ProjectFolderIoStatus>{
+async function waitForFolderIo(receipt:import('@rainver/protocol').OperationOutput<'project.folder.scan'>,epoch:number, signal?:AbortSignal):Promise<import('@rainver/protocol').ProjectFolderIoStatus>{
   return pollRead({
-    epoch, intervalMs: 250, timeoutMs: 150_000,
+    epoch, signal, intervalMs: 250, timeoutMs: 150_000,
     sessionChanged: 'The session changed while the Folder request was running',
     timedOut: () => new ApiRequestError('The Folder request is still running; check the Job Queue',503,'operation_temporarily_unavailable',{
       error:{code:'operation_temporarily_unavailable',metadata:{intent_id:receipt.id,job_id:receipt.job_id}},
@@ -64,6 +64,28 @@ async function waitForFolderIo(receipt:import('@rainver/protocol').OperationOutp
     }
     return READ_PENDING
   })
+}
+
+type DraftInput = Omit<OperationInput<'project.folder.draft.upsert'>, 'project_id' | 'folder_id'>
+
+export function upsertDraftReceipt(projectId: string, folderId: string, data: DraftInput, key: string, options: RequestOptions) {
+  return commandReceipt('project.folder.draft.upsert', { ...data, project_id: projectId, folder_id: folderId }, key, options)
+}
+
+export function submitDraftSave(projectId: string, folderId: string, draftId: string, version: number,
+  confirmMixed: boolean, key: string, options: RequestOptions & { retryIntentId?: string }) {
+  const { retryIntentId, ...request } = options
+  return commandReceipt('project.folder.draft.save', {
+    project_id: projectId, folder_id: folderId, draft_id: draftId, draft_version: version,
+    confirm_mixed_line_ending_normalization: confirmMixed,
+    ...(retryIntentId ? { retry_intent_id: retryIntentId } : {}),
+  }, key, request)
+}
+
+export async function readDraftSaveResult(receipt: Awaited<ReturnType<typeof submitDraftSave>>, epoch: number, signal?: AbortSignal) {
+  const status = await waitForFolderIo(receipt, epoch, signal)
+  if (status.result?.kind !== 'save_draft') throw new Error('File save receipt is unavailable')
+  return status.result
 }
 
 /** Isolated Agent workspace progress: read-only projections. Commands stay in Operation Core. */
@@ -131,9 +153,8 @@ export const projectFoldersApi = {
     get<ProjectFileDraft | null>(`/projects/${projectId}/folders/${folderId}/file/draft?path=${encodeURIComponent(path)}`),
   upsertDraft:async(projectId:string,folderId:string,data:Omit<OperationInput<'project.folder.draft.upsert'>,'project_id'|'folder_id'>,key:string=crypto.randomUUID(),spaceId:string=_spaceId)=>{
     try{
-      const result=await callOperation('project.folder.draft.upsert',{...data,project_id:projectId,folder_id:folderId},key,{spaceId});
-      if(!('status' in result)||result.status!=='succeeded')throw new Error('Draft action did not complete');
-      return readPrivateFolderDraft(result.data,result.data.version);
+      const receipt = await upsertDraftReceipt(projectId, folderId, data, key, { spaceId });
+      return readPrivateFolderDraft(receipt, receipt.version);
     }catch(error){if(!(error&&typeof error==='object'&&'currentDraft' in error))await hydrateDraftConflict(error,projectId,folderId,spaceId);throw error;}
   },
   rebaseDraft:(projectId:string,folderId:string,data:Omit<OperationInput<'project.folder.draft.upsert'>,'project_id'|'folder_id'|'expected_version'>&{expected_version:number},key:string=crypto.randomUUID()):Promise<ProjectFileDraft>=>
@@ -149,14 +170,9 @@ export const projectFoldersApi = {
   },
   saveDraft:async(projectId:string,folderId:string,draftId:string,draftVersion:number,confirmMixedLineEndingNormalization=false,key:string=crypto.randomUUID(),options:{spaceId?:string;retryIntentId?:string}={}):Promise<ProjectFileDraftSave>=>{
     const epoch = sessionEpoch()
-    const receipt=await commandReceipt('project.folder.draft.save',{
-      project_id:projectId,folder_id:folderId,draft_id:draftId,draft_version:draftVersion,
-      confirm_mixed_line_ending_normalization:confirmMixedLineEndingNormalization,
-      ...(options.retryIntentId?{retry_intent_id:options.retryIntentId}:{}),
-    },key,{spaceId:options.spaceId});
-    const status=await waitForFolderIo(receipt, epoch);
-    if(status.result?.kind!=='save_draft')throw new Error('File save receipt is unavailable');
-    const result=status.result,path=encodeURIComponent(result.path),location=encodeURIComponent(result.workspace_location_id),base=`/projects/${encodeURIComponent(receipt.project_id)}/folders/${encodeURIComponent(folderId)}`;
+    const receipt = await submitDraftSave(projectId, folderId, draftId, draftVersion, confirmMixedLineEndingNormalization, key, options);
+    const result = await readDraftSaveResult(receipt, epoch);
+    const path=encodeURIComponent(result.path),location=encodeURIComponent(result.workspace_location_id),base=`/projects/${encodeURIComponent(receipt.project_id)}/folders/${encodeURIComponent(folderId)}`;
     const [file,currentDraft]=await Promise.all([get<FileContent>(`${base}/file?path=${path}&workspace_location_id=${location}`,{spaceId:receipt.space_id}),get<ProjectFileDraft|null>(`${base}/file/draft?path=${path}&workspace_location_id=${location}`,{spaceId:receipt.space_id})]);
     return {file,revision:result.revision,draft_deleted:result.draft_deleted,newer_draft_retained:currentDraft!==null,current_draft:currentDraft};
   },

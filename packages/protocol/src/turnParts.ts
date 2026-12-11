@@ -44,11 +44,20 @@ export type TurnPartSource = z.infer<typeof TurnPartSourceSchema>;
  * keeps it apart from the indexed list rather than at an index the next
  * projected part would claim.
  */
+/** An opaque reference to the launch that wrote a part, never the launch nonce itself. */
+export const TurnOutputRefSchema = z.string().regex(/^[0-9a-f]{32}$/);
+
 export const TextTurnPartSchema = z.object({
   type: z.literal("text"),
   index: z.number().int().nonnegative(),
   text: z.string(),
   streamed: z.boolean().optional(),
+  /**
+   * The launch that wrote this text, when the log recorded it: its
+   * `/__run_output__/` links name that launch's files (`RunTurn.outputs`).
+   * Absent on older rows and on a managed Run's text.
+   */
+  output_ref: TurnOutputRefSchema.optional(),
 }).strict();
 
 /** The model thinking out loud, where the backend reports it separately. */
@@ -88,6 +97,8 @@ export const ToolCallTurnPartSchema = z.object({
   name: z.string(),
   kind: z.string().nullable(),
   status: ToolCallStatusSchema,
+  /** The failure was resolved by a successful update or a verified matching read. */
+  recovered: z.literal(true).optional(),
   input: z.string().nullable(),
   output: z.string().nullable(),
   details: ToolCallDetailsSchema.optional(),
@@ -190,6 +201,11 @@ export const RunModelSelectionSchema = z.object({
 }).strict();
 export type RunModelSelection = z.infer<typeof RunModelSelectionSchema>;
 
+export const TurnResultVersionSchema = z.object({
+  attempt_id: IdSchema,
+  revision: z.string().min(1).max(256),
+}).strict();
+
 export const RunTurnSchema = z.object({
   schema_version: z.literal("run_turn.v1"),
   model_selection: RunModelSelectionSchema.optional(),
@@ -213,8 +229,24 @@ export const RunTurnSchema = z.object({
    */
   cursor: z.number().int().nonnegative(),
   updated_at: ISODateTimeSchema.nullable(),
+  /** Exact finished result shown by this turn, for conversation reading receipts. */
+  result_version: TurnResultVersionSchema.optional(),
+  /**
+   * The Run output files each launch named by a text part's `output_ref`
+   * actually delivered and this reader may open. `pending`: the launch is
+   * the Run's current one and has not uploaded yet. `delivered`: its upload
+   * landed; `files` lists the readable names. `unavailable`: it ended
+   * without a delivery this reader can open. Absent when no text links an
+   * output, and for logs that do not record launches.
+   */
+  outputs: z.array(z.object({
+    ref: TurnOutputRefSchema,
+    state: z.enum(["pending", "delivered", "unavailable"]),
+    files: z.array(z.string()),
+  }).strict()).optional(),
 }).strict();
 export type RunTurn = z.infer<typeof RunTurnSchema>;
+export type TurnOutputs = NonNullable<RunTurn["outputs"]>;
 
 /**
  * Resource waits reported by the owning Run/Room/Host paths. These are exact
@@ -270,6 +302,9 @@ export const TurnStreamFrameSchema = z.discriminatedUnion("type", [
      */
     blocked_on: RunTurnSchema.shape.blocked_on,
     queue_wait_reason: RunTurnSchema.shape.queue_wait_reason,
+    /** Sent when what the turn's launches delivered changed, with or without a state change. */
+    outputs: RunTurnSchema.shape.outputs,
+    result_version: RunTurnSchema.shape.result_version,
   }).strict(),
 ]);
 export type TurnStreamFrame = z.infer<typeof TurnStreamFrameSchema>;

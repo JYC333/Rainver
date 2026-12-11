@@ -78,7 +78,7 @@ describe("content access", () => {
     expect(predicate).toContain("spaces content_oversight_space");
     expect(predicate).toContain("content_oversight_space.oversight_mode <> 'none'");
     expect(predicate).toContain("content_oversight_member.role IN ('owner', 'admin')");
-    expect(contentAccessLevelSql({ definition, alias: "a", userExpr: "$2" })).toContain("access_level = 'summary'");
+    expect(contentAccessLevelSql({ definition, alias: "a", userExpr: "$2" })).toContain("ELSE 'summary' END");
   });
 
   it("omits the oversight branch entirely when a caller opts out (includeOversight: false)", () => {

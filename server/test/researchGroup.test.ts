@@ -102,18 +102,14 @@ describe("researchGeneralizationGuard", () => {
   describe("Project Research generalization boundaries", () => {
     it("keeps generic Research surfaces free of paper/literature-only wording", () => {
       const genericSurfaces = [
-        "apps/web/src/modules/projects/FocusResearchWorkbench.tsx",
+        "apps/web/src/modules/projects/researchOperationProgress.ts",
         "apps/web/src/modules/projects/ResearchCheckpointReview.tsx",
-        "apps/web/src/modules/projects/ResearchScanTimeline.tsx",
-        "apps/web/src/modules/projects/ResearchSetupSummary.tsx",
         "apps/web/src/modules/projects/researchArea/ResearchRunsTab.tsx",
         "apps/web/src/modules/projects/researchArea/ReadingListView.tsx",
         // The Inquiry Research workspace owns the focused entry. This route
         // remains as the old deep-link adapter.
         "apps/web/src/modules/projects/ResearchAreaPage.tsx",
-        "apps/web/src/modules/projects/ResearchSetupDialog.tsx",
         "apps/web/src/modules/projects/problemWorkspace/ProblemResearch.tsx",
-        "apps/web/src/modules/projects/useProjectResearch.ts",
         "apps/web/src/modules/projects/ProjectResearchStandingPanel.tsx",
         "apps/web/src/modules/projects/ProjectDetailPage.tsx",
         "apps/web/src/modules/projects/ProjectSourcesPage.tsx",
@@ -129,7 +125,6 @@ describe("researchGeneralizationGuard", () => {
         "apps/web/src/modules/projects/ProjectDetailPage.tsx",
         "apps/web/src/modules/projects/ProjectSourcesPage.tsx",
         "apps/web/src/modules/projects/ResearchAreaPage.tsx",
-        "apps/web/src/modules/projects/useProjectResearch.ts",
       ].map(source).join("\n");
       const genericExecution = [
         "server/src/modules/projectResearch/researchPassExecution.ts",
@@ -157,7 +152,7 @@ describe("researchGeneralizationGuard", () => {
       ].map(source).join("\n");
       expect(backend).not.toMatch(/Project-owned Academic Research|focus paper triage|academic sources only/i);
       expect(backend).not.toMatch(/\b(?:paper|papers|literature)\b/i);
-      expect(source("apps/web/src/modules/projects/ResearchSetupDialog.tsx"))
+      expect(source("apps/web/src/modules/projects/problemWorkspace/ProblemResearch.tsx"))
         .not.toContain("Academic sources only");
     });
 

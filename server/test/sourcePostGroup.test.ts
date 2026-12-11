@@ -1,3 +1,4 @@
+import { ProjectResearchOrchestrator } from "../src/modules/projectResearch/orchestrator.js";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
@@ -6,8 +7,7 @@ import { ProjectResearchPipelineService } from "../src/modules/projectResearch/p
 import type { Queryable, SpaceUserIdentity } from "../src/modules/routeUtils/common.js";
 import { reconcileProjectResearch } from "../src/modules/scheduler/backgroundServices.js";
 import { isRetryableSourcePostProcessingFailure, sourcePostProcessingFailureCode, SourcePostProcessingRecoveryService } from "../src/modules/sources/postProcessing/recoveryService.js";
-import { emitSourcePostProcessingDeepAnalysisEvent } from "../src/modules/sources/postProcessing/eventEmitter.js";
-import { normalizeActions, normalizeInputConfig, SOURCE_POST_PROCESSING_EVENT_JOB_TYPE, type SourcePostProcessingRunOut } from "../src/modules/sources/postProcessing/repository.js";
+import { normalizeActions, normalizeInputConfig, type SourcePostProcessingRunOut } from "../src/modules/sources/postProcessing/repository.js";
 import { promptBudgetCharsFor, SourcePostProcessingService, sourcePostProcessingExecutionRequest, validateSourcePostProcessingInputContextBinding } from "../src/modules/sources/postProcessing/service.js";
 import { listSourceRuns } from "../src/modules/sources/sourceRunReadModel.js";
 import { seedAgentWithVersion, seedMainlineRoomsForAllProjects } from "./support/domainSeeds.js";
@@ -284,7 +284,7 @@ describe("sourcePostProcessingRecoveryDb", () => {
       });
     });
 
-    it("ends an incremental Operation waiting for its scan when the run's items all fall outside the publication window", async () => {
+    it.each(["failed", "succeeded"] as const)("retries deferred research reconciliation after the remaining scan is %s", async (scanStatus) => {
       if (!db.available) return;
       const now = new Date().toISOString();
       const identity: SpaceUserIdentity = { spaceId: SPACE, userId: OWNER };
@@ -304,6 +304,22 @@ describe("sourcePostProcessingRecoveryDb", () => {
           runtime_profile_id: "profile-1",
         }, now,
       });
+      const otherWorkflow = randomUUID();
+      const otherWatermark = new Date(Date.parse(now) - 12 * 86_400_000).toISOString();
+      const otherThread = await new InquiryThreadService(db.pool).createThread(identity, PROJECT, { kind: "question", statement: "Another question" });
+      await insertResearchWorkflowFixture(db.pool, {
+        id: otherWorkflow, spaceId: SPACE, projectId: PROJECT, startedByUserId: OWNER,
+        currentStage: "monitoring", primaryThreadId: String(otherThread.id), state: {
+          channel_ids: [CHANNEL],
+          project_source_binding_ids: [randomUUID()],
+          source_post_processing_rule_ids: [RULE],
+          monitoring: { active: true, watermark_after: otherWatermark },
+          research_question: "Another question",
+          research_question_version: otherThread.version,
+          thread_scope: [{ thread_id: otherThread.id, version: otherThread.version, kind: "question", statement: otherThread.statement }],
+          report_depth: "full", question_refine_skipped: false, agent_id: AGENT,
+        }, now,
+      });
       // "Run the update now" opened the Operation ahead of its scan.
       await db.pool.query(
         `INSERT INTO project_operations (
@@ -316,8 +332,11 @@ describe("sourcePostProcessingRecoveryDb", () => {
           awaiting_source_scan: true, watermark: { before: null, after: now, overlap_hours: 48 },
         }), now],
       );
-      // The scan brought one item, but it was published long before the window.
-      await db.pool.query(`UPDATE source_items SET occurred_at = now() - interval '10 days' WHERE id = $1`, [ITEM_3]);
+      // The failed-scan case exercises the closeout when no item is eligible.
+      const publicationTime = scanStatus === "failed"
+        ? new Date(Date.parse(now) - 10 * 86_400_000).toISOString()
+        : now;
+      await db.pool.query("UPDATE source_items SET occurred_at=$2 WHERE id=$1", [ITEM_3, publicationTime]);
       await db.pool.query(
         `INSERT INTO source_post_processing_runs (
            id, space_id, source_channel_id, agent_id, project_id, rule_id, trigger_type, status, input_item_ids_json, created_at
@@ -325,15 +344,72 @@ describe("sourcePostProcessingRecoveryDb", () => {
         [randomUUID(), SPACE, CHANNEL, AGENT, PROJECT, RULE, JSON.stringify([ITEM_3]), now],
       );
 
+      const pendingScan = randomUUID();
+      await db.pool.query(
+        `INSERT INTO extraction_jobs (id,space_id,job_type,status,metadata_json,created_at)
+         VALUES ($1,$2,'connection_scan','pending',$3::jsonb,now())`,
+        [pendingScan, SPACE, JSON.stringify({ source_channel_id: CHANNEL })],
+      );
+      await reconcileProjectResearch(db.pool, CONFIG);
+      expect((await db.pool.query("SELECT status FROM project_operations WHERE id=$1", [OPERATION])).rows[0]?.status)
+        .toBe("active");
+      expect((await db.pool.query("SELECT research_reconciled_at FROM source_post_processing_runs WHERE project_id=$1", [PROJECT])).rows[0]?.research_reconciled_at)
+        .toBeNull();
+
+      const otherOperations = async () => (await db.pool.query(
+        "SELECT id FROM project_operations WHERE project_id=$1 AND progress_json->>'workflow_id'=$2",
+        [PROJECT, otherWorkflow],
+      )).rows;
+      expect(await otherOperations()).toHaveLength(0);
+
+      await db.pool.query("UPDATE extraction_jobs SET status=$2,completed_at=now() WHERE id=$1", [pendingScan, scanStatus]);
+      const comparisonId = randomUUID();
+      if (scanStatus === "succeeded") {
+        await db.pool.query(
+          `INSERT INTO project_operations (
+             id,space_id,project_id,kind,title,status,created_by_user_id,progress_json,created_at,updated_at
+           ) VALUES ($1,$2,$3,'research','Compare findings','active',$4,$5::jsonb,$6,$6)`,
+          [comparisonId, SPACE, PROJECT, OWNER, JSON.stringify({
+            schema_version: "project_research_operation.v1", run_kind: "incremental", workflow_id: otherWorkflow,
+            agent_id: AGENT, current_stage: "comparison", stage_state: "running",
+          }), now],
+        );
+        await new ProjectResearchOrchestrator(db.pool, CONFIG).onSourceScanCompleted({
+          spaceId: SPACE, sourceChannelId: CHANNEL, scanJobId: pendingScan,
+          scannedAt: now, scanWindowStart: null, scanWindowEnd: null, newItemCount: 0,
+        });
+        expect((await db.pool.query("SELECT status FROM project_operations WHERE id=$1", [OPERATION])).rows[0]?.status)
+          .toBe("active");
+      }
       await reconcileProjectResearch(db.pool, CONFIG);
 
-      // Nothing to screen, so the Operation ends instead of holding the
-      // Project's one active research slot until some later empty scan.
-      const operation = await db.pool.query<{ status: string; progress_json: Record<string, unknown> }>(
+      const operation = (await db.pool.query<{ status: string; progress_json: Record<string, unknown> }>(
         `SELECT status, progress_json FROM project_operations WHERE id=$1`, [OPERATION],
-      );
-      expect(operation.rows[0]?.status).toBe("completed");
-      expect(operation.rows[0]?.progress_json).toMatchObject({ awaiting_source_scan: false, current_stage: "complete", stage_state: "skipped" });
+      )).rows[0];
+      if (scanStatus === "failed") {
+        expect(operation?.status).toBe("completed");
+        expect(operation?.progress_json).toMatchObject({ awaiting_source_scan: false, current_stage: "complete", stage_state: "skipped" });
+      } else {
+        expect(operation?.progress_json).toMatchObject({ awaiting_source_scan: false, source_item_ids: [ITEM_3] });
+        expect(await otherOperations()).toEqual([{ id: comparisonId }]);
+        const busyWorkflow = (await db.pool.query(
+          "SELECT state_json FROM project_research_workflows WHERE object_id=$1", [otherWorkflow],
+        )).rows[0];
+        expect(busyWorkflow?.state_json).toMatchObject({ pending_incremental_source_item_ids: [ITEM_3] });
+        await db.pool.query("UPDATE project_operations SET status='completed' WHERE id=$1", [comparisonId]);
+        await reconcileProjectResearch(db.pool, CONFIG);
+        const resumed = await db.pool.query(
+          `SELECT progress_json FROM project_operations
+            WHERE project_id=$1 AND progress_json->>'workflow_id'=$2 AND id<>$3`,
+          [PROJECT, otherWorkflow, comparisonId],
+        );
+        expect(resumed.rows).toHaveLength(1);
+        expect(resumed.rows[0]?.progress_json).toMatchObject({
+          source_item_ids: [ITEM_3],
+          awaiting_source_scan: false,
+          watermark: { before: otherWatermark, after: otherWatermark },
+        });
+      }
     });
 
     it("reconciles a run into the workflow watching its channel, not only the newest one", async () => {
@@ -530,62 +606,6 @@ describe("sourcePostProcessingService", () => {
   });
 });
 
-describe("sourcePostProcessingFollowUpDb", () => {
-  const SPACE = "d6d6d6d6-0000-4000-8000-000000000001";
-  const CHANNEL = "d6d6d6d6-0000-4000-8000-000000000002";
-  const RULE = "d6d6d6d6-0000-4000-8000-000000000003";
-  const ITEM = "d6d6d6d6-0000-4000-8000-000000000004";
-  const db = useTestDatabase(`${import.meta.filename}#sourcePostProcessingFollowUpDb`);
-
-  beforeEach(async () => {
-    if (!db.available) return;
-    await resetTables(db.pool, ["jobs", "spaces"], { cascade: true });
-    // A queued job belongs to a Space; without the row the emitter's
-    // best-effort enqueue fails and is swallowed, hiding what these tests check.
-    await db.pool.query(
-      `INSERT INTO spaces (id, name, type, created_at, updated_at) VALUES ($1, 'Main', 'personal', now(), now())`,
-      [SPACE],
-    );
-  });
-
-  function followUp(extra: Record<string, unknown>) {
-    return emitSourcePostProcessingDeepAnalysisEvent(db.pool, {
-      spaceId: SPACE,
-      sourceChannelId: CHANNEL,
-      sourceItemId: ITEM,
-      metadata: {
-        source_post_processing_followups: [{
-          phase: "deep_analysis",
-          source_post_processing_rule_id: RULE,
-          source_post_processing_run_id: null,
-          triggered_by_user_id: null,
-          ...extra,
-        }],
-      },
-    });
-  }
-
-  async function queuedTriggerTypes(): Promise<unknown[]> {
-    const jobs = await db.pool.query<{ payload_json: { trigger_type?: unknown } }>(
-      `SELECT payload_json FROM jobs WHERE job_type = $1`,
-      [SOURCE_POST_PROCESSING_EVENT_JOB_TYPE],
-    );
-    return jobs.rows.map((row) => row.payload_json.trigger_type);
-  }
-
-  it("carries the trigger of the run that asked for a deep-analysis follow-up, so a scheduled rule's stays unattended", async () => {
-    if (!db.available) return;
-    await followUp({ trigger_type: "schedule" });
-    expect(await queuedTriggerTypes()).toEqual(["schedule"]);
-  });
-
-  it("queues nothing for a follow-up that does not say what triggered it", async () => {
-    if (!db.available) return;
-    await followUp({});
-    expect(await queuedTriggerTypes()).toEqual([]);
-  });
-});
-
 describe("sourcePostProcessingAuthorityDb", () => {
   const SPACE = "e7e7e7e7-0000-4000-8000-000000000001";
   const OWNER = "e7e7e7e7-0000-4000-8000-000000000002";
@@ -655,5 +675,39 @@ describe("sourcePostProcessingAuthorityDb", () => {
       .rejects.toMatchObject({ statusCode: 404 });
     const rules = await db.pool.query(`SELECT id FROM source_post_processing_rules WHERE space_id = $1`, [SPACE]);
     expect(rules.rows).toEqual([]);
+  });
+
+  it("lists readable rule status and reveals settings only to the Source manager with Project write access", async () => {
+    if (!db.available) return;
+    await db.pool.query(`UPDATE source_connections SET visibility = 'space_shared' WHERE id = $1`, [CONNECTION]);
+    const publicRule = await service().createRule(owner, CHANNEL, {
+      name: "Shared rule", trigger_type: "manual", agent_id: AGENT, input_config_json: { summary_goal: "Shared rule settings" },
+    });
+    const projectRule = await service().createRule(owner, CHANNEL, {
+      name: "Project rule", trigger_type: "manual", agent_id: AGENT, input_config_json: { summary_goal: "Project rule settings" },
+    });
+    const cursor = { id: "last-item", created_at: "2026-07-07T00:00:00.000Z" };
+    await db.pool.query(
+      `UPDATE source_post_processing_rules SET project_id = $2, cursor_json = $3::jsonb WHERE id = $1`,
+      [projectRule.id, MEMBERS_PROJECT, JSON.stringify(cursor)],
+    );
+    const restricted = { trigger_config_json: null, input_config_json: null, actions_json: null, cursor_json: null };
+    expect(await service().listRules(member, CHANNEL)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: publicRule.id, status: "active", ...restricted }),
+      expect.objectContaining({ id: projectRule.id, project_id: MEMBERS_PROJECT, ...restricted }),
+    ]));
+    expect(await service().listRules(owner, CHANNEL)).toEqual([
+      expect.objectContaining({ id: publicRule.id, input_config_json: expect.objectContaining({ summary_goal: "Shared rule settings" }) }),
+    ]);
+    await db.pool.query(
+      `INSERT INTO project_members (id, space_id, project_id, user_id, role, status, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'viewer', 'active', now(), now())`,
+      [randomUUID(), SPACE, MEMBERS_PROJECT, OWNER],
+    );
+    expect((await service().listRules(owner, CHANNEL)).find(rule => rule.id === projectRule.id))
+      .toMatchObject({ status: "active", ...restricted });
+    await db.pool.query(`UPDATE project_members SET role = 'member' WHERE project_id = $1 AND user_id = $2`, [MEMBERS_PROJECT, OWNER]);
+    expect((await service().listRules(owner, CHANNEL)).find(rule => rule.id === projectRule.id))
+      .toMatchObject({ input_config_json: { summary_goal: "Project rule settings" }, cursor_json: cursor });
   });
 });

@@ -17,7 +17,7 @@ import type { WithAccessLevel } from "../access/contentAccessTypes.js";
 import { resolveOversightLevel } from "../access/oversightResolver.js";
 import { memoryAgentScopeReadSql, memorySensitivityReadSql } from "./memorySensitivitySql.js";
 import { ContentAccessAuditService } from "../contentAccess/audit.js";
-import { escapeLikePattern } from "../routeUtils/common.js";
+import { escapeLikePattern, HttpError } from "../routeUtils/common.js";
 import { runBodyReadableSql } from "../runs/runBodyReadSql.js";
 
 export interface QueryResult<Row> {
@@ -183,6 +183,12 @@ export class PgMemoryReadRepository {
       where.push(`(created_by IS NULL OR created_by NOT LIKE 'agent:%')`);
     }
     if (filters.since) {
+      // Checked before the query, so an invalid value is the client's error (400, PostgreSQL's own
+      // message, as the route always answered) and never aborts the caller's transaction.
+      const invalid = (await this.db.query<{ message: string | null }>(
+        "SELECT message FROM pg_input_error_info($1, 'timestamptz')", [filters.since],
+      )).rows[0]?.message;
+      if (invalid) throw new HttpError(400, invalid);
       params.push(filters.since);
       where.push(`created_at >= $${params.length}::timestamptz`);
     }
@@ -236,10 +242,12 @@ export class PgMemoryReadRepository {
     };
   }
 
+  /** `recordRead: false` for a redisplay of a result already read: it is not traced again. */
   async get(
     spaceId: string,
     userId: string,
     memoryId: string,
+    options: { recordRead?: boolean } = {},
   ): Promise<MemoryOut | null> {
     const result = await this.db.query<WithAccessLevel<MemoryRow>>(
       `SELECT ${MEMORY_COLUMNS},
@@ -265,7 +273,7 @@ export class PgMemoryReadRepository {
     if (row.project_id && !(await canAccessProject(this.db, spaceId, row.project_id, userId))) {
       return null;
     }
-    await this.recordReads([row.id], spaceId, userId, "explicit_read", null);
+    if (options.recordRead !== false) await this.recordReads([row.id], spaceId, userId, "explicit_read", null);
     return this.serialize(row, userId);
   }
 
@@ -423,7 +431,8 @@ export class PgMemoryReadRepository {
    * see what it said before and revise it back. Gated by the same read rules
    * as the list — a version the caller cannot read is not in the answer.
    */
-  async versions(spaceId: string, userId: string, memoryId: string): Promise<MemoryVersionsResponse> {
+  /** `recordRead: false` for a redisplay of a result already read: it is not traced again. */
+  async versions(spaceId: string, userId: string, memoryId: string, options: { recordRead?: boolean } = {}): Promise<MemoryVersionsResponse> {
     const anchor = await this.db.query<WithAccessLevel<MemoryRow>>(
       `SELECT ${memoryColumnsWithAccess("$3")} FROM memory_entries me
         WHERE me.id = $1 AND me.space_id = $2 AND me.deleted_at IS NULL
@@ -480,6 +489,7 @@ export class PgMemoryReadRepository {
         rationale: prov?.rationale ?? null,
       };
     });
+    if (options.recordRead === false) return { items };
     await this.recordReads(visible.map((row) => row.id), spaceId, userId, "explicit_read", "memory version history");
     await new ContentAccessAuditService(this.db).recordReads({
       spaceId, viewerUserId: userId, resourceType: "run", resourceIds: items.flatMap((item) => item.run_id ? [item.run_id] : []),

@@ -33,52 +33,50 @@ export async function emitSourcePostProcessingDeepAnalysisEvent(
   db: Queryable,
   input: {
     spaceId: string;
-    sourceChannelId?: string | null;
-    sourceConnectionId?: string | null;
     sourceItemId: string | null;
     metadata: Record<string, unknown> | null;
   },
 ): Promise<void> {
-  const sourceChannelId = input.sourceChannelId ?? input.sourceConnectionId ?? null;
-  if (!sourceChannelId || !input.sourceItemId) return;
+  if (!input.sourceItemId) return;
   const metadata = input.metadata ?? {};
   const followups = sourcePostProcessingFollowups(metadata);
   if (!followups.length) return;
   const queuedBySourceRun = new Map<string, string[]>();
   await bestEffortStep(db, "source_deep_analysis_event", async () => {
     const jobs = new PgJobQueueRepository(db);
+    const repo = new PgSourcePostProcessingRepository(db);
     const seen = new Set<string>();
     for (const followup of followups) {
       const ruleId = stringValue(followup.source_post_processing_rule_id);
       if (!ruleId) continue;
       const sourceRunId = stringValue(followup.source_post_processing_run_id);
-      // Carried from the run that asked for the analysis, so the follow-up is
-      // decided as attended or unattended the way that run was.
-      const triggerType = followupTriggerType(followup.trigger_type);
-      if (!triggerType) continue;
-      const key = `${ruleId}:${sourceRunId ?? ""}:${input.sourceItemId}`;
+      if (!sourceRunId) continue;
+      const key = `${ruleId}:${sourceRunId}:${input.sourceItemId}`;
       if (seen.has(key)) continue;
+      const parent = await repo.getDeepAnalysisParent(input.spaceId, sourceRunId);
+      if (!parent || parent.rule_id !== ruleId
+        || (followup.trigger_type != null && followup.trigger_type !== parent.trigger_type)
+        || (followup.triggered_by_user_id != null && followup.triggered_by_user_id !== parent.triggered_by_user_id)
+        || (parent.trigger_type === "manual" && !parent.triggered_by_user_id)) continue;
       seen.add(key);
       const job = await jobs.enqueue({
         job_type: SOURCE_POST_PROCESSING_EVENT_JOB_TYPE,
         payload: {
           phase: "deep_analysis",
-          trigger_type: triggerType,
-          source_channel_id: sourceChannelId,
+          trigger_type: parent.trigger_type,
+          source_channel_id: parent.source_channel_id,
           rule_id: ruleId,
           source_item_ids: [input.sourceItemId],
           source_post_processing_run_id: sourceRunId,
+          expected_rule_fingerprint: followup.expected_rule_fingerprint ?? null,
         },
         space_id: input.spaceId,
-        user_id: stringValue(followup.triggered_by_user_id),
+        user_id: parent.triggered_by_user_id,
       });
-      if (sourceRunId) {
-        const current = queuedBySourceRun.get(sourceRunId) ?? [];
-        current.push(job.id);
-        queuedBySourceRun.set(sourceRunId, current);
-      }
+      const current = queuedBySourceRun.get(sourceRunId) ?? [];
+      current.push(job.id);
+      queuedBySourceRun.set(sourceRunId, current);
     }
-    const repo = new PgSourcePostProcessingRepository(db);
     for (const [sourceRunId, jobIds] of queuedBySourceRun) {
       await repo.appendRunOutputJobIds(input.spaceId, sourceRunId, jobIds);
     }
@@ -93,10 +91,6 @@ function sourcePostProcessingFollowups(metadata: Record<string, unknown>): Recor
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is Record<string, unknown> =>
     Boolean(item && typeof item === "object" && !Array.isArray(item) && item.phase === "deep_analysis"));
-}
-
-function followupTriggerType(value: unknown): "items_materialized" | "schedule" | "manual" | null {
-  return value === "items_materialized" || value === "schedule" || value === "manual" ? value : null;
 }
 
 function stringValue(value: unknown): string | null {

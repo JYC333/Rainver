@@ -2,7 +2,9 @@ import type {RuntimeSessionConfigSelection} from '@rainver/protocol';
 import {validateSessionConfig} from '../../sessions/sessionConfig.js';
 import { HttpError, type Queryable } from "../../routeUtils/common.js";
 import { PgConversationBackendRepository } from "../../sessions/conversationBackendRepository.js";
-import { assertSourceEgressAllowedForDestination, assertSourcePromptEgressAllowed } from "../../sources/sourcePromptEgress.js";
+import { assertSourceEgressAllowedForDestination, assertSourcePromptEgressAllowed, resolveAgentPromptEgressDestination } from "../../sources/sourcePromptEgress.js";
+import { lineageRelease } from "../../retrieval/lineageRelease.js";
+import { sourcedObjectKey } from "../../retrieval/objectSourceConnections.js";
 import type { RetrievalEgressDestination } from "../../retrieval/egress/egressPolicy.js";
 import type { SourceConnectionRow } from "../../sources/sourceRepositoryRows.js";
 
@@ -51,4 +53,26 @@ export async function sourceEgressAllowed(db: Queryable, spaceId: string, connec
     if (error instanceof HttpError && error.statusCode === 403) return false;
     throw error;
   }
+}
+
+/**
+ * Whether a Brief version may frame a briefing run on this execution: its
+ * whole Source lineage released to every audience member, the execution's
+ * Agent (`allowed_agent_ids`) and its model destination (`lineageRelease`).
+ * A Brief restates what it cites, so it needs what its citations need.
+ */
+export async function briefReachesExecution(
+  db: Queryable, spaceId: string, briefId: string, audience: readonly string[], execution: BriefingEgress,
+): Promise<boolean> {
+  if (!audience.length) return false;
+  const destination = "destination" in execution
+    ? execution.destination
+    : await resolveAgentPromptEgressDestination(db, spaceId, execution.agent_id, execution.runtime_profile_id);
+  const agentId = "agent_id" in execution ? execution.agent_id : null;
+  const ref = { resource_type: "project_brief_version", id: briefId };
+  for (const viewerUserId of [...new Set(audience)].sort()) {
+    const released = await lineageRelease(db, spaceId, [ref], { viewerUserId, agentId, destination });
+    if (released.get(sourcedObjectKey(ref)) !== null) return false;
+  }
+  return true;
 }

@@ -193,6 +193,7 @@ what is installed.
 | Migration artifacts | `drizzle-kit` generate appended to the committed chain | `server/migrations/`, `pnpm run schema:generate -- --name <name>` |
 | Authentication protocol, password/account/session primitives | `better-auth` through the Rainver auth facade; no public catch-all handler | `server/src/modules/auth/`, auth plan |
 | Password hashing | `@node-rs/argon2` Argon2id through the auth security policy module | `server/src/modules/auth/securityPolicy.ts` |
+| PostgreSQL uniqueness conflicts | `isUniqueViolation(error, constraint?)` checks SQLSTATE; pass a constraint name when handling a specific collision | `server/src/modules/routeUtils/common.ts` |
 | Transactions | `withTransaction`, `withQueryableTransaction` | `server/src/db/tx.ts`, `server/src/modules/routeUtils/common.ts` |
 | Visibility predicates, role helpers, content-access SQL | `access` support package | `server/src/modules/access/` |
 | Outbound HTTP to model providers and CLI runtimes | `undici` + `ProxyAgent` through the network-profile transport | `server/src/modules/networkProfiles/transport.ts` |
@@ -206,6 +207,7 @@ what is installed.
 | Cron expressions and next-run computation | `cron-parser`, confined to `schedule.ts`, behind `computeNextRunAt` / `parseSchedule` / `InvalidScheduleError`. Day-of-month and day-of-week combine with OR. A DST spring-forward gap shifts the instant forward by the gap length instead of skipping to the next valid day; that is the accepted behavior for a schedule whose minute falls inside the transition, and a regression test locks it. | `server/src/modules/automations/schedule.ts` |
 | Verification command word parsing | `shell-quote` through `verificationCommandArgv`; reject shell operators and expansion, keep quoted argv literal, never execute a shell | `server/src/modules/runs/verification/commandArgv.ts` |
 | Proposal-gated writes | proposal applier registry | `server/src/modules/proposals/` |
+| A module-owned read served to more than one entry (a Run tool, a browser route) | `moduleReads` — one typed reader per kind, called through `readAccount` or `readProject`. The scope names the reader identity and the only audience the result may reach. Readers call the owning module's access-checked query; do not add a second selector over the same kinds. A browser GET route the personal Assistant also serves is a person read: the route body becomes one `personReadEntry` registered with `registerPersonReadRoute`, never an in-process HTTP call or a copied query | `server/src/modules/systemActions/moduleReads.ts`, `server/src/modules/systemActions/personReadEntry.ts`, `server/src/modules/systemActions/personReads.ts` |
 | Agent task/conversation context | `RuntimeContextGatewayPort` facade | `server/src/modules/runtimeContext/` |
 | Bounded model invocation and provider credentials | `providers`; Agent execution is ACP through the execution Host daemon | `server/src/modules/providers/` |
 | Managed chat model catalogs, request formats and provider adapters | `@earendil-works/pi-ai`; Rainver keeps authorization, credentials, endpoint routing, usage and output validation outside the adapter | `server/src/modules/providers/invocation/piAiChat.ts` |
@@ -245,7 +247,7 @@ what is installed.
 | Routing | `react-router-dom` + the module registry | `apps/web/src/modules/registry.ts`, `apps/web/src/App.tsx` (public routes), `apps/web/src/AuthenticatedApp.tsx` (signed-in routes) |
 | UI localization | `i18next` + `react-i18next`, initialized once with bundled resources; use `useAppTranslation` in rendered components | `apps/web/src/i18n/` |
 | Module/nav registration | module registry with lazy entry points | `apps/web/src/modules/registry.ts` |
-| Form controls and primitives (incl. `Select`, `DatePicker`) | `apps/web/src/components/ui/` over Radix — **never a bare `<select>`** | `apps/web/src/components/ui/` |
+| Form controls and primitives (incl. `Select`, `SearchableSelect`, `DatePicker`, `PanelResizeHandle`) | `apps/web/src/components/ui/` over Radix — **never a bare `<select>`** | `apps/web/src/components/ui/` |
 | Class composition | `cn()` over `clsx` + `tailwind-merge`, with `class-variance-authority` for variants | `apps/web/src/lib/utils.ts` |
 | Styling | Tailwind v4 | `apps/web/src/index.css` |
 | Icons | `lucide-react` | components |

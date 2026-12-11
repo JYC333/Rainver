@@ -3,21 +3,24 @@ import { RefreshCw } from 'lucide-react'
 import { networkProfilesApi } from '../../api/client'
 import type { NetworkProfileOut } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
+import { Select } from '../../components/ui/select'
 
 export default function NetworkProfileSelector({
   value,
   onChange,
+  ariaLabel,
   disabled = false,
   className = '',
 }: {
   value: string | null | undefined
   onChange: (value: string | null) => void
+  ariaLabel: string
   disabled?: boolean
   className?: string
 }) {
   const { t } = useAppTranslation()
   const [profiles, setProfiles] = useState<NetworkProfileOut[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
 
   async function load() {
     setLoading(true)
@@ -32,21 +35,33 @@ export default function NetworkProfileSelector({
 
   useEffect(() => { load() }, [])
 
+  const options = [
+    { value: '', label: t('management_ui.network_profiles.direct') },
+    ...profiles.map(profile => ({
+      value: profile.id,
+      label: profile.enabled ? profile.name : t('management_ui.network_profiles.name_disabled', { name: profile.name }),
+      disabled: !profile.enabled,
+    })),
+  ]
+  if (value && !options.some(option => option.value === value)) {
+    options.push({
+      value,
+      label: t(loading ? 'management_ui.network_profiles.loading' : 'management_ui.network_profiles.unavailable'),
+      disabled: true,
+    })
+  }
+
   return (
     <div className={`flex items-center gap-2 ${className}`}>
-      <select
+      <Select
+        overlay
+        ariaLabel={ariaLabel}
+        options={options}
         value={value ?? ''}
-        onChange={e => onChange(e.target.value || null)}
+        onChange={next => onChange(next || null)}
         disabled={disabled || loading}
-        className="flex h-9 min-w-0 flex-1 rounded-md border border-border bg-input px-3 text-sm"
-      >
-        <option value="">{t('management_ui.network_profiles.direct')}</option>
-        {profiles.map(profile => (
-          <option key={profile.id} value={profile.id} disabled={!profile.enabled}>
-            {profile.enabled ? profile.name : t('management_ui.network_profiles.name_disabled', { name: profile.name })}
-          </option>
-        ))}
-      </select>
+        className="min-w-0 flex-1"
+      />
       <button
         type="button"
         className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-border text-muted-foreground hover:text-foreground disabled:opacity-50"

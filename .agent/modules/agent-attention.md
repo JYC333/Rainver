@@ -46,6 +46,8 @@ reaches that Agent; merely viewing, a failed send, or another recipient/branch
 does not answer. The snapshot searches for an accepted reply only when the
 visible message explicitly awaits an answer and the Run has no delegation.
 Authorization and supervisor decisions use their owning paths.
+Pending Gmail application update cards whose mailbox authorization no longer
+matches are excluded from attention. The original card remains in its conversation.
 Structured `resource` codes come from Run/Host/Turn readers: workspace,
 predecessor/dependency, quota and other resource waits are not approvals and carry
 no human responsibility. Task merge reasons use the owning blocked-outcome schema
@@ -64,6 +66,40 @@ and do not promote the parent for that question.
 
 ## Reading automation and result presentation
 
+Agent Work and the Project conversation list display the same optional
+`workspace_integration_status` on a conversation title line. The workspace
+reader ranks visible target batches requiring attention first, then work in
+progress, saved unmerged work, and completed outcomes, with the latest result
+winning within a rank. A prepared candidate whose Run is awaiting review shows
+that pause. A prepared candidate whose Run ended requires attention until the
+existing integration recovery settles it.
+At the same completion time, a published merge takes precedence over a
+no-change result, including historical batches adopted by that publication.
+A later standalone no-change result still appears as such.
+An in-flight batch keeps Agent Work in Working even when its Agent Run has ended
+and another batch supplies the displayed warning. Both lists use one title-line status component. It shows a spinner during
+Agent or merge work and pairs it with the current merge label when present. Existing human-attention
+reasons retain their grouping priority. A settled status remains visible in Idle
+within the existing list window and in History until a newer visible user turn.
+While a conversation is running, both layouts show the activity indicator in
+place of settled merge labels and saved unmerged changes. Once the turn ends,
+saved unmerged changes can appear again. Delegation-to-parent
+landings do not count as a target merge.
+
+The Agent Work stream carries projection changes as usual. The Project list
+refreshes quietly through its existing Project update stream. Both row entries
+open the existing conversation, where the Changes card shows branch, time,
+reason and the available Run details link. For the native handoff path,
+`workspace_integration_completed` remains the existing private Inbox alert
+after successful publication.
+
+For background workspace merge Runs, the visible terminal integration notice is
+the readable result. Conversation view reports acknowledge that message through
+the existing personal read state. Attempts without a visible result notice stay
+in execution history without a fallback unread marker. An existing read of the
+same Run result after its notice was posted still counts. Human decisions and
+workspace status use their existing projections.
+
 Conversation pickers and Room conversation lists reuse the mounted Project-filtered
 Agent Attention store (`all_visible`), including its pagination and SSE invalidation.
 They display personal unread dots without acknowledging anything. Work DTOs expose
@@ -77,10 +113,19 @@ Following collection (`source_goal.purpose=collect`, system/job origin) and
 Following theme synthesis (`information_briefing.scope_key=following:…`,
 system/job origin) are identified from the persisted Run contract. Their normal
 results create no Agent Attention reading subjects, including previously unread
-results. Routine works remain visible in current lists, snapshots, History and authorized
-item/Run details; execution visibility is independent from unread delivery.
-Failures, degraded results, cancellations, resource waits and human decisions remain visible;
-ordinary system Runs, manual previews and planning conversations are unaffected.
+results. The current list and its snapshot exclude routine executions before
+ranking, counting and paging. This covers Following work, automation-origin
+turns (including Gmail checks), autonomous Runs and their background children.
+System/job runs also qualify when their frozen input identifies a Gmail
+delivery or a scheduled PhD search, or when the source annotation policy and
+Space-wide sweep source identify routine annotation. Annotation bound to a
+specific Project monitoring operation keeps that operation's presentation.
+An explicit manual automation fire uses the recorded fire provenance and stays
+visible. Workspace integrations and Task-owned work retain their own handling.
+Routine Runs with a current reason assigned to the viewer still appear under
+Needs you. Routine Runs in a mixed conversation do not move its row or supply
+its current-list badges. History and authorized item/Run details retain all
+executions, including routine outcomes and failures.
 Content updates use the existing clearable Inbox pointers, owned by Reading.
 
 A non-conversation detail presents one result directly, acknowledging only its
@@ -129,8 +174,8 @@ Task links and Plan source Tasks precede Sessions. Current attention excludes
 explicitly superseded results while retaining historical membership.
 
 **Capacity limit:** list/snapshot load all authorized lightweight candidates and
-project identities/read state in the application, then send summary JSON to
-PostgreSQL for retention, filter/count/sort/page. Source eligibility/grouping is
+project identities/read state in the application, then send the work key and six scalar ordering/filter fields to PostgreSQL for retention,
+counts and pagination. The server bounds child DTOs only for returned work keys. Source eligibility/grouping is
 not pushed down and there is no recent-N cutoff. Real-PG fixtures cover 10,000
 Runs and dense 2,000-member Sessions, not a production/multi-client two-second SLA;
 candidate memory and serialization remain costs.
@@ -138,9 +183,20 @@ Refreshing a loaded multipage window rereads each page sequentially with fresh
 cursors; every page request repeats the full-candidate projection. Its request
 count and cumulative query cost therefore grow with loaded pages, including
 mounted invalidation refreshes coalesced to one start per five seconds.
-Each user tab opens its own aggregate SSE connection; the Web Lock coordinates
-external alert delivery only. Full-candidate reread load scales with connected
-users × tabs, rather than one shared reader per user.
+Each tab keeps its own authenticated SSE connection and the Web Lock coordinates external alerts.
+Active streams for one user share completed and in-flight projections after a repeatable-read
+transaction pins its current active Space IDs and the same revision vector for those Spaces,
+its personal reading decisions, and global inputs. Database triggers update the vector in
+the transaction that changes a source or an ACL. Each concurrent PostgreSQL writer uses its own
+reusable backend slot, so commits in either order and rollbacks produce the corresponding visible
+vector. An unrelated table write, an ordinary Run log event, a token-only output update, a Host
+heartbeat or an idle queue claim preserves the vector. Messages and Run changes in a Space the
+user has not joined preserve it too. Moving a source marks both Spaces. Membership changes appear
+immediately, including losing the last Space. Gmail connection changes that affect application
+digest proposal eligibility invalidate the connection's Space. Connection telemetry preserves the vector.
+Host authority, automation links without a Space ID
+and table truncation use global revisions. The last stream for the user releases the cached projection.
+[PostgreSQL backend slot lifetime](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-STATS-FUNCTIONS)
 
 Item/PATCH traverse only the authorized connected lineage, batching each frontier
 with visited Run and Session/group sets. Task/Plan links seed traversal; explicit
@@ -150,11 +206,17 @@ list/item source snapshots are repeatable-read; PATCH uses the transaction and
 subject lock below. No list member loads a full Turn body or tool/Host log.
 
 Active work, open reasons and unread subjects survive the current-view window.
-Ended/read work expires 24 hours after server business activity, including the
+Standalone Run entries go to History once they are idle and read, including
+older executions whose background provenance is unavailable. Conversation,
+Task and Agent group work expires 24 hours after server business activity, including the
 exact boundary. Reading cannot extend that time. History uses the same sources
 and authorization, with optional inclusive `since` / exclusive `until` bounds.
 GET list/item intentionally create a missing personal enablement baseline with
-insert-on-conflict before opening their read snapshot. This is a personal reading
+insert-on-conflict before opening their read snapshot. `GET item/results` and
+`GET conversation` are pure reads: inside their read snapshot they use the
+existing baseline unchanged, or the statement time when none exists yet (the
+value an enabling read would record), and never insert one, whether access is
+granted or refused. This is a personal reading
 initialization write, not a business lifecycle change; later GETs cannot reset it.
 An immutable per-user `agent_attention_baselines.enabled_at` suppresses ended
 results older than 24 hours before first enablement; current open reasons and
@@ -182,6 +244,34 @@ query/body `space_id` selects an independently reauthorized source.
   list and stream use the first page of each work. `visible_run_count` is the
   full authorized member count; `runs_next_cursor` advances the window. Missing, deleted,
   hidden and cross-Space source identities return 404.
+- `GET /api/v1/me/agent-attention/item/results`: `space_id`, `kind`, `source_id`,
+  optional opaque `cursor`, `limit` (10 default, 50 maximum). The same item
+  authorization; returns `{ runs, next_cursor }`: the work's current member Runs
+  (superseded retries excluded) newest first by immutable Run creation time, then
+  Run id. The keyset cursor is bound to the work, so a Run created between pages
+  appears before it and never shifts a later page; another work's cursor is 422.
+- `GET /api/v1/me/agent-attention/conversation`: `space_id`, `session_id`,
+  optional `cursor`, `limit` (as above). The caller is resolved from the session
+  alone (`resolvePerson`): `space_id` names the conversation's source Space, not
+  a browsed one, so it never reaches the browsed-Space membership check and its
+  403 (a revoked member would otherwise learn the conversation exists). Before
+  reading any of its data, the
+  baseline or the cursor, `assertConversationReadable` (sessions module) passes
+  the source Space's active-membership gate (`listReadableSpaces`: active
+  person and active membership), the conversation channel's own visibility
+  (`getVisibleSession` with WeChat personal conversations excluded, as on the
+  Session pages) and the Session's attention read gate
+  (`attentionSessionReadSql`: direct owner, or active Room roster and
+  conversation audience, Project readable, Session active). Every refusal is the
+  same 404 (a refused conversation with a bad cursor is 404, not 422), so
+  missing, foreign, revoked and WeChat conversations look alike. It then
+  projects the works connected to that Session. Returns `reasons` owned by Runs
+  that speak in that Session (directly or through their group; a question must
+  also name it), each once; `task_ids` of Tasks whose Runs speak there
+  (navigation only); and a results page of those Runs in the order above,
+  whichever work (Session or Task) they belong to. Task/merge reasons, other
+  Sessions' questions and the same Task's Runs elsewhere stay out. It writes no
+  reading state; reading never closes a reason.
 - `PATCH /api/v1/me/agent-attention/read-state`: strict body with `space_id`,
   typed `identity`, exact displayed `subject`, `state_version`, and
   `action=read|unread`. `user_id` is rejected. Returns the updated subject state;
@@ -189,14 +279,25 @@ query/body `space_id` selects an independently reauthorized source.
   `error.metadata.current` (the typed UI consumer reads it).
 
 - `POST /api/v1/me/agent-attention/views`: strict body with `space_id`,
-  `session_id` and 1–200 `message_ids` a conversation surface displayed. The
-  server resolves the authorized work and current revisions those messages
-  belong to and records a read for each one still unread, a manual unread
-  included; unknown, unauthorized or already-read ids are ignored and the
-  response is `{ read_count, read_states }`: only the exact source revisions and
-  reading versions actually written by this report are returned, never current
-  versions of skipped or conflicted subjects. This is how every surface — Room page, Project
-  sidecar, direct chat and the Agent Work detail alike — says what was seen.
+  `session_id` and a combined 1–200 displayed `message_ids` and optional
+  `run_results`. A finished turn without a reply can report its Run ID,
+  attempt and exact result revision when displayed. The server resolves the
+  authorized work and writes still-unread subjects in that transcript,
+  including manual unread. The response reports the number of writes and
+  current states for the displayed subjects and older conversation subjects
+  read through them. Already-read displayed subjects return their current
+  states too. The client applies them by exact revision and reading version,
+  and updates attributable conversation badges from the same receipt.
+  Proposals, authorizations and other pending actions retain their own
+  decisions. Automatic view reports require a visible document with window
+  focus. Returning to an already open conversation reports what it displays
+  without another click. Reports retry transient failures while the view
+  stays in the foreground and no manual reading decision has paused it, reusing the operation
+  key for the same displayed batch. Current clients opt into result versions
+  and conversation attribution on the streams, preserving older frame layouts.
+  The aggregate unread badge counts unread results separately from pending
+  actions. Confirmed changes visible in its local result window update that
+  count before the next authoritative stream frame.
 
 Both writes are keyed person-scoped core commands (strict DTOs, mandatory
 policy audit and receipt in the canonical writer transaction). The REST wire
@@ -249,7 +350,9 @@ anything. Operation descriptors are navigation hints, not command authority.
 `server/test/agentAttentionDb.test.ts` and `agentAttentionLineageDb.test.ts` use the shared real PostgreSQL fixture,
 `domainSeeds`, `resetTables` and `moduleServer`; they protect questions, retention,
 attempt revisions, retry members and reading on their production paths.
-`agentAttentionSemantics.test.ts` stays pure and covers only the shared functions
+`agentAttentionConversationDb.test.ts` covers the conversation and results reads
+(strict per-conversation reasons, keyset pages stable under new Runs, bound
+cursors, Session gate refusals). `agentAttentionSemantics.test.ts` stays pure and covers only the shared functions
 production calls (resolver, retry supersession, grouping, `mine`, baseline).
 See [Commands](../COMMANDS.md) for package-scoped verification and migration
 creation. Migration `0001_agent_workbench.sql` includes the attention read-state
@@ -270,6 +373,8 @@ ConversationRunControls share `runs/useRunActions`; authorization reconciliation
 never also resumes a Run, and every command rereads its canonical Run. A failed
 reread after a successful command is a separate `refreshError` note, not a command
 failure, so the person is not invited to repeat an applied command.
+Room and direct-chat message rows carry `data-message-id` so Agent Work can
+bring an exact message into view; the attribute is presentation only.
 Every conversation surface (ConversationSurface, direct ChatPanel) calls
 `useAttentionViewing(spaceId, sessionId, { messages, ready })`: once its transcript
 has rendered it hands the displayed message ids, each with a fingerprint of the
@@ -296,6 +401,16 @@ authenticated Shell owns the aggregate provider described below. See
 [Conversation](../architecture/CONVERSATION.md) for the existing sender/update
 paths and explicit preflight behavior. The aggregate provider owns no conversation content or execution lifecycle.
 
+Every send and Run command also reports an in-flight **row hint** to the Shell
+provider's `LocalActivityStore` (`agent_work/localActivity.ts`, hooks in
+`useLocalActivity.ts`): Room sends (`ConversationSurface` send, live-input resend,
+opening a discussion), the direct ChatPanel send, a Room Proposal decision that
+continues the conversation, and `useRunActions` (approve, reject and resume as a
+decision; stop and abandon as a stop). Each hint names its exact source Space and
+conversation or Run (and authorization request); quota recovery reports nothing.
+Hints are presentation only, never written or sent, and outside the provider the
+reporter does nothing.
+
 The reusable Room composer scopes file search and snapshots as well as image
 input. RunDetailPage keeps its original action entries and refreshes an existing
 Run in the background; the conversation controls retain their explicit stop
@@ -311,7 +426,7 @@ cross-Space embedded Run detail surface.
 `apps/web/src/modules/agent_work/AgentWorkPage.tsx` is registered as a personal
 built-in module at `/agent-work`, inside RequireAuth. The Global Rail and Home
 link there without a Space prefix. Mobile navigation also links to it and reuses the personal attention badge. Filters
-(scope, source Space, Project id, group, current/history and history start date)
+(scope, source Space, Project, group, current/history and history start date)
 are local state; they never change URL active Space. The browser remembers the last conversation opened in Agent Work for each account.
 On entry, the page looks it up by its source Space and identity, even if it is
 outside the current list window. It opens only if the current item still allows
@@ -319,35 +434,251 @@ conversation access. Explicit row selection or filter changes take precedence ov
 a pending restore. Expanded members and list scroll position remain page-local.
 
 The page is built from the shared UI primitives other modules use (the Tasks/Runs
-page header, `Select`, `Input`, `DatePicker`, `Label`, `Badge`, `EmptyState`,
-`Skeleton`), not module-local controls; copy stays in the `agent_work` i18n
+page header, `Select`, `SearchableSelect`, `PanelResizeHandle`, `DatePicker`,
+`Label`, `Badge`, `EmptyState`, `Skeleton`), not module-local controls; copy stays in the `agent_work` i18n
 namespace. The page header is one compact row: title, `as_of`, the freshness
 (and refused-delivery) status badge, a Notifications menu and the page's only
 Refresh. Delivery controls (sound, desktop alerts, tab coordination) sit in that
 anchored Notifications popover with separate checkboxes. It opens over the list,
 so it does not change the list position. Freshness and the pending-sound notice
 stay visible while it is closed. Icon-only header controls on phones carry names
-and tooltips. Filters live in a collapsible panel at the top of the list column, closed by
-default at every width, with an active-filter count (scope,
+and tooltips. Filters live in a collapsible panel at the top of the For me view, closed by
+default at every width. Its toggle is a named icon control beside the view tabs
+in the list column's single toolbar row, with an active-filter count (scope,
 Space, Project, group, history and its start date, with readable text for the
-number) and a scope/window summary when closed. The history start date uses the
-shared `DatePicker` with its opt-in `portal` calendar, so the list column cannot clip it. Filtering semantics are unchanged. The list
+number) and the scope/window summary as its tooltip. The history start date uses the
+shared `DatePicker` with its opt-in `portal` calendar, so the list column cannot clip it.
+
+The **Project** filter is a searchable picker (`ProjectFilter` over the shared
+`SearchableSelect`), not an id field: the person finds a Project by name and the
+choice is applied as the exact `project_id` the list endpoint already matches.
+Its options come from `GET /projects` (both statuses) read in each source Space
+with that Space's header, so each read is reauthorized there: the chosen Space
+alone, or every membership Space when the Space filter is All Spaces. Reads
+start only when the picker opens (and repeat on each opening), and each Space's
+list is read completely, every page as one verified `list_version`
+(`readWholeList`, the same verified-prefix rule as the directory, retried while
+it keeps changing). Each option shows its source Space and the viewer's access
+(Can edit / Read only / Listed only for a Space admin who is not a member, plus
+Archived), so same-named Projects stay distinct; the chosen Project's trigger
+reads `name · Space`. Space names may repeat too, so the Space filter and these
+Project lines share one label per Space (`spaceLabels.ts`): a repeated name adds
+the first fact that tells that group apart (Space type, else creation date,
+else the start of the id), and a unique name stays bare. Search matches name, that line and the id. A Space whose
+list failed, kept changing or was refused is named in the picker with Retry
+(not for a refusal) while other Spaces' Projects stay listed; a refusal removes
+that Space's rows. The All Projects option and the trigger's clear button
+remove the filter. Changing the Space filter keeps the chosen Project when the
+new Space is its own or All Spaces; otherwise the Project filter is removed and
+a status line says which Project was cleared and why. Filtering semantics are
+otherwise unchanged. The list
 renders groups that have work (complete server count above zero or loaded items)
 in server display order; empty groups collapse into one muted line, and a group
 filter shows only that group. Refresh rereads the list and, when a detail is
 open, retries its item and nested content reads; the detail has no second
-refresh control. In the detail pane, work with an authorized reply conversation
+refresh control.
+
+**Desktop workspace.** From `md` the list and detail sit in one shared frame
+(one border, no gap or inner card borders). The two toolbar bottoms align,
+and the transcript fills the detail pane. A 1px line between the panes is the
+shared `PanelResizeHandle` separator: drag it, or with focus use Arrow keys
+(16px), Home/End for the bounds and Enter to hide the list (`useListLayout`).
+The list keeps at least 280px and at most 720px, and the detail at least 360px;
+the shown width is the person's dragged width clamped to the current frame, so a
+narrower window shrinks the list without forgetting the choice, and before any
+drag the list takes 36% of the frame. The list toolbar's named Hide list control
+(and Enter on the divider) collapses it; the frame's left edge then shows a
+named, outlined Show list control with the For me needs-action and unread counts,
+and focus moves between the two controls. A hidden list stays mounted at its
+width, `inert` and invisible, so both views, filters, loaded pages and scroll
+positions survive, as do the open detail, its draft and transcript scroll (list
+and detail scroll independently). Width and hidden state are remembered per
+account in this browser. Phones keep the earlier single-column flow. The
+two-pane decision follows the measured frame, not the window: when the frame
+cannot hold both minimums (for example an 820px window with the Global Rail
+expanded), a desktop also shows one pane at a time, list → detail with the
+compact header's Back, without the phone's Shell chrome handoff. Widening the
+frame (collapsing the rail) restores the shared frame with the draft, and a
+hidden list stays hidden only where both panes fit.
+
+In the detail pane, work with an authorized reply conversation
 gives the available height to that conversation. The desktop detail header is
-one row measured by its own width: from 640px it keeps labelled Back, title, the
-first navigation link (Open full conversation, else Task/Proposal) and Mark
-unread, with further links in a named More actions menu; a narrower two-column
-pane shows Back and Mark unread as named icons with tooltips and moves every link
+one row measured by its own width and has no Back (the list stays beside it):
+from 640px it keeps the title, the
+first navigation link (Open full conversation, else Task/Proposal), the named
+Results icon and Mark unread, with further links in a named More actions menu; a narrower two-column
+pane shows Mark unread as a named icon with a tooltip and moves every link
 into that menu so the title keeps its width. The menu scrolls within the
 available viewport height. Recipient and write-authority notes sit directly above the
 transcript. It has no duplicate member (Run) list or execution-ID rows:
 the shared conversation owns turns, history and execution controls. Work without
 an authorized conversation retains the separately scrolling member list and
 expandable execution details in the remaining height.
+
+### Left column views and the conversation directory
+
+The list column has two views in one shared `Tabs` control: **For me** (the
+existing personal list with its filters, groups and counts) and **All
+conversations**. Both stay mounted; switching hides the other view, so the open
+detail, its composer draft, the For me filters/scroll and the directory's
+expanded levels and loaded pages are all kept. The For me tab shows the Shell's
+complete needs-you and unread-work counts as two separately labelled badges.
+A For me row marks **Needs action** (its `needs_you` group) separately from
+**Unread**; work without a conversation (Task-only or standalone Run) keeps its
+row, and a Task replying in several Sessions remains one work as projected.
+
+`ConversationTree` lists every conversation the person can read, by
+Space → Project → conversation, plus each Space's **Direct chats**. Spaces come
+from the loaded membership list; a single Space starts expanded. Each level
+loads only when expanded, with an explicit source Space on the existing
+endpoints, so every read is reauthorized in its own Space (B4): active Projects
+(`GET /projects?status=active`), a Project's Room conversations
+(`GET /projects/:id/conversations?enrol=false`, the Room membership/audience
+gate as a pure read: expanding, paging or refreshing never enrols the viewer in
+the mainline or changes a roster, so only Rooms they are already in appear;
+entering the Project keeps its enrolment) and the
+caller's own direct sessions (`GET /sessions`, whose rows name their Agent).
+There is no cross-Space aggregate endpoint or client fan-out over unexpanded
+levels. Conversations that never ran and direct chats outside Projects appear
+as their owning lists return them.
+
+`usePagedNode` keeps each level a *verified prefix* of one version of the
+server's list. The three directory lists return `list_version`: `count:sum` of
+a 64-bit hash of every row's id and sort keys over the whole filtered list.
+`listPageSql` (route utils) selects the page, `total` and `list_version` in
+one statement — one snapshot — so they always describe the same list, also for
+an empty list (total 0, version null) and a page past the end (no rows, the
+list's real total and version); `listPageOf` strips the list-level columns from
+rows, and Room conversation items are built field by field to stay within the
+strict `ProjectConversationSchema`. Load more asks for the next page and accepts it only under the
+version the shown rows were read at, with every row new. Any change between
+pages changes the version: A B shown and the list now X B C D at the same total
+(an anchor row and total alone would pass this and show A B C D), D jumping
+first, an insertion or a removal. The level then rereads its prefix from the
+start instead of skipping, repeating or keeping a row that is gone (up to
+three attempts, then a distinct "kept changing" state with Retry that keeps the
+last consistent rows). A continuation without a version or with no rows is
+treated as changed. Offsets therefore count server rows, never deduplicated
+rows, and every accepted page adds at least one row, so no request repeats
+without progress. Load more and Retry are ignored while a read runs; a refresh
+supersedes it and rereads at least the loaded count, replacing rows only after
+a consistent read. Rows stay labelled on a transient failure with Retry; a
+refused read removes the level. The directory rereads expanded levels on
+explicit Refresh and, at most every 10 s, after the attention source-revision
+vector changes. The directory's attention window requests each next cursor at
+most once, so a page that returns its own cursor stops instead of looping.
+
+Row and level status comes from one `all_visible` window of the Shell
+`AttentionStore`, mounted only while the directory view is shown and paged to
+completion (the existing filtered-window costs apply). A conversation shows
+**Needs action** when a needs-you work's question is in it (or it is that
+Session's own work), unread and running/merge status through the shared
+`ConversationRowStatus`; a Project's own `is_running` and integration status
+also apply. Space, Project and Direct chats levels show distinct needs-action
+and unread counts of distinct work keys; unread excludes works needing action.
+
+A Project conversation's `is_running` is one directory read, so it can be older
+or newer than the attention projection; which response arrived last never
+decides. The row compares server state instead: `running_runs`, the Runs that
+`is_running` rests on with the `status_version` each had in that read (see
+[Rooms](rooms.md)), against the projection's `status_version` of the same Runs.
+`runs.status_version` is owned by the database (a trigger bumps it on every
+status change under the row lock and refuses direct writes), so it orders two
+reads of one Run even when the same id fails and is requeued, or is held for
+review and resumed. The row stops showing running only once every named Run is
+listed by this Space's window at a **higher** version whose status is not running
+(ended, or held for review), and no projected Run of the conversation is running.
+A late projection of an earlier state (a failure since requeued, a hold since
+approved), an equal version that disagrees, a missing version (an unreadable Run,
+an older server, a stream-frame Run) or a Run not listed yet (B starting while A
+ends) leave the directory's answer in place; a real end or hold after the read
+has a higher version and clears the row as soon as the projection lists it.
+Background reread throttling is unchanged.
+
+**Immediate command feedback.** While a hint is pending, only rows of its exact
+source Space show it, beside (never instead of) the row's own state: a
+conversation's own Session work in For me and its directory row show **Sending…**;
+the For me row whose Runs or reasons include the commanded Run, and that Run's
+directory conversation, show **Submitting decision…** or **Stopping…**. The same ids
+in another Space never match. Pending hints claim no result: Needs action, reasons
+and unread stay as projected. A failure, abort or unmount (switching conversation
+remounts the surface) ends the hint at once, so the row returns to the server's
+state while the surface keeps its existing error, draft and retry. Concurrent
+requests have separate hints; one ending never clears another. Once the server
+accepts, the hint converges on the confirmed result instead of disappearing: a send
+keeps its conversation's row running until the context's whole window (every row
+For me or that Space's directory read) lists **every** Run the receipt named;
+seeing one of them listed or ended says nothing about the others, and a row that
+only lists one of those Runs (not the conversation's own) shows no running hint. A
+Room send is confirmed from the server's acceptance receipt (`roomsApi.sendMessage`
+`onAccepted` carries its Run ids) before the message is read back, and the surface
+starts watching those Runs at the same moment; a failed reread is then reported as
+a reread problem (a warning that the message was sent and is reloaded), with the
+draft already consumed and its key spent, so the row and surface do not fall idle
+and nothing invites sending it twice. A live-input resend is treated the same and
+leaves the delivery's resend offer once accepted. A confirmed decision hides only
+the reason it answered (that authorization request, or that Run's decision) until
+the projection drops it or the Run leaves review, while other reasons and their
+Needs action stay; a work whose Runs and reasons continue on later pages
+(`runs_next_cursor`) keeps the server's Needs action in For me and the directory
+even when every listed reason was answered, because a reason not read here (another
+approval) may still need the person. A confirmed stop stays **Stopping…** until the
+Run is shown cancelling or ended. `useRunActions` ties each hint to its request
+scope: a scope discarded or aborted while the command or its reread is out (the
+controls now serve another Run or Space, an account change, unmount) ends the hint
+at once, and a late reread can no longer confirm it; while the scope is current an
+accepted command confirms its hint even when the reread fails. For me and the directory
+settle each hint separately because they read different windows. A confirmed hint
+whose result never reaches a mounted window ends after 30 s; that bound only ends
+the hint and never decides a Run or reason.
+Opening a row whose Session has its own authorized work opens that work's
+detail (reasons, reading, Mark unread, pending controls). Any other row (never
+run, or a Task's conversation) opens `ConversationDetail`: the original
+conversation at full height in its source Space (`SessionConversation`: Room
+surface, or ChatPanel with the direct chat's Agent), its own reading reports,
+Open full conversation, links to the Tasks speaking there, and Results, with no
+reading state of its own to mark unread. It reverifies access itself through
+`GET /me/agent-attention/conversation` on open, on explicit Refresh, on every
+attention revision change and on every live invalidation of its Project
+(`useProjectLiveRefresh` in the conversation's source Space; the
+`project_members` trigger sends one for a role change). A Project role change
+such as editor to viewer leaves the attention projection unchanged, so the
+Project stream, not an attention revision, is what carries it. A stream that
+ended in a refusal reconnects once access is restored. Its Room/Agent read repeats with it, so a
+withdrawn write permission removes the composer (the shared surface remounts on
+that change) and an unchanged result keeps the mounted conversation and its
+draft. A refusal from either read (moved, archived, another Space, Room access
+lost) removes the conversation, reasons, title, links and Results; a later
+successful check from a manual Refresh remounts it. Only reasons owned by Runs
+in this conversation are shown, each once: its questions (the first is brought
+into view, Go to question repeats it) and its Run decisions/authorizations as
+the canonical `ConversationRunControls` cards (Go to decision). Another
+conversation's questions and the same Task's other Runs never appear here;
+viewing a message never hides a reason. A direct chat with no Agent says so and
+links to its Sessions page instead of inventing a recipient.
+
+**Status delivery.** When a work detail opens with an authorized
+`awaiting_answer` reason in its displayed conversation, the transcript scrolls
+the question's own message (`data-message-id`, outlined) into view once it is
+displayed; **Go to question** repeats this, and a question outside the loaded
+messages says so. **Go to decision** scrolls to the existing decision card (or
+the Run result/history entry, expanding it). Tasks and Proposals keep their
+header links to their owning pages. Locating writes no reading state.
+
+**Results drawer.** There is no permanent right column. The detail header's
+**Results** opens a drawer (shared `Dialog`; full screen on phones, right side
+from `md`) listing current Runs (superseded retries excluded) in the server's
+stable newest-first order, five per server page: a work detail reads
+`/me/agent-attention/item/results`, a directory conversation reads
+`/me/agent-attention/conversation`, so a Task's Runs in that conversation are
+included and its Runs elsewhere are not. Each Run shows its status, its
+workspace changes and verification through the existing `WorkspaceChangesCard`,
+and its Run detail link. Load more continues the server cursor (one request at
+a time) and appends without reordering. A Run without a workspace says it
+recorded no changes; only an authorized empty result says no results are
+recorded: a refused or failed read says so (with Retry when it may succeed)
+instead of appearing empty. Nothing is synthesized from list summaries.
+Summary-only work has no drawer.
 
 `useAgentWorkList` subscribes to the authenticated Shell's `AttentionStore`.
 The personal window comes from the user stream; mounted filters/history/cursor
@@ -359,6 +690,16 @@ reading-state reconciliation accepts a mutation response only for the same sourc
 revision (including Run attempt) and a strictly later state version, so a delayed
 response cannot mark a newly arrived result read, undo a later manual unread,
 or replace a cursor-derived read projection at the same stored version.
+Confirmed conversation view receipts update matching message revisions in the
+mounted lists immediately. Remaining unread subjects and uninspected child
+pages keep their unread indication. An older list or stream window cannot
+undo a newer reading version for the same subject and revision.
+An explicit Agent Work conversation open also gives immediate row feedback:
+the badge is suppressed for that open while its known unread revisions are
+unchanged and at least one is an unread message. A load or report failure, an
+unseen unread subject, or a new unread revision restores the badge. Paginated
+subjects keep their unread indication. This feedback does not write read
+state or change the server's unread total.
 List refresh rereads the number of already loaded pages using fresh server cursors,
 then replaces the list window only after every page succeeds. It keeps existing
 content, row identities within a group and the selected detail while loading.
@@ -399,7 +740,10 @@ a continuation, the last continuation's reply owns completion for that turn.
 An open request for a human decision can still appear while the turn is running.
 
 `WorkDetail` reauthorizes the typed identity on open/refresh and pages child
-members with the server cursor. Reasons, Proposal links and the Task-merge
+members with the server cursor. Integration status queries look up batches by the selected
+workspaces and contributing Runs by ID before evaluating full-body access. Read
+receipt admission and reconciliation load the same authorized subjects and
+revisions, omitting the display-only activity ordering and integration badge. Reasons, Proposal links and the Task-merge
 acknowledgement use the reasons of every loaded page (first page then appended
 pages, each exact reason once), so a later page's pending Proposals appear once
 their Runs are loaded; the list row keeps its first-page reasons. A collapsed
@@ -459,26 +803,34 @@ Proposal bodies represented only by links remain unacknowledged. A failed conten
 read does not confirm its subject. Detail unmount cancels its scoped operations.
 There is no browser cache of conversation content in this module.
 
-Arrow keys move list focus; native Enter opens the focused item; R focuses the
-reply editor, U marks the open work unread, and Escape returns. Inputs, textareas,
+Arrow keys move focus through the active view's rows (directory level toggles
+included); native Enter opens or expands the focused item; R focuses the
+reply editor, U marks the open work unread, and Escape returns: on a phone to
+the list, on a desktop focus moves to the opened row (showing a hidden list)
+while the detail, its draft and scroll stay open. Inputs, textareas,
 selects, popup triggers (`aria-haspopup`) and editable content retain their keys. Page shortcuts ignore already
 handled events, targets outside the page DOM (including React portals), and
 dialog/menu/listbox/option/menuitem ancestors. Below `md` (`useNarrowViewport`,
 `(width < 48rem)`, the exact complement of Tailwind's `md`, so JS and CSS switch
 at the same width) the mounted list is hidden while detail is open. Opening there
 moves focus to the detail's Back control, and Escape also returns when focus has
-fallen to the document body. Back preserves filters and the list scroll; on every
-layout focus returns to the opened work's row, found again by work key after
+fallen to the document body. Group headings scroll with rows below `md` so
+they do not cover the native scroll indicator. Desktop headings stay sticky.
+The phone's Back preserves filters and the list scroll; on every
+layout focus returns to the opened row (work key, or Space and Session in the
+directory), found again after
 refreshes, else to the first row or the Filters toggle. Resizing across `md` or
 the 640px detail width can remove or hide the focused control (`useFocusHandoff`):
-focus moves to the same action in the new layout, else More actions or Back. A
+focus moves to the same action in the new layout, else More actions or Back;
+the phone's Back widened past `md` focuses the opened row (or Show list when
+the list is hidden). A
 link's menu item and its inline button share one action name, so a focused menu
 item widened past 640px focuses the same inline link (a single link leaves no menu); a
-list row or page-header control hidden by the phone layout hands focus to Back.
+list row or page-header control hidden by the phone layout hands focus to Back. On initial phone open, pointer and restored selections focus the detail heading; keyboard selection focuses Back.
 Focus on controls that survive the switch, such as the composer, is not moved. An open phone detail reuses `useMobileConversation`: Shell chrome yields,
 the visual viewport and keyboard inset size the page, and Shell keeps owning the
 safe areas. Its single header keeps Back, title and a named More actions menu
-(Refresh, Mark unread, conversation/Task/Proposal links); recipient and
+(Refresh, Results, Mark unread, conversation/Task/Proposal links); recipient and
 authority feedback remain visible above the borderless transcript. The detail
 content insets only those notes, so the transcript and composer span the full
 width and reach the bottom edge. The U
@@ -486,15 +838,68 @@ shortcut needs the desktop Mark unread button, which stays in the header row at
 every desktop width. All new copy
 uses existing en/zh-CN resources and date/number formatters.
 
-Web tests: `AgentWorkPage.test.tsx`, `SharedConversation.test.tsx` and
+Web tests: `AgentWorkPage.test.tsx` (also the desktop workspace: no desktop
+Back, Escape to the opened row, hiding/restoring the list with the draft and
+scroll kept and the choice remembered, keyboard resizing within bounds and
+Enter; the Project picker reading every page of each Space, same-name Space and
+access labels, same-named Spaces labelled alike in the Space filter and Project
+choices, exact-id filtering, keyboard choice, Space-change keep/clear
+notice, clear and per-Space failure with keyboard Retry returning focus to the
+search field and Shift+Tab leaving to Group), `spaceLabels.test.ts`,
+`components/ui/searchable-select.test.tsx` (late, reordered and removed options
+keeping Enter on the highlighted value, input-method composition keys, Retry
+focus, Tab/Shift+Tab from the trigger's place and clearing), `ConversationDirectory.test.tsx`
+(directory loading/scope and pure Project reads, dedup counts, verified-prefix
+paging including a row moving first, whole-list reads that reread or give up
+when the list keeps changing, no-progress and repeated requests, view
+switching, question location, Task conversations' own reasons, reverification
+with draft, downgrade, refusal and recovery, server-paged results, a slow stale
+directory reread after the projection saw the same Run stop, a parallel or
+unobserved Run keeping the row running, two response-order counterexamples (A
+ending while a late directory read names B; a send receipt naming A and B with
+only A seen ended, in both views), unreadable Run ids keeping the directory
+answer, a decision on a work with later pages keeping Needs action in both views,
+a stop whose scope changes during a slow reread, and command hints for slow,
+failed, concurrent, unmounted and same-id cross-Space sends, decisions and stops),
+`SharedConversation.test.tsx` (the Room send's hint through the real surface, and
+an accepted send whose reread fails),
+`src/__tests__/assistant-chat.test.tsx` (the direct send's hint) and
 `agentAttentionApi.test.ts` under `apps/web/src/modules/agent_work/`, plus
 `apps/web/src/__tests__/navigation.test.ts`. Browser/theme/real-host acceptance is
 separate from these deterministic tests; the Agent Work cases in
 `apps/web/src/__tests__/conversation-layout.browser.mjs` cover phone/desktop
-layout, the `md` edge and resizing across it, keyboard focus handoff and return
+layout, the shared desktop frame (one border, a 1px divider touching both panes,
+no desktop Back), dragging and keyboard-resizing the divider, a 900px window
+clamping the list while keeping the detail's minimum and 1280px restoring the
+chosen width, hiding and restoring the list with the draft, list row and
+transcript message at the top kept, the width remembered after reload, the
+Project picker (complete paging, same-name labels, keyboard choice, exact-id
+request, Space-change notice) at 1280px and on a 390px phone (Escape returning
+focus to the Project trigger), an 820px two-column frame, an 820px window with
+the Global Rail expanded entered from the rail (one pane with Back and focus on
+it after a keyboard open, collapsing and re-expanding the rail with the draft
+and hidden-list choice kept, Back returning focus to the opened row, then the
+Project picker by keyboard: Retry and focus back in the search field, the
+highlighted active descendant, Tab and Shift+Tab leaving without losing focus, a
+composing Enter choosing nothing, the chosen option scrolled into view on
+reopening, Escape and clear returning focus to the trigger), the `md` edge and resizing across it, keyboard focus handoff and return
 with list scroll, focus handoff across `md` and the 640px header in both
 directions, Since selection and Escape returning focus to the Since trigger, the Since calendar at phone, short and narrow-column sizes,
-the crowded detail header and the localized tab bar. The capacity limitation and standalone RunDetailPage scope limits above also
+the crowded detail header and the localized tab bar, and the For me / All
+conversations views (lazy directory levels read without enrolling, distinct
+counts, a never-run conversation, a Task's conversation with only its own
+question and Task Run, question location and both results-drawer states) across
+themes, locales and 390/1280px, and a held Room send marking only its own For me
+and directory rows beside the open detail at 1280px, then clearing on failure
+with the draft kept (on a phone the list is hidden while the detail is open, so
+the phone check covers the destination and the cleared row after Back), and a
+crowded row (long title, Submitting decision…, Needs action, Unread and running
+together) in the narrowest desktop list column (820px) beside a held approval
+and on a 390px phone in both views: the title keeps a readable width, statuses
+wrap under it as one group (`RowHeading`), the running indicator stays with the
+last status, and nothing overflows. On a phone a pending hint cannot appear
+beside the list (it ends with its surface), so the phone checks the crowded
+server state. The capacity limitation and standalone RunDetailPage scope limits above also
 apply to this workbench.
 
 
@@ -513,7 +918,8 @@ active Space as authority or exposes message bodies.
 
 A connection emits a silent `attention.snapshot`, then waits 2,000 ms **after each
 read and frame write, including any drain wait**, before rereading. Identity, membership and source visibility are
-rechecked. Complete group/unread counts accompany every live frame. Changed data
+rechecked. A matching source-revision vector permits reuse only within the retention and proposal-expiry
+window and while current host workspace waits match. Complete group/unread counts accompany every live frame. Changed data
 sends `attention.invalidation`; only a changed personal display window (items or
 cursor, excluding as_of/count churn) carries a replacement page. Snapshot/resync
 always include it; unchanged data sends `attention.heartbeat` without a page. More than 100 new notices produces a silent `attention.resync`.
@@ -737,3 +1143,10 @@ pnpm run build
 # repository root
 git diff --check
 ```
+
+
+`agentAttentionInvalidationDb.test.ts` inspects the base tables and expressions in the production
+fact queries' PostgreSQL plans, including workspace-contributor and Room authorization subqueries.
+A new dependency must participate in the transactional triggers. Relevant membership, roster and
+source changes invalidate the vector across server processes. The session is authenticated on each
+stream poll; proposal expiry, the 24-hour retention boundary and live Host waits are checked separately.

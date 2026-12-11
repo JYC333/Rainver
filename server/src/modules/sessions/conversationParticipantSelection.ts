@@ -3,6 +3,7 @@ import type {Queryable, SpaceUserIdentity} from '../routeUtils/common.js';
 import {PgRoomRepository} from '../rooms/repository.js';
 import {PgConversationExecutionContextRepository, type ExecutionSessionRow, type ExecutionContextRow} from './executionContextRepository.js';
 import {ConversationExecutionContextError} from './executionContextError.js';
+import {conversationRuntimeDefaults} from './conversationDefaults.js';
 
 /** Called only after the Project audience, Room and Conversation admission locks.
  * Participation changes future admission; existing Run/group snapshots stay frozen. */
@@ -58,5 +59,8 @@ export async function prepareConversationParticipants(
       for (const id of context.state==='initialized'?ids:[]) if (!await repository.getBinding(identity.spaceId,session.id,id) && !requestedRuntimes.some(runtime=>runtime.agent_id===id)) throw new ConversationExecutionContextError(409,"Choose a runtime for each newly added participant");
     }
   }
-  return {request, defaults};
+  const runtimeDefaults = context.state === 'initialized' ? [] : await conversationRuntimeDefaults(
+    db, session, request.participant_agent_ids ?? await repository.listConversationParticipantAgentIds(session), defaults,
+  );
+  return {request, defaults: runtimeDefaults};
 }

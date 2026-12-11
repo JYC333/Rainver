@@ -39,7 +39,7 @@ import type {
   SourcePostProcessingDecisionReviewStatus,
   SourcePostProcessingItemDecision,
   SourcePostProcessingItemRelevance,
-  SourcePostProcessingRule,
+  SourcePostProcessingListedRule,
   SourcePostProcessingRuleCreate,
   SourcePostProcessingRuleUpdate,
   SourcePostProcessingRun,
@@ -199,7 +199,7 @@ export const sourcesApi = {
   showAgentTextAsMarkdown:async(itemId:string,shown:{artifact_id:string;source_snapshot_id:string|null},options:RequestOptions={},key:string=crypto.randomUUID())=>({artifact_id:(await sourceObjectCall('source.material.show_markdown',{source_item_id:itemId,syntax:'markdown',...shown},key,options)).artifact_id}),
   prepareMaterial:async(itemId:string,selection:Omit<OperationInput<'source.material.start'>,'source_item_id'>={},options:RequestOptions={},key:string=crypto.randomUUID()):Promise<import('@rainver/protocol').SourceMaterialProcessingState>=>receiptState(await sourceObjectCall('source.material.start',{...selection,source_item_id:itemId},key,options)),
   cancelMaterialProcessing:async(itemId:string,options:RequestOptions={},key:string=crypto.randomUUID()):Promise<import('@rainver/protocol').SourceMaterialProcessingState>=>receiptState(await sourceObjectCall('source.material.cancel',{source_item_id:itemId},key,options)),
-  requestMaterialStorage:async(itemId:string,options:RequestOptions={},key:string=crypto.randomUUID()):Promise<{proposal_id?:string;source_name?:string;allowed?:boolean}>=>receiptState(await sourceObjectCall('source.material.request_storage',{source_item_id:itemId},key,options)),
+  requestMaterialStorage:async(itemId:string,expectedSourceId:string,options:RequestOptions={},key:string=crypto.randomUUID()):Promise<{source_id:string;proposal_id?:string;source_name?:string;allowed?:boolean}>=>receiptState(await sourceObjectCall('source.material.request_storage',{source_item_id:itemId,expected_source_id:expectedSourceId},key,options)),
   providers: (options?: RequestOptions) => get<SourceProvider[]>('/sources/providers', options),
   sourceCatalog: () => get<SourceCatalog>('/instance/source-catalog'),
   updateCatalogProvider: (id: string, body: { status?: 'active' | 'disabled' }, key: string = crypto.randomUUID()) =>
@@ -208,10 +208,11 @@ export const sourcesApi = {
     operationAt<SourceConnector>('PATCH', `/instance/source-catalog/connectors/${encodeURIComponent(id)}`, body, key),
   updateCatalogMapping: (id: string, body: { status?: 'active' | 'disabled'; priority?: number }, key: string = crypto.randomUUID()) =>
     operationAt<SourceCatalogMapping>('PATCH', `/instance/source-catalog/mappings/${encodeURIComponent(id)}`, body, key),
-  channels: (params: { status?: string; provider_key?: string } = {}, options?: RequestOptions) => {
+  channels: (params: { status?: string; provider_key?: string; source_connection_id?: string } = {}, options?: RequestOptions) => {
     const q = new URLSearchParams()
     if (params.status) q.set('status', params.status)
     if (params.provider_key) q.set('provider_key', params.provider_key)
+    if (params.source_connection_id) q.set('source_connection_id', params.source_connection_id)
     const suffix = q.toString() ? `?${q.toString()}` : ''
     return get<SourceChannel[]>(`/sources/channels${suffix}`, options)
   },
@@ -439,6 +440,7 @@ export const sourcesApi = {
     item_type?: string
     source_domain?: string
     matched_date?: string
+    matched_timezone?: string
     created_after?: string
     occurred_after?: string
     q?: string
@@ -450,6 +452,7 @@ export const sourcesApi = {
     if (params.item_type !== undefined) q.item_type = params.item_type
     if (params.source_domain !== undefined) q.source_domain = params.source_domain
     if (params.matched_date !== undefined) q.matched_date = params.matched_date
+    if (params.matched_timezone !== undefined) q.matched_timezone = params.matched_timezone
     if (params.created_after !== undefined) q.created_after = params.created_after
     if (params.occurred_after !== undefined) q.occurred_after = params.occurred_after
     if (params.q !== undefined) q.q = params.q
@@ -471,7 +474,7 @@ export const sourcesApi = {
   summarize: (body: OperationInput<'source.processing.run_once'>, key: string = crypto.randomUUID()) =>
     sourceObjectCall('source.processing.run_once', body, key),
   postProcessingRules: (channelId: string) =>
-    get<SourcePostProcessingRule[]>(`/sources/channels/${channelId}/post-processing/rules`),
+    get<SourcePostProcessingListedRule[]>(`/sources/channels/${channelId}/post-processing/rules`),
   createPostProcessingRule: async(channelId:string,body:SourcePostProcessingRuleCreate,key:string=crypto.randomUUID()) => {
     const result=await callOperation('source.processing.rule.create',{source_channel_id:channelId,rule:body},key);
     if(!('status' in result)||result.status!=='succeeded')throw new Error('Source rule configuration did not complete');return result.data;
@@ -500,6 +503,7 @@ export const sourcesApi = {
     channel_id?: string
     project_id?: string
     rule_id?: string
+    exclude_not_relevant?: boolean
     relevance?: SourcePostProcessingItemRelevance
     review_status?: SourcePostProcessingDecisionReviewStatus
     limit?: number
@@ -509,6 +513,7 @@ export const sourcesApi = {
     if (params.channel_id !== undefined) q.channel_id = params.channel_id
     if (params.project_id !== undefined) q.project_id = params.project_id
     if (params.rule_id !== undefined) q.rule_id = params.rule_id
+    if (params.exclude_not_relevant) q.exclude_not_relevant = 'true'
     if (params.relevance !== undefined) q.relevance = params.relevance
     if (params.review_status !== undefined) q.review_status = params.review_status
     if (params.limit !== undefined) q.limit = String(params.limit)
@@ -538,18 +543,20 @@ export const sourcesApi = {
   briefings: (params: {
     channel_id?: string
     project_id?: string
+    date?: string
     limit?: number
     offset?: number
   } = {}) => {
     const q: Record<string, string> = {}
     if (params.channel_id !== undefined) q.channel_id = params.channel_id
     if (params.project_id !== undefined) q.project_id = params.project_id
+    if (params.date !== undefined) q.date = params.date
     if (params.limit !== undefined) q.limit = String(params.limit)
     if (params.offset !== undefined) q.offset = String(params.offset)
     return get<Page<SourcePostProcessingBriefingDaySummary>>('/sources/briefings?' + new URLSearchParams(q))
   },
-  briefing: (channelId: string, date: string) =>
-    get<SourcePostProcessingBriefingDetail>(`/sources/briefings/${channelId}/${date}`),
+  briefing: (channelId: string, date: string, options?: RequestOptions) =>
+    get<SourcePostProcessingBriefingDetail>(`/sources/briefings/${encodeURIComponent(channelId)}/${encodeURIComponent(date)}`, options),
 }
 
 export const projectMonitoringApi = {
@@ -597,7 +604,7 @@ export const sourceGoalsApi={
  findLegacy:(channel:string,options:RequestOptions={})=>get<{goal_id:string|null}>(`/sources/goal-setup/legacy/${encodeURIComponent(channel)}`,options),
  /** The secret is sent once with an explicit key; the receipt is the credential's metadata only. */
  storeCredential:async(data:{name:string;secret:string},options:RequestOptions={},key:string=crypto.randomUUID()):Promise<CustomSourceCredentialDTO>=>(await sourceObjectCall('source.custom.credential.create',data,key,options)) as CustomSourceCredentialDTO,
- list:(options:RequestOptions={})=>get<{goals:import('@rainver/protocol').SourceGoalDetail['goal'][]}>('/sources/goals',options),
+ list:({projectId,...options}:RequestOptions & {projectId?:string|null}={})=>get<{goals:import('@rainver/protocol').SourceGoalDetail['goal'][]}>(`/sources/goals${projectId===undefined?'':projectId===null?'?scope=personal':`?project_id=${encodeURIComponent(projectId)}`}`,options),
  read:(id:string,options:RequestOptions={})=>get<import('@rainver/protocol').SourceGoalDetail>(`/sources/goals/${encodeURIComponent(id)}`,options),
  /** Creates a topic; with `follow`, creation and its one follow confirmation commit together. */
  begin:(data:import('@rainver/protocol').SourceGoalBeginRequest,options:RequestOptions={})=>goalCall('source.goal.setup.begin',data,options),
@@ -650,9 +657,10 @@ export const projectReadingApi={
  /** Receipts only; the rounds are read again through `themes`. */
  retryTheme:(goal:string,round:string,options:RequestOptions={})=>goalCall('source.goal.theme.retry',{goal_id:goal,round_id:round},options),
  consent:(goal:string,body:Omit<import('@rainver/protocol').OperationInput<'source.goal.theme.configure'>,'goal_id'>,options:RequestOptions={})=>goalCall('source.goal.theme.configure',{goal_id:goal,...body} as import('@rainver/protocol').OperationInput<'source.goal.theme.configure'>,options),
+ cancelEligibility:(space:string,project:string,id:string)=>get<{can_request_cancel:boolean}>(`/spaces/${space}/projects/${project}/reading/deep-reads/${encodeURIComponent(id)}/cancel-eligibility`,{spaceId:space}),
  operations:(space:string,project:string,offset=0,options:RequestOptions={})=>get<import('@rainver/protocol').ProjectDeepReadList>(`/spaces/${space}/projects/${project}/reading/deep-reads?offset=${offset}`,{...options,spaceId:space}),
- purposes:(space:string,project:string,item:string,options:RequestOptions={})=>get<import('@rainver/protocol').ProjectDeepReadPurposes>(`/spaces/${space}/projects/${project}/reading/items/${item}/purposes`,{...options,spaceId:space}),
- start:(space:string,project:string,item:string,body:Omit<import('@rainver/protocol').OperationInput<'reading.deep_read.start'>,'space_id'|'project_id'|'item_id'>,key:string=crypto.randomUUID()):Promise<{status:string;run_id?:string;processing_id?:string;source_id?:string;source_name?:string;can_request_consent?:boolean}>=>commandReceipt('reading.deep_read.start',{...body,space_id:space,project_id:project,item_id:item},key,{spaceId:space}),
+ purposes:(space:string,project:string,item:string,{following,...options}:RequestOptions & {following?:{goal_id:string;version_id:string;connection_id:string}}={})=>get<import('@rainver/protocol').ProjectDeepReadPurposes>(`/spaces/${space}/projects/${project}/reading/items/${item}/purposes${following?`?${new URLSearchParams({goal_id:following.goal_id,version_id:following.version_id,connection_id:following.connection_id})}`:''}`,{...options,spaceId:space}),
+ start:(space:string,project:string,item:string,body:Omit<import('@rainver/protocol').OperationInput<'reading.deep_read.start'>,'space_id'|'project_id'|'item_id'>,key:string=crypto.randomUUID()):Promise<{status:string;run_id?:string;processing_id?:string;reused_generation?:number;source_id?:string;source_name?:string;can_request_consent?:boolean}>=>commandReceipt('reading.deep_read.start',{...body,space_id:space,project_id:project,item_id:item},key,{spaceId:space}),
  cancel:(space:string,project:string,id:string,key:string=crypto.randomUUID())=>commandReceipt('reading.deep_read.cancel',{space_id:space,project_id:project,operation_id:id},key,{spaceId:space}),
  favorite:async(space:string,project:string,item:string,favorite:boolean,key:string=crypto.randomUUID())=>{const result=await commandReceipt('reading.favorite.set',{space_id:space,project_id:project,item_id:item,favorite},key,{spaceId:space});return {item_id:result.item_id,favorite:result.favorite}},
  record:(space:string,project:string,item:string,snapshot:string,options:RequestOptions={})=>get<import('@rainver/protocol').ProjectReadingRecords>(`/reader/source-items/${item}/records?project_id=${project}&snapshot_id=${encodeURIComponent(snapshot)}`,{...options,spaceId:space}),

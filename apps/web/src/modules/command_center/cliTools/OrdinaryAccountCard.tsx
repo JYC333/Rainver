@@ -3,6 +3,7 @@ import { ExternalLink, Loader2 } from 'lucide-react'
 import type { HostOrdinaryAccountResponse, OrdinaryAccountStatus } from '@rainver/protocol'
 import { ordinaryToolsApi } from '../../../api/client'
 import { useAppTranslation } from '../../../i18n'
+import { formatDateTime } from '../../../i18n/format'
 import { Button } from '../../../components/ui/button'
 import { Badge } from '../../../components/ui/badge'
 import { errMsg } from '../../../lib/utils'
@@ -231,7 +232,7 @@ export default function OrdinaryAccountCard({ hostId, toolId, toolState, toolAva
       {status && (
         <div className="text-xs space-y-0.5">
           {name && status.state === 'signed_in' && <p>{t('cli_tools.signed_in_as', { name })}</p>}
-          {status.account?.expires_at && <p className="text-xs text-muted-foreground">{t('cli_tools.expires', { time: new Date(status.account.expires_at).toLocaleString() })}</p>}
+          {status.account?.expires_at && <p className="text-xs text-muted-foreground">{t('cli_tools.expires', { time: formatDateTime(status.account.expires_at) })}</p>}
           {status.account?.refresh_pending && <p className="text-xs text-muted-foreground">{t('cli_tools.refresh_pending')}</p>}
           {status.account?.verified && <p className="text-xs text-muted-foreground">{t('cli_tools.verified')}</p>}
         </div>

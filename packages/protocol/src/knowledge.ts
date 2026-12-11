@@ -186,6 +186,8 @@ export const ClaimSourceOutSchema = z
     source_object_id: IdSchema.nullish(),
     source_ref_type: z.string().nullish(),
     source_ref_id: IdSchema.nullish(),
+    /** The Run a `run_event` reference belongs to, so the reference has a readable owner. */
+    source_ref_run_id: IdSchema.nullish(),
     source_connection_id: IdSchema.nullish(),
     source_policy_snapshot: JsonObjectSchema,
     locator: z.string().nullish(),

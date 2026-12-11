@@ -1,4 +1,4 @@
-import type { HostLaunchWorkSurface } from "@rainver/protocol";
+import { PERSONAL_ACCOUNT_READ_ACTION, type HostLaunchWorkSurface } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import {
   WORK_SKILL_RELATIVE_PATH,
@@ -46,6 +46,8 @@ export function workSkillOptionsForRun(run: RunRecord): WorkSkillOptions {
     ...(goalPlanning ? { domainActions: grants } : {}),
     ...(materialProcessing ? { materialProcessing: true, sourceCollection, domainActions: grants } : {}),
     ...(grants.includes("agent.delegate") ? { canDelegate: true } : {}),
+    // Only the signed-in Web personal Assistant's scenario grants this action.
+    ...(grants.includes(PERSONAL_ACCOUNT_READ_ACTION) ? { personalAccountReads: true } : {}),
     conversation: Boolean(run.session_id),
     deliverOutputs: grants.includes('artifact.submit'),
   };

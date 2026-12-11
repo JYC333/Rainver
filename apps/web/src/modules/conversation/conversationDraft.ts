@@ -67,17 +67,17 @@ export function readConversationDraft(destination: string, storage: Storage | nu
 export function writeConversationDraft(
   draft: Omit<ConversationDraft, 'version' | 'saved_at'>,
   storage: Storage | null = safeSessionStorage(),
-): void {
-  if (!storage || !draft.destination.trim()) return
+): boolean {
+  if (!storage || !draft.destination.trim()) return false
   if (!draft.text.trim() && !draft.pasted_text?.trim() && draft.input_parts.length === 0) {
     clearConversationDraft(draft.destination, storage)
-    return
+    return false
   }
   // Text that cannot be sent as written (over the length cap, too many
   // attachments) is still what the person is working on: leave the last
   // sendable draft in place rather than deleting it.
   const input = ConversationMessageInputSchema.safeParse({ text: draft.text.trim() || (draft.pasted_text?.trim() ? 'pasted text' : ''), input_parts: draft.input_parts })
-  if (!input.success) return
+  if (!input.success) return false
   try {
     storage.setItem(storageKey(draft.destination), JSON.stringify({
       version: CONVERSATION_DRAFT_VERSION,
@@ -89,9 +89,11 @@ export function writeConversationDraft(
       ...(draft.edit_id ? { edit_id: draft.edit_id } : {}),
       saved_at: new Date().toISOString(),
     } satisfies ConversationDraft))
+    return true
   } catch {
     // sessionStorage may be unavailable or full. Draft persistence is a
     // convenience and must never make sending fail.
+    return false
   }
 }
 

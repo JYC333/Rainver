@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Select } from '../../../components/ui/select'
 import { Textarea } from '../../../components/ui/textarea'
 import { useAppTranslation } from '../../../i18n'
+import { formatDateTime } from '../../../i18n/format'
 import { useGmailScope } from './useGmailScope'
 
 export function GmailSummaryShare({ spaceId, projectId, messageId, content }: {
@@ -111,7 +112,7 @@ export function GmailSummaryShare({ spaceId, projectId, messageId, content }: {
         }} />
         <Select ariaLabel={threadLabel} value={thread} disabled={sending || threads.length === 0}
           options={[{ value: '', label: threadLabel }, ...threads.map(item => ({
-            value: item.id, label: item.title ?? t('gmail_ui.share.untitled', { date: new Date(item.created_at).toLocaleString() }),
+            value: item.id, label: item.title ?? t('gmail_ui.share.untitled', { date: formatDateTime(item.created_at) }),
           }))]} onChange={value => { clearAudience(); settle('share'); setError(false); setThread(value) }} />
         {thread && !audience && !error && <p role="status" className="text-sm text-muted-foreground">{t('gmail_ui.share.audience_loading')}</p>}
         {audienceChanged && <p role="alert" className="text-sm">{t('gmail_ui.share.audience_changed')}</p>}

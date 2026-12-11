@@ -171,6 +171,9 @@ login directory so native credential writes and refresh locks stay together.
 Legacy profile credential files are preserved but no longer synchronized back
 by modification time. This requires the updated control plane and Host daemon,
 and a Claude version supporting that selector (verified with 2.1.312).
+On a native paired Host the running Claude CLI owns renewal. Quota refreshes
+only read usage, and a renewable stale token shows that usage updates when Claude
+next runs. Background catalog probes defer during the ten-minute renewal margin.
 For a network-enabled Run that mounts this login read-only, the Host prepares
 it before launch. Near expiry the Host invokes Claude's native auth status
 command and verifies the saved token expiry. This renewal sends no model prompt.

@@ -21,6 +21,14 @@ export const sourceChannels = pgTable("source_channels", {
 	scheduleRuleJson: jsonb("schedule_rule_json"),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
+	/**
+	 * Advanced by the `source_channels_access_revision` trigger (migration 0047) on any change of its Space, its
+	 * connection or whether it is archived, by every writer: archiving a channel and bringing it back (`source.channel.update`) gives it a revision
+	 * no earlier state had, though its id, the reader's subscription and window stay the same. Evidence text a
+	 * subscription or window on it admitted is continued only while the channel is still at the revision it was
+	 * released under (`connectionReaderBasisSql`).
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_source_channels_space_status").using("btree", table.spaceId.asc().nullsLast(), table.status.asc().nullsLast()),
 	index("ix_source_channels_connection_status").using("btree", table.sourceConnectionId.asc().nullsLast(), table.status.asc().nullsLast()),
@@ -95,6 +103,23 @@ export const sourceChannelUserSubscriptions = pgTable("source_channel_user_subsc
 	lastNotifiedAt: timestamp("last_notified_at", { withTimezone: true, mode: "string" }),
 	createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).notNull(),
+	/**
+	 * Advanced by the `source_channel_user_subscriptions_access_revision` trigger (migration 0046) on any change of
+	 * its Space, channel, reader or status, by every writer: unsubscribing and subscribing again gives the row a
+	 * revision no earlier state had, within one millisecond too (`updated_at` is the writer's clock). Evidence text
+	 * a live subscription alone admitted is continued only while the subscription is still at the revision it was
+	 * released under (`connectionReaderBasisSql`).
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
+	/**
+	 * Advanced by the `source_channel_user_subscriptions_library_revision` trigger (migration 0048) on any change of
+	 * its Space, channel, reader or whether its items are listed in the reader's Library (`library_enabled`), by every
+	 * writer — not by subscribing or unsubscribing. A Source item the Library delivered is continued only while each
+	 * subscription its Library admission read (the window covering it, else the live Library subscription) is still at
+	 * the Library revision it was released under (`connectionReaderBasisSql`, Library mode): turning the Library off and
+	 * on again stops it; an ordinary unsubscribe that closes its window does not.
+	 */
+	libraryRevision: integer("library_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_source_channel_user_subscriptions_channel_status").using("btree", table.spaceId.asc().nullsLast(), table.sourceChannelId.asc().nullsLast(), table.status.asc().nullsLast()),
 	index("ix_source_channel_user_subscriptions_user_status").using("btree", table.spaceId.asc().nullsLast(), table.userId.asc().nullsLast(), table.status.asc().nullsLast()),

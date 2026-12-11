@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import { toast } from 'sonner'
+import { ApiRequestError } from '../api/transport'
 import EvolutionInboxPage from '../modules/evolution/EvolutionInboxPage'
 
 const api = vi.hoisted(() => ({ signals: vi.fn(), bundles: vi.fn(), proposals: vi.fn(), assets: vi.fn(), bundle: vi.fn(), decideBundle: vi.fn(), accept: vi.fn() }))
@@ -24,6 +25,15 @@ beforeEach(() => {
   for (const key of ['signals', 'proposals', 'assets'] as const) api[key].mockResolvedValue([])
   api.bundles.mockResolvedValue([base]); api.bundle.mockResolvedValue(base)
 })
+it('offers a retry when the Inbox cannot load', async () => {
+  api.signals.mockRejectedValueOnce(new Error('Inbox unavailable'))
+  render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><EvolutionInboxPage /></MemoryRouter>)
+  expect(await screen.findByRole('alert')).toHaveTextContent('Inbox unavailable')
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  expect(await screen.findByRole('tab', { name: /Bundles/ })).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
 describe('Evolution Inbox parent consumes durable decisions', () => {
   it('keeps member pending after the accepted request and refreshes the retained result in Bundles and Approval', async () => {
     api.decideBundle.mockResolvedValue({ ...base, decision: receipt('pending') })
@@ -39,6 +49,26 @@ describe('Evolution Inbox parent consumes durable decisions', () => {
     expect(await screen.findByText('Decision completed.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   })
+  it('keeps the recorded decision visible when refreshing the Inbox fails', async () => {
+    const user = await open()
+    api.decideBundle.mockResolvedValue({ ...base, decision: receipt('pending') })
+    api.signals.mockRejectedValueOnce(new Error('Inbox unavailable'))
+    await user.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Inbox unavailable')
+    expect(screen.getByText('Decision queued; members remain pending.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  })
+
+  it('hides the recorded decision when access to the Inbox is refused', async () => {
+    const user = await open()
+    api.decideBundle.mockResolvedValue({ ...base, decision: receipt('pending') })
+    api.signals.mockRejectedValueOnce(new ApiRequestError('Access denied', 403))
+    await user.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Access denied')
+    expect(screen.queryByRole('tab', { name: /Bundles/ })).not.toBeInTheDocument()
+    expect(screen.queryByText('Decision queued; members remain pending.')).not.toBeInTheDocument()
+  })
+
   it('shows compensation failure honestly and prevents another member decision', async () => {
     api.bundle.mockResolvedValue({ ...base, decision: receipt('compensation_failed') })
     await open()

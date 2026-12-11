@@ -23,11 +23,13 @@ export async function lockMonitorParent(db:Queryable,identity:SpaceUserIdentity,
  await assertSourceConnectionManageable(db,identity,row.id);return row;
 }
 /** Owner-scoped domain admission covers implicit and explicit parent reuse.
- * Waiting is only for known root/pre-domain entry; composed writers try instead. */
-export async function lockMonitorCreation(db:Queryable,identity:SpaceUserIdentity,wait=false){
+ * Waiting is only for known root/pre-domain entry; composed writers try instead.
+ * A `shared` try is for admission that creates nothing: it still excludes every
+ * creator, but not another non-creating admission of the same person. */
+export async function lockMonitorCreation(db:Queryable,identity:SpaceUserIdentity,wait=false,shared=false){
  const key=`source-monitor-create:${identity.spaceId}:${identity.userId}`;
  if(wait){await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[key]);return;}
- const lock=(await db.query<{locked:boolean}>('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS locked',[key])).rows[0];
+ const lock=(await db.query<{locked:boolean}>(`SELECT ${shared?'pg_try_advisory_xact_lock_shared':'pg_try_advisory_xact_lock'}(hashtextextended($1,0)) AS locked`,[key])).rows[0];
  if(!lock?.locked)throw new SourceMonitorScopeConflict();
 }
 

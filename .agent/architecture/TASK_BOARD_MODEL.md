@@ -85,6 +85,16 @@ on that Location's Host. The plan and launch snapshot carry the Task Location on
 both the built-in and paired Host; a paired Host thread additionally fixes the
 CLI and installation for subsequent Runs.
 
+Task scheduling fields accept ISO calendar dates and timestamps with a timezone.
+Date-only Task deadlines keep their date in `due_at` at UTC midnight and set
+`due_date_only`. The UI displays the calendar date and delivery attention marks
+the Task overdue from the next UTC midnight. Existing timestamps and reminder
+scheduling keep their prior interpretation. PhD task reminders display the date
+without a time for date-only deadlines.
+
+Task list search (`GET /api/v1/tasks?q=...`) matches a case-insensitive literal
+substring in the title or description.
+
 `PATCH /api/v1/tasks/{id}` (the core `task.update` command) leaves an omitted nullable column unchanged and
 stores an explicit `null`. For `max_runs`, `max_cost` and
 `max_duration_seconds`, `null` means the Task sets no such limit: the next
@@ -124,13 +134,19 @@ inside the Project shell at `/projects/:projectId/tasks/:taskId`. See
 [`PROJECT_WORK.md`](PROJECT_WORK.md) and
 [`FRONTEND_INFORMATION_ARCHITECTURE.md`](FRONTEND_INFORMATION_ARCHITECTURE.md).
 
-The Board read model includes the Task's nullable `completed_at`. Each lane
+The Board read model includes the Task's nullable `completed_at` and its
+existing nullable `start_after` instant (older servers omit it). Each lane
 initially shows at most 20 Done Tasks completed within the last seven days;
 Tasks without a known completion time remain eligible for that initial set.
 Older and excess Done Tasks can be expanded 20 at a time and collapsed again.
 This is local presentation state, preserves full lane counts, and never hides
 non-Done Tasks or changes Task status. Lane card lists scroll independently
 within the visible Board height; drag previews use an overlay outside the clips.
+
+Task detail offers **Copy link for Notes** and **Citing notes**. The copy
+uses the current Task destination. The backlink list requires full Task
+access and opens each readable Note at its citing paragraph. See the
+[Notes module guide](../modules/knowledge-base.md).
 
 ## Obsolete patterns (do not reintroduce)
 
@@ -166,12 +182,18 @@ The Board keeps the newest successful read in the current session. A failed
 background read leaves an earlier in-flight read eligible unless access was
 refused or a Board write superseded it. Card moves defer Board reads until the
 in-flight moves settle, with one move per card at a time. Column saves and
-card moves cannot overlap in the same Board view.
+card moves cannot overlap in the same Board view. Column and Task writes only
+refresh, roll back, or show feedback while their originating Board is mounted
+in the same session. A column revision conflict refreshes the Board once. An
+`account_switched` refusal skips conflict recovery.
 
 Task Detail discards superseded reads and their error notices when the Task or
 account changes. Its Work tab also discards superseded refresh results.
 Task Detail provides a destructive confirmation dialog and returns to its
-parent Board/list after success. The Agent action takes a Task ID from
+parent Board/list after success. Delete and contract-save callbacks can navigate,
+refresh, or show feedback only while the originating detail view and session
+are current. An `account_switched` refusal is silent for those writes and for
+the Board task editor’s initial read. The Agent action takes a Task ID from
 `task.list` and a reason, preserves trusted Run/actor provenance and applies the
 same unattended-origin approval gate as other structural Task writes. It is
 not a substitute for completion/cancellation and should be used only on the
@@ -266,7 +288,13 @@ explicit save/move and never automatically retries writes or stale revisions.
 
 Configure returns a strict receipt containing project_id, columns (no Task
 content/counts) and columns_revision. The browser then reads the full Board
-through its existing authorized GET. Move returns task_id, project_id, status
+through its existing authorized GET. The Board's column editors retain the revision
+from the start of the edit. Creating in a lane sends the selected key and revision
+as `board_column`, including for virtual columns. After a committed configuration
+or card change, the page coalesces its read with pending Board refreshes. A
+failed read offers a read-only retry and preserves a committed optimistic move.
+Task Detail also closes the contract editor on receipt and retries its detail
+read independently. Move returns task_id, project_id, status
 and nullable column_id. Both commands recheck live Project writer authority;
 move also locks the full-readable Task. Cross-Space/private/Run-Project denial is
 hidden as canonical 404. Replaying a committed configure does not reapply its old
@@ -447,19 +475,6 @@ committed first: 422, no claim, no responsibility event; handoff first: the
 disable waits and the handoff commits). `followUpTaskDirectDb` keeps a
 follow-up in an archived Folder of its Project.
 
-Gate status for this model (P5 group 2, tree `8d8a0e87`): the closure,
-follow-up and handoff tests above pass, each with a failing negative control
-when only its production change is reverted. The full gate is not green: the
-server full suite has no terminal result (partial, 151 of 637 files, 0 failed,
-exit unknown), the web and daemon suites fail only on the budget reporter and
-the known `branchAlignIsolation` timeout, and the real-Chromium Task Detail
-case timed out once in a targeted run. That timeout was a missing or stale
-`apps/web/dist`, which the case now refuses before a browser starts
-(`requireCurrentWebDist`, by the content hashes the web build records). On `2d129e17` it passes in 15.2 s alone and in
-28.8 s in the full suite. Details:
-[acceptance](OPERATION_CORE_ACCEPTANCE.md) (P5 group 2 and the
-`2d129e17` test-failure investigation).
-
 The Agent `task.create` keeps its bounded field set (the Run's Project, no
 assignment/limits/placement fields, at most five Tasks per turn under the
 turn fan-out lock) and its human-initiation gate for unattended origins; it now
@@ -467,3 +482,6 @@ returns the core envelope (`data.task_id`, `status`, `column_id`). The
 explicit `task.create_batch` remains its own Agent action over the same Task
 writer. Browser helpers send one key per explicit action and read the Task or
 Board back afterwards; they never retry a write automatically.
+
+The Space Tasks list applies status, priority, risk and type filters on the
+server before paginating. The total reflects the same filters as the rows.

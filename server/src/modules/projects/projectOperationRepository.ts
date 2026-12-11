@@ -3,7 +3,7 @@ import { ResearchCallContentUnavailable, assertResearchCallReadable } from "../p
 import {assertResearchSnapshotContentReadable} from '../projectResearch/snapshotAccess.js';
 import { randomUUID } from "node:crypto";
 import type { Queryable, SpaceUserIdentity } from "../routeUtils/common.js";
-import { HttpError, objectValue, optionalString, requiredString, withQueryableTransaction } from "../routeUtils/common.js";
+import { isUniqueViolation, HttpError, objectValue, optionalString, requiredString, withQueryableTransaction } from "../routeUtils/common.js";
 import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation } from "./access.js";
 
 export class ProjectOperationTerminalConflict extends HttpError {
@@ -100,11 +100,11 @@ export class ProjectOperationRepository {
     });
   }
 
-  async list(identity: SpaceUserIdentity, projectId: string,options:{limit?:number;after_id?:string}={}) {
+  async list(identity: SpaceUserIdentity, projectId: string,options:{limit?:number;after_id?:string;kind?:string}={}) {
     await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
     const limit=options.limit??100;
     if(!Number.isInteger(limit)||limit<1||limit>100)throw new HttpError(422,"limit must be 1 to 100");
-    const rows=await this.db.query<Record<string,unknown>&{id:string;bound:boolean}>(`SELECT ${RESEARCH_METADATA_COLUMNS},research_call_json IS NOT NULL AS bound FROM project_operations op WHERE space_id=$1 AND project_id=$2 AND ${researchMetadataReadableSql("op","$3")} AND ($4::varchar IS NULL OR id>$4) ORDER BY id LIMIT $5`,[identity.spaceId,projectId,identity.userId,options.after_id??null,limit]);
+    const rows=await this.db.query<Record<string,unknown>&{id:string;bound:boolean}>(`SELECT ${RESEARCH_METADATA_COLUMNS},research_call_json IS NOT NULL AS bound FROM project_operations op WHERE space_id=$1 AND project_id=$2 AND ${researchMetadataReadableSql("op","$3")} AND ($4::varchar IS NULL OR id>$4) AND ($6::varchar IS NULL OR op.kind=$6) ORDER BY id LIMIT $5`,[identity.spaceId,projectId,identity.userId,options.after_id??null,limit,options.kind??null]);
     const result=[];
     for(const row of rows.rows)result.push(await this.readAuthorizedProjection(identity,projectId,row));
     return result;
@@ -391,12 +391,6 @@ export class ProjectOperationRepository {
     const row = await this.db.query(`SELECT 1 FROM ${table} WHERE ${idColumn}=$1 AND space_id=$2${clause}`, [id, spaceId, ...(scoped ? [projectId] : [])]);
     if (!row.rows[0]) throw new HttpError(404, "Operation link target not found");
   }
-}
-
-export function isUniqueViolation(error: unknown, constraint: string): boolean {
-  if (!error || typeof error !== "object") return false;
-  const value = error as { code?: unknown; constraint?: unknown };
-  return value.code === "23505" && value.constraint === constraint;
 }
 
 /**

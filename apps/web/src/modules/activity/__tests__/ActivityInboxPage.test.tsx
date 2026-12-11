@@ -1,8 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Link, Route, Routes } from 'react-router-dom'
 import { toast } from 'sonner'
+import { deferred } from '../../projects/__tests__/deferred.test-support'
+import { clearTabResidue } from '../../../lib/sessionResidue'
+import ActivityDetailPage from '../ActivityDetailPage'
 import ActivityInboxPage from '../ActivityInboxPage'
 import { activityApi, projectsApi } from '../../../api/client'
 import type { ActivityInboxRecord, Project } from '../../../types/api'
@@ -23,11 +26,15 @@ vi.mock('../../../core/spaceNav', () => ({
   ),
 }))
 
+vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessControl: () => null }))
+
 vi.mock('../../../api/client', () => ({
   activityApi: {
     list: vi.fn(),
     review: vi.fn(),
     archive: vi.fn(),
+    get: vi.fn(),
+    consolidate: vi.fn(),
   },
   projectsApi: {
     list: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 200, offset: 0 }),
@@ -56,6 +63,33 @@ function activityRecord(overrides: Partial<ActivityInboxRecord> = {}): ActivityI
     ...overrides,
   }
 }
+
+const briefingActivity = activityRecord({
+  id: 'briefing-1',
+  source_type: 'source',
+  title: 'arXiv - 2026-07-08 briefing',
+  content: '2 items screened: 1 relevant, 1 maybe, 0 not relevant.',
+  metadata_json: {
+    briefing_date: '2026-07-08',
+    source_channel_id: 'channel-1',
+    source_connection_name: 'arXiv',
+    post_processing_run_ids: ['run-1'],
+    artifact_ids: ['artifact-1'],
+    decision_counts: { relevant: 1, maybe: 1, not_relevant: 0 },
+    run_count: 1,
+  },
+  aggregate_key: 'source:briefing:channel-1:2026-07-08',
+})
+
+const recommendationActivity = activityRecord({
+  id: 'recommendation-1',
+  source_type: 'source',
+  title: 'Source recommendation: arXiv',
+  content: 'A source covering arXiv is ready for review.',
+  aggregate_key: 'source:recommendation:user-1:channel-1',
+  visibility: 'private',
+  metadata_json: { source_channel_id: 'channel-1', domain_key: 'arxiv.org', path: '/sources' },
+})
 
 function project(overrides: Partial<Project> = {}): Project {
   return {
@@ -113,33 +147,46 @@ describe('ActivityInboxPage', () => {
   })
 
   it('renders briefing pointer rows as links to the Library digest view', async () => {
-    vi.mocked(activityApi.list).mockResolvedValue([
-      activityRecord({
-        id: 'briefing-1',
-        source_type: 'source',
-        title: 'arXiv - 2026-07-08 briefing',
-        content: '2 items screened: 1 relevant, 1 maybe, 0 not relevant.',
-        metadata_json: {
-          briefing_date: '2026-07-08',
-          source_connection_id: 'conn-1',
-          post_processing_run_ids: ['run-1'],
-          artifact_ids: ['artifact-1'],
-          decision_counts: { relevant: 1, maybe: 1, not_relevant: 0 },
-          run_count: 1,
-        },
-        aggregate_key: 'source:briefing:conn-1:2026-07-08',
-      }),
-    ])
+    vi.mocked(activityApi.list).mockResolvedValue([briefingActivity])
 
     renderPage()
 
     expect(await screen.findByRole('link', { name: 'arXiv - 2026-07-08 briefing' }))
-      .toHaveAttribute('href', '/library/digests/conn-1/2026-07-08')
-    expect(screen.getByRole('link', { name: 'Open Digest' })).toHaveAttribute('href', '/library/digests/conn-1/2026-07-08')
+      .toHaveAttribute('href', '/library/digests/channel-1/2026-07-08')
+    expect(screen.getByRole('link', { name: 'Open Digest' })).toHaveAttribute('href', '/library/digests/channel-1/2026-07-08')
     expect(screen.getByText('1 relevant')).toBeInTheDocument()
     expect(screen.getByText('1 maybe')).toBeInTheDocument()
     expect(screen.getByText('0 not relevant')).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Generate proposals' })).not.toBeInTheDocument()
+  })
+
+  it('opens the dated Library list for a briefing saved with a connection ID alone', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([{
+      ...briefingActivity,
+      aggregate_key: 'source:briefing:legacy-connection:2026-07-08',
+      metadata_json: { briefing_date: '2026-07-08', source_connection_id: 'legacy-connection' },
+    }])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Open Digest' })).toHaveAttribute('href', '/library/digests?briefing_date=2026-07-08')
+  })
+
+  it('opens Sources for a recommendation written by the current service', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([recommendationActivity])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Source recommendation: arXiv' })).toHaveAttribute('href', '/sources')
+    expect(screen.getByRole('link', { name: 'Review Source' })).toHaveAttribute('href', '/sources')
+    expect(screen.getByText('source recommendation', { exact: true })).toBeVisible()
+  })
+
+  it('keeps ordinary capture metadata from changing the activity destination', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([activityRecord({
+      aggregate_key: null,
+      metadata_json: { briefing_date: '2026-07-08', source_connection_id: 'legacy-connection' },
+    })])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Captured note' })).toHaveAttribute('href', '/activity/activity-1')
+    expect(screen.getByRole('link', { name: 'Generate proposals' })).toHaveAttribute('href', '/activity/activity-1')
+    expect(screen.queryByText('briefing', { exact: true })).not.toBeInTheDocument()
   })
 
   it('empties the queue and reports the failure when a filter change cannot load', async () => {
@@ -171,9 +218,9 @@ describe('ActivityInboxPage', () => {
 
   it('routes a briefing change notice to its briefing surface, which re-authorizes on open', async () => {
     vi.mocked(activityApi.list).mockResolvedValue([
-      activityRecord({ id: 'briefing-project', source_type: 'system_event', title: 'A Project briefing has new changes', content: 'Open the briefing to see what changed.', visibility: 'private',
+      activityRecord({ id: 'briefing-project', aggregate_key: 'operational_alert:briefing-project', source_type: 'system_event', title: 'A Project briefing has new changes', content: 'Open the briefing to see what changed.', visibility: 'private',
         metadata_json: { pointer_type: 'briefing_changes', scope_type: 'project', project_id: 'project-1', briefing_id: 'b1', version: 2 } }),
-      activityRecord({ id: 'briefing-personal', source_type: 'system_event', title: 'Your briefing has new changes', content: 'Open the briefing to see what changed.', visibility: 'private',
+      activityRecord({ id: 'briefing-personal', aggregate_key: 'operational_alert:briefing-personal', source_type: 'system_event', title: 'Your briefing has new changes', content: 'Open the briefing to see what changed.', visibility: 'private',
         metadata_json: { pointer_type: 'briefing_changes', scope_type: 'personal', project_id: null, briefing_id: 'b2', version: 3 } }),
     ])
 
@@ -185,8 +232,8 @@ describe('ActivityInboxPage', () => {
 
   it('opens personal and Project Following updates without changing article reading state', async () => {
     vi.mocked(activityApi.list).mockResolvedValue([
-      activityRecord({ id: 'following-personal', title: 'Personal update', metadata_json: { pointer_type: 'following_updates', goal_id: 'goal-1', project_id: null } }),
-      activityRecord({ id: 'following-project', title: 'Project update', metadata_json: { pointer_type: 'following_updates', goal_id: 'goal-2', project_id: 'project-1' } }),
+      activityRecord({ id: 'following-personal', aggregate_key: 'operational_alert:following-personal', title: 'Personal update', metadata_json: { pointer_type: 'following_updates', goal_id: 'goal-1', project_id: null } }),
+      activityRecord({ id: 'following-project', aggregate_key: 'operational_alert:following-project', title: 'Project update', metadata_json: { pointer_type: 'following_updates', goal_id: 'goal-2', project_id: 'project-1' } }),
     ])
     renderPage()
     expect(await screen.findByRole('link', { name: 'Personal update' })).toHaveAttribute('href', '/library/reading/goals/goal-1')
@@ -194,10 +241,66 @@ describe('ActivityInboxPage', () => {
     expect(screen.getAllByRole('link', { name: 'Open reading' })).toHaveLength(2)
   })
 
+  it('labels the Gmail monitor shortcut for the connector it opens', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([
+      activityRecord({
+        source_type: 'operational_alert',
+        title: 'New mail matched your Gmail monitor',
+        content: 'Open the Gmail connector to review the matches.',
+        aggregate_key: 'operational_alert:gmail_monitor:monitor-1',
+        visibility: 'private',
+        metadata_json: { pointer_type: 'gmail_monitor_matches', alert_kind: 'gmail_monitor_matches', monitor_id: 'monitor-1', connection_id: 'mailbox-1', new_matches: 1 },
+      }),
+    ])
+
+    renderPage()
+
+    const path = '/connectors?gmailSpace=space-1#gmail'
+    expect(await screen.findByRole('link', { name: 'New mail matched your Gmail monitor' })).toHaveAttribute('href', path)
+    expect(screen.getByRole('link', { name: 'Open Gmail connector' })).toHaveAttribute('href', path)
+    expect(screen.queryByRole('link', { name: 'Open reading' })).not.toBeInTheDocument()
+  })
+
+  it('pairs a server-supplied alert destination with its own action label', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([
+      activityRecord({
+        source_type: 'operational_alert',
+        title: 'Alert with a server destination',
+        aggregate_key: 'operational_alert:server-destination',
+        target_path: '/projects/project-1',
+        metadata_json: { pointer_type: 'following_updates', goal_id: 'goal-1' },
+      }),
+    ])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Alert with a server destination' })).toHaveAttribute('href', '/projects/project-1')
+    expect(screen.getByRole('link', { name: 'Open destination' })).toHaveAttribute('href', '/projects/project-1')
+    expect(screen.queryByRole('link', { name: 'Open reading' })).not.toBeInTheDocument()
+  })
+
+  it('offers to open a record that has already generated proposals', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([activityRecord({ status: 'proposals_generated' })])
+    renderPage()
+    fireEvent.click(screen.getByRole('button', { name: 'proposals generated' }))
+    expect(await screen.findByRole('link', { name: 'Open record' })).toHaveAttribute('href', '/activity/activity-1')
+    expect(screen.queryByRole('link', { name: 'Generate proposals' })).not.toBeInTheDocument()
+  })
+
+  it('opens a PhD alert record when the server supplies no authorized destination', async () => {
+    vi.mocked(activityApi.list).mockResolvedValue([activityRecord({
+      id: 'phd-alert', source_type: 'operational_alert', target_path: null,
+      aggregate_key: 'operational_alert:phd:opportunity-1',
+      metadata_json: { pointer_type: 'operational_alert', alert_kind: 'phd_opportunity_update' },
+    })])
+    renderPage()
+    expect(await screen.findByRole('link', { name: 'Open alert' })).toHaveAttribute('href', '/activity/phd-alert')
+    expect(screen.queryByRole('link', { name: 'Open destination' })).not.toBeInTheDocument()
+  })
+
   it('routes a Project-free Agent persona pointer to the Memory review surface', async () => {
     vi.mocked(activityApi.list).mockResolvedValue([
       activityRecord({
         id: 'persona-pointer-1',
+        aggregate_key: 'agent_persona:run-1',
         source_type: 'system_event',
         title: 'Agent persona revised',
         content: 'Review the Agent persona change in Memory. You can revert it there.',
@@ -290,9 +393,10 @@ describe('ActivityInboxPage project ownership', () => {
           id: 'briefing-zh',
           source_type: 'source',
           title: '每日简报',
+          aggregate_key: 'source:briefing:channel-1:2026-07-08',
           metadata_json: {
             briefing_date: '2026-07-08',
-            source_connection_id: 'conn-1',
+            source_channel_id: 'channel-1',
             decision_counts: { relevant: 1, maybe: 3, not_relevant: 0 },
             run_count: 2,
           },
@@ -311,5 +415,64 @@ describe('ActivityInboxPage project ownership', () => {
     } finally {
       await i18n.changeLanguage('en')
     }
+  })
+})
+
+describe('Activity detail reads', () => {
+  it.each([
+    [briefingActivity, 'Open Digest', '/library/digests/channel-1/2026-07-08'],
+    [recommendationActivity, 'Review Source', '/sources'],
+  ] as const)('opens the current destination from a direct pointer detail', async (record, label, href) => {
+    vi.mocked(activityApi.get).mockResolvedValueOnce(record)
+    render(<MemoryRouter initialEntries={[`/activity/${record.id}`]}>
+      <Routes><Route path="/activity/:activityId" element={<ActivityDetailPage />} /></Routes>
+    </MemoryRouter>)
+    expect(await screen.findByRole('link', { name: label })).toHaveAttribute('href', href)
+    expect(screen.queryByRole('button', { name: 'Generate proposals' })).not.toBeInTheDocument()
+  })
+
+  it('opens the owning surface for a pointer and omits consolidation', async () => {
+    vi.mocked(activityApi.get).mockResolvedValueOnce(activityRecord({
+      source_type: 'operational_alert',
+      title: 'New mail matched your Gmail monitor',
+      aggregate_key: 'operational_alert:gmail_monitor:monitor-1',
+      metadata_json: { pointer_type: 'gmail_monitor_matches', monitor_id: 'monitor-1' },
+    }))
+    render(<MemoryRouter initialEntries={['/activity/activity-1']}>
+      <Routes><Route path="/activity/:activityId" element={<ActivityDetailPage />} /></Routes>
+    </MemoryRouter>)
+    expect(await screen.findByRole('link', { name: 'Open Gmail connector' }))
+      .toHaveAttribute('href', '/connectors?gmailSpace=space-1#gmail')
+    expect(screen.queryByRole('button', { name: 'Generate proposals' })).not.toBeInTheDocument()
+    expect(screen.queryByText(/monitor-1/)).not.toBeInTheDocument()
+  })
+
+  it.each(['initial', 'after consolidate', 'new session'])('discards a late %s read', async timing => {
+    vi.clearAllMocks()
+    const late = deferred<ActivityInboxRecord>()
+    const first = activityRecord({ title: 'First activity' })
+    if (timing === 'after consolidate') {
+      vi.mocked(activityApi.get).mockResolvedValueOnce(first)
+      vi.mocked(activityApi.consolidate).mockResolvedValueOnce([{
+        id: 'proposal-a', proposed_title: 'First generated proposal', proposal_type: 'memory_create',
+      } as Awaited<ReturnType<typeof activityApi.consolidate>>[number]])
+    }
+    vi.mocked(activityApi.get).mockReturnValueOnce(late.promise).mockResolvedValue(activityRecord({
+      id: timing === 'new session' ? first.id : 'activity-b', title: 'Current activity',
+    }))
+    render(<MemoryRouter initialEntries={['/activity/activity-1']}>
+      <Link to="/activity/activity-b">Open B</Link>
+      <Routes><Route path="/activity/:activityId" element={<ActivityDetailPage />} /></Routes>
+    </MemoryRouter>)
+    if (timing === 'after consolidate') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Generate proposals' }))
+      await waitFor(() => expect(activityApi.get).toHaveBeenCalledTimes(2))
+    }
+    if (timing === 'new session') act(() => clearTabResidue())
+    else fireEvent.click(screen.getByRole('link', { name: 'Open B' }))
+    expect(await screen.findByRole('heading', { name: 'Current activity' })).toBeInTheDocument()
+    await act(async () => late.resolve(first))
+    expect(screen.getByRole('heading', { name: 'Current activity' })).toBeInTheDocument()
+    expect(screen.queryByText('First generated proposal')).toBeNull()
   })
 })

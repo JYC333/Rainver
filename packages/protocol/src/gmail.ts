@@ -44,7 +44,7 @@ export const GmailConnectionSchema=z.object({
   agent_read_grants:z.array(GmailAgentReadGrantSchema).max(200),
   /** Members the owner lets read this mailbox in a Project within a search scope (ADR 0035 §4); active ones, content-free. Absent before it existed. */
   read_delegations:z.array(z.object({
-    delegation_id:id,project_id:id,project_name:z.string().max(512).nullable(),grantee_name:z.string().max(200),query_scope:z.string().max(200),
+    delegation_id:id,project_id:id,project_name:z.string().max(512).nullable(),grantee_name:z.string().max(200),query_scope:z.string().max(200).nullable(),
     read_count:z.number().int().min(0),last_used_at:z.string().datetime({offset:true}).nullable(),created_at:z.string().datetime({offset:true}),
   }).strict()).max(200).optional(),
   updated_at:z.string().datetime({offset:true}),
@@ -55,6 +55,35 @@ export type GmailConnection=z.infer<typeof GmailConnectionSchema>;
 /** `GET /api/v1/sources/gmail/connections`: the caller's own connections in the active Space. */
 export const GmailConnectionListSchema=z.object({configured:z.boolean(),connections:z.array(GmailConnectionSchema).max(100)}).strict();
 export type GmailConnectionList=z.infer<typeof GmailConnectionListSchema>;
+
+const GmailConnectorProjectSchema=z.object({
+  id,space_id:id,name:z.string(),space_name:z.string(),
+}).strict();
+export const GmailConnectorStateSchema=z.object({
+  owner_user_id:id,
+  configured:z.boolean(),
+  mailboxes:z.array(z.object({
+    connection:GmailConnectionSchema,
+    /** Projects with live shared read access for their members. */
+    project_ids:z.array(id),
+    /** Existing personal read consents without a Project-wide grant. */
+    owner_only_project_ids:z.array(id),
+  }).strict()),
+  projects:z.array(GmailConnectorProjectSchema),
+}).strict();
+export type GmailConnectorState=z.infer<typeof GmailConnectorStateSchema>;
+
+export const GmailMailboxVersionSchema=z.object({
+  connected_at:z.string().datetime({offset:true}),
+}).strict();
+export const GmailProjectAccessChangeSchema=GmailMailboxVersionSchema.extend({
+  share_with_project_members:z.literal(true),
+  allow:z.array(id),
+  revoke:z.array(id),
+}).refine(input => !input.allow.some(projectId => input.revoke.includes(projectId)), {
+  message:'A Project cannot be allowed and revoked in the same update',
+});
+export type GmailProjectAccessChange=z.infer<typeof GmailProjectAccessChangeSchema>;
 
 /** `POST /api/v1/sources/gmail/oauth/start`. Reconnect names the caller's own connection. */
 export const GmailOAuthStartInputSchema=z.object({reconnect_connection_id:id.optional()}).strict();
@@ -236,6 +265,7 @@ const agentQuery=z.string().trim().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/);
 export const GMAIL_AGENT_PAGE_SIZE = { default: 5, maximum: 500 } as const;
 const gmailAgentPageToken = z.string().min(1).regex(/^[^\x00-\x20\x7f]+$/);
 export const GmailAgentReadInputSchema=z.object({
+  prepare_application_backfill:z.literal(true).optional().describe("For a requested application backfill, use on each search page. Then call source.gmail.application_updates.propose with backfill_read_mail in this turn."),
   query:agentQuery.optional().describe('Gmail search words, for example superlinear or from:alice@example.com. Omit to read the most recent inbox messages.'),
   max_messages:z.number().int().min(1).max(GMAIL_AGENT_PAGE_SIZE.maximum).optional().describe('Gmail page size, newest first (defaults to 5). Follow next_page_token for more results.'),
   page_token:gmailAgentPageToken.optional().describe('Use next_page_token unchanged with the same mailbox, query and page size.'),
@@ -359,6 +389,7 @@ export const GmailDigestRuntimeBindingSchema=z.object({
    */
   conversation_launch:z.literal(true).optional(),
   sent_from:iso.optional(),
+  project_contacts:z.literal(true).optional(),
 }).strict();
 export type GmailDigestRuntimeBinding=z.infer<typeof GmailDigestRuntimeBindingSchema>;
 /**
@@ -367,6 +398,7 @@ export type GmailDigestRuntimeBinding=z.infer<typeof GmailDigestRuntimeBindingSc
  * conversation of the Project whose only reader is the owner; the owner confirms the one card.
  */
 export const GmailApplicationUpdatesProposeInputSchema=z.object({
+  backfill_read_mail:z.literal(true).optional().describe("Include the owner's Gmail pages prepared for application backfill in this launch on the confirmation card."),
   effects:z.array(GmailApplicationUpdateEffectSchema).min(1).max(GMAIL_APPLICATION_UPDATE_EFFECTS.length).optional()
     .describe('Which external facts may be recorded automatically; omit for all of them. Decisions of the person are never included.'),
   mailbox_email:digestMailbox,
@@ -391,8 +423,11 @@ export const GmailDigestProposalPayloadSchema=z.object({
   shared_conversation:z.boolean().optional(),
   /** Application updates only: include newly sent messages in the private report. */
   include_sent:z.literal(true).optional(),
+  /** New contacts and correspondence on shared applications are visible to Project members. */
+  project_contacts:z.literal(true).optional(),
   /** Reconfirming a failed application automation can check recent mail under its still-live consent. */
   recover_failed_delivery:z.literal(true).optional(),
+  backfill:z.object({read_ids:z.array(id).min(1).max(500),message_count:z.number().int().min(1).max(500)}).strict().optional(),
   /** Application updates only: the facts it may record. */
   effects:z.array(GmailApplicationUpdateEffectSchema).min(1).nullable().optional(),
   /** The Agent and model it runs on: application updates (ADR 0034) and every digest card since ADR 0035 §3. */
@@ -432,7 +467,7 @@ export function gmailDigestPayloadConsistent(value:GmailDigestProposalPayload):b
   const application=value.kind==='application';
   // An application card may be drafted before any Agent and model can run it (ADR 0036): its binding is then null
   // until the owner chooses one on the card, and acceptance refuses it while none is chosen.
-  return application===(value.action_id==='source.gmail.application_updates.propose')&&application===!!value.effects?.length
+  return (!value.backfill || application) && application===(value.action_id==='source.gmail.application_updates.propose')&&application===!!value.effects?.length
     &&(value.shared_conversation===true)===!!value.audience
     &&!!value.replaces_digest_id===!!value.replaces_proposal_id
     &&((!!value.replaces_digest_id&&!application)||value.replaces_local_time==null);
@@ -475,29 +510,39 @@ export type GmailSetupProposalPayload=z.infer<typeof GmailSetupProposalPayloadSc
 export const GMAIL_DELEGATION_SCOPE_MAX_CHARS=100;
 const delegationScope=z.string().trim().min(1).max(GMAIL_DELEGATION_SCOPE_MAX_CHARS)
   .refine((value)=>!/[\u0000-\u001f\u007f]/.test(value),'No control characters.');
-export const GmailDelegationProposeInputSchema=z.object({
+export const GmailDelegationProposeInputSchema=z.union([z.object({
   member:z.string().trim().min(1).max(320).describe('The Project member to let read: their name or email address as the owner said it.'),
   query_scope:delegationScope.describe('Gmail search words every read of that member is confined to, for example label:applications or from:@uni.example. Ask the owner; never widen it.'),
   mailbox_email:digestMailbox,
-}).strict();
+}).strict(), z.object({project_wide:z.literal(true), mailbox_email:digestMailbox}).strict()]);
 export type GmailDelegationProposeInput=z.infer<typeof GmailDelegationProposeInputSchema>;
 export const GmailDelegationProposalPayloadSchema=z.object({
   proposal_type:z.literal('gmail_read_delegation'),action_id:z.literal('source.gmail.delegation.propose'),
   connection_id:id,connection_generation:z.number().int().min(1),mailbox_email:z.string().max(320),project_id:id,session_id:id,
-  grantee_user_id:id,grantee_name:z.string().max(200),query_scope:delegationScope,
+  grantee_user_id:id.nullable(),grantee_name:z.string().max(200),query_scope:delegationScope.nullable(),
+  project_audience_hash:z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict();
 export type GmailDelegationProposalPayload=z.infer<typeof GmailDelegationProposalPayloadSchema>;
 export const GmailDelegationSchema=z.object({
-  delegation_id:id,status:z.enum(['active','revoked']),project_id:id,grantee_user_id:id,grantee_name:z.string().max(200),
-  mailbox_email:z.string().max(320).optional(),query_scope:z.string().max(GMAIL_DELEGATION_SCOPE_MAX_CHARS),
+  delegation_id:id,status:z.enum(['active','revoked']),project_id:id,grantee_user_id:id.nullable(),grantee_name:z.string().max(200),
+  mailbox_email:z.string().max(320).optional(),query_scope:z.string().max(GMAIL_DELEGATION_SCOPE_MAX_CHARS).nullable(),
   read_count:z.number().int().min(0),last_used_at:iso.nullable(),created_at:iso,end_reason:z.string().max(64).nullable(),
 }).strict();
 export const GmailDelegationListInputSchema=z.object({}).strict();
-export const GmailDelegationListOutputSchema=z.object({delegations:z.array(GmailDelegationSchema).max(100)}).strict();
+/** Not the owner's own turn, or the instructing person owns no mailbox (their list says nothing of others' shares). */
+const GmailDelegationListRefusalSchema=z.enum(['gmail_delegation_owner_turn_required','gmail_delegation_no_owned_mailbox']);
+const GmailDelegationListResultSchema=z.discriminatedUnion('ok', [
+  z.object({ok:z.literal(true),delegations:z.array(GmailDelegationSchema).max(100)}).strict(),
+  z.object({ok:z.literal(false),error:GmailDelegationListRefusalSchema,message:z.string()}).strict(),
+]);
+export const GmailDelegationListOutputSchema=z.object({
+  modelResult:GmailDelegationListResultSchema,
+  summary:z.object({tool_name:z.literal('source.gmail.delegation.list'),ok:z.boolean(),error:GmailDelegationListRefusalSchema.optional()}).strict(),
+}).strict();
 export const GmailDelegationRevokeInputSchema=z.object({delegation_id:id}).strict();
 export const GmailDelegationRevokeOutputSchema=z.object({delegation_id:id,status:z.literal('revoked')}).strict();
 /** `source.gmail.delegated.read` (Agent tool): a member's read of the owner's mail under the owner's delegation. */
-export const GmailDelegatedReadInputSchema=GmailAgentReadInputSchema.extend({
+export const GmailDelegatedReadInputSchema=GmailAgentReadInputSchema.omit({prepare_application_backfill:true}).extend({
   mailbox_email:z.string().trim().toLowerCase().max(320).optional().describe('Only when several mailboxes were delegated to you in this Project: which mailbox.'),
 }).strict();
 export type GmailDelegatedReadInput=z.infer<typeof GmailDelegatedReadInputSchema>;
@@ -543,6 +588,8 @@ export const GmailDigestSchema=z.object({
   /** Application updates: messages waiting, kept for the owner's review, and given up after repeated failures. */
   mail_items:z.object({pending:z.number().int().min(0),review:z.number().int().min(0),failed:z.number().int().min(0)}).strict().nullable().optional(),
   mail_recovery:z.enum(['pending','partial']).optional(),
+  /** Content-free indication that the caller can open pending review messages. */
+  review_available:z.boolean().optional(),
   /** Mailbox-owner-only review pointers, newest first. No sender, subject or message text. */
   review_items:z.array(gmailApplicationReviewItem).max(GMAIL_APPLICATION_REVIEW_PAGE_SIZE).optional(),
   /** The Room (or Project mainline) the digest delivers into; null for the owner's private conversation. */
@@ -593,20 +640,51 @@ export type GmailDigestReadOutput=z.infer<typeof GmailDigestReadOutputSchema>;
  * Agent tools of the application-update automation (ADR 0034), all content-free: message ids,
  * Gmail links, application ids and fixed codes, never subject, sender or text.
  *
- * - `source.gmail.application_updates.list`: the owner's automations for this Project and the
- *   recent per-message outcome, in the owner's own turn of a conversation only they read.
- * - `source.gmail.application_updates.set_status`: pause or end one (narrowing only; changing
- *   or resuming it is a new card from `.propose`).
+ * - `source.gmail.application_updates.list`: the caller's own automations for this Project and the
+ *   recent per-message outcome, in their own turn of a conversation only they read; also the content-free status
+ *   of other members' shared automations of the Project (`project_automations`).
+ * - `source.gmail.application_updates.set_status`: the owner pauses or ends their own; a Project editor pauses a
+ *   shared one or resumes a shared one paused by hand under its live consent. Changing a rule, resuming a private one
+ *   or one paused for a reason is a new card from `.propose`.
  * - `source.gmail.application_updates.flag`: inside an automation Run, keep one read message for
  *   the owner's review (no unique application, unclear fact) instead of recording anything.
  */
 export const GmailApplicationMailItemStatusSchema=z.enum(['pending','done','review','failed']);
-export const GmailApplicationUpdatesListInputSchema=z.object({}).strict();
+/**
+ * One shared application automation as every reader of its Project sees it (ADR 0034 §8): a rule enabled from a Room or
+ * the mainline of this Project whose consent is still live. Content-free — no mailbox address, message counts,
+ * per-message outcomes or ledger. `can_pause`/`can_resume` are the caller's: a Project editor pauses an active rule or
+ * resumes one paused by hand under the same live consent; anything else (ending it, a new card, reconnecting) stays the
+ * mailbox owner's.
+ */
+export const GmailProjectApplicationAutomationSchema=z.object({
+  digest_id:id,owner_user_id:id,owner_name:z.string().max(200).nullable(),mine:z.boolean(),
+  status:z.enum(['active','paused']),effects:z.array(GmailApplicationUpdateEffectSchema),
+  agent_name:z.string().max(200),model_label:z.string().max(300),covered_until:iso,last_delivered_at:iso.nullable(),
+  /** The latest round: its outcome and code only. */
+  last_run:z.object({status:z.enum(['running','delivered','failed']),finished_at:iso.nullable(),error_code:gmailCode.nullable()}).strict().nullable(),
+  last_error_code:gmailCode.nullable(),retry_at:iso.nullable(),failure_count:z.number().int().min(0),
+  can_pause:z.boolean(),can_resume:z.boolean(),
+}).strict();
+export type GmailProjectApplicationAutomation=z.infer<typeof GmailProjectApplicationAutomationSchema>;
+export const GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX=50;
+export const GmailProjectApplicationUpdatesListInputSchema=z.object({project_id:id}).strict();
+export const GmailProjectApplicationUpdatesListOutputSchema=z.object({
+  automations:z.array(GmailProjectApplicationAutomationSchema).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX),
+}).strict();
+export type GmailProjectApplicationUpdatesList=z.infer<typeof GmailProjectApplicationUpdatesListOutputSchema>;
+export const GmailProjectApplicationUpdatesSetStatusInputSchema=z.object({project_id:id,digest_id:id,status:z.enum(['active','paused'])}).strict();
+export const GmailProjectApplicationUpdatesSetStatusOutputSchema=z.object({digest_id:id,project_id:id,status:z.enum(['active','paused'])}).strict();
+export const GmailApplicationUpdatesListInputSchema=z.object({backfill_proposal_id:id.optional().describe("In the mailbox owner’s private Project conversation, return the per-message outcomes for this accepted backfill card.")}).strict();
 export const GmailApplicationUpdatesListOutputSchema=z.object({
+  backfill:z.object({proposal_id:id,items:z.array(z.object({
+    message_id:GmailGoogleIdSchema,status:z.enum(['pending','done','review','failed','unavailable']),reason:z.string().max(64).nullable(),
+    shared_facts_posted:z.number().int().nonnegative(),
+  }).strict()).max(500)}).strict().optional(),
   automations:z.array(z.object({
     digest_id:id,status:GmailDigestStatusSchema,mailbox_email:z.string().max(320).optional(),effects:z.array(GmailApplicationUpdateEffectSchema),
     agent_name:z.string().max(200),model_label:z.string().max(300),covered_until:iso,last_delivered_at:iso.nullable(),
-    last_error_code:gmailCode.nullable(),failure_count:z.number().int().min(0),
+    last_error_code:gmailCode.nullable(),retry_at:iso.nullable().optional(),failure_count:z.number().int().min(0),
     /** Where its structured results are posted: only the owner's private conversation, or also a shared one (ADR 0035 §1). */
     results_to:z.enum(['private','shared']),
     /** Per-message outcomes are the owner's mail: answered only in a conversation only the owner reads. */
@@ -616,9 +694,12 @@ export const GmailApplicationUpdatesListOutputSchema=z.object({
       reason:gmailItemReason.nullable(),candidate_application_ids:z.array(id).max(5),
     }).strict()).max(20).optional(),
   }).strict()).max(10),
+  /** Other members' shared automations of this Project, as its readers see them (ADR 0034 §8). */
+  project_automations:z.array(GmailProjectApplicationAutomationSchema).max(GMAIL_PROJECT_APPLICATION_AUTOMATIONS_MAX).optional(),
 }).strict();
 export type GmailApplicationUpdatesListOutput=z.infer<typeof GmailApplicationUpdatesListOutputSchema>;
-export const GmailApplicationUpdatesSetStatusInputSchema=z.object({digest_id:id,status:z.enum(['paused','ended'])}).strict();
+/** `active` resumes a shared automation paused by hand (Project editors); a private one resumes only on a new card. `ended` is the owner's alone. */
+export const GmailApplicationUpdatesSetStatusInputSchema=z.object({digest_id:id,status:z.enum(['paused','ended','active'])}).strict();
 export const GmailApplicationUpdatesFlagInputSchema=z.object({
   message_id:GmailGoogleIdSchema,reason:gmailItemReason,
   candidate_application_ids:z.array(id).max(5).optional().describe('Applications the message might concern, when it could be more than one.'),
@@ -745,6 +826,8 @@ export const GMAIL_OPERATION_SCHEMAS={
   'source.gmail.digest.set_status':{input:GmailDigestSetStatusInputSchema,output:GmailDigestSetStatusOutputSchema},
   'source.gmail.application_updates.execution_options':{input:GmailApplicationExecutionOptionsInputSchema,output:GmailApplicationExecutionOptionsOutputSchema},
   'source.gmail.application_updates.select_execution':{input:GmailApplicationExecutionSelectInputSchema,output:GmailApplicationExecutionOptionsOutputSchema},
+  'source.gmail.application_updates.project_list':{input:GmailProjectApplicationUpdatesListInputSchema,output:GmailProjectApplicationUpdatesListOutputSchema},
+  'source.gmail.application_updates.project_set_status':{input:GmailProjectApplicationUpdatesSetStatusInputSchema,output:GmailProjectApplicationUpdatesSetStatusOutputSchema},
   'source.gmail.digest.set_time':{input:GmailDigestSetTimeInputSchema,output:GmailDigestSetStatusOutputSchema},
   'source.gmail.digest.end':{input:GmailDigestEndInputSchema,output:GmailDigestEndOutputSchema},
   'source.gmail.connection.set_agent_read':{input:GmailConnectionSetAgentReadInputSchema,output:GmailConnectionSetAgentReadOutputSchema},

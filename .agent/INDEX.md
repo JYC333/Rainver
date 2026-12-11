@@ -206,7 +206,7 @@ Load only the module docs relevant to your task.
 | Agent profiles, runs, adapters, work projection contracts | [modules/agents.md](modules/agents.md) |
 | Agent Work personal route (`apps/web/src/modules/agent_work/`), aggregation/SSE, Shell provider, browser delivery, reading state, history and pagination | [modules/agent-attention.md](modules/agent-attention.md) |
 | Rooms (project-bound multi-party conversation, agent dispatch) | [modules/rooms.md](modules/rooms.md) |
-| Automations (manual/schedule/event triggers, project binding) | [modules/automations.md](modules/automations.md) |
+| Automations (manual and scheduled triggers, project binding) | [modules/automations.md](modules/automations.md) |
 | Always-on candidate discovery and autonomous execution | [modules/autonomy.md](modules/autonomy.md) |
 | Long-term memory | [modules/memory.md](modules/memory.md) |
 | Raw input and event capture | [modules/activity.md](modules/activity.md) |

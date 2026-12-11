@@ -30,6 +30,9 @@ function api(path, signedIn) {
   if (path === `/api/v1/projects/${project.id}/mainline-room`) return { room: mainline, joined: false, viewer_can_write: true }
   if (path === `/api/v1/rooms/${mainline.id}/conversations`) return list([conversation])
   if (path.endsWith('/messages')) return { ...list([]), task_group_ids: [], queued: [] }
+  if (path === `/api/v1/projects/${project.id}/board`) return { cards: [] }
+  if (path === `/api/v1/projects/${project.id}/updates`) return { items: [], next_cursor: null, viewer_can_write: true }
+  if (path === '/api/v1/queries/official_plugin.project_binding.list') return { status: 'succeeded', data: { project_id: project.id, can_manage: false, items: [] } }
   if (path.endsWith('/overview')) return { project, brief: null, attention: [] }
   if (path.endsWith('/folders')) return list([folder])
   if (path.endsWith('/locations')) return [{ status: 'active', execution_ready: true, host_online: true }]
@@ -53,6 +56,11 @@ async function fixture(initialDir, signedIn = false) {
       activated.add(url.searchParams.get('build'))
       response.writeHead(204)
       response.end()
+      return
+    }
+    if (path === `/api/v1/projects/${project.id}/updates/stream` && !process.env.DENY_PROJECT_STREAM) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
+      response.write('event: project.ready\ndata: {"type":"ready"}\n\n')
       return
     }
     if (path.startsWith('/api/')) {

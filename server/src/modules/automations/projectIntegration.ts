@@ -1,4 +1,4 @@
-import {operationalAlertTargets, type OperationalAlertTargetRow} from '../notifications/operationalAlertTarget.js';
+import {phdMatchNotificationSql, operationalAlertTargets, type OperationalAlertTargetRow} from '../notifications/operationalAlertTarget.js';
 import { contentOwnerOnlySql, contentReadSql } from "../access/contentAccessSql.js";
 import {
   projectAttentionRegistry,
@@ -19,6 +19,7 @@ async function snapshot(db: Queryable, identity: SpaceUserIdentity, projectId: s
       WHERE ar.space_id=$1 AND ar.project_id=$2
         AND ar.activity_type='operational_alert'
         AND ar.discarded_at IS NULL
+        AND NOT ${phdMatchNotificationSql("ar")}
         AND ${contentReadSql("activity", "ar", "$3")}
         AND ($4::boolean OR NOT ${contentOwnerOnlySql("activity", "ar")})
       ORDER BY ar.occurred_at DESC LIMIT 20`,

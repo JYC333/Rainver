@@ -1,3 +1,5 @@
+import { toast } from 'sonner'
+import { clearTabResidue } from '../../../lib/sessionResidue'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,8 +16,8 @@ vi.mock('../../../api/client', async () => {
   const actual = await vi.importActual<typeof import('../../../api/client')>('../../../api/client')
   return {
     ApiRequestError: actual.ApiRequestError,
-    projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getBoard: vi.fn(), configureBoard: vi.fn() },
-    tasksApi: { moveToColumn: vi.fn(), update: vi.fn(), create: vi.fn(), get: vi.fn(), delete: vi.fn() },
+    projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getBoard: vi.fn(), configureBoardCommand: vi.fn() },
+    tasksApi: { moveToColumn: vi.fn(), updateCommand: vi.fn(), create: vi.fn(), get: vi.fn(), delete: vi.fn() },
     agentsApi: { list: vi.fn().mockResolvedValue([]) },
   }
 })
@@ -60,7 +62,7 @@ const board: ProjectBoard = {
   project: { id: 'project-1', name: 'Thin branch mapping' },
   columns: [
     { key: 'ready', board_id: null, status_key: 'ready', label: 'Ready', wip_limit: null, count: 1 },
-    { key: 'in_progress', board_id: null, status_key: 'in_progress', label: 'In Progress', wip_limit: 2, count: 1 },
+    { key: 'in_progress', board_id: null, status_key: 'in_progress', label: 'In Progress', wip_limit: 2, count: 2 },
     { key: 'waiting_for_review', board_id: null, status_key: 'waiting_for_review', label: 'Waiting', wip_limit: null, count: 1 },
     { key: 'done', board_id: null, status_key: 'done', label: 'Done', wip_limit: null, count: 0 },
   ],
@@ -109,6 +111,7 @@ function renderBoard() {
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(projectsApi.getBoard).mockResolvedValue(board)
+  vi.mocked(tasksApi.delete).mockResolvedValue({status:'succeeded',data:{}} as never)
   vi.mocked(tasksApi.moveToColumn).mockResolvedValue({status:'succeeded',data:{}} as never)
 })
 
@@ -133,8 +136,6 @@ it('blocks column changes while a card move is pending', async () => {
   let finishMove!: () => void
   vi.mocked(tasksApi.moveToColumn).mockImplementationOnce(() =>
     new Promise(resolve => { finishMove = () => resolve({ status: 'succeeded', data: {} } as never) }))
-  const renamed = { ...board, columns: board.columns.map(column => column.key === 'ready' ? { ...column, label: 'Backlog' } : column) }
-  vi.mocked(projectsApi.configureBoard).mockResolvedValue(renamed)
   renderBoard()
   await screen.findByTestId('board-card-task-ready')
   drop('task-ready', 'in_progress')
@@ -142,7 +143,7 @@ it('blocks column changes while a card move is pending', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Rename column Ready' }))
   fireEvent.change(screen.getByLabelText('Column name'), { target: { value: 'Backlog' } })
   fireEvent.blur(screen.getByLabelText('Column name'))
-  expect(projectsApi.configureBoard).not.toHaveBeenCalled()
+  expect(projectsApi.configureBoardCommand).not.toHaveBeenCalled()
   await act(async () => finishMove())
 })
 
@@ -257,6 +258,29 @@ describe('Project Board', () => {
     expect(await screen.findByText('2 / 2')).toBeInTheDocument()
   })
 
+  it('keeps the full lane WIP warning when the filter hides its cards', async () => {
+    const columns = board.columns.map(column => column.key === 'in_progress' ? {...column, wip_limit: 1} : column)
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce({...board, columns})
+    renderBoard()
+    fireEvent.click(await screen.findByRole('button', { name: /Mine/ }))
+    const lane = within(screen.getByTestId('board-column-in_progress'))
+    expect(lane.queryAllByTestId(/^board-card-/)).toHaveLength(0)
+    expect(lane.getByText('2 / 1')).toHaveClass('text-destructive')
+  })
+
+  it('keeps Needs me membership and count together after a saved move fails to refresh', async () => {
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce(board).mockRejectedValueOnce(new Error('offline'))
+    renderBoard()
+    fireEvent.click(await screen.findByRole('button', {name: /Needs me.*1/}))
+    drop('task-waiting', 'ready')
+    await screen.findByRole('button', {name: 'Retry refresh'})
+    expect(screen.getByRole('button', {name: /Needs me.*0/})).toBeVisible()
+    expect(screen.queryByText('Decide on the baseline')).toBeNull()
+    fireEvent.click(screen.getByRole('button', {name: /Mine.*1/}))
+    expect(within(screen.getByTestId('board-column-ready')).getByText('Decide on the baseline')).toBeVisible()
+    expect(tasksApi.moveToColumn).toHaveBeenCalledTimes(1)
+  })
+
   it('narrows to the cards a filter names, with the server counts', async () => {
     renderBoard()
     fireEvent.click(await screen.findByRole('button', { name: /Agent working/ }))
@@ -353,7 +377,7 @@ describe('Project Board', () => {
     fireEvent.change(await screen.findByLabelText('What needs to be done?'), { target: { value: 'Write the summary' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create Task' }))
     await waitFor(() => expect(tasksApi.create).toHaveBeenCalledWith(
-      expect.objectContaining({ title: 'Write the summary', project_id: 'project-1', status: 'ready' }),
+      expect.objectContaining({ title: 'Write the summary', project_id: 'project-1', board_column: { column_key: 'ready', columns_revision: 'fixture' } }),
     ))
     await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
   })
@@ -397,6 +421,18 @@ describe('Project Board', () => {
     await waitFor(()=>expect(tasksApi.delete).toHaveBeenCalledWith('task-ready',expect.any(String)))
   })
 
+  it.each(['account_switched', 'read_failed'])('handles a delayed %s when opening the Task editor', async code => {
+    let reject!: (error: Error) => void
+    vi.mocked(tasksApi.get).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    renderBoard()
+    fireEvent.contextMenu(await screen.findByTestId('board-card-task-ready'))
+    fireEvent.click(await screen.findByRole('menuitem', {name: 'Edit task'}))
+    expect(tasksApi.get).toHaveBeenCalledWith('task-ready')
+    await act(async () => reject(new ApiRequestError('Task read refused', 409, code)))
+    if (code === 'account_switched') expect(screen.queryByRole('alert')).toBeNull()
+    else expect(screen.getByRole('alert')).toHaveTextContent('Task read refused')
+  })
+
   it('edits a Task in place and preserves it when the API refuses deletion', async () => {
     vi.mocked(tasksApi.get).mockResolvedValue({title:'Draft the protocol',description:'Original'} as Awaited<ReturnType<typeof tasksApi.get>>)
     renderBoard()
@@ -405,7 +441,7 @@ describe('Project Board', () => {
     await waitFor(()=>expect(screen.getByLabelText('Title')).toBeEnabled())
     fireEvent.change(screen.getByLabelText('Title'),{target:{value:'Revised title'}})
     fireEvent.click(screen.getByRole('button',{name:'Save'}))
-    await waitFor(()=>expect(tasksApi.update).toHaveBeenCalledWith('task-ready',{title:'Revised title',description:'Original'}))
+    await waitFor(()=>expect(tasksApi.updateCommand).toHaveBeenCalledWith('task-ready',{title:'Revised title',description:'Original'}))
     await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     vi.mocked(tasksApi.delete).mockRejectedValueOnce(new Error('Stop unfinished Runs first'))
     fireEvent.contextMenu(screen.getByTestId('board-card-task-ready'))
@@ -417,7 +453,7 @@ describe('Project Board', () => {
 
   it('automatically saves a changed column name on blur without Save or Cancel controls', async () => {
     const renamed={...board,columns:board.columns.map(c=>c.key==='ready'?{...c,label:'Backlog'}:c)}
-    vi.mocked(projectsApi.configureBoard).mockResolvedValue(renamed)
+    vi.mocked(projectsApi.getBoard).mockResolvedValueOnce(board).mockResolvedValue(renamed)
     renderBoard()
     fireEvent.click(await screen.findByRole('button',{name:'Rename column Ready'}))
     expect(screen.queryByRole('button',{name:'Save'})).not.toBeInTheDocument()
@@ -425,8 +461,8 @@ describe('Project Board', () => {
     fireEvent.change(screen.getByLabelText('Column name'),{target:{value:'Backlog'}})
     fireEvent.blur(screen.getByLabelText('Column name'))
     expect(await screen.findByRole('button',{name:'Rename column Backlog'})).toBeInTheDocument()
-    expect(projectsApi.configureBoard).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(projectsApi.configureBoard).mock.calls[0]![1]).toMatchObject({revision:'fixture',columns:[{key:'ready',label:'Backlog'},{key:'in_progress'},{key:'waiting_for_review'},{key:'done'}]})
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls[0]![1]).toMatchObject({revision:'fixture',columns:[{key:'ready',label:'Backlog'},{key:'in_progress'},{key:'waiting_for_review'},{key:'done'}]})
   })
 
   it('does not save unchanged or empty column names, or a cancelled edit', async () => {
@@ -441,11 +477,11 @@ describe('Project Board', () => {
     fireEvent.change(screen.getByLabelText('Column name'),{target:{value:'Unsaved'}})
     fireEvent.keyDown(screen.getByLabelText('Column name'),{key:'Escape'})
     expect(screen.getByRole('button',{name:'Rename column Ready'})).toBeInTheDocument()
-    expect(projectsApi.configureBoard).not.toHaveBeenCalled()
+    expect(projectsApi.configureBoardCommand).not.toHaveBeenCalled()
   })
 
   it('keeps a refused automatic rename for retry instead of losing the edit', async () => {
-    vi.mocked(projectsApi.configureBoard).mockRejectedValueOnce(new Error('Board changed'))
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(new Error('Board changed'))
     renderBoard()
     fireEvent.click(await screen.findByRole('button',{name:'Rename column Ready'}))
     fireEvent.change(screen.getByLabelText('Column name'),{target:{value:'Backlog'}})
@@ -454,11 +490,11 @@ describe('Project Board', () => {
     expect(screen.getByLabelText('Column name')).toHaveValue('Backlog')
     fireEvent.focus(screen.getByLabelText('Column name'))
     fireEvent.blur(screen.getByLabelText('Column name'))
-    await waitFor(()=>expect(projectsApi.configureBoard).toHaveBeenCalledTimes(2))
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
   })
 
   it('shows each column meaning and confirms edits to existing state mappings', async () => {
-    vi.mocked(projectsApi.configureBoard).mockRejectedValueOnce(new Error('Completion requirements unmet'))
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(new Error('Completion requirements unmet'))
     renderBoard()
     fireEvent.click(await screen.findByRole('button',{name:'Status meaning for Ready'}))
     fireEvent.click(screen.getByRole('option',{name:'Done'}))
@@ -466,20 +502,19 @@ describe('Project Board', () => {
     expect(dialog).toHaveTextContent('Current Tasks in this column will move')
     fireEvent.click(within(dialog).getByRole('button',{name:'Save'}))
     expect(await screen.findByRole('alert')).toHaveTextContent('Completion requirements unmet')
-    expect(projectsApi.configureBoard).toHaveBeenCalledWith('project-1',expect.objectContaining({columns:expect.arrayContaining([expect.objectContaining({key:'ready',status_key:'done'})])}),expect.any(String))
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledWith('project-1',expect.objectContaining({columns:expect.arrayContaining([expect.objectContaining({key:'ready',status_key:'done'})])}),expect.any(String))
     expect(screen.getByRole('dialog')).toBeInTheDocument()
   })
 
   it('adds from the column header and deletes with an explicit task destination', async () => {
-    vi.mocked(projectsApi.configureBoard).mockResolvedValue(board)
     renderBoard()
     fireEvent.keyDown(await screen.findByRole('button',{name:'Column actions for Ready'}),{key:'Enter'})
     fireEvent.click(await screen.findByRole('menuitem',{name:'Add column to the right'}))
     const form=screen.getByRole('form',{name:'Add column'})
     fireEvent.change(within(form).getByLabelText('Column name'),{target:{value:'Design'}})
     fireEvent.click(within(form).getByRole('button',{name:'Add column'}))
-    await waitFor(()=>expect(projectsApi.configureBoard).toHaveBeenCalledTimes(1))
-    const creation=vi.mocked(projectsApi.configureBoard).mock.calls[0]![1] as {columns:{label:string}[]}
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1))
+    const creation=vi.mocked(projectsApi.configureBoardCommand).mock.calls[0]![1] as {columns:{label:string}[]}
     expect(creation.columns.map(c=>c.label)).toEqual(['Ready','Design','In Progress','Waiting','Done'])
     await waitFor(()=>expect(screen.queryByRole('form',{name:'Add column'})).not.toBeInTheDocument())
     fireEvent.keyDown(screen.getByRole('button',{name:'Column actions for In Progress'}),{key:'Enter'})
@@ -488,17 +523,17 @@ describe('Project Board', () => {
     fireEvent.click(within(dialog).getByRole('button',{name:'Move tasks to'}))
     fireEvent.click(screen.getByRole('option',{name:'Ready'}))
     fireEvent.click(within(dialog).getByRole('button',{name:'Delete column'}))
-    await waitFor(()=>expect(projectsApi.configureBoard).toHaveBeenCalledTimes(2))
-    expect(vi.mocked(projectsApi.configureBoard).mock.calls[1]![1]).toMatchObject({moves:{in_progress:'ready'}})
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(projectsApi.configureBoardCommand).mock.calls[1]![1]).toMatchObject({moves:{in_progress:'ready'}})
   })
 
   it('reorders columns by dragging and restores their order after a refused save', async () => {
-    vi.mocked(projectsApi.configureBoard).mockRejectedValueOnce(new Error('Board changed'))
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(new Error('Board changed'))
     renderBoard()
     await screen.findByText('Draft the protocol')
     act(()=>dnd.onDragEnd?.({active:{id:'column:ready',data:{current:{type:'column',key:'ready'}}},over:{id:'done'}}))
-    await waitFor(()=>expect(projectsApi.configureBoard).toHaveBeenCalledTimes(1))
-    const body=vi.mocked(projectsApi.configureBoard).mock.calls[0]![1] as {columns:{key:string}[]}
+    await waitFor(()=>expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1))
+    const body=vi.mocked(projectsApi.configureBoardCommand).mock.calls[0]![1] as {columns:{key:string}[]}
     expect(body.columns.map(c=>c.key)).toEqual(['in_progress','waiting_for_review','done','ready'])
     await waitFor(()=>expect(screen.getAllByTestId(/^board-column-/).map(node=>node.dataset.testid)).toEqual(['board-column-ready','board-column-in_progress','board-column-waiting_for_review','board-column-done']))
   })
@@ -521,3 +556,102 @@ it('keeps canonical completion refusal metadata usable by the Board confirmation
  });
  expect(blockedCompletion(refusal)).toEqual(['required_output:report']);
 });
+
+it('retries only the Board read after a committed reorder', async () => {
+  const reordered = [board.columns[1]!, board.columns[2]!, board.columns[3]!, board.columns[0]!]
+  vi.mocked(projectsApi.getBoard).mockResolvedValueOnce(board)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue({ ...board, columns: reordered, columns_revision: 'after' })
+  renderBoard()
+  await screen.findByText('Draft the protocol')
+  act(() => dnd.onDragEnd?.({active:{id:'column:ready',data:{current:{type:'column',key:'ready'}}},over:{id:'done'}}))
+  const retry = await screen.findByRole('button', {name:'Retry refresh'})
+  expect(screen.getAllByTestId(/^board-column-/).at(-1)).toHaveAttribute('data-testid','board-column-ready')
+  fireEvent.click(retry)
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+  expect(projectsApi.getBoard).toHaveBeenCalledTimes(3)
+})
+
+it.each(['rename','create'])('retains the selected column and revision across refresh during %s', async mode => {
+  const initial = {...board, columns: board.columns.map((c,i) => i === 0 ? {...c,key:'custom-ready',board_id:'custom-board'} : c)}
+  const newer = {...initial, columns_revision:'later', project:{...board.project,name:'Refreshed Project'}}
+  vi.mocked(projectsApi.getBoard).mockResolvedValueOnce(initial).mockResolvedValue(newer)
+  const conflict = new ApiRequestError('Board columns changed',409)
+  renderBoard()
+  if (mode === 'rename') {
+    fireEvent.click(await screen.findByRole('button',{name:'Rename column Ready'}))
+    fireEvent.change(screen.getByLabelText('Column name'),{target:{value:'Drafts'}})
+  } else {
+    fireEvent.click(await screen.findByRole('button',{name:'New Task in Ready'}))
+    fireEvent.change(screen.getByLabelText('What needs to be done?'),{target:{value:'Synthetic task'}})
+  }
+  fireEvent.focus(window)
+  await screen.findByText('Refreshed Project')
+  if (mode === 'rename') {
+    vi.mocked(projectsApi.configureBoardCommand).mockRejectedValueOnce(conflict)
+    fireEvent.blur(screen.getByLabelText('Column name'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Board columns changed')
+    expect(projectsApi.getBoard).toHaveBeenCalledTimes(3)
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledWith('project-1',expect.objectContaining({
+      revision:'fixture',columns:expect.arrayContaining([expect.objectContaining({key:'custom-ready',label:'Drafts'})])
+    }),expect.any(String))
+    expect(projectsApi.configureBoardCommand).toHaveBeenCalledTimes(1)
+  } else {
+    vi.mocked(tasksApi.create).mockRejectedValueOnce(conflict)
+    fireEvent.click(screen.getByRole('button',{name:'Create Task'}))
+    await waitFor(() => expect(projectsApi.getBoard).toHaveBeenCalledTimes(3))
+    expect(tasksApi.create).toHaveBeenCalledTimes(1)
+    const [body] = vi.mocked(tasksApi.create).mock.calls[0]!
+    expect(body.board_column).toEqual({column_key:'custom-ready',columns_revision:'fixture'})
+    expect(body).not.toHaveProperty('board_id')
+    expect(body).not.toHaveProperty('column_id')
+    expect(screen.getByRole('dialog')).toBeVisible()
+  }
+})
+
+describe.each(['reorder', 'create', 'delete'] as const)('pending Board %s', write => {
+  it.each([
+    ['switch', 'success'], ['switch', 'conflict'],
+    ['unmount', 'success'], ['unmount', 'conflict'],
+    ['mounted', 'account_switched'],
+  ])('handles %s before %s settles', async (lifecycle, result) => {
+    const command = {reorder: projectsApi.configureBoardCommand, create: tasksApi.create, delete: tasksApi.delete}[write]
+    let succeed!: () => void
+    let reject!: (error: Error) => void
+    vi.mocked(command).mockImplementationOnce(() => new Promise<never>((resolve, fail) => {
+      succeed = () => resolve({status: 'succeeded', data: {}} as never)
+      reject = fail
+    }))
+    const view = renderBoard()
+    await screen.findByTestId('board-card-task-ready')
+    if (write === 'create') {
+      fireEvent.click(screen.getByRole('button', {name: 'New Task in Ready'}))
+      fireEvent.change(screen.getByLabelText('What needs to be done?'), {target: {value: 'Pending task'}})
+      fireEvent.click(screen.getByRole('button', {name: 'Create Task'}))
+    } else if (write === 'delete') {
+      fireEvent.contextMenu(screen.getByTestId('board-card-task-ready'))
+      fireEvent.click(await screen.findByRole('menuitem', {name: 'Delete task'}))
+      fireEvent.click(screen.getByRole('button', {name: 'Delete task'}))
+    } else {
+      act(() => dnd.onDragEnd?.({active: {data: {current: {type: 'column', key: 'ready'}}}, over: {id: 'done'}}))
+      // A foreground refresh is now owed. A stale write must not drain it.
+      fireEvent.focus(window)
+    }
+    expect(command).toHaveBeenCalledTimes(1)
+    if (lifecycle === 'switch') clearTabResidue()
+    if (lifecycle === 'unmount') view.unmount()
+    await act(async () => {
+      if (result === 'success') succeed()
+      else reject(new ApiRequestError('Late refusal', 409, result))
+    })
+    expect(projectsApi.getBoard).toHaveBeenCalledTimes(1)
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    if (lifecycle !== 'unmount') {
+      if (write === 'reorder') expect(screen.getAllByTestId(/^board-column-/).at(-1)).toHaveAttribute('data-testid', 'board-column-ready')
+      else expect(screen.getByRole('dialog')).toBeVisible()
+    }
+  })
+})

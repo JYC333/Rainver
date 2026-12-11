@@ -50,11 +50,14 @@ export const calendarRangeSchema = z.object({
   end_date: date,
   time_zone: timeZone,
   limit: z.number().int().min(1).max(200),
+  cursor: z.string().max(1024).optional(),
   offset: z.number().int().min(0).max(2147483647),
-}).strict().refine(range => range.start_date < range.end_date, "End date must be after start date");
+}).strict().refine(range => range.cursor === undefined || range.offset === 0, "Use cursor or offset")
+  .refine(range => range.start_date < range.end_date, "End date must be after start date");
 
 export const calendarListSchema = z.object({
   items: z.array(calendarEventSchema),
+  next_cursor: z.string().nullable().optional(),
   next_offset: z.number().int().nullable(),
 }).strict();
 

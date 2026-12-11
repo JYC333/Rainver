@@ -40,7 +40,7 @@ describe('Project private Gmail (legacy selections)', () => {
     render(view())
     expect(await screen.findByRole('button', { name: 'Read' })).toBeEnabled()
     expect(screen.getByText('Earlier selected threads')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Open Gmail monitoring' })).toHaveAttribute('href', '/sources/access')
+    expect(screen.getByRole('link', { name: 'Open Gmail monitoring' })).toHaveAttribute('href', '/connectors?gmailSpace=space-a#gmail')
     expect(screen.queryByRole('search')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Search' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Select' })).not.toBeInTheDocument()
@@ -109,7 +109,7 @@ describe('Project private Gmail (legacy selections)', () => {
     vi.mocked(gmailApi.connections).mockResolvedValue({ configured: true, connections: [connection('c1', 'reauth_required')] })
     render(view())
     expect(await screen.findByText(/Google no longer accepts this connection/)).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Manage Gmail connections' })).toHaveAttribute('href', '/sources/access')
+    expect(screen.getByRole('link', { name: 'Manage Gmail connections' })).toHaveAttribute('href', '/connectors#gmail')
     expect(screen.queryByLabelText('Search your mail')).not.toBeInTheDocument()
   })
 

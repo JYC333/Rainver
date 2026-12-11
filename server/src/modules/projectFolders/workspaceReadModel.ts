@@ -1,4 +1,6 @@
+import { decodeKeyset, encodeKeyset } from '../routeUtils/keyset.js';
 import {checkpointRecoveryProjectionSql} from './workspaceCheckpointState.js';
+import {workspaceContinuationActiveSql,workspaceMergeBlockerSql,workspaceVerificationPauseSql} from './workspaceIntegrationProgress.js';
 import {canWriteProject} from '../projects/access.js';
 import {WorkspaceChangeViewSchema,WorkspaceRetentionSchema,type WorkspaceChangeView,type WorkspaceRetention} from '@rainver/protocol';
 import {projectAttentionRegistry,type ProjectAttentionAdapter,type ProjectAttentionItem} from '../projects/attentionRegistry.js';
@@ -12,20 +14,10 @@ type ChangeFilter={where:string;params:unknown[];limit?:number;cursor?:string|nu
 export type VisibleWorkspaceChange={change:WorkspaceChangeView;run:{id:string;status:string;agent_id:string|null}};
 export type VisibleWorkspaceChangePage={entries:VisibleWorkspaceChange[];next_cursor:string|null};
 
-/** Opaque keyset cursor. It only ever names a row the reader was shown. */
-export function encodeKeyset(values:readonly string[]){return Buffer.from(JSON.stringify(values)).toString('base64url');}
-export function decodeKeyset(cursor:string,size:number):string[]{
- try{
-  const value=JSON.parse(Buffer.from(cursor,'base64url').toString('utf8'));
-  if(Array.isArray(value)&&value.length===size&&value.every(v=>typeof v==='string'&&v.length>0&&v.length<=64))return value as string[];
- }catch{/* fall through */}
- throw new HttpError(422,'Invalid cursor');
-}
-
 /** Host ownership, the origin Run's unwithheld body and every contributing
  * Run's (workspaceContributors), as SQL, so hidden rows are dropped before
  * LIMIT and never use up a reader's page. */
-function visibleChangeSql(userExpr:string,change='c',origin='origin'){
+export function visibleChangeSql(userExpr:string,change='c',origin='origin'){
  return `(h.kind<>'remote' OR h.owner_user_id=${userExpr}) AND ${runBodyReadableSql(origin,userExpr)} AND ${workspaceContributorsReadableSql(change,userExpr)}`;
 }
 
@@ -61,15 +53,20 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
   w.id AS workspace_id,w.generation,w.workspace_location_id,w.parent_workspace_id,w.target_ref,c.base_commit,c.source_commit,
   w.inventory_json AS inventory,w.state AS workspace_state,w.baseline_mode,w.cleanup_state,w.cleanup_json,w.retention_json,w.project_id,m.id AS integration_id,m.revision AS integration_revision,m.status AS integration_status,m.attempt_id,
   m.onto_commit,m.task_commit AS candidate_commit,m.merged_commit,m.detail_json->'lifecycle' AS lifecycle,
+  CASE WHEN m.id IS NOT NULL OR c.state IN ('ready','integrating','blocked')
+   THEN to_char(COALESCE(m.completed_at,GREATEST(m.updated_at,c.updated_at)) AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END AS integration_at,
   CASE WHEN m.resolution_run_id IS NOT NULL AND EXISTS(SELECT 1 FROM runs repair WHERE repair.id=m.resolution_run_id AND repair.space_id=c.space_id AND ${runBodyReadableSql('repair',user)})
    THEN m.resolution_run_id ELSE NULL END AS resolution_run_id,
   CASE WHEN EXISTS(SELECT 1 FROM execution_workspace_runs blocked WHERE blocked.change_set_id=c.id AND blocked.checkpoint_state='blocked')
-   THEN COALESCE(m.detail_json,'{}'::jsonb)||c.verification_json||'{"checkpoint_blocked":true}'::jsonb ELSE COALESCE(m.detail_json,c.verification_json) END-'checkpoint_recovery'||${checkpointRecoveryProjectionSql('c')} AS integration_detail,
+   THEN COALESCE(m.detail_json,'{}'::jsonb)||c.verification_json||'{"checkpoint_blocked":true}'::jsonb ELSE COALESCE(m.detail_json,c.verification_json) END-'checkpoint_recovery'
+   ||${checkpointRecoveryProjectionSql('c')}||CASE WHEN ${workspaceContinuationActiveSql} THEN '{"continuation_active":true}'::jsonb ELSE '{}'::jsonb END
+   ||jsonb_strip_nulls(jsonb_build_object('verification_pause',${workspaceVerificationPauseSql})) AS integration_detail,
   CASE WHEN c.state<>'integrated' THEN NULL WHEN w.parent_workspace_id IS NULL THEN 'target'
    WHEN EXISTS(SELECT 1 FROM workspace_change_sets adopter WHERE adopter.workspace_id=w.parent_workspace_id AND adopter.space_id=c.space_id
     AND jsonb_typeof(adopter.verification_json->'adopted_child_change_ids')='array' AND (adopter.verification_json->'adopted_child_change_ids') ? c.id) THEN 'parent'
    ELSE 'parent_unverified' END AS landing,
   COALESCE((h.capabilities_json->>'native_workspace_integration')::boolean,false) AS native_integration,
+  ${workspaceMergeBlockerSql} AS merge_blocker,
   to_json(c.updated_at)#>>'{}' AS change_updated_at,${unfinished?`NOT ${unfinished}`:'false'} AS cleanup_only
   FROM workspace_change_sets c
   JOIN execution_workspaces w ON w.id=c.workspace_id AND w.space_id=c.space_id JOIN hosts h ON h.id=w.execution_host_id
@@ -85,6 +82,8 @@ export async function readVisibleWorkspaceChanges(db:Queryable,spaceId:string,us
   // than the frozen source. Keep them in durable evidence, not shared progress.
   if(publicView.integration_detail&&typeof publicView.integration_detail==='object'){
    const {agent_repair:_,human_resolution:__,previous_detail:___,submitted_commit:____,abandon_reason:_____,verification_request:______,agent_verification_basic:_______,verification_setup_runs:________,completed_repair_runs:_________,reply_owner_run_id:__________,inline_phase_state:___________,verification_diagnostics:____________,native_request:_____________,native_submission:______________,native_publication_handoff:_______________,...progress}=publicView.integration_detail as Record<string,unknown>;
+   delete progress.background_merge_run_id;
+   delete progress.native_target_retry_run_id;
    publicView.integration_detail=progress;
   }
   const project=String(project_id);

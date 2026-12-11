@@ -1,5 +1,7 @@
 import { TurnPartSchema } from "@rainver/protocol";
 import { createThreadEventNormalizer } from "../src/modules/hosts/threadEventNormalization.js";
+import { outputRef } from "../src/modules/hosts/runOutputDelivery.js";
+import { linkedOutputRefs } from "../src/modules/runs/turnOutputs.js";
 import { describe, expect, it } from "vitest";
 import {
   appendActionPreviewParts,
@@ -21,6 +23,73 @@ function runRow(row: Partial<RunEventRow> & { event_index: number; event_type: s
 }
 
 describe("turn projection", () => {
+  it("marks a successful update of the same Host call as recovered without carrying its failed output", () => {
+    const event = (event_index: number, status: string, launch_id = "launch-a", tool_call_id = "same") => hostRow({
+      event_index, event_type: "tool_activity_finished", tool_call_id, tool_name: "read", status, launch_id,
+      ...(status === "failed" ? { tool_result_summary: "Failed output", tool_details_json: { error: "Old error", exit_code: 1 } } : {}),
+    });
+    const turn = projectHostThreadTurn([
+      event(0, "failed"), event(1, "completed", "launch-b"),
+      event(2, "in_progress"), event(3, "completed"), event(4, "failed", "launch-a", "other"),
+      event(5, "completed", "launch-a", "separate"),
+    ]);
+    expect(turn.parts).toMatchObject([
+      { status: "succeeded", recovered: true, output: null },
+      { status: "succeeded" },
+      { status: "failed" },
+      { status: "succeeded" },
+    ]);
+    expect(turn.parts[1]).not.toHaveProperty("recovered");
+    expect(turn.parts[3]).not.toHaveProperty("recovered");
+    expect(JSON.stringify(turn.parts[0])).not.toContain("Old error");
+    expect(TurnPartSchema.safeParse(turn.parts[0]).success).toBe(true);
+  });
+
+  it("marks recovery in a managed call only when its successful event refers to the failed call", () => {
+    const event = (event_index: number, event_type: string, call_id: string, attempt_number = 1) => runRow({
+      event_index, event_type, attempt_number, metadata_json: { call_id, tool_name: "query" },
+    });
+    const turn = projectRunEventTurn([
+      event(0, "tool_call_failed", "retry"), event(1, "tool_call_failed", "unrelated"),
+      event(2, "tool_call_started", "retry"), event(3, "tool_call_completed", "retry"),
+      event(4, "tool_call_completed", "different"), event(5, "tool_call_completed", "unrelated", 2),
+    ]);
+    expect(turn.parts).toMatchObject([{ status: "succeeded", recovered: true }, { status: "failed" },
+      { status: "succeeded" }, { status: "succeeded" }]);
+    expect(turn.parts[2]).not.toHaveProperty("recovered");
+    expect(turn.parts[3]).not.toHaveProperty("recovered");
+  });
+
+  it("uses only the saved reply's output reference even when a Host wrote identical text", () => {
+    const replyText = "[Report](/__run_output__/report.txt)";
+    const row = hostRow({ event_index: 0, event_type: "assistant_text", text: replyText, launch_id: "launch-b" });
+    expect(projectHostThreadTurn([row], { replyText }).parts).toEqual([{ type: "text", index: 0, text: replyText }]);
+    expect(projectHostThreadTurn([row], { replyText, replyOutputRef: outputRef("launch-a") }).parts).toEqual([
+      { type: "text", index: 0, text: replyText, output_ref: outputRef("launch-a") },
+    ]);
+  });
+
+  it("keeps each launch's text its own part, bound to that launch's outputs", () => {
+    const [a, b] = ["launch-a", "launch-b"];
+    const turn = projectHostThreadTurn([
+      hostRow({ event_index: 0, event_type: "assistant_text", text: "See ", launch_id: a }),
+      hostRow({ event_index: 1, event_type: "assistant_text", text: "[a](/__run_output__/p.png)", launch_id: a }),
+      hostRow({ event_index: 2, event_type: "assistant_text", text: "Now [b](/__run_output__/p.png)", launch_id: b }),
+      hostRow({ event_index: 3, event_type: "assistant_text", text: " legacy", launch_id: null }),
+    ], { replyText: "Final" });
+    const text = turn.parts.filter((part) => part.type === "text");
+    expect(text.map((part) => [part.text, part.output_ref])).toEqual([
+      ["See [a](/__run_output__/p.png)", outputRef(a)],
+      ["Now [b](/__run_output__/p.png)", outputRef(b)],
+      [" legacy", undefined],
+      ["Final", undefined],
+    ]);
+    // Opaque: the nonce itself is never in a part.
+    expect(JSON.stringify(turn.parts)).not.toContain(a);
+    for (const part of turn.parts) expect(TurnPartSchema.safeParse(part).success).toBe(true);
+    expect(linkedOutputRefs(turn.parts)).toEqual([outputRef(a), outputRef(b)]);
+  });
+
   it("keeps interleaved native subagent results and tools attributable through replay", () => {
     const normalizer = createThreadEventNormalizer();
     const send = (sessionId: string, update: Record<string, unknown>) => normalizer.pushAcpProtocolEvent({

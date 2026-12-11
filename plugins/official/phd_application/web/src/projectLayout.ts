@@ -13,4 +13,6 @@ export default {
   ],
   gmailUpdates: { entry: 'board', detailParam: 'record' },
   areas: [],
+  // The same Applications views, signed in, without the Rainver Shell.
+  standalone: { path: 'apply', home: 'board', title: 'plugin_phd_application.phd_project_type' },
 } as const;

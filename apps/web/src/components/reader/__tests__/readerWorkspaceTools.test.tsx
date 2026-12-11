@@ -2,13 +2,14 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { forwardRef, useImperativeHandle } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderAnnotation, ReaderDocumentPayload } from '../../../types/api'
+import { clearSessionResidue } from '../../../lib/sessionResidue'
 
 const api = vi.hoisted(() => ({
   getPosition: vi.fn(), putPosition: vi.fn(), getAppearance: vi.fn(), putAppearance: vi.fn(),
   deleteAnnotation: vi.fn(), updateAnnotation: vi.fn(), listThreads: vi.fn(), createAnnotation: vi.fn(),
 }))
 vi.mock('../../../api/client', () => ({ readerApi: api }))
-const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
+const toasts = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), dismiss: vi.fn() }))
 vi.mock('sonner', () => ({ toast: toasts }))
 const reader = vi.hoisted(() => ({ props: null as null | Record<string, unknown> }))
 const handle = vi.hoisted(() => ({
@@ -42,7 +43,7 @@ const selection = { quoteText: 'Alpha', selectionRect: null, anchorDraft: { quot
 function Harness({ document = doc(), initial = [] as ReaderAnnotation[] }) {
   // Owns the list like the page wrappers do.
   const [items, setItems] = (globalThis as unknown as { React: typeof import('react') }).React.useState(initial)
-  return <ReaderWorkspace document={document} annotations={items} onAnnotationsChange={setItems} />
+  return <ReaderWorkspace userId={null} document={document} annotations={items} onAnnotationsChange={setItems} />
 }
 
 beforeEach(async () => {
@@ -84,9 +85,25 @@ describe('annotation feedback and undo', () => {
     await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Annotation removed', expect.anything()))
     expect(within(notebook()).queryByRole('button', { name: /Quote ann-1/ })).not.toBeInTheDocument()
     expect(lastToastAction().label).toBe('Undo')
-    await act(async () => lastToastAction().onClick())
+    const undo = lastToastAction()
+    await act(async () => { undo.onClick(); undo.onClick() })
     expect(api.updateAnnotation).toHaveBeenCalledWith('ann-1', { status: 'active' })
+    expect(api.updateAnnotation).toHaveBeenCalledOnce()
     expect(await within(notebook()).findByRole('button', { name: /Quote ann-1/ })).toBeInTheDocument()
+  })
+
+  it.each(['leave the Reader', 'end the session'])('does not restore an annotation after users %s', async boundary => {
+    window.localStorage.setItem('rainver:reader-layout', JSON.stringify({ inspector: true }))
+    api.deleteAnnotation.mockResolvedValue(null)
+    const view = render(<Harness initial={[annotation('ann-1')]} />)
+    fireEvent.click(within(notebook()).getByRole('button', { name: /Quote ann-1/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove annotation' }))
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Annotation removed', expect.anything()))
+    const undo = lastToastAction()
+    if (boundary === 'leave the Reader') view.unmount()
+    else act(() => clearSessionResidue())
+    await act(async () => undo.onClick())
+    expect(api.updateAnnotation).not.toHaveBeenCalled()
   })
 
   it('does not put a restored annotation into a document opened since', async () => {
@@ -232,7 +249,7 @@ describe('Reader panel width preferences', () => {
 
 describe('Reader keyboard customization', () => {
   it('uses the new key immediately, rejects conflicts and restores defaults', async () => {
-    render(<ReaderWorkspace document={doc()} annotations={[]} onAnnotationsChange={() => {}} />)
+    render(<ReaderWorkspace userId={null} document={doc()} annotations={[]} onAnnotationsChange={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'Keyboard shortcuts' }))
     const key = screen.getByRole('textbox', { name: /Enter or leave focus mode/ })
     fireEvent.change(key, { target: { value: 'x' } })

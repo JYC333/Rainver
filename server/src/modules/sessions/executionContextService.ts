@@ -1,6 +1,7 @@
 import { ConversationExecutionContextError } from "./executionContextError.js";
 export { ConversationExecutionContextError } from "./executionContextError.js";
 import { prepareConversationParticipants } from "./conversationParticipantSelection.js";
+import { conversationRuntimeDefaults } from "./conversationDefaults.js";
 import { PgRoomRepository } from "../rooms/repository.js";
 import { PgConversationBackendRepository } from "./conversationBackendRepository.js";
 import { reconcileSavedSessionConfig } from "./sessionConfig.js";
@@ -20,7 +21,7 @@ import type {
   ConversationRuntimeSelection,
   ConversationRuntimeChoice,
 } from "@rainver/protocol";
-import { withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
+import { isUniqueViolation, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
 import { assertProjectWriter, lockProjectAudience } from "../projects/access.js";
 import { PgHostRepository } from "../hosts/repository.js";
 import {locationIsOnline,runtimeAvailability,hostInstallationAvailability} from "./executionRuntimeAvailability.js";
@@ -244,9 +245,8 @@ export class ConversationExecutionContextService {
           && candidate.workspace_mode !== null
           && hostInstallationAvailability(host, candidate.runtime_key, candidate.runtime_installation).usable,
         );
-        const preferred = defaultProfileId
-          ? candidates.find(candidate => candidate.id === defaultProfileId)
-          : candidates.find(candidate => candidate.is_default);
+        const preferred = candidates.find(candidate => candidate.id === defaultProfileId)
+          ?? candidates.find(candidate => candidate.is_default);
         const candidate = preferred ?? (candidates.length === 1 ? candidates[0] : undefined);
         if (!candidate) {
           throw new ConversationExecutionContextError(
@@ -297,7 +297,11 @@ export class ConversationExecutionContextService {
             workspace_mode: primary.kind,
             workspace_location_id: primary.locationId,
           })).find(option => option.runtime_profile_id === participant.id);
-          await backends.saveSessionConfig(identity.spaceId,session.id,participant.agent_id,reconcileSavedSessionConfig(initialDefault.session_config,option?.session_config_options??[],option?.runtime_key).selections);
+          const selections = reconcileSavedSessionConfig(
+            initialDefault.session_config, option?.session_config_options ?? [],
+            "participating" in initialDefault ? option?.runtime_key : undefined,
+          ).selections;
+          await backends.saveSessionConfig(identity.spaceId, session.id, participant.agent_id, selections);
         }
         const thread = await threads.getOrCreateForConversationAgent({
           executionHostId: host.id,
@@ -497,6 +501,9 @@ export class ConversationExecutionContextService {
         visibleParticipantAgentIds.push(agentId);
       }
     }
+    const defaults = context.state === "initialized" ? [] : await conversationRuntimeDefaults(
+      this.pool, session, visibleParticipantAgentIds, roomDefaults,
+    );
     const rawRuntimeProfiles = (await Promise.all(
       visibleParticipantAgentIds.map((agentId) => repository.listRuntimeProfiles(identity.spaceId, agentId, session.project_id, workspaceIndependent)),
     )).flat();
@@ -518,6 +525,7 @@ export class ConversationExecutionContextService {
         else if (pinned) rawRuntimeProfiles.push(pinned);
       }
     }
+    const defaultProfiles = new Map(defaults.map(item => [item.agent_id, item.runtime_profile_id]));
     const availableRuntimeProfiles: ConversationExecutionRuntimeProfile[] = rawRuntimeProfiles.map((profile) => {
       const host = profile.execution_host_id
         ? hosts.find((candidate) => candidate.id === profile.execution_host_id) ?? null
@@ -541,11 +549,19 @@ export class ConversationExecutionContextService {
         workspace_mode: profile.workspace_mode,
         workspace_location_id: location?.id ?? null,
         retained_binding: retainedBindings.get(profile.agent_id)===profile.id,
-        preferred: roomDefaults.find(item=>item.agent_id===profile.agent_id)?.runtime_profile_id ? roomDefaults.find(item=>item.agent_id===profile.agent_id)?.runtime_profile_id===profile.id : profile.is_default,
+        preferred: profile.is_default,
         usable: availability.usable,
         reason: availability.reason,
       } satisfies ConversationExecutionRuntimeProfile;
     });
+    const defaultHosts = new Map(availableRuntimeProfiles.filter(profile =>
+      profile.usable && defaultProfiles.get(profile.agent_id) === profile.runtime_profile_id,
+    ).map(profile => [profile.agent_id, profile.execution_host_id]));
+    for (const profile of availableRuntimeProfiles) {
+      if (defaultHosts.has(profile.agent_id) && defaultHosts.get(profile.agent_id) === profile.execution_host_id) {
+        profile.preferred = defaultProfiles.get(profile.agent_id) === profile.runtime_profile_id;
+      }
+    }
     // A disabled reusable profile must not hide a still-valid installation
     // reported by the Host; initialization may materialize a fresh enabled one.
     const existingTargets = new Set(rawRuntimeProfiles.filter((profile) => profile.enabled)
@@ -830,7 +846,7 @@ export class ConversationExecutionContextService {
         ...target, runtime_profile_id: binding.runtime_profile_id,
       }))
         .find(option=>option.runtime_profile_id===binding.runtime_profile_id)?.session_config_options??[];
-      const effectiveConfig = reconcileSavedSessionConfig(await backends.sessionConfig(identity.spaceId,session.id,binding.agent_id),options);
+      const effectiveConfig = reconcileSavedSessionConfig(await backends.sessionConfig(identity.spaceId,session.id,binding.agent_id),options,target.runtime_key);
       runtimes.push({
         session_config: effectiveConfig.selections,
         session_config_dropped: effectiveConfig.dropped.length>0,
@@ -1071,8 +1087,4 @@ function initializedBlockReason(
     return `Pinned CLI runtime for Agent '${unavailable.agentName}' is unavailable${unavailable.reason ? `: ${unavailable.reason}` : ""}`;
   }
   return null;
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === "23505");
 }

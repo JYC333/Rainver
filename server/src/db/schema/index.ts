@@ -28,7 +28,6 @@ export * from "./evolvableAssets.js";
 export * from "./experiments.js";
 export * from "./graph.js";
 export * from "./importedSessions.js";
-export * from "./importedHistorySummaries.js";
 export * from "./inquiry.js";
 export * from "./inquirySignals.js";
 export * from "./interestProfiles.js";

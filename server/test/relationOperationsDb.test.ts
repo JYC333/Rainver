@@ -39,6 +39,24 @@ it('keeps affiliation acceptance canonical and writes no active edge when propos
  expect((await db.pool.query('SELECT proposal_type FROM proposals WHERE id=$1',[result.json().data.id])).rows).toEqual([{proposal_type:'object_relation_create'}]);
  expect((await db.pool.query('SELECT id FROM object_relations')).rows).toEqual([]);
 });
+it('rejects invalid end dates through the public action before drafting an archive',async()=>{
+ const p=await call('relation.person.create',{title:'Ada',project_id:project});expect(p.statusCode,p.body).toBe(201);
+ const o=await call('relation.organization.create',{title:'Institute',project_id:project});expect(o.statusCode,o.body).toBe(201);
+ const id=randomUUID();
+ await db.pool.query(
+  `INSERT INTO object_relations(id,space_id,from_object_id,to_object_id,link_type,status,metadata_json,created_by_user_id,created_at,updated_at)
+    VALUES($1,$2,$3,$4,'affiliated_with','active',$5::jsonb,$6,now(),now())`,
+  [id,space,p.json().data.id,o.json().data.id,JSON.stringify({start_date:'2027-01-01'}),owner],
+ );
+ const input={affiliation_id:id,end_date:'2026-12-01'};
+ const reversed=await call('relation.affiliation.end.propose',input);
+ expect(reversed.statusCode,reversed.body).toBe(422);
+ await db.pool.query("UPDATE object_relations SET metadata_json=jsonb_build_object('start_date','2019'::text) WHERE id=$1",[id]);
+ const malformed=await call('relation.affiliation.end.propose',input);
+ expect(malformed.statusCode,malformed.body).toBe(422);
+ expect((await db.pool.query("SELECT id FROM proposals WHERE proposal_type='object_relation_delete'")).rows).toEqual([]);
+});
+
 it('replays deletion through the surviving owned root and hides the receipt after membership revocation',async()=>{
  const p=await call('relation.person.create',{title:'Ada',project_id:project});expect(p.statusCode,p.body).toBe(201);
  const identity=await call('relation.identity.create',{object_id:p.json().data.id,id_type:'email',id_value:'ada@test.invalid'});expect(identity.statusCode,identity.body).toBe(201);

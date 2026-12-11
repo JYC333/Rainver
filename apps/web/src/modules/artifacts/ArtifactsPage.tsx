@@ -1,3 +1,5 @@
+import { useAppTranslation } from '../../i18n'
+import { formatDateTime } from '../../i18n/format'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -25,11 +27,16 @@ import { ScopeBadge } from '../../components/ScopeBadge'
 import { ProjectFolderSelectors } from '../../components/ProjectFolderSelectors'
 import { TechnicalIdField } from '../../components/TechnicalIdField'
 
-function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
+const MAX_CALIBRATION_DRAFTS = 10
+
+function reportLimit(value: string, fallback: number, max: number): number {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? Math.max(1, Math.min(max, Math.trunc(number))) : fallback
 }
 
 export default function ArtifactsPage() {
+  // Keep displayed timestamps in sync with the application language.
+  useAppTranslation()
   const { activeSpaceId, userId } = useSpace()
   return <ScopedArtifacts key={`${activeSpaceId}:${userId}`} />
 }
@@ -38,12 +45,20 @@ function ScopedArtifacts() {
   const { activeSpaceId, activeSpaceName } = useSpace()
   const [searchParams, setSearchParams] = useSearchParams()
   const projectFilter = searchParams.get('project_id') ?? ''
-  const artifactTypeFilter = searchParams.get('artifact_type') ?? ''
+  const artifactTypeFilter = searchParams.get('artifact_type')?.trim() ?? ''
   const folderFilter = searchParams.get('project_folder_id') ?? ''
 
+  const typeScope = JSON.stringify([projectFilter, folderFilter])
+  const [knownTypes, setKnownTypes] = useState<{ scope: string; values: string[] }>({ scope: typeScope, values: [] })
   const [items, setItems] = useState<Artifact[]>([])
   const [loading, setLoading] = useState(true)
   const [fType, setFType] = useState(artifactTypeFilter)
+  const pageScope = JSON.stringify([typeScope, fType])
+  const [page, setPage] = useState({ scope: pageScope, offset: 0 })
+  const [total, setTotal] = useState(0)
+  const offset = page.scope === pageScope ? page.offset : 0
+  const pageSize = 100
+  const goToPage = (offset: number) => setPage({ scope: pageScope, offset })
   const [windowDays, setWindowDays] = useState('30')
   const [diagnosticLimit, setDiagnosticLimit] = useState('200')
   const [createDiagnosticsPacket, setCreateDiagnosticsPacket] = useState(false)
@@ -76,6 +91,7 @@ function ScopedArtifacts() {
   const load = useCallback(async () => {
     if (!activeSpaceId) {
       setItems([])
+      setTotal(0)
       setLoading(false)
       return
     }
@@ -83,22 +99,38 @@ function ScopedArtifacts() {
     setLoading(true)
     try {
       const p = await artifactsApi.list({
-        limit: 100,
+        limit: pageSize,
+        offset,
         artifact_type: fType.trim() || undefined,
         project_id: projectFilter || undefined,
         project_folder_id: folderFilter || undefined,
       })
       if (request !== listRequest.current) return
       setItems(p.items)
+      setTotal(p.total)
+      if (offset > 0 && offset >= p.total) {
+        setPage({ scope: pageScope, offset: Math.floor(Math.max(0, p.total - 1) / pageSize) * pageSize })
+      }
+      setKnownTypes(previous => ({
+        scope: typeScope,
+        values: [...new Set([
+          ...(previous.scope === typeScope ? previous.values : []),
+          ...p.items.map(item => item.artifact_type),
+        ])],
+      }))
     } catch (e) {
       if (request !== listRequest.current) return
       toast.error(errMsg(e))
       setItems([])
+      setTotal(0)
     } finally {
       if (request === listRequest.current) setLoading(false)
     }
-  }, [fType, projectFilter, folderFilter, activeSpaceId])
+  }, [fType, projectFilter, folderFilter, activeSpaceId, typeScope, offset, pageScope, pageSize])
 
+  useEffect(() => {
+    setPage(previous => previous.scope === pageScope ? previous : { scope: pageScope, offset: 0 })
+  }, [pageScope])
   useEffect(() => { setFType(artifactTypeFilter) }, [artifactTypeFilter])
   useEffect(() => { load() }, [load])
 
@@ -115,8 +147,10 @@ function ScopedArtifacts() {
     return `/artifacts/${id}${folderFilter ? `?project_folder_id=${encodeURIComponent(folderFilter)}` : ''}`
   }
 
-  const types = Array.from(new Set(items.map(a => a.artifact_type))).sort()
-  const typeOptions = types
+  const typeOptions = [...new Set([
+    ...(knownTypes.scope === typeScope ? knownTypes.values : []),
+    fType,
+  ])].filter(Boolean).sort()
 
   async function dl(id: string) {
     try {
@@ -124,6 +158,7 @@ function ScopedArtifacts() {
       toast.success('Download started')
     } catch (e) {
       if (isNotFoundError(e)) {
+        toast.error('This artifact is no longer available to export.')
         setItems(current => current.filter(item => item.id !== id))
         await load()
       } else toast.error(errMsg(e))
@@ -135,11 +170,9 @@ function ScopedArtifacts() {
     setGeneratedArtifactId(null)
     setGeneratedProposalId(null)
     try {
-      const windowValue = Number(windowDays)
-      const limitValue = Number(diagnosticLimit)
       const result = await knowledgeApi.diagnosticsReport({
-        window_days: Number.isFinite(windowValue) && windowValue > 0 ? windowValue : 30,
-        limit: Number.isFinite(limitValue) && limitValue > 0 ? limitValue : 200,
+        window_days: reportLimit(windowDays, 30, 365),
+        limit: reportLimit(diagnosticLimit, 200, 1000),
         create_packet: createDiagnosticsPacket,
       })
       setGeneratedArtifactId(result.artifact_id)
@@ -163,14 +196,13 @@ function ScopedArtifacts() {
     setExplaining(true)
     setExplainArtifactId(null)
     try {
-      const maxValue = Number(explainMaxResults)
       const result = await knowledgeApi.explain({
         query,
         object_type: explainObjectType,
         object_id: objectId,
         object_types: [explainObjectType],
         mode: explainMode,
-        max_results: Number.isFinite(maxValue) && maxValue > 0 ? maxValue : 10,
+        max_results: reportLimit(explainMaxResults, 10, 50),
         persist_artifact: true,
       })
       setExplainArtifactId(result.artifact_id ?? null)
@@ -217,10 +249,13 @@ function ScopedArtifacts() {
     }
   }
 
+  const calibrationDraftsFull = calibrationDrafts.length >= MAX_CALIBRATION_DRAFTS
+
   function addCalibrationDecision() {
+    if (calibrationDraftsFull) return
     const decision = currentCalibrationDecision()
     if (!decision) return
-    setCalibrationDrafts(current => [...current, decision].slice(0, 10))
+    setCalibrationDrafts(current => [...current, decision])
     toast.success('Calibration decision added')
   }
 
@@ -283,7 +318,7 @@ function ScopedArtifacts() {
           <Select
             value={fType}
             options={[
-              { value: '', label: 'All (loaded page)' },
+              { value: '', label: 'All types' },
               ...typeOptions.map(t => ({ value: t, label: t })),
             ]}
             onChange={setArtifactTypeFilter}
@@ -524,7 +559,7 @@ function ScopedArtifacts() {
                 size="sm"
                 variant="outline"
                 onClick={addCalibrationDecision}
-                disabled={calibrating || !activeSpaceId || !calibrationProof.trim()}
+                disabled={calibrating || calibrationDraftsFull || !activeSpaceId || !calibrationProof.trim()}
               >
                 <FilePlus2 className="size-3.5" />
                 Add
@@ -542,8 +577,9 @@ function ScopedArtifacts() {
         </div>
         <div className="grid gap-2 md:grid-cols-3">
           <div className="space-y-1 md:col-span-2">
-            <Label className="text-xs">access_safety_proof</Label>
+            <Label htmlFor="calibration-access-proof" className="text-xs">access_safety_proof</Label>
             <textarea
+              id="calibration-access-proof"
               value={calibrationProof}
               onChange={event => setCalibrationProof(event.target.value)}
               className="min-h-20 w-full rounded-md border border-border bg-input px-3 py-2 text-sm"
@@ -610,7 +646,7 @@ function ScopedArtifacts() {
                   <ScopeBadge visibility={a.visibility} omitShared />
                   {a.project_folder_id && <Badge variant="outline">folder</Badge>}
                   {a.preview && <PreviewBadge />}
-                  <span className="text-xs text-muted-foreground">{fmt(a.created_at)}</span>
+                  <span className="text-xs text-muted-foreground">{formatDateTime(a.created_at, { timeStyle: 'medium' })}</span>
                 </div>
                 {a.run_id && (
                   <Link to={`/runs/${a.run_id}`} className="text-xs text-accent-foreground hover:underline mt-2 inline-block">
@@ -624,6 +660,15 @@ function ScopedArtifacts() {
             </Card>
           ))}
         </div>
+      )}
+      {!loading && (offset > 0 || total > pageSize) && (
+        <nav aria-label="Artifact pages" className="flex flex-wrap items-center justify-between gap-3">
+          <span className="text-sm text-muted-foreground">{total} artifacts</span>
+          <div className="flex gap-2">
+            <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => goToPage(offset - pageSize)}>Previous page</Button>
+            <Button size="sm" variant="outline" disabled={offset + pageSize >= total} onClick={() => goToPage(offset + pageSize)}>Next page</Button>
+          </div>
+        </nav>
       )}
     </div>
   )

@@ -8,15 +8,16 @@ import { projectsApi, roomsApi } from '../../../api/client'
 import { errMsg } from '../../../lib/utils'
 import { isConversationAccessRefusal } from '../../../lib/conversationPageCache'
 import { useAppTranslation } from '../../../i18n'
+import { formatBytes } from '../../../i18n/format'
 import { SpaceLink as Link } from '../../../core/spaceNav'
-import type { ConversationExecutionSummary, ProjectOverview, ProjectRoomSummary, Room, RoomConversation as RoomConversationRecord } from '../../../types/api'
+import type { ConversationExecutionSummary, ProjectRoomSummary, Room, RoomConversation as RoomConversationRecord } from '../../../types/api'
 import { Button } from '../../../components/ui/button'
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '../../../components/ui/popover'
 import { DialogClose } from '../../../components/ui/dialog'
 import { conversationAudienceLabel, roomVisibilityLabel } from '../../agent_groups/audience'
 import { SidecarNavigator, sidecarRoomName, type SidecarTab } from './SidecarNavigator'
 import { PROJECT_CHAT_OPEN_EVENT, type ProjectChatOpenDetail } from './projectChatOpen'
-import { sortRoomConversations, useRoomConversationRefresh } from '../../conversation/useRoomConversationRefresh'
+import { sortRoomConversations, useRoomConversationRefresh, type RoomConversationRefresh } from '../../conversation/useRoomConversationRefresh'
 import { useUnreadConversations } from '../../conversation/useUnreadConversations'
 import { Skeleton } from '../../../components/ui/skeleton'
 import { useProjectFolderConversation, type CurrentFileAttachment } from '../ProjectFolderConversationContext'
@@ -37,7 +38,6 @@ import { useProjectFolderConversation, type CurrentFileAttachment } from '../Pro
  * worse Room rather than a better sidecar.
  */
 
-import { inProjectHref } from '../taskHref'
 import { useMobileBreakpoint, useMobileConversation } from '../../conversation/mobile/useMobileConversation'
 import { MobileConversationNavigation, MobileConversationBack } from '../../conversation/mobile/MobileConversationNavigation'
 
@@ -92,6 +92,40 @@ function writeStored(key: string, value: string): void {
 }
 
 /**
+ * The panel's new-conversation draft in a Room: one at a time, kept for the
+ * browser tab (like its text) so a reload or a look at another conversation
+ * comes back to the same draft. Once a draft has become its conversation the
+ * next new thread is a new draft, with its own text and setup.
+ */
+const draftKey = (roomId: string) => `${STORAGE_PREFIX}.room.${roomId}.draft`
+function storedDraft(roomId: string): string {
+  try {
+    const stored = sessionStorage.getItem(draftKey(roomId))
+    if (stored) return stored
+  } catch { /* private mode */ }
+  return nextDraft(roomId)
+}
+function nextDraft(roomId: string): string {
+  const id = crypto.randomUUID()
+  try { sessionStorage.setItem(draftKey(roomId), id) } catch { /* private mode */ }
+  return id
+}
+
+/**
+ * An Agent handed over by `openProjectChat`, bound to what that handoff
+ * opened: one conversation, or one draft (and the conversation that draft's
+ * own setup makes of it). Any other conversation or draft shown in the panel
+ * takes no recipient from it.
+ */
+interface SidecarRecipient {
+  projectId: string
+  roomId: string
+  agentId: string
+  conversationId: string | null
+  draftId: string | null
+}
+
+/**
  * What the person is looking at, from the route alone.
  *
  * A Task page focuses that Task; anywhere else focuses nothing, because the
@@ -104,7 +138,7 @@ export function focusRefsFor(pathname: string): Array<{ type: 'task'; id: string
   return task?.[1] ? [{ type: 'task', id: task[1] }] : []
 }
 
-export default function ProjectChatSidecar({ attention = [] }: { attention?: ProjectOverview['attention'] }) {
+export default function ProjectChatSidecar() {
   const { t } = useAppTranslation()
   const { projectId = '', spaceId } = useParams()
   const requestScope = useMemo(() => ({ spaceId }), [spaceId])
@@ -197,8 +231,30 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
   const [room, setRoom] = useState<Room | null>(null)
   // The Room the viewer chose in the Rooms tab; null is the mainline.
   const [chosenRoomId, setChosenRoomId] = useState<string | null>(() => readStored(roomKey))
-  // A conversation a caller asked to open (`openProjectChat`), consumed once.
-  const pendingConversation = useRef<string | null>(null)
+  // What a caller asked to open (`openProjectChat`): consumed once by a read of
+  // the Room it names, in the Project it was asked in. A read that fails, or
+  // the fallback to the mainline after that Room is refused, drops it.
+  const pendingOpen = useRef<{ projectId: string; roomId: string; conversationId: string | null; agentId: string | null } | null>(null)
+  // The panel's Room read generation. Every read and every handoff takes the
+  // next one, so a handoff at once makes every read already out an old one:
+  // whatever such a read answers — the Room, a refusal, the fallback to the
+  // mainline — changes nothing, and above all neither takes up nor drops the
+  // handoff made after it. Only the read started after a handoff decides it.
+  const readGeneration = useRef(0)
+  // The generation of the read that last finished deciding what the panel
+  // shows. What anything else reports — the list poll, the open
+  // conversation's own read — counts only while it equals `readGeneration`
+  // and the report was asked for under it: see `isCurrentRead`.
+  const settledGeneration = useRef(0)
+  /**
+   * Whether a report asked for under generation `asked` still speaks for
+   * what the panel shows: no handoff and no read of the panel since, and none
+   * under way. Anything else is an old report: a read under way, or the one a
+   * handoff started, decides instead — whatever the old report says (a list,
+   * a refusal, same Room or another), it neither moves the panel, nor clears
+   * the remembered conversation, nor takes up or drops a handoff.
+   */
+  const isCurrentRead = useCallback((asked: number | null) => asked !== null && asked === readGeneration.current && settledGeneration.current === asked, [])
   const [roomOtherMembers, setRoomOtherMembers] = useState<string[]>([])
   const [navigatorOpen, setNavigatorOpen] = useState(false)
   // Bumped by `openProjectChat` naming the Room already shown: its roster or
@@ -216,7 +272,13 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
   const [sessionId, setSessionId] = useState<string>('')
   const [loading, setLoading] = useState(true)
   const [ProjectSidecarConversation, setConversationComponent] = useState<SidecarConversation | null>(() => loadedConversation)
-  const [recipient, setRecipient] = useState<{ projectId: string; roomId: string; agentId: string } | null>(null)
+  const [recipient, setRecipient] = useState<SidecarRecipient | null>(null)
+  // The Room's new-conversation draft; `became` is the conversation its own setup made.
+  const [draft, setDraft] = useState<{ roomId: string; id: string; became: string | null } | null>(null)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
   const [executionReady, setExecutionReady] = useState(false)
   const [executionSummary, setExecutionSummary] = useState<ConversationExecutionSummary | null>(null)
   const { selectedFolderId, setConversationFolderIds, currentFileAttachment } = useProjectFolderConversation()
@@ -251,8 +313,10 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     const listener = (event: Event) => {
       const detail = (event as CustomEvent<ProjectChatOpenDetail>).detail
       if (!detail || detail.projectId !== projectId) return
-      pendingConversation.current = detail.conversationId ?? null
-      setRecipient(detail.recipientAgentId ? { projectId, roomId: detail.roomId, agentId: detail.recipientAgentId } : null)
+      // The recipient is bound once the read this starts knows what it opened.
+      readGeneration.current += 1
+      pendingOpen.current = { projectId: detail.projectId, roomId: detail.roomId, conversationId: detail.conversationId ?? null, agentId: detail.recipientAgentId ?? null }
+      setRecipient(null)
       writeStored(roomKey, detail.roomId)
       setChosenRoomId(detail.roomId)
       setReloadToken(value => value + 1)
@@ -288,6 +352,21 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
   useEffect(() => {
     if (!projectId || !open || onRoomsArea) return
     let active = true
+    const generation = ++readGeneration.current
+    /** The handoff this read answers for: the one made before it started, if any. */
+    const handoff = pendingOpen.current
+    /** Still the panel's newest read: neither left (`active`) nor overtaken by a later handoff. */
+    const live = () => active && generation === readGeneration.current
+    const dropHandoff = () => { if (pendingOpen.current === handoff) pendingOpen.current = null }
+    /**
+     * This read established that `roomId` (null: the whole Project) is refused
+     * to the viewer. A recipient bound there goes with it, so getting access
+     * back — the person choosing that Room again — brings nothing of the old
+     * handoff back; only a new handoff hands one over.
+     */
+    const forgetRefused = (roomId: string | null) => {
+      setRecipient(bound => bound?.projectId === projectId && (roomId === null || bound.roomId === roomId) ? null : bound)
+    }
     /** A refused chosen Room hands the panel to the mainline: the next read is that one's. */
     let superseded = false
     /**
@@ -309,6 +388,9 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     }
     const leaveChosenRoom = () => {
       dropRefusedRoom()
+      if (chosenRoomId) forgetRefused(chosenRoomId)
+      // What a handoff named was refused: the mainline it falls back to takes nothing from it.
+      dropHandoff()
       writeStored(roomKey, '')
       setChosenRoomId(null)
       superseded = true
@@ -323,6 +405,8 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     setExecutionSummary(null)
     void (async () => {
       let projectRefused = false
+      /** The Room whose conversations this read asked for. */
+      let reading: string | null = null
       try {
         setFailure(null)
         const mainline = await projectsApi.mainlineRoom(projectId, requestScope).catch(error => {
@@ -331,7 +415,7 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
           if (isConversationAccessRefusal(error)) projectRefused = true
           throw error
         })
-        if (!active) return
+        if (!live()) return
         // Opening the Project enrols the viewer in its mainline if they were
         // not yet; the server does that, so a member who joined the Project
         // after the Room was started is not looking at an empty panel.
@@ -348,7 +432,7 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
             if (isConversationAccessRefusal(error)) return null
             throw error
           })
-          if (!active) return
+          if (!live()) return
           if (!detail || detail.room.project_id !== projectId) {
             // Forgotten here as well as in storage: a reload that still named
             // it would ask for it again, and a failed connection on that read
@@ -360,28 +444,49 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
           otherMembers = detail.other_member_names ?? []
         }
         setRoom(current)
+        setDraft(existing => existing?.roomId === current.id ? existing : { roomId: current.id, id: storedDraft(current.id), became: null })
         setRoomOtherMembers(otherMembers)
         setConversations([])
         setSessionId('')
+        reading = current.id
         const page = await roomsApi.conversations(current.id, { limit: 50 }, requestScope)
-        if (!active) return
+        if (!live()) return
         setConversations(sortRoomConversations(page.items))
         // Remembered per Room, not per Project: the id names a conversation
         // *in* a Room. A remembered id the viewer can no longer see matches
         // nothing in their list, and the newest visible one is shown instead.
-        const requested = pendingConversation.current
-        pendingConversation.current = null
-        const remembered = requested ?? readStored(conversationKey(current.id))
+        // A handoff to another Room or Project is not this read's to consume.
+        const requested = handoff?.projectId === projectId && handoff.roomId === current.id ? handoff : null
+        dropHandoff()
+        const remembered = requested?.conversationId ?? readStored(conversationKey(current.id))
         const chosen = page.items.find(item => item.id === remembered) ?? page.items[0]
         setSessionId(chosen?.id ?? '')
+        if (requested?.agentId) {
+          // A handed-over Agent goes with what this handoff opened: the
+          // conversation it named (none, if that one is not readable here —
+          // not even a new draft), else the one shown, else a new draft — a
+          // new one, so a setup an earlier draft started cannot carry this
+          // recipient off.
+          const base = { projectId, roomId: current.id, agentId: requested.agentId }
+          if (chosen && (!requested.conversationId || chosen.id === requested.conversationId)) {
+            setRecipient({ ...base, conversationId: chosen.id, draftId: null })
+          } else if (!chosen && !requested.conversationId) {
+            const id = nextDraft(current.id)
+            setDraft({ roomId: current.id, id, became: null })
+            setRecipient({ ...base, conversationId: null, draftId: id })
+          }
+        }
       } catch (error) {
-        if (!active) return
+        if (!live()) return
+        // A handoff whose read failed is not carried to a later one.
+        dropHandoff()
         if (isConversationAccessRefusal(error)) {
           // The Room itself is refused, not one conversation in it. A refused
           // chosen Room hands the panel to the mainline; a refused mainline
           // is the failure itself.
           dropRefusedRoom()
           if (chosenRoomId && !projectRefused) { leaveChosenRoom(); return }
+          if (projectRefused || reading) forgetRefused(projectRefused ? null : reading)
         }
         // Distinguished from "no conversation yet": the mainline read can now
         // fail outright (a Project without one is a broken invariant the
@@ -390,7 +495,8 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
         setFailure(errMsg(error))
         toast.error(errMsg(error))
       } finally {
-        if (active && !superseded) {
+        if (live() && !superseded) {
+          settledGeneration.current = generation
           refusalReload.current = false
           setLoading(false)
         }
@@ -426,11 +532,45 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     setExecutionSummary(null)
     setReloadToken(token => token + 1)
   }, [room])
-  const refreshConversations = useCallback((items: RoomConversationRecord[]) => {
-    if (!refusalReload.current) setConversations(items)
-  }, [])
-  // Restarted by every reload, which disowns a list read already out.
-  useRoomConversationRefresh(open && !onRoomsArea ? room?.id ?? null : null, refreshConversations, requestScope, conversationUnreadable, reloadToken)
+  /**
+   * The open conversation's own read was refused. That says nothing yet of
+   * the Room — another conversation in it may still be readable — so the
+   * recipient handed over for the Room stays, and the reload decides.
+   */
+  const openConversationRefused = useCallback((error: unknown) => {
+    if (isCurrentRead(readGeneration.current)) conversationUnreadable(error)
+  }, [conversationUnreadable, isCurrentRead])
+  /**
+   * The Room's conversation list was refused. The list is read as the viewer
+   * of the Room itself, so this is the Room refused: the recipient handed
+   * over for it goes at once, before the reload — access coming back by then
+   * brings nothing of it back; only a new handoff does. A report asked for
+   * before the panel's latest handoff or read is disowned, and the poll goes
+   * on to report for itself.
+   */
+  const roomListRefused = useCallback((error: unknown, asked: number | null) => {
+    if (!isConversationAccessRefusal(error) || !isCurrentRead(asked)) return false
+    const refusedRoom = room?.id
+    if (refusedRoom) setRecipient(bound => bound?.projectId === projectId && bound.roomId === refusedRoom ? null : bound)
+    conversationUnreadable(error)
+  }, [conversationUnreadable, isCurrentRead, projectId, room])
+  /** Answers `false` to a list it disowns, so the poll does not take it as its known revision. */
+  const refreshConversations = useCallback((refresh: RoomConversationRefresh, asked: number | null) => {
+    if (refusalReload.current || !isCurrentRead(asked)) return false
+    if (refresh.state === 'unchanged') return
+    // A list whose pages kept disagreeing is shown as none until a whole one arrives.
+    setConversations(refresh.state === 'complete' ? refresh.items : [])
+  }, [isCurrentRead])
+  /**
+   * A list read asked for while the panel's own read is under way (null) speaks
+   * for no settled read: it is disowned however that read ends, even when it
+   * answers after that read has settled.
+   */
+  const pollStamp = useCallback(() => isCurrentRead(readGeneration.current) ? readGeneration.current : null, [isCurrentRead])
+  // Restarted by every reload, which disowns a list read already out; a read
+  // asked for before a handoff that has not restarted it yet, or while a read
+  // was under way, is disowned by its stamp.
+  useRoomConversationRefresh(open && !onRoomsArea ? room?.id ?? null : null, refreshConversations, requestScope, roomListRefused, reloadToken, pollStamp)
 
   const selectConversation = useCallback((id: string) => {
     setExecutionReady(false)
@@ -465,14 +605,17 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     if (currentFileAttachment.status === 'offline') return { allowed: false, reason: 'The Folder host is offline.' }
     if (currentFileAttachment.status === 'unsupported') return { allowed: false, reason: 'This file is not an attachable text file.' }
     if (currentFileAttachment.byteSize > CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) {
-      return { allowed: false, reason: `This file is ${formatBytes(currentFileAttachment.byteSize)}; the message limit is ${formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES)}.` }
+      return { allowed: false, reason: t('conversation_ui.input.current_file_over_limit', {
+        excess: formatBytes(currentFileAttachment.byteSize - CONVERSATION_MAX_FILE_SNAPSHOT_BYTES),
+        max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES),
+      }) }
     }
     if (conversationFolderIds === null) return { allowed: false, reason: 'Attach or initialize this Folder in the conversation first.' }
     if (!conversationFolderIds.includes(currentFileAttachment.projectFolderId)) {
       return { allowed: false, reason: 'This Folder is outside the conversation execution context. Attach it explicitly or start a new conversation.' }
     }
     return { allowed: true, reason: '' }
-  }, [conversationFolderIds, currentFileAttachment])
+  }, [conversationFolderIds, currentFileAttachment, t])
 
   const implicitInputResource = onFilesArea && currentFileAttachment && currentFileIncluded && currentFileAvailability.allowed
     ? currentFileAttachment
@@ -488,7 +631,29 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
     setNavigatorOpen(false)
     setSessionId('')
     setExecutionReady(false)
+    // A draft that already became its conversation is not offered again.
+    setDraft(current => current?.roomId === room.id && current.became ? { roomId: room.id, id: storedDraft(room.id), became: null } : current)
   }, [room])
+
+  /**
+   * A draft's own setup made its conversation. It opens only while that draft
+   * is still the one shown; otherwise (the person moved on, or a handoff
+   * started another draft) it is just listed. The draft's recipient moves
+   * with it into the conversation it became.
+   */
+  const draftConversationCreated = useCallback((roomId: string, fromDraft: string | undefined, conversation: RoomConversationRecord) => {
+    const current = draftRef.current
+    if (current?.roomId !== roomId) return
+    setConversations(list => [conversation, ...list.filter(item => item.id !== conversation.id)])
+    if (current.id !== fromDraft || current.became || sessionIdRef.current !== '') return
+    setSessionId(conversation.id)
+    writeStored(conversationKey(roomId), conversation.id)
+    nextDraft(roomId)
+    setDraft({ ...current, became: conversation.id })
+    setRecipient(bound => bound?.roomId === roomId && bound.conversationId === null && bound.draftId === fromDraft
+      ? { ...bound, conversationId: conversation.id }
+      : bound)
+  }, [])
 
   if (onRoomsArea) return null
 
@@ -574,15 +739,6 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
         </DialogClose>
         <Button asChild variant="ghost" size="sm"><Link to={room ? `/projects/${projectId}/rooms?room=${room.id}&view=members` : `/projects/${projectId}/rooms`}>{t('collab_ui.conversation.members_link')}</Link></Button>
       </MobileConversationNavigation>}
-      {mobile && attention.length > 0 && <div className="max-h-[20dvh] shrink-0 overflow-y-auto border-b border-border px-3 py-2">
-        <p className="text-xs font-medium">{t('collab_ui.nav.needs_attention')}</p>
-        {attention.map(item => {
-          const href = inProjectHref(projectId, item.href)
-          return href
-            ? <Button key={item.id} asChild variant="ghost" size="sm" className="h-auto w-full justify-start whitespace-normal text-left"><Link to={href}>{item.title}</Link></Button>
-            : <p key={item.id} className="text-xs">{item.title}</p>
-        })}
-      </div>}
       {!mobile && (
         <Popover open={navigatorOpen && Boolean(room)} onOpenChange={value => {
           if (value) setNavigatorTab('conversations')
@@ -657,7 +813,12 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
               projectId={projectId}
               roomId={room.id}
               sessionId={sessionId}
-              recipientAgentId={recipient?.projectId === projectId && recipient.roomId === room.id ? recipient.agentId : undefined}
+              draftId={draft?.roomId === room.id ? draft.id : undefined}
+              recipientAgentId={recipient?.projectId === projectId && recipient.roomId === room.id
+                && (recipient.conversationId !== null
+                  ? recipient.conversationId === sessionId
+                  : sessionId === '' && recipient.draftId === draft?.id)
+                ? recipient.agentId : undefined}
               onClearRecipient={() => setRecipient(null)}
               conversations={conversations}
               executionReady={executionReady}
@@ -673,15 +834,11 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
                 />
               )}
               focusRefs={focusRefs}
-              onConversationCreated={conversation => {
-                setSessionId(conversation.id)
-                setConversations(current => [conversation, ...current.filter(item => item.id !== conversation.id)])
-                writeStored(conversationKey(room.id), conversation.id)
-              }}
+              onConversationCreated={conversation => draftConversationCreated(room.id, draft?.roomId === room.id ? draft.id : undefined, conversation)}
               onNewConversation={startThread}
               onReadyChange={setExecutionReady}
               onSummaryChange={setExecutionSummary}
-              onReadError={conversationUnreadable}
+              onReadError={openConversationRefused}
               onConversationUpdated={conversation => {
                 // Keep the selected Conversation's server metadata current
                 // after a send or an explicit setup action.
@@ -711,12 +868,6 @@ export default function ProjectChatSidecar({ attention = [] }: { attention?: Pro
       </div>
     </aside>
   )
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
 function CurrentFileBar({
@@ -760,10 +911,10 @@ function CurrentFileBar({
           className="h-6 shrink-0 gap-1 px-2 text-[10px]"
           disabled={disabled}
           onClick={onToggle}
-          aria-label={included ? 'Remove current file' : 'Add current file'}
+          aria-label={included && !disabled ? 'Remove current file' : 'Add current file'}
           title={disabled ? availability.reason : undefined}
         >
-          {included ? <><Check className="size-3" /> Included</> : 'Add'}
+          {included && !disabled ? <><Check className="size-3" /> Included</> : 'Add'}
         </Button>
       </div>
     </div>

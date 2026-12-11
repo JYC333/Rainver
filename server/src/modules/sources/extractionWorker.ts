@@ -249,7 +249,6 @@ export class SourceExtractionWorker {
           const metadata = await this.finishJob(jobId, spaceId, "succeeded", null, null, tx);
           await emitSourcePostProcessingDeepAnalysisEvent(tx, {
             spaceId,
-            sourceChannelId: stringValue(record(metadata).source_channel_id),
             sourceItemId: job.source_item_id,
             metadata,
           });

@@ -4,7 +4,7 @@ import type {
   SourceRecipeDefinition,
   SourceRecipeDryRunResult,
 } from "@rainver/protocol";
-import { dateIso, HttpError, type Queryable } from "../../routeUtils/common.js";
+import { isUniqueViolation, dateIso, HttpError, type Queryable } from "../../routeUtils/common.js";
 import { getSourceChannelScanTask, upsertSourceChannelScanTask } from "../sourceConnectionScheduler.js";
 import { resolveRequestedSourceSchedule } from "../sourceScheduleInput.js";
 
@@ -157,10 +157,6 @@ export async function recordSourceRecipeDryRunOutcome(
     [versionId, spaceId, nextStatus, JSON.stringify(dryRun)],
   );
   return result.rows[0] ?? null;
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && (error as { code?: string }).code === "23505");
 }
 
 /**

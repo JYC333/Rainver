@@ -414,3 +414,9 @@ dependency is introduced. Migration 0010 renames the existing invitation table
 and extends its constraints without dropping invitation or intent data. Because
 the old release still reads the old table name, the migration is maintenance-only
 and must be applied with stopped writers and the matching release (COMMANDS).
+
+The authenticated `GET` and `PUT /api/v1/me/keyboard-shortcuts/voice_record`
+read and write the signed-in person's shortcut using the user-scoped settings
+store. A binding can be custom, disabled, or explicitly restored to the
+default. Existing browser overrides are imported only when there is no saved
+server preference. The migration cannot replace an existing server setting.

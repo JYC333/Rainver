@@ -39,17 +39,20 @@ export async function projectWechatSummary(
     }
   } else if (daily) {
     const digest = await new PgInformationDigestRepository(db).get(spaceId, daily[1]!, userId);
-    if (digest?.project_id !== projectId || digest.digest_type !== "project" || digest.status !== "ready"
+    if (digest?.project_id !== projectId || digest.digest_type !== "project" || (digest.status !== "ready" && digest.status !== "empty")
       || digest.generation_kind !== "scheduled") return undefined;
     for (const item of digest.items) {
       if (item.connection_id && !await sourceEgressAllowed(db, spaceId, item.connection_id, destination)) continue;
-      if (!item.summary?.trim()) continue;
-      lines.push(`• ${compact(item.title, 60)}：${compact(item.summary, 100)}`);
+      const title = compact(item.title, 60);
+      if (!title) continue;
+      const summary = compact(item.summary ?? "", 100);
+      lines.push(summary ? `• ${title}：${summary}` : `• ${title}`);
       if (lines.length === 2) break;
     }
+    if (digest.status === "empty") lines.push("本期简报没有收录新条目。");
     query = `tab=overview&date=${encodeURIComponent(digest.digest_date)}`;
   }
-  if (!lines.length) return undefined;
+  if (!lines.length) lines.push("本次没有可在微信展示的摘要，可在 Rainver 查看详情。");
   const project = await db.query<{ name: string }>(
     "SELECT name FROM projects WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL", [projectId, spaceId],
   );

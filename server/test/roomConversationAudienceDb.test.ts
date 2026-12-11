@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { RoomService } from "../src/modules/rooms/service.js";
 import { RoomRosterService } from "../src/modules/rooms/rosterService.js";
@@ -11,6 +11,7 @@ import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { listAgentMemoryForDispatch } from "../src/modules/memory/agentMemoryDelivery.js";
 import { roomAudience } from "../src/modules/rooms/threadReferences.js";
+import { visibleEgressGroups } from "../src/modules/crossSpaceRetrieval/egressNotificationPointers.js";
 import { seedConversationMessages, seedProjectMainlineRoom, seedRun } from "./support/domainSeeds.js";
 import { waitForBlockedBy } from "./support/lockWait.js";
 import { resetTables } from "./support/resetTables.js";
@@ -114,6 +115,23 @@ async function seedRoomWithHistory(): Promise<{ roomId: string; oldId: string }>
 const notFound = { statusCode: 404 };
 
 describe("conversation audience on invitation", () => {
+  it("names a conversation in a member's content egress notice only within its frozen audience and its Room", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    const invitation = await roster.inviteUser(owner, roomId, { user_id: newcomer.userId }) as { shared_conversation_id: string };
+    // A WeChat lookup of each conversation, as its notice keeps it: one group per conversation.
+    const groups = [oldId, invitation.shared_conversation_id].map(id => ({ root: [{ resource_type: "conversation", id }], named: [] }));
+    const shown = async (userId: string) => (await visibleEgressGroups(db.pool, SPACE, userId, groups)).map(group => group.root[0]!.id);
+    expect(await shown(member.userId)).toEqual([oldId, invitation.shared_conversation_id]);
+    // The newcomer joined without the history: the earlier conversation is not theirs to be told about.
+    expect(await shown(newcomer.userId)).toEqual([invitation.shared_conversation_id]);
+    // A Project reader outside the limited Room hears of neither.
+    expect(await shown(later.userId)).toEqual([]);
+    // Leaving the Room withdraws the frozen conversation with it.
+    await db.pool.query("UPDATE room_user_members SET status='removed' WHERE room_id=$1 AND user_id=$2", [roomId, member.userId]);
+    expect(await shown(member.userId)).toEqual([]);
+  });
+
   it("freezes existing conversations and opens a shared one when history is not shared", async (ctx) => {
     if (!db.available) return ctx.skip();
     const { roomId, oldId } = await seedRoomWithHistory();
@@ -165,6 +183,139 @@ describe("conversation audience on invitation", () => {
 
     // Lifecycle commands by id are refused like a missing conversation.
     await expect(rooms.setConversationArchived(newcomer, roomId, oldId, true)).rejects.toMatchObject(notFound);
+  });
+
+  it("returns an unchanged poll only while the viewer sees the same conversation activity", async (ctx) => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    const first = await rooms.listConversations(owner, roomId, { ...page, knownRevision: "" });
+    const ordinary = await rooms.listConversations(owner, roomId, page);
+    expect(first.items).toEqual(ordinary.items);
+    expect(first.revision).toBeTruthy();
+    const next = await rooms.listConversations(owner, roomId, { ...page, knownRevision: first.revision });
+    expect(next).toMatchObject({ items: [], total: first.total, unchanged: true, revision: first.revision });
+    await seedConversationMessages(db.pool, { space: SPACE, session: oldId,
+      messages: [{ id: randomUUID(), role: "user", content: "new message", userId: owner.userId }] });
+    const changed = await rooms.listConversations(owner, roomId, { ...page, knownRevision: next.revision });
+    expect(changed.revision).not.toBe(first.revision);
+    expect(changed.items[0].id).toBe(oldId);
+  });
+
+  it("uses only the epoch probe for a warm poll and keeps hidden Room activity out of the public revision", async ctx => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    await roster.inviteUser(owner, roomId, { user_id: newcomer.userId, share_history: false });
+    const initial = await rooms.listConversations(newcomer, roomId, { ...page, knownRevision: "" });
+    expect(initial.items.some(row => row.id === oldId)).toBe(false);
+    const ownerView = await rooms.listConversations(owner, roomId, { ...page, knownRevision: initial.revision });
+    expect(ownerView.revision).not.toBe(initial.revision);
+    const probe = async () => {
+      const logs: string[] = [];
+      const restore: Array<() => void> = [];
+      const acquired = (client: import("../src/db/pool.js").PoolClient) => {
+        const spy = vi.spyOn(client, "query");
+        restore.push(() => {
+          for (const call of spy.mock.calls) logs.push(String(call[0]));
+          spy.mockRestore();
+        });
+      };
+      db.pool.on("acquire", acquired);
+      try {
+        return { result: await rooms.listConversations(newcomer, roomId, {...page, knownRevision: initial.revision}), logs };
+      } finally {
+        db.pool.off("acquire", acquired);
+        for (const cleanup of restore) cleanup();
+      }
+    };
+    const idle = await probe();
+    expect(idle.result).toMatchObject({ revision: initial.revision, unchanged: true });
+    expect(idle.logs.filter(sql => /^SELECT\b/i.test(sql.trimStart()))).toHaveLength(2);
+    expect(idle.logs.some(sql => sql.includes("FROM public.room_conversation_list_epochs"))).toBe(true);
+    expect(idle.logs.some(sql => /FROM (?:public\.)?(?:sessions|messages)\b/.test(sql))).toBe(false);
+
+    const writer = await db.pool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query("UPDATE sessions SET title='rolled back' WHERE id=$1", [oldId]);
+      await writer.query("ROLLBACK");
+      expect((await probe()).logs.some(sql => sql.includes("WITH visible AS MATERIALIZED"))).toBe(false);
+      await writer.query("UPDATE sessions SET title='private new title' WHERE id=$1", [oldId]);
+      const hidden = await probe();
+      expect(hidden.result).toMatchObject({ revision: initial.revision, unchanged: true, items: [], total: initial.total });
+      expect(hidden.logs.some(sql => sql.includes("WITH visible AS MATERIALIZED"))).toBe(true);
+      await writer.query("UPDATE room_user_members SET status='removed' WHERE room_id=$1 AND user_id=$2", [roomId,newcomer.userId]);
+      await expect(probe()).rejects.toMatchObject(notFound);
+    } finally { writer.release(); }
+  });
+
+  it("invalidates a cached destination when a message edit commits after its session moves there", async ctx => {
+    if (!db.available) return ctx.skip();
+    const origin = await seedRoomWithHistory(), target = await seedRoomWithHistory();
+    const direct = await db.pool.connect();
+    try {
+      await direct.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await direct.query("UPDATE messages SET created_at=created_at+interval '1 day' WHERE session_id=$1", [origin.oldId]);
+      await db.pool.query("UPDATE sessions SET room_id=$2 WHERE id=$1", [origin.oldId,target.roomId]);
+      const interim = await rooms.listConversations(owner, target.roomId, { ...page, knownRevision: "" });
+      expect(interim.total).toBe(2);
+      await direct.query("COMMIT");
+      const settled = await rooms.listConversations(owner, target.roomId, { ...page, knownRevision: interim.revision });
+      expect(settled.revision).not.toBe(interim.revision);
+      expect(settled.items[0].id).toBe(origin.oldId);
+      const firstPage = await rooms.listConversations(owner, target.roomId, {limit:1, offset:0, knownRevision:settled.revision});
+      expect(firstPage.items.map(row=>row.id)).toEqual([origin.oldId]);
+      expect(firstPage.revision).not.toBe(settled.revision);
+      const continuation = await rooms.listConversations(owner, target.roomId, {limit:1, offset:1, knownRevision:firstPage.revision});
+      expect(continuation.items.map(row=>row.id)).toEqual([target.oldId]);
+      expect(continuation.revision).toBe(firstPage.revision);
+    } finally {
+      await direct.query("ROLLBACK");
+      direct.release();
+    }
+  });
+
+  it("observes a directly truncated frozen audience on warm and independent pools", async ctx => {
+    if (!db.available) return ctx.skip();
+    const { roomId, oldId } = await seedRoomWithHistory();
+    await roster.inviteUser(owner, roomId, { user_id: newcomer.userId, share_history: false });
+    const first = await rooms.listConversations(owner,roomId,{...page,knownRevision:""});
+    expect(first.items.some(row=>row.id===oldId)).toBe(true);
+    const config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: testRoot });
+    const other = RoomService.fromConfig(config);
+    expect(await other.listConversations(owner,roomId,{...page,knownRevision:first.revision})).toMatchObject({unchanged:true});
+    await db.pool.query("TRUNCATE room_conversation_audience_members");
+    for (const reader of [rooms,other]) {
+      const result = await reader.listConversations(owner,roomId,{...page,knownRevision:first.revision});
+      expect(result.revision).not.toBe(first.revision);
+      expect(result.items.some(row=>row.id===oldId)).toBe(false);
+    }
+  });
+
+  it("expires a recycle-bin revision at its retention deadline without a write", async ctx => {
+    if (!db.available) return ctx.skip();
+    const {roomId,oldId} = await seedRoomWithHistory();
+    await db.pool.query("UPDATE sessions SET status='deleted',deleted_from_status='active',deleted_at=now()-interval '30 days'+interval '1 second' WHERE id=$1",[oldId]);
+    const initial = await rooms.listConversations(owner,roomId,{...page,status:"deleted",knownRevision:""});
+    expect(initial.items.map(row=>row.id)).toEqual([oldId]);
+    const earlier = await db.pool.connect();
+    try {
+      await earlier.query("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+      await earlier.query("SELECT id FROM rooms WHERE id=$1",[roomId]);
+      await db.pool.query("SELECT pg_sleep(GREATEST(0,extract(epoch FROM ($1::timestamptz-clock_timestamp()))))",[initial.items[0].purge_after]);
+      const expired = await rooms.listConversations(owner,roomId,{...page,status:"deleted",knownRevision:initial.revision});
+      expect(expired).toMatchObject({total:0,items:[]});
+      expect(expired.revision).not.toBe(initial.revision);
+      // This pinned transaction cannot reuse the later, now-empty snapshot.
+      const past = await new PgRoomRepository(earlier).listConversations({
+        space_id:SPACE,room_id:roomId,viewer_user_id:owner.userId,status:"deleted",...page,knownRevision:expired.revision,
+      }, db.pool);
+      expect(past.revision).toBe(initial.revision);
+      expect(past.items.map(row => row.id)).toEqual([oldId]);
+      expect(past.total).toBe(1);
+    } finally {
+      await earlier.query("ROLLBACK");
+      earlier.release();
+    }
   });
 
   it("shares history when asked, and never widens a frozen conversation later", async (ctx) => {

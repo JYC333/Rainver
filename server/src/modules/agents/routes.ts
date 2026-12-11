@@ -1,17 +1,16 @@
+import { registerPersonalAssistantRoutes } from "./personalAssistantRoutes.js";
 import { registerOperationAdapters, type OperationAdapterRoute } from "../systemActions/operations/routeAdapter.js";
-import { conversationModelSwitchAllowed } from "../sessions/conversationQuotaPolicy.js";
+import { conversationAutoContinueAllowed, conversationModelSwitchAllowed } from "../sessions/conversationQuotaPolicy.js";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import * as protocol from "@rainver/protocol";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { PgSessionRepository } from "../sessions/repository.js";
 import { PgConversationBackendRepository } from "../sessions/conversationBackendRepository.js";
-import { PgRunRepository } from "../runs/repository.js";
-import { runToOut } from "../runs/runReadModel.js";
-import { resolveRunRemoteness } from "../runs/runRemoteness.js";
+import { directProjectConversationDefault, isDraftDirectConversation } from "../sessions/conversationDefaults.js";
 import {
   resolveIdentity as resolveRouteIdentity,
   resolvePerson as resolveRoutePerson,
   dbPool,
+  params,
   parsePage,
   query as routeQuery,
   sendRouteError,
@@ -20,11 +19,9 @@ import { PgProposalRepository } from "../proposals/repository.js";
 import { PgAgentChatRepository, PgAgentRepository } from "./repository.js";
 import { assertProjectReadable } from "../projects/access.js";
 import { canChangeAgent } from "./agentAccess.js";
-import { listMyAgents } from "./myAgents.js";
-import {
-  params,
-  stringValue,
-} from "./agentRouteInputs.js";
+import { agentRunDetailPersonRead, agentRunListPersonRead, agentRunsPersonRead, myAgentsPersonRead, runtimeDefaultPersonRead } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { stringValue } from "./agentRouteInputs.js";
 
 type AgentChatIdentity = { spaceId: string; userId: string };
 type AgentChatIdentityOverride =
@@ -59,6 +56,7 @@ export const AGENT_OPERATION_ROUTES: readonly OperationAdapterRoute[] = [
 ];
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
+  registerPersonalAssistantRoutes(app, context.config);
   const agentRepository = () => PgAgentRepository.fromConfig(context.config);
   // The Agent detail page's reads. The generic read keeps managed Assistants
   // out; their detail uses the Assistant's own read boundary instead of
@@ -66,84 +64,11 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   const detailVisibleAgent = (spaceId: string, userId: string, agentId: string) =>
     agentRepository().getDetailVisible(spaceId, userId, agentId);
 
-  app.get("/api/v1/agents/runs", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = routeQuery(request);
-      const page = parsePage(q);
-      const repository = PgRunRepository.fromConfig(context.config);
-      const runs = await repository.listRuns({
-        space_id: identity.spaceId,
-        user_id: identity.userId,
-        status: q.status ?? null,
-        mode: q.mode ?? null,
-        agent_id: q.agent_id ?? null,
-        project_folder_id: q.project_folder_id ?? null,
-        project_id: q.project_id ?? null,
-        exclude_system_assistants: true,
-        limit: page.limit,
-        offset: page.offset,
-      });
-      const remote = await resolveRunRemoteness(dbPool(context.config), runs);
-      return reply.send(runs.map((run) => runToOut(run, null, { executes_remotely: remote.has(run.id) })));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/agents/runs/:runId", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const repository = PgRunRepository.fromConfig(context.config);
-      const run = await repository.getVisibleRun(identity.spaceId, identity.userId, params(request).runId ?? "");
-      if (!run) {
-        return reply.code(404).send({ detail: "Run not found in this space" });
-      }
-      if (run.execution_kind !== "agent") {
-        return reply.code(404).send({ detail: "Run not found in this space" });
-      }
-      if (!(await agentRepository().getVisible(identity.spaceId, identity.userId, run.agent_id))) {
-        return reply.code(404).send({ detail: "Run not found in this space" });
-      }
-      return reply.send(runToOut(run, null, {
-        executes_remotely: (await resolveRunRemoteness(dbPool(context.config), [run])).has(run.id),
-      }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/agents/:agentId/runs", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = routeQuery(request);
-      const page = parsePage(q);
-      const agentId = params(request).agentId ?? "";
-      const visibleAgent = await detailVisibleAgent(identity.spaceId, identity.userId, agentId);
-      if (!visibleAgent) {
-        return reply.code(404).send({ detail: "Agent not found" });
-      }
-      const repository = PgRunRepository.fromConfig(context.config);
-      const runs = await repository.listRuns({
-        space_id: identity.spaceId,
-        user_id: identity.userId,
-        status: q.status ?? null,
-        mode: q.mode ?? null,
-        agent_id: agentId,
-        project_folder_id: q.project_folder_id ?? null,
-        project_id: q.project_id ?? null,
-        limit: page.limit,
-        offset: page.offset,
-      });
-      const remote = await resolveRunRemoteness(dbPool(context.config), runs);
-      return reply.send(runs.map((run) => runToOut(run, null, { executes_remotely: remote.has(run.id) })));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // The Agents Runs page's reads, shared with the personal Assistant (`agents/personReads.ts`).
+  for (const entry of [agentRunListPersonRead, agentRunDetailPersonRead, agentRunsPersonRead]) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context, request, reply),
+      () => entry.deps(dbPool(context.config), context.config));
+  }
 
   app.get("/api/v1/agents/:agentId/proposals", async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
@@ -220,31 +145,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   // the caller is an active member of, each Agent through its own Space's gates.
   // Person-scoped: the browsed Space (header or query) is ignored, never checked,
   // and a person with no active Space gets an empty page, not a refusal.
-  app.get("/api/v1/me/agents", async (request, reply) => {
-    const identity = await resolvePerson(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = routeQuery(request);
-      const filters = protocol.MyAgentsQuerySchema.safeParse({ manage: q.manage || undefined, source: q.source || undefined });
-      if (!filters.success) return reply.code(422).send({ detail: "Unknown My Agents filter" });
-      const page = parsePage(q);
-      reply.header("cache-control", "private, no-store");
-      return reply.send(await listMyAgents(dbPool(context.config), context.config, identity.userId, { ...filters.data, ...page }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, myAgentsPersonRead, (request, reply) => resolvePerson(context, request, reply),
+    () => myAgentsPersonRead.deps(dbPool(context.config), context.config));
 
-  app.get("/api/v1/agents/runtime-default", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const value = await agentRepository().getSpaceAgentRuntimeDefault(identity.spaceId);
-      return reply.send(value ? protocol.SpaceAgentRuntimeDefaultOutSchema.parse(value) : null);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`agents.runtime_default`): the same read, body and refusals.
+  registerPersonReadRoute(app, runtimeDefaultPersonRead, (request, reply) => resolveIdentity(context, request, reply),
+    () => dbPool(context.config));
 
 
   // A managed Assistant's soft settings. `?project_id=` names a Project's
@@ -365,7 +271,25 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     ]);
     const allowSwitch = sessionId && binding ? await conversationModelSwitchAllowed(dbPool(context.config),
       identity.spaceId, sessionId, agentId, identity.userId, binding.runtime_profile_id, binding.runtime_key) : false;
-    return reply.send({ options, binding, session_config: sessionConfig, allow_quota_model_switch: allowSwitch });
+    const allowContinue = sessionId ? await conversationAutoContinueAllowed(dbPool(context.config), identity.spaceId, sessionId, identity.userId) : false;
+    const projectDraft = !binding && !!projectId && !!visibleSession && await isDraftDirectConversation(dbPool(context.config), visibleSession);
+    if (!binding && projectId && (!visibleSession || projectDraft)) {
+      const defaults = await directProjectConversationDefault(dbPool(context.config), identity.spaceId, projectId, agentId, async () => options);
+      if (defaults) {
+        return reply.send({
+          options: [defaults.option, ...options.filter(option => option !== defaults.option)],
+          binding: null,
+          ...(projectDraft ? { project_draft: true } : {}),
+          session_config: defaults.session_config,
+          allow_quota_model_switch: false,
+          allow_quota_auto_continue: allowContinue,
+        });
+      }
+    }
+    return reply.send({
+      options, binding, session_config: sessionConfig, allow_quota_model_switch: allowSwitch, allow_quota_auto_continue: allowContinue,
+      ...(projectDraft ? { project_draft: true } : {}),
+    });
   });
 
 

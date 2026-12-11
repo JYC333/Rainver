@@ -1,4 +1,5 @@
 import {useAppTranslation} from '../../i18n'
+import { formatDateTime } from '../../i18n/format'
 import { SpaceLink as Link } from "../../core/spaceNav";
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
@@ -163,7 +164,7 @@ export default function TaskWorkTab({ taskId, refreshToken = 0 }: {
             {view.events.map(event => (
               <li key={event.id} className="flex gap-2 text-sm">
                 <span className="w-40 shrink-0 text-xs text-muted-foreground">
-                  {new Date(event.occurred_at).toLocaleString()}
+                  {formatDateTime(event.occurred_at, { timeStyle: 'medium' })}
                 </span>
                 <span className="min-w-0">
                   <span className="font-medium">{actorLabel(event.actor)}</span>

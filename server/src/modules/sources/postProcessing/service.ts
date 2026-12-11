@@ -1,6 +1,6 @@
 import { excerptHead } from "../../../text.js";
 import {SourceDispatchBusyError} from '../sourceDispatchExecution.js';
-import {SourceProcessingInputError} from './commandErrors.js';
+import {BoundSourceRuleChangedError, ScheduledSourceRuleChangedError, SourceProcessingInputError} from './commandErrors.js';
 /** A frozen one-off post-processing request (see admitOneOff). */
 export interface SourceOneOffIntent {source_item_ids:string[];evidence_ids:string[];source_channel_id:string;agent_id:string;project_id:string|null;actions_json:Record<string,unknown>;input_config_json:Record<string,unknown>|null;trigger_config_json:Record<string,unknown>|null;summary_goal:string|null}
 import { assertMonitoringProcessingContract, monitoringChannel, consumeMonitoringBudget } from "../../projects/monitoringControl.js";
@@ -47,9 +47,11 @@ import { ProviderReranker } from "../../retrieval/rerankProvider/providerReranke
 import { readSpaceRetrievalSettings } from "../../retrieval/settings.js";
 import { resolveProviderCommandStore } from "../../providers/commands/store.js";
 import { contentDecisionFromDb } from "../../access/contentAccessQuery.js";
-import { assertSourcePromptEgressAllowed } from "../sourcePromptEgress.js";
+import { assertSourcePromptEgressAllowed, resolveAgentPromptEgressDestination } from "../sourcePromptEgress.js";
+import { lineagesRelease } from "../../retrieval/lineageRelease.js";
+import { publicSummaryCitations, citedSourceLineages, retrievalLineageRef } from "../../retrieval/objectSourceConnections.js";
 import { assertSourceConnectionManageable, assertSourceConnectionReadable } from "../sourceConnectionAccess.js";
-import { assertProjectReadable, assertProjectWriter } from "../../projects/access.js";
+import { assertProjectReadable, assertProjectWriter, lockActiveProjectForMutation, writableProjectIds } from "../../projects/access.js";
 import { canReadAgent } from "../../agents/agentAccess.js";
 import { sourceItemFullContentReadClause } from "../sourceItemAccess.js";
 import { itemColumnsForAlias, type EvidenceRow, type SourceItemRow, type SourceConnectionRow } from "../sourceRepositoryRows.js";
@@ -69,6 +71,8 @@ import {
   normalizeTriggerType,
   timestampString,
   sourceProcessingRuleFingerprint,
+  sourceRuleExecutionFingerprint,
+  isAutoResearchRuleName,
   type SourcePostProcessingActions,
   type SourcePostProcessingBacklogOut,
   type SourcePostProcessingBriefingDaySummaryOut,
@@ -90,6 +94,7 @@ import { resolveProjectResearchEvidenceCardPrompt } from "../../projectResearch/
 import {
   buildRetrievalContextQuery,
   renderInstruction,
+  type SourcePostProcessingProjectSummaryBinding,
   type SourcePostProcessingRetrievalContextRef,
   type SourcePostProcessingRetrievalContextSnapshot,
 } from "./instruction.js";
@@ -151,6 +156,41 @@ function windowMovesWithCursor(rule: SourcePostProcessingRuleRow): boolean {
   return normalizeInputConfig(rule.input_config_json).window === "new_since_last_success";
 }
 
+/**
+ * Each publication's binding: its version and the whole Source lineage of
+ * the citations that very row records (`citedSourceLineages`), or `null` when
+ * that lineage cannot be verified, so the summary is withheld.
+ */
+async function summaryBindings(
+  db: Queryable,
+  spaceId: string,
+  rows: readonly {
+    project_id: string; publication_id: string | null; source_draft_version: number | null;
+    published_at: string | null; source_refs_json: unknown;
+  }[],
+): Promise<(SourcePostProcessingProjectSummaryBinding | null)[]> {
+  const lineages = await citedSourceLineages(db, spaceId, rows.map((row) => row.source_refs_json));
+  return rows.map((row, index) => {
+    const lineage = lineages[index];
+    if (!lineage) return null;
+    return {
+      project_id: row.project_id,
+      publication_id: row.publication_id,
+      source_draft_version: row.source_draft_version,
+      published_at: row.published_at,
+      source_connection_ids: lineage.connections,
+      source_note_ids: lineage.notes,
+      cited_refs: (publicSummaryCitations(row.source_refs_json) ?? []).map((citation) => citation.ref),
+    };
+  });
+}
+
+function assertBriefingDate(date: string): void {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new HttpError(422, "date must be an ISO calendar date (YYYY-MM-DD)");
+  }
+}
+
 export class SourcePostProcessingService {
   constructor(
     private readonly db: Queryable,
@@ -158,9 +198,26 @@ export class SourcePostProcessingService {
     private readonly commandAgents?: SourceManagedAgentWriter,
   ) {}
 
-  async listRules(identity: SpaceUserIdentity, connectionId: string): Promise<SourcePostProcessingRuleOut[]> {
-    await this.requireReadableConnection(identity, connectionId);
-    return new PgSourcePostProcessingRepository(this.db).listRules(identity.spaceId, connectionId);
+  async listRules(identity: SpaceUserIdentity, connectionId: string) {
+    const connection = await this.requireReadableConnection(identity, connectionId);
+    const { spaceId, userId } = identity;
+    const rules = await new PgSourcePostProcessingRepository(this.db).listRules(spaceId, connectionId, userId);
+    if (!rules.length) return [];
+    const statusOnly = (rule: SourcePostProcessingRuleOut) => ({
+      ...rule, trigger_config_json: null, input_config_json: null, actions_json: null, cursor_json: null,
+    });
+    try {
+      await assertSourceConnectionManageable(this.db, identity, connection.id);
+    } catch (error) {
+      if (error instanceof HttpError && (error.statusCode === 403 || error.statusCode === 404)) return rules.map(statusOnly);
+      throw error;
+    }
+    const projectIds = [connection.project_id, ...rules.map(rule => rule.project_id)].filter((id): id is string => id !== null);
+    const writable = await writableProjectIds(this.db, spaceId, userId, projectIds);
+    return rules.map(rule =>
+      (!connection.project_id || writable.has(connection.project_id)) && (!rule.project_id || writable.has(rule.project_id))
+        ? rule : statusOnly(rule),
+    );
   }
 
   async createRule(
@@ -177,7 +234,10 @@ export class SourcePostProcessingService {
     await this.enforceSourceTargets(connection, actions);
     const agentId = await this.resolveAgentId(identity, optionalString(body.agent_id));
     const projectId = optionalString(body.project_id);
-    if (projectId) await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
+    if (projectId) {
+      await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
+      await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
+    }
     this.validateInputContextBinding(projectId, inputConfig, actions);
     const name = optionalString(body.name) ?? defaultRuleName(triggerType, actions);
     return new PgSourcePostProcessingRepository(this.db).createRule({
@@ -207,6 +267,10 @@ export class SourcePostProcessingService {
       throw new HttpError(404, "Post-processing rule not found");
     }
     const connection = await this.requireManagedConnection(identity, connectionId);
+    if (existing.project_id) {
+      await assertProjectWriter(this.db, identity.spaceId, existing.project_id, identity.userId);
+      await assertProjectReadable(this.db, identity.spaceId, existing.project_id, identity.userId);
+    }
     const triggerType = Object.hasOwn(body, "trigger_type")
       ? normalizeTriggerType(body.trigger_type)
       : existing.trigger_type;
@@ -227,7 +291,10 @@ export class SourcePostProcessingService {
       ? await this.resolveAgentId(identity, optionalString(body.agent_id))
       : undefined;
     const projectId = Object.hasOwn(body, "project_id") ? optionalString(body.project_id) : undefined;
-    if (projectId) await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
+    if (projectId && projectId !== existing.project_id) {
+      await assertProjectWriter(this.db, identity.spaceId, projectId, identity.userId);
+      await assertProjectReadable(this.db, identity.spaceId, projectId, identity.userId);
+    }
     this.validateInputContextBinding(
       projectId === undefined ? existing.project_id : projectId,
       inputConfig ?? normalizeInputConfig(existing.input_config_json),
@@ -278,17 +345,42 @@ export class SourcePostProcessingService {
     itemIds: string[];
     actorUserId: string | null;
     sourceRunId: string | null;
+    followup?: { channelId: string; fingerprint: string | null; queuedTrigger?: unknown };
+    dispatch?: { channelId: string; fingerprint: string; executionFingerprint: string };
     /**
      * The trigger of the run that asked for this analysis: `manual` when a
      * person asked, otherwise the rule's own trigger, so an automatic
      * follow-up is decided as the unattended work it is.
      */
-    triggerType: SourcePostProcessingTriggerType;
+    triggerType?: SourcePostProcessingTriggerType;
   }): Promise<SourcePostProcessingRunOut | null> {
     if (input.itemIds.length === 0) return null;
     const repo = new PgSourcePostProcessingRepository(this.db);
     const rule = await repo.getRule(input.spaceId, input.ruleId);
     if (!rule || rule.status !== "active") return null;
+    let boundRule: { projectId: string | null; fingerprint: string } | undefined;
+    let triggerType = input.triggerType;
+    let actorUserId = input.actorUserId;
+    if (input.followup) {
+      const parent = input.sourceRunId ? await repo.getDeepAnalysisParent(input.spaceId, input.sourceRunId) : null;
+      if (!parent || parent.rule_id !== rule.id || parent.source_channel_id !== input.followup.channelId
+        || parent.source_channel_id !== rule.source_channel_id || parent.project_id !== rule.project_id) return null;
+      if ((input.followup.queuedTrigger != null && parent.trigger_type !== input.followup.queuedTrigger)
+        || (actorUserId !== null && actorUserId !== parent.triggered_by_user_id)) return null;
+      triggerType = parent.trigger_type;
+      actorUserId = parent.triggered_by_user_id;
+      const fingerprint = sourceRuleExecutionFingerprint(rule);
+      if (input.followup.fingerprint !== null && input.followup.fingerprint !== fingerprint) return null;
+      boundRule = { projectId: parent.project_id, fingerprint };
+    }
+    if (input.dispatch) {
+      const executionFingerprint = sourceRuleExecutionFingerprint(rule);
+      if (rule.source_channel_id !== input.dispatch.channelId || sourceProcessingRuleFingerprint(rule) !== input.dispatch.fingerprint
+        || executionFingerprint !== input.dispatch.executionFingerprint) return null;
+      boundRule = { projectId: rule.project_id, fingerprint: executionFingerprint };
+    }
+    if (!triggerType || (triggerType === "manual" && !actorUserId)) return null;
+    const viewerUserId = actorUserId ?? rule.created_by_user_id;
     const baseInputConfig = normalizeInputConfig(rule.input_config_json);
     if (!baseInputConfig.deep_analysis.enabled) return null;
     this.validateInputContextBinding(rule.project_id, baseInputConfig, normalizeActions(rule.actions_json));
@@ -300,7 +392,7 @@ export class SourcePostProcessingService {
       sourceChannelId: rule.source_channel_id,
       inputConfig: deepInputConfig,
       cursor: null,
-      viewerUserId: input.actorUserId ?? connection.owner_user_id,
+      viewerUserId,
       explicitItemIds: itemIds,
     });
     if (batch.items.length === 0) return null;
@@ -318,13 +410,15 @@ export class SourcePostProcessingService {
       connection,
       agentId: rule.agent_id,
       projectId: rule.project_id,
-      triggerType: input.triggerType,
-      actorUserId: input.actorUserId ?? rule.created_by_user_id,
+      triggerType,
+      actorUserId: viewerUserId,
       actions: deepActions,
       inputConfig: deepInputConfig,
-      triggerConfig: normalizeTriggerConfig(rule.trigger_config_json, input.triggerType),
+      triggerConfig: normalizeTriggerConfig(rule.trigger_config_json, triggerType),
       batch,
       summaryGoal: deepInputConfig.summary_goal ?? baseInputConfig.summary_goal ?? null,
+      expectedBoundProjectId: boundRule?.projectId,
+      expectedRuleFingerprint: boundRule?.fingerprint,
     });
   }
 
@@ -339,6 +433,7 @@ export class SourcePostProcessingService {
     ruleId: string;
     itemIds: string[];
     monitoringOperationId?: string;
+    recoveryScope?: { projectId: string; channelId: string };
   }): Promise<SourcePostProcessingRunOut | null> {
     if (input.itemIds.length === 0) return null;
     if (input.itemIds.length > SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputBatchSize) {
@@ -350,6 +445,8 @@ export class SourcePostProcessingService {
     const repo = new PgSourcePostProcessingRepository(this.db);
     const rule = await repo.getRule(input.spaceId, input.ruleId);
     if (!rule || rule.status !== "active") return null;
+    if (input.recoveryScope && (rule.project_id !== input.recoveryScope.projectId
+      || rule.source_channel_id !== input.recoveryScope.channelId)) return null;
     const connection = await this.requireConnection(rule.space_id, rule.source_channel_id);
     const actions = normalizeActions(rule.actions_json);
     const inputConfig = { ...normalizeInputConfig(rule.input_config_json), window: "explicit" as const };
@@ -379,6 +476,8 @@ export class SourcePostProcessingService {
       batch,
       summaryGoal: inputConfig.summary_goal ?? null,
       monitoringOperationId: input.monitoringOperationId,
+      expectedBoundProjectId: input.recoveryScope?.projectId,
+      expectedRuleFingerprint: input.recoveryScope ? sourceRuleExecutionFingerprint(rule) : undefined,
       executionTimeoutMs: SOURCE_POST_PROCESSING_LIMITS.researchStructuredOutputTimeoutMs,
     });
   }
@@ -434,7 +533,7 @@ export class SourcePostProcessingService {
       return { runs, stoppedReason };
     });
     let stoppedReason = drainedReason;
-    const backlog = await repo.backlog(identity.spaceId, connectionId);
+    const backlog = await repo.backlog(identity.spaceId, connectionId, identity.userId);
     const ruleBacklog = backlog.rules.find((item) => item.rule_id === ruleId);
     if ((ruleBacklog?.pending_item_count ?? 0) === 0 && stoppedReason === "max_batches_reached") {
       stoppedReason = "drained";
@@ -453,12 +552,12 @@ export class SourcePostProcessingService {
     offset: number,
   ): Promise<{ items: SourcePostProcessingRunOut[]; total: number; limit: number; offset: number }> {
     await this.requireReadableConnection(identity, connectionId);
-    return new PgSourcePostProcessingRepository(this.db).listRuns(identity.spaceId, connectionId, limit, offset);
+    return new PgSourcePostProcessingRepository(this.db).listRuns(identity.spaceId, connectionId, identity.userId, limit, offset);
   }
 
   async backlog(identity: SpaceUserIdentity, connectionId: string): Promise<SourcePostProcessingBacklogOut> {
     await this.requireReadableConnection(identity, connectionId);
-    return new PgSourcePostProcessingRepository(this.db).backlog(identity.spaceId, connectionId);
+    return new PgSourcePostProcessingRepository(this.db).backlog(identity.spaceId, connectionId, identity.userId);
   }
 
   async listDecisions(
@@ -468,6 +567,7 @@ export class SourcePostProcessingService {
       projectId?: string | null;
       ruleId?: string | null;
       relevance?: string | null;
+      excludeNotRelevant?: boolean;
       reviewStatus?: string | null;
       limit: number;
       offset: number;
@@ -482,22 +582,25 @@ export class SourcePostProcessingService {
       projectId: filters.projectId,
       ruleId: filters.ruleId,
       relevance: filters.relevance ? normalizeItemRelevance(filters.relevance) : null,
+      excludeNotRelevant: filters.excludeNotRelevant,
       reviewStatus: filters.reviewStatus ? normalizeDecisionReviewStatus(filters.reviewStatus) : null,
       limit: filters.limit,
       offset: filters.offset,
     });
   }
 
-  /** Space-level Brief reading stream. Documented in .agent/modules/brief.md. */
+  /** Space-level source briefing history shown in Library. */
   async listBriefings(
     identity: SpaceUserIdentity,
     filters: {
       connectionId?: string | null;
       projectId?: string | null;
+      date?: string | null;
       limit: number;
       offset: number;
     },
   ): Promise<{ items: SourcePostProcessingBriefingDaySummaryOut[]; total: number; limit: number; offset: number }> {
+    if (filters.date) assertBriefingDate(filters.date);
     if (filters.connectionId) await this.requireReadableConnection(identity, filters.connectionId);
     if (filters.projectId) await assertProjectReadable(this.db, identity.spaceId, filters.projectId, identity.userId);
     return new PgSourcePostProcessingRepository(this.db).listBriefings({
@@ -505,6 +608,7 @@ export class SourcePostProcessingService {
       userId: identity.userId,
       connectionId: filters.connectionId,
       projectId: filters.projectId,
+      date: filters.date,
       limit: filters.limit,
       offset: filters.offset,
     });
@@ -515,9 +619,7 @@ export class SourcePostProcessingService {
     connectionId: string,
     date: string,
   ): Promise<SourcePostProcessingBriefingDetailOut> {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      throw new HttpError(422, "date must be an ISO calendar date (YYYY-MM-DD)");
-    }
+    assertBriefingDate(date);
     await this.requireReadableConnection(identity, connectionId);
     const briefing = await new PgSourcePostProcessingRepository(this.db).getBriefing({
       spaceId: identity.spaceId,
@@ -596,7 +698,7 @@ export class SourcePostProcessingService {
         item,
         artifactId: null,
         title: item.title,
-        content: decision.reason || item.excerpt || item.title,
+        content: item.excerpt || item.title,
         createdByUserId: identity.userId,
         createdByAgentId: null,
         createdByRunId: null,
@@ -633,7 +735,6 @@ export class SourcePostProcessingService {
       const proposalMarkdown = [
         `# ${item.title}`,
         "",
-        decision.reason ? `Relevance: ${decision.reason}` : null,
         item.excerpt ? `Excerpt: ${item.excerpt}` : null,
         item.source_uri ? `Source: ${item.source_uri}` : null,
       ].filter(Boolean).join("\n\n");
@@ -682,18 +783,33 @@ export class SourcePostProcessingService {
       // Agent work never runs in the request: one single-attempt Job intent for
       // the existing post-processing worker, which rechecks current authority
       // and the admitted rule configuration before any external effect. A
-      // pending intent for the same reviewer, decision and action is reused.
-      const pending = (await this.db.query<{ id: string }>(
-        `SELECT id FROM jobs WHERE space_id=$1 AND user_id=$2 AND job_type=$3 AND payload_json->>'phase'='manual_decision'
+      // pending intent is reusable only if it represents the same admitted work.
+      const configFingerprint = sourceProcessingRuleFingerprint(rule);
+      const executionFingerprint = action === "deep_analysis" ? sourceRuleExecutionFingerprint(rule) : undefined;
+      const pending = (await this.db.query<{ id: string; rule_id: string | null; config_fingerprint: string | null; execution_fingerprint: string | null }>(
+        `SELECT id, payload_json->>'rule_id' AS rule_id,
+                payload_json->>'expected_config_sha256' AS config_fingerprint,
+                payload_json->>'expected_rule_fingerprint' AS execution_fingerprint
+           FROM jobs WHERE space_id=$1 AND user_id=$2 AND job_type=$3 AND payload_json->>'phase'='manual_decision'
             AND payload_json->>'decision_id'=$4 AND payload_json->>'mode'=$5 AND status IN ('pending','claimed','running') ORDER BY created_at LIMIT 1`,
         [identity.spaceId, identity.userId, SOURCE_POST_PROCESSING_EVENT_JOB_TYPE, decision.id, action],
       )).rows[0];
+      if (pending && (pending.rule_id !== rule.id || pending.config_fingerprint !== configFingerprint
+        || (executionFingerprint !== undefined && pending.execution_fingerprint !== executionFingerprint))) {
+        throw new SourceProcessingInputError(409, "The queued analysis uses a different rule configuration. Submit again after it settles.", {
+          code: "source_processing_pending_rule_changed",
+        });
+      }
       const jobId = pending?.id ?? (await new PgJobQueueRepository(this.db).enqueue({
         space_id: identity.spaceId,
         user_id: identity.userId,
         job_type: SOURCE_POST_PROCESSING_EVENT_JOB_TYPE,
         max_attempts: 1,
-        payload: { phase: "manual_decision", mode: action, user_id: identity.userId, decision_id: decision.id, rule_id: rule.id, expected_config_sha256: sourceProcessingRuleFingerprint(rule) },
+        payload: {
+          phase: "manual_decision", mode: action, user_id: identity.userId, decision_id: decision.id, rule_id: rule.id,
+          expected_config_sha256: configFingerprint,
+          ...(executionFingerprint ? { expected_rule_fingerprint: executionFingerprint } : {}),
+        },
       })).id;
       return {
         decision: await repo.updateDecisionReview({
@@ -726,13 +842,16 @@ export class SourcePostProcessingService {
    * Source, and the rule configuration is the admitted one. Called only by
    * the post-processing worker, outside any request transaction.
    */
-  async executeDecisionDispatch(identity: SpaceUserIdentity, decisionId: string, mode: "rerun_item" | "deep_analysis", expectedConfig: string, jobId: string): Promise<{ source_post_processing_run_id: string | null; status: string; decision_id: string }> {
+  async executeDecisionDispatch(identity: SpaceUserIdentity, decisionId: string, mode: "rerun_item" | "deep_analysis", expectedConfig: string, jobId: string, expectedExecutionFingerprint?: string): Promise<{ source_post_processing_run_id: string | null; status: string; decision_id: string }> {
     const repo = new PgSourcePostProcessingRepository(this.db);
     const decision = await repo.getDecision(identity.spaceId, identity.userId, decisionId);
     if (!decision) throw new Error("Post-processing decision unavailable");
     const connection = await this.requireConnection(identity.spaceId, decision.source_channel_id);
     const rule = decision.rule_id ? await repo.getRule(identity.spaceId, decision.rule_id) : null;
-    if (!rule || sourceProcessingRuleFingerprint(rule) !== expectedConfig) throw new Error("Source processing rule changed after dispatch");
+    if (!rule || sourceProcessingRuleFingerprint(rule) !== expectedConfig) {
+      if (mode === "deep_analysis") return { source_post_processing_run_id: null, status: "skipped", decision_id: decisionId };
+      throw new Error("Source processing rule changed after dispatch");
+    }
     let run: SourcePostProcessingRunOut | null;
     if (mode === "rerun_item") {
       const inputConfig = { ...normalizeInputConfig(rule.input_config_json), window: "explicit" as const };
@@ -766,9 +885,17 @@ export class SourcePostProcessingService {
         actorUserId: identity.userId,
         sourceRunId: decision.run_id,
         triggerType: "manual",
+        dispatch: {
+          channelId: decision.source_channel_id,
+          fingerprint: expectedConfig,
+          executionFingerprint: expectedExecutionFingerprint ?? sourceRuleExecutionFingerprint(rule),
+        },
+      }).catch(error => {
+        if (error instanceof BoundSourceRuleChangedError) return null;
+        throw error;
       });
     }
-    if (run) {
+    if (run && run.status !== "skipped") {
       await repo.updateDecisionReview({
         spaceId: identity.spaceId,
         userId: identity.userId,
@@ -919,18 +1046,22 @@ export class SourcePostProcessingService {
   }
 
   /**
-   * A scheduled fire of `rule`, or null when a run of the same rule is
-   * already in hand (another fire, an event drain, or a person's manual run):
-   * that run reads the same cursor, so a second pass would only repeat it.
+   * Fire only while the saved rule is still scheduled. A competing run holds
+   * the same cursor claim, so a second pass would repeat it.
    */
   async fireScheduledRule(rule: SourcePostProcessingRuleRow): Promise<SourcePostProcessingRunOut | null> {
     const claimed = await tryWithDedicatedSessionAdvisoryLock(this.db, ruleClaimKey(rule.space_id, rule.id), async () => {
       const current = await new PgSourcePostProcessingRepository(this.db).getRule(rule.space_id, rule.id);
-      if (!current) return null;
-      return this.executeRule(current, {
-        triggerType: "schedule",
-        actorUserId: current.created_by_user_id,
-      });
+      if (!current || current.trigger_type !== "schedule" || current.status !== "active") return null;
+      try {
+        return await this.executeRule(current, {
+          triggerType: "schedule",
+          actorUserId: current.created_by_user_id,
+        });
+      } catch (error) {
+        if (error instanceof ScheduledSourceRuleChangedError) return null;
+        throw error;
+      }
     });
     return claimed.acquired ? claimed.value : null;
   }
@@ -995,10 +1126,12 @@ export class SourcePostProcessingService {
     if (rule.status !== "active" && !options.force) {
       throw new HttpError(409, "Post-processing rule is not active");
     }
+    const expectedRuleFingerprint = options.triggerType === "schedule" ? sourceRuleExecutionFingerprint(rule) : undefined;
     if (await this.researchQuestionDrift(rule)) {
       const repo = new PgSourcePostProcessingRepository(this.db);
       const cursor = cursorWatermark(rule.cursor_json);
       const run = await repo.createRun({
+        expectedRuleFingerprint,
         spaceId: rule.space_id,
         ruleId: rule.id,
         sourceChannelId: rule.source_channel_id,
@@ -1035,6 +1168,7 @@ export class SourcePostProcessingService {
     });
     if (batch.items.length === 0 && batch.evidence.length === 0 && triggerConfig.skip_when_no_new_items) {
       const run = await repo.createRun({
+        expectedRuleFingerprint,
         spaceId: rule.space_id,
         ruleId: rule.id,
         sourceChannelId: rule.source_channel_id,
@@ -1057,6 +1191,7 @@ export class SourcePostProcessingService {
     }
     return this.executeBatch({
       rule,
+      expectedRuleFingerprint,
       sourceChannelId: rule.source_channel_id,
       connection,
       agentId: rule.agent_id,
@@ -1072,7 +1207,7 @@ export class SourcePostProcessingService {
   }
 
   private async researchQuestionDrift(rule: SourcePostProcessingRuleRow): Promise<boolean> {
-    if (!rule.project_id || !rule.name.startsWith("Auto Research:")) return false;
+    if (!rule.project_id || !isAutoResearchRuleName(rule.name)) return false;
     const result = await this.db.query<{ workflow_state_json: unknown }>(
       `SELECT workflow.state_json AS workflow_state_json
          FROM project_research_workflows workflow
@@ -1093,6 +1228,8 @@ export class SourcePostProcessingService {
 
   private async executeBatch(input: {
     rule: SourcePostProcessingRuleRow | null;
+    expectedRuleFingerprint?: string;
+    expectedBoundProjectId?: string | null;
     sourceChannelId: string;
     connection: SourceConnectionRow;
     agentId: string;
@@ -1117,6 +1254,12 @@ export class SourcePostProcessingService {
       throw new HttpError(409, "Research question changed; apply it to future runs before processing this item");
     }
     const repo = new PgSourcePostProcessingRepository(this.db);
+    const boundRule = input.rule && (input.expectedBoundProjectId !== undefined || input.expectedRuleFingerprint) ? {
+      projectId: input.expectedBoundProjectId === undefined ? input.projectId : input.expectedBoundProjectId,
+      ruleId: input.rule.id,
+      channelId: input.sourceChannelId,
+      fingerprint: input.expectedRuleFingerprint,
+    } : undefined;
     const batch = fitBatchToPromptBudget(
       input.batch,
       input.inputConfig,
@@ -1140,6 +1283,8 @@ export class SourcePostProcessingService {
     const evidenceIds = batch.evidence.map((row) => row.id);
     const promptItemIds = promptBatch.items.map((item) => item.id);
     const postRun = await repo.createRun({
+      expectedRuleFingerprint: input.expectedRuleFingerprint,
+      expectedBoundProjectId: input.expectedBoundProjectId,
       spaceId: input.connection.space_id,
       ruleId: input.rule?.id ?? null,
       sourceChannelId: input.sourceChannelId,
@@ -1172,14 +1317,17 @@ export class SourcePostProcessingService {
         connection: input.connection,
         projectId: input.projectId,
         actorUserId: input.actorUserId,
+        agentId: input.agentId,
+        runtimeProfileId: input.inputConfig.runtime_profile_id ?? null,
         inputConfig: input.inputConfig,
         batch,
         summaryGoal: input.summaryGoal,
         spend: this.retrievalContextSpend(input),
       });
-      const extractedTextSnippets = input.inputConfig.content_source === "excerpt_only"
-        ? new Map<string, string>()
-        : await repo.loadExtractedTextSnippets(input.connection.space_id, promptItemIds, 2400);
+      const extractedText = input.inputConfig.content_source === "excerpt_only"
+        ? { snippets: new Map<string, string>(), sources: [] }
+        : await repo.loadExtractedTextInputs(input.connection.space_id, promptItemIds, 2400);
+      const extractedTextSnippets = extractedText.snippets;
       if (
         input.inputConfig.content_source === "require_extracted_text_for_candidates" &&
         promptItemIds.some((id) => !extractedTextSnippets.has(id))
@@ -1209,6 +1357,16 @@ export class SourcePostProcessingService {
           ? SOURCE_POST_PROCESSING_OUTPUT_CONTRACT
           : null,
         postProcessingRunId: postRun.id,
+        retrievalContext,
+        frozenInputs: postProcessingRunInputs({
+          postProcessingRunId: postRun.id,
+          connectionId: input.connection.id,
+          itemIds: promptItemIds,
+          evidenceIds: promptBatch.evidence.map((row) => row.id),
+          extractedText: extractedText.sources,
+          retrievalContext,
+        }),
+        boundRule,
         monitoringOperationId: input.monitoringOperationId,
         executionTimeoutMs: input.executionTimeoutMs,
       });
@@ -1259,6 +1417,16 @@ export class SourcePostProcessingService {
       // fails part-way must not leave a digest or Evidence behind for a batch
       // the cursor will hand to the next run again.
       const materialized = await withQueryableTransaction(this.db, async (db) => {
+        const txRepo = new PgSourcePostProcessingRepository(db);
+        // Take the cursor writer's rule lock directly to avoid a lock upgrade.
+        const advancesCursor = input.inputConfig.window !== "explicit";
+        if (boundRule) {
+          await txRepo.lockActiveBoundRule(input.connection.space_id, boundRule.projectId, boundRule.ruleId, boundRule.channelId, boundRule.fingerprint,
+            advancesCursor ? "NO KEY UPDATE" : "SHARE");
+        } else {
+          if (input.projectId) await lockActiveProjectForMutation(db, input.connection.space_id, input.projectId, { allowForeignKeyChecks: true });
+          if (input.rule && advancesCursor) await txRepo.lockProcessingRuleForCursor(input.rule.space_id, input.rule.id);
+        }
         const outputs = await new SourcePostProcessingService(db, this.config).materializeOutputs({
           triggerType: input.triggerType,
           sourceChannelId: input.sourceChannelId,
@@ -1269,6 +1437,8 @@ export class SourcePostProcessingService {
           actorUserId: input.actorUserId,
           items: batch.items,
           evidence: batch.evidence,
+          promptItemIds,
+          promptEvidenceIds: promptBatch.evidence.map((row) => row.id),
           actions: input.actions,
           inputConfig: input.inputConfig,
           cursorBefore: batch.cursorBefore,
@@ -1277,8 +1447,7 @@ export class SourcePostProcessingService {
           result,
           evidenceCardPromptHash,
         });
-        if (input.rule && input.inputConfig.window !== "explicit") {
-          const txRepo = new PgSourcePostProcessingRepository(db);
+        if (input.rule && advancesCursor) {
           await txRepo.advanceRuleCursor({
             spaceId: input.rule.space_id,
             ruleId: input.rule.id,
@@ -1307,6 +1476,14 @@ export class SourcePostProcessingService {
         ].filter(Boolean).join("\n"), 1000),
       });
     } catch (error) {
+      if (error instanceof BoundSourceRuleChangedError) {
+        return repo.markRunFinished({
+          runId: postRun.id,
+          spaceId: input.connection.space_id,
+          status: "skipped",
+          summary: error.message,
+        });
+      }
       const failed = await repo.markRunFinished({
         runId: postRun.id,
         spaceId: input.connection.space_id,
@@ -1354,7 +1531,7 @@ export class SourcePostProcessingService {
     if (input.projectId) {
       try {
         const project = await this.loadPinnedProjectContext(input.connection.space_id, input.projectId);
-        if (project) pinned.push(project);
+        if (project) pinned.push(project.ref);
       } catch {
         // Prefilter falls back through the retrieval query without pinned context.
       }
@@ -1491,45 +1668,56 @@ export class SourcePostProcessingService {
     runtimeProfileId: string | null;
     structuredOutputContract: typeof SOURCE_POST_PROCESSING_OUTPUT_CONTRACT | null;
     postProcessingRunId: string;
+    retrievalContext: SourcePostProcessingRetrievalContextSnapshot;
+    frozenInputs: SourcePostProcessingRunInputs;
     monitoringOperationId?: string;
+    boundRule?: { projectId: string | null; ruleId: string; channelId: string; fingerprint?: string };
     executionTimeoutMs?: number;
   }): Promise<RunRecord> {
     const pool = this.requirePool();
     await refreshSourcePostProcessingAgentPrompt(pool, input.spaceId, input.agentId);
-    const runs = new PgRunRepository(pool);
-    const run = await runs.createQueuedRun({
-      execution_kind: "agent",
-      space_id: input.spaceId,
-      user_id: input.userId,
-      agent_id: input.agentId,
-      project_id: input.projectId,
-      project_folder_id: null,
-      prompt: input.prompt,
-      instruction: input.instruction,
-      // Source post-processing is a Sources-owned job, not a user Automation.
-      // The rule was configured by the user before this unattended job runs;
-      // preserve that authorization in the immutable run contract so the
-      // runtime credential gate does not ask for a second approval.
-      trigger_origin: input.triggerType === "manual" ? "manual" : "job",
-      run_type: "agent",
-      mode: "live",
-      runtime_profile_id: input.runtimeProfileId,
-      contract_snapshot: {
-        source: { kind: "direct", id: input.monitoringOperationId ?? input.postProcessingRunId },
-        ...(input.monitoringOperationId ? {budget_sources:[{source:{kind:"direct",id:input.monitoringOperationId},max_attempts:1,max_duration_seconds:1800}]}:{}),
+    const run = await withQueryableTransaction(pool, async db => {
+      const sourceRuns = new PgSourcePostProcessingRepository(db);
+      if (input.boundRule) {
+        await sourceRuns.lockActiveBoundRule(input.spaceId, input.boundRule.projectId, input.boundRule.ruleId, input.boundRule.channelId, input.boundRule.fingerprint);
+      }
+      const queued = await new PgRunRepository(db).createQueuedRun({
+        execution_kind: "agent",
+        space_id: input.spaceId,
+        user_id: input.userId,
+        agent_id: input.agentId,
         project_id: input.projectId,
-        ...(input.structuredOutputContract ? { structured_output_json: input.structuredOutputContract } : {}),
-        policy_context_json: createManagedExecutionPolicy(
-          "source_post_processing",
-          input.triggerType !== "manual",
-        ),
-      },
+        project_folder_id: null,
+        prompt: input.prompt,
+        instruction: input.instruction,
+        // Source post-processing is a Sources-owned job, not a user Automation.
+        // The rule was configured by the user before this unattended job runs;
+        // preserve that authorization in the immutable run contract so the
+        // runtime credential gate does not ask for a second approval.
+        trigger_origin: input.triggerType === "manual" ? "manual" : "job",
+        run_type: "agent",
+        mode: "live",
+        runtime_profile_id: input.runtimeProfileId,
+        contract_snapshot: {
+          source: { kind: "direct", id: input.monitoringOperationId ?? input.postProcessingRunId },
+          ...(input.monitoringOperationId ? {budget_sources:[{source:{kind:"direct",id:input.monitoringOperationId},max_attempts:1,max_duration_seconds:1800}]}:{}),
+          project_id: input.projectId,
+          ...(input.structuredOutputContract ? { structured_output_json: input.structuredOutputContract } : {}),
+          policy_context_json: createManagedExecutionPolicy(
+            "source_post_processing",
+            input.triggerType !== "manual",
+          ),
+          source_post_processing_inputs_json: input.frozenInputs,
+        },
+      });
+      await sourceRuns.updateRunAgentRunId(
+        input.spaceId,
+        input.postProcessingRunId,
+        queued.id,
+        input.retrievalContext as unknown as Record<string, unknown>,
+      );
+      return queued;
     });
-    await new PgSourcePostProcessingRepository(this.db).updateRunAgentRunId(
-      input.spaceId,
-      input.postProcessingRunId,
-      run.id,
-    );
     const repository = new PgRunRepository(pool);
     const orchestration = new RunOrchestrationService(this.config, repository, {
       materializer: RunMaterializationService.fromConfig(this.config),
@@ -1559,6 +1747,7 @@ export class SourcePostProcessingService {
     sourceRunId: string;
     userId: string | null;
     triggerType: SourcePostProcessingTriggerType;
+    fingerprint: string;
   }): Promise<{ id: string }> {
     if (input.itemIds.length === 0) throw new HttpError(422, "Deep analysis follow-up requires source items");
     const job = await new PgJobQueueRepository(this.db).enqueue({
@@ -1570,6 +1759,7 @@ export class SourcePostProcessingService {
         rule_id: input.ruleId,
         source_item_ids: input.itemIds,
         source_post_processing_run_id: input.sourceRunId,
+        expected_rule_fingerprint: input.fingerprint,
       },
       space_id: input.spaceId,
       user_id: input.userId,
@@ -1586,6 +1776,9 @@ export class SourcePostProcessingService {
     rule: SourcePostProcessingRuleRow | null;
     triggerType: SourcePostProcessingTriggerType;
     actorUserId: string;
+    sourceChannelId: string;
+    expectedRuleFingerprint?: string;
+    expectedBoundProjectId?: string | null;
   }): CredentialSpendBasis {
     if (input.triggerType === "manual") return { kind: "person", user_id: input.actorUserId };
     const rule = input.rule;
@@ -1597,8 +1790,18 @@ export class SourcePostProcessingService {
       user_id: input.actorUserId,
       still_authorized: async () => {
         const current = await new PgSourcePostProcessingRepository(this.db).getRule(rule.space_id, rule.id);
-        return current?.status === "active"
-          && (await loadViewerSpaceRole(this.db, rule.space_id, input.actorUserId)) !== null;
+        if (!current || current.status !== "active" || current.source_channel_id !== input.sourceChannelId) return false;
+        const expected = input.expectedRuleFingerprint;
+        if (expected && sourceRuleExecutionFingerprint(current) !== expected) return false;
+        if (input.expectedBoundProjectId !== undefined && current.project_id !== input.expectedBoundProjectId) return false;
+        if (current.project_id && (expected || input.expectedBoundProjectId !== undefined)) {
+          const activeProject = await this.db.query(
+            "SELECT 1 FROM projects WHERE space_id=$1 AND id=$2 AND deleted_at IS NULL AND status='active'",
+            [rule.space_id, current.project_id],
+          );
+          if (activeProject.rows.length === 0) return false;
+        }
+        return (await loadViewerSpaceRole(this.db, rule.space_id, input.actorUserId)) !== null;
       },
     };
   }
@@ -1607,6 +1810,8 @@ export class SourcePostProcessingService {
     connection: SourceConnectionRow;
     projectId: string | null;
     actorUserId: string;
+    agentId: string;
+    runtimeProfileId: string | null;
     inputConfig: SourcePostProcessingInputConfig;
     batch: SourcePostProcessingInputBatch;
     summaryGoal: string | null;
@@ -1625,11 +1830,34 @@ export class SourcePostProcessingService {
     const pinned: SourcePostProcessingRetrievalContextRef[] = [];
     const items: SourcePostProcessingRetrievalContextRef[] = [];
     const errors: SourcePostProcessingRetrievalContextSnapshot["errors"] = [];
+    const bindings = new Map<string, SourcePostProcessingProjectSummaryBinding>();
 
+    // A Project summary restates what its version cites: it enters the
+    // instruction (and this run's record) only while that version's whole
+    // Source lineage (every connection, directly or through a cited Note,
+    // Memory entry or Artifact, and every Note on the way) reaches the
+    // person, this Agent and the model it is sent to; a version whose lineage
+    // cannot be verified (`null` binding) is left out. Judged before its text
+    // can shape the search query.
+    const recipient = {
+      viewerUserId: input.actorUserId,
+      agentId: input.agentId,
+      destination: () => resolveAgentPromptEgressDestination(
+        this.db, input.connection.space_id, input.agentId, input.runtimeProfileId ?? undefined),
+    };
+    const summaryReleased = async (binding: SourcePostProcessingProjectSummaryBinding | null): Promise<boolean> => {
+      if (!binding) return false;
+      const [verdict] = await lineagesRelease(this.db, input.connection.space_id,
+        [{ connections: binding.source_connection_ids, notes: binding.source_note_ids }], recipient);
+      return verdict === null;
+    };
     if (input.projectId) {
       try {
         const project = await this.loadPinnedProjectContext(input.connection.space_id, input.projectId);
-        if (project) pinned.push(project);
+        if (project?.binding && await summaryReleased(project.binding)) {
+          pinned.push(project.ref);
+          bindings.set(project.binding.project_id, project.binding);
+        }
       } catch (error) {
         errors.push({ domain: "project", message: errorMessage(error) });
       }
@@ -1644,9 +1872,9 @@ export class SourcePostProcessingService {
         pinned,
         items,
         ...(errors.length ? { errors } : {}),
+        ...(bindings.size ? { project_summary_bindings: [...bindings.values()] } : {}),
       };
     }
-
     const settings = await readSpaceRetrievalSettings(this.db, input.connection.space_id);
     const store = resolveProviderCommandStore(this.config);
     const egressPolicy = { externalEgressEnabled: settings.externalEgressEnabled };
@@ -1695,20 +1923,77 @@ export class SourcePostProcessingService {
       }
     }
 
+    const bound = await this.bindSearchedProjectSummaries(input.connection.space_id, items, bindings, summaryReleased);
     return {
       enabled: true,
       query,
       domains: config.domains,
       pinned,
-      items,
+      items: bound,
       ...(errors.length ? { errors } : {}),
+      ...(bindings.size ? { project_summary_bindings: [...bindings.values()] } : {}),
     };
   }
 
+  /**
+   * Binds each searched Project summary to the publication it is delivered
+   * from. The text the instruction quotes is the current publication's, read
+   * in the same statement as its version and the citations whose whole
+   * lineage the binding records (`summaryBindings`), so the Artifact's
+   * lineage names the version actually used whatever the search index held.
+   * A Project already pinned is delivered once, from its pinned read; one
+   * with no publication, whose lineage cannot be verified, or whose version
+   * may not reach this recipient (`released`), is left out.
+   */
+  private async bindSearchedProjectSummaries(
+    spaceId: string,
+    items: SourcePostProcessingRetrievalContextRef[],
+    bindings: Map<string, SourcePostProcessingProjectSummaryBinding>,
+    released: (binding: SourcePostProcessingProjectSummaryBinding) => Promise<boolean>,
+  ): Promise<SourcePostProcessingRetrievalContextRef[]> {
+    const pinnedProjects = new Set(bindings.keys());
+    const projectIds = [...new Set(items
+      .filter((item) => item.object_type === "project_public_summary" && !pinnedProjects.has(item.object_id))
+      .map((item) => item.object_id))];
+    const snippets = new Map<string, string | null>();
+    if (projectIds.length) {
+      const rows = await this.db.query<{
+        project_id: string; id: string; source_draft_version: number; published_at: string; source_refs_json: unknown;
+        summary_text: string | null; topics_json: unknown; highlights_json: unknown;
+      }>(
+        `SELECT project_id, id, source_draft_version, published_at::text AS published_at, source_refs_json,
+                summary_text, topics_json, highlights_json
+           FROM project_public_summary_publications
+          WHERE space_id=$1 AND project_id=ANY($2::varchar[])`,
+        [spaceId, projectIds],
+      );
+      const found = await summaryBindings(this.db, spaceId, rows.rows.map((row) => ({ ...row, publication_id: row.id })));
+      for (const [index, row] of rows.rows.entries()) {
+        const binding = found[index]!;
+        if (!binding || !await released(binding)) continue;
+        bindings.set(row.project_id, binding);
+        snippets.set(row.project_id, excerptHead(joinText([
+          row.summary_text,
+          stringList(row.topics_json).join(", "),
+          stringList(row.highlights_json).join("\n"),
+        ]), 2000) || null);
+      }
+    }
+    return items.flatMap((item) => {
+      if (item.object_type !== "project_public_summary") return [item];
+      if (!snippets.has(item.object_id)) return [];
+      return [{ ...item, snippet: snippets.get(item.object_id)! }];
+    });
+  }
+
+  /**
+   * The Project's pinned context and, read in the same statement, the
+   * summary version it quotes with the connections that version carries.
+   */
   private async loadPinnedProjectContext(
     spaceId: string,
     projectId: string,
-  ): Promise<SourcePostProcessingRetrievalContextRef | null> {
+  ): Promise<{ ref: SourcePostProcessingRetrievalContextRef; binding: SourcePostProcessingProjectSummaryBinding | null } | null> {
     const result = await this.db.query<{
       id: string;
       name: string;
@@ -1717,6 +2002,10 @@ export class SourcePostProcessingService {
       summary_text: string | null;
       topics_json: unknown;
       highlights_json: unknown;
+      publication_id: string | null;
+      source_draft_version: number | null;
+      published_at: string | null;
+      source_refs_json: unknown;
     }>(
       `SELECT p.id,
               p.name,
@@ -1724,7 +2013,11 @@ export class SourcePostProcessingService {
               p.current_focus,
               ps.summary_text,
               ps.topics_json,
-              ps.highlights_json
+              ps.highlights_json,
+              ps.id AS publication_id,
+              ps.source_draft_version,
+              ps.published_at::text AS published_at,
+              ps.source_refs_json
          FROM projects p
          LEFT JOIN project_public_summary_publications ps
            ON ps.space_id = p.space_id
@@ -1745,12 +2038,19 @@ export class SourcePostProcessingService {
       stringList(row.highlights_json).join("\n"),
     ]), 2000);
     return {
-      ref: contextRefKey("project", "project_public_summary", row.id),
-      domain: "project",
-      object_type: "project_public_summary",
-      object_id: row.id,
-      title: row.name,
-      snippet: snippet || null,
+      ref: {
+        ref: contextRefKey("project", "project_public_summary", row.id),
+        domain: "project",
+        object_type: "project_public_summary",
+        object_id: row.id,
+        title: row.name,
+        snippet: snippet || null,
+      },
+      // No publication quotes no summary text; otherwise that version's lineage, or `null` when it cannot be verified.
+      binding: (await summaryBindings(this.db, spaceId, [{
+        project_id: row.id, publication_id: row.publication_id, source_draft_version: row.source_draft_version,
+        published_at: row.published_at, source_refs_json: row.publication_id === null ? [] : row.source_refs_json,
+      }]))[0]!,
     };
   }
 
@@ -1764,6 +2064,12 @@ export class SourcePostProcessingService {
     triggerType: SourcePostProcessingTriggerType;
     items: SourceItemRow[];
     evidence: EvidenceRow[];
+    /**
+     * What the model was actually given (`promptBatch`, after the candidate prefilter): the outputs' batch record
+     * names these, never an item or evidence the prefilter kept out of the prompt.
+     */
+    promptItemIds: string[];
+    promptEvidenceIds: string[];
     actions: SourcePostProcessingActions;
     inputConfig: SourcePostProcessingInputConfig;
     cursorBefore: SourcePostProcessingInputBatch["cursorBefore"];
@@ -1779,7 +2085,11 @@ export class SourcePostProcessingService {
     let unqueuedItemCount = 0;
     const itemById = new Map(input.items.map((item) => [item.id, item]));
     // Acquire overlapping batch locks in the same order before any item writes.
+    // Evidence refreshes take them too: an upsert of existing Evidence follows
+    // the model's candidate order, so only the sorted item locks keep it in the
+    // item → snapshot → evidence order Source release closures pin.
     const contentStates = input.actions.per_item_summary || (input.rule && input.inputConfig.deep_analysis.enabled)
+      || (input.actions.extract_evidence && input.result.evidence_candidates.length > 0)
       ? await repo.lockBatchContentStates(input.connection.space_id, [...itemById.keys()])
       : null;
     const projectId = input.rule?.project_id ?? input.agentRun.project_id ?? null;
@@ -1795,14 +2105,16 @@ export class SourcePostProcessingService {
       agent_id: input.agentRun.agent_id,
       agent_run_id: input.agentRun.id,
       project_id: projectId,
-      input_item_ids: input.items.map((item) => item.id),
-      input_evidence_ids: input.evidence.map((row) => row.id),
+      input_item_ids: input.promptItemIds,
+      input_evidence_ids: input.promptEvidenceIds,
       input_window: {
         type: input.inputConfig.window,
         cursor_before: input.cursorBefore,
         cursor_after: input.cursorAfter,
       },
       retrieval_context_refs: retrievalContextRefs(input.retrievalContext),
+      // The Project summary versions the context quoted and their connections: the Artifact's Source lineage.
+      project_summary_bindings: input.retrievalContext.project_summary_bindings ?? [],
       ...(isRelevanceScreeningEnabled(input.actions, input.inputConfig)
         ? { relevance_profile: relevanceProfileSummary(input.inputConfig.relevance_profile) }
         : {}),
@@ -1885,6 +2197,7 @@ export class SourcePostProcessingService {
     }
     if (input.inputConfig.deep_analysis.enabled && input.rule) {
       const rule = input.rule;
+      const fingerprint = sourceRuleExecutionFingerprint(rule);
       const deepConfig = input.inputConfig.deep_analysis;
       const candidateItemIds = input.result.item_decisions
         .filter((decision) => deepConfig.trigger_relevance.includes(decision.relevance as "relevant" | "maybe"))
@@ -1911,6 +2224,7 @@ export class SourcePostProcessingService {
             sourceRunId: input.postProcessingRunId,
             userId: input.actorUserId,
             triggerType: input.triggerType,
+            fingerprint,
           });
           followUpJobId = followUp.id;
         }
@@ -1928,6 +2242,7 @@ export class SourcePostProcessingService {
               triggered_by_user_id: input.actorUserId,
               trigger_type: input.triggerType,
               content_source: deepConfig.content_source,
+              expected_rule_fingerprint: fingerprint,
             }],
           },
         });
@@ -1954,7 +2269,7 @@ export class SourcePostProcessingService {
           operation: "create",
           proposed_content: proposalMarkdown,
           source_artifact_ids: artifactIds,
-          source_refs: input.items.map((item) => ({ type: "source_item", id: item.id })),
+          source_refs: input.promptItemIds.map((id) => ({ type: "source_item", id })),
           metadata,
         },
       });
@@ -2609,6 +2924,44 @@ function retrievalContextRef(
     snippet: item.snippet,
     score: item.score,
     source_refs: item.source_refs,
+  };
+}
+
+/**
+ * What the instruction of a post-processing Run is rendered from, frozen in its immutable contract
+ * (`source_post_processing_inputs_json`) by this writer alone: the Source items and evidence of the prompt batch, the
+ * extracted text read for each item with the Artifact it came from and that content's digest, the connection, and
+ * every object the retrieval context quoted (pinned or found). The model channel derives the Run text's closure from
+ * it (`runs/runModelClosure.ts`), so a reader is given that text only with each of these read in full.
+ */
+export interface SourcePostProcessingRunInputs {
+  version: 1;
+  post_processing_run_id: string;
+  connection_id: string;
+  items: string[];
+  evidence: string[];
+  extracted_text: Array<{ item: string; artifact: string; sha256: string }>;
+  retrieval: Array<{ resource_type: string; id: string }>;
+}
+
+function postProcessingRunInputs(input: {
+  postProcessingRunId: string;
+  connectionId: string;
+  itemIds: string[];
+  evidenceIds: string[];
+  extractedText: Array<{ item: string; artifact: string; sha256: string }>;
+  retrievalContext: SourcePostProcessingRetrievalContextSnapshot;
+}): SourcePostProcessingRunInputs {
+  return {
+    version: 1,
+    post_processing_run_id: input.postProcessingRunId,
+    connection_id: input.connectionId,
+    items: [...new Set(input.itemIds)],
+    evidence: [...new Set(input.evidenceIds)],
+    extracted_text: input.extractedText,
+    retrieval: [...input.retrievalContext.pinned, ...input.retrievalContext.items]
+      // As content types (`retrievalLineageRef`): a Note as a Space object, a Memory entry as Memory.
+      .map((ref) => retrievalLineageRef(ref)),
   };
 }
 

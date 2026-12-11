@@ -7,7 +7,7 @@ import { MODULE_REGISTRY, type Module } from './modules/registry'
 import SecurityPage from './pages/SecurityPage'
 import GmailCallbackLanding from './modules/sources/gmail/GmailCallbackLanding'
 import { RequireInstanceAdmin, RequireSpaceAdmin } from './core/RequireRole'
-import './i18n/authenticated'
+import { standaloneOperationPlugins } from './modules/plugins/manifestCatalog'
 
 // Everything behind sign-in. App.tsx loads this chunk only for a signed-in
 // person, so the sign-in screen and the offline shell do not download or
@@ -15,6 +15,8 @@ import './i18n/authenticated'
 
 const KeyboardShortcutsPage = lazy(() => import('./modules/settings/KeyboardShortcutsPage'))
 const HomePage = lazy(() => import('./modules/home/HomePage'))
+const StandaloneProjects = lazy(() => import('./modules/plugins/PluginStandaloneEntry').then(m => ({ default: m.StandaloneProjects })))
+const StandaloneWorkspace = lazy(() => import('./modules/plugins/PluginStandaloneEntry').then(m => ({ default: m.StandaloneWorkspace })))
 
 /** A registered module rendered as a route element. */
 function moduleRoute({ path, component: Page, hasSubRoutes, requiresSpaceAdmin, requiresInstanceAdmin }: Module) {
@@ -39,6 +41,11 @@ export default function AuthenticatedApp() {
   return (
     <TooltipProvider delayDuration={400}>
       <Routes>
+        {/* A package's standalone entry: the same Project views and gates in a frame without the Shell. */}
+        {standaloneOperationPlugins.flatMap(({ pluginId, path }) => [
+          <Route key={`${pluginId}:projects`} path={path} element={<SuspensePage><StandaloneProjects pluginId={pluginId} /></SuspensePage>} />,
+          <Route key={`${pluginId}:workspace`} path={`spaces/:spaceId/${path}/projects/:projectId/*`} element={<SuspensePage><StandaloneWorkspace pluginId={pluginId} /></SuspensePage>} />,
+        ])}
         <Route element={<Shell />}>
           <Route index element={<Navigate to="/home" replace />} />
           <Route path="home" element={<SuspensePage><HomePage /></SuspensePage>} />
@@ -46,7 +53,7 @@ export default function AuthenticatedApp() {
           {TOP_LEVEL_MODULES.map(moduleRoute)}
           <Route path="settings/shortcuts" element={<SuspensePage><KeyboardShortcutsPage /></SuspensePage>} />
           <Route path="settings/security" element={<SecurityPage />} />
-          {/* The Gmail OAuth callback's fixed landing; forwards to the Space's Access page. */}
+          {/* Return links generated before Gmail moved to Connectors. */}
           <Route path="sources" element={<GmailCallbackLanding />} />
 
           <Route path="spaces/:spaceId">

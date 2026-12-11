@@ -167,6 +167,13 @@
       "version": "7",
       "when": 1795979454722,
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "tag": "0024_research_assistant_and_workspace_workflows",
+      "version": "7",
+      "when": 1796914874314,
+      "breakpoints": true
     }
   ],
   "version": "7",

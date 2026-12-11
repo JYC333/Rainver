@@ -206,9 +206,11 @@ every run evaluation into one, with `recommendation ∈ accept / review / retry 
 needs_evidence` and deterministic verification status. Settlement reads that
 row. Do not leave the projection unread.
 
-Required outputs: each entry in `tasks.required_outputs_json` is matched
+Required outputs: each artifact type in `tasks.required_outputs_json` is matched
 case-insensitively against the `artifact_type` of the Task's `role = 'output'`
-artifacts. An empty or absent declaration imposes no gate.
+artifacts. An empty or absent declaration imposes no gate. Legacy explicit Run
+checks in this field are consumed by Run verification. An explicit
+`artifact_type` on such a check also remains a Task output requirement.
 
 The declaration is deliberately narrow: `required_outputs_json` contains file
 Artifact type labels, not a natural-language answer, report, check result, or
@@ -289,12 +291,11 @@ them two concurrent first writes for the same person would produce two actors.
 models (`boardReadModel.ts`). The client cannot answer their
 questions from domain rows alone — which Board status a Task has, who is on the
 hook, why it cannot close. Do not reconstruct those rules in the browser.
-Both are one statement plus their bounded detail queries; the completion check
-reads attached outputs in the same query rather than per card. Run status,
-evaluation, and attached output types on those surfaces are filtered with the
-same `contentReadSql` the Task's `/runs` list uses: a shared Task does not
-reveal another member's private Run. The close-gate `taskCompletionState` used
-by writes stays unfiltered so the owner still closes against every Run.
+The Board reads completion inputs with each card. The Task work view computes
+completion from the same evaluation and attached output types it returns.
+Both filter Runs and outputs by the viewer’s read access. The manual close
+gate reads those inputs independently at write time and uses the same
+completion rule.
 
 Card lanes are the Project's Board columns, each mapped to one flow status
 ([Task board model](TASK_BOARD_MODEL.md#project-local-columns-and-card-actions)).
@@ -303,6 +304,12 @@ column maps lands in the Unassigned lane. `cancelled` is archived off the Board,
 and `blocked` is an **overlay**: it keeps its own status and, unless a column
 maps `blocked`, is drawn in an `in_progress` lane, because a status with no lane is a card that is counted and
 then never drawn.
+
+The Board endpoint returns all readable, non-archived cards. Filters and the
+completed-card display limit narrow what is drawn. WIP uses the full column
+count. An optimistic move adjusts column totals and the viewer's Needs me
+count by the moved card's change in membership. The last read supplies its
+responsible actor until a successful refresh reconciles the server's decision.
 
 Person-facing writes:
 
@@ -335,6 +342,10 @@ because deciding whether to put that back needs both sides in front of the
 person, not one side and a link — and the one whose undo is `restore_memory`
 rather than an archive. Task lifecycle kinds stay out — Board state is not a readable
 account and has its own surface.
+
+Returning from a Task to its Project updates history entry re-reads the pages
+the reader had opened, following the current server cursors. The tab remembers
+only the page count for that entry, Project, Space, user and session.
 
 Replacing the first page invalidates pending history reads and their cursors.
 Only one history request runs at a time for the current feed.
@@ -826,3 +837,30 @@ atomically through the canonical work-event writer, attributed to the Agent
 when it made the edit.
 No new dependency or database migration is needed: this reuses the existing
 Task fields, operation executor, policy registry and repository transaction.
+
+## Weekly review on Pulse
+
+**This week’s review** opens from the Project overview. The browser’s local
+week runs from Monday at midnight through the next Monday at midnight. The
+review reads the authorized Board for Tasks currently done whose completion
+falls in that interval. It pages the authorized Updates feed for evidence in
+the same interval and excludes reversed entries. Each evidence link opens
+Updates at the originating page and highlights the event when it remains
+readable and present. Task links and the existing Note backlinks can return
+to the Task and its citing Note blocks.
+
+The **Key project notes** section includes notes from any date. It evaluates the existing Notes Query without a host Note. That
+form requires a Project, no collection, and the same current Project access,
+Note access, and live Source checks. It returns up to 20 active shared Project
+Notes, prioritizing role Notes and then recency. Restricted Source lineage
+withholds excerpts. Only a Project writer is offered the personal Capture picker,
+and filing requires confirmation with an excerpt of the selected capture under
+the canonical writer checks. The review is a live read; confirming creates a shared
+Project Note with its original capture retained as provenance.
+
+Reuse / Dependency Check:
+- Existing capability: Board, Updates, Notes Query, Note backlinks and Capture Filing.
+- Installed dependency: React and the shared dialog controls.
+- External option: unnecessary for an authorized projection of existing product data.
+- Chosen approach: compose those readers and the canonical filing command.
+- Why: authorization, Source access and durable writes remain with their owners.

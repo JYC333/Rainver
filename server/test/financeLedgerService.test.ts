@@ -56,6 +56,26 @@ describe("finance ledger account names", () => {
 });
 
 describe("finance ledger service", () => {
+  it("validates all posted transactions in two database reads", async () => {
+    const { book, checking, groceries } = await createBasicLedger();
+    for (let index = 0; index < 4; index++) {
+      const draft = await financeLedgerService.createTransactionDraft(db.pool, SPACE_A, book.id, USER_1, {
+        date: "2026-07-02", postings: [
+          { accountId: checking.id, amount: { number: "-1", commoditySymbol: "USD" } },
+          { accountId: groceries.id, amount: { number: "1", commoditySymbol: "USD" } },
+        ],
+      });
+      await financeLedgerService.postDirective(db.pool, SPACE_A, book.id, draft.id);
+    }
+    let reads = 0;
+    const counted = { query(sql: string, params: unknown[]) {
+      reads++;
+      return db.pool.query(sql, params);
+    } };
+    expect(await financeLedgerService.validateBook(counted, SPACE_A, book.id, USER_1)).toEqual({ errors: [] });
+    expect(reads).toBe(2);
+  });
+
   it("revalidates account dates after a concurrent close commits", async () => {
     if (!db.available) return;
     const { book, checking, groceries } = await createBasicLedger();

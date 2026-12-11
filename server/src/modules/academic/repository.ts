@@ -1,7 +1,7 @@
 import { buildSpaceObjectInsert } from "../../db/spaceObjectWriter.js";
 import { objectStatusScalarSql } from "../../db/objectStatusSql.js";
 import { randomUUID } from "node:crypto";
-import { HttpError, type Queryable } from "../routeUtils/common.js";
+import { escapeLikePattern, HttpError, type Queryable } from "../routeUtils/common.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { canonicalAcademicIdentity } from "./identity.js";
 
@@ -37,6 +37,7 @@ export interface AcademicCitationRow {
   title: string;
   doi: string | null;
   arxiv_id: string | null;
+  object_relation_id: string;
 }
 
 const PAPER_COLUMNS = `
@@ -159,7 +160,7 @@ export class AcademicRepository {
   async listPapers(
     spaceId: string,
     userId: string,
-    filters: { q: string | null; limit: number; offset: number },
+    filters: { q: string | null; limit: number; offset: number; order?: "title" },
   ): Promise<{ rows: AcademicPaperRow[]; total: number }> {
     const params: unknown[] = [spaceId, userId];
     const clauses = [
@@ -168,10 +169,13 @@ export class AcademicRepository {
       contentReadSql("space_object", "so", "$2"),
     ];
     if (filters.q) {
-      params.push(`%${filters.q}%`);
-      clauses.push(`so.title ILIKE $${params.length}`);
+      params.push(`%${escapeLikePattern(filters.q)}%`);
+      clauses.push(`so.title ILIKE $${params.length} ESCAPE '\\'`);
     }
     const where = clauses.join(" AND ");
+    // The browser's order is by publication date; the personal Assistant's model page by title and id alone
+    // (`academic/personReads.ts`), the fields every row gives it.
+    const order = filters.order === "title" ? "so.title ASC, so.id ASC" : "ap.publication_date DESC NULLS LAST, so.title ASC, so.id ASC";
     const limitParamIndex = params.length + 1;
     const offsetParamIndex = params.length + 2;
     const [rows, total] = await Promise.all([
@@ -180,7 +184,7 @@ export class AcademicRepository {
            FROM space_objects so
            JOIN academic_papers ap ON ap.object_id = so.id AND ap.space_id = so.space_id
           WHERE ${where}
-          ORDER BY ap.publication_date DESC NULLS LAST, so.title ASC
+          ORDER BY ${order}
           LIMIT $${limitParamIndex} OFFSET $${offsetParamIndex}`,
         [...params, filters.limit, filters.offset],
       ),
@@ -274,7 +278,7 @@ export class AcademicRepository {
 
   async listCitations(spaceId: string, paperObjectId: string, userId: string): Promise<AcademicCitationRow[]> {
     const result = await this.db.query<AcademicCitationRow>(
-      `SELECT so.id AS paper_object_id, so.title, ap.doi, ap.arxiv_id
+      `SELECT so.id AS paper_object_id, so.title, ap.doi, ap.arxiv_id, orl.id AS object_relation_id
          FROM object_relations orl
          JOIN space_objects so ON so.id = orl.to_object_id AND so.space_id = orl.space_id
          JOIN academic_papers ap ON ap.object_id = so.id AND ap.space_id = so.space_id
@@ -288,7 +292,7 @@ export class AcademicRepository {
 
   async listCitedBy(spaceId: string, paperObjectId: string, userId: string): Promise<AcademicCitationRow[]> {
     const result = await this.db.query<AcademicCitationRow>(
-      `SELECT so.id AS paper_object_id, so.title, ap.doi, ap.arxiv_id
+      `SELECT so.id AS paper_object_id, so.title, ap.doi, ap.arxiv_id, orl.id AS object_relation_id
          FROM object_relations orl
          JOIN space_objects so ON so.id = orl.from_object_id AND so.space_id = orl.space_id
          JOIN academic_papers ap ON ap.object_id = so.id AND ap.space_id = so.space_id

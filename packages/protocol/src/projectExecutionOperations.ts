@@ -12,7 +12,7 @@ const strings = z.array(z.string().trim().min(1));
 const observation = z.object({
   metric_name: z.string().trim().min(1), value_number: z.number().finite().nullable().default(null),
   value_text: text.default(null), value_json: z.unknown().nullable().default(null),
-  is_primary: z.boolean().default(false), source: z.enum(['manual', 'parsed', 'agent']).default('manual'),
+  is_primary: z.boolean().default(false), source: z.enum(['manual', 'agent']).default('manual'),
 }).strict().refine(value => value.value_number !== null || value.value_text !== null || value.value_json !== null,
   'An observation requires a value');
 const runFields = {

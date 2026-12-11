@@ -3,11 +3,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
+import type {HostServerFrameOf} from '@rainver/protocol';
 import {beforeEach,describe,expect,it,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
-import {seedAgentWithVersion,seedRun,seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
+import {seedAgentWithVersion,seedRoomManager,seedRun,seedSpaceOwnerProject,seedSpaceMember} from './support/domainSeeds.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
+import {RunOrchestrationService} from '../src/modules/runs/orchestrationService.js';
+import {checkpointWorkspaceRun} from '../src/modules/hosts/workspaceCheckpoints.js';
 import {loadConfig} from '../src/config.js';
 import {HostConnectionRegistry} from '../src/modules/hosts/connectionRegistry.js';
 import {ensureExecutionWorkspace,recordWorkspaceLaunch} from '../src/modules/projectFolders/executionWorkspaces.js';
@@ -50,6 +53,14 @@ async function conversationRun(status='running'){
  await seedRun(db.pool,{id,space:SPACE,owner:OWNER,agent:AGENT,version:VERSION,existingAgent:true});
  await db.pool.query(`UPDATE runs SET project_id=$2,session_id=$3,workspace_location_id=$4,instructed_by_user_id=$5,status=$6,contract_snapshot_json='{"execution_workspace_version":1}' WHERE id=$1`,[id,PROJECT,CONVERSATION,LOCATION,OWNER,status]);
  return (await new PgRunRepository(db.pool).getRun(SPACE,id))!;
+}
+
+async function addFinishedHostAttempt(runId:string,status:'succeeded'|'failed',errorCode:string|null=null){
+ const launch=randomUUID();
+ await db.pool.query(`INSERT INTO run_attempts (id,space_id,run_id,attempt_number,status,launch_id,launch_isolation_json,error_code,created_at,updated_at,ended_at)
+  VALUES ($1,$2,$3,1,$4,$5::varchar,jsonb_build_object('launch_id',$5::varchar,'host_id',$6::text),$7,now(),now(),now())`,
+ [randomUUID(),SPACE,runId,status,launch,HOST,errorCode]);
+ return launch;
 }
 /** A finished turn whose saved change set closed as `state`, ended `minutes` ago. */
 async function settled(state:'integrated'|'no_changes'|'open'|'blocked'|'abandoned',minutes=20,source=B){
@@ -260,6 +271,90 @@ describe('isolated source retention',()=>{
    }
    if(mode==='dirty')expect(await import('node:fs/promises').then(fs=>fs.readFile(join(real.prepared.root,'unknown.txt'),'utf8'))).toBe('real unsaved work');
   }finally{await real.close();}
+ });
+
+ it.for(['primary','attachment'] as const)('keeps a normal conversation queued while a previous %s checkpoint is being recovered',async (kind,ctx)=>{
+  if(!db.available)return ctx.skip();
+  await seedRoomManager(db.pool,{space:SPACE,room:roomId,agent:AGENT});
+  const previous=await conversationRun();
+  await ensureExecutionWorkspace(db.pool,previous,HOST,LOCATION);
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[previous.id]);
+  const next=await conversationRun('queued');
+  if(kind==='attachment')await db.pool.query(`UPDATE runs SET workspace_location_id=NULL,
+   runtime_profile_snapshot_json=runtime_profile_snapshot_json||jsonb_build_object('execution_host_id',$2::text,
+    'workspace_access',jsonb_build_array(jsonb_build_object('workspace_location_id',$3::text,'access_mode','write'))) WHERE id=$1`,
+   [next.id,HOST,LOCATION]);
+  const repository=new PgRunRepository(db.pool);
+  const hosts=new HostConnectionRegistry();
+  hosts.requestTaskBranch=vi.fn(async()=>({ok:true,error:null,root_location_id:LOCATION,cwd_subpath:''})) as typeof hosts.requestTaskBranch;
+  const service=new RunOrchestrationService(loadConfig({SERVER_DATABASE_URL:db.connectionUri}),repository,{
+   routeResolver:{routeRun:async run=>run},
+   hostKindResolver:async()=>({hostKind:'remote',hostId:HOST,workspaceLocationId:kind==='primary'?LOCATION:null}),
+   hostCli:{connectionRegistry:hosts},
+  });
+  const input={run_id:next.id,space_id:SPACE,worker_id:'fixture-worker',command_source:'job' as const};
+  for(let i=0;i<2;i++){
+   await expect(service.executeRun(input)).rejects.toMatchObject({name:'JobDeferredError',message:'workspace_checkpoint_recovering'});
+   expect((await repository.getRun(SPACE,next.id))?.status).toBe('queued');
+   expect(await repository.listRunAttempts(SPACE,next.id)).toEqual([]);
+  }
+  expect((await db.pool.query('SELECT 1 FROM run_execution_locks WHERE run_id=$1',[next.id])).rowCount).toBe(0);
+ });
+
+ it('recovers a newer Host receipt before settling a different failed launch in the shared workspace',async ctx=>{
+  if(!db.available)return ctx.skip();
+  const saved=await settled('open');
+  const failed=await conversationRun();
+  await ensureExecutionWorkspace(db.pool,failed,HOST,LOCATION);
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[failed.id]);
+  await addFinishedHostAttempt(saved.run.id,'succeeded');
+  const key=`${saved.run.id}:${saved.w.workspace.id}:g1:s7`;
+  const hosts=confirmingHosts();
+  hosts.stopAttempt=async()=>true;
+  let newerSaved=false;
+  hosts.requestTaskBranch=async(_host,type,payload):Promise<any>=>{
+   expect(type).toBe('execution_workspace_command');
+   const frame=payload as unknown as Omit<HostServerFrameOf<'execution_workspace_command'>,'type'|'request_id'>;
+   if(frame.action==='checkpoint'){
+    expect(frame.run_id).toBe(saved.run.id);
+    expect(frame.launch_sequence).toBe(7);
+    newerSaved=true;
+    return {ok:true,commit:C,error:null};
+   }
+   if(frame.run_id===saved.run.id)return {ok:true,inventory:{active:false,pending_run_id:key},
+    launch_info:{id:saved.w.workspace.id,generation:1,workspace_location_id:LOCATION,start_commit:B,target_ref:'refs/heads/main',launch_sequence:7}};
+   return newerSaved?{ok:true,unchanged_commit:C}:{ok:true,inventory:{active:false,pending_run_id:key}};
+  };
+  await expect(checkpointWorkspaceRun(db.pool,failed.id,SPACE,hosts)).rejects.toMatchObject({name:'JobDeferredError',message:'workspace_checkpoint_recovering'});
+  const binding=async(runId:string)=>(await db.pool.query('SELECT launch_sequence,checkpoint_state,checkpoint_commit FROM execution_workspace_runs WHERE run_id=$1',[runId])).rows[0];
+  expect(await binding(saved.run.id)).toMatchObject({launch_sequence:7,checkpoint_state:'pending'});
+  expect(await binding(failed.id)).toMatchObject({launch_sequence:0,checkpoint_state:'pending'});
+  await checkpointWorkspaceRun(db.pool,saved.run.id,SPACE,hosts);
+  await checkpointWorkspaceRun(db.pool,failed.id,SPACE,hosts);
+  expect(await binding(saved.run.id)).toEqual({launch_sequence:7,checkpoint_state:'saved',checkpoint_commit:C});
+  expect(await binding(failed.id)).toEqual({launch_sequence:0,checkpoint_state:'saved',checkpoint_commit:C});
+  expect(await ensureExecutionWorkspace(db.pool,await conversationRun('queued'),HOST,LOCATION)).toMatchObject({changeSetId:saved.w.changeSetId});
+ });
+
+ it.for(['workspace_checkout_symlink_unsupported','runtime_nonzero_exit'] as const)('requires a typed Host refusal to close an empty first launch (%s)',async (code,ctx)=>{
+  if(!db.available)return ctx.skip();
+  const failed=await conversationRun();
+  const first=await ensureExecutionWorkspace(db.pool,failed,HOST,LOCATION);
+  await db.pool.query("UPDATE runs SET status='failed' WHERE id=$1",[failed.id]);
+  await addFinishedHostAttempt(failed.id,'failed',code);
+  const hosts=confirmingHosts();
+  hosts.stopAttempt=async()=>true;
+  hosts.requestTaskBranch=async():Promise<any>=>({ok:true,inventory:cleaned()});
+  const checkpoint=checkpointWorkspaceRun(db.pool,failed.id,SPACE,hosts);
+  if(code==='workspace_checkout_symlink_unsupported'){
+   await checkpoint;
+   expect((await db.pool.query('SELECT state,source_commit FROM workspace_change_sets WHERE id=$1',[first.changeSetId])).rows[0])
+    .toEqual({state:'no_changes',source_commit:null});
+  }else{
+   await expect(checkpoint).rejects.toMatchObject({message:'workspace_launch_identity_missing'});
+   expect((await db.pool.query('SELECT checkpoint_state FROM execution_workspace_runs WHERE run_id=$1',[failed.id])).rows[0])
+    .toEqual({checkpoint_state:'pending'});
+  }
  });
 
  it('rechecks the observation after unlocked Host I/O before acknowledging an unlaunched checkpoint',async ctx=>{

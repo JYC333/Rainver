@@ -68,6 +68,13 @@ export const importedSessions = pgTable("imported_sessions", {
 	visibility: varchar({ length: 32 }).default('space_shared').notNull(),
 	accessLevel: varchar("access_level", { length: 16 }).default('full').notNull(),
 	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `imported_sessions_access_revision` trigger (migration 0044) on any change of its Space, owner, visibility, access level, Project or Folder (a deletion removes the row), by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
+	/**
 	 * Whether the session was still on the host at the last sync. A gone
 	 * session keeps every record it contributed; the state is information for
 	 * the reader, not an error and not a reason to delete.
@@ -135,7 +142,7 @@ export const importedSessionRecords = pgTable("imported_session_records", {
 	toolStatus: varchar("tool_status", { length: 64 }),
 	toolInput: text("tool_input"),
 	toolOutput: text("tool_output"),
-	/** Set only for `unknown` kinds, so a later parser version can re-derive them. */
+	/** Unknown updates for re-parsing, or bounded raster attachments on message records. */
 	rawJson: jsonb("raw_json"),
 	truncated: boolean().default(false).notNull(),
 	parserVersion: varchar("parser_version", { length: 64 }).notNull(),

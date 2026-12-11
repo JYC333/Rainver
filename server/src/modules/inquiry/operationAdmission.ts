@@ -53,8 +53,8 @@ export async function authorizeInquiry(db:Queryable,i:InquiryInput,a:OperationAc
  const channels=(await db.query<{id:string}>('SELECT id FROM source_channels WHERE space_id=$1 AND source_connection_id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,connections])).rows.map(r=>r.id);
  for(const table of ['source_channel_user_subscriptions','source_channel_subscription_windows'])await db.query(`SELECT id FROM ${table} WHERE space_id=$1 AND source_channel_id=ANY($2::varchar[]) AND user_id=$3 ORDER BY id FOR SHARE`,[a.space_id,channels,person.userId]);
  await db.query('SELECT id FROM source_items WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,before.sources.map(s=>s.id)]);
- await db.query('SELECT id FROM extracted_evidence WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,before.evidence.map(e=>e.id)]);
  await db.query('SELECT id FROM source_snapshots WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,before.evidence.map(e=>e.snapshot_id).filter(Boolean)]);
+ await db.query('SELECT id FROM extracted_evidence WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR SHARE',[a.space_id,before.evidence.map(e=>e.id)]);
  await db.query('SELECT id FROM space_objects WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR UPDATE',[a.space_id,before.roots.map(r=>r.id)]);
  await db.query('SELECT object_id FROM inquiry_threads WHERE space_id=$1 AND object_id=ANY($2::varchar[]) ORDER BY object_id FOR UPDATE',[a.space_id,before.threads]);
  await db.query('SELECT id FROM tasks WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id FOR UPDATE',[a.space_id,before.taskIds]);

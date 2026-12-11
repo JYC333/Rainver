@@ -1,4 +1,4 @@
-import {canonicalExecutionWorkspaceScopes} from '../projectFolders/workspaceAdmission.js';
+import {canonicalExecutionWorkspaceScopes,type ExecutionWorkspaceScopes} from '../projectFolders/workspaceAdmission.js';
 import {JobDeferredError} from '../jobs/handlerRegistry.js';
 import {executeWorkspaceRunReply} from './workspaceRunReply.js';
 import {enqueueLegacyWorkspaceProfileArchive} from '../hosts/workspaceCleanup.js';
@@ -14,7 +14,9 @@ import { randomUUID } from "node:crypto";
 import { ordinaryToolsForLaunch } from "./ordinaryToolLaunch.js";
 import { REMOTE_CWD_PLACEHOLDER, WORK_SKILL_PATH_PLACEHOLDER, type HostEgressTransport, type HostLaunchIsolation, type HostLaunchModelChannel, type HostLaunchOrdinaryTools, type InvocationDelivery, type LaunchWorkspace, type RunAdapterResultEnvelope, type RuntimeSemanticEvent, type RuntimeSessionConfigDroppedSelection as DroppedSessionConfigSelection } from "@rainver/protocol";
 import { selectModelChannelLaunch } from "./modelChannelLaunch.js";
-import { networkedResumeVerdict, runRequiresIsolatedLaunch, sensitiveLaunchRefusal, sensitiveThreadResumable } from "./sensitiveRuntimeProfile.js";
+import { runRequiresIsolatedLaunch, sensitiveLaunchRefusal } from "./sensitiveRuntimeProfile.js";
+import { launchResumeRefusal, type LaunchResumeRefusal } from "./launchResumeRefusal.js";
+import { launchBindGuard, lockPersonalLaunch, retireRefusedModelContext, type ContinuationSink } from "../agents/personalModelSources.js";
 import { PgHostThreadRepository } from "../hosts/threadRepository.js";
 import type { ContentBlock } from "./cliConversationProtocol.js";
 import type { CredentialSpendDeps } from "../policy/credentialSpend.js";
@@ -25,7 +27,7 @@ import { buildRunWorkSurface, type RunWorkSurface, type RunWorkSurfaceFrame } fr
 import { acpRuntimeContextPromptBlocks, type RunControlInstruction, type RunControlSource } from "./acpRuntimeContextPrompt.js";
 import { RUN_QUIET_STATUS, stallTimeoutSeconds } from "./stallTimeout.js";
 import { RUN_TIMED_OUT_ERROR_CODE } from "./runTimeLimit.js";
-import { classifyRuntimeFailure } from "./retryPolicy.js";
+import { classifyRuntimeFailure, MODEL_ROUTE_UNSETTLED } from "./retryPolicy.js";
 import { acpFailureRunCode, quotaFailureFromCompletedAcpReply, RETAINED_MODEL_HANDOFF_REQUIRED, withAcpFailureTimezone, type AcpRuntimeFailure } from "../runtimeAdapters/acpFailure.js";
 import { workSkillPromptPointer } from "../skills/workSkill.js";
 import { PgRunToolIdentityRepository } from "./runToolIdentityRepository.js";
@@ -40,14 +42,13 @@ import {
 } from "./cliConversationProtocol.js";
 import { createVendorEventNormalizer } from "./runtimeEventNormalization.js";
 import { directRestoreIdentity, HOST_UPDATE_REQUIRED, restoreDirectManagedWorkspace, settleConversationCwdArchives, type DirectRestoreIdentity } from "../hosts/managedWorkspaceOperations.js";
-import { sharedHostConnectionRegistry, type HostConnectionRegistry, type HostRunCompletion } from "../hosts/connectionRegistry.js";
+import { sharedHostConnectionRegistry, type HostConnectionRegistry, type HostLaunchCompletion } from "../hosts/connectionRegistry.js";
 import { createThreadEventNormalizer, type ThreadEventDraft } from "../hosts/threadEventNormalization.js";
 import { registerRunLiveInput } from "./liveInput.js";
 import { bindHostAttemptLaunch } from "./executionControl.js";
 import { launchModelWrites, recordRuntimeModelFallback } from "./runtimeModelFallback.js";
-import { canSwitchRetainedSessionModel } from "./retainedModelSwitch.js";
+import { canApplyConversationModel } from "./retainedModelSwitch.js";
 import { getDbPool } from "../../db/pool.js";
-import { CLAUDE_CONVERSATION_DEFAULT_MODEL } from "../sessions/sessionConfig.js";
 import { ConversationInputService } from "../sessions/conversationInputService.js";
 import { promptInputLimitFailure, RUNTIME_INPUT_TOO_LARGE } from "./promptInputLimit.js";
 import type { ServerConfig } from "../../config.js";
@@ -130,6 +131,7 @@ export interface RemoteHostCliAdapterInput {
   process_registry?: CliProcessRegistry;
   workspace?: LaunchWorkspace;
   workspace_access?: import("@rainver/protocol").HostLaunchWorkspaceAccess[];
+  workspace_scopes?: ExecutionWorkspaceScopes;
   /**
    * How many Runs this host may execute at once, or null for no cap. Only the
    * built-in host has one; the caller knows which host this is, and looking it
@@ -543,7 +545,7 @@ async function runRemoteHostCliAdapter(
   const canonicalGrants=new Map<string,'read'|'write'>();
   if(isolatedWorkspaceContract(input.run.contract_snapshot_json)&&deps.config?.databaseUrl&&input.run.project_id&&!(input.run.contract_snapshot_json as {workspace_integration_id?:string}).workspace_integration_id){
     try{
-      const scopes=await canonicalExecutionWorkspaceScopes(deps.db??getDbPool(deps.config.databaseUrl),input.run,hostId,workspaceLocationId,input.workspace_access??[],deps.config.workspaceRoot,registry);
+      const scopes=input.workspace_scopes??await canonicalExecutionWorkspaceScopes(deps.db??getDbPool(deps.config.databaseUrl),input.run,hostId,workspaceLocationId,input.workspace_access??[],deps.config.workspaceRoot,registry);
       for(const [key,value] of scopes.normalizedScopes)normalizedScopes.set(key,value);
       for(const [key,value] of scopes.canonicalGrants)canonicalGrants.set(key,value);
     }catch(error){return remoteFailureWithEvent(input,spec.runtime_key,'execution_workspace_scope_unavailable',String(error),startedAt);}
@@ -650,6 +652,9 @@ async function runRemoteHostCliAdapter(
   // A Run has no wall-clock deadline. Short-lived credentials are renewed
   // while execution is active and revoked on every terminal path.
   const credentialLifetimeSeconds = 900;
+  // The proxy lease and tool identity both belong to this launch. The attempt
+  // binds the same nonce just before the frame leaves.
+  const launchId = randomUUID();
 
   // The control plane's choice of model backend for this run, if it made one.
   // Read the frozen Runtime Profile snapshot. Do not read
@@ -718,6 +723,7 @@ async function runRemoteHostCliAdapter(
             hostId,
             runtimeKey: spec.runtime_key,
             binding: bound,
+            launchId,
             scope,
             ttlSeconds: credentialLifetimeSeconds,
             leaseRegistry: deps.leaseRegistry,
@@ -727,6 +733,8 @@ async function runRemoteHostCliAdapter(
             // a test-supplied port must say which database it means.
             db: deps.db ?? getDbPool(config.databaseUrl!),
             enforcer: deps.policyEnforcer,
+            // The Delivery this launch carries: its lease is never wider than the destination it was prepared for.
+            deliveryId: input.invocation_delivery?.id ?? null,
         });
         leases.push(providerBinding.revoke);
       }
@@ -767,29 +775,50 @@ async function runRemoteHostCliAdapter(
   const sensitiveRun = runRequiresIsolatedLaunch(input.run) || isolatedModelChannel !== null;
   const threadDb = deps.db ?? (config?.databaseUrl ? getDbPool(config.databaseUrl) : null);
   const resumeThreadId = input.run.host_task_thread_id ?? null;
-  type ResumeRefusal = "sensitive_unconfirmed" | "held_isolated" | "unconfirmed";
-  /** Whether the frame may hand the CLI `resume_session_id`, judged on `db` — the pool here, the bind's
-   * transaction under the thread's lock at launch (`bindAttemptLaunchAfterResumeCheck`, ADR 0036 §14). */
-  const resumeRefusal = async (db: Queryable | null): Promise<ResumeRefusal | null> => {
-    const sessionId = input.resume_session_id!;
-    if (sensitiveRun) {
-      return resumeThreadId && db && await sensitiveThreadResumable(db, resumeThreadId,
-        { vendorSessionId: sessionId, profileKey: profileFrame!.profile_key }) ? null : "sensitive_unconfirmed";
-    }
-    if (!db) return null;
-    const verdict = resumeThreadId
-      ? await networkedResumeVerdict(db, { threadId: resumeThreadId, runId: input.run.id, vendorSessionId: sessionId,
-        profileKey: profileFrame?.profile_key ?? null })
-      : "unconfirmed";
-    return verdict === "resumable" ? null : verdict;
-  };
+  /**
+   * `route_unsettled`: the bind's judgement never settled — a Provider route it judged changed in every transaction it
+   * was judged in (`LaunchResumeGuard.unsettled`). Nothing was judged stale, so nothing is retired.
+   */
+  type ResumeRefusal = LaunchResumeRefusal | "route_unsettled";
+  /** Whether the frame may hand the CLI `resume_session_id` (`launchResumeRefusal`). */
+  const resumeRefusal = (db: Queryable | null, inBind = false, continued?: ContinuationSink): Promise<ResumeRefusal | null> =>
+    launchResumeRefusal(db, {
+      run: input.run, threadId: resumeThreadId, sessionId: input.resume_session_id!, sensitive: sensitiveRun,
+      profileKey: sensitiveRun ? profileFrame!.profile_key : profileFrame?.profile_key ?? null,
+      // What this launch's model call reaches: the binding resolved above (never the Run row's routed
+      // prediction) and the lease minted for this very launch, not the Provider's editable row alone.
+      launch: { launchId, providerId: boundProviderId, leases: deps.leaseRegistry },
+      ...(config && { config }),
+      ...(continued && { continued }),
+    }, inBind);
   /** Nothing launches; only the refused session leaves the thread (a newer pointer is kept). */
   const refuseResume = async (refusal: ResumeRefusal) => {
     const sessionId = input.resume_session_id!;
+    if (refusal === "route_unsettled") {
+      // Retryable: the session, its retained context and the thread are kept as they were, and no frame left.
+      return remoteFailureWithEvent(input, spec.runtime_key, MODEL_ROUTE_UNSETTLED,
+        "A model Provider's grant or network route kept changing while this conversation's earlier session was being checked, so nothing was launched. The earlier session is kept; send the message again to continue it.",
+        startedAt);
+    }
     if (resumeThreadId && threadDb) {
-      const threads = new PgHostThreadRepository(threadDb);
-      if (refusal === "sensitive_unconfirmed") await threads.resetConversationAgent(resumeThreadId, sessionId);
-      else await threads.excludeVendorSession(resumeThreadId, sessionId);
+      if (refusal === "model_sources_changed") {
+        // The retained list is cleared only with the session it describes, in one transaction: when a newer
+        // session took the thread meanwhile, it still holds those rows and the list stays.
+        await withQueryableTransaction(threadDb, async tx => {
+          // The personal Assistant's lock first, as the bind and the turn queue take it (`lockPersonalAssistant`).
+          await lockPersonalLaunch(tx, input.run);
+          if (await new PgHostThreadRepository(tx).resetConversationAgent(resumeThreadId, sessionId)) await retireRefusedModelContext(tx, input.run);
+        });
+      } else {
+        const threads = new PgHostThreadRepository(threadDb);
+        if (refusal === "sensitive_unconfirmed") await threads.resetConversationAgent(resumeThreadId, sessionId);
+        else await threads.excludeVendorSession(resumeThreadId, sessionId);
+      }
+    }
+    if (refusal === "model_sources_changed") {
+      return remoteFailureWithEvent(input, spec.runtime_key, "model_sources_changed",
+        "The Spaces whose content this conversation's model already received changed after this message was sent, so its earlier session is not continued. Send the message again to continue in a new session.",
+        startedAt);
     }
     return refusal === "sensitive_unconfirmed"
       ? remoteFailureWithEvent(input, spec.runtime_key, "sensitive_resume_unconfirmed",
@@ -844,9 +873,6 @@ async function runRemoteHostCliAdapter(
   // `SystemActionDispatcher` enforces against — never from the dispatch
   // request, which does not carry one on this path.
   let workSurface: RunWorkSurface | null = null;
-  // This launch's nonce, generated before its Run tool token so the token is stored with the launch it is for
-  // (`PgRunToolIdentityRepository.issue`); the attempt is bound to it just before the frame leaves.
-  const launchId = randomUUID();
   if (assembleRunInputEnvelope(input.run).tool_grants.length > 0 && config?.databaseUrl) {
     try {
       workSurface = await buildRunWorkSurface({
@@ -1064,34 +1090,21 @@ async function runRemoteHostCliAdapter(
   // ACP options travel independently in acp_session_config.
   const requestedModel = providerBinding?.used_model
     ?? runOverrideField(input.run.model_override_json, "model");
-  const savedSessionConfig = withStrictHostSelections(
-    acpSessionConfigFromRunOverride(input.run.model_override_json),
+  const conversationManagedModel = !providerBinding && Boolean(input.run.session_id);
+  const requestedSessionConfig = withStrictHostSelections(
+    acpSessionConfigFromRunOverride(input.run.model_override_json, conversationManagedModel),
     // Strict only. `dispatchIsolation` above says how the daemon binds the
     // workspace; this says what the runtime must not undo inside it. A paired
     // machine keeps its owner's own settings (B62, ADR 0016 section 3).
     strictHost ? spec.strict_session_config : undefined,
   );
-  const nativeClaudeConversation = !providerBinding && spec.runtime_key === "claude_code" && Boolean(input.run.session_id);
-  const savedModel = savedSessionConfig.find(selection => selection.category === "model");
-  const droppedConfig = objectValue(input.run.model_override_json).acp_session_config_dropped;
-  // Older queued requests could already have discarded the saved model.
-  const droppedModel = Array.isArray(droppedConfig)
-    ? droppedConfig.find(entry => objectValue(entry).category === "model") : undefined;
-  const claudeModel = savedModel?.value ?? objectValue(droppedModel).value;
-  const requestedSessionConfig = nativeClaudeConversation
-    ? withAcpModelSelection(savedSessionConfig,
-        typeof claudeModel === "string" && claudeModel !== "default"
-          ? claudeModel : CLAUDE_CONVERSATION_DEFAULT_MODEL)
-    : savedSessionConfig;
   const runtimeModel = providerBinding
     ? boundAcpModelId(spec.runtime_key as VendorCliRuntimeKey, requestedModel)
     : null;
-  // A model change can incur cold-cache input cost even on the same vendor
-  // session. Use the last settled occupancy and hold changes without evidence.
   const modelSwitchDb = deps.db ?? (deps.config?.databaseUrl ? getDbPool(deps.config.databaseUrl) : null);
   const allowResumedModelChange = !providerBinding && modelSwitchDb && input.run.session_id && input.resume_session_id
-    && requestedSessionConfig.some(selection => selection.category === "model")
-    ? await canSwitchRetainedSessionModel(modelSwitchDb, input.run.host_task_thread_id, input.resume_session_id)
+    && (conversationManagedModel || requestedSessionConfig.some(selection => selection.category === "model"))
+    ? await canApplyConversationModel(modelSwitchDb, input.run, input.resume_session_id)
     : undefined;
   // Clear the previous attempt's observation before launch; never present it as this attempt's model.
   await bindings?.observeModel?.(input.run.id, input.run.space_id);
@@ -1106,9 +1119,20 @@ async function runRemoteHostCliAdapter(
     // retirement or archive that committed first is seen and nothing is bound or sent; one that comes after waits
     // for the bind and then applies to this launch as to any launch already in flight — the frame still leaves, the
     // retired session is never recorded as the pointer again (`recordRunOutcome`), and a park of it never resumes.
-    const resumeGuard = input.resume_session_id && resumeThreadId
-      ? { thread_id: resumeThreadId, refusal: (tx: Queryable) => resumeRefusal(tx) } : undefined;
-    const bound = await bindHostAttemptLaunch(new PgRunRepository(deps.db ?? getDbPool(deps.config.databaseUrl),deps.config), registry,
+    // The personal Assistant's launch also records what its model context is given, in the same transaction and
+    // only once this launch is bound and still to leave (`launchBindGuard`, `adoptLaunchContext`).
+    // A stop from here waits until this launch leaves or is given back (`settledBeforeDispatch`); the
+    // invocation's close ends the wait on every return before dispatch.
+    input.process_registry?.markLaunching?.(input.run.id);
+    const resumeGuard = launchBindGuard(input.run, {
+      threadId: resumeThreadId, stopped: stopRequested,
+      refusal: input.resume_session_id && resumeThreadId ? (tx: Queryable, continued: ContinuationSink) => resumeRefusal(tx, true, continued) : undefined,
+      // A Provider route the judgement read changed before it was held: judged again in a new transaction, refused as
+      // stale only when that judgement says so, and when none settles refused as retryable with the session kept —
+      // never failed as an orchestration error.
+      unsettled: "route_unsettled" as ResumeRefusal,
+    });
+    const bound = await bindHostAttemptLaunch(new PgRunRepository(deps.db ?? getDbPool(deps.config.databaseUrl), deps.config), registry,
       { space_id: input.run.space_id, run_id: input.run.id, host_id: hostId, launch_id: launchId,
         // The isolation this very frame states, recorded with its nonce for the sensitive-data release proof.
         isolation: { host_id: hostId, host_kind: strictHost ? "server" : "remote", ...launchIsolation,
@@ -1123,93 +1147,118 @@ async function runRemoteHostCliAdapter(
     }
   }
   // Nothing below awaits before the executor dispatches, so neither signal
-  // can be aborted unseen between this check and the launch.
-  if (stopRequested()) return stoppedBeforeLaunch();
-  // The model observations, in the order they arrived, and a fallback report, started on receipt and never queued
-  // behind them (`launchModelWrites`).
-  const modelWrites = launchModelWrites({
-    observe: (model) => bindings?.observeModel?.(input.run.id, input.run.space_id, model),
-    fallback: (report) => bindings?.observeModelFallback?.({ spaceId: input.run.space_id, runId: input.run.id, launchId, ...report }),
-  });
+  // can be aborted unseen between this check and the launch. A stop that came
+  // after the bind committed gives the unsent launch back first, so the stop
+  // (`RunExecutionControl.stop`) finds no Host launch to wait for.
+  if (stopRequested()) {
+    if (deps.config?.databaseUrl) {
+      await new PgRunRepository(deps.db ?? getDbPool(deps.config.databaseUrl), deps.config)
+        .releaseUnsentLaunch({ space_id: input.run.space_id, run_id: input.run.id, launch_id: launchId });
+    }
+    return stoppedBeforeLaunch();
+  }
+  let frameSent = false;
+  const giveBackUnsent = async () => {
+    if (!deps.config?.databaseUrl) return;
+    await new PgRunRepository(deps.db ?? getDbPool(deps.config.databaseUrl), deps.config)
+      .releaseUnsentLaunch({ space_id: input.run.space_id, run_id: input.run.id, launch_id: launchId });
+  };
   const override = objectValue(input.run.model_override_json);
-  const wechatAlternatives = !providerBinding && override.wechat_reply === true && Array.isArray(override.wechat_model_alternatives)
+  const wechatAlternatives = !providerBinding && (override.wechat_reply === true || override.wechat_personal_reply === true) && Array.isArray(override.wechat_model_alternatives)
     ? override.wechat_model_alternatives.filter((value): value is string => typeof value === "string")
     : undefined;
-  const stdioController = new AcpRuntimeAdapter(spec.runtime_key).createController({
-    local_tool_directory: Boolean(workSurface),
-    // A Delivery already contains the authoritative current input. Retaining
-    // the pre-Gateway prompt as a fallback here would send it twice.
-    prompt: input.invocation_delivery ? "" : prompt,
-    cwd: REMOTE_HOST_ACP_CWD_PLACEHOLDER,
-    // The backend the binding actually resolved, in this runtime's identifier
-    // space — not `input.model`, which is the router's idea of a model and can
-    // name one the bound provider does not serve. Null for Claude, whose model
-    // is decided entirely by the environment the binding sets.
-    //
-    session_config: withAcpModelSelection(requestedSessionConfig, runtimeModel),
-    wechat_model_alternatives: wechatAlternatives,
-    // What the run executes against, which the server decided and does not
-    // need to ask the host about. Without it, attribution reads the runtime's
-    // echo: an alias for Claude (which is told no model at all), and the
-    // `<provider>/<model>` form for OpenCode rather than the provider's own
-    // model name.
-    attributed_model: providerBinding?.used_model ?? null,
-    runtime_session_id: input.resume_session_id,
-    allow_resumed_model_change: allowResumedModelChange,
-    prompt_blocks: promptBlocks,
-    on_thought_delta: (delta) => {
-      const drafts = threadEvents.pushAcpThoughtDelta(delta);
-      if (drafts.length > 0) void input.thread_event_sink?.(drafts);
-    },
-    on_text_delta: (delta) => {
-      const drafts = threadEvents.pushAcpTextDelta(delta);
-      if (drafts.length > 0) void input.thread_event_sink?.(drafts);
-    },
-    on_model_selected: (model) => modelWrites.selected(model),
-    on_model_fallback: (report) => modelWrites.fellBack(report),
-    on_protocol_event: (event) => {
-      for (const semanticEvent of runtimeEvents.push(event, new Date().toISOString())) {
-        void input.runtime_event_sink?.(semanticEvent);
-      }
-      const drafts = threadEvents.pushAcpProtocolEvent(event);
-      if (drafts.length > 0) void input.thread_event_sink?.(drafts);
-    },
-    // Keep policy decisions in the thread's technical diagnostics.
-    on_permission_decision: (record) => {
-      void input.thread_event_sink?.([{
-        event_type: "diagnostic",
-        text: `Permission pre-authorized (${record.tool_kind ?? "tool"}): ${
-          record.decision.outcome === "selected" ? "allowed" : "cancelled"
-        }`,
-      }]);
-    },
-  });
+  let modelWrites!: ReturnType<typeof launchModelWrites>;
+  let stdioController!: ReturnType<AcpRuntimeAdapter["createController"]>;
   let dependencyYieldRequested = false;
-  if (input.invocation_delivery && stdioController && input.run.session_id) {
-    let yieldTimer: ReturnType<typeof setTimeout> | undefined;
-    const liveInput = registerRunLiveInput(input.run.id, input.invocation_delivery, stdioController, () => {
-      if (!stdioController.requestYield?.()) return false;
-      dependencyYieldRequested = true;
-      if (!yieldTimer) {
-        // A runtime may ignore ACP cancellation while compacting. Stop only this launch;
-        // a late timer must never reach the resumed attempt of the same logical Run.
-        yieldTimer = setTimeout(() => {
-          void registry.stopAttempt(hostId, input.run.id, launchId, 5_000, false)
-            .then(confirmed => confirmed || registry.stopAttempt(hostId, input.run.id, launchId, 2_000, true))
-            .then(confirmed => {
-              if (!confirmed) process.stderr.write(`[runs] dependency yield could not confirm exit for ${input.run.id}\n`);
-            })
-            .catch(error => process.stderr.write(`[runs] dependency yield stop failed for ${input.run.id}: ${String(error)}\n`));
-        }, 5_000);
-        yieldTimer.unref?.();
-      }
-      return true;
+  try {
+    // The model observations, in the order they arrived, and a fallback report, started on receipt and never queued
+    // behind them (`launchModelWrites`).
+    modelWrites = launchModelWrites({
+      observe: (model) => bindings?.observeModel?.(input.run.id, input.run.space_id, model),
+      fallback: (report) => bindings?.observeModelFallback?.({ spaceId: input.run.space_id, runId: input.run.id, launchId, ...report }),
     });
-    leases.push(() => { clearTimeout(yieldTimer); });
-    leases.push(() => liveInput.close());
+    stdioController = new AcpRuntimeAdapter(spec.runtime_key).createController({
+      local_tool_directory: Boolean(workSurface),
+      // A Delivery already contains the authoritative current input. Retaining
+      // the pre-Gateway prompt as a fallback here would send it twice.
+      prompt: input.invocation_delivery ? "" : prompt,
+      cwd: REMOTE_HOST_ACP_CWD_PLACEHOLDER,
+      // The backend the binding actually resolved, in this runtime's identifier
+      // space — not `input.model`, which is the router's idea of a model and can
+      // name one the bound provider does not serve. Null for Claude, whose model
+      // is decided entirely by the environment the binding sets.
+      //
+      session_config: withAcpModelSelection(requestedSessionConfig, runtimeModel),
+      conversation_managed_model: conversationManagedModel,
+      wechat_model_alternatives: wechatAlternatives,
+      // What the run executes against, which the server decided and does not
+      // need to ask the host about. Without it, attribution reads the runtime's
+      // echo: an alias for Claude (which is told no model at all), and the
+      // `<provider>/<model>` form for OpenCode rather than the provider's own
+      // model name.
+      attributed_model: providerBinding?.used_model ?? null,
+      runtime_session_id: input.resume_session_id,
+      allow_resumed_model_change: allowResumedModelChange,
+      prompt_blocks: promptBlocks,
+      on_thought_delta: (delta) => {
+        const drafts = threadEvents.pushAcpThoughtDelta(delta);
+        if (drafts.length > 0) void input.thread_event_sink?.(drafts);
+      },
+      on_text_delta: (delta) => {
+        const drafts = threadEvents.pushAcpTextDelta(delta);
+        if (drafts.length > 0) void input.thread_event_sink?.(drafts);
+      },
+      on_model_selected: (model) => modelWrites.selected(model),
+      on_model_fallback: (report) => modelWrites.fellBack(report),
+      on_protocol_event: (event) => {
+        for (const semanticEvent of runtimeEvents.push(event, new Date().toISOString())) {
+          void input.runtime_event_sink?.(semanticEvent);
+        }
+        const drafts = threadEvents.pushAcpProtocolEvent(event);
+        if (drafts.length > 0) void input.thread_event_sink?.(drafts);
+      },
+      // Keep policy decisions in the thread's technical diagnostics.
+      on_permission_decision: (record) => {
+        void input.thread_event_sink?.([{
+          event_type: "diagnostic",
+          text: `Permission pre-authorized (${record.tool_kind ?? "tool"}): ${
+            record.decision.outcome === "selected" ? "allowed" : "cancelled"
+          }`,
+        }]);
+      },
+    });
+    const controller = stdioController;
+    if (input.invocation_delivery && controller && input.run.session_id) {
+      let yieldTimer: ReturnType<typeof setTimeout> | undefined;
+      const liveInput = registerRunLiveInput(input.run.id, input.invocation_delivery, controller, () => {
+        if (!controller.requestYield?.()) return false;
+        dependencyYieldRequested = true;
+        if (!yieldTimer) {
+          // A runtime may ignore ACP cancellation while compacting. Stop only this launch;
+          // a late timer must never reach the resumed attempt of the same logical Run.
+          yieldTimer = setTimeout(() => {
+            void registry.stopAttempt(hostId, input.run.id, launchId, 5_000, false)
+              .then(confirmed => confirmed || registry.stopAttempt(hostId, input.run.id, launchId, 2_000, true))
+              .then(confirmed => {
+                if (!confirmed) process.stderr.write(`[runs] dependency yield could not confirm exit for ${input.run.id}\n`);
+              })
+              .catch(error => process.stderr.write(`[runs] dependency yield stop failed for ${input.run.id}: ${String(error)}\n`));
+          }, 5_000);
+          yieldTimer.unref?.();
+        }
+        return true;
+      });
+      leases.push(() => { clearTimeout(yieldTimer); });
+      leases.push(() => liveInput.close());
+    }
+  } catch (error) {
+    // Preparing failed after the bind and before the executor could hand the frame over: no Host knows the launch.
+    await giveBackUnsent().catch(() => undefined);
+    throw error;
   }
   void input.thread_event_sink?.([{ event_type: "status", status: "run_started" }]);
   const result = await executor.runCommand({
+    on_frame_sent: () => { frameSent = true; },
     command: argv,
     cwd: null,
     timeout_seconds: 0,
@@ -1227,20 +1276,27 @@ async function runRemoteHostCliAdapter(
     stdin: rendered.stdin,
     process_registry: input.process_registry,
     stdio_controller: stdioController,
-    on_stdout_chunk: (chunk) => {
-      // Fallback output_text when the controller never formed. See its doc
-      // comment below.
-      stdoutText += chunk;
-    },
+    // ACP consumes protocol frames directly. Only a controller-less launch needs raw output.
+    on_stdout_chunk: stdioController ? undefined : (chunk) => { stdoutText += chunk; },
     on_stderr_chunk: (chunk) => {
       const drafts = threadEvents.pushStderr(chunk);
       if (drafts.length > 0) void input.thread_event_sink?.(drafts);
     },
+  }).catch(async (error: unknown) => {
+    // Failed before its frame was handed to the Host connection: no Host knows the launch, so it is given back.
+    // Once handed over (even if that call threw) the outcome is not known and the launch stays for a stop to confirm.
+    if (!frameSent) await giveBackUnsent().catch(() => undefined);
+    throw error;
   }).finally(async () => {
     const finalDrafts = threadEvents.finish();
     if (finalDrafts.length > 0) await input.thread_event_sink?.(finalDrafts);
     await modelWrites.settled();
   });
+  // A bound launch whose frame never left (the Host went offline, the connection was replaced or admission was
+  // refused while it waited, or a stop came first) is given back, so a stop finds no Host launch to wait for and
+  // the next attempt replaces no unconfirmed launch.
+  if (result.launch_not_sent) await giveBackUnsent();
+  input.process_registry?.markDispatched?.(input.run.id);
   const completedAt = new Date().toISOString();
   // A delegated review the Host refused (moved or dirty tree, no read-only
   // namespace) is recorded as refused, never as reviewed (delegatedWorkspaceReview).
@@ -1451,6 +1507,7 @@ async function runRemoteHostCliAdapter(
       : resumedSessionInvalid
         ? "runtime_session_invalid"
         : result.failure_code === "sandbox_runner_unavailable" ? "sandbox_runner_unavailable"
+        : result.workspace_checkout_refusal ? result.workspace_checkout_refusal
         : protocolResult?.retained_model_handoff_required ? RETAINED_MODEL_HANDOFF_REQUIRED
         // The failure carries structured ACP evidence or a validated terminal
         // reply. The legacy CLI fallback reads the ending error or stderr tail.
@@ -1680,13 +1737,13 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
     // running for the stop to reach. Sending the launch now would start a
     // command the control plane already counts as stopped.
     if (input.deadline_signal?.aborted) {
-      return { returncode: 1, stdout: "", stderr: "The Run reached its time limit before launch.", timed_out: true };
+      return { returncode: 1, stdout: "", stderr: "The Run reached its time limit before launch.", timed_out: true, launch_not_sent: true };
     }
     if (input.cancel_signal?.aborted) {
-      return { returncode: 1, stdout: "", stderr: "The Run was stopped before launch.", timed_out: false };
+      return { returncode: 1, stdout: "", stderr: "The Run was stopped before launch.", timed_out: false, launch_not_sent: true };
     }
     if (!this.registry.isOnline(this.hostId)) {
-      return { returncode: 1, stdout: "", stderr: "Host is offline.", timed_out: false, failure_code: "sandbox_runner_unavailable" };
+      return { returncode: 1, stdout: "", stderr: "Host is offline.", timed_out: false, failure_code: "sandbox_runner_unavailable", launch_not_sent: true };
     }
     const controller = input.stdio_controller;
     // Line-split incoming `output` frames into the controller. This transport
@@ -1771,6 +1828,10 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
       onLaunched,
       this.maxConcurrentRuns,
       this.launchId,
+      // Only once the frame is handed to the Host connection does a stop read this launch to stop on the Host
+      // (`settledBeforeDispatch`). Queued for a Host slot or awaiting its Job admission, it is still preparing: a
+      // stop abandons it there (`not_sent`) and the launch is given back before the stop reads the attempt.
+      () => { input.on_frame_sent?.(); input.process_registry?.markDispatched?.(input.run_id); },
     );
     if (controller) void launchedPromise!.then(() => controller.start(sendToController));
     input.process_registry?.registerRemote?.(
@@ -1839,7 +1900,7 @@ export class RemoteWsCliCommandExecutor implements CliCommandExecutor {
 }
 
 function toExecutionResult(
-  outcome: HostRunCompletion,
+  outcome: HostLaunchCompletion,
   runtimeKey: string | null,
   controller?: CliStdioController,
 ): CliExecutionResult {
@@ -1859,12 +1920,14 @@ function toExecutionResult(
     stdout: "",
     stderr: protocol?.error ?? outcome.error ?? "",
     ...(outcome.startup_failure ? { startup_failure: outcome.startup_failure } : {}),
+    ...(outcome.workspace_checkout_refusal ? { workspace_checkout_refusal: outcome.workspace_checkout_refusal } : {}),
     ...(outcome.egress?.length ? { egress: outcome.egress } : {}),
     ...(outcome.task_worktree ? { task_worktree: outcome.task_worktree } : {}),
     ...(outcome.execution_workspace ? {execution_workspace:outcome.execution_workspace}:{}),
     ...(outcome.execution_workspace_reports?{execution_workspace_reports:outcome.execution_workspace_reports}:{}),
     ...(outcome.time_zone ? { time_zone: outcome.time_zone } : {}),
     ...(outcome.native_runtime_version ? { native_runtime_version: outcome.native_runtime_version } : {}),
+    ...(outcome.not_sent ? { launch_not_sent: true as const } : {}),
     timed_out: outcome.timed_out,
   };
 }

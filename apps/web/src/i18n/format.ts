@@ -23,12 +23,12 @@ function toDate(value: DateInput): Date | null {
 }
 
 /** A date and time, e.g. "Oct 14, 2026, 3:05 PM" / "2026年10月14日 15:05". Empty input gives `fallback`. */
-export function formatDateTime(value: DateInput, options: { timeZone?: string; fallback?: string } = {}): string {
+export function formatDateTime(value: DateInput, options: { timeZone?: string; fallback?: string; timeStyle?: 'short' | 'medium' } = {}): string {
   const date = toDate(value)
   if (!date) return options.fallback ?? '—'
   return new Intl.DateTimeFormat(currentLocale(), {
     dateStyle: 'medium',
-    timeStyle: 'short',
+    timeStyle: options.timeStyle ?? 'short',
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
   }).format(date)
 }
@@ -110,10 +110,20 @@ const RELATIVE_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
 export function formatRelativeTime(value: DateInput, now: Date = new Date(), fallback = '—'): string {
   const date = toDate(value)
   if (!date) return fallback
-  const seconds = Math.round((date.getTime() - now.getTime()) / 1000)
+  const seconds = (date.getTime() - now.getTime()) / 1000
+  const magnitude = Math.abs(seconds)
+  const direction = Math.sign(seconds)
   const formatter = new Intl.RelativeTimeFormat(currentLocale(), { numeric: 'auto' })
+  let largerUnit: (typeof RELATIVE_UNITS)[number] | undefined
   for (const [unit, size] of RELATIVE_UNITS) {
-    if (Math.abs(seconds) >= size || unit === 'second') return formatter.format(Math.round(seconds / size), unit)
+    if (magnitude >= size || unit === 'second') {
+      const rounded = Math.round(magnitude / size)
+      if (largerUnit && rounded * size >= largerUnit[1]) {
+        return formatter.format(direction, largerUnit[0])
+      }
+      return formatter.format(direction * rounded, unit)
+    }
+    largerUnit = [unit, size]
   }
   return formatter.format(0, 'second')
 }
@@ -123,14 +133,18 @@ export function formatBytes(bytes: number): string {
   const units = ['byte', 'kilobyte', 'megabyte', 'gigabyte', 'terabyte'] as const
   let value = bytes
   let unit = 0
-  while (Math.abs(value) >= 1024 && unit < units.length - 1) {
+  const precision = (unit: number) => unit === 0 ? 0 : 1
+  while (unit < units.length - 1) {
+    const scale = 10 ** precision(unit)
+    const reachesNextUnit = Math.round(Math.abs(value) * scale) >= 1024 * scale
+    if (!reachesNextUnit) break
     value /= 1024
     unit += 1
   }
   return new Intl.NumberFormat(currentLocale(), {
     style: 'unit',
     unit: units[unit],
-    unitDisplay: 'short',
-    maximumFractionDigits: unit === 0 ? 0 : 1,
+    unitDisplay: unit === 0 ? 'narrow' : 'short',
+    maximumFractionDigits: precision(unit),
   }).format(value)
 }

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config.js";
 import { updateVoiceTranscriptionSettings } from "../src/modules/settings/voiceTranscription.js";
 import { polishVoiceTranscript } from "../src/modules/sessions/voiceCleanup.js";
+import { transcribeVoice } from "../src/modules/sessions/voiceInput.js";
 import { resolveProviderCommandStore } from "../src/modules/providers/commands/store.js";
 import { __setProviderHttpClientForTests } from "../src/modules/providers/invocation/invocation.js";
 import { syncBuiltinPrompts } from "../src/modules/prompts/builtins.js";
@@ -175,10 +176,37 @@ describe("instance operations settings", () => {
       ] });
       const { messages } = sent[0] as { messages: Array<{ content: string }> };
       expect(messages[0]?.content).not.toContain(raw);
+
+      // Preparation overlaps the stubbed Groq request; the cleanup model is called once, with the full transcript.
+      const groq: Array<(value: Response) => void> = [];
+      vi.stubGlobal("fetch", async () => new Promise<Response>(resolve => groq.push(resolve)));
+      const transcribe = () => transcribeVoice(config, { spaceId: SPACE, userId: MEMBER }, new Blob(["audio"]), "webm", new AbortController().signal);
+      const transcribed = transcribe();
+      await vi.waitFor(() => expect(groq).toHaveLength(1));
+      expect(sent).toHaveLength(1);
+      groq[0]!(Response.json({ text: raw }));
+      expect(await transcribed).toMatchObject({ text: raw, outcome: "failed", transcriptLength: raw.length });
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toMatchObject({ messages: [expect.anything(), { role: "user", content: JSON.stringify({ transcript: raw }) }] });
+      // A failed transcription never reaches the cleanup model.
+      const failed = transcribe();
+      await vi.waitFor(() => expect(groq).toHaveLength(2));
+      groq[1]!(new Response("upstream", { status: 500 }));
+      await expect(failed).rejects.toMatchObject({ statusCode: 502, message: "voice_failed" });
+      // Disabling cleanup while the transcript is pending is honoured before sending.
+      const changed = transcribe();
+      await vi.waitFor(() => expect(groq).toHaveLength(3));
+      await save(ADMIN, { cleanupEnabled: false });
+      groq[2]!(Response.json({ text: raw }));
+      expect((await changed).text).toBe(raw);
+      expect(sent).toHaveLength(2);
+      vi.unstubAllGlobals();
+      await save(ADMIN, { cleanupEnabled: true });
       await db.pool.query("UPDATE model_provider_space_grants SET enabled=false WHERE provider_id=$1", [provider.id]);
       expect(await polish(raw)).toEqual({ text: raw, outcome: "unavailable" });
-      expect(sent).toHaveLength(1);
+      expect(sent).toHaveLength(2);
     } finally {
+      vi.unstubAllGlobals();
       __setProviderHttpClientForTests(null);
     }
   });

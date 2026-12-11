@@ -1,3 +1,4 @@
+import { createHostTurnProjector, type HostThreadEventRow } from "../src/modules/runs/turnProjection.js";
 import { describe, expect, it } from "vitest";
 import type { RunTurn, TurnPart } from "@rainver/protocol";
 import {
@@ -28,9 +29,27 @@ const preview = (index: number): TurnPart => ({
 });
 
 describe("turn stream frames", () => {
+  it("updates a previously emitted diagnostic and plan across polling batches", () => {
+    const row = (index: number, type: string, text: string): HostThreadEventRow => ({
+      event_index: index, event_type: type, text, tool_call_id: null, tool_name: null, tool_input_summary: null,
+      tool_kind: null, tool_result_summary: null, status: null,
+    });
+    const projector = createHostTurnProjector();
+    projector.append([row(0, "plan_updated", '[{"content":"Prepare","status":"pending"}]'), row(1, "diagnostic", "line one")]);
+    const first = projector.snapshot();
+    const seen = first.parts.map(fingerprintPart);
+    projector.append([row(2, "diagnostic", "line two"), row(3, "plan_updated", '[{"content":"Prepare","status":"completed"}]')]);
+    const second = projector.snapshot();
+    expect(first.parts[1]).toMatchObject({ text: "line one" });
+    expect(turnDiffFrames(seen, turn(second.parts), "run-1", 3).frames).toMatchObject([
+      { type: "turn.part_updated", part: { index: 0, entries: [{ status: "completed" }] } },
+      { type: "turn.part_updated", part: { index: 1, text: "line one\nline two" } },
+    ]);
+  });
+
   it("appends what is new and updates what changed, in place", () => {
     const before = [tool(0, "read")].map(fingerprintPart);
-    const frames = turnDiffFrames(before, turn([tool(0, "read", "succeeded"), tool(1, "write")]), "run-1", 2);
+    const { frames } = turnDiffFrames(before, turn([tool(0, "read", "succeeded"), tool(1, "write")]), "run-1", 2);
     expect(frames.map((frame) => frame.type)).toEqual(["turn.part_updated", "turn.part_appended"]);
     expect(frames[0]).toMatchObject({ part: { index: 0, status: "succeeded" } });
     expect(frames[1]).toMatchObject({ part: { index: 1, name: "write" } });
@@ -38,7 +57,7 @@ describe("turn stream frames", () => {
 
   it("says nothing when nothing changed", () => {
     const parts = [tool(0, "read"), preview(1)];
-    expect(turnDiffFrames(parts.map(fingerprintPart), turn(parts), "run-1", 2)).toEqual([]);
+    expect(turnDiffFrames(parts.map(fingerprintPart), turn(parts), "run-1", 2).frames).toEqual([]);
   });
 
   it("resends the whole turn when a Proposal is pushed along by a later step", () => {
@@ -47,12 +66,20 @@ describe("turn stream frames", () => {
     // index 1 turn from a Proposal into a tool call and could not tell that
     // the Proposal had moved rather than been replaced.
     const before = [tool(0, "read"), preview(1)].map(fingerprintPart);
-    const frames = turnDiffFrames(before, turn([tool(0, "read"), tool(1, "write"), preview(2)]), "run-1", 3);
+    const { frames } = turnDiffFrames(before, turn([tool(0, "read"), tool(1, "write"), preview(2)]), "run-1", 3);
     expect(frames).toHaveLength(1);
     expect(frames[0]!.type).toBe("turn.snapshot");
     expect(frames[0]).toMatchObject({
       turn: { parts: [{ type: "tool_call" }, { type: "tool_call" }, { type: "action_preview" }] },
     });
+  });
+
+  it("replaces the snapshot when a retry removes trailing parts", () => {
+    const first = tool(0, "read");
+    const before = [first, tool(1, "write")].map(fingerprintPart);
+    const shorter = turn([first]);
+    expect(turnDiffFrames(before, shorter, "run-1", shorter.cursor).frames)
+      .toEqual([{ type: "turn.snapshot", turn: shorter }]);
   });
 
   it("never lets a client's index change type without a snapshot", () => {
@@ -66,9 +93,10 @@ describe("turn stream frames", () => {
       [tool(0, "read"), tool(1, "write", "succeeded"), preview(2)],
     ];
     const held: Record<number, string> = {};
-    let seen: string[] = [];
+    let seen: ReturnType<typeof fingerprintPart>[] = [];
     for (const parts of steps) {
-      for (const frame of turnDiffFrames(seen, turn(parts), "run-1", parts.length)) {
+      const { frames, next } = turnDiffFrames(seen, turn(parts), "run-1", parts.length);
+      for (const frame of frames) {
         if (frame.type === "turn.snapshot") {
           for (const key of Object.keys(held)) delete held[Number(key)];
           frame.turn.parts.forEach((part) => { held[part.index] = part.type; });
@@ -79,7 +107,7 @@ describe("turn stream frames", () => {
         expect(before === undefined || before === frame.part.type).toBe(true);
         held[frame.part.index] = frame.part.type;
       }
-      seen = parts.map(fingerprintPart);
+      seen = next;
     }
     expect(Object.values(held)).toEqual(["tool_call", "tool_call", "action_preview"]);
   });

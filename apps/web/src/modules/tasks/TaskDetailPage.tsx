@@ -1,11 +1,16 @@
+import { ObjectNoteReferences } from '../knowledge/ObjectNoteReferences'
+import { useAppTranslation } from '../../i18n'
+import { formatDate, formatDateTime } from '../../i18n/format'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import { useSpaceNavigate, SpaceLink as Link } from '../../core/spaceNav'
 import { ArrowLeft, ExternalLink, Pencil } from 'lucide-react'
 import { toast } from 'sonner'
+import { completedCommandData } from '../../api/operations'
 import { agentsApi, artifactsApi, boardsApi, tasksApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
-import { sessionEpoch } from '../../lib/sessionResidue'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { isAccountSwitch } from '../../api/transport'
 import { errMsg, isNotFoundError } from '../../lib/utils'
 import type { AgentOut, AgentRuntimeProfileOut, Board, PlanDetail, Task, TaskArtifact, TaskProposal, TaskRunCreateBody, TaskRunListItem } from '../../types/api'
 import { Card } from '../../components/ui/card'
@@ -20,14 +25,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { PreviewBadge, DryRunBanner } from '../../components/PreviewBadge'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
+import SavedRefreshError from './SavedRefreshError'
 import TaskContractEditor from './TaskContractEditor'
 import TaskWorkTab from './TaskWorkTab'
 
 type TaskDetailTab = 'work' | 'overview' | 'runs' | 'artifacts' | 'proposals'
-
-function fmt(dt: string | null | undefined) {
-  return dt ? new Date(dt).toLocaleString() : '—'
-}
 
 function JsonBlock({ value }: { value: unknown }) {
   if (value === undefined || value === null) return <span className="text-muted-foreground text-sm">—</span>
@@ -51,10 +53,13 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   activeSpaceId: string | null
   activeSpaceName: string | null
 }) {
+  // Refresh formatted timestamps when the app language changes.
+  useAppTranslation()
   // Opened from a Project's Board, Back belongs to that Board: sending the
   // person to the cross-Project list would unmount the Project shell, which is
   // the thing opening the Task inside it was meant to preserve.
   const backTo = projectId ? `/projects/${projectId}/board` : '/tasks'
+  const [savedReadFailed, setSavedReadFailed] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const [runs, setRuns] = useState<TaskRunListItem[]>([])
   const [arts, setArts] = useState<TaskArtifact[]>([])
@@ -80,29 +85,31 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const navigate = useSpaceNavigate()
-  const mounted = useRef(false)
+  const inScope = useMountedSession()
   const readVersion = useRef(0)
-  useEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
+  const artifactRefreshVersion = useRef(0)
+  const appliedArtifactRefresh = useRef(0)
 
   async function removeTask() {
-    if (!task) return
+    if (!task || !inScope()) return
     setDeleting(true)
     try {
-      await tasksApi.delete(task.id,crypto.randomUUID())
+      completedCommandData(await tasksApi.delete(task.id,crypto.randomUUID()))
+      if (!inScope()) return
       toast.success('Task deleted')
-      if (mounted.current) navigate(backTo, { replace: true })
-    } catch (error) { toast.error(errMsg(error)) }
-    finally { setDeleting(false) }
+      navigate(backTo, { replace: true })
+    } catch (error) {
+      if (inScope() && !isAccountSwitch(error)) toast.error(errMsg(error))
+    } finally {
+      if (inScope()) setDeleting(false)
+    }
   }
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (afterWrite = false) => {
     if (!taskId) return
     const version = ++readVersion.current
-    const epoch = sessionEpoch()
-    const isCurrent = () => mounted.current && version === readVersion.current && epoch === sessionEpoch()
+    const artifactSnapshot = appliedArtifactRefresh.current
+    const isCurrent = () => inScope() && version === readVersion.current
     const reportSideLoad = (error: unknown) => {
       if (isCurrent()) toast.error(errMsg(error))
       return undefined
@@ -133,26 +140,28 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
         tasksApi.plan(taskId).catch(() => null),
       ])
       if (!isCurrent()) return
+      setSavedReadFailed(false)
       setTask(t)
       if (r) setRuns(r.items)
-      if (a) setArts(a.items)
+      if (a && artifactSnapshot === appliedArtifactRefresh.current) setArts(a.items)
       if (p) setProps(p.items)
       setAgents(ag)
       setBoards(boardPage.items)
       setPlan(nextPlan)
     } catch (e) {
       if (!isCurrent()) return
-      if (!isNotFoundError(e)) toast.error(errMsg(e))
+      setSavedReadFailed(afterWrite)
+      if (!afterWrite && !isNotFoundError(e)) toast.error(errMsg(e))
       setTask(null)
     } finally {
       if (isCurrent()) setLoading(false)
     }
-  }, [taskId, activeSpaceId])
+  }, [taskId, activeSpaceId, inScope])
 
   /** Work (stages, completion, timeline) reloads when a write on this page may have changed it. */
   const reloadAfterWrite = useCallback(async () => {
     setWorkRefresh(value => value + 1)
-    await load()
+    await load(true)
   }, [load])
 
   useEffect(() => { load() }, [load])
@@ -230,17 +239,38 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
   }
 
   async function exportArt(artifactId: string) {
+    const version = readVersion.current
     try {
       await artifactsApi.export(artifactId)
-      toast.success('Download started')
+      if (inScope()) toast.success('Download started')
     } catch (e) {
+      if (!inScope()) return
       toast.error(errMsg(e))
+      if (!isNotFoundError(e) || version !== readVersion.current) return
+
+      const refresh = ++artifactRefreshVersion.current
+      const isCurrent = () => inScope() && version === readVersion.current && refresh === artifactRefreshVersion.current
+      try {
+        const result = await tasksApi.artifacts(taskId, { limit: '50' })
+        if (isCurrent()) {
+          appliedArtifactRefresh.current = refresh
+          setArts(result.items)
+        }
+      } catch (readError) {
+        if (isCurrent()) toast.error(errMsg(readError))
+      }
     }
   }
 
   async function saveContract(body: Record<string, unknown>) {
-    if (!task) return
-    await tasksApi.update(task.id, body)
+    if (!task || !inScope()) return
+    try {
+      await tasksApi.updateCommand(task.id, body)
+    } catch (error) {
+      if (inScope() && !isAccountSwitch(error)) toast.error(errMsg(error))
+      return
+    }
+    if (!inScope()) return
     toast.success('Task contract updated')
     setEditOpen(false)
     await reloadAfterWrite()
@@ -261,7 +291,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
         <Button variant="ghost" asChild>
           <Link to={backTo}><ArrowLeft className="size-4 mr-1" />Back</Link>
         </Button>
-        <EmptyState
+        {savedReadFailed ? <SavedRefreshError onRetry={() => void load(true)} /> : <EmptyState
           className="mt-6"
           title={activeSpaceId ? 'Task not found or not accessible' : 'No space selected'}
           description={activeSpaceId
@@ -272,7 +302,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
               <Link to={backTo}>{projectId ? 'Back to the Board' : 'Back to Tasks'}</Link>
             </Button>
           }
-        />
+        />}
       </div>
     )
   }
@@ -290,7 +320,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
 
       <div className="border-b border-border pb-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-center gap-2"><h1 className="text-xl font-semibold tracking-tight">{task.title}</h1><Button size="sm" variant="outline" onClick={() => setEditOpen(true)}><Pencil className="size-3.5" /> Edit contract</Button></div>
+          <div className="flex items-center gap-2"><h1 className="text-xl font-semibold tracking-tight">{task.title}</h1><Button size="sm" variant="outline" disabled={loading} onClick={() => setEditOpen(true)}><Pencil className="size-3.5" /> Edit contract</Button></div>
           <div className="flex items-center gap-2"><ContentAccessControl resourceType="task" resourceId={task.id} ownerUserId={task.owner_user_id} /><Button size="sm" variant="destructive" onClick={() => setDeleteOpen(true)}>Delete task</Button></div>
         </div>
         <p className="text-xs text-muted-foreground">Viewing: {activeSpaceName ?? activeSpaceId ?? 'No operational space selected'}</p>
@@ -302,13 +332,14 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
           <Badge variant="outline">{task.task_role}</Badge>
           <ScopeBadge visibility={task.visibility} />
           {task.assigned_agent_id && (
-            <Badge variant="outline">agent {task.assigned_agent_id.slice(0, 8)}…</Badge>
+            <Badge variant="outline">{agents.find(agent => agent.id === task.assigned_agent_id)?.name ?? 'Assigned Agent'}</Badge>
           )}
           {task.assigned_user_id && (
-            <Badge variant="outline">user {task.assigned_user_id.slice(0, 8)}…</Badge>
+            <Badge variant="outline">Assigned to a person</Badge>
           )}
-          {task.due_at && <span className="text-xs text-muted-foreground">Due {fmt(task.due_at)}</span>}
+          {task.due_at && <span className="text-xs text-muted-foreground">Due {task.due_date_only ? formatDate(task.due_at, { timeZone: 'UTC' }) : formatDateTime(task.due_at)}</span>}
         </div>
+        <ObjectNoteReferences kind="task" id={task.id} path={`${projectId ? `/projects/${encodeURIComponent(projectId)}` : ''}/tasks/${encodeURIComponent(task.id)}`} />
         {mode === 'dry_run' && <DryRunBanner />}
         <div className="flex flex-wrap gap-3 items-end pt-2">
           {needsAgentPick && (
@@ -440,7 +471,7 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
                   {run.mode === 'dry_run' && <PreviewBadge />}
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  created {fmt(run.created_at)} · started {fmt(run.started_at)} · ended {fmt(run.ended_at)}
+                  created {formatDateTime(run.created_at)} · started {formatDateTime(run.started_at)} · ended {formatDateTime(run.ended_at)}
                 </p>
               </div>
               <Button size="sm" variant="outline" asChild>
@@ -470,10 +501,10 @@ function TaskDetail({ taskId, projectId, activeSpaceId, activeSpaceName }: {
                   )}
                   <ScopeBadge visibility={row.artifact.visibility} omitShared />
                   {row.artifact.preview && <PreviewBadge />}
-                  <span className="text-xs text-muted-foreground">{fmt(row.created_at)}</span>
+                  <span className="text-xs text-muted-foreground">{formatDateTime(row.created_at)}</span>
                 </div>
               </div>
-              <Button size="sm" variant="outline" onClick={() => exportArt(row.artifact.id)}>Export</Button>
+              <Button size="sm" variant="outline" disabled={row.artifact.exportable === false} onClick={() => exportArt(row.artifact.id)}>Export</Button>
             </Card>
           ))}
         </TabsContent>

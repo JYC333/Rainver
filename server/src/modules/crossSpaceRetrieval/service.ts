@@ -21,7 +21,8 @@ import { inquiryRetrievalAdapter } from "../inquiry/retrievalAdapter.js";
 import { RetrievalRegistry } from "../retrieval/registry.js";
 import { RetrievalSearchService } from "../retrieval/searchService.js";
 import { sourceRetrievalAdapter } from "../sources/retrievalAdapter.js";
-import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
+import { HttpError, withQueryableTransaction, withReadSnapshot, type Queryable } from "../routeUtils/common.js";
+import { NOTICE_LINK_GROUPS, NOTICE_LINK_GROUPS_KEY, NOTICE_READER_GROUPS, NOTICE_READER_GROUPS_KEY, notifyContentEgress, singletonGroups, visibleNoticePointers, type EgressGroup, type NoticeCatalogs } from "./egressNotificationPointers.js";
 import {
   ContentAccessAuditService,
   contentResourceTypeForRetrievalObject,
@@ -76,12 +77,13 @@ interface PointerRow {
 }
 
 export class CrossSpaceRetrievalService {
-  constructor(private readonly pool: Queryable,private readonly auditReads=true) {}
+  /** `catalogs`: the running server's catalogs a notice may name (`NoticeCatalogs`), for the notice listing. */
+  constructor(private readonly pool: Queryable,private readonly auditReads=true,private readonly catalogs: NoticeCatalogs={}) {}
 
 
   static fromConfig(config: ServerConfig): CrossSpaceRetrievalService {
     if (!config.databaseUrl) throw new HttpError(502, "SERVER_DATABASE_URL is required");
-    return new CrossSpaceRetrievalService(getDbPool(config.databaseUrl));
+    return new CrossSpaceRetrievalService(getDbPool(config.databaseUrl), true, { catalogRoot: config.catalogRoot, config });
   }
 
   async prepareSearch(input: {userId:string;query:string;resourceTypes?:RetrievalObjectType[];maxResults?:number}) {
@@ -422,33 +424,66 @@ export class CrossSpaceRetrievalService {
     return withQueryableTransaction(this.pool, client => updateEgressNotificationSetting(client, userId, spaceId, enabled));
   }
 
+  /**
+   * The person's recent notices, newest first, at most `NOTIFICATION_PAGE`.
+   * A content egress notice shows only the rows the person may read whole now
+   * (`visibleEgressGroups`; one written before groups were kept by
+   * `visibleLegacyEgressPointers`), so a Room or Project read revoked after
+   * the notice withdraws it; a notice with nothing left is not returned, and
+   * older visible notices take its place.
+   */
   async listNotifications(userId: string): Promise<{ items: Array<Record<string, unknown>> }> {
-    const result = await this.pool.query<{
-      id: string;
-      space_id: string;
-      event_type: string;
-      pointer_metadata_json: Record<string, unknown>;
-      created_at: Date | string;
-      read_at: Date | string | null;
-    }>(
-      `SELECT n.id, n.space_id, n.event_type, n.pointer_metadata_json,
-              n.created_at, n.read_at
-         FROM space_member_notifications n
-         JOIN space_memberships m
-           ON m.space_id = n.space_id AND m.user_id = $1 AND m.status = 'active'
-        WHERE n.recipient_user_id = $1
-        ORDER BY n.created_at DESC, n.id DESC
-        LIMIT 100`,
-      [userId],
-    );
-    return { items: result.rows.map((row) => ({
+    return withReadSnapshot(this.pool, async db => {
+      const items: Array<Record<string, unknown>> = [];
+      // The next batch starts after the last row read, by its stored time at full precision
+      // (`cursor_at`): the public `created_at` keeps milliseconds only, and a notice later in the
+      // same millisecond would otherwise be skipped.
+      let cursor: { cursor_at: string; id: string } | null = null;
+      for (let scanned = 0; items.length < NOTIFICATION_PAGE && scanned < NOTIFICATION_SCAN_LIMIT;) {
+        const result: { rows: NotificationRow[] } = await db.query<NotificationRow>(
+          `SELECT n.id, n.space_id, n.event_type, n.pointer_metadata_json,
+                  n.created_at, n.read_at, n.created_at::text AS cursor_at
+             FROM space_member_notifications n
+             JOIN space_memberships m
+               ON m.space_id = n.space_id AND m.user_id = $1 AND m.status = 'active'
+            WHERE n.recipient_user_id = $1
+              AND ($2::timestamptz IS NULL OR (n.created_at, n.id) < ($2::timestamptz, $3::varchar))
+            ORDER BY n.created_at DESC, n.id DESC
+            LIMIT $4`,
+          [userId, cursor?.cursor_at ?? null, cursor?.id ?? null, NOTIFICATION_PAGE],
+        );
+        for (const row of result.rows) {
+          const shown = await this.shownNotification(db, userId, row);
+          if (shown) items.push(shown);
+          if (items.length === NOTIFICATION_PAGE) break;
+        }
+        scanned += result.rows.length;
+        if (result.rows.length < NOTIFICATION_PAGE) break;
+        cursor = result.rows[result.rows.length - 1]!;
+      }
+      return { items };
+    });
+  }
+
+  private async shownNotification(db: Queryable, userId: string, row: NotificationRow): Promise<Record<string, unknown> | null> {
+    let metadata = row.pointer_metadata_json;
+    const pointers = metadata?.source_pointers;
+    if (row.event_type === "content_egress" && (pointers !== undefined || metadata?.source_pointer_groups !== undefined)) {
+      // The receipt a notice names attributes it on the server alone (`bareRoleSources`): never shown.
+      const { source_pointer_groups: _groups, receipt_event_id: _receipt, ...rest } = metadata;
+      // A notice whose groups cannot be read is shown as nothing, never as its flat pointers.
+      const shown = await visibleNoticePointers(db, row.space_id, userId, metadata, this.catalogs, row.cursor_at);
+      if (!shown.length) return null;
+      metadata = { ...rest, source_pointers: shown };
+    }
+    return {
       id: row.id,
       space_id: row.space_id,
       event_type: row.event_type,
-      pointer_metadata: row.pointer_metadata_json,
+      pointer_metadata: metadata,
       created_at: new Date(row.created_at).toISOString(),
       read_at: row.read_at ? new Date(row.read_at).toISOString() : null,
-    })) };
+    };
   }
 
   private async activeSpaces(
@@ -668,6 +703,22 @@ function normalizeResourcePointers(value: unknown): Array<{
     a.resource_type.localeCompare(b.resource_type) || a.id.localeCompare(b.id));
 }
 
+/** How many notices `/me/notifications` returns. */
+const NOTIFICATION_PAGE = 100;
+/** How many stored notices one listing reads at most to fill its page past ones the person may no longer see. */
+const NOTIFICATION_SCAN_LIMIT = 2_000;
+
+interface NotificationRow {
+  id: string;
+  space_id: string;
+  event_type: string;
+  pointer_metadata_json: Record<string, unknown>;
+  created_at: Date | string;
+  read_at: Date | string | null;
+  /** `created_at` as stored, to the microsecond: the listing's paging key only. */
+  cursor_at: string;
+}
+
 export async function recordContentEgress(db: Queryable, input: {
   sourceSpaceId: string;
   actorUserId: string;
@@ -688,20 +739,89 @@ export async function recordContentEgress(db: Queryable, input: {
       "artifactId" in target ? target.artifactId : null, "disclosureId" in target ? target.disclosureId : null,
       wechatReceiptId, JSON.stringify(input.sourcePointers), input.notify],
   );
-  if (input.notify) await broadcast(db, input.sourceSpaceId, "content_egress", {
+  // Each object was released on its own (a retrieval result, a WeChat preview): each is its own group.
+  if (input.notify) await notifyContentEgress(db, input.sourceSpaceId, {
     actor_user_id: input.actorUserId,
     egress_record_id: id,
     ...(wechatReceiptId ? { destination: "wechat" } : {}),
-    source_pointers: input.sourcePointers,
     created_at: new Date().toISOString(),
-  });
+  }, singletonGroups(input.sourcePointers));
   return id;
+}
+
+/**
+ * One ledger record per Web personal Assistant Run and source Space whose rows
+ * reached that Run's model. Later releases in the same Run add their pointers
+ * to it, so the record holds every pointer that left, and each appends its own
+ * delivery (`deliveries_json`): its receipt, the notification setting it was
+ * released under (`notify`, read live for each release) and its pointers, so a
+ * setting changed between two releases of one Run is recorded for each, while
+ * `notification_enabled` keeps the first's. Each release announces its rows
+ * (`groups`, one per released row) to the Space's members when its setting is
+ * on: each member is told of the rows they may read whole, less those already
+ * told to them for this record.
+ */
+export async function recordRunContentEgress(db: Queryable, input: {
+  sourceSpaceId: string;
+  actorUserId: string;
+  personalSpaceId: string;
+  runId: string;
+  sourcePointers: readonly { resource_type: string; id: string }[];
+  /** The released rows, each with its root and named pointers (`egressGroup`). */
+  groups: readonly EgressGroup[];
+  notify: boolean;
+  /** The running server's catalogs the rows were read from (`config.catalogRoot`): its notice is judged against them. */
+  catalogRoot: string;
+  /** The running server's configuration: a plugin's Agent role is judged by the Project offer it names (`NoticeCatalogs`). */
+  config?: ServerConfig;
+  /** The account read receipt (`run_events.id`) whose release this is: its notice names it (`bareRoleSources`). */
+  receiptEventId?: string;
+}): Promise<string> {
+  // One record per Run and source Space, its row locked so two releases of the Run announce in turn.
+  await db.query(
+    `SELECT id FROM content_egress_records WHERE target_run_id=$1 AND source_space_id=$2 FOR UPDATE`,
+    [input.runId, input.sourceSpaceId],
+  );
+  const delivery = {
+    ...(input.receiptEventId && { receipt_event_id: input.receiptEventId }),
+    notification_enabled: input.notify,
+    source_pointers: [...new Map(input.sourcePointers.map(pointer => [`${pointer.resource_type}\u0000${pointer.id}`,
+      { resource_type: pointer.resource_type, id: pointer.id }])).values()],
+    recorded_at: new Date().toISOString(),
+  };
+  const { rows: [row] } = await db.query<{ id: string }>(
+    `INSERT INTO content_egress_records
+       (id,source_space_id,actor_user_id,target_personal_space_id,target_run_id,source_pointers_json,notification_enabled,deliveries_json,created_at)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,jsonb_build_array($8::jsonb),now())
+     ON CONFLICT (target_run_id,source_space_id) DO UPDATE SET source_pointers_json=(
+       SELECT jsonb_agg(DISTINCT pointer ORDER BY pointer) FROM (
+         SELECT jsonb_array_elements(content_egress_records.source_pointers_json) AS pointer
+         UNION SELECT jsonb_array_elements(EXCLUDED.source_pointers_json)) merged),
+       deliveries_json=content_egress_records.deliveries_json || EXCLUDED.deliveries_json
+     RETURNING id`,
+    [randomUUID(), input.sourceSpaceId, input.actorUserId, input.personalSpaceId, input.runId,
+      JSON.stringify(input.sourcePointers), input.notify, JSON.stringify(delivery)],
+  );
+  // The ledger keeps every pointer; each member's notice holds only the rows
+  // they may read whole, and a member who may read none is told nothing.
+  if (input.notify) await notifyContentEgress(db, input.sourceSpaceId, {
+    actor_user_id: input.actorUserId,
+    egress_record_id: row!.id,
+    destination: "assistant_model",
+    ...(input.receiptEventId && { receipt_event_id: input.receiptEventId }),
+    // Its groups name every link they tell, with its records (`storedNoticeGroups` recovers no other).
+    [NOTICE_LINK_GROUPS_KEY]: NOTICE_LINK_GROUPS,
+    // Its Reader body groups are marked (`EgressGroup.reader`; `storedNoticeGroups` recovers no other).
+    [NOTICE_READER_GROUPS_KEY]: NOTICE_READER_GROUPS,
+    created_at: new Date().toISOString(),
+  }, input.groups, { dedupeRecordId: row!.id, catalogRoot: input.catalogRoot, config: input.config });
+  return row!.id;
 }
 
 async function broadcast(
   db: Queryable,
   spaceId: string,
-  eventType: "egress_notification_setting_changed" | "content_egress",
+  eventType: "egress_notification_setting_changed",
   pointerMetadata: Record<string, unknown>,
 ): Promise<void> {
   await db.query(

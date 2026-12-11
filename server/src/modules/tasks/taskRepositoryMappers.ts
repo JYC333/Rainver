@@ -92,6 +92,7 @@ export function taskOut(row: TaskRow) {
     metadata_json: row.metadata_json ?? null,
     tags: Array.isArray(row.tags) ? row.tags : null,
     due_at: dateIso(row.due_at),
+    due_date_only: row.due_date_only,
     start_after: dateIso(row.start_after),
     completed_at: dateIso(row.completed_at),
     cancelled_at: dateIso(row.cancelled_at),
@@ -132,6 +133,7 @@ export function taskArtifactOut(row: TaskArtifactRow) {
       mime_type: row.mime_type,
       visibility: row.visibility,
       created_at: dateIso(row.artifact_created_at),
+      exportable: row.artifact_exportable,
     },
   };
 }

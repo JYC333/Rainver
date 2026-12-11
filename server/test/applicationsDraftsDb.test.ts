@@ -448,13 +448,14 @@ describe('Generated material drafts', () => {
     let result;
     try { result = await performQueuedProviderTaskJob(db.pool, config, started.run_id); }
     finally { await db.pool.query(`DROP TRIGGER ${fn} ON runs`); await db.pool.query(`DROP FUNCTION ${fn}()`); }
-    expect(result.status).toBe('failed');
+    // This worker no longer owns the Job, so it reports no failure of its own.
+    expect(result.status).toBe('skipped');
     expect(requests).toEqual([]);
     // The Run is the claim owner's to settle: this worker neither publishes a draft nor fails it.
     expect((await runOf(started.run_id)).status).toBe('running');
-    const job = (await db.pool.query<{claimed_by: string; result_json: Record<string, unknown>}>(`SELECT claimed_by,result_json FROM jobs WHERE payload_json->>'run_id'=$1`, [started.run_id])).rows[0]!;
-    // The start fence stays, so no later claim sends it again; no send was ever admitted.
-    expect(job).toMatchObject({claimed_by: 'another-worker', result_json: {source_dispatch: 'started'}});
+    const job = (await db.pool.query<{status: string; claimed_by: string; result_json: Record<string, unknown>}>(`SELECT status,claimed_by,result_json FROM jobs WHERE payload_json->>'run_id'=$1`, [started.run_id])).rows[0]!;
+    // The Job stays running for its new claimant; the start fence stays, so no later claim sends it again; no send was ever admitted.
+    expect(job).toMatchObject({status: 'running', claimed_by: 'another-worker', result_json: {source_dispatch: 'started'}});
     expect(job.result_json.effect_started).toBeUndefined();
     expect((await ok(read('material.get_generation', {generation_id: started.generation_id}))).draft).toBeNull();
   });
@@ -475,13 +476,13 @@ describe('Generated material drafts', () => {
       return response.json();
     };
     expect(await search('unique lineage search')).toMatchObject({
-      total: 1, items: [{id: linked, content_hash: expect.any(String)}],
+      total: 1, items: [{id: linked, content_hash: expect.any(String), can_read_content: true}],
     });
     expect(await search('unique lineage search', 1)).toMatchObject({total: 1, items: []});
     await db.pool.query(`UPDATE source_connections SET consent_json=jsonb_set(consent_json,'{allow_space_admins}','false') WHERE id=$1`, [connection]);
     expect(await search('unique lineage search')).toMatchObject({total: 0, items: []});
     expect(await search('distinct public title')).toMatchObject({
-      total: 1, items: [{id: linked, content_hash: null}],
+      total: 1, items: [{id: linked, content_hash: null, can_read_content: false}],
     });
   });
 
@@ -865,6 +866,9 @@ describe('Generated material drafts', () => {
   }
   const withdrawAdminRead = (connection: string) => db.pool.query(`UPDATE source_connections SET consent_json=jsonb_set(consent_json,'{allow_space_admins}','false') WHERE id=$1`, [connection]);
   const owned = {get spaceId() { return space; }, get userId() { return owner; }};
+  /** A refusal the attempt gate gave: a stable verdict the Run records and the Job does not retry. */
+  const refusal = async (runId: string) => (await db.pool.query<{status: string; code: string | null; error: string | null}>(
+    `SELECT status, error_json->>'error_code' AS code, error_json->>'error_text' AS error FROM runs WHERE id=$1`, [runId])).rows[0];
   const jobError = async (runId: string) => (await db.pool.query<{error: string | null}>(`SELECT error FROM jobs WHERE payload_json->>'run_id'=$1`, [runId])).rows[0]?.error ?? '';
 
   it('Reader notebook annotations answer to the Note\'s Sources: no quote or anchor once the reader loses a Source', async () => {
@@ -925,8 +929,7 @@ describe('Generated material drafts', () => {
     await performQueuedProviderTaskJob(db.pool, config, queued.run_id as string);
     expect(requests).toHaveLength(1);
     expect(requests[0]).toContain('DERIVED_PROJECT_TEXT');
-    expect(await jobError(queued.run_id as string)).toContain('no longer readable');
-    expect((await runOf(queued.run_id as string)).status).not.toBe('succeeded');
+    expect(await refusal(queued.run_id as string)).toMatchObject({status: 'failed', code: 'provider_send_refused', error: expect.stringContaining('no longer readable')});
   });
 
   it('a notebook chat write-back inherits its context Notes\' Sources, so the written Note is withheld once a Source is', async () => {
@@ -979,8 +982,7 @@ describe('Generated material drafts', () => {
     expect((await runOf(legacy.runId)).instruction).toContain('LEGACY_BASELINE_TEXT');
     await performQueuedProviderTaskJob(db.pool, config, legacy.runId);
     expect(requests.filter(body => body.includes('LEGACY_BASELINE_TEXT'))).toEqual([]);
-    expect(await jobError(legacy.runId)).toContain('baseline was not frozen');
-    expect((await runOf(legacy.runId)).status).not.toBe('succeeded');
+    expect(await refusal(legacy.runId)).toMatchObject({status: 'failed', code: 'provider_send_refused', error: expect.stringContaining('baseline was not frozen')});
   });
 
   /** A member's space-shared Project Note whose text comes from the member's own Source (unpinned lineage). */

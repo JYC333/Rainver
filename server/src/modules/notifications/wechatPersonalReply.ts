@@ -1,3 +1,4 @@
+import { PERSONAL_CONTEXT_MARKED_SQL } from "../agents/personalModelSources.js";
 import type { Queryable } from "../routeUtils/common.js";
 import { readRunContextTaint } from "../runs/contextTaint.js";
 import { isTerminalRunStatus } from "../runs/orchestrationResults.js";
@@ -11,7 +12,9 @@ export async function readWechatPersonalReply(db: Queryable, spaceId: string, us
     || await runs.ownRunBodyLevel(run, userId) !== "full") return { status: "skipped" } as const;
   const source = (await db.query<{ id: string }>(
     `SELECT id FROM sessions WHERE id=$1 AND space_id=$2 AND user_id=$3 AND status='active'
-       AND project_id IS NULL AND room_id IS NULL AND metadata_json->'wechat_personal'='true'::jsonb`,
+       AND project_id IS NULL AND room_id IS NULL AND metadata_json->'wechat_personal'='true'::jsonb
+       -- Account or search content in the model context keeps the reply on Web, whichever marker says so.
+       AND NOT ${PERSONAL_CONTEXT_MARKED_SQL}`,
     [run.session_id, spaceId, userId],
   )).rows[0];
   if (!source) return { status: "skipped" } as const;

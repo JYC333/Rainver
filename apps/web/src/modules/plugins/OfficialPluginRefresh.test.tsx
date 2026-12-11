@@ -1,5 +1,5 @@
 import { StrictMode } from 'react'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { pluginFrontendEntries, type PluginViewOps } from '@rainver/protocol'
@@ -56,39 +56,39 @@ it.each([
     }
   })
   vi.mocked(callPluginOperation).mockRejectedValue(new Error('Save unavailable'))
-  // An editor's background autosave (diary: 1.5s after typing) is not what this
-  // test watches, and a loaded machine can take that long to reach the refresh.
-  // Hold such timers; a held timer keeps a truthy id, so a remount still sends
-  // its pending save on unmount and fails the no-write check below. Testing
-  // Library's own polling and timeouts run as usual.
-  const realSetTimeout = globalThis.setTimeout
-  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: TimerHandler, delay?: number, ...args: unknown[]) =>
-    delay !== undefined && delay >= 1_000 && delay <= 5_000
-      ? (-1 as unknown as ReturnType<typeof setTimeout>)
-      : realSetTimeout(handler as () => void, delay, ...args)) as typeof setTimeout)
-
-  render(<StrictMode><MemoryRouter><PluginSlot pluginId={pluginId} entryId={entryId} /></MemoryRouter></StrictMode>)
+  // Settle the async mount and StrictMode's initial effect replay before editing.
+  await act(async () => {
+    render(<StrictMode><MemoryRouter><PluginSlot pluginId={pluginId} entryId={entryId} /></MemoryRouter></StrictMode>)
+  })
   if (pluginId === 'finance_ledger') fireEvent.click(await screen.findByRole('button', { name: '+ New book' }))
   const draft = await screen.findByRole('textbox')
   draft.focus()
-  fireEvent.change(draft, { target: { value: 'Unsaved draft' } })
-  const previousOps = currentOps!
-  const readCount = vi.mocked(queryPluginOperation).mock.calls.length
 
-  await act(async () => { window.dispatchEvent(new Event('focus')) })
-  await waitFor(() => expect(currentOps).not.toBe(previousOps))
-  expect(screen.getByRole('textbox')).toBe(draft)
-  expect(draft).toHaveValue('Unsaved draft')
-  expect(draft).toHaveFocus()
-  expect(queryPluginOperation).toHaveBeenCalledTimes(readCount)
-  expect(callPluginOperation).not.toHaveBeenCalled()
+  // Let React flush the refresh while the diary's pending autosave keeps its
+  // timer. The explicit save below still exercises the refreshed port.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    fireEvent.change(draft, { target: { value: 'Unsaved draft' } })
+    const previousOps = currentOps!
+    const readCount = vi.mocked(queryPluginOperation).mock.calls.length
 
-  const command = vi.spyOn(currentOps!, 'command')
-  fireEvent.click(screen.getByRole('button', { name: submit }))
-  await screen.findByText('Save unavailable')
-  expect(command).toHaveBeenCalledWith(
-    `plugin.${pluginId}.${write}`,
-    expect.objectContaining(pluginId === 'diary' ? { content: 'Unsaved draft' } : { name: 'Unsaved draft' }),
-    expect.any(String),
-  )
+    await act(async () => { window.dispatchEvent(new Event('focus')) })
+    expect(currentOps).not.toBe(previousOps)
+    expect(screen.getByRole('textbox')).toBe(draft)
+    expect(draft).toHaveValue('Unsaved draft')
+    expect(draft).toHaveFocus()
+    expect(queryPluginOperation).toHaveBeenCalledTimes(readCount)
+    expect(callPluginOperation).not.toHaveBeenCalled()
+
+    const command = vi.spyOn(currentOps!, 'command')
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: submit })) })
+    expect(screen.getByText('Save unavailable')).toBeInTheDocument()
+    expect(command).toHaveBeenCalledWith(
+      `plugin.${pluginId}.${write}`,
+      expect.objectContaining(pluginId === 'diary' ? { content: 'Unsaved draft' } : { name: 'Unsaved draft' }),
+      expect.any(String),
+    )
+  } finally {
+    vi.useRealTimers()
+  }
 })

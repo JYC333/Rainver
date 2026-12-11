@@ -1,4 +1,4 @@
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { vi } from "vitest";
 
 /**
@@ -63,4 +63,28 @@ export async function waitForBackendWait(
     );
     return (result.rowCount ?? 0) > 0;
   }, { timeout: 10_000, interval: 10 });
+}
+
+/**
+ * Starts a racing call that the test waits on later. Its rejection is handled the moment it starts, so a call that
+ * fails while the test is still polling lock waits is not reported as an unhandled rejection. `outcome` is the original
+ * result for the main assertion; `settled()` feeds the waiters above; `done` never rejects and is what cleanup awaits
+ * after releasing the locks the call may be waiting on.
+ */
+export function startRacing<T>(call: PromiseLike<T>): { outcome: Promise<T>; settled: () => boolean; done: Promise<void> } {
+  let settled = false;
+  const outcome = Promise.resolve(call);
+  const done = outcome.then(() => { settled = true; }, () => { settled = true; });
+  return { outcome, settled: () => settled, done };
+}
+
+/**
+ * Ends a lock probe's own checkout: `ROLLBACK` (only a warning when no transaction is open), then returns it to the
+ * pool, proven outside any transaction. A connection whose `ROLLBACK` fails is in an unknown state — possibly still
+ * holding the probe's locks — so it is destroyed instead of returned. Resolves with that failure, if any.
+ */
+export async function rollBackAndRelease(client: PoolClient): Promise<Error | undefined> {
+  const failed = await client.query("ROLLBACK").then(() => undefined, (error: unknown) => error instanceof Error ? error : new Error(String(error)));
+  client.release(failed);
+  return failed;
 }

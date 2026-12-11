@@ -40,9 +40,12 @@ function api(path, signedIn) {
 // container's own fallback pointer: each start runs the production image's
 // retention script, and a missing /assets/ file falls back to the previous
 // build exactly as nginx.conf's try_files does.
-async function fixture(initialDir, signedIn = false, store = null) {
+async function fixture(initialDir, signedIn = false, store = null, releaseStream = false) {
   let directory = initialDir
   let apiOnline = true
+  let releaseOverride
+  let workerResponse = null
+  const releaseConnections = new Set()
   const start = dir => { if (store) execFileSync('sh', [retainScript], { env: { ...process.env, RAINVER_WEB_ROOT: dir, RAINVER_WEB_ASSET_STORE: store, RAINVER_WEB_PREVIOUS_LINK: `${store}.link/previous` }, stdio: 'ignore' }) }
   start(directory)
   const requests = []
@@ -52,6 +55,24 @@ async function fixture(initialDir, signedIn = false, store = null) {
     const url = new URL(request.url, 'http://localhost')
     const path = url.pathname
     requests.push(path)
+    if (path === '/sw.js' && (workerResponse === 503 || (workerResponse === 'unversioned-error' && !url.searchParams.has('release')))) {
+      responses.push({ path, status: 503 })
+      response.writeHead(503, { 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+    if (path === '/web-release/stream' && releaseStream) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
+      response.write(': web release\n\n')
+      releaseConnections.add(response)
+      response.once('close', () => releaseConnections.delete(response))
+      return
+    }
+    if (path === '/version.json' && releaseOverride) {
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      response.end(JSON.stringify(releaseOverride))
+      return
+    }
     if (path === '/__pwa-test-activated') {
       activated.add(url.searchParams.get('build'))
       response.writeHead(204)
@@ -74,7 +95,7 @@ async function fixture(initialDir, signedIn = false, store = null) {
     }
     const name = extname(path) ? path.slice(1) : 'index.html'
     try {
-      const selectedBuild = directory
+      const selectedBuild = name === 'sw.js' && typeof workerResponse === 'string' && workerResponse !== 'unversioned-error' ? workerResponse : directory
       const body = await readFile(join(selectedBuild, name)).catch(error => {
         if (!store || !path.startsWith('/assets/')) throw error
         return readFile(join(`${store}.link`, 'previous', name))
@@ -98,7 +119,12 @@ async function fixture(initialDir, signedIn = false, store = null) {
   return { url: `http://127.0.0.1:${server.address().port}`, requests, responses, activated,
     signIn() { signedIn = true },
     setApiOnline(online) { apiOnline = online },
+    setWorkerResponse(value) { workerResponse = value },
     update(newDir) { start(newDir); directory = newDir },
+    publishRelease(build) {
+      releaseOverride = build
+      for (const connection of releaseConnections) connection.destroy()
+    },
     async close() { await new Promise(ready => server.close(ready)) } }
 }
 
@@ -295,14 +321,89 @@ test('Settings applies an update and reloads only the requesting tab', { skip: !
   }
 })
 
+test('the release button applies an installed worker despite a transient script error', { skip: !previous }, async () => {
+  const app = await fixture(previous, true, null, true)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    const target = JSON.parse(await readFile(join(current, 'version.json'), 'utf8'))
+    await loadControlled(page, `${app.url}/settings`)
+    app.update(current)
+    await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update())
+    await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state === 'installed')
+    app.setWorkerResponse(503)
+    app.publishRelease(target)
+    await page.locator('[data-web-release]').getByRole('button', { name: 'Update and reload' }).click()
+    await page.waitForFunction(id => document.querySelector('meta[name="rainver-build-id"]')?.content === id, target.id)
+    assert.ok(app.responses.some(response => response.path === '/sw.js' && response.status === 503))
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
+test('the release button can fetch the versioned worker when no update has installed', { skip: !previous }, async () => {
+  // The open tab must already contain the recovery code. Serve the
+  // alternate build as a rollback so the current build performs recovery.
+  const app = await fixture(current, true, null, true)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    const target = JSON.parse(await readFile(join(previous, 'version.json'), 'utf8'))
+    await loadControlled(page, `${app.url}/settings`)
+    assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.waiting?.state ?? null), null)
+    app.setWorkerResponse('unversioned-error')
+    app.update(previous)
+    app.publishRelease(target)
+    await page.locator('[data-web-release]').getByRole('button', { name: 'Update and reload' }).click()
+    await page.waitForFunction(id => document.querySelector('meta[name="rainver-build-id"]')?.content === id, target.id)
+    assert.ok(app.responses.some(response => response.path === '/sw.js' && response.status === 503))
+    assert.match(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL ?? ''), /\/sw\.js\?release=/)
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
+test('a reload still on the old build reports the failure and can retry once the worker is available', { skip: !previous }, async () => {
+  const app = await fixture(previous, true, null, true)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  try {
+    const oldId = JSON.parse(await readFile(join(previous, 'version.json'), 'utf8')).id
+    const target = JSON.parse(await readFile(join(current, 'version.json'), 'utf8'))
+    await loadControlled(page, `${app.url}/settings`)
+    app.setWorkerResponse(previous)
+    app.update(current)
+    app.publishRelease(target)
+    await page.locator('[data-web-release]').getByRole('button', { name: 'Update and reload' }).click()
+    const notice = page.getByRole('alert').filter({ hasText: 'The latest version could not be confirmed after reloading' })
+    await notice.waitFor()
+    assert.equal(await page.locator('meta[name="rainver-build-id"]').getAttribute('content'), oldId)
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('rainver:update-target')), null)
+    app.setWorkerResponse(null)
+    await notice.getByRole('button', { name: 'Update and reload' }).click()
+    await page.waitForFunction(id => document.querySelector('meta[name="rainver-build-id"]')?.content === id, target.id)
+    await notice.waitFor({ state: 'hidden' })
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
 async function openPreviousBuildEditorAfterSwitch(retained) {
   const store = retained ? await mkdtemp(join(tmpdir(), 'rainver-web-assets-')) : null
   const app = await fixture(previous, true, store)
   const context = await browser.newContext()
-  const chunk = async dir => `/assets/${(await readdir(join(dir, 'assets'))).find(name => name.startsWith('CodeMirrorEditor-') && name.endsWith('.js'))}`
   try {
-    const [oldEditor, newEditor] = [await chunk(previous), await chunk(current)]
-    assert.notEqual(oldEditor, newEditor, 'use two builds whose editor chunks differ')
+    const assets = await Promise.all([previous, current].map(dir => readdir(join(dir, 'assets'))))
+    // The Files route can change while its underlying CodeMirror library keeps the same hash.
+    // Check the first changed import the tab will need when it opens the editor.
+    const changed = ['ProjectFilesPage-', 'CodeMirrorEditor-'].map(prefix =>
+      assets.map(names => names.find(name => name.startsWith(prefix) && name.endsWith('.js')))
+    ).find(([oldName, newName]) => oldName && newName && oldName !== newName)
+    assert.ok(changed, 'use two builds with a changed Files route or editor chunk')
+    const [oldEditor, newEditor] = changed.map(name => `/assets/${name}`)
     const page = await context.newPage()
     await loadControlled(page, `${app.url}/spaces/${space.id}/projects/${project.id}`)
     await page.getByRole('heading', { name: project.name, exact: true }).waitFor()
@@ -364,6 +465,69 @@ const guardDraft = page => page.evaluate(() => {
   addEventListener('beforeunload', event => { if (window.pwaDraft) { event.preventDefault(); event.returnValue = '' } })
   return window.pwaDocument
 })
+
+test('a controlled idle tab shows a release, defers by build, and preserves a guarded draft', async () => {
+  const app = await fixture(current, true, null, true)
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  const page = await context.newPage()
+  page.on('dialog', dialog => void dialog.dismiss())
+  try {
+    await loadControlled(page, `${app.url}/settings`)
+    await page.locator('header').first().getByRole('heading', { name: 'Settings' }).waitFor()
+    const release = page.locator('[data-web-release]')
+    await page.waitForFunction(() => performance.getEntriesByType('resource').some(entry => entry.name.includes('/version.json?check=')))
+    const documentToken = await guardDraft(page)
+
+    app.publishRelease({ id: 'compatible-build', builtAt: '' })
+    await release.getByText('A new version is available').waitFor()
+    assert.equal(await page.evaluate(() => window.pwaDocument), documentToken)
+    await release.getByRole('button', { name: 'Later' }).click()
+
+    app.publishRelease({ id: 'compatible-build', builtAt: '' })
+    await page.waitForResponse(response => response.url().includes('/version.json?check='))
+    await release.getByRole('button', { name: 'View available update' }).waitFor()
+    assert.equal(await release.getByRole('button', { name: 'Later' }).count(), 0)
+    await release.getByRole('button', { name: 'View available update' }).click()
+    await release.getByRole('button', { name: 'Update and reload' }).waitFor()
+    await release.getByRole('button', { name: 'Later' }).click()
+
+    app.publishRelease({ id: 'another-compatible-build', builtAt: '' })
+    await release.getByRole('button', { name: 'Later' }).waitFor()
+    // Repeated replacement in this fixture deliberately trips transport backoff.
+    // Switch away and return to exercise immediate foreground recovery as well.
+    const publishWhileHidden = async build => {
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      app.publishRelease(build)
+      const manifest = page.waitForResponse(response => response.url().includes('/version.json?check='))
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, 'visibilityState')
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      await manifest
+    }
+    const { compatibilityEpoch } = JSON.parse(await readFile(join(current, 'version.json'), 'utf8'))
+    const raisedFloor = { builtAt: '', compatibilityEpoch: compatibilityEpoch + 1, minimumCompatibilityEpoch: compatibilityEpoch + 1 }
+    await publishWhileHidden({ id: 'breaking-build', ...raisedFloor })
+    await release.getByText('Update required', { exact: true }).waitFor()
+    await publishWhileHidden({ id: 'after-breaking-build', ...raisedFloor })
+    await release.getByText('Update required', { exact: true }).waitFor()
+    await publishWhileHidden({ id: 'another-compatible-build', builtAt: '' })
+    await release.getByText('A new version is available').waitFor()
+    await publishWhileHidden({ id: 'after-breaking-build', ...raisedFloor })
+    await release.getByText('Update required', { exact: true }).waitFor()
+    assert.equal(await release.getByRole('button', { name: 'Later' }).count(), 0)
+    await release.getByRole('button', { name: 'Update and reload' }).click({ noWaitAfter: true })
+    await release.getByText(/Reload cancelled/).waitFor()
+    assert.deepEqual(await page.evaluate(() => [window.pwaDocument, window.pwaDraft]), [documentToken, 'unsaved'])
+  } finally {
+    await context.close()
+    await app.close()
+  }
+})
+
 for (const name of (process.env.PWA_ENGINES ?? 'chromium,webkit').split(',')) {
   test(`${name}: Settings keeps unsaved input when the person stays, and updates when they leave`, { skip: !previous }, async () => {
     const app = await fixture(previous, true)

@@ -75,7 +75,6 @@ export const projectFolderExecutionConfigs = pgTable("project_folder_execution_c
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_project_folder_execution_configs_space_id").using("btree", table.spaceId.asc().nullsLast()),
-	index("ix_project_folder_execution_configs_project_folder_id").using("btree", table.projectFolderId.asc().nullsLast()),
 	foreignKey({
 			columns: [table.spaceId],
 			foreignColumns: [spaces.id],

@@ -42,7 +42,7 @@ export function ConversationSubagents({ parts, toolsByChild, expanded, onExpand,
             {open && inspectable && <div className="min-w-0 space-y-1 break-words px-2 pb-2 pl-7">
               {part.task && <p className="whitespace-pre-wrap text-xs text-muted-foreground">{part.task}</p>}
               {part.output && <p className="whitespace-pre-wrap text-sm">{part.output}</p>}
-              {tools.map(tool => <ConversationToolStep key={tool.call_id ?? tool.index}
+              {tools.map(tool => <ConversationToolStep key={tool.index}
                 part={tool} expanded={expanded} onExpand={onExpand} settled={settled} />)}
             </div>}
           </li>

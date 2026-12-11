@@ -1,8 +1,15 @@
 import { developmentVerificationConfig } from "./developmentVerification.js";
 import {randomUUID} from 'node:crypto';
-import {DAEMON_WORKSPACE_OPERATION_SCHEMAS,type OperationOutcome,type OperationOutput} from '@rainver/protocol';
+import {
+  DAEMON_WORKSPACE_OPERATION_SCHEMAS,
+  HOST_RUN_TOOL_IMAGE_FILES,
+  HostRunDiffReceiptSchema,
+  HostRunOutputsReceiptSchema,
+  type OperationOutcome,
+  type OperationOutput,
+} from '@rainver/protocol';
 import {sourceExecutionOffer} from "./sourceCapability.js";
-import type { HostHelloInfo, HostRunDiffUpload, HostRunOutputsUpload, RuntimeProbe } from "@rainver/protocol";
+import type { HostHelloInfo, HostRunDiffReceipt, HostRunDiffUpload, HostRunOutputsReceipt, HostRunOutputsUpload, RuntimeProbe } from "@rainver/protocol";
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { BWRAP_PATH } from "./strictNamespace.js";
@@ -17,6 +24,7 @@ import { listManagedWorkspaces } from "./managedWorkspaces.js";
 import { daemonVersion } from "./version.js";
 import { ensurePackagedAdapter } from "./adapterInstallation.js";
 import { loggedIn, OWN_INSTALLATION, readToolManifestSync } from "./tools.js";
+import { claudeLoginStorage, claudeProbeReadiness } from "./claudeLogin.js";
 import { ordinaryToolsReport } from "./ordinaryTools.js";
 import { ordinaryToolAccountsCapability } from "./ordinaryToolAccounts.js";
 import { ordinaryToolsRunCapability } from "./ordinaryToolRunAccess.js";
@@ -55,7 +63,9 @@ async function request<T>(url: string, init: RequestInit): Promise<T> {
   if (!response.ok) {
     const detail = body && typeof body === "object" && "detail" in body ? String((body as { detail: unknown }).detail) : response.statusText;
     const failure=body&&typeof body==='object'&&'error' in body?(body as {error:{message?:string;code?:string;retryable?:boolean}}).error:undefined;
-    throw new ApiError(response.status, failure?.message??detail,failure?.code,failure?.retryable??false);
+    // An upload refusal names its reason at the top level (`{detail, code}`).
+    const topCode=body&&typeof body==='object'&&typeof (body as {code?:unknown}).code==='string'?(body as {code:string}).code:undefined;
+    throw new ApiError(response.status, failure?.message??detail,failure?.code??topCode,failure?.retryable??false);
   }
   return body as T;
 }
@@ -80,9 +90,8 @@ function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void)
     const probe = probes.find((candidate) => candidate.runtime_key === lookup.runtime_key);
     if (!probe) return null;
     // A heartbeat probe launches the copy, so it must not run against a
-    // directory being renamed away. Returning null leaves the previous answer
-    // in the cache rather than caching a failure for this copy.
-    if (isRuntimeKeyBeingReplaced(lookup.runtime_key)) return null;
+    // directory being renamed away. Defer while retaining the cached answer.
+    if (isRuntimeKeyBeingReplaced(lookup.runtime_key)) return undefined;
     const key = `${lookup.runtime_key}@${installation}`;
     const failed = (reason: string) => {
       if (reportedProbeFailures.get(key) === reason) return;
@@ -90,6 +99,14 @@ function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void)
       log?.(`${key}: could not read its login methods and options — ${reason}`);
     };
     let cwd: string;
+    const home = installation === OWN_INSTALLATION ? homedir() : readToolManifestSync(probe.runtime_key, installation)?.home ?? null;
+    const claudeStorage = process.platform === "linux" && probe.runtime_key === "claude_code" && home
+      ? claudeLoginStorage(home, probe.state) : null;
+    if (claudeStorage) {
+      const readiness = await claudeProbeReadiness(claudeStorage);
+      if (readiness === "deferred") return undefined;
+      if (readiness === "unavailable") return null;
+    }
     try {
       cwd = await mkdtemp(join(tmpdir(), "rainver-acp-probe-"));
     } catch (error) {
@@ -99,13 +116,11 @@ function askRuntimeOptions(probes: RuntimeProbe[], log?: (line: string) => void)
     try {
       const [rawCommand, ...args] = probe.argv.map((arg) => substituteCwd(arg, cwd));
       const launch = resolveAcpLaunch(rawCommand!, args, installation, probe.runtime_key);
-      // A probe may ask the Agent to `authenticate` only when its credential
-      // file is there (the call then confirms a login) or when no boundary
-      // says where that file is. A copy known to hold no credential is
-      // reported as not logged in instead: for an Agent whose authenticate
-      // is interactive, the call would start a browser login and kill it.
-      const home = installation === OWN_INSTALLATION ? homedir() : readToolManifestSync(probe.runtime_key, installation)?.home ?? null;
-      const authenticate = probe.state && home ? loggedIn(home, probe.state) !== false : true;
+      // Only ask an Agent to authenticate when its declared login is present
+      // or it has no declared file boundary. An interactive authenticate
+      // could otherwise start a browser login from a heartbeat probe.
+      const authenticate = !claudeStorage && (!probe.state || (home !== null && await loggedIn(probe.runtime_key, home, probe.state) === true));
+      if (claudeStorage) launch.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = claudeStorage;
       // Held for the probe's duration, so a replacement waits for it rather
       // than deleting the tree it is executing from.
       const options = await withRuntimeKeyHeld(
@@ -167,6 +182,8 @@ async function helloInfo(
       legacy_archive_drain: 1,
       // Journaled Host commands with durable receipts (hostCommandJournal.ts).
       host_command_receipts: 1,
+      // Captured browser images become private Run files on hosts with the file tool bridge (runToolImages.ts).
+      ...(currentPlatform === "linux" || currentPlatform === "darwin" ? { [HOST_RUN_TOOL_IMAGE_FILES]: 1 as const } : {}),
       ...(verification ? { development_verification: { version: 1 as const, workspace_location_ids: verification.locations } } : {}),
       // Egress-none strict Runs with a model-only channel (modelChannel.ts); needs the namespace.
       ...(currentPlatform === "linux" && existsSync(BWRAP_PATH) ? { model_channel: 1 as const } : {}) },
@@ -240,33 +257,43 @@ export async function removeWorkspace(serverUrl: string, token: string, folderId
   DAEMON_WORKSPACE_OPERATION_SCHEMAS['host.workspace.remove'].output.parse(result.data);
 }
 
+/**
+ * The control plane's receipt says what it kept of the diff; null when the
+ * answer does not say (an older control plane), which a caller must treat as
+ * nothing confirmed.
+ */
 export async function uploadRunDiff(
   serverUrl: string,
   token: string,
   runId: string,
   input: HostRunDiffUpload,
-): Promise<void> {
-  await request<void>(`${serverUrl}/api/v1/hosts/me/runs/${encodeURIComponent(runId)}/diff`, {
+): Promise<HostRunDiffReceipt | null> {
+  const body = await request<unknown>(`${serverUrl}/api/v1/hosts/me/runs/${encodeURIComponent(runId)}/diff`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
     body: JSON.stringify(input),
   });
+  const receipt = HostRunDiffReceiptSchema.safeParse(body);
+  return receipt.success ? receipt.data : null;
 }
 
+/** As `uploadRunDiff`: the receipt names the files kept, null when it does not say. */
 export async function uploadRunOutputs(
   serverUrl: string,
   token: string,
   runId: string,
   upload: HostRunOutputsUpload,
-): Promise<void> {
+): Promise<HostRunOutputsReceipt | null> {
   // Sent even when empty: the control plane applies this run's artifact
   // declarations here, and a run that declared a deliverable and wrote nothing
   // is exactly the case a person needs told about.
-  await request<void>(`${serverUrl}/api/v1/hosts/me/runs/${encodeURIComponent(runId)}/outputs`, {
+  const body = await request<unknown>(`${serverUrl}/api/v1/hosts/me/runs/${encodeURIComponent(runId)}/outputs`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
     body: JSON.stringify(upload),
   });
+  const receipt = HostRunOutputsReceiptSchema.safeParse(body);
+  return receipt.success ? receipt.data : null;
 }
 
 export { helloInfo };

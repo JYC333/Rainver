@@ -1,6 +1,9 @@
+import { AffiliationDateSchema, affiliationDatesInOrder } from "@rainver/protocol";
 import {RelationInputError} from './operationErrors.js';
 import type { ServerConfig } from "../../config.js";
 import {
+  isUniqueViolation,
+  contentAuditFailure,
   dateIso,
   dbPool,
   HttpError,
@@ -67,6 +70,16 @@ interface OrganizationOut {
   effective_access_level: "full" | "summary";
 }
 
+/**
+ * Whether a read records its B11 read (`detail_read`, `list_read`) as the browser's does: every read but a card's
+ * redisplay of one already recorded (`PersonReadInput.redisplay`). `recorded`: the objects a list card's receipts
+ * already record (`PersonReadInput.recordedRows`), not recorded again.
+ */
+export interface RecordedRead { record?: boolean; recorded?: ReadonlySet<string> }
+
+/** The objects of a list read to record now: those served in full that the card has not recorded. */
+const toRecord = (ids: readonly string[], read: RecordedRead) => ids.filter((id) => !read.recorded?.has(id));
+
 function requiredDateIso(value: unknown): string {
   return dateIso(value) ?? new Date(0).toISOString();
 }
@@ -122,7 +135,7 @@ function identityOut(row: RelationIdentityRow, withheld = false) {
   };
 }
 
-function affiliationOut(row: RelationAffiliationRow) {
+export function affiliationOut(row: RelationAffiliationRow) {
   // The role and title are what the person's owner recorded about this tie;
   // both endpoints must be readable at full for them to be served.
   const withheld = bodyWithheld(row.person_access_level) || bodyWithheld(row.organization_access_level);
@@ -176,6 +189,13 @@ function assertConfidence(value: number | null): void {
   }
 }
 
+function affiliationDate(value: unknown): string | null {
+  if (value == null) return null;
+  const parsed = AffiliationDateSchema.safeParse(value);
+  if (!parsed.success) throw new RelationInputError(422, "Invalid affiliation date");
+  return toDbDate(parsed.data);
+}
+
 export class RelationsService {
   static fromConfig(config: ServerConfig): RelationsService {
     const pool = dbPool(config);
@@ -204,19 +224,20 @@ export class RelationsService {
     });
   }
 
-  async getPerson(identity: SpaceUserIdentity, objectId: string): Promise<PersonOut> {
+  async getPerson(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}): Promise<PersonOut> {
     const row = await this.repository.getPerson(this.pool, identity.spaceId, objectId, identity.userId);
     if (!row) throw new HttpError(404, "Relation person not found");
-    await this.auditReads(identity, fullIds([row]), "detail_read");
+    if (read.record !== false) await this.auditReads(identity, fullIds([row]), "detail_read");
     return personOut(row);
   }
 
   async listPeople(
     identity: SpaceUserIdentity,
     filters: { q: string | null; limit: number; offset: number },
+    read: RecordedRead = {},
   ): Promise<{ items: PersonOut[]; total: number; limit: number; offset: number }> {
     const { rows, total } = await this.repository.listPeople(identity.spaceId, identity.userId, filters);
-    await this.auditReads(identity, fullIds(rows), "list_read");
+    if (read.record !== false) await this.auditReads(identity, toRecord(fullIds(rows), read), "list_read");
     return page(rows.map(personOut), total, filters.limit, filters.offset);
   }
 
@@ -273,19 +294,20 @@ export class RelationsService {
     });
   }
 
-  async getOrganization(identity: SpaceUserIdentity, objectId: string): Promise<OrganizationOut> {
+  async getOrganization(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}): Promise<OrganizationOut> {
     const row = await this.repository.getOrganization(this.pool, identity.spaceId, objectId, identity.userId);
     if (!row) throw new HttpError(404, "Relation organization not found");
-    await this.auditReads(identity, fullIds([row]), "detail_read");
+    if (read.record !== false) await this.auditReads(identity, fullIds([row]), "detail_read");
     return organizationOut(row);
   }
 
   async listOrganizations(
     identity: SpaceUserIdentity,
     filters: { q: string | null; limit: number; offset: number },
+    read: RecordedRead = {},
   ): Promise<{ items: OrganizationOut[]; total: number; limit: number; offset: number }> {
     const { rows, total } = await this.repository.listOrganizations(identity.spaceId, identity.userId, filters);
-    await this.auditReads(identity, fullIds(rows), "list_read");
+    if (read.record !== false) await this.auditReads(identity, toRecord(fullIds(rows), read), "list_read");
     return page(rows.map(organizationOut), total, filters.limit, filters.offset);
   }
 
@@ -317,10 +339,15 @@ export class RelationsService {
     return identityOut(row);
   }
 
-  async listIdentities(identity: SpaceUserIdentity, objectId: string) {
-    const withheld = await this.readRelationObject(identity, objectId);
+  async listIdentities(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    return (await this.readIdentities(identity, objectId, read)).items;
+  }
+
+  /** The identities as served, with the reader's level on the object beside them (a full read is recorded with or without rows). */
+  async readIdentities(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    const withheld = await this.readRelationObject(identity, objectId, read);
     const rows = await this.repository.listIdentities(identity.spaceId, objectId);
-    return rows.map((row) => identityOut(row, withheld));
+    return { items: rows.map((row) => identityOut(row, withheld)), effective_access_level: withheld ? "summary" as const : "full" as const };
   }
 
   async deleteIdentity(identity: SpaceUserIdentity, identityId: string): Promise<void> {
@@ -340,6 +367,9 @@ export class RelationsService {
     const organization = await this.repository.getOrganization(this.pool, identity.spaceId, organizationObjectId, identity.userId);
     if (!person) throw new RelationInputError(422, "person_object_id does not reference an existing relation person");
     if (!organization) throw new RelationInputError(422, "organization_object_id does not reference an existing relation organization");
+    const startDate = affiliationDate(body.start_date);
+    const endDate = affiliationDate(body.end_date);
+    if (!affiliationDatesInOrder(startDate, endDate)) throw new RelationInputError(422, "End date must not precede start date");
     return new PgKnowledgeRepository(this.pool).proposeObjectRelation(identity, {
       from_object_id: personObjectId,
       to_object_id: organizationObjectId,
@@ -348,8 +378,8 @@ export class RelationsService {
       metadata: {
         role: optionalString(body.role),
         title: optionalString(body.title),
-        start_date: toDbDate(body.start_date),
-        end_date: toDbDate(body.end_date),
+        start_date: startDate,
+        end_date: endDate,
         source,
       },
       rationale: "Affiliation relation requested.",
@@ -359,11 +389,26 @@ export class RelationsService {
   async listAffiliations(
     identity: SpaceUserIdentity,
     filters: { personObjectId: string | null; organizationObjectId: string | null },
+    read: RecordedRead = {},
+  ) {
+    return (await this.readAffiliations(identity, filters, read)).map(affiliationOut);
+  }
+
+  /**
+   * The affiliation rows as served, each with the reader's level on both endpoints beside it (`access_levels`), for a
+   * reader that attributes them: the personal Assistant names an endpoint read only when its role and title were.
+   */
+  async readAffiliations(
+    identity: SpaceUserIdentity,
+    filters: { personObjectId: string | null; organizationObjectId: string | null },
+    read: RecordedRead = {},
   ) {
     const rows = await this.repository.listAffiliations(identity.spaceId, identity.userId, filters);
     const served = rows.filter((row) => !bodyWithheld(row.person_access_level) && !bodyWithheld(row.organization_access_level));
-    await this.auditReads(identity, served.flatMap((row) => [row.person_object_id, row.organization_object_id]), "list_read");
-    return rows.map(affiliationOut);
+    if (read.record !== false) {
+      await this.auditReads(identity, toRecord(served.flatMap((row) => [row.person_object_id, row.organization_object_id]), read), "list_read");
+    }
+    return rows;
   }
 
   async endAffiliation(identity: SpaceUserIdentity, affiliationId: string, endDate: string | null) {
@@ -371,7 +416,7 @@ export class RelationsService {
     if (!personObjectId) throw new HttpError(404, "Relation affiliation not found");
     await this.requireOwnedRelationObject(identity, personObjectId);
     return new PgKnowledgeRepository(this.pool).proposeObjectRelationArchive(identity, affiliationId, {
-      end_date: toDbDate(endDate) ?? new Date().toISOString(),
+      end_date: affiliationDate(endDate) ?? new Date().toISOString(),
     });
   }
 
@@ -387,10 +432,15 @@ export class RelationsService {
     return noteOut(row);
   }
 
-  async listNotes(identity: SpaceUserIdentity, objectId: string) {
-    const withheld = await this.readRelationObject(identity, objectId);
+  async listNotes(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    return (await this.readNotes(identity, objectId, read)).items;
+  }
+
+  /** The notes as served, with the reader's level on the object beside them (a full read is recorded with or without rows). */
+  async readNotes(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    const withheld = await this.readRelationObject(identity, objectId, read);
     const rows = await this.repository.listNotes(identity.spaceId, objectId);
-    return rows.map((row) => noteOut(row, withheld));
+    return { items: rows.map((row) => noteOut(row, withheld)), effective_access_level: withheld ? "summary" as const : "full" as const };
   }
 
   async createSourceLink(identity: SpaceUserIdentity, objectId: string, body: Record<string, unknown>) {
@@ -425,10 +475,15 @@ export class RelationsService {
     return sourceLinkOut(row);
   }
 
-  async listSourceLinks(identity: SpaceUserIdentity, objectId: string) {
-    const withheld = await this.readRelationObject(identity, objectId);
+  async listSourceLinks(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    return (await this.readSourceLinks(identity, objectId, read)).items;
+  }
+
+  /** The source links as served, with the reader's level on the object beside them (a full read is recorded with or without rows). */
+  async readSourceLinks(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}) {
+    const withheld = await this.readRelationObject(identity, objectId, read);
     const rows = await this.repository.listSourceLinks(identity.spaceId, objectId, identity.userId);
-    return rows.map((row) => sourceLinkOut(row, withheld));
+    return { items: rows.map((row) => sourceLinkOut(row, withheld)), effective_access_level: withheld ? "summary" as const : "full" as const };
   }
 
   async search(identity: SpaceUserIdentity, q: string, limit: number) {
@@ -440,11 +495,11 @@ export class RelationsService {
    * content is withheld from this reader (summary level); a full-level read
    * by someone other than the owner is recorded (B11) before it is served.
    */
-  private async readRelationObject(identity: SpaceUserIdentity, objectId: string): Promise<boolean> {
+  private async readRelationObject(identity: SpaceUserIdentity, objectId: string, read: RecordedRead = {}): Promise<boolean> {
     const level = await this.repository.relationObjectAccessLevel(identity.spaceId, objectId, identity.userId);
     if (!level) throw new HttpError(404, "Relation object not found");
     const withheld = bodyWithheld(level);
-    if (!withheld) await this.auditReads(identity, [objectId], "detail_read");
+    if (!withheld && read.record !== false) await this.auditReads(identity, [objectId], "detail_read");
     return withheld;
   }
 
@@ -453,8 +508,8 @@ export class RelationsService {
     if (objectIds.length === 0) return;
     try {
       await new ContentAccessAuditService(this.pool).recordReads({ spaceId: identity.spaceId, resourceType: "space_object", resourceIds: objectIds, viewerUserId: identity.userId, accessType });
-    } catch {
-      throw new HttpError(503, "Content audit unavailable");
+    } catch (error) {
+      throw contentAuditFailure(error);
     }
   }
 
@@ -516,8 +571,4 @@ export class RelationsService {
     }
     for (const check of checks) await check();
   }
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: string }).code === "23505";
 }

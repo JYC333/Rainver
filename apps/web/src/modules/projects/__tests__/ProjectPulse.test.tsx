@@ -10,7 +10,7 @@ vi.mock('../../../contexts/SpaceContext', () => ({
   useSpace: () => ({ spaceId: 'space-1', userId: 'user-1' }),
 }))
 vi.mock('../../../api/client', () => ({
-  projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getBoard: vi.fn(), updates: vi.fn() },
+  projectsApi: { streamUpdates:vi.fn(()=>new Promise<void>(()=>{})), getMovingCards: vi.fn(), updates: vi.fn() },
   inquiryApi: { adoptAdvice: vi.fn() },
 }))
 
@@ -65,7 +65,7 @@ function renderPulse(over: ProjectOverview | null = overview) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.mocked(projectsApi.getBoard).mockResolvedValue(board)
+  vi.mocked(projectsApi.getMovingCards).mockResolvedValue({ cards: [board.cards[0]] })
   vi.mocked(projectsApi.updates).mockResolvedValue({
     items: [{
       id: 'event-1', event_kind: 'task.reported', occurred_at: '2026-08-27T09:00:00.000Z',
@@ -83,9 +83,9 @@ describe('Project Pulse', () => {
     let changed:(frame:{type:'changed'})=>void=()=>{}
     vi.mocked(projectsApi.streamUpdates).mockImplementation(async(_project,emit)=>{changed=emit;await new Promise<void>(()=>{})})
     renderPulse()
-    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(1))
+    await waitFor(()=>expect(projectsApi.getMovingCards).toHaveBeenCalledTimes(1))
     changed({type:'changed'})
-    await waitFor(()=>expect(projectsApi.getBoard).toHaveBeenCalledTimes(2))
+    await waitFor(()=>expect(projectsApi.getMovingCards).toHaveBeenCalledTimes(2))
     expect(overviewChanged).toHaveBeenCalledTimes(1)
   })
 
@@ -219,7 +219,7 @@ describe('Project Pulse', () => {
   it('says it could not load rather than that nothing is happening', async () => {
     // The one surface whose whole job is situational awareness must never
     // report a failed read as an all-clear.
-    vi.mocked(projectsApi.getBoard).mockRejectedValue(new Error('boom'))
+    vi.mocked(projectsApi.getMovingCards).mockRejectedValue(new Error('boom'))
     renderPulse()
     expect(await screen.findByText(/Could not load/)).toBeInTheDocument()
     expect(screen.queryByText('Nothing is being worked on right now.')).not.toBeInTheDocument()

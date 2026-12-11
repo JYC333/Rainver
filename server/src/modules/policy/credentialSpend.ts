@@ -5,6 +5,7 @@ import type { RunRecord } from "../runs/runRepositoryTypes.js";
 import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
 import { loadActionRegistry } from "./actionRegistry.js";
 import {
+  allowsManagedCredentialUse,
   credentialPolicyMetadata,
   credentialSetupContext,
   managedExecutionPolicyFromContract,
@@ -59,6 +60,8 @@ export interface CredentialSpendAuthorization {
   readonly run_id: string | null;
   readonly provider_id: string | null;
   readonly trigger_origin: string;
+  /** The verified root of a spend that depends on a live Automation grant. */
+  readonly automation_grant_root_run_id: string | null;
   readonly policy_decision_record_id: string | null;
 }
 
@@ -85,6 +88,7 @@ interface SpendFacts {
   actor_id: string;
   actor_ref: Record<string, unknown> | null;
   run_id: string | null;
+  automation_grant_root_run_id: string | null;
   context: Record<string, unknown>;
   metadata: Record<string, unknown>;
 }
@@ -131,6 +135,7 @@ export async function authorizeCredentialSpend(
     run_id: facts.run_id,
     provider_id: input.provider_id,
     trigger_origin: facts.trigger_origin,
+    automation_grant_root_run_id: facts.automation_grant_root_run_id,
     policy_decision_record_id: result.policy_decision_record_id ?? null,
   } as CredentialSpendAuthorization;
 }
@@ -148,6 +153,7 @@ async function spendFacts(
       actor_id: basis.user_id,
       actor_ref: null,
       run_id: null,
+      automation_grant_root_run_id: null,
       context: {},
       metadata: {},
     };
@@ -162,6 +168,7 @@ async function spendFacts(
       actor_id: basis.user_id,
       actor_ref: { setup: basis.setup, record_id: basis.record_id },
       run_id: null,
+      automation_grant_root_run_id: null,
       context: credentialSetupContext(basis.setup, stillAuthorized),
       metadata: {
         setup: basis.setup,
@@ -187,10 +194,14 @@ async function spendFacts(
     ...credentialPolicyMetadata(managedExecutionPolicyFromContract(root.contract_snapshot_json)),
   };
   const metadata: Record<string, unknown> = { root_run_id: root.id };
+  let automationGrantRootRunId: string | null = null;
   if (origin === "automation" || origin === "autonomous") {
-    const grant = await automationGrant(config, spaceId, root.id, deps.db);
+    const grant = await automationGrant(db, spaceId, root.id);
     context.automation_pre_authorized = grant.granted;
     metadata.automation_id = grant.automation_id;
+    // The policy rule gives managed setup authorization precedence (for
+    // example, a scheduled Gmail digest has its own confirmation).
+    if (!allowsManagedCredentialUse(origin, context)) automationGrantRootRunId = trigger.rootRunId;
   }
   return {
     trigger_origin: origin,
@@ -198,6 +209,7 @@ async function spendFacts(
     actor_id: basis.run.id,
     actor_ref: { run_id: basis.run.id, root_run_id: root.id, trigger_origin: origin },
     run_id: basis.run.id,
+    automation_grant_root_run_id: automationGrantRootRunId,
     context,
     metadata,
   };
@@ -213,6 +225,13 @@ async function readRun(db: Queryable, spaceId: string, runId: string): Promise<C
   return result.rows[0] ?? null;
 }
 
+/** Recheck and hold the grant a managed CLI lease depends on, before resolving the key. */
+export async function lockAutomationCredentialSpend(db: Queryable, spaceId: string, rootRunId: string): Promise<void> {
+  if (!(await automationGrant(db, spaceId, rootRunId, { lock: true })).granted) {
+    throw new CredentialSpendDeniedError("This Automation no longer has a standing credential grant.");
+  }
+}
+
 /**
  * The Automation that fired this root Run and whether it holds an active
  * credential grant now. Read live on every spend, so a revoked grant stops a
@@ -220,18 +239,19 @@ async function readRun(db: Queryable, spaceId: string, runId: string): Promise<C
  * which every Automation fire writes for the Run it creates.
  */
 async function automationGrant(
-  config: ServerConfig,
+  db: Queryable,
   spaceId: string,
   rootRunId: string,
-  db: Queryable | undefined,
+  options?: { lock: true },
 ): Promise<{ automation_id: string | null; granted: boolean }> {
-  const result = await requireDb(config, db).query<{ automation_id: string; granted: boolean }>(
+  const result = await db.query<{ automation_id: string; granted: boolean }>(
     `SELECT link.automation_id,
             EXISTS (
               SELECT 1 FROM automation_credential_grants grant_row
                WHERE grant_row.space_id = automation.space_id
                  AND grant_row.automation_id = automation.id
                  AND grant_row.status = 'active'
+               ${options?.lock ? "FOR SHARE OF grant_row" : ""}
             ) AS granted
        FROM automation_runs link
        JOIN automations automation ON automation.id = link.automation_id

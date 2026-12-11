@@ -434,7 +434,7 @@ export class PgAgentChatRepository {
     return new PgAgentChatRepository(getDbPool(config.databaseUrl));
   }
 
-  async getPersonalAssistantForWechat(spaceId: string, userId: string, agentId: string): Promise<AgentChatRecord | null> {
+  async getPersonalAssistantForChat(spaceId: string, userId: string, agentId: string): Promise<AgentChatRecord | null> {
     const result = await this.db.query<AgentChatRecord>(
       `SELECT a.id, a.space_id, a.name, a.current_version_id, '{}'::jsonb AS tool_permissions_json
          FROM agents a JOIN spaces s ON s.id=a.space_id

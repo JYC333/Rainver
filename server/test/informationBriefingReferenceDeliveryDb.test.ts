@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { seedRoomManager } from "./support/domainSeeds.js";
-import { AGENT, CONNECTION, HOST, NEWCOMER, OWNER, PROFILE, PROJECT, SPACE, briefingWorld, manual, output, outputValue } from "./support/briefingFixture.js";
+import { AGENT, CONNECTION, HOST, MEMBER, NEWCOMER, OWNER, PROFILE, PROJECT, SPACE, briefingWorld, manual, output, outputValue } from "./support/briefingFixture.js";
 import { personalBriefingScope } from "../src/modules/informationDigest/briefing/personalScope.js";
 import { PERSONAL_BRIEFING_LABEL } from "../src/modules/informationDigest/briefing/routes.js";
 import { SourceGoalService } from "../src/modules/sources/goals/service.js";
@@ -24,6 +24,9 @@ import { createProductionRuntimeContextInvocationGateway } from "../src/modules/
 import { buildRunOrchestration } from "../src/modules/runs/orchestrationFactory.js";
 import { PgHostThreadRepository } from "../src/modules/hosts/threadRepository.js";
 import { withDbTransaction, type Pool } from "../src/modules/routeUtils/common.js";
+import { ConversationInputService } from "../src/modules/sessions/conversationInputService.js";
+import { readRunContextTaint } from "../src/modules/runs/contextTaint.js";
+import { Readable } from "node:stream";
 
 // A briefing highlight attached to a Room conversation, followed through the
 // production chain to the accepted Invocation Delivery: Room send, execution
@@ -135,6 +138,7 @@ async function sendAndPrepare(room: string, conversation: string, content: strin
   const settle = <T,>(promise: Promise<T>) => promise.then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }));
   return {
     runId,
+    messageId: sent.message.id as string,
     plan: () => settle(createProductionRuntimeContextPlanningService(db.pool, config).planExecution({ identity: owner, invocationId: runId, deliveryId: randomUUID(), turn } as never)),
     deliver: (pool: Pool = db.pool) => settle(createProductionRuntimeContextInvocationGateway(pool)
       .prepareInvocation({ identity: owner, invocationId: runId, executionControlSnapshotId: control.id, runtimeKey: route.runtimeKey, providerId: route.providerId, usageSourceId: `run:${runId}:native`, turn })),
@@ -530,5 +534,55 @@ describe("A Delivery's whole context and audience are linearized with their cano
     expect(await turn.accepted()).toBe(1);
     expect(await turn.deliver()).toMatchObject(withheldNow);
     expect(await turn.accepted()).toBe(1);
+  });
+});
+
+describe("A Room message's delivered attachments are its sender's content in every later turn, whoever instructs it", () => {
+  const PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3]);
+  const SNAPSHOT = "Private budget line: 42k";
+  /** Adds the parts a person attached to their message, as the Room send claims them, before the Run's Delivery. */
+  async function attach(kind: "image" | "file snapshot", conversation: string, messageId: string) {
+    const inputs = new ConversationInputService(db.pool, loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home }));
+    const parts = kind === "image"
+      ? await inputs.prepareMessageParts({ spaceId: SPACE, userId: OWNER, sessionId: conversation, parts: [(({ expires_at: _, ...media }) => ({ kind: "image" as const, ...media }))(
+          await inputs.uploadImage({ spaceId: SPACE, userId: OWNER, filename: "whiteboard.png", mediaType: "image/png", stream: Readable.from([PNG]) }))] })
+      : [{ kind: "file_reference" as const, project_folder_id: randomUUID(), workspace_location_id: randomUUID(), relative_path: "notes/budget.md",
+          display_name: "budget.md", media_type: "text/markdown", byte_size: Buffer.byteLength(SNAPSHOT), sha256: createHash("sha256").update(SNAPSHOT).digest("hex"), content: SNAPSHOT }];
+    await inputs.attachMessageParts({ spaceId: SPACE, userId: OWNER, sessionId: conversation, messageId, parts });
+    return inputs;
+  }
+
+  it.for(["none", "image", "file snapshot"] as const)("attachment: %s", async (kind, ctx) => {
+    if (!db.available) return ctx.skip();
+    const { room, conversation } = await conversationOnHost();
+    const turn = await sendAndPrepare(room, conversation, "What do you make of this?");
+    const inputs = kind === "none" ? null : await attach(kind, conversation, turn.messageId);
+    const plan = await turn.plan();
+    const delivery = await turn.deliver();
+    expect(plan.ok && delivery.ok).toBe(true);
+    if (!plan.ok || !delivery.ok) return;
+
+    // What dispatch hands the runtime for this message, beside its text.
+    const dispatched = inputs ? (await inputs.loadPromptParts({ spaceId: SPACE, messageId: turn.messageId, embeddedContext: false })).blocks : [];
+    const message = plan.value.envelope.items.find((item) => item.source_ref.type === "message")!;
+    if (kind === "none") {
+      expect(dispatched).toEqual([]);
+      expect(message.revalidation).toMatchObject({ input_resource_ids: [], attachment_part_ids: [] });
+    } else {
+      expect(dispatched).toEqual(expect.arrayContaining([expect.objectContaining({ type: kind === "image" ? "image" : "resource_link" })]));
+      expect(message.revalidation).toMatchObject({ attachment_part_ids: [expect.any(String)] });
+    }
+    const owners = kind === "none" ? [] : [OWNER];
+    // The sender's question alone is the turn's framing; what they attached is their content, recorded as a source fact.
+    expect(await readRunContextTaint(db.pool, SPACE, turn.runId)).toMatchObject({ ordinary_source_owner_user_ids: owners, non_instructing_owner_user_ids: [] });
+
+    // Another person instructs the next turn of the conversation: the attachment is still in its history and counts as
+    // the sender's content there; the sender's own next turn is not restricted by it.
+    const later = async (user: string) => (await w.runs().createQueuedRun({ execution_kind: "agent", space_id: SPACE, agent_id: AGENT, user_id: user,
+      mode: "live", run_type: "agent", trigger_origin: "manual", visibility: "private", project_id: PROJECT, session_id: conversation })).id;
+    const memberTaint = await readRunContextTaint(db.pool, SPACE, await later(MEMBER));
+    if (kind === "none") expect(memberTaint?.ordinary_owner_user_ids ?? []).toEqual([]);
+    else expect(memberTaint).toMatchObject({ non_instructing_owner_user_ids: [OWNER], ordinary_owner_user_ids: [OWNER] });
+    expect((await readRunContextTaint(db.pool, SPACE, await later(OWNER)))?.ordinary_owner_user_ids ?? []).toEqual([]);
   });
 });

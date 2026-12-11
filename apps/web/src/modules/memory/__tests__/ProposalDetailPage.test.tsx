@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProposalOutSchema } from '@rainver/protocol'
+import { deferred } from '../../projects/__tests__/deferred.test-support'
+import { clearTabResidue } from '../../../lib/sessionResidue'
 import type { Proposal } from '../../../types/api'
 
-const mocked = vi.hoisted(() => ({ get: vi.fn(), accept: vi.fn(), reject: vi.fn(), memoryGet: vi.fn(), reviseProposal: vi.fn() }))
+const mocked = vi.hoisted(() => ({ get: vi.fn(), accept: vi.fn(), reject: vi.fn(), approveEgress: vi.fn(), memoryGet: vi.fn(), reviseProposal: vi.fn() }))
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
@@ -19,7 +21,7 @@ vi.mock('../../../components/ContentAccessControl', () => ({ ContentAccessContro
 const gmail = vi.hoisted(() => ({ applicationExecutionOptions: vi.fn(), selectApplicationExecution: vi.fn() }))
 vi.mock('../../../api/gmail', () => ({ gmailApi: gmail }))
 vi.mock('../../../api/client', () => ({
-  proposalsApi: { get: mocked.get, accept: mocked.accept, reject: mocked.reject, approveEgressGrantingUserProposal: vi.fn() },
+  proposalsApi: { get: mocked.get, accept: mocked.accept, reject: mocked.reject, approveEgressGrantingUserProposal: mocked.approveEgress },
   memoryApi: { get: mocked.memoryGet, reviseProposal: mocked.reviseProposal },
 }))
 
@@ -42,6 +44,7 @@ function proposal(overrides: Partial<Proposal>): Proposal {
 function renderPage() {
   return render(
     <MemoryRouter initialEntries={['/proposals/proposal-1']}>
+      <Link to="/proposals/proposal-b">Open B</Link>
       <Routes><Route path="/proposals/:proposalId" element={<ProposalDetailPage />} /><Route path="/spaces/:spaceId/proposals/:proposalId" element={<ProposalDetailPage />} /></Routes>
     </MemoryRouter>,
   )
@@ -75,6 +78,19 @@ const applicationCard = (owner: string, proposalType: 'gmail_digest_create' | 'g
 const cardTypes = ['gmail_digest_create', 'gmail_setup'] as const
 
 describe('ProposalDetailPage application-update card', () => {
+  it.each([
+    ['direct entry', undefined],
+    ['another Space', { activeSpaceId: 'other', userId: 'user-owner', epoch: 0, search: 'project_id=old' }],
+    ['another session', { activeSpaceId: 'space-1', userId: 'user-owner', epoch: -1, search: 'project_id=old' }],
+  ])('returns to the ordinary proposal list on %s', async (_, proposalList) => {
+    mocked.get.mockResolvedValue(proposal({}))
+    render(<MemoryRouter initialEntries={[{ pathname: '/proposals/proposal-1', state: { proposalList } }]}>
+      <Routes><Route path="/proposals/:proposalId" element={<ProposalDetailPage />} /></Routes>
+    </MemoryRouter>)
+    expect(await screen.findByText('A proposal')).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Proposals' })).toHaveAttribute('href', '/proposals')
+  })
+
   it.each(cardTypes)('shows its Agent and model choice to its owner and accepts only on the revision it shows (%s)', async proposalType => {
     mocked.get.mockResolvedValue(applicationCard('user-owner', proposalType))
     gmail.applicationExecutionOptions.mockResolvedValue(executionOptions('a', 'Coder on model-full-id-1 reads each new inbox message.'))
@@ -117,6 +133,53 @@ describe('ProposalDetailPage application-update card', () => {
 })
 
 describe('ProposalDetailPage', () => {
+  it.each(['Accept', 'Reject', 'Approve egress review'])('retries only the read after %s succeeds', async action => {
+    const pending = proposal({ proposal_type: 'egress_review', required_approver_user_ids: ['user-owner'], requires_approval_type: 'egress_content_owner' })
+    mocked.get.mockResolvedValueOnce(pending)
+      .mockRejectedValueOnce(new Error('first readback failed'))
+      .mockRejectedValueOnce(new Error('retry failed'))
+      .mockResolvedValue({ ...pending, proposed_title: 'Latest server state' })
+    mocked.accept.mockResolvedValue({ proposal: { ...pending, status: 'accepted' }, result_type: 'memory_entry', result: {} })
+    mocked.reject.mockResolvedValue({ ...pending, status: 'rejected' })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: action }))
+    for (const reads of [2, 3]) {
+      const retry = await screen.findByRole('button', { name: 'Retry refresh' })
+      expect(screen.getByRole('alert')).toHaveTextContent('Changes saved')
+      expect(screen.getAllByRole('button')).toEqual([retry])
+      expect(mocked.get).toHaveBeenCalledTimes(reads)
+      fireEvent.click(retry)
+    }
+    expect(await screen.findByRole('heading', { name: 'Latest server state' })).toBeInTheDocument()
+    expect(mocked.get).toHaveBeenCalledTimes(4)
+    expect(mocked.accept).toHaveBeenCalledTimes(Number(action === 'Accept'))
+    expect(mocked.reject).toHaveBeenCalledTimes(Number(action === 'Reject'))
+    expect(mocked.approveEgress).toHaveBeenCalledTimes(Number(action === 'Approve egress review'))
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it.each(['initial', 'after reject', 'new session'])('discards a late %s read', async timing => {
+    const late = deferred<Proposal>()
+    if (timing === 'after reject') {
+      mocked.get.mockResolvedValueOnce(proposal({}))
+      mocked.reject.mockResolvedValue(proposal({ status: 'rejected' }))
+    }
+    mocked.get.mockReturnValueOnce(late.promise).mockResolvedValue(proposal({
+      id: timing === 'new session' ? 'proposal-1' : 'proposal-b', proposed_title: 'Current proposal',
+    }))
+    renderPage()
+    if (timing === 'after reject') {
+      fireEvent.click(await screen.findByRole('button', { name: 'Reject' }))
+      await waitFor(() => expect(mocked.get).toHaveBeenCalledTimes(2))
+    }
+    if (timing === 'new session') act(() => clearTabResidue())
+    else fireEvent.click(screen.getByRole('link', { name: 'Open B' }))
+    expect(await screen.findByRole('heading', { name: 'Current proposal' })).toBeInTheDocument()
+    await act(async () => late.resolve(proposal({ proposed_title: 'Stale proposal' })))
+    expect(screen.getByRole('heading', { name: 'Current proposal' })).toBeInTheDocument()
+    expect(screen.queryByText('Stale proposal')).toBeNull()
+  })
+
   it('offers Accept and Reject on any pending proposal, as the list does', async () => {
     mocked.get.mockResolvedValue(proposal({ proposal_type: 'plan_review' }))
     renderPage()
@@ -145,7 +208,7 @@ describe('ProposalDetailPage', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
     expect(mocked.reviseProposal).toHaveBeenCalledWith('proposal-1', { content: 'The office opens at 8.' })
     if(fresh){
-      await waitFor(() => expect(mocked.get).toHaveBeenCalledWith('proposal-revised'))
+      await waitFor(() => expect(mocked.get).toHaveBeenCalledWith('proposal-revised', { spaceId: 'space-1' }))
       mocked.accept.mockResolvedValue({proposal:{...revised,status:'accepted'},result_type:'memory_entry',result:{}})
       fireEvent.click(screen.getByRole('button',{name:'Accept'}))
       await waitFor(()=>expect(mocked.accept).toHaveBeenCalledWith('proposal-revised',{}))
@@ -164,6 +227,19 @@ describe('ProposalDetailPage', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message))
     expect(toast.success).not.toHaveBeenCalled()
     await waitFor(() => expect(mocked.get).toHaveBeenCalledTimes(2))
+  })
+
+  it('shows the fixed reason and recovery of a Gmail-derived write refused when its approval applied, never the stored text', async () => {
+    const pending = proposal({ proposal_type: 'plugin_proposal' })
+    mocked.get.mockResolvedValueOnce(pending).mockResolvedValue({ ...pending, status: 'superseded' })
+    mocked.accept.mockResolvedValue({ proposal: { ...pending, status: 'superseded' }, result_type: 'operation_failure',
+      result: { error: { code: 'operation_conflict', message: 'Stored text naming owner@gmail.example', request_id: 'r',
+        metadata: { code: 'phd_application_restricted_context', reason: 'gmail_share_required' } } } })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('Start a new conversation in this Project and read the mail there under a Project-wide share, or enter the verified change in Applications or Contacts.')))
+    expect(JSON.stringify(vi.mocked(toast.error).mock.calls)).not.toContain('owner@gmail.example')
+    expect(toast.success).not.toHaveBeenCalled()
   })
 
   it('offers no decision once a refresh shows the proposal expired, and a refused decision shows the live state', async () => {

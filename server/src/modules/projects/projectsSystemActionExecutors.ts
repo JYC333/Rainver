@@ -64,9 +64,13 @@ export function registerProjectsSystemActionExecutors(
         visibility: runVisibility(run.visibility),
       },
     );
+    // A receipt, not the stored proposal: the Run learns which proposal holds
+    // its definition and where it stands, never a payload another proposer
+    // or an import wrote.
+    const proposal = result.proposal as { id?: string; status?: string };
     return {
-      modelResult: { ok: true, proposal: result.proposal },
-      summary: { tool_name: "project.propose_definition", ok: true, proposal_id: (result.proposal as { id?: string }).id },
+      modelResult: { ok: true, proposal: { id: proposal.id, status: proposal.status, proposal_type: "project_brief_publish", project_id: run.project_id } },
+      summary: { tool_name: "project.propose_definition", ok: true, proposal_id: proposal.id },
     };
   });
 }

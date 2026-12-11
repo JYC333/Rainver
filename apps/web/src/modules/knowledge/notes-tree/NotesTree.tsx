@@ -8,7 +8,7 @@ import {
   MoreHorizontal, Pencil, Trash2, X,
 } from 'lucide-react'
 import { SpaceLink as Link } from '../../../core/spaceNav'
-import type { NoteCollection, NoteSummary } from '../../../types/api'
+import type { NoteCollection, NoteTreeEntry } from '../../../types/api'
 import { cn } from '../../../lib/utils'
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
@@ -47,7 +47,7 @@ const notesTreeCollisionDetection: CollisionDetection = args => {
  */
 interface NotesTreeProps {
   collections: NoteCollection[]
-  notes: NoteSummary[]
+  notes: NoteTreeEntry[]
   selectedCollectionId: string | null
   activeNoteId?: string
   collapsedCollectionIds: Set<string>
@@ -56,10 +56,10 @@ interface NotesTreeProps {
   onSelectCollection: (id: string) => void
   onSelectNoteCollection?: (id: string) => void
   onOpenNote: (id: string) => void
-  onArchiveNote: (note: Pick<NoteSummary, 'id' | 'title'>) => void
-  onArchiveNotes?: (notes: Array<Pick<NoteSummary, 'id' | 'title'>>) => void
-  onDeleteNote: (note: Pick<NoteSummary, 'id' | 'title'>) => void
-  onDeleteNotes?: (notes: Array<Pick<NoteSummary, 'id' | 'title'>>) => void
+  onArchiveNote: (note: Pick<NoteTreeEntry, 'id' | 'title'>) => void
+  onArchiveNotes?: (notes: Array<Pick<NoteTreeEntry, 'id' | 'title'>>) => void
+  onDeleteNote: (note: Pick<NoteTreeEntry, 'id' | 'title'>) => void
+  onDeleteNotes?: (notes: Array<Pick<NoteTreeEntry, 'id' | 'title'>>) => void
   onCreateChild: (collection: NoteCollection) => void
   onRename: (collection: NoteCollection) => void
   onMove: (collection: NoteCollection) => void

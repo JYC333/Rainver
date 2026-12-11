@@ -10,7 +10,8 @@ import { contentResourceDefinition } from "../access/contentAccessRegistry.js";
 import { assertProjectReadable, assertProjectWriter, canWriteProject, lockActiveProjectForMutation, lockProjectAudience } from "../projects/access.js";
 import { ProjectCorpusRepository } from "../projects/corpusRepository.js";
 import { sourceItemFullContentReadClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
-import { loadSourceConnectionIdsForTargets, lockSourceLineageEntries, sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
+import { lockSourceLineageEntries, sourceLineageReadable, sourceLineageReadableTargets } from "../retrieval/sourcePolicy.js";
+import { lineageConnectionIds } from "../retrieval/objectSourceConnections.js";
 import { inheritNoteSourceLineage, recordNoteSourceItemLineage, sourceItemLineagePins } from "../knowledge/noteSourceLineage.js";
 import type { ServerConfig } from "../../config.js";
 import { ProjectResearchExecutionProfileService } from "./executionProfileService.js";
@@ -331,7 +332,7 @@ export class ProjectResearchAreaService {
     if (lockedTarget && note.id !== lockedTarget) throw new HttpError(409, "The target Note changed; ask again");
     const baseVersion = note.version;
     const blocks = pmBlocksText(note.content_json ?? { type: "doc", content: [] });
-    const noteSourceConnectionIds = [...new Set([...(await loadSourceConnectionIdsForTargets(this.db, identity.spaceId, "note", [note.id])).values()].flat())].sort();
+    const noteSourceConnectionIds = await lineageConnectionIds(this.db, identity.spaceId, [{ resource_type: "space_object", id: note.id }]);
     const materialIds = (Array.isArray(body.source_item_ids) ? body.source_item_ids : []).filter((v): v is string => typeof v === "string").slice(0, 20);
     const material = materialIds.length ? await this.db.query<{ id:string; title: string; excerpt: string | null; why_md: string | null; how_md: string | null; what_md: string | null }>(
       `SELECT si.id,si.title,si.excerpt,pc.why_md,pc.how_md,pc.what_md
@@ -502,7 +503,7 @@ export class ProjectResearchAreaService {
     const frozenSourceIds=[...new Set([...material.rows.map(item=>item.id),...priorSourceIds])];
     // The context Notes' Source connections as the prompt was built: a written-back Note pins
     // them with its inherited lineage, so a later item rebind cannot drop an original Source.
-    const frozenNoteConnections=[...new Set([...[...(await loadSourceConnectionIdsForTargets(this.db,identity.spaceId,'note',[...frozenNotes.keys()])).values()].flat(),...priorContexts.flatMap(context=>Array.isArray(context.note_source_connection_ids)?context.note_source_connection_ids.filter((id):id is string=>typeof id==='string'):[])])].sort();
+    const frozenNoteConnections=[...new Set([...await lineageConnectionIds(this.db,identity.spaceId,[...frozenNotes.keys()].map(id=>({resource_type:'space_object',id}))),...priorContexts.flatMap(context=>Array.isArray(context.note_source_connection_ids)?context.note_source_connection_ids.filter((id):id is string=>typeof id==='string'):[])])].sort();
     // Each item's connection as the prompt is built (earlier turns' as their prompts were): sends
     // and write-backs check these with the live binding, and a written Note's lineage pins them.
     const priorItemConnections:Record<string,string[]>={};

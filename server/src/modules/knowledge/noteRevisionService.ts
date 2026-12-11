@@ -2,6 +2,7 @@ import {NoteMutationConflict} from './noteControlErrors.js';
 import { createHash, randomUUID } from "node:crypto";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { applyNoteOps, normalizePmText, parseNoteOps, pmBlocksText, type NoteOp } from "./noteDocument.js";
+import { stripNoteAtomPayloads } from "./noteBlockReferences.js";
 import { addedBlockIds, withBlockIds } from "./noteBlockIds.js";
 import { emitDomainChangeEvent } from "../knowledgePromotion/outbox.js";
 
@@ -77,7 +78,7 @@ export async function writeNote(db: Queryable, input: {
   // means the diff sees only blocks that are genuinely new.
   const stamped = withBlockIds(current.content_json ?? {});
   const written = input.content.kind === "doc" ? input.content.doc : applyNoteOps(stamped, input.content.ops);
-  const doc = withBlockIds(written);
+  const doc = withBlockIds(stripNoteAtomPayloads(written));
   const introduced = addedBlockIds(stamped, doc);
   // Ordinary editor saves pass their own plain-text extraction (matches the
   // rich-text editor's rendering exactly); AI ops writes have no client-side

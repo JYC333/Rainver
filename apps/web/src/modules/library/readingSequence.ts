@@ -4,7 +4,8 @@ import type { ReadingItem, ReadingQuery } from '@rainver/protocol'
  * The Reading list a person opened a document from, kept for this tab so the
  * Reader can offer the previous and next item and the list can come back to
  * where they were. It holds only what the server listed for them (ids, keys,
- * an opaque cursor), never text; sessionStorage is cleared on logout.
+ * an opaque cursor), never article text. Both records are scoped to the
+ * user who opened the list and cleared on logout.
  *
  * The Reader re-checks every document it opens; an entry here grants nothing.
  */
@@ -16,6 +17,7 @@ const MAX_ENTRIES = 300
 export interface SequenceEntry { source_item_id: string; key: string; reader_origin: ReadingItem['reader_origin']; full: boolean; topic_change_id: string | null; unread: boolean }
 
 export interface ReadingSequence {
+  userId: string
   spaceId: string
   projectId: string | null
   /** The list's own address (validated by readingReturnTo when used). */
@@ -23,6 +25,8 @@ export interface ReadingSequence {
   query: Pick<ReadingQuery, 'view' | 'q' | 'topic' | 'topic_selection' | 'sort'>
   entries: SequenceEntry[]
   next_cursor: string | null
+  entryOffset?: number
+  tailTruncated?: boolean
 }
 
 export function sequenceEntry(item: ReadingItem): SequenceEntry {
@@ -39,8 +43,23 @@ function write(key: string, value: unknown): void {
   try { window.sessionStorage.setItem(key, JSON.stringify(value)) } catch { /* full or private mode: no sequence */ }
 }
 
-export function saveReadingSequence(sequence: ReadingSequence): void {
-  write(KEY, { ...sequence, entries: sequence.entries.slice(0, MAX_ENTRIES) })
+export function saveReadingSequence(sequence: ReadingSequence, anchorKey?: string): ReadingSequence {
+  const anchor = sequence.entries.findIndex(entry => entry.key === anchorKey)
+  let previous = anchor - 1
+  while (previous >= 0 && anchor - previous < MAX_ENTRIES && !sequence.entries[previous].full) previous--
+  const start = Math.min(Math.max(0, previous >= 0 && anchor - previous < MAX_ENTRIES ? previous : anchor), Math.max(0, sequence.entries.length - MAX_ENTRIES))
+  const end = start + MAX_ENTRIES
+  // The cursor belongs to the end of the loaded list. Using it after
+  // trimming that end would skip every omitted row.
+  const kept = {
+    ...sequence,
+    entries: sequence.entries.slice(start, end),
+    entryOffset: (sequence.entryOffset ?? 0) + start,
+    next_cursor: end < sequence.entries.length ? null : sequence.next_cursor,
+    tailTruncated: sequence.tailTruncated || end < sequence.entries.length,
+  }
+  write(KEY, kept)
+  return kept
 }
 
 /**
@@ -51,10 +70,10 @@ export function saveReadingSequence(sequence: ReadingSequence): void {
 export interface SequencePlace { itemId: string; changeId: string | null }
 const isPlace = (entry: SequenceEntry, place: SequencePlace) => entry.source_item_id === place.itemId && (entry.topic_change_id ?? null) === place.changeId
 
-/** The sequence for this list, Space and Project, if the row is in it. */
-export function readingSequenceFor(spaceId: string, returnTo: string, place: SequencePlace): ReadingSequence | null {
+/** The user's sequence for this Space and list address, if the row is in it. */
+export function readingSequenceFor(userId: string, spaceId: string, returnTo: string, place: SequencePlace): ReadingSequence | null {
   const sequence = read<ReadingSequence>(KEY)
-  if (!sequence || sequence.spaceId !== spaceId || sequence.returnTo !== returnTo || !Array.isArray(sequence.entries)) return null
+  if (!userId || !sequence || sequence.userId !== userId || sequence.spaceId !== spaceId || sequence.returnTo !== returnTo || !Array.isArray(sequence.entries)) return null
   return sequence.entries.some(entry => isPlace(entry, place)) ? sequence : null
 }
 
@@ -79,16 +98,20 @@ export function neighbours(sequence: ReadingSequence, place: SequencePlace): { p
 }
 
 /** Where the list was left: the item opened from it and how many rows were loaded. */
-export interface ReadingReturnState { spaceId: string; returnTo: string; key: string; loaded: number; at?: number }
+export interface ReadingReturnState { userId: string; spaceId: string; returnTo: string; key: string; loaded: number; at?: number }
 /** A return later than this is a new visit to the list, not a way back. */
 const RETURN_TTL_MS = 30 * 60_000
 
 export function saveReadingReturn(state: ReadingReturnState): void { write(RETURN_KEY, { ...state, at: Date.now() }) }
 
-export function readingReturnFor(spaceId: string, returnTo: string): ReadingReturnState | null {
+export function isReadingReturnFresh(state: ReadingReturnState): boolean {
+  return typeof state.at === 'number' && Date.now() - state.at < RETURN_TTL_MS
+}
+
+export function readingReturnFor(userId: string, spaceId: string, returnTo: string): ReadingReturnState | null {
   const state = read<ReadingReturnState>(RETURN_KEY)
-  if (!state || state.spaceId !== spaceId || state.returnTo !== returnTo || typeof state.key !== 'string') return null
-  return typeof state.at === 'number' && Date.now() - state.at < RETURN_TTL_MS ? state : null
+  if (!userId || !state || state.userId !== userId || state.spaceId !== spaceId || state.returnTo !== returnTo || typeof state.key !== 'string') return null
+  return isReadingReturnFresh(state) ? state : null
 }
 
 export function clearReadingReturn(): void {

@@ -1,5 +1,6 @@
+import { gmailConnectorLink } from './navigation'
 import { useCallback, useEffect, useState } from 'react'
-import type { GmailDigest } from '@rainver/protocol'
+import type { GmailDigest, GmailProjectApplicationAutomation } from '@rainver/protocol'
 import { gmailApi } from '../../../api/gmail'
 import { SafeExternalLink } from '../../../components/SafeExternalLink'
 import { StatusBadge } from '../../../components/ui/badge'
@@ -10,24 +11,32 @@ import { useAppTranslation } from '../../../i18n'
 import { formatDateTime } from '../../../i18n/format'
 import { useProjectLiveRefresh } from '../../../hooks/useProjectLiveRefresh'
 import { useGmailScope } from './useGmailScope'
+import { gmailDigestFailureLabel } from './gmailDigestStatus'
 
 const seg = encodeURIComponent
 
-export function ProjectGmailUpdates({ projectId, spaceId, scopeKey }: {
-  projectId: string; spaceId: string; scopeKey: string
+export function ProjectGmailUpdates({ projectId, spaceId, scopeKey, overviewHref }: {
+  projectId: string; spaceId: string; scopeKey: string; overviewHref?: string
 }) {
   const { t } = useAppTranslation()
   const { run, keyFor, settle, exclusive } = useGmailScope(scopeKey)
   const [items, setItems] = useState<GmailDigest[]>([])
+  // ADR 0034 §8: the Project's shared automations as every reader sees them, the caller's own included (`mine`).
+  const [shared, setShared] = useState<GmailProjectApplicationAutomation[]>([])
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [pauseFailed, setPauseFailed] = useState(false)
+  const [changeFailed, setChangeFailed] = useState(false)
   const load = useCallback(async () => {
-    const result = await run(signal => gmailApi.digests({ spaceId, signal, reviewProjectId: projectId }), 'digests')
-    if (!result) return
+    const [result, project] = await Promise.all([
+      run(signal => gmailApi.digests({ spaceId, signal, reviewProjectId: overviewHref ? undefined : projectId }), 'digests'),
+      run(signal => gmailApi.projectApplicationUpdates(projectId, { spaceId, signal }), 'project-digests'),
+    ])
+    if (!result || !project) return
     setItems(result.ok ? result.value.filter(d => d.kind === 'application' && d.project_id === projectId && d.project_name !== null) : [])
-    setFailed(!result.ok)
-  }, [projectId, run, spaceId])
+    setShared(project.ok ? project.value : [])
+    setFailed(!result.ok || !project.ok)
+  }, [projectId, run, spaceId, overviewHref])
   useEffect(() => { void load() }, [load])
   useProjectLiveRefresh(projectId, load)
 
@@ -45,63 +54,126 @@ export function ProjectGmailUpdates({ projectId, spaceId, scopeKey }: {
     await load()
   })
 
-  if (!items.length && !failed && !pauseFailed) return null
+  // A Project editor pauses a shared automation, or resumes one paused by hand under its existing Gmail permission.
+  const change = (digestId: string, status: 'active' | 'paused') => exclusive(`project:${digestId}`, async () => {
+    const intent = `project:${status}:${digestId}`
+    setBusy(true)
+    setChangeFailed(false)
+    const result = await run(signal => gmailApi.setProjectApplicationUpdateStatus(projectId, digestId, status, keyFor(intent), { spaceId, signal }))
+    if (!result) return
+    setBusy(false)
+    if (result.ok) settle(intent)
+    else setChangeFailed(true)
+    await load()
+  })
+  const others = shared.filter(item => !item.mine)
+  const resumable = (digest: GmailDigest) => shared.some(item => item.mine && item.digest_id === digest.id && item.can_resume)
+
+  if (overviewHref) {
+    const interrupted = items.some(item => item.last_error_code === 'gmail_reauth_required' ||
+      (item.status !== 'ended' && (item.status === 'paused' || item.last_error_code || item.mail_recovery || item.last_delivery?.status === 'failed'))) ||
+      others.some(item => item.status === 'paused' || item.last_error_code || item.last_run?.status === 'failed')
+    const review = items.some(item => item.review_available)
+    if (!failed && !interrupted && !review) return null
+    return <div className="flex flex-wrap items-center gap-x-3 rounded-md border border-border bg-muted px-3 py-2 text-sm">
+      <span role="status">{t(failed ? 'gmail_ui.digests.application_load_failed'
+        : interrupted ? 'plugin_phd_application.overview_mail_interrupted' : 'plugin_phd_application.overview_mail_review')}</span>
+      <Button asChild size="sm" variant="ghost" className="max-md:min-h-[44px]">
+        <Link to={overviewHref}>{t('plugin_phd_application.overview_mail_open')}</Link>
+      </Button>
+      {failed && <Button size="sm" variant="ghost" className="max-md:min-h-[44px]" onClick={() => void load()}>
+        {t('plugin_phd_application.retry')}
+      </Button>}
+    </div>
+  }
+
+  if (!items.length && !others.length && !failed && !pauseFailed && !changeFailed) return null
   return <Card id="gmail-application-updates" className="mb-0 space-y-3 p-4">
     <CardTitle>{t('gmail_ui.digests.application')}</CardTitle>
     {failed && <p role="status" className="text-sm text-muted-foreground">{t('gmail_ui.digests.application_load_failed')}</p>}
     {pauseFailed && <p role="alert" className="text-sm text-destructive">{t('gmail_ui.digests.application_pause_failed')}</p>}
+    {changeFailed && <p role="alert" className="text-sm text-destructive">{t('gmail_ui.digests.project.change_failed')}</p>}
     <ul className="space-y-3">
-      {items.map(digest => <li key={digest.id} className="space-y-1 text-sm">
-        <StatusBadge status={digest.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${digest.status}`)} />
-        {digest.runtime && <p className="text-muted-foreground">{t('gmail_ui.digests.runtime', { agent: digest.runtime.agent_name, model: digest.runtime.model_label })}</p>}
-        {digest.mail_items && <p className="text-muted-foreground">{t('gmail_ui.digests.mail_items', digest.mail_items)}</p>}
-        {digest.mail_recovery && <p role="status" className="text-muted-foreground">{t(`gmail_ui.digests.mail_recovery_${digest.mail_recovery}`)}</p>}
-        {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
-        {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}
-        {digest.status === 'paused' && (digest.last_error_code === 'gmail_digest_reconfirm_required'
-          ? <p role="status">{t('gmail_ui.digests.reconfirm_required')}</p>
-          : <p>{t('gmail_ui.digests.resume_scope_application')}</p>)}
-        {digest.status === 'active' && <p className="text-muted-foreground">{t('gmail_ui.digests.coverage_application', { date: formatDateTime(digest.covered_until) })}</p>}
-        {digest.last_delivery?.status === 'failed' && <p className="text-muted-foreground">{t('gmail_ui.digests.failed_window', {
-          start: formatDateTime(digest.last_delivery.window_start), end: formatDateTime(digest.last_delivery.window_end),
-        })}</p>}
-        {digest.last_delivered_at && <p className="text-muted-foreground">{t('gmail_ui.digests.last_delivery', { date: formatDateTime(digest.last_delivered_at) })}</p>}
-        {digest.last_error_code && digest.last_error_code !== 'gmail_digest_reconfirm_required' && <p role="status" className="text-muted-foreground">{t(digest.last_error_code === 'gmail_digest_read_limit' ? 'gmail_ui.digests.read_limit'
-          : digest.last_error_code === 'gmail_digest_window_incomplete' ? 'gmail_ui.digests.incomplete'
-          : digest.last_error_code === 'gmail_digest_audience_outside_project' ? 'gmail_ui.digests.audience_outside_project'
-          : digest.last_error_code === 'gmail_digest_audience_not_owner' ? 'gmail_ui.digests.audience_not_owner'
-          : digest.last_error_code === 'gmail_digest_runtime_changed' ? 'gmail_ui.digests.runtime_changed'
-          : digest.last_error_code === 'gmail_digest_model_fallback' ? 'gmail_ui.digests.model_fallback'
-          : digest.last_error_code === 'gmail_digest_model_handoff_required' ? 'gmail_ui.digests.model_handoff_required'
-          : digest.last_error_code === 'gmail_digest_launch_reconfirm_required' ? 'gmail_ui.digests.launch_reconfirm_required'
-          : digest.last_error_code === 'gmail_digest_model_unavailable' ? 'gmail_ui.digests.model_unavailable'
-          : digest.last_error_code === 'gmail_digest_agent_not_in_project' ? 'gmail_ui.digests.agent_removed' : 'gmail_ui.digests.delivery_issue')}</p>}
-        {!digest.last_delivered_at && digest.status === 'active' && <p className="text-muted-foreground">{t('gmail_ui.digests.application_no_delivery')}</p>}
-        <div className="flex flex-wrap gap-2 pt-1">
-          <Button asChild size="sm" variant="outline">
-            <Link to={`/projects/${seg(projectId)}/agents/${seg(digest.agent_id)}/chat?session=${seg(digest.session_id)}`}>
-              {t('gmail_ui.private_read.open')}
-            </Link>
-          </Button>
-          {digest.status === 'active' && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void pause(digest)}>
-            {t('gmail_ui.digests.pause')}
-          </Button>}
-        </div>
-        {!!digest.review_items?.length && <div className="space-y-2 border-t border-border pt-2">
-          <p className="font-medium">{t('gmail_ui.digests.review_title')}</p>
-          <ul className="space-y-1">
-            {digest.review_items.map(item => <li key={item.message_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-              <p className="text-muted-foreground">{formatDateTime(item.received_at)} · <span className="text-foreground">{t(`gmail_ui.digests.review_reason.${item.reason ?? 'unclear_fact'}`)}</span></p>
-              <Button asChild size="sm" variant="outline" className="max-md:min-h-[44px]"><SafeExternalLink href={item.gmail_url}>
-                {t('gmail_ui.digests.review_open_gmail')}
-              </SafeExternalLink></Button>
-            </li>)}
-          </ul>
-          {(digest.mail_items?.review ?? 0) > digest.review_items.length && <p className="text-xs text-muted-foreground">
-            {t('gmail_ui.digests.review_limit', { shown: digest.review_items.length, total: digest.mail_items?.review })}
-          </p>}
-        </div>}
-      </li>)}
+      {items.map(digest => {
+        const failureLabel = gmailDigestFailureLabel(digest)
+        const reconnect = digest.last_error_code === 'gmail_reauth_required'
+        return <li key={digest.id} className="space-y-1 text-sm">
+          <StatusBadge status={reconnect ? 'attention' : digest.status === 'active' ? 'active' : 'inactive'}
+            label={t(reconnect ? 'gmail_ui.connections.status.reauth_required' : `gmail_ui.digests.status.${digest.status}`)} />
+          {digest.runtime && <p className="text-muted-foreground">{t('gmail_ui.digests.runtime', { agent: digest.runtime.agent_name, model: digest.runtime.model_label })}</p>}
+          {digest.mail_items && !reconnect && <p className="text-muted-foreground">{t('gmail_ui.digests.mail_items', digest.mail_items)}</p>}
+          {digest.mail_recovery && <p role="status" className="text-muted-foreground">{t(`gmail_ui.digests.mail_recovery_${digest.mail_recovery}`)}</p>}
+          {digest.next_run_at && <p className="text-muted-foreground">{t('gmail_ui.digests.next_run', { date: formatDateTime(digest.next_run_at) })}</p>}
+          {digest.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(digest.retry_at) })}</p>}
+          {digest.status === 'paused' && (digest.last_error_code === 'gmail_digest_reconfirm_required'
+            ? <p role="status">{t('gmail_ui.digests.reconfirm_required')}</p>
+            : <p>{t(resumable(digest) ? 'gmail_ui.digests.project.resume_scope_shared' : 'gmail_ui.digests.resume_scope_application')}</p>)}
+          {digest.status === 'active' && <p className="text-muted-foreground">{t('gmail_ui.digests.coverage_application', { date: formatDateTime(digest.covered_until) })}</p>}
+          {digest.last_delivery?.status === 'failed' && <p className="text-muted-foreground">{t('gmail_ui.digests.failed_window', {
+            start: formatDateTime(digest.last_delivery.window_start), end: formatDateTime(digest.last_delivery.window_end),
+          })}</p>}
+          {digest.last_delivered_at && <p className="text-muted-foreground">{t('gmail_ui.digests.last_delivery', { date: formatDateTime(digest.last_delivered_at) })}</p>}
+          {failureLabel && <p role="status" className="text-muted-foreground">{t(`gmail_ui.digests.${failureLabel}`)}</p>}
+          {!digest.last_delivered_at && digest.status === 'active' && <p className="text-muted-foreground">{t('gmail_ui.digests.application_no_delivery')}</p>}
+          <div className="flex flex-wrap gap-2 pt-1">
+            {reconnect && <Button asChild size="sm" className="max-md:min-h-[44px]">
+              <Link to={gmailConnectorLink(spaceId)}>{t('gmail_ui.digests.open_gmail_access')}</Link>
+            </Button>}
+            <Button asChild size="sm" variant={reconnect ? 'ghost' : 'outline'}>
+              <Link to={`/projects/${seg(projectId)}/agents/${seg(digest.agent_id)}/chat?session=${seg(digest.session_id)}`}>
+                {t('gmail_ui.private_read.open')}
+              </Link>
+            </Button>
+            {digest.status === 'active' && <Button size="sm" variant="ghost" disabled={busy} onClick={() => void pause(digest)}>
+              {t('gmail_ui.digests.pause')}
+            </Button>}
+            {digest.status === 'paused' && resumable(digest) && <Button size="sm" variant="outline" disabled={busy} onClick={() => void change(digest.id, 'active')}>
+              {t('gmail_ui.digests.resume')}
+            </Button>}
+          </div>
+          {!!digest.review_items?.length && <div className="space-y-2 border-t border-border pt-2">
+            <p className="font-medium">{t('gmail_ui.digests.review_title')}</p>
+            <ul className="space-y-1">
+              {digest.review_items.map(item => <li key={item.message_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <p className="text-muted-foreground">{formatDateTime(item.received_at)} · <span className="text-foreground">{t(`gmail_ui.digests.review_reason.${item.reason ?? 'unclear_fact'}`)}</span></p>
+                <Button asChild size="sm" variant="outline" className="max-md:min-h-[44px]"><SafeExternalLink href={item.gmail_url}>
+                  {t('gmail_ui.digests.review_open_gmail')}
+                </SafeExternalLink></Button>
+              </li>)}
+            </ul>
+            {(digest.mail_items?.review ?? 0) > digest.review_items.length && <p className="text-xs text-muted-foreground">
+              {t('gmail_ui.digests.review_limit', { shown: digest.review_items.length, total: digest.mail_items?.review })}
+            </p>}
+          </div>}
+        </li>
+      })}
     </ul>
+    {!!others.length && <div className={items.length ? 'space-y-3 border-t border-border pt-3' : 'space-y-3'}>
+      <p className="font-medium text-sm">{t('gmail_ui.digests.project.title')}</p>
+      <ul className="space-y-3">
+        {others.map(item => <li key={item.digest_id} className="space-y-1 text-sm">
+          <StatusBadge status={item.status === 'active' ? 'active' : 'inactive'} label={t(`gmail_ui.digests.status.${item.status}`)} />
+          <p className="text-muted-foreground">{item.owner_name
+            ? t('gmail_ui.digests.project.owner', { owner: item.owner_name }) : t('gmail_ui.digests.project.owner_unknown')}</p>
+          {item.agent_name && <p className="text-muted-foreground">{t('gmail_ui.digests.runtime', { agent: item.agent_name, model: item.model_label })}</p>}
+          {item.last_run && <p className="text-muted-foreground">{t(`gmail_ui.digests.project.last_run_${item.last_run.status}`, { date: formatDateTime(item.last_run.finished_at ?? item.covered_until) })}</p>}
+          {!item.last_run && item.status === 'active' && <p className="text-muted-foreground">{t('gmail_ui.digests.application_no_delivery')}</p>}
+          {item.status === 'active' && item.last_error_code && <p role="status" className="text-muted-foreground">{t('gmail_ui.digests.project.issue')}</p>}
+          {item.retry_at && <p className="text-muted-foreground">{t('gmail_ui.digests.retry_at', { date: formatDateTime(item.retry_at) })}</p>}
+          {item.status === 'paused' && <p>{t(item.last_error_code ? 'gmail_ui.digests.project.paused_owner' : 'gmail_ui.digests.project.paused_by_hand')}</p>}
+          {!item.can_pause && !item.can_resume && (item.status === 'active' || !item.last_error_code) &&
+            <p className="text-xs text-muted-foreground">{t('gmail_ui.digests.project.read_only')}</p>}
+          <p className="text-xs text-muted-foreground">{t('gmail_ui.digests.project.owner_controls')}</p>
+          {(item.can_pause || item.can_resume) && <div className="flex flex-wrap gap-2 pt-1">
+            {item.can_pause && <Button size="sm" variant="ghost" className="max-md:min-h-[44px]" disabled={busy} onClick={() => void change(item.digest_id, 'paused')}>
+              {t('gmail_ui.digests.pause')}
+            </Button>}
+            {item.can_resume && <Button size="sm" variant="outline" className="max-md:min-h-[44px]" disabled={busy} onClick={() => void change(item.digest_id, 'active')}>
+              {t('gmail_ui.digests.resume')}
+            </Button>}
+          </div>}
+        </li>)}
+      </ul>
+    </div>}
   </Card>
 }

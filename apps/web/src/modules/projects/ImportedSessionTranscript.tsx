@@ -1,8 +1,9 @@
+import { useState } from 'react'
+import { AmbientImageSchema, AMBIENT_RECORD_MAX_IMAGES, splitAmbientImageText, type AmbientImage } from '@rainver/protocol'
 import { ChevronDown, Terminal, Wrench } from 'lucide-react'
 import type { ImportedSessionRecord } from '../../types/api'
 import { useAppTranslation } from '../../i18n'
 import { Button } from '../../components/ui/button'
-import { Card } from '../../components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../components/ui/collapsible'
 import { Tool, ToolContent, ToolHeader } from '../../components/ai-elements/tool'
 
@@ -39,7 +40,7 @@ export function ImportedSessionTranscript({ records, pickable, picked, onPickedC
     picked={pickedIds.has(record.id)}
     onPickedChange={next => onPickedChange(record.id, next)}
   />
-  return <div className="space-y-2">
+  return <div className="mx-auto max-w-3xl space-y-3">
     {transcriptEntries(records).map(entry => {
       if (entry.kind === 'message') return row(entry.record)
       const selected = entry.records.filter(record => pickedIds.has(record.id)).length
@@ -67,12 +68,17 @@ function RecordRow({ record, pickable, picked, onPickedChange }: {
   onPickedChange: (picked: boolean) => void
 }) {
   const { t } = useAppTranslation()
-  return <div className={`group flex items-start gap-2 rounded ${picked ? 'bg-accent/40' : ''}`}>
-    {pickable && <label className={`flex shrink-0 items-start pt-2 ${picked ? '' : 'opacity-0 focus-within:opacity-100 group-hover:opacity-100'}`}>
+  const user = record.kind === 'user_message'
+  const message = user || record.kind === 'agent_message'
+  return <div
+    className={`group flex items-start gap-2 rounded ${user ? 'justify-end pl-6' : message ? 'pr-6' : ''} ${picked ? 'bg-accent/40' : ''}`}
+    data-role={user ? 'user' : message ? 'agent' : undefined}
+  >
+    {pickable && <label className={`flex shrink-0 items-start pt-2 ${user ? 'order-last' : ''} ${picked ? '' : 'opacity-60 focus-within:opacity-100 group-hover:opacity-100'}`}>
       <input type="checkbox" checked={picked} aria-label={t('conversation_ui.imported.pick_record')}
         onChange={event => onPickedChange(event.target.checked)} />
     </label>}
-    <div className="min-w-0 flex-1"><RecordBody record={record} /></div>
+    <div className={`min-w-0 ${message ? 'max-w-full sm:max-w-[82%]' : 'flex-1'}`}><RecordBody record={record} /></div>
   </div>
 }
 
@@ -83,18 +89,21 @@ function RecordBody({ record }: { record: ImportedSessionRecord }) {
       <ToolHeader type="dynamic-tool" title={record.tool_name ?? t('conversation_ui.imported.tool_call')}
         state="output-available" statusIndicator={<span className="text-[11px] text-muted-foreground">{record.tool_status}</span>} />
       <ToolContent>
-        {record.tool_input && <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">{record.tool_input}</pre>}
-        {record.tool_output && <pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">{record.tool_output}{record.truncated && ' …'}</pre>}
+        <TranscriptContent text={record.tool_input ?? ''} technical />
+        {record.tool_output && <TranscriptContent text={record.tool_output} truncated={record.truncated} technical />}
       </ToolContent>
     </Tool>
   }
   if (record.kind === 'user_message' || record.kind === 'agent_message') {
-    return <Card className="mb-0 p-3">
-      <div className="mb-1 text-[11px] uppercase tracking-wide text-muted-foreground">
-        {t(record.kind === 'user_message' ? 'conversation_ui.imported.you' : 'conversation_ui.imported.agent')}
+    const user = record.kind === 'user_message'
+    return <div className={user
+      ? 'rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-primary-foreground'
+      : 'rounded-2xl rounded-bl-sm border border-border bg-muted/60 px-3 py-2'}>
+      <div className={`mb-1 text-[11px] font-medium ${user ? 'text-primary-foreground/75' : 'text-muted-foreground'}`}>
+        {t(user ? 'conversation_ui.imported.you' : 'conversation_ui.imported.agent')}
       </div>
-      <p className="whitespace-pre-wrap break-words text-sm">{record.text}{record.truncated && ' …'}</p>
-    </Card>
+      <TranscriptContent text={record.text ?? ''} truncated={record.truncated} raw={record.raw_json} />
+    </div>
   }
   return <Collapsible>
     <CollapsibleTrigger asChild>
@@ -105,7 +114,39 @@ function RecordBody({ record }: { record: ImportedSessionRecord }) {
       </Button>
     </CollapsibleTrigger>
     <CollapsibleContent>
-      <pre className="whitespace-pre-wrap break-words p-2 text-xs text-muted-foreground">{record.text ?? (typeof record.raw_json === 'string' ? record.raw_json : JSON.stringify(record.raw_json, null, 2))}{record.truncated && ' …'}</pre>
+      <TranscriptContent text={record.text ?? (typeof record.raw_json === 'string' ? record.raw_json : JSON.stringify(record.raw_json ?? null, null, 2))} truncated={record.truncated} technical />
     </CollapsibleContent>
   </Collapsible>
+}
+
+function TranscriptContent({ text, truncated = false, raw, technical = false }: { text: string; truncated?: boolean; raw?: unknown; technical?: boolean }) {
+  const { t } = useAppTranslation()
+  const inline = splitAmbientImageText(text)
+  const payload = raw && typeof raw === 'object' ? raw as { images?: unknown; images_omitted?: boolean } : null
+  const images = [...inline.images]
+  let omitted = inline.omitted || payload?.images_omitted === true
+  if (Array.isArray(payload?.images)) {
+    for (const candidate of payload.images.slice(0, AMBIENT_RECORD_MAX_IMAGES)) {
+      const parsed = AmbientImageSchema.safeParse(candidate)
+      if (parsed.success && images.length < AMBIENT_RECORD_MAX_IMAGES) images.push(parsed.data)
+      else omitted = true
+    }
+  }
+
+  return <div className={`space-y-2 ${technical ? 'font-mono text-xs text-muted-foreground' : 'text-sm'}`}>
+    {(inline.text.trim() || (truncated && !omitted)) && (
+      <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{inline.text}{truncated && !omitted && ' …'}</p>
+    )}
+    {images.map((image, index) => <TranscriptImage key={index} image={image} />)}
+    {omitted && <p className="text-xs opacity-75">{t('conversation_ui.imported.image_unavailable')}</p>}
+  </div>
+}
+
+function TranscriptImage({ image }: { image: AmbientImage }) {
+  const { t } = useAppTranslation()
+  const [failed, setFailed] = useState(false)
+  if (failed) return <p className="text-xs opacity-75">{t('conversation_ui.imported.image_unavailable')}</p>
+  return <img className="max-h-[24rem] max-w-full rounded-lg object-contain" loading="lazy" decoding="async"
+    src={`data:${image.mime_type};base64,${image.data}`} alt={t('conversation_ui.imported.image_alt')}
+    onError={() => setFailed(true)} />
 }

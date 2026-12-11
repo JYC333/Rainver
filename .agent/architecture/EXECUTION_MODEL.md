@@ -1260,7 +1260,9 @@ implemented. No proposal type auto-applies without user acceptance.
 
 Background execution uses a bounded job worker pool rather than awaiting one
 Run before claiming the next job. `JOBS_WORKER_CONCURRENCY` defaults to 8
-(range 1–64); each lane has a distinct queue owner identity. `RunRecoveryLoop`
+(range 1–64); each lane has a distinct queue owner identity. Idle lanes with the same
+claimable types share one timed claim probe. An enqueue wakes a matching lane, and a
+successful claim wakes another for any backlog. Recovery and shutdown wake all lanes. `RunRecoveryLoop`
 starts maintenance on its own timer and permits no overlapping passes.
 Cancellation intent, terminal Task, orphan, waiting Room reply and settlement recovery each advance a bounded
 cursor even when individual Runs fail. The sweep wraps at the end so both stalled and later Runs
@@ -1337,8 +1339,10 @@ Job under that identity.
 
 ### Generic Job cancellation (`job.cancel`)
 
-The Web Job Queue keeps the latest list response for the current filter and
-session. Polling waits for an outstanding list read before issuing another.
+The Web Job Queue pages through Jobs by creation time and ID, both descending.
+Changing the status filter returns to the first page. The list keeps the latest
+response for the current page, filter and session. The active count and automatic
+refresh are based on the displayed page. Polling waits for an outstanding list read before issuing another.
 Manual refresh can supersede a read that has not returned. Event results and
 errors are discarded after the row unmounts or the session changes.
 Switching account or Space remounts the list. A cancellation completed
@@ -1351,11 +1355,17 @@ may cancel it; other Jobs answer as not found. It keeps the queue's terminal
 contract: only `pending` or `claimed` Jobs, in the single status-guarded
 `cancelJob` statement, so a Job a worker has started (or that ended) is a
 deterministic 409 and keeps its state. For a Run-backed Job (`agent_run`,
-`provider_task_run`) the Run behind it is admitted as a terminal owner before
-the Job row lock and ends `cancelled` in the same transaction as the Job and
-its `status_change` event. Run finalization (Task settlement) runs after commit
+`provider_task_run`, `daily_capture_report`, and a model-planned
+`research_query_evaluation`) the Run behind it is admitted as a terminal owner
+before the Job row lock and ends `cancelled` in the same transaction as the Job
+and its `status_change` event. The operation reads the queue's single
+`RUN_BACKED_JOB_TYPES` registration, which also drives queue cancel, final
+failure and reclaim, so the two cannot list different types. Run finalization (Task settlement) runs after commit
 on the committed state; if the process stops first, the owed-finalization sweep
 completes it. A claimed Job's worker loses its claim-conditioned start; a Job
 whose irreversible effect already started keeps the existing outcome-unknown
-marker. This is not Research or deployment cancellation, which keep their own
+marker. The same statement marks a `research_query_evaluation` Job that has not
+recorded any dispatch as safe to replace under a fresh key
+([PROJECT_RESEARCH_CALLS](PROJECT_RESEARCH_CALLS.md#query-evaluation-job-owner)).
+This is not Research or deployment cancellation, which keep their own
 commands and semantics.

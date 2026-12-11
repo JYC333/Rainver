@@ -1,3 +1,4 @@
+import { VoiceContinuationProvider } from '../modules/conversation/VoiceContinuation'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { Outlet, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Sun, Moon, LogOut, Menu, Globe } from 'lucide-react'
@@ -16,6 +17,7 @@ import { MobileTabBar } from '../components/shell/MobileTabBar'
 import { FloatingQuickCapture } from '../components/FloatingQuickCapture'
 import { ProjectCaptureTargetProvider } from '../contexts/CaptureContext'
 import { routeScopeForPath, sceneForPath, stripSpacePrefix } from './navigation'
+import { ReleaseNotice } from './ReleaseNotice'
 import { moduleForPath } from '../modules/registry'
 import { useEffectiveModules } from '../modules/plugins/useEffectivePlugins'
 import { proposalsApi } from '../api/client'
@@ -23,6 +25,8 @@ import { REVIEW_ATTENTION_CHANGED_EVENT } from './reviewAttention'
 import { AgentAttentionProvider } from '../modules/agent_work/AgentAttentionProvider'
 import { useAppTranslation } from '../i18n'
 import { useIPhonePwaViewport } from './useIPhonePwaViewport'
+
+import { AssistantLauncher } from '../modules/personal_assistant/AssistantLauncher'
 
 const RAIL_KEY = 'rainver:rail-expanded'
 const SCENE_COLLAPSE_KEY = 'rainver:scene-collapsed'
@@ -175,7 +179,7 @@ function SceneHeader({
 /* ── Shell ─────────────────────────────────────────────────────────────────── */
 export default function Shell() {
   const { currentUser } = useAuth()
-  return currentUser ? <AgentAttentionProvider userId={currentUser.id}><ShellContent /></AgentAttentionProvider> : <ShellContent />
+  return currentUser ? <AgentAttentionProvider userId={currentUser.id}><VoiceContinuationProvider key={currentUser.id}><ShellContent /></VoiceContinuationProvider></AgentAttentionProvider> : <ShellContent />
 }
 function ShellContent() {
   useIPhonePwaViewport()
@@ -293,6 +297,7 @@ function ShellContent() {
         {scene && <SceneTabs scene={scene} spaceId={preferredSpaceId} />}
         </div>
 
+        <ReleaseNotice />
         <main className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           <SettingsNavigation />
           <Outlet />
@@ -301,7 +306,7 @@ function ShellContent() {
         <div data-shell-chrome data-app-chrome className="contents"><MobileTabBar spaceId={preferredSpaceId} navigationSpace={navigationSpace} pendingReviewCount={pendingReviewCount} canManageSpace={canManageSpace} canManageInstance={canManageInstance} pluginModules={pluginNavItems} /></div>
       </div>
 
-      <div data-shell-chrome data-app-chrome className="contents"><FloatingQuickCapture /></div>
+      <div data-shell-chrome data-app-chrome className="contents"><FloatingQuickCapture />{currentUser && <AssistantLauncher key={currentUser.id} />}</div>
 
       <Toaster
         theme={theme}

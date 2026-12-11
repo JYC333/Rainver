@@ -137,7 +137,14 @@ export class PgProjectFolderRepository {
   async list(
     identity: SpaceUserIdentity,
     projectId: string,
-    filters: { status: string | null; limit: number; offset: number },
+    filters: {
+      status: string | null; limit: number; offset: number;
+      /**
+       * `updated` (the Project page's): primary first, then most recently updated. `stable`: primary first, then by
+       * id — the personal Assistant model's page (`projects.folders`), chosen only by fields it is given.
+       */
+      order?: "updated" | "stable";
+    },
   ): Promise<ProjectFolderPage> {
     const params: unknown[] = [identity.spaceId, projectId, identity.userId];
     const clauses = [
@@ -160,7 +167,7 @@ export class PgProjectFolderRepository {
     );
     const rows = await this.db.query<ProjectFolderRow>(
       `${folderSelect()} ${where}
-        ORDER BY is_primary DESC, updated_at DESC
+        ORDER BY is_primary DESC, ${filters.order === "stable" ? "id ASC" : "updated_at DESC"}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, filters.limit, filters.offset],
     );

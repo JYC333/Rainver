@@ -39,6 +39,8 @@ export const digestReportsZhCN = {
   annotation_retry_done_one: '已将 {{count}} 条内容加入标注队列',
   annotation_retry_done_other: '已将 {{count}} 条内容加入标注队列',
   annotation_retry_nothing: '暂时没有可重试的内容，等待条件仍未满足。',
+  daily_recent_reports: '最近日报',
+  daily_reports_load_failed: '无法加载最近日报。',
   daily_run_title: '生成最近一个完整日的报告',
   daily_run_hint: '报告覆盖 {{timezone}} 时区中的一整天；尚未结束的一天不能生成报告。',
 } satisfies Shape<typeof digestReportsEn>

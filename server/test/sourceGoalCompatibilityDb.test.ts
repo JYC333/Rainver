@@ -1,3 +1,4 @@
+import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import {withDbTransaction} from '../src/modules/routeUtils/common.js';
 import {previewNow} from './support/sourceGoalPreview.js';
 import {waitForBlockedBy,waitForLockWaiter} from './support/lockWait.js';
@@ -14,7 +15,7 @@ import {beforeEach,afterEach,it,expect,vi} from 'vitest';
 import {useTestDatabase} from './support/testDatabase.js';
 import {resetTables} from './support/resetTables.js';
 import {seedCustomSourceWorld} from './support/customSourceWorld.js';
-import {seedRun} from './support/domainSeeds.js';
+import {seedRun,seedSpaceMember} from './support/domainSeeds.js';
 import {sourcePolicyEnvelope} from './support/customSourceFixtures.js';
 import {loadConfig,type ServerConfig} from '../src/config.js';
 import {SourceRecipeCreateService} from '../src/modules/sources/sourceRecipes/recipeCreateService.js';
@@ -36,6 +37,67 @@ it('transfers exactly one schedule only after fresh confirmation, guards legacy 
 it('refuses handover with an existing admitted job and never changes its scheduler',async ctx=>{if(!db.available)return ctx.skip();const {goal,service,version}=await prepared();await new SourceChannelService(db.pool,config).scan(identity,channelId);const before=await snapshot();await expect(service.follow(identity,goal.id,{version_id:version.id,idempotency_key:'start'})).rejects.toMatchObject({statusCode:409});expect(await snapshot()).toEqual(before)});
 it('enforces owner/Space/Project boundaries on compatibility mapping',async ctx=>{if(!db.available)return ctx.skip();await expect(mapLegacyGoal(db.pool,{...identity,spaceId:'other'},channelId)).rejects.toMatchObject({statusCode:404});await expect(mapLegacyGoal(db.pool,{...identity,userId:'other'},channelId)).rejects.toMatchObject({statusCode:404});expect((await db.pool.query('SELECT count(*)::int n FROM source_goals')).rows[0].n).toBe(0)});
 it('uses canonical persisted messages and a single exact-profile Run under replay, rejecting secrets before storage',async ctx=>{if(!db.available)return ctx.skip();const conversation=new SourceGoalConversation(db.pool,config);const g=await conversation.begin(identity,{search_path:'api',intent:'Follow robotics updates'});await expect(conversation.send(identity,g.id,{content:'api_key=THIS_IS_NOT_A_REAL_KEY_123456789',idempotency_key:'secret'})).rejects.toMatchObject({statusCode:422});const [a,b]=await Promise.all([conversation.send(identity,g.id,{content:'Follow robotics updates',idempotency_key:'one'}),conversation.send(identity,g.id,{content:'Follow robotics updates',idempotency_key:'one'})]);expect(a.run_id).toBe(b.run_id);expect((await db.pool.query('SELECT count(*)::int n FROM messages')).rows[0].n).toBe(1);const run=(await db.pool.query('SELECT * FROM runs WHERE id=$1',[a.run_id])).rows[0];expect(run.model_override_json.chat_turn.session_id).toBe(a.session_id);expect(run.requested_runtime_profile_id).toBe(g.runtime_profile_id);expect((await new SourceGoalService(db.pool,config,port).read(identity,g.id)).messages).toHaveLength(1)});
+it('a headless goal Run that joins a conversation inherits what the conversation holds, and is not placed in one that needs an isolated launch',async ctx=>{
+ if(!db.available)return ctx.skip();
+ const conversation=new SourceGoalConversation(db.pool,config);const {PgSessionRepository}=await import('../src/modules/sessions/repository.js');const sessions=new PgSessionRepository(db.pool);
+ const {queueSourceGoalAgent}=await import('../src/modules/sources/goals/agent.js');
+ const other='stage3-other-owner';
+ // An earlier Run of the conversation held another person's private content beside a read of theirs.
+ const held=(reads:unknown[])=>({schema_version:1,narrowest_visibility:'private',input_owner_user_ids:[other],non_instructing_owner_user_ids:[other],ordinary_owner_user_ids:[other],personal_memory_grant_ids:[],plugin_reads:reads});
+ const join=async(key:string,reads:unknown[],earlierTaint:Record<string,unknown>=held(reads),instructor=identity.userId)=>{
+  const g=await conversation.begin(identity,{search_path:'api',intent:`Follow ${key}`});
+  const session=await sessions.createSession(identity.spaceId,identity.userId,{title:key,metadata:{source_goal_id:g.id}});
+  await db.pool.query('UPDATE source_goals SET session_id=$2 WHERE id=$1',[g.id,session.id]);
+  const earlier=randomUUID();await seedRun(db.pool,{id:earlier,space:identity.spaceId,owner:identity.userId,agent:randomUUID(),version:randomUUID()});
+  await db.pool.query('UPDATE runs SET session_id=$2,context_taint_json=$3::jsonb,instructed_by_user_id=$4 WHERE id=$1',[earlier,session.id,JSON.stringify(earlierTaint),instructor]);
+  await sessions.addMessage(identity.spaceId,identity.userId,session.id,{role:'user',content:`Follow ${key}`,metadata:{source_goal_message_key:key,source_goal_dispatch_pending:true}});
+  const admitted=await queueSourceGoalAgent(db.pool,config,identity,g.id,'explore');
+  expect((await db.pool.query('SELECT session_id,context_taint_json FROM runs WHERE id=$1',[admitted.run_id])).rows[0]).toEqual({session_id:null,context_taint_json:null});
+  return {admitted,goal:g.id,session:session.id,send:()=>conversation.send(identity,g.id,{content:`Follow ${key}`,idempotency_key:key})};
+ };
+ const joined=await join('inherits',[{plugin_id:'core:gmail',data_class:'sensitive',owner_user_id:other,gmail_scope:{project_id:'p',grant_id:'g'}}]);
+ expect((await joined.send()).run_id).toBe(joined.admitted.run_id);
+ expect((await db.pool.query('SELECT context_taint_json FROM runs WHERE id=$1',[joined.admitted.run_id])).rows[0].context_taint_json).toMatchObject({
+  non_instructing_owner_user_ids:[other],ordinary_owner_user_ids:[other],plugin_reads:[expect.objectContaining({plugin_id:'core:gmail',owner_user_id:other,gmail_scope:{project_id:'p',grant_id:'g'}})]});
+ // Late binding weighs the source facts against the joining Run's own instructing person, as creation does: an earlier
+ // Run that the other person instructed held their own private content and Memory grant, which binds the goal owner's Run.
+ await seedSpaceMember(db.pool,{space:identity.spaceId,user:other});
+ const own=await join('own-content',[],{schema_version:1,narrowest_visibility:'private',input_owner_user_ids:[other],non_instructing_owner_user_ids:[],
+  ordinary_owner_user_ids:[],ordinary_source_owner_user_ids:[other],personal_memory_grant_ids:['grant-1']},other);
+ expect((await own.send()).run_id).toBe(own.admitted.run_id);
+ expect((await db.pool.query('SELECT context_taint_json FROM runs WHERE id=$1',[own.admitted.run_id])).rows[0].context_taint_json).toMatchObject({
+  non_instructing_owner_user_ids:[other],ordinary_owner_user_ids:[other],personal_memory_grant_ids:['grant-1']});
+ // A plugin's sensitive read needs an isolated launch this Run was not admitted with: it stays out of the conversation.
+ const isolated=await join('isolated',[{plugin_id:'fixture_plugin',data_class:'sensitive',owner_user_id:other}]);
+ // A stable code, so the page shows its fixed recovery (a new topic) rather than a retry that cannot change it.
+ await expect(isolated.send()).rejects.toMatchObject({statusCode:409,responseBody:{error:'source_goal_isolated_conversation_required'}});
+ // Everything the bind did rolls back: the Run stays unbound and untainted, the message unattached and still pending.
+ expect((await db.pool.query('SELECT session_id,context_taint_json,model_override_json FROM runs WHERE id=$1',[isolated.admitted.run_id])).rows[0]).toEqual({session_id:null,context_taint_json:null,model_override_json:null});
+ expect((await db.pool.query(`SELECT run_id,metadata_json->>'source_goal_dispatch_pending' AS pending FROM messages WHERE session_id=$1 AND role='user'`,[isolated.session])).rows).toEqual([{run_id:null,pending:'true'}]);
+ // A retry is refused the same way and changes nothing.
+ await expect(isolated.send()).rejects.toMatchObject({statusCode:409,responseBody:{error:'source_goal_isolated_conversation_required'}});
+ expect((await db.pool.query('SELECT session_id FROM runs WHERE id=$1',[isolated.admitted.run_id])).rows[0]).toEqual({session_id:null});
+ // Reading the topic again reports that refusal on the submitted message for as long as it lasts, so the page keeps
+ // the recovery after a refresh instead of offering a resubmission; nothing is written by the read.
+ const service=new SourceGoalService(db.pool,config,port);
+ const submitted=async(goal:string)=>((await service.read(identity,goal)).messages??[]).filter(m=>m.role==='user').map(m=>m.metadata_json);
+ expect(await submitted(isolated.goal)).toEqual([expect.objectContaining({source_goal_dispatch_pending:true,source_goal_dispatch_failed:true,source_goal_dispatch_error:'source_goal_isolated_conversation_required'})]);
+ expect((await db.pool.query(`SELECT metadata_json ? 'source_goal_dispatch_failed' AS stored FROM messages WHERE session_id=$1 AND role='user'`,[isolated.session])).rows).toEqual([{stored:false}]);
+ // A message that joined its Run reads as dispatched.
+ expect(await submitted(joined.goal)).toEqual([expect.not.objectContaining({source_goal_dispatch_failed:true})]);
+ // The read asks the bind's own condition. Once the planning Run has started it can no longer be placed in any
+ // conversation: the bind refuses for that cause, not isolation, and the read no longer reports the isolation recovery.
+ await db.pool.query(`UPDATE runs SET runtime_profile_id=requested_runtime_profile_id,runtime_profile_selection_source='explicit',runtime_key='claude_code',
+  runtime_profile_snapshot_json='{}'::jsonb,status='running',started_at=now() WHERE id=$1`,[isolated.admitted.run_id]);
+ expect(await submitted(isolated.goal)).toEqual([expect.not.objectContaining({source_goal_dispatch_failed:true})]);
+ const started=await isolated.send().then(()=>null,(error:unknown)=>error as {statusCode?:number;responseBody?:{error?:string}});
+ expect(started?.statusCode).toBe(409);
+ expect(started?.responseBody?.error).not.toBe('source_goal_isolated_conversation_required');
+ // When it has ended nothing blocks the message: the read reports no refusal, so the page offers the resume again.
+ await db.pool.query(`UPDATE runs SET status='failed' WHERE id=$1`,[isolated.admitted.run_id]);
+ expect(await submitted(isolated.goal)).toEqual([expect.objectContaining({source_goal_dispatch_pending:true})]);
+ expect(await submitted(isolated.goal)).toEqual([expect.not.objectContaining({source_goal_dispatch_failed:true})]);
+});
 it('deduplicates initial creation by client key and refuses a different intent under that key',async ctx=>{if(!db.available)return ctx.skip();const c=new SourceGoalConversation(db.pool,config);const [a,b]=await Promise.all([c.begin(identity,{search_path:'api',intent:'Follow robotics',idempotency_key:'begin'}),c.begin(identity,{search_path:'api',intent:'Follow robotics',idempotency_key:'begin'})]);expect(a.id).toBe(b.id);await expect(c.begin(identity,{search_path:'api',intent:'Different objective',idempotency_key:'begin'})).rejects.toMatchObject({statusCode:409});expect((await db.pool.query('SELECT count(*)::int n FROM source_goals')).rows[0].n).toBe(1)});
 it('does not expose compatibility goals after source deletion or across a Project ACL boundary',async ctx=>{if(!db.available)return ctx.skip();const m=await mapLegacyGoal(db.pool,identity,channelId);const service=new SourceGoalService(db.pool,config,port);await db.pool.query('UPDATE source_connections SET deleted_at=now() WHERE id=$1',[connectionId]);await expect(service.read(identity,m.goal.id)).rejects.toMatchObject({statusCode:404});expect((await service.list(identity)).goals).toEqual([])});
 it('uses versioned filters and slower cadence while refusing an unapproved faster budget',async ctx=>{if(!db.available)return ctx.skip();const {goal,service,version}=await prepared();const stored=(await db.pool.query('SELECT plan_json FROM source_goal_versions WHERE id=$1',[version.id])).rows[0].plan_json;expect(stored.intent_snapshot.intent).toBe(goal.intent_json.intent);await db.pool.query('UPDATE source_goal_versions SET plan_json=$2 WHERE id=$1',[version.id,{...stored,filters:{includes:[],excludes:[],excluded_origins:['https://fixture.test']}}]);const excluded=await previewNow(service,identity,goal.id,version.id,AbortSignal.timeout(10000));expect(excluded.complete).toBe(false);expect((excluded.contributions[0] as unknown as {selection:unknown})?.selection).toMatchObject({observed_count:1,filtered_count:1,selected_count:0});await db.pool.query('UPDATE source_goal_versions SET plan_json=$2 WHERE id=$1',[version.id,{...stored,interval_seconds:3600}]);await previewNow(service,identity,goal.id,version.id,AbortSignal.timeout(10000));await expect(service.follow(identity,goal.id,{version_id:version.id,idempotency_key:'too-fast'})).rejects.toMatchObject({statusCode:403})});
@@ -203,6 +265,35 @@ it('creates a real activation proposal from a fresh channel timestamp and keeps 
  expect(proposal.status).toBe('pending');expect(proposal.payload_json.draft_updated_at).toEqual(expect.any(String));expect(Number.isFinite(Date.parse(proposal.payload_json.draft_updated_at))).toBe(true);
  expect(result.channel.status).toBe('paused');expect(result.auto_applied).toBe(false);
 });
+it.each(["accept", "reject"] as const)("keeps activation drafts independent when the owner %ss the first proposal", async (decision) => {
+  if (!db.available) return;
+  const channels = new SourceChannelService(db.pool, config);
+  const approvals = new PgProposalApplyService(config);
+  const propose = (key: string) => channels.proposeActivation(identity, {
+    provider_key: "custom_source",
+    endpoint_url: `https://fixture.test/${key}`,
+    name: "Robotics monitor",
+    source_name: "Review feed",
+  }, { agentId: "stage3-agent", runId: author, idempotencyKey: key, forceReview: true });
+  const first = await propose("first");
+  if (decision === "accept") await approvals.accept(first.proposal.id, identity);
+  const second = await propose("second");
+  if (decision === "reject") await approvals.reject(first.proposal.id, identity);
+
+  expect(second.channel.source_connection_id).not.toBe(first.channel.source_connection_id);
+  expect(first.channel.source_name).toBe("Review feed");
+  expect(second.channel.source_name).toBe("Review feed (2)");
+  expect(await approvals.accept(second.proposal.id, identity)).not.toBeNull();
+  const task = await db.pool.query(
+    "SELECT status,next_run_at FROM scheduler_tasks WHERE task_type='source_channel_scan' AND task_key=$1",
+    [second.channel.id],
+  );
+  expect(task.rows).toEqual([{ status: "active", next_run_at: expect.any(Date) }]);
+  const replay = await propose("second");
+  expect(replay.proposal.id).toBe(second.proposal.id);
+  expect(replay.channel.id).toBe(second.channel.id);
+});
+
 it('validates model and runtime mode against the existing backend catalog and snapshots exact selections',async ctx=>{
  if(!db.available)return ctx.skip();const {seedServerHost}=await import('./support/domainSeeds.js');const host=randomUUID();
  const options=[{id:'model',name:'Model',description:null,category:'model',type:'select',current_value:'vendor/default',options:[{value:'vendor/default',name:'Default',description:null,group:null},{value:'vendor/chosen',name:'Chosen',description:null,group:null}]},{id:'mode',name:'Mode',description:null,category:'mode',type:'select',current_value:'default',options:[{value:'default',name:'Default',description:null,group:null},{value:'plan',name:'Plan',description:null,group:null}]}];

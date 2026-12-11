@@ -57,6 +57,27 @@ it('archives and restores the owner\'s entry directly; another person\'s entry b
  __setAuthIdentityForTests({spaceId:space,userId:peer});
  expect((await send('POST',`/api/v1/memory/${own}/restore`)).statusCode).toBe(404);
 });
+it('reuses a pending archive proposal for concurrent requests with different keys',async()=>{
+ const target=randomUUID();
+ await insertMemoryEntry(db.pool,space,{id:target,owner_user_id:null,subject_user_id:null,created_by:peer},{visibility:'space_shared'});
+ const url=`/api/v1/memory/${target}`;
+ const [first,second]=await Promise.all([send('DELETE',url),send('DELETE',url)]);
+ expect(first.statusCode,first.body).toBe(200);
+ expect(second.statusCode,second.body).toBe(200);
+ expect(second.json().data).toEqual(first.json().data);
+ expect(first.json().data.outcome).toBe('proposed');
+ expect(await status(target)).toBe('active');
+ expect((await db.pool.query("SELECT id FROM proposals WHERE proposal_type='memory_archive'")).rows)
+  .toEqual([{id:first.json().data.id}]);
+});
+it.each(['archived','superseded'])('refuses to propose archiving a %s entry',async state=>{
+ const target=randomUUID();
+ await insertMemoryEntry(db.pool,space,{id:target,owner_user_id:null,subject_user_id:null,created_by:peer,status:state},{visibility:'space_shared'});
+ const response=await send('DELETE',`/api/v1/memory/${target}`);
+ expect(response.statusCode,response.body).toBe(409);
+ expect(await status(target)).toBe(state);
+ expect((await db.pool.query("SELECT id FROM proposals WHERE proposal_type='memory_archive'")).rows).toEqual([]);
+});
 it('undoes one revision in a single command, leaving exactly one active version',async()=>{
  const v1=randomUUID(),v2=randomUUID();
  await insertMemoryEntry(db.pool,space,{id:v1,owner_user_id:owner,subject_user_id:owner,created_by:owner,status:'superseded',content:'first'});

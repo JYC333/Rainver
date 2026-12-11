@@ -1135,12 +1135,13 @@ export class RoomRosterService {
     const repository = new PgRoomRepository(client);
     const room = await repository.getVisibleRoom(identity.spaceId, identity.userId, roomId);
     if (!room) throw new HttpError(404, "Room not found in this space");
+    const { other_member_ids: _ids, ...audience } = await repository.audienceForViewer(identity.spaceId, room.id, identity.userId);
     return {
       room:publicRoom(room),
       user_members: await repository.listUserMembers(identity.spaceId, room.id),
       agent_members: await repository.listAgentMembers(identity.spaceId, room.id, identity.userId),
       viewer_can_write: await canWriteProject(client, identity.spaceId, room.project_id, identity.userId),
-      ...(await repository.audienceForViewer(identity.spaceId, room.id, identity.userId)),
+      ...audience,
     };
   }
 }

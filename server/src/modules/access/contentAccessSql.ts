@@ -166,15 +166,6 @@ export function contentAccessLevelSql(input: {
            AND content_level_grant.access_level = 'full'
            AND content_level_grant.revoked_at IS NULL
       ) OR ${oversightFullSql} THEN 'full'
-      WHEN EXISTS (
-        SELECT 1 FROM content_access_grants content_level_grant
-         WHERE content_level_grant.space_id = ${spaceExpr}
-           AND content_level_grant.resource_type = '${definition.resourceType}'
-           AND content_level_grant.resource_id = ${alias}.id
-           AND content_level_grant.grantee_user_id = ${userExpr}
-           AND content_level_grant.access_level = 'summary'
-           AND content_level_grant.revoked_at IS NULL
-      ) OR ${oversightEligibleSql} THEN 'summary'
       ELSE 'summary' END
     WHEN ${oversightFullSql} THEN 'full'
     WHEN ${oversightEligibleSql} THEN 'summary'
@@ -341,6 +332,20 @@ export function projectReadAccessSql(
          OR content_project.owner_user_id = ${userExpr}
          OR content_project_member.user_id IS NOT NULL
        )
+  )`;
+}
+
+/** Catalog entries also expose metadata to active Space owners and admins for roster management. */
+export function projectListAccessSql(spaceExpr: string, projectExpr: string, userExpr: string): string {
+  return `(
+    ${projectReadAccessSql(spaceExpr, projectExpr, userExpr)}
+    OR EXISTS (
+      SELECT 1 FROM space_memberships project_manager
+       WHERE project_manager.space_id = ${spaceExpr}
+         AND project_manager.user_id = ${userExpr}
+         AND project_manager.status = 'active'
+         AND project_manager.role IN ('owner', 'admin')
+    )
   )`;
 }
 
@@ -549,9 +554,9 @@ export function proposalReadSql(userParam: string, alias = "p"): string {
 }
 
 /** An Artifact inherits the Room of the Run that produced it. */
-export function artifactReadSql(userParam: string, alias = "a"): string {
+export function artifactReadSql(userParam: string, alias = "a", options?: ContentAccessSqlOptions): string {
   assertSqlIdentifier(alias, "alias");
-  return `${contentReadSql("artifact", alias, userParam)}
+  return `${contentReadSql("artifact", alias, userParam, options)}
     AND ${roomRunReadAccessSql(`${alias}.run_id`, `${alias}.space_id`, userParam)}`;
 }
 

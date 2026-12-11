@@ -1,7 +1,7 @@
 import { canWriteGmailDerivedProjectContent } from "../plugins/egress.js";
-import { hasSensitivePluginRead, readRunContextTaint } from "../runs/contextTaint.js";
+import { hasEgressRestrictedPluginRead, readRunContextTaint } from "../runs/contextTaint.js";
 import { getProjectBoard } from "./boardReadModel.js";
-import { columnForTask, readProjectColumns } from "../tasks/boardColumns.js";
+import { readProject } from "../systemActions/moduleReads.js";
 import { contentReadSql } from "../access/contentAccessSql.js";
 import { z } from "zod";
 import { effectiveRunTrigger } from "../systemActions/effectiveRunTrigger.js";
@@ -32,8 +32,6 @@ import { declareRunArtifact, type RunArtifactRole } from "./artifactDeclarations
  * Do not split that into two action definitions. That would be two schemas,
  * two executors, and two places to forget one of them.
  */
-/** Enough for an Agent to find the Task meant without flooding the turn. */
-const MAX_LISTED_TASKS = 50;
 
 export function registerProjectWorkSystemActionExecutors(
   executors: Map<SystemActionId, SystemActionExecutor>,
@@ -116,7 +114,7 @@ export function registerProjectWorkSystemActionExecutors(
       await lockActiveProjectForMutation(tx, run.space_id, run.project_id!);
       await assertProjectWriterForMutation(tx, run.space_id, run.project_id!, identity.userId);
       await lockTurnFanOutForTransaction(tx, run.id);
-      if (hasSensitivePluginRead(await readRunContextTaint(tx, run.space_id, run.id, {forUpdate: true})) &&
+      if (hasEgressRestrictedPluginRead(await readRunContextTaint(tx, run.space_id, run.id, {forUpdate: true})) &&
         !await canWriteGmailDerivedProjectContent(tx, {
           space_id: run.space_id, run_id: run.id, effective_origin: trigger.origin, on_behalf_of_user_id: identity.userId,
         }, "task.create_batch", {project_id: run.project_id}, {tasks})) {
@@ -151,38 +149,11 @@ export function registerProjectWorkSystemActionExecutors(
     };
   });
 
-  /**
-   * This Project's Tasks as an Agent may address them: id first, then the
-   * state a recommendation is grounded in. An id-only read left "what should
-   * I do next?" answerable only by restating titles.
-   */
-  const listProjectTasks = async (status?: string): Promise<Array<{
-    task_id: string; title: string; status: string; column_key:string; priority: string | null;
-    due_at: string | null; start_after: string | null; blocked_reason: string | null;
-  }>> => {
-    const page = await new PgTaskRepository(pool).listTasks(identity, {
-      boardId: null, projectFolderId: null, projectId: run.project_id!, status: status ?? null,
-      assignedToMe: false, q: null, limit: MAX_LISTED_TASKS, offset: 0,
-    });
-    const layout=await readProjectColumns(pool,identity.spaceId,run.project_id!);
-    return (page.items as Array<{
-      id: string; title: string; status: string; column_id?:string|null; priority?: string | null;
-      due_at?: string | null; start_after?: string | null; blocked_reason?: string | null;
-    }>).map((task) => ({
-      task_id: task.id,
-      title: task.title,
-      status: task.status,
-      column_key:columnForTask({status:task.status,column_id:task.column_id??null},layout.columns),
-      priority: task.priority ?? null,
-      due_at: task.due_at ?? null,
-      start_after: task.start_after ?? null,
-      blocked_reason: task.blocked_reason ?? null,
-    }));
-  };
-
   executors.set("task.list" as SystemActionId, async (input) => {
     if (!run.project_id) throw new Error("task.list requires a project-scoped run");
-    const tasks = await listProjectTasks((input as { status?: string }).status);
+    const tasks = await readProject(
+      pool, { ...identity, projectId: run.project_id }, "task.list", input as { status?: string },
+    );
     return {
       modelResult: { ok: true, tool: "task.list", tasks },
       summary: { tool_name: "task.list", ok: true, count: tasks.length },

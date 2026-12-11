@@ -1,6 +1,8 @@
+import { useFileSnapshotRequest } from '../conversation/useFileSnapshotRequest'
 import { ComposerSuggestions } from '../conversation/ComposerSuggestions'
 import { skillReferenceRanges, SkillMenuEmptyHint, useAvailableSkills } from '../conversation/conversationSkills'
 import { useAppTranslation } from '../../i18n'
+import { formatBytes } from '../../i18n/format'
 import { fileReferenceBody } from '../conversation/fileReferenceBody'
 import type { ConversationInputSkillPart } from '@rainver/protocol'
 import { useConversationScope } from '../conversation/ConversationScope'
@@ -8,6 +10,8 @@ import { useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } f
 import { Node, mergeAttributes, type JSONContent } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import type { EditorView } from '@tiptap/pm/view'
+import { isHistoryTransaction } from '@tiptap/pm/history'
+import type { Transaction } from '@tiptap/pm/state'
 import { EditorContent, useEditor } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import { Bot, FileText, Loader2 } from 'lucide-react'
@@ -22,8 +26,8 @@ import {
   type AgentMentionRoute,
   type AgentMentionToken,
 } from '@rainver/protocol'
-import { conversationInputApi, projectFoldersApi } from '../../api/client'
-import type { FileNode } from '../../types/api'
+import { projectFoldersApi } from '../../api/client'
+import { useConversationFiles, type FileCandidate, type FileNavigation } from '../conversation/useConversationFiles'
 import { errMsg } from '../../lib/utils'
 import { useConversationInputSendGuard, type ConversationInputFileSource } from '../conversation/ConversationInputComposer'
 
@@ -49,21 +53,13 @@ export interface RoomMessageRoute {
 
 type MentionAgent = { id: string; name: string; status?: string }
 
-type FileCandidate = {
-  projectFolderId: string
-  workspaceLocationId: string
-  source: string
-  path: string
-  name: string
-  size: number
-}
-
 type MentionSuggestion =
+  | { type: 'navigation'; link: FileNavigation }
   | { type: 'agent'; agent: MentionAgent }
   | { type: 'file'; file: FileCandidate }
   | { type: 'skill'; skill: ConversationInputSkillPart }
 
-interface RoomMessageRoutingSegment {
+export interface RoomMessageRoutingSegment {
   recipient_agent_ids: string[]
   content: string
 }
@@ -248,6 +244,17 @@ export function roomMessageRecipientIds(route: RoomMessageRoute, managerAgentId?
     : managerAgentId ? [managerAgentId] : []
 }
 
+/**
+ * A change that put text in the editor other than by typing: ProseMirror's own paste or drop (`uiEvent`, however the
+ * browser delivered it — a shortcut, a context menu, a middle-click), or a step of the undo history, whose content
+ * keeps no record of how it was first entered.
+ */
+function untypedInput(transaction: Transaction): boolean {
+  if (!transaction.docChanged) return false
+  const event = transaction.getMeta('uiEvent')
+  return event === 'paste' || event === 'drop' || isHistoryTransaction(transaction)
+}
+
 export function RoomMessageComposer({
   value,
   onChange,
@@ -267,6 +274,7 @@ export function RoomMessageComposer({
   onInputPartsChange,
   recipientAgentIds,
   managerAgentId,
+  onUntypedInput,
 }: {
   value: RoomMessageComposerValue
   onChange: (value: RoomMessageComposerValue) => void
@@ -279,7 +287,7 @@ export function RoomMessageComposer({
   onSubmit: () => void
   /** The shared conversation frame owns the border and focus treatment. */
   embedded?: boolean
-  appendVoiceText?: Ref<(text: string) => void>
+  appendVoiceText?: Ref<(text: string) => boolean>
   projectId?: string | null
   projectFolderId?: string | null
   fileSources?: ConversationInputFileSource[]
@@ -290,6 +298,11 @@ export function RoomMessageComposer({
   recipientAgentIds?: readonly string[]
   /** The Room's manager: who a coordinated or unaddressed message reaches. */
   managerAgentId?: string | null
+  /**
+   * Text reached the editor other than by typing (`untypedInput`): a paste or drop, or an undo or redo, which can bring
+   * back anything the editor ever held — a paste cleared since, another conversation's draft, a message already sent.
+   */
+  onUntypedInput?: () => void
 }) {
   const scope = useConversationScope()
   const { t } = useAppTranslation()
@@ -301,17 +314,16 @@ export function RoomMessageComposer({
     recipientAgentIds: recipientAgentIds ?? roomMessageRecipientIds(route, managerAgentId),
   })
   const [activeIndex, setActiveIndex] = useState(0)
-  const [fileCandidates, setFileCandidates] = useState<FileCandidate[]>([])
-  const [fileLoading, setFileLoading] = useState(false)
   const [fileError, setFileError] = useState<string | null>(null)
-  const [fileLoadingPath, setFileLoadingPath] = useState<string | null>(null)
+  const { path: fileLoadingPath, start: startSnapshot } = useFileSnapshotRequest(resetToken, projectId, sessionId)
   const [hasEditorContent, setHasEditorContent] = useState(false)
   const mentionRangeRef = useRef<MentionRange | null>(null)
-  const fileSourcesRef = useRef(fileSources)
   const suggestionsRef = useRef<MentionSuggestion[]>([])
   const activeIndexRef = useRef(0)
   const disabledRef = useRef(disabled)
   const onSubmitRef = useRef(onSubmit)
+  const onUntypedInputRef = useRef(onUntypedInput)
+  onUntypedInputRef.current = onUntypedInput
   const inputPartsRef = useRef(inputParts)
   // The editor's callbacks are bound once; a route choice is carried
   // forward from the latest value, not the one they closed over.
@@ -333,22 +345,22 @@ export function RoomMessageComposer({
       .slice(0, 8)
   }, [mentionRange, mentionableAgents])
 
-  const fileSuggestions = useMemo(() => {
-    if (!mentionRange || mentionRange.trigger === '/') return []
-    const query = mentionRange.query.trim().toLowerCase()
-    return fileCandidates
-      .filter(file => !query || file.path.toLowerCase().includes(query) || file.name.toLowerCase().includes(query))
-      .slice(0, 8)
-  }, [fileCandidates, mentionRange])
-
+  const mentionQuery = mentionRange?.trigger === '@' ? mentionRange.query : null
+  const { files: fileSuggestions, navigation, loading: fileLoading, error: listingError } = useConversationFiles(
+    projectId, sessionId, fileSources ?? (projectFolderId ? [{ projectFolderId, label: t('conversation_ui.input.source_project_folder') }] : []),
+    mentionQuery, resetToken, 8,
+  )
   const suggestions = useMemo<MentionSuggestion[]>(() => [
     ...agentSuggestions.map(agent => ({ type: 'agent' as const, agent })),
     ...fileSuggestions.map(file => ({ type: 'file' as const, file })),
+    ...(fileLoadingPath === null ? navigation.map(link => ({ type: 'navigation' as const, link })) : []),
     ...skillCatalog.skills.filter(skill => skill.display_name.toLowerCase().includes(mentionRange?.query.toLowerCase() ?? '')
       && !inputParts.some(part => part.kind === 'skill' && part.skill_package_id === skill.skill_package_id))
       .slice(0, 8).map(skill => ({ type: 'skill' as const, skill })),
-  ], [agentSuggestions, fileSuggestions, skillCatalog.skills, mentionRange, inputParts])
+  ], [agentSuggestions, navigation, fileLoadingPath, fileSuggestions, skillCatalog.skills, mentionRange, inputParts])
   const noSkills = !!onInputPartsChange && skillCatalog.loaded && skillCatalog.skills.length === 0
+
+  if (activeIndex > 0 && activeIndex >= suggestions.length) setActiveIndex(0)
 
   mentionRangeRef.current = mentionRange
   suggestionsRef.current = suggestions
@@ -356,12 +368,6 @@ export function RoomMessageComposer({
   disabledRef.current = disabled
   onSubmitRef.current = onSubmit
   inputPartsRef.current = inputParts
-
-  const fileSourceKey = fileSources == null
-    ? `fallback:${projectFolderId ?? ''}`
-    : fileSources.map(source => `${source.projectFolderId}:${source.workspaceLocationId ?? ''}:${source.label}`).join('|')
-  const mentionQuery = mentionRange?.trigger === '@' ? mentionRange.query : null
-  fileSourcesRef.current = fileSources
 
   function updateMentionRange(next: MentionRange | null) {
     setMentionRange(previous => (
@@ -374,64 +380,7 @@ export function RoomMessageComposer({
     ))
   }
 
-  useEffect(() => {
-    if (mentionQuery === null || !projectId || (!sessionId && !projectFolderId && !(fileSourcesRef.current?.length))) {
-      setFileCandidates([])
-      setFileError(null)
-      setFileLoading(false)
-      return
-    }
-    let active = true
-    setFileLoading(true)
-    setFileError(null)
-    const sources = fileSourcesRef.current ?? (projectFolderId ? [{ projectFolderId, label: 'Project Folder' }] : [])
-    if (sessionId) {
-      const controller = new AbortController()
-      void conversationInputApi.searchFiles(sessionId, mentionQuery, controller.signal, scope).then(response => {
-        if (!active || controller.signal.aborted) return
-        setFileCandidates(response.items.map(item => ({
-          projectFolderId: item.project_folder_id,
-          workspaceLocationId: item.workspace_location_id,
-          source: item.source,
-          path: item.relative_path,
-          name: item.display_name,
-          size: item.size_bytes,
-        })))
-      }).catch(error => {
-        if (active && !controller.signal.aborted) {
-          setFileCandidates([])
-          setFileError(`Files are unavailable: ${errMsg(error)}`)
-        }
-      }).finally(() => {
-        if (active && !controller.signal.aborted) setFileLoading(false)
-      })
-      return () => {
-        active = false
-        controller.abort()
-      }
-    }
-    void Promise.all(sources.map(async source => {
-      const tree = await projectFoldersApi.tree(projectId, source.projectFolderId, '.', 0, scope)
-      if (source.workspaceLocationId) return { source: { ...source, workspaceLocationId: source.workspaceLocationId }, tree }
-      const locations = await projectFoldersApi.locations(projectId, source.projectFolderId, scope)
-      const location = locations.find(candidate => candidate.status === 'active' && candidate.execution_ready !== false)
-        ?? locations.find(candidate => candidate.status === 'active')
-      return location ? { source: { ...source, workspaceLocationId: location.id }, tree } : null
-    })).then(results => {
-      if (!active) return
-      const usable = results.filter((item): item is { source: ConversationInputFileSource & { workspaceLocationId: string }; tree: FileNode } => item !== null)
-      setFileCandidates(usable.flatMap(item => flattenFileTree(item.tree, item.source)))
-      if (usable.length !== results.length) setFileError('One or more Folder Locations are unavailable.')
-    }).catch(error => {
-      if (active) {
-        setFileCandidates([])
-        setFileError(`Files are unavailable: ${errMsg(error)}`)
-      }
-    }).finally(() => {
-      if (active) setFileLoading(false)
-    })
-    return () => { active = false }
-  }, [fileSourceKey, mentionQuery, projectFolderId, projectId, sessionId, scope])
+  useEffect(() => { setFileError(null) }, [mentionQuery, sessionId, projectId, scope])
 
   const editor = useEditor({
     extensions: [
@@ -452,7 +401,7 @@ export function RoomMessageComposer({
     editorProps: {
       attributes: {
         class: embedded
-          ? 'min-h-[84px] px-3 py-2 text-sm leading-relaxed outline-none'
+          ? 'px-3 py-4 text-sm outline-none'
           : 'min-h-[84px] rounded-md border border-border bg-background px-3 py-2 text-sm leading-relaxed outline-none focus:border-primary',
         role: 'textbox',
         'aria-label': 'Room message',
@@ -477,15 +426,19 @@ export function RoomMessageComposer({
     onSelectionUpdate: ({ editor: nextEditor }) => {
       updateMentionRange(activeMentionRange(nextEditor))
     },
+    // Every change, with or without an update event: an undo of the empty document set after a send changes it too.
+    onTransaction: ({ transaction }) => {
+      if (untypedInput(transaction)) onUntypedInputRef.current?.()
+    },
   })
 
   useImperativeHandle(appendVoiceText, () => text => {
-    if (!editor?.isEditable) return
+    if (!editor?.isEditable) return false
     const paragraphs = text.split(/\r?\n/).map(line => ({
       type: 'paragraph',
       content: line ? [{ type: 'text', text: line }] : [],
     }))
-    editor.commands.insertContentAt(editor.isEmpty ? { from: 0, to: editor.state.doc.content.size } : editor.state.doc.content.size, paragraphs)
+    return editor.commands.insertContentAt(editor.isEmpty ? { from: 0, to: editor.state.doc.content.size } : editor.state.doc.content.size, paragraphs)
   }, [editor])
 
   useEffect(() => {
@@ -592,23 +545,24 @@ export function RoomMessageComposer({
   async function insertFile(file: FileCandidate, range: MentionRange): Promise<void> {
     if (!editor || disabled || !projectId || fileLoadingPath) return
     if (inputPartsRef.current.filter(part => part.kind === 'file_reference').length >= CONVERSATION_MAX_FILE_REFERENCES) {
-      setFileError(`You can reference up to ${CONVERSATION_MAX_FILE_REFERENCES} files.`)
+      setFileError(t('conversation_ui.input.too_many_files', { max: CONVERSATION_MAX_FILE_REFERENCES }))
       return
     }
     if (file.size > CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) {
-      setFileError(`${file.path} is too large to reference.`)
+      setFileError(t('conversation_ui.input.file_too_large', { path: file.path, max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) }))
       return
     }
-    setFileLoadingPath(file.path)
+    const request = startSnapshot(file.path)
+    if (!request) return
     setFileError(null)
     try {
-      const content = await projectFoldersApi.file(projectId, file.projectFolderId, file.path, scope)
-      if (scope.signal?.aborted) return
+      const content = await projectFoldersApi.file(projectId, file.projectFolderId, file.path, { ...scope, signal: request.signal })
+      if (request.signal.aborted) return
       const snapshot = await fileReferenceBody(content, {
         encoding: t('conversation_ui.input.file_not_utf8'),
-        size: t('conversation_ui.input.file_too_large_error', { max: CONVERSATION_MAX_FILE_SNAPSHOT_BYTES }),
+        size: t('conversation_ui.input.file_too_large_error', { max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) }),
       })
-      if (scope.signal?.aborted) return
+      if (request.signal.aborted) return
       const part: ConversationInputFileReferencePart = {
         kind: 'file_reference',
         project_folder_id: file.projectFolderId,
@@ -640,9 +594,10 @@ export function RoomMessageComposer({
         .run()
       updateMentionRange(null)
     } catch (error) {
-      setFileError(`Could not reference ${file.path}: ${errMsg(error)}`)
+      if (request.signal.aborted) return
+      setFileError(t('conversation_ui.input.reference_failed', { path: file.path, error: errMsg(error) }))
     } finally {
-      setFileLoadingPath(null)
+      request.finish()
     }
   }
 
@@ -696,8 +651,9 @@ export function RoomMessageComposer({
       }
       if (!event.shiftKey && (event.key === 'Enter' || event.key === 'Tab')) {
         event.preventDefault()
-        const suggestion = currentSuggestions[Math.min(activeIndexRef.current, currentSuggestions.length - 1)] ?? currentSuggestions[0]
-        if (suggestion?.type === 'agent') {
+        const suggestion = currentSuggestions[activeIndexRef.current]
+        if (suggestion?.type === 'navigation') suggestion.link.go()
+        else if (suggestion?.type === 'agent') {
           if (view) insertMentionFromView(view, suggestion.agent, range)
           else insertMention(suggestion.agent, range)
         } else if (suggestion?.type === 'skill') {
@@ -725,7 +681,7 @@ export function RoomMessageComposer({
     <div className="space-y-2">
       <div ref={suggestionAnchor} className="relative">
         {!hasEditorContent && (
-          <div data-conversation-placeholder className="pointer-events-none absolute left-3 top-2 z-10 text-sm text-muted-foreground">
+          <div data-conversation-placeholder className={`pointer-events-none absolute left-3 z-10 text-sm text-muted-foreground ${embedded ? 'top-4' : 'top-2'}`}>
             Message...
           </div>
         )}
@@ -737,19 +693,18 @@ export function RoomMessageComposer({
             <div role="listbox" aria-label="Agents and Files" className="min-h-0 max-h-64 overflow-auto p-1">
               {suggestions.map((suggestion, index) => (
                 <button
-                  key={suggestion.type === 'agent' ? `agent:${suggestion.agent.id}` : suggestion.type === 'skill' ? `skill:${suggestion.skill.skill_package_id}` : `file:${suggestion.file.projectFolderId}:${suggestion.file.path}`}
+                  key={suggestion.type === 'navigation' ? `nav:${index}` : suggestion.type === 'agent' ? `agent:${suggestion.agent.id}` : suggestion.type === 'skill' ? `skill:${suggestion.skill.skill_package_id}` : `file:${suggestion.file.projectFolderId}:${suggestion.file.path}`}
                   type="button"
                   role="option"
                   aria-selected={index === activeIndex}
                   onMouseDown={event => event.preventDefault()}
-                  onClick={() => suggestion.type === 'agent' ? insertMention(suggestion.agent, mentionRange) : suggestion.type === 'skill' ? insertSkill(suggestion.skill, mentionRange) : void insertFile(suggestion.file, mentionRange)}
-                  className={`flex w-full items-center gap-2 rounded px-2 py-2 text-left text-sm ${
-                    index === activeIndex ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground'
-                  }`}
+                  onClick={() => suggestion.type === 'navigation' ? suggestion.link.go() : suggestion.type === 'agent' ? insertMention(suggestion.agent, mentionRange) : suggestion.type === 'skill' ? insertSkill(suggestion.skill, mentionRange) : void insertFile(suggestion.file, mentionRange)}
+                  className="flex w-full items-center gap-2 rounded px-2 py-2 text-left text-sm text-muted-foreground hover:bg-accent hover:text-foreground aria-selected:bg-accent aria-selected:text-foreground"
                 >
                   {suggestion.type === 'agent' ? <Bot className="size-3.5 shrink-0" /> : <FileText className="size-3.5 shrink-0" />}
                   <span className="min-w-0 flex-1 truncate">
-                    <span className="block truncate">{suggestion.type === 'agent' ? `@${suggestion.agent.name}` : suggestion.type === 'skill' ? `/${suggestion.skill.display_name}` : suggestion.file.name}</span>
+                    <span className="block truncate">{suggestion.type === 'navigation' ? suggestion.link.label : suggestion.type === 'agent' ? `@${suggestion.agent.name}` : suggestion.type === 'skill' ? `/${suggestion.skill.display_name}` : suggestion.file.name}</span>
+                    {suggestion.type === 'navigation' && <span className="block truncate text-[11px] text-muted-foreground">{suggestion.link.detail}</span>}
                     {suggestion.type === 'skill' && <span className="block text-[11px]">Skill · {suggestion.skill.package_hash.slice(0, 8)}</span>}
                     {suggestion.type === 'file' && <span className="block truncate text-[11px] text-muted-foreground">{suggestion.file.source} · {suggestion.file.path}</span>}
                   </span>
@@ -757,11 +712,11 @@ export function RoomMessageComposer({
               ))}
               {skillCatalog.error && <p role="alert" className="p-2 text-xs text-destructive">{skillCatalog.error}</p>}
               {noSkills && <p className="px-2 py-2 text-xs text-muted-foreground"><SkillMenuEmptyHint /></p>}
-              {suggestions.length === 0 && !fileLoading && !fileError && !(noSkills && mentionRange.trigger === '/') && (
+              {suggestions.length === 0 && !fileLoading && !fileError && !listingError && !(noSkills && mentionRange.trigger === '/') && (
                 <p className="px-2 py-2 text-xs text-muted-foreground">No matching agents or files.</p>
               )}
             </div>
-            {fileError && <p className="px-2 pb-2 text-xs text-destructive" role="alert">{fileError}</p>}
+            {(fileError || listingError) && <p className="px-2 pb-2 text-xs text-destructive" role="alert">{fileError || listingError}</p>}
           </ComposerSuggestions>
         )}
       </div>
@@ -875,26 +830,6 @@ function skillReferenceTextRange(doc: ProseMirrorNode, skill: ConversationInputS
 
 function fileReferenceKey(part: Pick<ConversationInputFileReferencePart, 'project_folder_id' | 'workspace_location_id' | 'relative_path'>): string {
   return `${part.project_folder_id}:${part.workspace_location_id}:${part.relative_path}`
-}
-
-function flattenFileTree(root: FileNode | null, source: ConversationInputFileSource & { workspaceLocationId: string }): FileCandidate[] {
-  if (!root) return []
-  // Every file the tree holds (the server bounds the tree itself): the query
-  // filters before the menu trims to what it shows, so no file is unreachable.
-  const files: FileCandidate[] = []
-  const visit = (node: FileNode) => {
-    if (node.type === 'file' && node.path !== '.') files.push({
-      projectFolderId: source.projectFolderId,
-      workspaceLocationId: source.workspaceLocationId,
-      source: source.label,
-      path: node.path,
-      name: node.name,
-      size: node.size ?? 0,
-    })
-    node.children?.forEach(visit)
-  }
-  visit(root)
-  return files
 }
 
 function docFromText(text: string, roster: Array<{ agent_id: string; label: string }>): JSONContent {

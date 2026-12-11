@@ -7,23 +7,36 @@ Provider configuration is database-backed and user-owned through
 `Credential` rows, linked by `model_providers.credential_id`, and exposed
 through APIs only as `has_api_key`.
 
+Opening the Provider editor initializes all fields from the latest saved configuration.
+Cancelling discards the draft, including any replacement key. The network picker
+keeps the saved binding visible as unavailable when its profile cannot be read.
+Selecting Direct explicitly clears the binding. The Space runtime
+default can be edited and saved once its read (including a retry) succeeds for the current
+Space. A successful empty result selects the native backend.
+
 Provider use in a space is explicit through `model_provider_space_grants`.
 Creating a provider auto-grants it to the active space. Granting a provider to
 another space lets eligible members of that space use it in runs, but only the
 provider owner can edit provider metadata or replace secret material. Active
 space default selection and provider `network_profile_id` are grant-level
-fields.
+fields. Editing a Provider's other fields leaves the network binding intact.
+An explicit network change updates the current Space's grant. A grant naming no profile falls back to the Provider's own profile only
+in the Space that profile belongs to (`providerNetworkBinding`,
+`personalLaunchContextDb` "routes a Provider's sends in another Space").
 `GET /api/v1/providers` lists a disabled provider (or a disabled grant) only
 to the provider's owner, so they can enable it again; nobody else sees it, a
 run never resolves it, and pickers use the client's `providersApi.usable()`,
 which keeps only enabled providers with an enabled grant.
 
 Auxiliary system tasks can bind to provider/model chains through
-`provider_task_policies`. The retrieval settings UI surfaces the retrieval
+`provider_task_policies` (`GET /api/v1/providers/task-policies`, which every member
+reads, is shared with the personal Assistant as `providers.task_policies`: the same
+rows, each attributed to the Space). The retrieval settings UI surfaces the retrieval
 tasks `retrieval_embedding`, `retrieval_rerank`, and
 `retrieval_query_rewrite` as space-scoped provider/model choices; owner/admin
 users edit these policies, while invocation still resolves credentials through
-the provider command store and pool/fallback path. Retrieval embedding dimension
+the provider command store and pool/fallback path. Chat, embedding and rerank resolve
+each fallback target when the preceding target exhausts its candidates. Retrieval embedding dimension
 is a normalized space setting; provider adapters map it to request parameters
 where supported and validate the returned vector length. Vectors are matched
 to inputs by position, so a batched adapter (Cohere) also refuses a batch that
@@ -50,7 +63,9 @@ policies. Embedding and rerank creation do not expose the chat provider
 `API protocol` selector; the selected preset owns the backend adapter type.
 Provider presets are server-owned under `server/src/modules/providers/presets/`
 and exposed through `GET /api/v1/providers/presets`. Frontend code consumes
-this catalog but does not hardcode vendor preset facts. `GET
+this catalog but does not hardcode vendor preset facts. A failed read offers a
+local retry. Each retrieval add flow requires a matching preset, while custom
+chat setup remains available when the vendor registry is loaded. `GET
 /api/v1/providers/vendors` serves the vendor registry itself — identity,
 protocol, capability flags, published endpoint, and whether a credential is
 required — and is the single source the web client and `providerSupportsTask`
@@ -111,7 +126,8 @@ a spend cap: `subscription_quota { warn_pct: 70, reserve_pct: 85 }`
 (`providers/subscriptionQuotaPolicy.ts`, `GET|PUT
 /api/v1/providers/subscription-quota-policy`, owner/admin to change through
 `provider.subscription_quota_policy.set`, shown on
-the Providers page). Past the reserve line Agent-triggered Room turns wait for
+the Providers page; the GET is shared with the personal Assistant as
+`providers.subscription_quota_policy`, attributed to the Space). Past the reserve line Agent-triggered Room turns wait for
 the window; a person's turns never do (`modules/rooms.md`, "Subscription quota
 gate").
 
@@ -148,7 +164,8 @@ path.
 Provider creation saves the connection without typed model IDs. The provider edit card
 requests the live model catalog and falls back to configured choices. Choosing Default
 clears the explicit model override. Save connection changes before selecting from its catalog.
-The Provider selector requests a fresh chat catalog when MiniMax is selected,
+The Provider selector waits for the selected provider’s vendor identity before
+requesting its model list. It requests a fresh chat catalog when MiniMax is selected,
 using the same official regional origin and the authorized Provider credential.
 It falls back to the configured catalog when discovery is unavailable. A new,
 unset model takes the first returned option; saved model selections remain pinned.
@@ -168,12 +185,110 @@ execution Host and installation; either Host kind qualifies, since the daemon
 receives a lease address rather than a credential. Provider API keys are never
 released into a runtime subprocess environment: the provider proxy resolves the
 real key server-side and forwards requests to the configured compatible URL
-using the selected provider grant's NetworkProfile.
+using the selected provider grant's NetworkProfile. A client disconnect
+cancels the upstream fetch, including while it is waiting for headers or body data.
+Subscription CONNECT tunnels allow up to 15 seconds to resolve the upstream host and establish its
+TCP connection. The deadline is cleared once the connection is established.
+Provider Proxy shutdown closes remaining client connections, including active
+HTTP requests and subscription tunnels.
 
-NetworkProfiles are space-scoped reusable routing profiles. They support
+NetworkProfiles are space-scoped reusable routing profiles; their list and
+detail reads (owner/admin) are shared with the personal Assistant, whose model
+never receives a profile's proxy URL or `NO_PROXY` list
+(`networkProfiles/personReads.ts`), as are the vendor and preset catalogs
+(`providers/personReads.ts`). They support
 `direct` and `http_proxy` modes. HTTP proxy URLs are not credential carriers;
 proxy URLs with embedded usernames or passwords are rejected. `NO_PROXY` values
 are applied to both server-side provider fetches and CLI subprocess proxy env.
+The formal profile delete (`networkProfileRepositoryIn(...).delete`) takes the
+Providers and then the grants that name the profile (`FOR NO KEY UPDATE`, by
+id) before the row its foreign keys null, the Provider → grant → profile order
+a send admission locks them in, so the two never deadlock: a delete arriving
+during an open admission waits for its commit, and the next admission refuses.
+A reference attached concurrently is serialized with the delete by one
+transaction-scoped key per profile, in one order — Provider, then the key,
+then grants. The delete takes the Providers naming the profile, then the key
+exclusively, then the grants (a Provider that came to name it between its
+Provider scan and the key is refused as a 409 conflict, to be retried, rather
+than locked out of order). The formal writers that name a profile on a grant
+(`grantProviderToSpace`, the create's grant) hold it shared in their write
+transaction and read the profile again (`lockNetworkProfileAttach`; gone: a
+validation error); `provider.update` and `provider.grant.set` admission
+(`operation.authorize`) holds the Provider row — `FOR NO KEY UPDATE`, the
+strength the writer's own `UPDATE` needs, as do `provider.delete`,
+`provider.credential.add`/`remove` and `provider.pool_config.update` — and then, before any grant
+write (including the default switch's `clearDefault`), the keys of the
+requested profile and of the profiles the Provider and its target grant name
+now (`holdNetworkProfileReferences`, by id). An attach either commits before
+the grant scan, which then locks it in order, or waits and is refused; sends
+never take the key. A locked Run-destination read (`loadRunProvider` with
+`lock`) takes the Provider and then its grant by separate statements, as the
+send gate does, never a join's `FOR SHARE OF` in the plan's row-mark order
+(`projectResearchCritiqueSendAdmissionDb`: two transactions at the operation
+entry — keeping, switching and default-switching a profile beside its delete,
+and the formal Provider delete beside the locked read). A caller judging several
+Providers' routes in one transaction — the personal Assistant's model-channel
+release (the receiving launch's Provider and every upstream reading Run's, in
+every Space the read drew on: the account read, lexical search, a continuation's
+bind or resume, the history tools) — never holds them Provider by Provider: inside
+`withProviderRouteHold` (`providers/routeHold.ts`) the locked route reads
+(`loadRunProvider`, `providerNetworkBinding` with `lock`, `holdProviderRoutes`)
+record the row versions they judge and take no lock, and the judgement ends with
+one phased hold — every Provider row, then every grant, then every network profile,
+`FOR SHARE`, each phase in id order across Spaces — the delete's own order, so a
+release waiting for one Provider's row holds no grant or profile a delete waits
+for. A version changed since it was judged refuses the commit (409,
+`ProviderRouteChangedError`; under REPEATABLE READ the hold fails with 40001 first).
+A launch's bind (`bindAttemptLaunchAfterResumeCheck`) does not fail its Run on it:
+the bind rolls back — nothing bound or recorded, no frame sent — and judges again
+from the start in a new transaction, at most `BIND_JUDGEMENTS` (3) times, answering
+that judgement as any first one (resumed, stale `model_sources_changed` with its
+retirement, stopped, or a newer session refused); a stop asked between two judgements
+is answered as a stop. A route still changing in every judgement judged nothing stale:
+it is refused as the retryable `model_route_unsettled` (`MODEL_ROUTE_UNSETTLED`, not a
+resume refusal and not retried by the Supervisor), keeping the vendor session, its
+retained Sources and the thread untouched with no frame sent, so the next turn resumes
+it (`personalLaunchContextDb` "judges a bind whose Provider route changed while judged
+again", "refuses a bind whose Provider route changes in every judgement as retryable",
+"answers a stop asked between two judgements"). The Web personal Assistant's
+conversation read (`GET /api/v1/me/assistant`) publishes that refusal to its owner
+as `latest_run.failure_code: "model_route_unsettled"` — the only public failure
+code (`PERSONAL_ASSISTANT_PUBLIC_FAILURE_CODES`), taken from the failed turn's
+`chat_completed`, never its error text, Provider, route or grant — and the panel
+says nothing was sent and the conversation is kept, so the person sends the message
+again; a new send is a new `request_id` in the same Session (`roomsDb` "tells the
+person a turn whose Provider route never settled may be resent"). A send whose POST
+queued the turn but whose receipt the browser lost is asked after on the next read
+(`?request_id=`, the id the browser minted): the read answers `request: { request_id,
+failed }` only for a turn that request queued in this conversation, and nothing else of
+it. Confirmed failed, the browser drops the id, so resending the same message is a new
+turn instead of replaying the failed one; a receipt still unknown (no `request`) or
+another turn's failure keeps it, so a retry stays idempotent (Chromium
+`personal-assistant.browser.mjs`). The final grants and the network
+profiles they name stay held to the commit (`personalRunModelDeepReadDb` "holds the
+receiving launch's Provider and every upstream reading Run's Provider in one phased
+order": the formal account read beside the formal profile delete, two Spaces). Every
+formal Provider writer holds at most one Provider row before its keys and grants, so
+none crosses that order.
+Every default switch of one Space — `provider.create`, `provider.update` and
+`provider.grant.set` making a Provider the default — first takes one
+transaction-scoped key for that Space (`model-provider-default:<space>`, in
+`clearDefault`, each path's first grant write), then clears only the grants
+still marked default: switches run one after another and leave one default,
+where with row locks alone a waiting switch would skip the old default once
+cleared and miss the one just committed. The key comes after the Provider and
+profile keys admission takes and before any grant row; the Provider delete
+takes no key (its Provider row, then that Provider's grants), so the orders do
+not cross (`projectResearchCritiqueSendAdmissionDb` "default switches of one
+Space", three writers on separate connections). Two writers of the same Provider
+queue on its row at admission: with only a share there, an `update` holding the
+Space key while it waits to write the Provider row and a `grant.set` holding the
+share while it waits for that key would deadlock (`projectResearchCritiqueSendAdmissionDb`
+"provider.update and provider.grant.set making the same Provider the default").
+For server-side fetches, a port-qualified entry matches only that port, including
+the URL scheme’s default port when the target omits it. Server-side proxied
+requests share a bounded pool of dispatchers keyed by proxy URL. Evicted
+dispatchers close after their in-flight requests finish.
 
 Provider calls emit best-effort observations to the append-only `usage` module.
 Managed API invocations record pi-ai's per-call token detail once at the
@@ -245,7 +360,135 @@ Whether a Provider call is a *local* egress (allowed while a Space's
    public address or public-looking name is external however it is declared.
    For a CLI runtime bound to the Provider, the endpoint judged is the
    compatible bridge URL the runtime will actually use.
-3. The model the call will run is not one the vendor serves from the cloud:
+3. The fetch reaches that endpoint directly: no network profile proxy carries
+   it. The route is the transport's own decision (`networkProfileRoute`,
+   `networkProfiles/transport.ts`, the one `fetchWithNetworkProfile` sends by,
+   `NO_PROXY` included); a proxied route is judged external
+   (`providerRouteDestination`), since the proxy resolves the target and
+   connects from its own network. Every gate that classifies a Provider send —
+   the invocation's egress check and send fence, the critique attempt and send
+   admission, the Daily Report, Reading revision and Note draft gates
+   (`providerNetworkRoute`, the grant's profile before the Provider's), and a
+   CLI runtime's proxy lease (`providerNetworkBinding`, its id and digest kept
+   on a local lease, compared again by the personal Assistant's release, its
+   lexical search and the provider proxy on every request) — reads that route;
+   a send target whose route no longer matches its profile is refused. The
+   judgements made before any lease exists — a Run's admission
+   (`executionControlSnapshots`), its context preparation
+   (`revalidateExecutionDestination`), the Delivery's egress authority and
+   `runDestination` — hold a destination judged local to the same route
+   (`routedRuntimeProviderDestination` / `classifyRoutedRunDestination`,
+   `runtimeContext/runDestination.ts`, on the endpoint
+   `runtimeProviderEndpoint` classifies), and a Run admitted local only (its
+   control snapshot allows no external egress to the Provider) is refused a
+   lease that would be external (`model_provider_route_not_local`) rather than
+   minted one. The Delivery a launch actually carries binds it too: its gate
+   records the destination it admitted (`invocation_deliveries.delivery_metadata_json`
+   `egress_destination`, `PgInvocationDeliveryAuthorizer`), and the lease for
+   that launch (`buildRemoteProviderBinding` with the Delivery's id,
+   `preparedDeliveryDestination`) is refused as `model_provider_route_not_local`
+   unless that Delivery was admitted to an external Provider — so an external
+   admission, a local Delivery and then an external lease never pass by the
+   earliest snapshot alone (`informationBriefingDestinationDb`). The provider
+   proxy admits each send after the request body and its pre-send checks (model,
+   pinned model, attribution) and immediately before the upstream fetch: the lease
+   itself still live (`ProviderProxyLeaseRegistry.isLive`: not revoked by id, Run or
+   Host, not expired — else 401 `provider_proxy_token_invalid`), checked before the
+   admission and again with no await before the fetch. The managed CLI lease
+   names the launch nonce that dispatch binds before handing the frame to
+   the Host. Its short admission transaction (`resolveProviderApiKey` with a
+   `ProviderSendAdmission`) takes the shared `runtime-egress-settings` advisory
+   lock for the Run's Space, then holds the Run `FOR SHARE` and requires
+   `running`. Claim, cancellation, requeue and settlement update that Run
+   before changing its attempts. If the lease depends on an Automation
+   credential grant, the transaction next holds a qualifying grant row
+   `FOR SHARE` through the canonical link from the verified root Run, including
+   for delegated and continuation Runs. The formal Automation archive and fire
+   paths hold the exclusive settings lock before their Automation and grant
+   rows. This send check only locks the grant row. A missing or revoked grant
+   returns 403 `provider_proxy_automation_grant_missing` before key resolution,
+   even if the bound launch and lease are still live. A request already admitted
+   can finish. Then the transaction takes Provider → Provider Space grant
+   → network profile in the established order. The Provider row and its grant are held
+   `FOR SHARE`, still enabled and still resolving to the target the lease was minted on
+   (`leaseSendBindingHolds` on the lease's `send_binding`: the same vendor type and
+   route, deployment, compatible endpoint and model — resolved by `providerLeaseModel`,
+   the mint's own resolution: the binding's, else the default, else the first non-blank
+   listed model trimmed; otherwise 403 `provider_proxy_binding_changed`, and a lease
+   minted without a binding sends nothing); then the network profile the grant (else
+   the Provider, only while that profile belongs to the lease's Space: NetworkProfiles are
+   Space-scoped, so a grant to another Space naming none — the formal grant's default —
+   goes direct there, as every other send path resolves it, never through the home
+   Space's proxy) names, held `FOR SHARE` (`providerNetworkBinding` with `lock`), and the
+   transport chosen from it (`leaseSendTransport`): a lease judged local only while that
+   profile is the one it was minted on, with the same digest, reaching the upstream
+   directly — then over `directFetch`, never turned into a proxied send; otherwise 403
+   `provider_proxy_route_changed` — and any other lease on the route that profile gives
+   now (a profile named but unreadable refuses). Once the route is known, the
+   managed CLI admission reads the latest committed attempt in the Run's Space.
+   It must be running, have no cancellation request, and still name the lease's
+   launch. The attempt read takes no row lock, since a resume bind may already
+   hold Provider routes before writing that attempt. This read orders the
+   admission with launch replacement or release, while the Run lock orders it
+   with cancellation and settlement. Refusal is 403
+   `provider_proxy_launch_inactive` even if the lease is still live.
+   The admission also checks the Space's current `external_egress_enabled`
+   before selecting the credential. Turning it off through Space Retrieval
+   Settings takes the exclusive side of the same advisory lock. An external
+   lease then gets 403 `provider_proxy_external_egress_disabled`. A local
+   lease can send while its bound route still holds and reaches the endpoint
+   directly. An external lease remains external if a profile edit makes its
+   route direct, since the lease did not establish the local model and redirect
+   guarantees. The request leaves on the chosen transport alone after the
+   commit, so an edit that moves the endpoint, reroutes the grant or profile, or
+   replaces the key is either seen by the admission or waits for it, and never sends
+   the new key to the old endpoint or the old route. A withdrawn grant or Provider
+   answers 404 `provider_proxy_credential_unavailable`, a pool without an active key
+   400. It holds no transaction while it waits for the body or the network; a send
+   admitted before a revocation committed stands (`personalLaunchContextDb` "admits
+   each Proxy send after its body": a slow body with a revoke, an expiry and a formal
+   endpoint and key update; "chooses each Proxy send's route in the admission
+   transaction": an uncommitted profile or grant change the admission waits on, for a
+   local and an external lease; "cuts off new Proxy sends at durable
+   cancellation": a pending cancel, a terminal Run, an unbound or replaced
+   launch, and an admitted request that finishes).
+   `informationBriefingDestinationDb` covers a launched Delivery, the settings
+   change racing a new request, a local direct route, and a request already
+   admitted that finishes. Leases without a launch
+   binding keep their existing admission. Subscription CONNECT uses its own
+   lease registry. A send judged direct names an explicit direct dispatcher
+   (`directFetch`: `fetchWithNetworkProfile`'s direct route, a local proxy
+   lease, the default provider transport), never the process's global
+   dispatcher, which an environment proxy (`NODE_USE_ENV_PROXY`,
+   `HTTP_PROXY`) may replace.
+
+   Space external egress is also judged at the Run/Delivery boundary and constrains
+   what destination a lease can be minted for. At mint, `authorizeCredentialSpend`
+   identifies which leases depend on the live Automation grant. For a bound
+   launch, the proxy uses the resulting root Run ID to look up the current
+   grant on every send. A separate managed setup authorization, such as a
+   confirmed Gmail digest, retains its own policy.
+
+   The personal Assistant's retained context has a separate release boundary.
+   [ADR 0013 decision 15](../decisions/0013-personal-team-content-boundary.md#cross-space-reading)
+   places the recheck at queueing and resume bind. Live account and history
+   reads check what they release to the launch. If a source Space turns off
+   model egress or the person loses a source grant after bind, that change
+   governs later releases and resumes. A later request from the same bound
+   launch can still pass proxy admission with context already released to
+   it, as long as its own send checks pass. The external egress switch at
+   this admission belongs to the Run's Space.
+
+   Resume bind takes the personal Assistant's per-person lock, then the host
+   thread and Session, before checking the retained source Spaces in Space-ID
+   order and writing the attempt. Account delivery also takes the per-person
+   lock, fences all consulted Spaces before its read snapshot, and locks the
+   Session before the Run. Proxy admission takes the Run's Space
+   settings lock and the Run first. Reusing the locked resume check there
+   would invert that order. A per-send retained-context policy would need a
+   launch-specific dependency check and a lock order shared with those
+   release paths, including all contributing Spaces.
+4. The model the call will run is not one the vendor serves from the cloud:
    Ollama's `-cloud`/`:cloud` models are forwarded by a local daemon to the
    vendor's hosted service and are external.
 
@@ -398,6 +641,39 @@ its step-by-step implementation and historical test logs remain in Git history.
 This guide and the linked owning module guides retain the current behavior,
 permissions and supported limits; the retired plan is not an active work queue.
 
+A call whose egress policy carries a send fence (`RetrievalEgressPolicy.authorizeSend`) runs it at
+each physical fetch of chat, embedding and rerank (`providerSend`, `providers/invocation/invocation.ts`),
+on the `ProviderSendTarget` that fetch uses: the `InvocationTarget`'s Provider, base URL, deployment,
+network profile id and `network_profile_digest` (`networkProfileDigest`: the resolved mode, proxy,
+bypass list and enabled flag, without the proxy address), the physical endpoint and the request's
+model. When the fence resolves, the fetch starts in the same continuation; nothing holds a lock across
+the network, so a later revocation refuses only the next send. A guarded fetch never follows a redirect
+— `redirect: "manual"` overrides the SDK's options on the default dispatcher, a network profile's
+proxy and its bypass alike — and a 3xx answer fails as `provider_redirect_refused`. A fence refusal is
+`provider_send_refused` (`ProviderSendRefusedError`, carrying the fence's own error as `refusal`). The
+invocation keeps the first refusal of an attempt and rethrows it in place of the error the Provider SDK
+wraps the failed fetch in, so neither becomes `provider_network_error`: both are permanent, with no
+same-key or network retry, no next key, no structured correction and no fallback Provider, and no pool
+key is marked failed. `runBoundedProviderTask` settles them under the same codes (also used for a
+refusal of its attempt gate, `authorizeAttempt`, and for the invocation's own pre-send
+`retrieval_egress_denied`), which the Run finalization keeps as stable failure reasons. Only a gate's
+verdict is a refusal (`isSendFenceVerdict`: an error with a 4xx status, or `JobEffectLeaseLost`, which
+keeps its lost-claim meaning); a fence or attempt gate that throws anything else — a database error
+included — is `provider_send_admission_failed` (nothing sent, transient) or its own error, never
+`provider_send_refused`. Unguarded calls keep the ordinary resilience path.
+
+On managed `project.summary.search` and `project.summary.brief` calls,
+every physical fetch rechecks the Space egress setting, the instructing
+person's account and Space and Run Project authority, and the active tool
+launch. When rerank or synthesis uses a Project summary, managed tools and
+Ask Space Think / Project Brief Jobs pin its exact publication, candidate text
+and cited Source ownership rows (including a cited Knowledge Source's root and
+`sources` row, each walked Claim's root, `claims` row and `claim_sources`
+edges, and each walked Artifact's owning Project and `artifacts` row) and recheck indirect Source consent for the
+actual route in the same transaction. See the
+[retrieval guide](../architecture/CONTEXT_AND_RETRIEVAL_LAYER.md#managed-project-summary-tool-sends)
+for the lock order and reply checks.
+
 Bounded durable owners can pass `single_attempt: true` to chat/messages
 invocation (or `singleAttempt` to `runBoundedProviderTask`). This permits one
 physical attempt only: no same-key retry, key rotation, provider/task fallback,
@@ -405,3 +681,8 @@ or structured-output correction call. Failure/usage ledger handling remains
 canonical. Omitted options preserve the existing resilience behavior. The
 private Research query-evaluation owner uses this to keep unknown sends fenced;
 its retained REST migration is not yet connected.
+
+
+Usage breakdowns compute the page, group count and grand totals in one PostgreSQL grouping
+operation over the viewer's authorized events. Dimension choices share one full-access input
+set. After a local instance identity exists, metering reads it without updating its singleton row.

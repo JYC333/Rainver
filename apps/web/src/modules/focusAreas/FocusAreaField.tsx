@@ -14,11 +14,13 @@ export function FocusAreaField({
   targetId,
   focusAreaId,
   canEdit,
+  compact = false,
   onChanged,
 }: {
   targetKind: 'object' | 'project'
   targetId: string
   focusAreaId: string | null | undefined
+  compact?: boolean
   canEdit: boolean
   onChanged: (focusAreaId: string | null) => void
 }) {
@@ -80,15 +82,19 @@ export function FocusAreaField({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
       <span>{t('focus_area.label')}</span>
-      <Select
-        ariaLabel={t('focus_area.label')}
-        size="sm"
-        className="w-44 max-w-full"
-        options={options}
-        value={value}
-        onChange={(next) => { void change(next) }}
-        disabled={!canEdit || loading || failed || saving || (!value && areas.every((area) => area.archived_at !== null))}
-      />
+      {compact && !canEdit ? (
+        <span>{options.find(option => option.value === value)?.label}</span>
+      ) : (
+        <Select
+          ariaLabel={t('focus_area.label')}
+          size="sm"
+          className={compact ? 'w-32 max-w-full' : 'w-44 max-w-full'}
+          options={options}
+          value={value}
+          onChange={(next) => { void change(next) }}
+          disabled={!canEdit || loading || failed || saving || (!value && areas.every((area) => area.archived_at !== null))}
+        />
+      )}
       {canEdit && !loading && !failed && areas.every((area) => area.archived_at !== null) && (
         <SpaceLink to="/knowledge/domains" className="text-accent-foreground hover:underline">{t('focus_area.create')}</SpaceLink>
       )}

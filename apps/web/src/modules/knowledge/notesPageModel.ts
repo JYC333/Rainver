@@ -95,7 +95,7 @@ export function writeTabs(scopeKey: string, ids: string[]) {
   try { sessionStorage.setItem(tabsKey(scopeKey), JSON.stringify(ids)) } catch { /* ignore */ }
 }
 
-export function hideArchivedOrDeletedNotes(notes: NoteSummary[]) {
+export function hideArchivedOrDeletedNotes<T extends Pick<NoteSummary, 'status'>>(notes: T[]) {
   return notes.filter(note => note.status !== 'archived' && note.status !== 'deleted')
 }
 

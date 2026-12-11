@@ -3,7 +3,8 @@ import {HttpError} from '../routeUtils/common.js';
 import type {ServerConfig} from '../../config.js';
 import {loadRunProvider,classifyRunDestination} from '../runtimeContext/runDestination.js';
 import {ProjectResearchExecutionProfileService} from './executionProfileService.js';
-import {loadSourceConnectionIdsForTargets,readableSourceConnectionIds,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
+import {readableSourceConnectionIds,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
+import {lineageConnectionIds} from '../retrieval/objectSourceConnections.js';
 import {assertSourceEgressAllowedForDestination} from '../sources/sourcePromptEgress.js';
 import type {SourceConnectionRow} from '../sources/sourceRepositoryRows.js';
 import {sourceItemFullContentReadClause} from '../sources/sourceItemAccess.js';
@@ -27,7 +28,7 @@ export async function assertResearchProviderSourceEgress(db:Queryable,config:Ser
  const sources=ids.length?(await db.query<{connection_id:string|null}>(`SELECT connection_id FROM source_items item WHERE item.space_id=$1 AND item.id=ANY($2::varchar[]) AND item.deleted_at IS NULL AND ${sourceItemFullContentReadClause('item','$3')}`,[identity.spaceId,ids,identity.userId])).rows:[];
  if(sources.length!==ids.length)throw new HttpError(404,'Research source material is no longer readable');
  const connections=new Set(sources.flatMap(source=>source.connection_id?[source.connection_id]:[]));
- for(const group of (await loadSourceConnectionIdsForTargets(db,identity.spaceId,'note',noteIds)).values())for(const id of group)connections.add(id);
+ for(const id of await lineageConnectionIds(db,identity.spaceId,[...new Set(noteIds)].map(id=>({resource_type:'space_object',id}))))connections.add(id);
  for(const id of pinnedConnectionIds)connections.add(id);
  for(const id of [...connections].sort()){
   const source=(await db.query<SourceConnectionRow>("SELECT * FROM source_connections WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL AND status<>'archived' FOR SHARE",[id,identity.spaceId])).rows[0];

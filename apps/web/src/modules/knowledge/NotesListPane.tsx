@@ -1,9 +1,11 @@
 import { Plus } from 'lucide-react'
-import type { NoteCollection, NoteSummary } from '../../types/api'
+import type { NoteCollection, NoteTreeEntry } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
 import { fmt } from './notesPageModel'
+
+type NoteListRow = NoteTreeEntry & { excerpt?: string | null }
 
 export function NotesListPane({
   loading, hasSpace, hasCollections, collection, notes, searching, creating, canCreateNote,
@@ -13,7 +15,7 @@ export function NotesListPane({
   hasSpace: boolean
   hasCollections: boolean
   collection: NoteCollection | null
-  notes: NoteSummary[]
+  notes: NoteListRow[]
   /** True while the list is a search result over the whole surface rather than
    * one folder's contents. */
   searching: boolean
@@ -23,7 +25,7 @@ export function NotesListPane({
   onNew: () => void
   titleFor: (id: string) => string
   /** Which folders a note lives in — shown on search results, which span them. */
-  folderNamesFor: (note: NoteSummary) => string[]
+  folderNamesFor: (note: NoteTreeEntry) => string[]
 }) {
   if (loading) return <div className="p-6"><Skeleton className="h-32 w-full" /></div>
 

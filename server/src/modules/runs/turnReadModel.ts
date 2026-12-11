@@ -1,13 +1,14 @@
 import { runModelSelection } from "./runModelSelection.js";
-import type { RunTurn } from "@rainver/protocol";
+import { TurnOutputRefSchema, type RunTurn } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { actionPreviewsForViewerChecked, loadProjectChatActionPreviews, sharedActionPreviews } from "../agents/projectChatActionPreviews.js";
 import { sharedHostConnectionRegistry } from "../hosts/connectionRegistry.js";
 import { readDelegationQueueWait } from "../agentGroups/delegationScheduling.js";
+import { linkedOutputRefs, loadTurnOutputs } from "./turnOutputs.js";
 import {
   appendActionPreviewParts,
-  projectHostThreadTurn,
-  projectRunEventTurn,
+  createHostTurnProjector,
+  createRunTurnProjector,
   type HostThreadEventRow,
   type RunEventRow,
 } from "./turnProjection.js";
@@ -30,9 +31,10 @@ export async function loadRunTurn(
    * (an owner-only draft, an Agent persona) is shown to that person alone,
    * never to another reader of the Run. Without a viewer only shared cards remain.
    */
-  input: { spaceId: string; runId: string; viewerUserId?: string | null },
+  input: { spaceId: string; runId: string; viewerUserId?: string | null; includeResultVersion?: boolean },
   /** Whether a host has queued this Run's launch behind another writer of its directory. */
   waitingForWorkspace: (runId: string) => boolean = (runId) => sharedHostConnectionRegistry.isWaitingForWorkspace(runId),
+  eventCursor = new TurnEventCursor(),
 ): Promise<RunTurn | null> {
   const run = await db.query<{
     id: string;
@@ -49,39 +51,29 @@ export async function loadRunTurn(
     parent_run_id: string | null;
     delegation_id: string | null;
     updated_at: string | Date | null;
+    result_attempt_id: string | null;
+    result_ended_at: string | Date | null;
   }>(
-    `SELECT id, host_task_thread_id, status, updated_at, error_message, model_override_json, parent_run_id, delegation_id,
+    `SELECT runs.id, host_task_thread_id, status, updated_at, error_message, model_override_json, parent_run_id, delegation_id,
+            result.attempt_id AS result_attempt_id, result.ended_at AS result_ended_at,
             error_json->>'error_code' AS error_code,
             error_json->>'authorization_request_id' AS authorization_request_id,
             (error_json->>'supervisor_review' = 'true') AS supervisor_review,
             (status = 'queued' AND output_json ? 'waiting_for_quota') AS quota_wait,
             (status = 'queued' AND output_json ? 'waiting_for_turn') AS turn_wait,
             (model_override_json->'chat_turn'->>'schema_version' = 'chat_turn.v1') AS is_chat_turn
-       FROM runs WHERE id = $1 AND space_id = $2`,
+       FROM runs
+       LEFT JOIN LATERAL (
+         SELECT id AS attempt_id, ended_at FROM run_attempts
+         WHERE run_id = runs.id AND space_id = runs.space_id ORDER BY attempt_number DESC LIMIT 1
+       ) result ON true
+       WHERE runs.id = $1 AND runs.space_id = $2`,
     [input.runId, input.spaceId],
   );
   const row = run.rows[0];
   if (!row) return null;
   const queueWait = row.quota_wait || row.turn_wait ? null
     : await readDelegationQueueWait(db, { ...row, space_id: input.spaceId });
-
-  // Always the whole turn. A partial read cannot be applied to what a client
-  // already holds — part indices restart at 0, the reply and the Proposals
-  // are appended unconditionally, and a tool call whose start fell before the
-  // cursor would arrive a second time. A reconnecting client asks for the
-  // turn again; a turn is small.
-  //
-  // A retried Run is read from its latest attempt only. An earlier attempt
-  // stopped part-way: its tool calls never finished and its failure is not
-  // this turn's, so folding it in would show work as still running that no
-  // process is doing.
-  const projection = row.host_task_thread_id
-    ? projectHostThreadTurn(await loadHostThreadRows(db, row.host_task_thread_id, input.runId),
-        { replyText: await loadReplyText(db, input.spaceId, input.runId) })
-    : projectRunEventTurn(
-        await loadRunEventRows(db, input.spaceId, input.runId),
-        { replyText: await loadReplyText(db, input.spaceId, input.runId) },
-      );
 
   // `chat_completed` is written to `run_events` for every chat turn, whichever
   // host it ran on — so the host projection, which only sees
@@ -93,7 +85,15 @@ export async function loadRunTurn(
     ? await loadChatCompletion(db, input.spaceId, input.runId)
     : null;
 
-  const statusState = turnState(row.status, chatCompleted, Boolean(row.is_chat_turn));
+  // Observe chat completion before freezing the log watermark and reading the message:
+  // a finalization committed during a long first replay is picked up on the next poll.
+  const log = await eventCursor.read(db, input.spaceId, row.id, row.host_task_thread_id);
+  const reply = await loadReply(db, input.spaceId, input.runId);
+  const projection = log.snapshot(reply?.content, reply?.outputRef);
+
+  const statusState = chatReplyPending(row.status, row.error_code, chatCompleted, Boolean(row.is_chat_turn))
+    ? "working" as const
+    : turnState(row.status, chatCompleted, Boolean(row.is_chat_turn));
   // A running Run whose host has queued its launch behind another Run writing
   // the same directory has not started. Shown through the blocked rendering
   // so the reader sees why nothing is happening; it clears on its own once
@@ -151,75 +151,98 @@ export async function loadRunTurn(
     decidable_by_user_id: preview.decidable_by_user_id ?? null,
   })));
 
+  // Which output links a reader can open, decided before any click.
+  const outputRefs = input.viewerUserId ? linkedOutputRefs(withPreviews.parts) : [];
+  const outputs = outputRefs.length > 0
+    ? await loadTurnOutputs(db, { spaceId: input.spaceId, runId: row.id, viewerUserId: input.viewerUserId!, refs: outputRefs })
+    : [];
+
   return {
     schema_version: "run_turn.v1",
     run_id: row.id,
     model_selection: runModelSelection(row.model_override_json, row.status),
     state,
+    ...(input.includeResultVersion !== false && !reply && (state === "done" || state === "failed") && row.result_attempt_id && row.result_ended_at ? {
+      result_version: { attempt_id: row.result_attempt_id, revision: `${row.status}:${new Date(row.result_ended_at).toISOString()}` },
+    } : {}),
     source: withPreviews.source,
     parts: withPreviews.parts,
     blocked_on: blockedOn,
     ...(queueWait ? { queue_wait_reason: queueWait } : {}),
     cursor: withPreviews.cursor,
     updated_at: isoDate(row.updated_at),
+    ...(outputs.length > 0 ? { outputs } : {}),
   };
 }
 
-/**
- * Rows of the Run's latest attempt only. A row without an attempt was
- * written before the Run had one, so it counts as the first.
- */
-const LATEST_ATTEMPT_SQL = (table: string, runParam: string) =>
-  `COALESCE(${table}.attempt_number, 1) = (
-     SELECT COALESCE(MAX(latest.attempt_number), 1) FROM ${table} latest WHERE latest.run_id = ${runParam}
-   )`;
+/** One live connection keeps its fold. Reconnects and retries build it from the durable log. */
+export class TurnEventCursor {
+  private key = "";
+  private head = -1;
+  private attempt = 1;
+  private host = createHostTurnProjector();
+  private managed = createRunTurnProjector();
 
-async function loadHostThreadRows(
-  db: Queryable,
-  threadId: string,
-  runId: string,
-): Promise<HostThreadEventRow[]> {
-  // Scoped to this Run: a host thread outlives one turn, carrying every turn
-  // the conversation ever dispatched into it.
-  const result = await db.query<HostThreadEventRow>(
-    `WITH ranked_events AS (
-       SELECT *, row_number() OVER (
-         PARTITION BY tool_call_id, (event_type = 'tool_activity_finished' AND status IS NULL
-           AND tool_call_id IS NOT NULL AND tool_name IS NULL AND tool_kind IS NULL AND tool_input_summary IS NULL AND tool_result_summary IS NOT NULL)
-         ORDER BY event_index DESC
-       ) AS output_rank
-       FROM host_thread_events
-       WHERE host_task_thread_id = $1 AND run_id = $2
-         AND ${LATEST_ATTEMPT_SQL("host_thread_events", "$2")}
-     )
-     SELECT event_index, event_type, text, tool_call_id, tool_name,
-            tool_input_summary, tool_kind, tool_result_summary, tool_details_json, status
-       FROM ranked_events
-      WHERE NOT (event_type = 'tool_activity_finished' AND status IS NULL
-        AND tool_call_id IS NOT NULL AND tool_name IS NULL AND tool_kind IS NULL AND tool_input_summary IS NULL AND tool_result_summary IS NOT NULL)
-        OR output_rank = 1
-      ORDER BY event_index ASC
-      LIMIT 2000`,
-    [threadId, runId],
-  );
-  return result.rows;
-}
+  constructor(private readonly pageSize = 500) {}
 
-async function loadRunEventRows(
-  db: Queryable,
-  spaceId: string,
-  runId: string,
-): Promise<RunEventRow[]> {
-  const result = await db.query<RunEventRow>(
-    `SELECT event_index, event_type, status, summary, error_code, error_message, metadata_json
-       FROM run_events
-      WHERE space_id = $1 AND run_id = $2
-        AND ${LATEST_ATTEMPT_SQL("run_events", "$2")}
-      ORDER BY event_index ASC
-      LIMIT 2000`,
-    [spaceId, runId],
-  );
-  return result.rows;
+  async read(db: Queryable, spaceId: string, runId: string, threadId: string | null) {
+    const table = threadId ? "host_thread_events" : "run_events";
+    const key = JSON.stringify([spaceId, runId, threadId]);
+    if (this.key !== key) {
+      this.key = key;
+      this.reset(1);
+    }
+    // Both writers serialize event indexes before commit. Late events from a superseded
+    // attempt still advance the log watermark, without entering the current attempt's parts.
+    const { rows: [version] } = await db.query<{ attempt: number | null; head: number | null }>(
+      `SELECT MAX(attempt_number) AS attempt, MAX(event_index) AS head FROM ${table}
+        WHERE run_id=$1 AND event_index>$2`, [runId, this.head]);
+    if (version!.attempt !== null && version!.attempt > this.attempt) this.reset(version!.attempt);
+    const end = version!.head ?? this.head;
+    while (this.head < end) {
+      const scope = threadId ?? spaceId;
+      const params = [scope, runId, this.attempt, this.head, end, this.pageSize];
+      const where = `WHERE ${threadId ? "host_task_thread_id" : "space_id"}=$1 AND run_id=$2
+        AND COALESCE(attempt_number,1)=$3 AND event_index>$4 AND event_index<=$5
+        ORDER BY event_index LIMIT $6`;
+      if (threadId) {
+        // A tool can replace its pending output many times before it finishes. Fold the
+        // first and last equivalent snapshots in each raw page, preserving the page watermark.
+        const { rows } = await db.query<HostThreadEventRow & { raw_count: number }>(
+          `WITH page AS (
+             SELECT event_index,event_type,text,tool_call_id,tool_name,tool_input_summary,tool_kind,
+               tool_result_summary,tool_details_json,status,launch_id,
+               (event_type='tool_activity_finished' AND (status IS NULL OR status IN ('in_progress','pending'))
+                AND tool_call_id IS NOT NULL AND tool_result_summary IS NOT NULL) AS output_snapshot
+             FROM host_thread_events ${where}
+           ), ranked AS (
+             SELECT *,min(event_index) OVER output_group AS first_output,max(event_index) OVER output_group AS last_output,
+               (count(*) OVER ())::int AS raw_count FROM page
+             WINDOW output_group AS (PARTITION BY output_snapshot, tool_call_id, status, tool_name, tool_kind,
+                                      tool_input_summary, tool_details_json)
+           )
+           SELECT event_index,event_type,text,tool_call_id,tool_name,tool_input_summary,tool_kind,tool_result_summary,
+             tool_details_json,status,launch_id,raw_count FROM ranked
+           WHERE NOT output_snapshot OR event_index IN (first_output,last_output) ORDER BY event_index`, params);
+        this.host.append(rows);
+        this.head = rows[0]?.raw_count === this.pageSize ? rows.at(-1)!.event_index : end;
+      } else {
+        const { rows } = await db.query<RunEventRow>(
+          `SELECT event_index,attempt_number,event_type,status,summary,error_code,error_message,metadata_json
+            FROM run_events ${where}`, params);
+        this.managed.append(rows);
+        this.head = rows.length === this.pageSize ? rows.at(-1)!.event_index : end;
+      }
+    }
+    return threadId ? this.host : this.managed;
+  }
+
+  private reset(attempt: number) {
+    this.attempt = attempt;
+    this.head = -1;
+    this.host = createHostTurnProjector();
+    this.managed = createRunTurnProjector();
+  }
 }
 
 /**
@@ -255,14 +278,17 @@ export async function loadChatCompletion(
  * stream and is never persisted there. What survives is the assistant message
  * the Run finalized into, which is this Run's reply by `messages.run_id`.
  */
-async function loadReplyText(db: Queryable, spaceId: string, runId: string): Promise<string | null> {
-  const result = await db.query<{ content: string }>(
-    `SELECT content FROM messages
+async function loadReply(db: Queryable, spaceId: string, runId: string): Promise<{ content: string; outputRef?: string } | null> {
+  const result = await db.query<{ content: string; output_ref: unknown }>(
+    `SELECT content, metadata_json->>'output_ref' AS output_ref FROM messages
       WHERE space_id = $1 AND run_id = $2 AND role = 'assistant'
       LIMIT 1`,
     [spaceId, runId],
   );
-  return result.rows[0]?.content ?? null;
+  const row = result.rows[0];
+  if (!row) return null;
+  const ref = TurnOutputRefSchema.safeParse(row.output_ref);
+  return { content: row.content, outputRef: ref.success ? ref.data : undefined };
 }
 
 /**
@@ -319,6 +345,27 @@ export function turnState(
       // called finished sends a reader after a reply that is not there.
       return "working";
   }
+}
+
+/**
+ * A failed chat turn whose reply is still being written.
+ *
+ * `verification_failed` is the one failure that keeps the runtime's reply:
+ * the Run is published `failed` first, and `finalizeChatTurn` saves the reply
+ * (with its output ref) afterwards. Calling the turn over before
+ * `chat_completed` would send the client to read a reply that is not there
+ * yet. The wait is bounded: the terminal-chat sweep appends `chat_completed`
+ * for every terminal chat Run, as `failed` after
+ * `MAX_CHAT_FINALIZATION_ATTEMPTS`. Other failures save no direct-chat reply
+ * and stay failed at once, as `turnState` says.
+ */
+export function chatReplyPending(
+  status: string,
+  errorCode: string | null,
+  chatCompleted: "succeeded" | "failed" | null,
+  isChatTurn: boolean,
+): boolean {
+  return isChatTurn && status === "failed" && errorCode === "verification_failed" && chatCompleted === null;
 }
 
 /** What a Run that failed silently is telling us, from its status alone. */

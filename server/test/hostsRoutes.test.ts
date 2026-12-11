@@ -766,6 +766,27 @@ describe("hosts routes", () => {
       payload: { diff: "diff --git a/x b/x\n" },
     });
     expect(noAuth.statusCode).toBe(401);
+
+    // After 0034 a Host whose recorded daemon predates the floor is refused
+    // before anything is stored: a recovery replay already in flight across
+    // the upgrade sends no new hello, so the upload itself is checked. 403 is
+    // transient to every released daemon, so the copy stays for the update.
+    await db.pool.query("UPDATE hosts SET daemon_version = $2 WHERE id = $1", [hostA.hostId, "0.4.10+local-30926864448c"]);
+    const artifactsBefore = (await db.pool.query("SELECT count(*)::int AS n FROM artifacts WHERE run_id = $1", [runId])).rows[0].n;
+    for (const [path, payload] of [
+      ["outputs", { launch_id: launchId2, files: [{ name: "late.md", content: "# replayed" }] }],
+      ["diff", { launch_id: launchId2, diff: "diff --git a/y b/y\n+late\n" }],
+    ] as const) {
+      const outdated = await app.inject({
+        method: "POST",
+        url: `/api/v1/hosts/me/runs/${runId}/${path}`,
+        headers: { authorization: `Bearer ${hostA.token}` },
+        payload,
+      });
+      expect(outdated.statusCode, outdated.body).toBe(403);
+      expect(outdated.json().code).toBe("daemon_outdated");
+    }
+    expect((await db.pool.query("SELECT count(*)::int AS n FROM artifacts WHERE run_id = $1", [runId])).rows[0].n).toBe(artifactsBefore);
   });
 
   it("authenticates a real WebSocket hello and records a heartbeat", async (ctx) => {
@@ -885,6 +906,23 @@ describe("hosts routes", () => {
     expect(heartbeatAck.runtime_probes).toEqual(expect.arrayContaining([
       expect.objectContaining({ runtime_key: "opencode" }),
     ]));
+
+    const runId = randomUUID(), launchId = randomUUID();
+    const report = {
+      id: randomUUID(), generation: 1, branch: "rainver/workspace-fixture",
+      start_commit: "a".repeat(40), target_ref: "refs/heads/dev", launch_sequence: 7,
+    };
+    const completion = sharedHostConnectionRegistry.dispatchLaunch(hostId, runId, { argv: ["fixture"] },
+      undefined, undefined, undefined, null, launchId);
+    socket.send(JSON.stringify({
+      type: "complete", run_id: runId, launch_id: launchId, exit_code: 0, timed_out: false, error: null,
+      execution_workspace: report,
+      execution_workspace_reports: [{ ...report, id: randomUUID(), workspace_location_id: randomUUID() }],
+    }));
+    await expect(completion).resolves.toMatchObject({
+      execution_workspace: report,
+      execution_workspace_reports: [expect.objectContaining({ launch_sequence: 7 })],
+    });
 
     const closed = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve()));
     socket.close();
@@ -1108,6 +1146,43 @@ describe("hosts routes", () => {
     });
     expect(rejection.frame).toMatchObject({ type: "error", detail: "invalid_token" });
     expect(rejection.code).toBe(1008);
+  });
+
+  /**
+   * The daemon from before migration 0034 replays its kept delivery copies at
+   * each `hello_ack`, by rules that may remove a copy the server never
+   * confirmed. Its reconnect after the upgrade must end at the refusal: no
+   * acknowledgement reaches it, whatever build id it reports.
+   */
+  it("never acknowledges a reconnecting daemon from before 0034's recovery rules", async (ctx) => {
+    if (!db.available || !app) return ctx.skip();
+    __setAuthRepositoryForTests(stubAuth());
+    const issue = await app.inject({
+      method: "POST",
+      url: "/api/v1/hosts/pairing-codes",
+      headers: { cookie: authCookie(OWNER_TOKEN) },
+      payload: { name: "Pre-0034 Daemon Host" },
+    });
+    const register = await app.inject({
+      method: "POST",
+      url: "/api/v1/hosts/register",
+      payload: { pairing_code: issue.json().pairing_code, ...HELLO_INFO },
+    });
+    const { token } = register.json();
+    // The forms `daemonVersion()` reports: the release, and a build within the 32-character column.
+    for (const daemonVersion of ["0.4.10", "0.4.10+local-30926864448c"]) {
+      const socket = hostSocket(token);
+      const outcome = await new Promise<{ frames: Array<Record<string, unknown>>; code: number; reason: string }>((resolve, reject) => {
+        const frames: Array<Record<string, unknown>> = [];
+        socket.addEventListener("open", () => socket.send(JSON.stringify({ type: "hello", token, ...HELLO_INFO, daemon_version: daemonVersion })));
+        socket.addEventListener("message", (event) => frames.push(JSON.parse(String(event.data))));
+        socket.addEventListener("close", (event) => resolve({ frames, code: event.code, reason: event.reason }));
+        setTimeout(() => reject(new Error("timed out waiting for the outdated-daemon close")), 5000);
+      });
+      expect(outcome.frames.map((frame) => frame.type), daemonVersion).not.toContain("hello_ack");
+      expect(outcome.code).toBe(1008);
+      expect(outcome.reason).toBe("daemon_outdated");
+    }
   });
 
   /**

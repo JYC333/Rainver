@@ -49,7 +49,6 @@ export const evolutionBundleMembers = pgTable("evolution_bundle_members", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_evolution_bundle_members_bundle_position").using("btree", table.bundleId.asc().nullsLast(), table.position.asc().nullsLast()),
-	index("ix_evolution_bundle_members_proposal_id").using("btree", table.proposalId.asc().nullsLast()),
 	uniqueIndex("uq_evolution_bundle_members_proposal").using("btree", table.proposalId.asc().nullsLast()),
 	foreignKey({
 			columns: [table.bundleId],

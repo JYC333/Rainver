@@ -303,6 +303,13 @@ const projectSourceBind = z.object({
 }).passthrough();
 // Owner-private Gmail monitor drafted by an Agent; the schema is the protocol's (criteria bounds included).
 const gmailMonitorCreate = GmailMonitorProposalPayloadSchema;
+export const projectMemberMailboxRequestSchema = z.object({
+  request_id: z.string().uuid(),
+  project_id: z.string(),
+  requester_id: z.string(),
+  user_id: z.string(),
+  role: z.enum(["viewer", "member", "owner"]),
+}).strict();
 const sourceBackfillStart = z.object({ proposal_type:z.literal("source_backfill_start"),action_id:z.literal("source.backfill.propose_start"),source_channel_id:z.string().min(1),source_backfill_plan_id:z.string().min(1),strategy_json:z.record(z.unknown()),quota_policy_json:z.record(z.unknown()) }).passthrough();
 
 /**
@@ -320,11 +327,14 @@ const researchHistoryExtend = z.object({
   max_items: z.number().int().min(1),
 }).passthrough();
 
+// A definition drafted on an active Brief records that version and may keep
+// its goal (`composeDefinitionBrief`); the published Brief still needs one.
 const projectBriefPublish = z.object({
   proposal_type: z.literal("project_brief_publish"),
   action_id: z.literal("project.propose_definition"),
   project_id: z.string().min(1),
-  goal: z.string().min(1),
+  goal: z.string().min(1).optional(),
+  base_brief_version_id: z.string().min(1).nullable().optional(),
 }).passthrough();
 
 const researchQueryStrategyActivation = z.object({
@@ -431,6 +441,7 @@ const ProposalPayloadSchema = z.discriminatedUnion("proposal_type", [
   GmailDigestProposalPayloadSchema,
   GmailSetupProposalPayloadSchema,
   GmailDelegationProposalPayloadSchema,
+  projectMemberMailboxRequestSchema.extend({ proposal_type: z.literal("project_member_mailbox_approval") }),
   GmailPrivateReadProposalPayloadSchema,
   GmailPrivateCheckProposalPayloadSchema,
   projectBriefPublish,

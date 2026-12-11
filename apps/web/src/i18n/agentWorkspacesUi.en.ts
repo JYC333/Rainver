@@ -78,7 +78,13 @@ export const agentWorkspacesUiEn = {
       parent: 'Adopted by parent',
       parent_unverified: 'Integrated into parent · adoption unconfirmed',
     },
+    integration_status: {
+      waiting: 'Merge pending', preparing: 'Preparing merge', verifying: 'Verifying', merging: 'Merging',
+      merged: 'Merged', no_changes: 'No new changes', needs_attention: 'Merge needs attention',
+      review_required: 'Merge awaiting review', unmerged: 'Unmerged changes',
+    },
     turn_summary: {
+      merge: 'Merge', merge_target: 'Merge into {{target}}',
       title: 'Changes',
       batches_one: '{{count}} batch',
       batches_other: '{{count}} batches',

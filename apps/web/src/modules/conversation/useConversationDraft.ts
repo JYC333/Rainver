@@ -296,7 +296,7 @@ export function useConversationDraft<T>(options: ConversationDraftOptions<T>) {
     return { accept, finish }
   }, [destination, editId, persist, saveDraft, scope.signal, setParts, setPastedText, setValue])
 
-  return { value, parts, pastedText, setPastedText, setValue, setParts, draftRef, beginSubmission }
+  return { value, parts, pastedText, setPastedText, setValue, setParts, draftRef, beginSubmission, persistDraft: persist }
 }
 
 async function validateDraftPart<T>(

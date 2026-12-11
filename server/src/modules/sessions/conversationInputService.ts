@@ -133,11 +133,18 @@ interface ConversationAttachmentDescriptor {
   sha256: string;
 }
 
-/** Load the same persisted message input for context planning and live authorization. */
+/**
+ * Load the same persisted message input for context planning and live authorization.
+ *
+ * `inputResourceIds` and `attachmentPartIds` name the content the message carries beside its text, by the same
+ * predicates dispatch delivers it with (`loadPromptParts`): every immutable input resource, an image whose media is
+ * claimed and a file reference with its snapshot. A message with any of them is content of its sender, never the
+ * turn's own framing (`TURN_FRAMING_SOURCE_TYPES`).
+ */
 export async function loadConversationMessageContext(
   db: Queryable,
   input: { spaceId: string; messageId: string; content: string },
-): Promise<{ text: string; inputResourceIds: string[] }> {
+): Promise<{ text: string; inputResourceIds: string[]; attachmentPartIds: string[] }> {
   const resources = await loadConversationInputResourceDescriptors(db, input);
   const skills = await loadConversationSkillDescriptors(db, input);
   const attachments = await db.query<ConversationAttachmentDescriptor>(
@@ -159,6 +166,7 @@ export async function loadConversationMessageContext(
   return {
     text: renderConversationInputMessage(input.content, resources, skills, attachments.rows),
     inputResourceIds: resources.map((resource) => resource.resource_id),
+    attachmentPartIds: attachments.rows.map((part) => part.part_id),
   };
 }
 

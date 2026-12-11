@@ -316,7 +316,7 @@ describe("imported history extraction", () => {
     await service().extract(identity, PROJECT, attended);
     const proposal = await db.pool.query<{
       id: string;
-      payload_json: { confirmed_decisions: string[]; source_refs: Array<{ id: string }> };
+      payload_json: { added_confirmed_decisions: string[]; added_source_refs: Array<{ id: string }>; base_brief_version_id: string; goal?: string };
     }>(
       `SELECT id, payload_json FROM proposals WHERE space_id = $1 AND proposal_type = 'project_brief_publish'`,
       [SPACE],
@@ -326,9 +326,14 @@ describe("imported history extraction", () => {
     // everywhere; an object parses into the proposal and then fails 422 at
     // acceptance, which is a proposal nobody can accept. The citations ride in
     // `source_refs`, so a reader can still trace a decision back.
-    expect(payload.confirmed_decisions).toContain("Use ACP");
-    expect(payload.source_refs.map((ref) => ref.id)).toContain(citedRecordId);
+    expect(payload.added_confirmed_decisions).toContain("Use ACP");
+    expect(payload.added_source_refs.map((ref) => ref.id)).toContain(citedRecordId);
     expect(sessionId).toBeTruthy();
+    // The Project already has a goal: the proposal keeps it by naming the
+    // Brief it was drafted on, never by copying its text.
+    expect(payload.base_brief_version_id).toBeTruthy();
+    expect(payload.goal).toBeUndefined();
+    expect(JSON.stringify(payload)).not.toContain("Ship the importer");
 
     // The proposal must actually be acceptable.
     const registry = new ProposalApplierRegistry();
@@ -346,6 +351,7 @@ describe("imported history extraction", () => {
       [PROJECT],
     );
     expect(active.rows[0]!.confirmed_decisions_json).toContain("Use ACP");
+    expect(active.rows[0]!.goal).toBe("Ship the importer");
   });
 
   it.each(["unlinked","linked","rollback"])("merges Brief evidence without drifting frozen payload (%s)", async mode => {
@@ -391,15 +397,15 @@ describe("imported history extraction", () => {
     // Each proposal carries a complete replacement for the decision list, so
     // two pending ones would silently drop each other's work.
     if(mode==='unlinked')expect(second.brief_proposal_id).toBe(first.brief_proposal_id);
-    const proposals = await db.pool.query<{ payload_json: { confirmed_decisions: string[]; source_refs: Array<{ type: string; id: string }> } }>(
+    const proposals = await db.pool.query<{ payload_json: { added_confirmed_decisions: string[]; added_source_refs: Array<{ type: string; id: string }> } }>(
       `SELECT payload_json FROM proposals WHERE space_id = $1 AND proposal_type = 'project_brief_publish' AND status='pending'`,
       [SPACE],
     );
     expect(proposals.rows).toHaveLength(1);
     const payload = proposals.rows[0]!.payload_json;
-    expect(payload.confirmed_decisions).toEqual(["Decision one", "A later decision"]);
+    expect(payload.added_confirmed_decisions).toEqual(["Decision one", "A later decision"]);
     expect(new Set(secondDecisionRefs).size).toBe(2);
-    expect(payload.source_refs).toEqual(expect.arrayContaining(
+    expect(payload.added_source_refs).toEqual(expect.arrayContaining(
       secondDecisionRefs.map((id) => ({ type: "imported_session_record", id })),
     ));
   });
@@ -580,12 +586,12 @@ describe("imported history extraction", () => {
     // The merge builds on the waiting proposal, not on the active Brief: the
     // proposal has not been accepted, so the active Brief does not yet hold
     // the first extraction's constraint and computing from it would drop it.
-    const proposals = await db.pool.query<{ payload_json: { constraints: string } }>(
+    const proposals = await db.pool.query<{ payload_json: { added_constraints: string[] } }>(
       `SELECT payload_json FROM proposals WHERE space_id = $1 AND proposal_type = 'project_brief_publish'`,
       [SPACE],
     );
     expect(proposals.rows).toHaveLength(1);
-    expect(proposals.rows[0]!.payload_json.constraints.split("\n")).toEqual([
+    expect(proposals.rows[0]!.payload_json.added_constraints).toEqual([
       "Never run against prod",
       "Tests need real Postgres",
     ]);

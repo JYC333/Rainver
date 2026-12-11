@@ -1,4 +1,6 @@
-import { resolveIdentity as resolveRouteIdentity } from "../routeUtils/common.js";
+import { memoryPersonReads } from "./personReads.js";
+import { registerPersonReadRoute, type PersonReadEntry } from "../systemActions/personReadEntry.js";
+import { params, resolveIdentity as resolveRouteIdentity } from "../routeUtils/common.js";
 import {registerContentRetrievalRoutes} from '../retrieval/contentRequests.js';
 import {registerOperationAdapters} from "../systemActions/operations/routeAdapter.js";
 import type {FastifyInstance,FastifyReply,FastifyRequest} from "fastify";
@@ -12,7 +14,7 @@ import {getDbPool} from "../../db/pool.js";
 import {canReviewSpaceOpsPackets} from "../contextOps/reviewPolicy.js";
 
 import {getMemoryMaintenanceJob} from "./maintenanceJobs.js";
-import {MemoryReadValidationError,PgMemoryReadRepository} from "./repository.js";
+import {PgMemoryReadRepository} from "./repository.js";
 import {MemoryProposalForbiddenError,MemoryProposalNotFoundError,MemoryProposalPolicyError,MemoryProposalValidationError,PgMemoryProposalRepository} from "./proposalRepository.js";
 
 /**
@@ -82,58 +84,13 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   registerMemoryProjectIntegration(context.config.memoryDirectWritesPerSession);
   registerOperationAdapters(app,context.config,[{"method": "POST", "url": "/api/v1/memory", "operation": "memory.propose_create"}, {"method": "PATCH", "url": "/api/v1/memory/:memoryId", "operation": "memory.propose_update", "params": {"memoryId": "memory_id"}}, {"method": "POST", "url": "/api/v1/memory/proposals/:proposalId/revision", "operation": "memory.proposal.revise", "params": {"proposalId": "proposal_id"}}, {"method": "DELETE", "url": "/api/v1/memory/:memoryId", "operation": "memory.archive", "params": {"memoryId": "memory_id"}}, {"method": "POST", "url": "/api/v1/memory/:memoryId/revert", "operation": "memory.revert", "params": {"memoryId": "memory_id"}}, {"method": "POST", "url": "/api/v1/memory/:memoryId/restore", "operation": "memory.restore", "params": {"memoryId": "memory_id"}}, {"method": "POST", "url": "/api/v1/memory/retrieval/feedback", "operation": "memory.retrieval.feedback"}, {"method": "POST", "url": "/api/v1/memory/retrieval/reindex", "operation": "memory.retrieval.reindex"}]);
 
-  app.get("/api/v1/memory", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const q = query(request);
-    const limit = intQuery(q.limit, 50);
-    const offset = intQuery(q.offset, 0);
-    if (limit === null || limit < 0 || limit > 200) {
-      return reply.code(422).send({ detail: "limit must be between 0 and 200" });
-    }
-    if (offset === null || offset < 0) {
-      return reply.code(422).send({ detail: "offset must be non-negative" });
-    }
-    try {
-      const page = await memoryServices(context).repository.list(
-        identity.spaceId,
-        identity.userId,
-        {
-          scope: optionalString(q.scope),
-          namespace: optionalString(q.namespace),
-          memoryType: optionalString(q.type),
-          status: q.status === undefined ? "active" : q.status,
-          projectId: optionalString(q.project_id),
-          agentId: optionalString(q.agent_id),
-          writtenBy: q.created_by === "agent" || q.created_by === "user" ? q.created_by : null,
-          since: optionalString(q.since),
-          sessionId: optionalString(q.session),
-          runId: optionalString(q.run),
-          limit,
-          offset,
-        },
-      );
-      return reply.send(page);
-    } catch (error) {
-      if (error instanceof MemoryReadValidationError) {
-        return reply.code(422).send({ detail: error.message });
-      }
-      return sendDomainError(reply, error);
-    }
-  });
+  // The person's Memory: one read for the browser and the Web personal Assistant (`memoryPersonReads`).
+  const resolve = (request: FastifyRequest, reply: FastifyReply) => resolveIdentity(context, request, reply);
+  for (const entry of Object.values(memoryPersonReads)) {
+    registerPersonReadRoute(app, entry as PersonReadEntry<Pick<PgMemoryReadRepository, "list" | "get" | "versions">>, resolve, () => memoryServices(context).repository);
+  }
 
-  app.get("/api/v1/memory/:memoryId", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const memoryId = params(request).memoryId ?? "";
-    const memory = await memoryServices(context).repository.get(
-      identity.spaceId,
-      identity.userId,
-      memoryId,
-    );
-    if (!memory) return reply.code(404).send({ detail: "Memory not found" });
-    return reply.send(memory);
-  });
+
 
   // Advisory duplicate detection for memory proposal creation. It surfaces
   // existing memories (exists / probable_duplicate / unknown) so a create
@@ -196,20 +153,6 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
    * any Project, which has no feed to offer it from.
    */
 
-  app.get("/api/v1/memory/:memoryId/versions", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    try {
-      const versions = await memoryServices(context).repository.versions(
-        identity.spaceId,
-        identity.userId,
-        params(request).memoryId ?? "",
-      );
-      return reply.send(versions);
-    } catch (error) {
-      return sendDomainError(reply, error);
-    }
-  });
 
 }
 
@@ -244,22 +187,4 @@ function sendDomainError(reply: FastifyReply, error: unknown): FastifyReply {
   }
   const message = error instanceof Error ? error.message : "Request failed";
   return reply.code(400).send({ detail: message });
-}
-
-function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
-}
-
-function query(request: FastifyRequest): Record<string, string | undefined> {
-  return request.query as Record<string, string | undefined>;
-}
-
-function optionalString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function intQuery(value: string | undefined, fallback: number): number | null {
-  if (value === undefined || value === "") return fallback;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) ? parsed : null;
 }

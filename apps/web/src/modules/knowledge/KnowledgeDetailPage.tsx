@@ -1,3 +1,4 @@
+import { ObjectNoteReferences } from './ObjectNoteReferences'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
@@ -28,8 +29,11 @@ function KnowledgeDetail() {
   const { activeSpaceId, activeSpaceName, userId } = useSpace()
   const [item, setItem] = useState<KnowledgeItem | null>(null)
   const [relations, setRelations] = useState<KnowledgeRelation[]>([])
+  const [itemError, setItemError] = useState<string | null>(null)
+  const [retry, setRetry] = useState(0)
   const [loadingItem, setLoadingItem] = useState(true)
   const [loadingRelations, setLoadingRelations] = useState(false)
+  const [relationsRetry, setRelationsRetry] = useState(0)
   const [relationsError, setRelationsError] = useState<string | null>(null)
   const [notFound, setNotFound] = useState(false)
   const [lastProposal, setLastProposal] = useState<Proposal | null>(null)
@@ -43,39 +47,49 @@ function KnowledgeDetail() {
       setLoadingItem(false)
       return
     }
+    setItemError(null)
+    setLoadingItem(true)
     async function load() {
       try {
         const nextItem = await knowledgeApi.get(itemId)
         if (!active) return
         setItem(nextItem)
         setLoadingRelations(true)
-        try {
-          const nextRelations = await knowledgeApi.relations(nextItem.id)
-          if (active) setRelations(nextRelations)
-        } catch (e) {
-          if (!active) return
-          setRelations([])
-          if (isNotFoundError(e)) {
-            setNotFound(true)
-            setItem(null)
-          } else setRelationsError(errMsg(e))
-        }
       } catch (e) {
         if (!active) return
         if (isNotFoundError(e)) setNotFound(true)
-        else toast.error(errMsg(e))
+        else setItemError(errMsg(e))
         setItem(null)
         setRelations([])
       } finally {
         if (active) {
-          setLoadingRelations(false)
           setLoadingItem(false)
         }
       }
     }
     void load()
     return () => { active = false }
-  }, [activeSpaceId, itemId])
+  }, [activeSpaceId, itemId, retry])
+
+  const loadedItemId = item?.id
+  useEffect(() => {
+    if (!loadedItemId) return
+    let active = true
+    setLoadingRelations(true)
+    setRelationsError(null)
+    void knowledgeApi.relations(loadedItemId)
+      .then(result => { if (active) setRelations(result) })
+      .catch(error => {
+        if (!active) return
+        setRelations([])
+        if (isNotFoundError(error)) {
+          setNotFound(true)
+          setItem(null)
+        } else setRelationsError(errMsg(error))
+      })
+      .finally(() => { if (active) setLoadingRelations(false) })
+    return () => { active = false }
+  }, [loadedItemId, relationsRetry])
 
   async function submitArchiveProposal() {
     if (!item) return
@@ -105,7 +119,14 @@ function KnowledgeDetail() {
 
       {loadingItem && <Skeleton className="h-48 w-full" />}
 
-      {!loadingItem && (!activeSpaceId || notFound || !item) && (
+      {!loadingItem && itemError !== null && (
+        <Card className="space-y-2 p-8 text-sm">
+          <p role="alert">Could not load the knowledge item. {itemError}</p>
+          <Button size="sm" variant="outline" onClick={() => setRetry(attempt => attempt + 1)}>Try again</Button>
+        </Card>
+      )}
+
+      {!loadingItem && itemError === null && (!activeSpaceId || notFound || !item) && (
         <Card className="p-8 text-center text-sm text-muted-foreground">
           {activeSpaceId
             ? 'Knowledge item not found or not authorized.'
@@ -131,6 +152,7 @@ function KnowledgeDetail() {
               ? { ...current, focus_area_id: focusAreaId }
               : current)}
           />
+          <ObjectNoteReferences kind="object" id={item.id} path={`/knowledge/wiki/${encodeURIComponent(item.id)}`} />
           {lastProposal && <KnowledgeProposalNotice proposal={lastProposal} />}
           <KnowledgeUpdateProposalForm item={item} onProposalCreated={setLastProposal} />
           <KnowledgeRelationsPanel
@@ -138,6 +160,7 @@ function KnowledgeDetail() {
             relations={relations}
             loading={loadingRelations}
             error={relationsError}
+            onRetry={() => setRelationsRetry(attempt => attempt + 1)}
             onProposalCreated={setLastProposal}
           />
           <KnowledgeRelationProposalForm currentItemId={item.id} onProposalCreated={setLastProposal} />

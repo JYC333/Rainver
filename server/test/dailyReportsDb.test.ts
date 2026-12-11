@@ -1,5 +1,5 @@
 import pg from 'pg';
-import {waitForBlockedBy} from './support/lockWait.js';
+import {startRacing,waitForBlockedBy} from './support/lockWait.js';
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTestDatabase } from "./support/testDatabase.js";
@@ -14,11 +14,17 @@ import { resolveProviderCommandStore } from "../src/modules/providers/commands/s
 import { dailyReportsModule } from "../src/modules/dailyReports/index.js";
 import {seedArxivSourceChain} from './support/researchSeeds.js';
 import {jobsModule} from '../src/modules/jobs/index.js';
+import {runsModule} from '../src/modules/runs/index.js';
+import {systemActionsModule} from '../src/modules/systemActions/index.js';
 import {requestDailyReport} from '../src/modules/dailyReports/runOperation.js';
 import {registerDailyCaptureReportHandler} from '../src/modules/dailyReports/jobHandler.js';
 import {JobHandlerRegistry} from '../src/modules/jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {JobWorker} from '../src/modules/jobs/worker.js';
+import {RUN_CANCELLATION_RECONCILE_JOB} from '../src/modules/jobs/agentRunGeneration.js';
+import {registerAgentRunHandler} from '../src/modules/runs/agentRunHandler.js';
+import {PgRunRepository} from '../src/modules/runs/repository.js';
+import {RunRecoveryService} from '../src/modules/runs/recovery.js';
 import {withQueryableTransaction} from '../src/modules/routeUtils/common.js';
 import type {DailyReportResult} from '../src/modules/dailyReports/service.js';
 import { PgDailyReportSettingsRepository } from "../src/modules/dailyReports/repository.js";
@@ -56,6 +62,9 @@ afterEach(() => {
 
 async function request(localDate:string){return withQueryableTransaction(db.pool,tx=>requestDailyReport(tx,SPACE,OWNER,{local_date:localDate}));}
 function worker(){const registry=new JobHandlerRegistry();registerDailyCaptureReportHandler(registry,config());return new JobWorker(new PgJobQueueRepository(db.pool),registry,'daily-test-worker',['daily_capture_report']);}
+// The handler's owned failure transaction fails its Job before rethrowing, so the
+// worker's own failure update changes no row and reports `skipped`.
+async function dailyJobStatuses(){return (await db.pool.query<{status:string}>("SELECT status FROM jobs WHERE job_type='daily_capture_report' ORDER BY created_at,id")).rows.map(row=>row.status);}
 async function report(localDate:string):Promise<DailyReportResult>{
  const intent=await request(localDate);const processed=await worker().processOne();expect(processed).toMatchObject({status:'completed'});
  return (await new PgJobQueueRepository(db.pool).getJob(intent.job_id))!.result_json as unknown as DailyReportResult;
@@ -303,15 +312,26 @@ it('rolls back Run, Job, settings and receipt together when admission audit fail
  });}finally{await db.pool.query('DROP TRIGGER refuse_daily_admission ON policy_decision_records');await db.pool.query('DROP FUNCTION refuse_daily_admission()');}
 });
 for(const mutation of ['membership','claim','attempt','input'] as const)it(`refuses provider-derived daily results after ${mutation} changes during I/O`,async()=>{
- await seedProvider();const capture=await seedCapture('2026-09-12T10:00:00Z');await request('2026-09-12');
+ await seedProvider();const capture=await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
+ const replacementSnapshot=randomUUID();let attemptChanged:{provider_task_snapshot_id:string}[]|undefined;
  __setProviderHttpClientForTests({fetch:async()=>{
   if(mutation==='membership')await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2",[SPACE,OWNER]);
   if(mutation==='claim')await db.pool.query("UPDATE jobs SET attempts=attempts+1,claimed_by='replacement' WHERE space_id=$1 AND job_type='daily_capture_report'",[SPACE]);
-  if(mutation==='attempt')await db.pool.query("UPDATE runs SET provider_task_snapshot_id=NULL WHERE space_id=$1",[SPACE]);
+  // A different non-null reference keeps ck_runs_execution_shape satisfied, so the change commits.
+  if(mutation==='attempt')attemptChanged=(await db.pool.query<{provider_task_snapshot_id:string}>("UPDATE runs SET provider_task_snapshot_id=$2 WHERE space_id=$1 AND status='running' RETURNING provider_task_snapshot_id",[SPACE,replacementSnapshot])).rows;
   if(mutation==='input')await db.pool.query("UPDATE activity_records SET content='Changed after send' WHERE id=$1",[capture]);
   return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Must not persist',memory_candidates:[{title:'Never',content:'Never',memory_type:'semantic',confidence:1,source_activity_ids:[capture]}]})}}],model:'test-model',usage:{}});
  }});
- expect(await worker().processOne()).toMatchObject({status:'failed'});
+ const outcome=await worker().processOne();
+ if(mutation==='attempt'){
+  expect(attemptChanged).toEqual([{provider_task_snapshot_id:replacementSnapshot}]);
+  // The handler refuses to settle an attempt it no longer owns (not a database error);
+  // the still-current claim lets the worker's generic failure end Job and Run.
+  expect(outcome).toMatchObject({status:'failed',error:'Daily report failure no longer owns its attempt'});
+  expect((await db.pool.query('SELECT status,provider_task_snapshot_id FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'failed',provider_task_snapshot_id:replacementSnapshot}]);
+ }else expect(outcome).toMatchObject({status:'skipped'});
+ // A replacement claimant keeps its running Job; otherwise the owned failure settled it.
+ expect(await dailyJobStatuses()).toEqual([mutation==='claim'?'running':'failed']);
  expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);expect(await countRows('memory_entries')).toBe(0);
  expect((await db.pool.query("SELECT id FROM runs WHERE space_id=$1 AND status='succeeded'",[SPACE])).rows).toHaveLength(0);
 });
@@ -323,7 +343,7 @@ it('rolls provider results, proposals, Run terminal and Job settlement back on l
   return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Must roll back'})}}],model:'test-model',usage:{}});
  }});
  try{
-  expect(await worker().processOne()).toMatchObject({status:'failed'});
+  expect(await worker().processOne()).toMatchObject({status:'skipped'});
   expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
   expect((await db.pool.query("SELECT status FROM jobs WHERE job_type='daily_capture_report'")).rows).toEqual([{status:'failed'}]);
   expect((await db.pool.query('SELECT status FROM runs')).rows).toEqual([{status:'failed'}]);
@@ -337,7 +357,7 @@ it('does not send a report after external egress is withdrawn and never blindly 
  expect(await worker().processOne()).toMatchObject({status:'failed'});expect(calls).toBe(0);
  // Even if a queue operator reclaims a claim, an existing started intent cannot send twice.
  await db.pool.query("UPDATE jobs SET status='pending',claimed_by=NULL,attempts=0 WHERE id=$1",[intent.job_id]);
- expect(await worker().processOne()).toMatchObject({status:'failed'});expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);
 });
 for(const stage of ['before_send','before_result'] as const)it(`rechecks Source consent ${stage} and withholds frozen text from generic Job views`,async()=>{
  const source=randomUUID();await seedArxivSourceChain(db.pool,{space:SPACE,owner:OWNER,connector:randomUUID(),connection:source,channel:randomUUID(),now:new Date().toISOString()});
@@ -352,7 +372,7 @@ for(const stage of ['before_send','before_result'] as const)it(`rechecks Source 
  let calls=0;
  __setProviderHttpClientForTests({fetch:async()=>{calls++;await withdraw();return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'No authority'})}}],model:'test-model',usage:{}});}});
  if(stage==='before_send')await withdraw();
- expect(await worker().processOne()).toMatchObject({status:'failed'});expect(calls).toBe(stage==='before_send'?0:1);
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);expect(calls).toBe(stage==='before_send'?0:1);
  expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
 });
 it('ends the queued Run on canonical Job cancellation and refuses dispatch without a versioned intent',async()=>{
@@ -368,7 +388,24 @@ it('refuses a reclaimed unknown start even while its Run is still queued',async(
  await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
  await db.pool.query("UPDATE jobs SET result_json='{\"source_dispatch\":\"started\",\"effect_started\":true}'::jsonb WHERE id=$1",[intent.job_id]);
  let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
- expect(await worker().processOne()).toMatchObject({status:'failed'});expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);
+});
+// An earlier claim's bare start marker proves nothing about its send: a later
+// claim refused at its gate never started it, so it cannot mark retry safe.
+it.each(['start_marker','authority'] as const)('a reclaimed bare start refused at the %s gate keeps a new key from resending',async gate=>{
+ await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
+ await db.pool.query("UPDATE jobs SET result_json='{\"source_dispatch\":\"started\"}'::jsonb WHERE id=$1",[intent.job_id]);
+ if(gate==='authority')await db.pool.query("UPDATE space_memberships SET status='removed' WHERE space_id=$1 AND user_id=$2",[SPACE,OWNER]);
+ let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Never'})}}],model:'test-model',usage:{}});}});
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);
+ expect((await new PgJobQueueRepository(db.pool).getJob(intent.job_id))?.result_json).toEqual({source_dispatch:'started'});
+ if(gate==='authority')await db.pool.query("UPDATE space_memberships SET status='active' WHERE space_id=$1 AND user_id=$2",[SPACE,OWNER]);
+ await withReportApp(async app=>{
+  const response=await app.inject({method:'POST',url:runUrl,payload:{local_date:'2026-09-12'},headers:{'idempotency-key':randomUUID()}});
+  expect(response.statusCode,response.body).toBe(409);expect(response.body).toContain('daily_report_outcome_unknown');
+ });
+ expect(await worker().processOne()).toEqual({status:'idle'});
+ expect(calls).toBe(0);expect(await countRows('runs')).toBe(1);expect(await countRows('jobs')).toBe(1);expect(await countRows('artifacts')).toBe(0);
 });
 it('rejects impossible calendar dates and undeclared execution fields before creating work',async()=>{
  await withReportApp(async app=>{
@@ -385,14 +422,14 @@ it('uses one canonical scheduled admission and refuses its disabled setting befo
  expect(await scanDailyReportsAndEnqueue(config())).toBe(1);expect(await scanDailyReportsAndEnqueue(config())).toBe(0);
  expect(await countRows('runs')).toBe(1);expect(await countRows('jobs')).toBe(1);
  await repo.update(SPACE,OWNER,{enabled:false});
- expect(await worker().processOne()).toMatchObject({status:'failed'});expect(await countRows('artifacts')).toBe(0);
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);expect(await countRows('artifacts')).toBe(0);
 });
 
 it('does not send again after a provider connection failure with an unknown outcome',async()=>{
  await seedProvider();await seedCapture('2026-09-12T10:00:00Z');await request('2026-09-12');
  __setNetworkRetryDelayForTests(async()=>undefined);
  let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;throw new TypeError('connection reset after dispatch');}});
- expect(await worker().processOne()).toMatchObject({status:'failed'});expect(calls).toBe(1);
+ expect(await worker().processOne()).toMatchObject({status:'skipped'});expect(await dailyJobStatuses()).toEqual(['failed']);expect(calls).toBe(1);
  expect(await countRows('artifacts')).toBe(0);
  expect((await db.pool.query('SELECT status FROM runs')).rows).toEqual([{status:'failed'}]);
 });
@@ -419,7 +456,7 @@ it.each(['failed','cancelled'])('review regression: fresh Run after proven pre-s
 it('review regression: owner-proven failure before send can rerun; unknown and admitted sends cannot',async()=>{
  await seedCapture('2026-09-12T10:00:00Z');const first=await request('2026-09-12');
  // No provider: the real owner ends the invocation before its send gate.
- expect((await worker().processOne()).status).toBe('failed');
+ expect((await worker().processOne()).status).toBe('skipped');expect(await dailyJobStatuses()).toEqual(['failed']);
  expect((await new PgJobQueueRepository(db.pool).getJob(first.job_id))?.result_json).toMatchObject({daily_report_retry_safe:true});
  const second=await request('2026-09-12');expect(second.job_id).not.toBe(first.job_id);
  for(const marker of [{source_dispatch:'started'},{daily_report_send_admitted:true},{effect_started:true}]){
@@ -431,8 +468,9 @@ it('review regression: owner-proven failure before send can rerun; unknown and a
 it.each(['consent','retention','changed_manual'])('review regression: %s refusal advances its schedule slot and the next day still runs',async kind=>{
  const repo=new PgDailyReportSettingsRepository(db.pool);await repo.update(SPACE,OWNER,{enabled:true});
  const capture=await seedCapture('2026-09-12T10:00:00Z');
+ let stale:{job_id:string;run_id:string}|undefined;
  if(kind==='changed_manual'){
-  await request('2026-09-12');await db.pool.query("UPDATE activity_records SET content='changed',updated_at=now() WHERE id=$1",[capture]);
+  stale=await request('2026-09-12');await db.pool.query("UPDATE activity_records SET content='changed',updated_at=now() WHERE id=$1",[capture]);
  }else{
   const source={connectionId:randomUUID()};await seedArxivSourceChain(db.pool,{connector:randomUUID(),connection:source.connectionId,channel:randomUUID(),space:SPACE,owner:OWNER,now:new Date().toISOString()});
   await db.pool.query('UPDATE activity_records SET payload_json=$2::jsonb WHERE id=$1',[capture,JSON.stringify({source_connection_ids:[source.connectionId]})]);
@@ -445,7 +483,12 @@ it.each(['consent','retention','changed_manual'])('review regression: %s refusal
  const task=(await db.pool.query('SELECT next_run_at::text,state_json FROM scheduler_tasks WHERE user_id=$1',[OWNER])).rows[0];
  expect(task.next_run_at).toContain('2026-09-14');expect(task.state_json.last_slot_outcome.status).toBe('refused');
  expect(await scanDailyReportsAndEnqueue(config())).toBe(1);
- if(kind==='changed_manual')expect((await worker().processOne()).status).toBe('failed');
+ if(stale){
+  // The stale manual snapshot is refused at its execution gate; its own Job and Run both end failed.
+  expect((await worker().processOne()).status).toBe('skipped');
+  expect((await db.pool.query('SELECT status FROM jobs WHERE id=$1',[stale.job_id])).rows).toEqual([{status:'failed'}]);
+  expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[stale.run_id])).rows).toEqual([{status:'failed'}]);
+ }
  expect((await worker().processOne()).status).toBe('completed');
 });
 it.each([{ enabled: false }, { local_time: '23:32' }, { timezone: 'Asia/Tokyo' }])(
@@ -491,12 +534,27 @@ it('review recovery: failed automation cannot pin old settings or captures on a 
  const repo=new PgDailyReportSettingsRepository(db.pool);await repo.update(SPACE,OWNER,{enabled:true});
  const capture=await seedCapture('2026-09-12T10:00:00Z');
  const first=await withQueryableTransaction(db.pool,tx=>requestDailyReport(tx,SPACE,OWNER,{local_date:'2026-09-12'},'automation'));
- expect((await worker().processOne()).status).toBe('failed');
+ expect((await worker().processOne()).status).toBe('skipped');expect(await dailyJobStatuses()).toEqual(['failed']);
  await repo.update(SPACE,OWNER,{enabled:false});await db.pool.query("UPDATE activity_records SET content='Fresh capture',updated_at=now() WHERE id=$1",[capture]);
  const next=await request('2026-09-12');expect(next.job_id).not.toBe(first.job_id);
  expect((await new PgJobQueueRepository(db.pool).getJob(next.job_id))?.payload_json.snapshot).toMatchObject({triggerOrigin:'manual',setting:{enabled:false},captures:[{content:'Fresh capture'}]});
 });
 
+it('review regression: a Job cancelled during its send gets no failure settlement or failure event from its old worker',async()=>{
+ await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
+ const queue=new PgJobQueueRepository(db.pool);let calls=0,cancelled:boolean|undefined;
+ // The canonical queue cancellation takes the running Job and its Run while the send is in flight; the send then fails.
+ __setProviderHttpClientForTests({fetch:async()=>{calls++;cancelled=await queue.cancelJob(intent.job_id,null);return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
+ expect(await worker().processOne()).toEqual({status:'skipped',job_id:intent.job_id});expect({calls,cancelled}).toEqual({calls:1,cancelled:true});
+ // The canceller owns the terminal state: the owned failure path refuses, so it neither fails the Job nor marks a retry safe.
+ const job=await queue.getJob(intent.job_id);
+ expect(job).toMatchObject({status:'cancelled',error:'Source dispatch cancelled after irreversible start; outcome unknown'});
+ expect(job?.result_json).toEqual({source_dispatch:'started',daily_report_send_admitted:true,effect_started:true});
+ // Batch-73 worker contract: a failure update that changes no row writes no failure event.
+ expect((await queue.getEvents(intent.job_id)).map(event=>[event.event_type,event.message])).toEqual([['status_change','Job started by server worker']]);
+ expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'cancelled'}]);
+ expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
+});
 it.each(['gate','settlement','catch'] as const)('canonical cancelJob cannot deadlock daily %s',async stage=>{
  const intent=await request('2026-09-12');
  if(stage==='catch')await new PgDailyReportSettingsRepository(db.pool).update(SPACE,OWNER,{timezone:'Europe/London'});
@@ -529,7 +587,7 @@ it.each(['gate','settlement','catch'] as const)('canonical cancelJob cannot dead
   await vi.waitUntil(()=>held,{timeout:10_000,interval:20});
   const pid=await reached;
   cancelling=new PgJobQueueRepository(db.pool).cancelJob(intent.job_id,null);
-  // Old code: cancellation holds Job, waits on Run. Fixed: waits on Job.
+  // The worker holds the Run; cancellation's lockBackingRun waits on it.
   // Release only after PostgreSQL proves the wait against this exact backend.
   await waitForBlockedBy(db.pool,pid);release();
   await Promise.all([running,cancelling]);
@@ -539,4 +597,239 @@ it.each(['gate','settlement','catch'] as const)('canonical cancelJob cannot dead
   expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows[0]!.status).toBe(stage==='catch'?'failed':'cancelled');
   expect(await countRows('artifacts')).toBe(0);
  }finally{release();await Promise.allSettled([running,cancelling]);spy.mockRestore();}
+});
+// The reverse contention point: cancelJob already holds the Run (lockBackingRun)
+// when the worker's gate or failure cleanup reaches its domain rows. Job claim
+// -> Run there closed a cycle with cancel's Job UPDATE (40P01).
+it.each(['gate','catch'] as const)('a canceller holding the daily Run wins the %s without deadlock and the old worker settles nothing',async stage=>{
+ await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
+ if(stage==='catch')await new PgDailyReportSettingsRepository(db.pool).update(SPACE,OWNER,{timezone:'Europe/London'});
+ let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
+ const pause=()=>{let open!:()=>void;const opened=new Promise<void>(resolve=>{open=resolve;});return {pid:undefined as number|undefined,opened,open};};
+ const workerPause=pause(),cancelPause=pause();
+ const deadlocks:string[]=[];
+ const original=pg.Client.prototype.query;
+ type Query=(this:pg.Client,...args:unknown[])=>Promise<{rows:Record<string,unknown>[]} >;
+ // The worker pauses before any Job/Run lock (gate: inside its authority closure;
+ // catch: at its terminal-owner admission). The canceller pauses holding the Run.
+ const workerSql=stage==='gate'?'SELECT id FROM settings WHERE id=$1 FOR SHARE':'SELECT p.id,p.space_id FROM proposals p';
+ const spy=vi.spyOn(pg.Client.prototype,'query').mockImplementation(function(this:pg.Client,...args:unknown[]){
+  const sql=typeof args[0]==='string'?args[0]:'';
+  const result=(original as unknown as Query).apply(this,args);
+  if(args.some(arg=>typeof arg==='function'))return result;
+  return result.then(async value=>{
+   const target=workerPause.pid===undefined&&sql.startsWith(workerSql)?workerPause:cancelPause.pid===undefined&&sql.startsWith('SELECT run.id FROM jobs JOIN runs run')?cancelPause:null;
+   if(target){target.pid=(await (original as unknown as Query).call(this,'SELECT pg_backend_pid() AS pid')).rows[0]!.pid as number;await target.opened;}
+   return value;
+  },error=>{if((error as {code?:string}).code==='40P01')deadlocks.push('40P01');throw error;});
+ } as typeof original);
+ const queue=new PgJobQueueRepository(db.pool);
+ let running:ReturnType<JobWorker['processOne']>|undefined,cancelling:Promise<boolean>|undefined;
+ try{
+  running=worker().processOne();
+  await vi.waitUntil(()=>workerPause.pid!==undefined,{timeout:10_000,interval:20});
+  cancelling=queue.cancelJob(intent.job_id,null);
+  await vi.waitUntil(()=>cancelPause.pid!==undefined,{timeout:10_000,interval:20});
+  // The worker now reaches its Run lock and is proven blocked by the canceller.
+  workerPause.open();
+  await waitForBlockedBy(db.pool,cancelPause.pid!);
+  cancelPause.open();
+  const [processed,cancelled]=await Promise.all([running,cancelling]);
+  expect(deadlocks).toEqual([]);
+  expect({processed,cancelled,calls}).toEqual({processed:{status:'skipped',job_id:intent.job_id},cancelled:true,calls:0});
+  const job=await queue.getJob(intent.job_id);
+  expect(job?.status).toBe('cancelled');
+  // No dispatch start, no failure-owned retry marker, no failure event from the old worker.
+  expect(job?.result_json??{}).not.toHaveProperty('source_dispatch');
+  expect(job?.result_json??{}).not.toHaveProperty('daily_report_retry_safe');
+  expect((await queue.getEvents(intent.job_id)).map(event=>[event.event_type,event.message])).toEqual([['status_change','Job started by server worker']]);
+  expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'cancelled'}]);
+  expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
+  // Terminal: neither a repeated cancel nor a new claim reaches it.
+  expect(await queue.cancelJob(intent.job_id,null)).toBe(false);
+  expect(await worker().processOne()).toEqual({status:'idle'});
+ }finally{workerPause.open();cancelPause.open();await Promise.allSettled([running,cancelling]);spy.mockRestore();}
+});
+// Review regression: the formal run.stop commits `cancelling`, then settles the
+// Run after commit. A worker reaching the daily gate in that window holds a valid
+// Job claim; its failure cleanup must leave the Run to the stop's reconcile owner.
+it('a daily worker in the formal run.stop window fails its Job but leaves the cancelling Run to its canceller',async()=>{
+ await seedProvider();await seedCapture('2026-09-12T10:00:00Z');const intent=await request('2026-09-12');
+ let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
+ __setAuthIdentityForTests({spaceId:SPACE,userId:OWNER});
+ const app=buildModuleServer(config(),[systemActionsModule,runsModule]);
+ let stage:'before'|'marked'|'committed'|'paused'='before',open!:()=>void;const opened=new Promise<void>(resolve=>{open=resolve;});
+ const original=pg.Client.prototype.query;
+ type Query=(this:pg.Client,...args:unknown[])=>Promise<unknown>;
+ // The stop's `cancelling` write commits with its intent. After that COMMIT,
+ // cancelRun's terminal owner first discovers linked proposals (no row lock
+ // yet): hold it there so the committed `cancelling` window stays open.
+ const spy=vi.spyOn(pg.Client.prototype,'query').mockImplementation(function(this:pg.Client,...args:unknown[]){
+  const sql=typeof args[0]==='string'?args[0]:'';
+  if(!args.some(arg=>typeof arg==='function')){
+   if(stage==='before'&&sql.includes("SET status = 'cancelling'"))stage='marked';
+   else if(stage==='marked'&&sql==='COMMIT')stage='committed';
+   else if(stage==='committed'&&sql.startsWith('SELECT p.id,p.space_id FROM proposals p')){
+    stage='paused';return opened.then(()=>(original as unknown as Query).apply(this,args));
+   }
+  }
+  return (original as unknown as Query).apply(this,args);
+ } as typeof original);
+ const queue=new PgJobQueueRepository(db.pool);
+ let stopping:Promise<{statusCode:number;body:string;json():any}>|undefined;
+ try{
+  await app.ready();
+  const stop=app.inject({method:'POST',url:'/api/v1/actions/run.stop',headers:{'idempotency-key':randomUUID()},payload:{run_id:intent.run_id}});stopping=stop;
+  await vi.waitUntil(()=>stage==='paused',{timeout:10_000,interval:20});
+  expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'cancelling'}]);
+  // The worker's gate refuses `cancelling`; its owned failure path still holds the claim.
+  expect(await worker().processOne()).toEqual({status:'skipped',job_id:intent.job_id});
+  expect((await db.pool.query('SELECT status FROM runs WHERE id=$1',[intent.run_id])).rows).toEqual([{status:'cancelling'}]);
+  const job=await queue.getJob(intent.job_id);
+  expect(job?.status).toBe('failed');
+  // Refused before its own start marker: nothing started, so nothing is marked.
+  expect(job?.result_json??{}).toEqual({});
+  open();
+  const stopped=await stop;expect(stopped.statusCode,stopped.body).toBe(200);
+  expect(stopped.json().data).toMatchObject({run_id:intent.run_id,status:'cancelling'});
+  const run=(await db.pool.query<{status:string;error_json:{error_code?:string}}>('SELECT status,error_json FROM runs WHERE id=$1',[intent.run_id])).rows[0];
+  expect({status:run?.status,code:run?.error_json.error_code}).toEqual({status:'cancelled',code:'run_cancelled'});
+  expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
+ }finally{open();await stopping?.catch(()=>undefined);spy.mockRestore();await app.close();}
+});
+// Review regression: after a formal run.stop commits `cancelling` for a never-started
+// daily Run, its post-commit settle can be lost, the domain Job can end while the
+// canceller owns the Run, and the canceller can then exhaust. Recovery must give the
+// stop a canceller again; a started ProviderTask Run (send outcome unknown) is not swept.
+it('recovery re-ensures the canceller of a never-started daily Run after its reconcile Job exhausts',async()=>{
+ await seedProvider();await seedCapture('2026-09-13T10:00:00Z');const intent=await request('2026-09-13');
+ let calls=0;__setProviderHttpClientForTests({fetch:async()=>{calls++;return openAiChatResponse({choices:[],model:'test-model',usage:{}});}});
+ __setAuthIdentityForTests({spaceId:SPACE,userId:OWNER});
+ const app=buildModuleServer(config(),[systemActionsModule,runsModule]);
+ let stage:'before'|'marked'|'committed'|'lost'='before';
+ const original=pg.Client.prototype.query;
+ type Query=(this:pg.Client,...args:unknown[])=>Promise<unknown>;
+ // Lose the stop's post-commit settle at its first read, as a request process ending there would.
+ const spy=vi.spyOn(pg.Client.prototype,'query').mockImplementation(function(this:pg.Client,...args:unknown[]){
+  const sql=typeof args[0]==='string'?args[0]:'';
+  if(!args.some(arg=>typeof arg==='function')){
+   if(stage==='before'&&sql.includes("SET status = 'cancelling'"))stage='marked';
+   else if(stage==='marked'&&sql==='COMMIT')stage='committed';
+   else if(stage==='committed'&&sql.startsWith('SELECT p.id,p.space_id FROM proposals p')){stage='lost';return Promise.reject(new Error('stop settle lost'));}
+  }
+  return (original as unknown as Query).apply(this,args);
+ } as typeof original);
+ const queue=new PgJobQueueRepository(db.pool),runs=new PgRunRepository(db.pool);
+ const reconcileJobs=async()=>(await db.pool.query<{status:string}>('SELECT status FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2 ORDER BY created_at,id',[RUN_CANCELLATION_RECONCILE_JOB,intent.run_id])).rows.map(row=>row.status);
+ const runStatus=async(id:string)=>(await db.pool.query<{status:string}>('SELECT status FROM runs WHERE id=$1',[id])).rows[0]?.status;
+ try{
+  await app.ready();
+  const stopped=await app.inject({method:'POST',url:'/api/v1/actions/run.stop',headers:{'idempotency-key':randomUUID()},payload:{run_id:intent.run_id}});
+  expect(stopped.statusCode,stopped.body).toBe(200);expect(stage).toBe('lost');
+  spy.mockRestore();
+  expect(await runStatus(intent.run_id)).toBe('cancelling');expect(await reconcileJobs()).toEqual(['pending']);
+  // The domain Job ends under the active canceller, leaving it the Run.
+  expect(await worker().processOne()).toEqual({status:'skipped',job_id:intent.job_id});
+  expect((await queue.getJob(intent.job_id))?.status).toBe('failed');
+  // The canceller's last attempt is lost mid-run; canonical reclaim exhausts it.
+  await db.pool.query(`UPDATE jobs SET status='running',claimed_by='lost-canceller',claimed_at=now()-interval '1 hour',started_at=now()-interval '1 hour',
+    attempts=max_attempts,heartbeat_at=now()-interval '1 hour',updated_at=now()-interval '1 hour' WHERE job_type=$1`,[RUN_CANCELLATION_RECONCILE_JOB]);
+  expect((await queue.reclaimStuckJobs(600)).exhausted_jobs.map(job=>job.job_type)).toEqual([RUN_CANCELLATION_RECONCILE_JOB]);
+  expect(await reconcileJobs()).toEqual(['failed']);
+  expect(await runStatus(intent.run_id)).toBe('cancelling');expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(false);
+  // A started ProviderTask Run whose stop lost its canceller is outside this sweep.
+  await seedCapture('2026-09-14T10:00:00Z');const started=await request('2026-09-14');
+  expect(await runs.startQueuedProviderTaskRun({run_id:started.run_id,space_id:SPACE,provider_id:PROVIDER,control_id:randomUUID(),delivery_id:randomUUID(),invocation_snapshot_id:randomUUID()})).toBe(true);
+  expect(await runs.markRunCancelling({run_id:started.run_id,space_id:SPACE,requested_at:new Date().toISOString()})).toBeTruthy();
+  const recovery=new RunRecoveryService(config(),runs);
+  await recovery.recover();await recovery.recover();
+  expect(await reconcileJobs()).toEqual(['failed','pending']);
+  expect((await db.pool.query('SELECT 1 FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2',[RUN_CANCELLATION_RECONCILE_JOB,started.run_id])).rows).toEqual([]);
+  expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(true);
+  const registry=new JobHandlerRegistry();registerAgentRunHandler(registry,config());
+  const canceller=new JobWorker(queue,registry,'daily-cancel-worker',[RUN_CANCELLATION_RECONCILE_JOB]);
+  expect(await canceller.processOne()).toMatchObject({status:'completed'});
+  const run=(await db.pool.query<{status:string;error_json:{error_code?:string}}>('SELECT status,error_json FROM runs WHERE id=$1',[intent.run_id])).rows[0];
+  expect({status:run?.status,code:run?.error_json.error_code}).toEqual({status:'cancelled',code:'run_cancelled'});
+  expect(await reconcileJobs()).toEqual(['failed','completed']);
+  // Nothing replays the report: its Job stays failed, no provider send, no outputs.
+  expect(await dailyJobStatuses()).toEqual(['failed','pending']);
+  expect(calls).toBe(0);expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
+  expect(await runStatus(started.run_id)).toBe('cancelling');
+ }finally{spy.mockRestore();await app.close();}
+});
+// Review follow-up: a formal run.stop lands while a started daily Run's one send is in
+// flight, its post-commit settle is lost, the daily Job ends under the canceller, and
+// the canceller exhausts. The cancellation sweep leaves a started ProviderTask Run; the
+// existing stale-preparation step settles it once started_at passes its horizon. The
+// resend gate reads only the Job's effect markers, so nothing repeats the provider I/O.
+it('a stopped daily Run that already sent is closed by stale preparation after its canceller exhausts and is never resent',async()=>{
+ await seedProvider();await seedCapture('2026-09-15T10:00:00Z');const intent=await request('2026-09-15');
+ __setAuthIdentityForTests({spaceId:SPACE,userId:OWNER});
+ const app=buildModuleServer(config(),[systemActionsModule,runsModule]);
+ let stage:'before'|'marked'|'committed'|'lost'='before';
+ const original=pg.Client.prototype.query;
+ type Query=(this:pg.Client,...args:unknown[])=>Promise<unknown>;
+ // Lose the stop's post-commit settle at its first read, as a request process ending there would.
+ const spy=vi.spyOn(pg.Client.prototype,'query').mockImplementation(function(this:pg.Client,...args:unknown[]){
+  const sql=typeof args[0]==='string'?args[0]:'';
+  if(!args.some(arg=>typeof arg==='function')){
+   if(stage==='before'&&sql.includes("SET status = 'cancelling'"))stage='marked';
+   else if(stage==='marked'&&sql==='COMMIT')stage='committed';
+   else if(stage==='committed'&&sql.startsWith('SELECT p.id,p.space_id FROM proposals p')){stage='lost';return Promise.reject(new Error('stop settle lost'));}
+  }
+  return (original as unknown as Query).apply(this,args);
+ } as typeof original);
+ // The fake transport holds the one send open; the stop is a separate request from
+ // the test's own context (not the worker's Job effect context) and commits first.
+ let calls=0,answer!:()=>void;const answered=new Promise<void>(resolve=>{answer=resolve;});
+ __setProviderHttpClientForTests({fetch:async()=>{
+  calls++;await answered;
+  return openAiChatResponse({choices:[{message:{content:JSON.stringify({report_title:'Day',overview:'Must not persist'})}}],model:'test-model',usage:{}});
+ }});
+ const queue=new PgJobQueueRepository(db.pool),runs=new PgRunRepository(db.pool);
+ const reconcileJobs=async()=>(await db.pool.query<{status:string}>('SELECT status FROM jobs WHERE job_type=$1 AND payload_json->>\'run_id\'=$2 ORDER BY created_at,id',[RUN_CANCELLATION_RECONCILE_JOB,intent.run_id])).rows.map(row=>row.status);
+ const runRow=async()=>(await db.pool.query<{status:string;started_at:Date|null;ended_at:Date|null;provider_task_delivery_id:string|null;error_json:{error_code?:string}}>('SELECT status,started_at,ended_at,provider_task_delivery_id,error_json FROM runs WHERE id=$1',[intent.run_id])).rows[0]!;
+ const sent={source_dispatch:'started',daily_report_send_admitted:true,effect_started:true};
+ let processing:ReturnType<typeof startRacing<Awaited<ReturnType<JobWorker['processOne']>>>>|undefined;
+ try{
+  await app.ready();
+  processing=startRacing(worker().processOne());
+  await vi.waitUntil(()=>calls>0,{timeout:10_000,interval:20});
+  const stopped=await app.inject({method:'POST',url:'/api/v1/actions/run.stop',headers:{'idempotency-key':randomUUID()},payload:{run_id:intent.run_id}});
+  expect(stopped.statusCode,stopped.body).toBe(200);expect(stage).toBe('lost');
+  spy.mockRestore();
+  answer();await processing.outcome;
+  expect(calls).toBe(1);
+  // The send happened; its settlement met the committed stop, so the Job failed with
+  // its send markers and no retry-safe mark, and left the owned Run to its canceller.
+  const job=await queue.getJob(intent.job_id);
+  expect(job?.status).toBe('failed');expect(job?.result_json).toEqual(sent);
+  let run=await runRow();
+  expect({status:run.status,started:run.started_at!==null,delivery:run.provider_task_delivery_id!==null}).toEqual({status:'cancelling',started:true,delivery:true});
+  expect(await reconcileJobs()).toEqual(['pending']);expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(true);
+  // The canceller's last attempt is lost mid-run; canonical reclaim exhausts it.
+  await db.pool.query(`UPDATE jobs SET status='running',claimed_by='lost-canceller',claimed_at=now()-interval '1 hour',started_at=now()-interval '1 hour',
+    attempts=max_attempts,heartbeat_at=now()-interval '1 hour',updated_at=now()-interval '1 hour' WHERE job_type=$1`,[RUN_CANCELLATION_RECONCILE_JOB]);
+  expect((await queue.reclaimStuckJobs(600)).exhausted_jobs.map(row=>row.job_type)).toEqual([RUN_CANCELLATION_RECONCILE_JOB]);
+  expect(await runs.cancellationOwnsRun(SPACE,intent.run_id)).toBe(false);
+  // Inside the stale horizon nothing settles it and no canceller is re-ensured.
+  const recovery=new RunRecoveryService(config(),runs);
+  await recovery.recover();
+  expect((await runRow()).status).toBe('cancelling');expect(await reconcileJobs()).toEqual(['failed']);
+  // Past the horizon, stale preparation (no Host launch recorded) settles the stop.
+  await db.pool.query("UPDATE runs SET started_at=started_at-interval '2 hours' WHERE id=$1",[intent.run_id]);
+  await recovery.recover();
+  run=await runRow();
+  expect({status:run.status,code:run.error_json.error_code,ended:run.ended_at!==null}).toEqual({status:'cancelled',code:'cancelled',ended:true});
+  expect(await reconcileJobs()).toEqual(['failed']);
+  await recovery.recover();expect((await runRow()).status).toBe('cancelled');
+  // The Job and its markers are untouched; a fresh request for the day is refused
+  // as outcome-unknown, so no new Job, Run or provider call appears.
+  expect(await queue.getJob(intent.job_id)).toMatchObject({status:'failed',result_json:sent});
+  await expect(request('2026-09-15')).rejects.toMatchObject({statusCode:409,responseBody:{code:'daily_report_outcome_unknown',status:'failed'}});
+  expect(await dailyJobStatuses()).toEqual(['failed']);expect(await worker().processOne()).toEqual({status:'idle'});
+  expect((await db.pool.query("SELECT count(*)::int AS n FROM runs WHERE space_id=$1 AND execution_kind='provider_task'",[SPACE])).rows[0].n).toBe(1);
+  expect(calls).toBe(1);expect(await countRows('artifacts')).toBe(0);expect(await countRows('proposals')).toBe(0);
+ }finally{spy.mockRestore();answer();await processing?.done;await app.close();}
 });

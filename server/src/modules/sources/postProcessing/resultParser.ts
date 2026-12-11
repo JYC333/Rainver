@@ -355,7 +355,7 @@ function contextRefRecords(
         if (!ref) throw new HttpError(422, `${field}[${index}].ref is required when retrieval context refs are supplied`);
         validateContextRef(ref, `${field}[${index}].ref`, allowed);
       }
-      return record;
+      return ref ? { ...record, ref } : record;
     }
     throw new HttpError(422, `${field}[${index}] must be a context ref string or object`);
   });

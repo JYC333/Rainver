@@ -35,7 +35,7 @@ export interface ProjectResearchRetryPorts<TRead, TSetup> {
   assertQuestionAligned(spaceId: string, projectId: string, workflowId: string): Promise<void>;
   activeOperation(spaceId: string, projectId: string, workflowId: string): Promise<RetryOperationRow | null>;
   retryMonitorSetup(identity: SpaceUserIdentity, projectId: string, state: ResearchOperationState,operationId:string): Promise<TSetup>;
-  ensureProcessingBatchSize(identity: SpaceUserIdentity, ruleIds: string[]): Promise<void>;
+  ensureProcessingBatchSize(identity: SpaceUserIdentity, projectId: string, ruleIds: string[]): Promise<void>;
   setState(operation: RetryOperationRow, state: ResearchOperationState): Promise<void>;
   enqueueReconcile(spaceId: string, userId: string, operationId: string, reason: string): Promise<void>;
   failOperation(operation: RetryOperationRow, message: string): Promise<void>;
@@ -79,7 +79,7 @@ export class ProjectResearchRetryService<TRead, TSetup> {
       && (failedStage === "backfill" || failedStage === "screening")
       && ruleIds.length > 0
     ) {
-      await this.ports.ensureProcessingBatchSize(identity, ruleIds);
+      await this.ports.ensureProcessingBatchSize(identity, projectId, ruleIds);
       const failedPlans = backfillPlanIds.length
         ? await this.db.query<{ id: string }>(
           `SELECT id FROM source_backfill_plans

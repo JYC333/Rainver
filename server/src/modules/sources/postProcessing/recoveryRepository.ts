@@ -133,12 +133,12 @@ export class PgSourcePostProcessingRecoveryRepository {
     return result.rows.map((row) => row.source_item_id);
   }
 
-  async activeRules(spaceId: string, ruleIds: string[]): Promise<ActiveProcessingRule[]> {
+  async activeRules(spaceId: string, projectId: string, ruleIds: string[]): Promise<ActiveProcessingRule[]> {
     const result = await this.db.query<ActiveProcessingRule>(
       `SELECT id, source_channel_id
          FROM source_post_processing_rules
-        WHERE space_id=$1 AND id=ANY($2::text[]) AND status='active'`,
-      [spaceId, ruleIds],
+        WHERE space_id=$1 AND project_id=$2 AND id=ANY($3::text[]) AND status='active'`,
+      [spaceId, projectId, ruleIds],
     );
     return result.rows;
   }

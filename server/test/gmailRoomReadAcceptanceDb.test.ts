@@ -28,7 +28,6 @@ import { runsModule } from "../src/modules/runs/index.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
 import { sensitiveConversationReads } from "../src/modules/runs/contextTaint.js";
 import { ConversationExecutionContextService } from "../src/modules/sessions/executionContextService.js";
-import { CLAUDE_CONVERSATION_DEFAULT_MODEL } from "../src/modules/sessions/sessionConfig.js";
 import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { sourcesModule } from "../src/modules/sources/index.js";
 import { assertGmailAgentReadUrl } from "../src/modules/sources/gmail/gmailAgentReadContract.js";
@@ -74,11 +73,12 @@ const db = useTestDatabase(import.meta.filename, { max: 6 });
 const CATALOG_ROOT = resolve(process.cwd(), "..", "catalog");
 const CLIENT_ID = "gmail-client.apps.googleusercontent.com";
 const READONLY = "https://www.googleapis.com/auth/gmail.readonly";
-// Match the default model the server requests on native Claude conversations.
+// The synthetic adapter chooses the initial model.
+const ACP_INITIAL_MODEL = "fixture-model";
 const ACP_CONFIG_OPTIONS = [{
   id: "model", category: "model", type: "select", name: "Model",
-  currentValue: CLAUDE_CONVERSATION_DEFAULT_MODEL,
-  options: [{ value: CLAUDE_CONVERSATION_DEFAULT_MODEL, name: "Default model" }],
+  currentValue: ACP_INITIAL_MODEL,
+  options: [{ value: ACP_INITIAL_MODEL, name: "Default model" }],
 }];
 const READ_TOOL = "source.gmail.mail.read";
 const REQUEST = "Summarize my five latest emails, then find the superlinear one.";
@@ -352,6 +352,26 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     expect((await execute(again.run_ids[0]!)).status).toBe("succeeded");
     expect(seen.recent!.status).toBe(200);
     await revokeAsOwner(approved.resulting_plugin_data_grant_id!, "on_demand_read");
+
+    // The mailbox owner can renew the same permission centrally, and a new
+    // Room turn uses it on its first launch without a consent card.
+    const connectedAt = (await db.pool.query<{ connected_at: Date }>(
+      "SELECT connected_at FROM gmail_connections WHERE id=$1", [connectionId],
+    )).rows[0]!.connected_at.toISOString();
+    const setProject = (enabled: boolean) => app!.inject({
+      method: "PUT", url: `/api/v1/me/connectors/gmail/${connectionId}/projects`,
+      payload: { connected_at: connectedAt, share_with_project_members: true, allow: enabled ? [project] : [], revoke: enabled ? [] : [project] },
+    });
+    const allowedFromSettings = await setProject(true);
+    expect(allowedFromSettings.statusCode, allowedFromSettings.body).toBe(204);
+    seen.asked = undefined;
+    const configured = await new RoomService(config, db.pool).sendMessage({ spaceId: space, userId: owner }, room, conversationId, { content: "Check again." });
+    expect((await execute(configured.run_ids[0]!)).status).toBe("succeeded");
+    expect(seen.recent!.status).toBe(200);
+    expect(seen.asked).toBeUndefined();
+    expect(launched.filter(id => id === configured.run_ids[0])).toHaveLength(1);
+    expect((await setProject(false)).statusCode).toBe(204);
+
     google.calls = [];
     seen.asked = undefined;
     const third = await new RoomService(config, db.pool).sendMessage({ spaceId: space, userId: owner }, room, conversationId, { content: "And now?" });
@@ -431,7 +451,7 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
     const expectBlocked = ({ status, correspondence }: Awaited<ReturnType<typeof turn>>) => {
       for (const write of [status, correspondence]) {
         expect(write).toMatchObject({ status: 409, body: { error: { metadata: { code: "phd_application_restricted_context" } } } });
-        expect(write?.body.error.message).toContain("same mailbox and Project");
+        expect(write?.body.error.message).toContain("live grant for the same Project");
       }
     };
     expectBlocked(await turn("Record the changes after reconnecting"));
@@ -594,7 +614,11 @@ describe("ADR 0033 §6 Gmail read in place in a Room, from the queue to the Room
       plugin_reads: [{ plugin_id: "core:gmail", data_class: "sensitive", owner_user_id: owner, gmail_scope: { project_id: project, grant_id: grant } }],
     });
     expect(results.get("list")?.body.tasks).toEqual(expect.arrayContaining([expect.objectContaining({ task_id: duplicate.id })]));
-    for (const label of ["outward", "foreign", "no write"]) {
+    // The owner's owner-only consent does not let a peer save Project facts: a fixed public refusal, no mail text.
+    expect(results.get("outward")).toMatchObject({ status: 409, body: { error: { code: "operation_conflict",
+      metadata: { code: "task_restricted_context", reason: "gmail_share_required" } } } });
+    expect(JSON.stringify(results.get("outward"))).not.toContain(BODY);
+    for (const label of ["foreign", "no write"]) {
       expect(results.get(label), label).toMatchObject({ status: 404, body: { error: { code: "operation_not_found", metadata: {} } } });
     }
     expect(results.get("foreign")?.body.error).toMatchObject({

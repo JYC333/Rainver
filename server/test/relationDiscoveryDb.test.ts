@@ -4,6 +4,7 @@ import { useTestDatabase } from "./support/testDatabase.js";
 import { resetTables } from "./support/resetTables.js";
 import { runRelationDiscoveryScan } from "../src/modules/knowledge/relationDiscovery.js";
 import { insertKnowledgeItem } from "./support/knowledgeFixtures.js";
+import { writeProvenanceLinks } from "../src/modules/memory/memoryApplyProvenance.js";
 
 // Real-PostgreSQL coverage for relation discovery. Locks the SQL-facing behavior
 // the FakeDb unit tests cannot: the knowledge_items/space_objects join, the
@@ -274,5 +275,42 @@ describe("Slice F relation discovery (real Postgres)", () => {
     expect(report.sources_scanned).toBe(0);
     expect(report.candidates).toHaveLength(0);
     expect(report.access_safety.source_policy_enforced).toBe(true);
+  });
+
+  it("judges a Note or Knowledge item by its whole lineage: one drawn from a denied Source's Artifact is not scanned", async () => {
+    if (!db.available) return;
+    const connectionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    await insertKnowledgeItem(db.pool, { id: "item-b", spaceId: SPACE, title: "Beta", content: "Beta page.", slug: "beta", ownerUserId: VIEWER, createdByUserId: VIEWER });
+    await insertSourceConnection(db.pool, { id: connectionId, connectorId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", ownerUserId: OTHER });
+    // The Artifact names the denied Source; the Note and the item carry it only through their provenance.
+    await insertArtifact(db.pool, { id: "artifact-denied", title: "Denied Report", content: "No links.", ownerUserId: OTHER, metadata: { source_connection_ids: [connectionId] } });
+    await insertNote(db.pool, { id: "note-drawn", title: "Drawn note", plainText: "The denied feed says [[Beta]]." });
+    await insertKnowledgeItem(db.pool, { id: "item-drawn", spaceId: SPACE, title: "Drawn item", content: "The denied feed links [[Beta]].", slug: "drawn", ownerUserId: VIEWER, createdByUserId: VIEWER });
+    for (const [targetType, targetId] of [["note", "note-drawn"], ["knowledge", "item-drawn"]] as const) {
+      await writeProvenanceLinks(db.pool, { spaceId: SPACE, targetType, targetId, entries: [{ source_type: "artifact", source_id: "artifact-denied", evidence_json: {} }] });
+    }
+    const scan = (userId: string) => runRelationDiscoveryScan(db.pool, {
+      spaceId: SPACE,
+      userId,
+      request: {
+        source_object_types: ["knowledge_item", "note"],
+        limit: 200, max_candidates: 40, review_scope: "private", include_unresolved_item_candidates: false,
+        llm_extraction_enabled: false, llm_max_sources: 8, create_packet: true,
+      },
+    });
+    const evidence = async (userId: string) => (await scan(userId)).report.candidates
+      .flatMap((candidate) => candidate.evidence_refs.map((ref) => ref.object_id));
+
+    // Neither derived source is read for the viewer, and nothing is drawn from their text.
+    expect(await evidence(VIEWER)).not.toEqual(expect.arrayContaining(["note-drawn"]));
+    expect(await evidence(VIEWER)).not.toContain("item-drawn");
+    // Once the viewer reads the Source, both are scanned, attributed to it.
+    await db.pool.query(
+      `UPDATE source_connections SET consent_json = jsonb_set(consent_json, '{allowed_reader_user_ids}', $2::jsonb) WHERE id=$1`,
+      [connectionId, JSON.stringify([VIEWER])],
+    );
+    const { report } = await scan(VIEWER);
+    const drawn = report.candidates.filter((candidate) => candidate.evidence_refs.some((ref) => ["note-drawn", "item-drawn"].includes(ref.object_id)));
+    expect(drawn.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -20,6 +20,9 @@ export const coreUiZhCN = {
       instance_admin_message: '只有配置的实例管理员可以打开此页面。',
     },
     focus_areas: {
+      name_too_long: '名称不能超过 {{max}} 个字符。',
+      choices_load_failed: '部分添加内容的选项未能加载。',
+      list_load_failed: '无法加载领域。',
       new_domain: '新领域',
       name_placeholder: '我的财务',
       creating: '创建中…',
@@ -30,7 +33,6 @@ export const coreUiZhCN = {
       untitled_item: '未命名条目',
       untitled: '未命名',
       load_failed_title: '无法加载这个领域',
-      load_failed_description: '请刷新后重试。',
       back: '← 领域',
       nothing_title: '这里还没有内容',
       nothing_description: '在下方添加项目、笔记或知识条目。',

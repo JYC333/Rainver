@@ -36,11 +36,11 @@ export default function ResearchReportPage() {
   const { t } = useAppTranslation()
   const { projectId = '', reportId = '' } = useParams<{ projectId: string; reportId: string }>()
   const [returnParams]=useSearchParams();const backParams=new URLSearchParams(returnParams);backParams.set('tab','reports');
-  const { activeSpaceId } = useSpace()
+  const { activeSpaceId, userId = null } = useSpace()
   // Everything shown belongs to exactly this Space, Project and report. A
   // reply for any other scope, or an older request for this one, is dropped,
   // and changing scope clears the previous report before anything else shows.
-  const scopeKey = `${activeSpaceId ?? ''}|${projectId}|${reportId}`
+  const scopeKey = `${userId ?? ''}|${activeSpaceId ?? ''}|${projectId}|${reportId}`
   const scopeRef = useRef(scopeKey)
   scopeRef.current = scopeKey
   const request = useRef(0)
@@ -51,7 +51,7 @@ export default function ResearchReportPage() {
   const [checkingIntegrity, setCheckingIntegrity] = useState(false)
   const [expandedRefs, setExpandedRefs] = useState<Set<string>>(new Set())
   const [focusTarget, setFocusTarget] = useState<string | null>(null)
-  const draftScope = useMemo(() => activeSpaceId && reportId ? { spaceId: activeSpaceId, documentType: 'research_report', documentId: reportId } : null, [activeSpaceId, reportId])
+  const draftScope = useMemo(() => activeSpaceId && reportId ? { userId, spaceId: activeSpaceId, documentType: 'research_report', documentId: reportId } : null, [userId, activeSpaceId, reportId])
   // Annotations load and fail on their own: a list failure never hides the report.
   const { annotations, onAnnotationsChange, status: annotationsStatus, authority: annotationAuthority } = useReaderAnnotations(draftScope)
 
@@ -77,10 +77,10 @@ export default function ResearchReportPage() {
       .catch(error => {
         if (!current()) return
         setLoadError(error)
-        if (isReaderAccessError(error) && activeSpaceId) clearDocumentCommentDrafts({ spaceId: activeSpaceId, documentType: 'research_report', documentId: reportId })
+        if (isReaderAccessError(error) && activeSpaceId) clearDocumentCommentDrafts({ userId, spaceId: activeSpaceId, documentType: 'research_report', documentId: reportId })
       })
       .finally(() => { if (current()) setLoading(false) })
-  }, [activeSpaceId, projectId, reportId])
+  }, [userId, activeSpaceId, projectId, reportId])
 
   useEffect(() => {
     setCheckingIntegrity(false); setExpandedRefs(new Set())
@@ -165,7 +165,7 @@ export default function ResearchReportPage() {
         </ol>
       </div>
     </aside>
-    <ReaderWorkspace document={readerDocument} annotations={annotations} onAnnotationsChange={onAnnotationsChange} annotationsStatus={annotationsStatus} annotationAuthority={annotationAuthority} onReferenceClick={focusReference}
+    <ReaderWorkspace userId={userId} document={readerDocument} annotations={annotations} onAnnotationsChange={onAnnotationsChange} annotationsStatus={annotationsStatus} annotationAuthority={annotationAuthority} onReferenceClick={focusReference}
       header={({ panelOpen, togglePanel, unsentComments }) => <header className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-2">
         <Button variant="ghost" size="sm" asChild><Link to={`/projects/${projectId}/inquiry/records?${backParams}`}><ArrowLeft className="mr-1 size-4"/>{t('research_report.back')}</Link></Button>
         {/* A short label for orientation; the research question is the page heading. */}

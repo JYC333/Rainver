@@ -44,6 +44,8 @@ export const ProjectPublicSummarySchema = z
     source_draft_version: z.number().int().positive(),
     published_by_user_id: IdSchema.nullable(),
     published_at: ISODateTimeSchema,
+    /** Set when the reader does not read the publication's whole Source lineage: text, topics, highlights and citations are empty. */
+    content_withheld: z.literal(true).optional(),
     ...SecretResponseGuards,
   })
   .passthrough();
@@ -163,7 +165,13 @@ export const ProjectBriefVersionSchema = z
     workspace_identity: z.record(z.unknown()),
     workspace_boundary: z.record(z.unknown()),
     source_refs: z.array(z.record(z.unknown())),
+    /**
+     * Present (true) when the reader does not read this version's whole
+     * Source lineage: every field it restates is withheld (null or empty).
+     */
+    content_withheld: z.literal(true).optional(),
     status: z.enum(["draft", "in_review", "published", "archived"]),
+    expected_active_brief_version_id: IdSchema.optional(),
     reviewed_by_user_id: IdSchema.nullable(),
     reviewed_at: ISODateTimeSchema.nullable(),
     published_by_user_id: IdSchema.nullable(),
@@ -173,6 +181,16 @@ export const ProjectBriefVersionSchema = z
   })
   .strict();
 export type ProjectBriefVersion = z.infer<typeof ProjectBriefVersionSchema>;
+
+export const ProjectSummaryCitationVersionSchema = z.object({
+  project_id: IdSchema.regex(/^[^\s:]+$/).max(36),
+  publication_id: IdSchema.regex(/^[^\s:]+$/).max(36),
+  source_draft_version: z.number().int().positive().safe(),
+}).strict();
+export const ProjectSummaryCitationVersionsSchema = z.array(ProjectSummaryCitationVersionSchema).refine(
+  versions => new Set(versions.map(version => version.project_id)).size === versions.length,
+  "Use one summary version per Project",
+);
 
 export const ProjectBriefVersionWriteRequestSchema = ProjectBriefVersionSchema.pick({
   goal: true,
@@ -185,7 +203,15 @@ export const ProjectBriefVersionWriteRequestSchema = ProjectBriefVersionSchema.p
   workspace_identity: true,
   workspace_boundary: true,
   source_refs: true,
-}).partial().strict();
+}).partial().extend({
+  /** Copy the server-recorded bindings for retained citations from this Brief in the same Project. */
+  base_brief_version_id: IdSchema.optional(),
+  /** Keep this active Brief as the base through draft creation and publication. */
+  expected_active_brief_version_id: IdSchema.optional(),
+  /** The exact published versions the author selected for new summary citations. */
+  summary_citation_expectations: ProjectSummaryCitationVersionsSchema.optional(),
+}).strict();
+export type ProjectBriefVersionWriteRequest = z.infer<typeof ProjectBriefVersionWriteRequestSchema>;
 
 export const ProjectInstructionVersionSchema = z.object({
   id: IdSchema,
@@ -237,6 +263,12 @@ export const ProjectAttentionItemSchema = z
     reason: z.string().nullable(),
     due_at: ISODateTimeSchema.nullable(),
     blocking_refs: z.array(z.string()).default([]),
+    /**
+     * Objects whose content the item carries besides its source, by entity
+     * type and id: a blocked merge's Task (its title), a signal candidate's
+     * Thread. A read that releases the item attributes these too.
+     */
+    subject_refs: z.array(z.object({ resource_type: z.string(), id: z.string() })).optional(),
     action_descriptors: z.array(z.object({ label: z.string(), href: z.string() })).default([]),
     href: z.string(),
     user_state: z

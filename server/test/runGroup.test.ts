@@ -1039,7 +1039,7 @@ describe("runRecoveryLoop", () => {
   it("isolates a failing recovery step and a failing Run so the rest of the pass still runs", async () => {
     const calls: string[] = [];
     const runs = {
-      listCancellingAgentRuns: async () => { calls.push("cancellation"); throw new Error("cancellation query failed"); },
+      listCancellingRunsWithoutCanceller: async () => { calls.push("cancellation"); throw new Error("cancellation query failed"); },
       recoverStaleRuns: async () => { calls.push("stale"); return 0; },
       listOrphanedRunIds: async () => { calls.push("orphaned"); return [{ id: "bad", space_id: "s" }, { id: "good", space_id: "s" }]; },
       getRun: async (_space: string, id: string) => { calls.push(`get:${id}`); if (id === "bad") throw new Error("row unreadable"); return null; },
@@ -1088,7 +1088,7 @@ describe("runRecoveryLoop", () => {
     });
     const runs = {
       listOrphanedRunIds: orphaned, listTaskRunsAwaitingFinalization: tasks, getRun,
-      listCancellingAgentRuns: cancellations, recoverStaleRuns: async () => 0,
+      listCancellingRunsWithoutCanceller: cancellations, recoverStaleRuns: async () => 0,
       listTerminalChatRunsAwaitingCompletion: async () => [],
       listWaitingRoomChatRunsAwaitingReply: waiting,
       listUnsettledFinalizations: settlements,

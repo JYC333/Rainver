@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
+import { GmailConnectorSection } from './GmailConnectorSection'
+import { BrowserConnectorCard } from './BrowserConnectorCard'
 import { WechatResult } from './WechatResult'
 import { QRCodeCanvas } from 'qrcode.react'
 import type { WechatBindingChallenge, WechatConnectorStatus } from '@rainver/protocol'
@@ -10,17 +12,22 @@ import { Input } from '../../components/ui/input'
 import { Label } from '../../components/ui/label'
 import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
-import { WechatReplyModelSettings } from './WechatReplyModelSettings'
 
 export default function ConnectorsPage() {
   const [params] = useSearchParams()
   const result = params.get('wechatResult')
-  return result !== null ? <WechatResult key={result} id={result} /> : <WechatSettings />
+  if (result !== null) return <WechatResult key={result} id={result} />
+  return (
+    <main className="mx-auto max-w-2xl space-y-5 p-4 md:p-6">
+      <WechatSettings />
+      <BrowserConnectorCard />
+      <GmailConnectorSection />
+    </main>
+  )
 }
 
 function WechatSettings() {
   const { t } = useAppTranslation()
-  const [modelRefresh, setModelRefresh] = useState(0)
   const [status, setStatus] = useState<WechatConnectorStatus>()
   const [challenge, setChallenge] = useState<WechatBindingChallenge>()
   const [scanned, setScanned] = useState(false)
@@ -96,7 +103,6 @@ function WechatSettings() {
           ? await wechatConnectorApi.cancel(challenge.id)
           : await wechatConnectorApi[action === 'cancel' ? 'state' : action]()
         setStatus(state.status)
-        if (action === 'refresh') setModelRefresh(value => value + 1)
         if (action !== 'refresh') setChallenge(undefined)
         if (action === 'refresh' && state.status === 'awaiting_message') setFeedback(state.status)
       }
@@ -108,49 +114,49 @@ function WechatSettings() {
   }
 
   return (
-    <main className="mx-auto max-w-2xl space-y-5 p-4 md:p-6">
-      <Card className="space-y-4 p-4">
-        <div className="space-y-1">
-          <h1 className="text-lg font-semibold">{t('notifications.wechat')}</h1>
-          <p className="text-sm text-muted-foreground">{t('notifications.connectorDescription')}</p>
+    <Card className="space-y-4 p-4">
+      <div className="space-y-1">
+        <h1 className="text-lg font-semibold">{t('notifications.wechat')}</h1>
+        <p className="text-sm text-muted-foreground">{t('notifications.connectorDescription')}</p>
+      </div>
+      {!challenge && (status || !error) && <p className="text-sm" role="status">{t(`notifications.${status ?? 'loading'}`)}</p>}
+      {!status && error && <Button variant="outline" disabled={busy} onClick={() => void run('state')}>{t('notifications.retry')}</Button>}
+      {status === 'disconnected' && !challenge && <Button disabled={busy} onClick={() => void run('start')}>{t('notifications.start')}</Button>}
+      {challenge && (
+        <div className="space-y-3">
+          <QRCodeCanvas value={challenge.qr_content} size={192} marginSize={4} title={t('notifications.scan')} className="max-w-full rounded" />
+          {!needsPin && <p className="text-sm" role="status">{t(scanned ? 'notifications.scanned' : 'notifications.scan')}</p>}
+          <p className="text-sm text-muted-foreground">{t('notifications.scanBrandHelp')}</p>
+          {needsPin && !pollPaused && <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); setSubmittedPin(pin) }}>
+            <div className="space-y-1">
+              <Label htmlFor="wechat-verification">{t('notifications.pin')}</Label>
+              <Input id="wechat-verification" inputMode="numeric" autoComplete="off" maxLength={8} value={pin} onChange={event => setPin(event.target.value)} />
+            </div>
+            <Button disabled={busy || Boolean(submittedPin) || !/^\d{4,8}$/.test(pin)}>{t('notifications.verify')}</Button>
+          </form>}
+          {pinRejected && !pollPaused && <p role="alert" className="text-sm text-destructive">{t('notifications.pinRejected')}</p>}
+          {pollPaused && <Button variant="outline" disabled={busy} onClick={() => {
+            setError('')
+            setPollPaused(false)
+          }}>{t('notifications.retry')}</Button>}
         </div>
-        {!challenge && (status || !error) && <p className="text-sm" role="status">{t(`notifications.${status ?? 'loading'}`)}</p>}
-        {!status && error && <Button variant="outline" disabled={busy} onClick={() => void run('state')}>{t('notifications.retry')}</Button>}
-        {status === 'disconnected' && !challenge && <Button disabled={busy} onClick={() => void run('start')}>{t('notifications.start')}</Button>}
-        {challenge && (
-          <div className="space-y-3">
-            <QRCodeCanvas value={challenge.qr_content} size={192} marginSize={4} title={t('notifications.scan')} className="max-w-full rounded" />
-            {!needsPin && <p className="text-sm" role="status">{t(scanned ? 'notifications.scanned' : 'notifications.scan')}</p>}
-            <p className="text-sm text-muted-foreground">{t('notifications.scanBrandHelp')}</p>
-            {needsPin && !pollPaused && <form className="flex flex-wrap items-end gap-2" onSubmit={event => { event.preventDefault(); setSubmittedPin(pin) }}>
-              <div className="space-y-1">
-                <Label htmlFor="wechat-verification">{t('notifications.pin')}</Label>
-                <Input id="wechat-verification" inputMode="numeric" autoComplete="off" maxLength={8} value={pin} onChange={event => setPin(event.target.value)} />
-              </div>
-              <Button disabled={busy || Boolean(submittedPin) || !/^\d{4,8}$/.test(pin)}>{t('notifications.verify')}</Button>
-            </form>}
-            {pinRejected && !pollPaused && <p role="alert" className="text-sm text-destructive">{t('notifications.pinRejected')}</p>}
-            {pollPaused && <Button variant="outline" disabled={busy} onClick={() => {
-              setError('')
-              setPollPaused(false)
-            }}>{t('notifications.retry')}</Button>}
-          </div>
-        )}
-        {(challenge || (status && status !== 'disconnected')) && (
-          <div className="flex flex-wrap gap-2">
-            {status && status !== 'disconnected' && <Button variant="outline" disabled={busy} onClick={() => void run('refresh')}>
-              {t(action === 'refresh' ? 'notifications.checking' : 'notifications.refresh')}
-            </Button>}
-            <Button variant="outline" disabled={busy} onClick={() => void run(challenge ? 'cancel' : 'disconnect')}>
-              {t(challenge ? 'notifications.cancel' : 'notifications.disconnect')}
-            </Button>
-          </div>
-        )}
-        {status && status !== 'disconnected' && <p className="text-sm text-muted-foreground">{t('notifications.contextHelp')}</p>}
-        {status === 'connected' && !challenge && <WechatReplyModelSettings disabled={busy} refresh={modelRefresh} />}
-        {feedback && <p role="status" className="text-sm">{t(`notifications.feedback.${feedback}`)}</p>}
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      </Card>
-    </main>
+      )}
+      {(challenge || (status && status !== 'disconnected')) && (
+        <div className="flex flex-wrap gap-2">
+          {status && status !== 'disconnected' && <Button variant="outline" disabled={busy} onClick={() => void run('refresh')}>
+            {t(action === 'refresh' ? 'notifications.checking' : 'notifications.refresh')}
+          </Button>}
+          <Button variant="outline" disabled={busy} onClick={() => void run(challenge ? 'cancel' : 'disconnect')}>
+            {t(challenge ? 'notifications.cancel' : 'notifications.disconnect')}
+          </Button>
+        </div>
+      )}
+      {status && status !== 'disconnected' && <p className="text-sm text-muted-foreground">{t('notifications.contextHelp')}</p>}
+      {status === 'connected' && !challenge && <Button variant="outline" size="sm" asChild>
+        <Link to="/settings#personal-assistant-model">{t('personal_assistant.model_settings')}</Link>
+      </Button>}
+      {feedback && <p role="status" className="text-sm">{t(`notifications.feedback.${feedback}`)}</p>}
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+    </Card>
   )
 }

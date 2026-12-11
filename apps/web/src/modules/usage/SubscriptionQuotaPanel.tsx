@@ -1,3 +1,4 @@
+import { waitsForClaudeRun } from './claudeUsage'
 import { useEffect, useRef, useState } from 'react'
 import type { SubscriptionQuotaPool } from '@rainver/protocol'
 import { Loader2, RefreshCw } from 'lucide-react'
@@ -121,7 +122,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
    * failure stays with that copy, wherever the re-read list puts it; the card
    * stays busy until that list is in.
    */
-  async function probe(pool: SubscriptionQuotaPool, connection: Connection, space: string | null, valid: () => boolean) {
+  async function probe(pool: SubscriptionQuotaPool, connection: Connection, space: string | null, valid: () => boolean, force = true) {
     const key = connectionKey(connection)
     setProbing(key, true)
     setFailures(previous => without(previous, keysOf(pool)))
@@ -129,7 +130,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
       const asked = await slots.current(async () => {
         if (!valid()) return false
         try {
-          const row = await hostsApi.refreshUsage(connection.host_id, connection.runtime_key, connection.installation)
+          const row = await hostsApi.refreshUsage(connection.host_id, connection.runtime_key, connection.installation, undefined, { force })
           if (valid() && row.quota.error) setFailures(previous => ({ ...previous, [key]: row.quota.error! }))
         } catch (error) {
           if (!valid()) return false
@@ -147,7 +148,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
   }
 
   /** Reads the list, then refreshes one connection per pool. Each start is a new cycle. */
-  async function load() {
+  async function load(force = false) {
     const mine = ++generation.current
     const space = activeSpaceId
     const valid = () => mine === generation.current && scope.current === space
@@ -159,11 +160,13 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     if (!items) return
     await runLimited(items, PROBE_CONCURRENCY, async pool => {
       const connection = refreshTarget(pool, false)
-      if (connection && !probing.current.has(connectionKey(connection))) await probe(pool, connection, space, valid)
+      if (connection && !probing.current.has(connectionKey(connection))) await probe(pool, connection, space, valid, force)
     }, () => !valid())
   }
+  const lastRefreshKey = useRef(refreshKey)
   useEffect(() => {
-    void load()
+    void load(lastRefreshKey.current !== refreshKey)
+    lastRefreshKey.current = refreshKey
     return () => { generation.current++ }
   }, [activeSpaceId, refreshKey])
   const busy = state.loading || pending.size > 0
@@ -185,20 +188,22 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div><h2 className="text-xl font-semibold">{t('subscription_usage.title')}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{t('subscription_usage.description')}</p></div>
-      <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>{t('quota_refresh.cli')}</Button>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>{t('quota_refresh.cli')}</Button>
     </div>
     {state.error && <Card role="alert"><p className="text-sm text-destructive">{state.error}</p>
-      <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void load()}>{t('subscription_usage.retry')}</Button></Card>}
+      <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void load(true)}>{t('subscription_usage.retry')}</Button></Card>}
     {state.loading && <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />{t('subscription_usage.loading')}</p>}
     {!state.loading && !state.error && !items.length && <EmptyState title={t('subscription_usage.empty')} />}
     {target && !state.loading && items.length > 0 && !selected && <p role="status" className="text-sm text-muted-foreground">{t('subscription_usage.changed')}</p>}
     <div className="grid gap-4 lg:grid-cols-2">{items.map(pool => {
       let poolPending = false
       let failure: string | undefined
+      let waitingForClaude = false
       for (const connection of pool.connections) {
         const key = connectionKey(connection)
         poolPending ||= pending.has(key)
-        failure ||= failures[key]
+        if (waitsForClaudeRun(failures[key] ?? connection.error)) waitingForClaude = true
+        else failure ||= failures[key]
         if (poolPending && failure) break
       }
       return <Card key={pool.id} id={`quota-${pool.id}`} className={selectedId === pool.id ? 'ring-2 ring-primary' : ''}>
@@ -207,6 +212,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
           {poolPending ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}{t('subscription_usage.refresh')}
         </Button></div>
       {failure && <p role="alert" className="mt-2 break-words text-xs text-destructive">{t('subscription_usage.refresh_failed', { error: failure })}{pool.windows.length ? ` ${t('subscription_usage.showing_previous')}` : ''}</p>}
+      {waitingForClaude && !failure && <p role="status" className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.claude_waiting')}{pool.windows.length ? ` ${t('subscription_usage.showing_previous')}` : ''}</p>}
       {!pool.account && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.unidentified')}</p>}
       {pool.account?.identity_kind === 'email' && <p className="mt-2 text-xs text-muted-foreground">{t('subscription_usage.email_identity')}</p>}
       <div className="my-4 space-y-4">{pool.windows.length ? pool.windows.map(window => {
@@ -225,7 +231,7 @@ export default function SubscriptionQuotaPanel({ refreshKey = 0, onBusyChange }:
         <ul className="mt-3 space-y-3">{pool.connections.map(connection => <li key={`${connection.host_id}:${connection.runtime_key}:${connection.installation}`} className="space-y-1 text-xs">
           <div className="flex flex-wrap items-center gap-2"><Button asChild variant="ghost" size="sm" className="h-auto min-w-0 whitespace-normal px-0 text-left"><SpaceLink to={`/command-center?host=${encodeURIComponent(connection.host_id)}&runtime=${encodeURIComponent(connection.runtime_key)}&installation=${encodeURIComponent(connection.installation)}`}>
             {connection.host_name} · {connection.runtime_name} · {connection.installation}</SpaceLink></Button><Badge variant="outline">{t(connection.online ? 'subscription_usage.online' : 'subscription_usage.offline')}</Badge></div>
-          {connection.error && <p className="break-words text-muted-foreground">{connection.error === 'not_logged_in' ? t('subscription_usage.not_logged_in') : connection.error}</p>}
+          {connection.error && <p className="break-words text-muted-foreground">{waitsForClaudeRun(connection.error) ? t('subscription_usage.claude_waiting') : connection.error === 'not_logged_in' ? t('subscription_usage.not_logged_in') : connection.error}</p>}
           {connection.checked_at && <p className="text-muted-foreground">{t('subscription_usage.checked', { time: formatDateTime(connection.checked_at) })}</p>}
         </li>)}</ul>
       </details>

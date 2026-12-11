@@ -91,6 +91,16 @@ class FakeDiscoveryDb implements Queryable {
     if (/FROM notes n/.test(sql)) {
       return { rows: this.notes as Row[], rowCount: this.notes.length };
     }
+    // Source lineage (`objectSourceLineage`): every scanned item and Note exists and records no provenance,
+    // so each carries no Source; a research Operation produced none of the Artifacts.
+    if (/FROM space_objects so LEFT JOIN sources s/.test(sql)) {
+      const rows = [
+        ...this.items.map((row) => ({ id: row.id, object_type: "knowledge_item", source_row: null, metadata_json: null })),
+        ...this.notes.map((row) => ({ id: row.id, object_type: "note", source_row: null, metadata_json: null })),
+      ];
+      return { rows: rows as Row[], rowCount: rows.length };
+    }
+    if (/project_operations/.test(sql)) return { rows: [] as Row[], rowCount: 0 };
     if (/FROM activity_records/.test(sql)) {
       return { rows: this.activities as Row[], rowCount: this.activities.length };
     }

@@ -546,6 +546,11 @@ it.each([
     : scenario === "run failure" ? "gmail_digest_run_failed" : "gmail_digest_window_incomplete";
   expect(result).toMatchObject({ ok: false, error_code: "gmail_digest_not_delivered", assistant_message: null, reply: null });
   expect(await attempt()).toMatchObject({ status: "failed", error_code: code });
+  if (scenario === "revoked") {
+    expect(await digestRow()).toMatchObject({ status: "ended", covered_until: covered, last_delivered_at: null,
+      last_error_code: "gmail_digest_consent_ended", failure_count: 0, retry_not_before: null });
+    return;
+  }
   expect(await digestRow()).toMatchObject({ covered_until: covered, last_delivered_at: null, last_error_code: code, failure_count: 1 });
 
   if (scenario === "limit") {
@@ -733,6 +738,7 @@ it("never treats the inbox's old mail as new on first enable, then reminds the o
   const rows = await alerts();
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatchObject({ user_id: owner, owner_user_id: owner, visibility: "private", project_id: null, status: "raw" });
+  expect(rows[0].content).toBe("Open the Gmail connector to review the matches.");
   expect(rows[0].payload_json).toMatchObject({ pointer_type: "gmail_monitor_matches", monitor_id: monitorId, connection_id: connectionId });
   // Nothing at rest holds subject, sender or token: rules, cursor, ledger, Jobs, alerts, proposals, policy records.
   const dump: Record<string, unknown[]> = {};

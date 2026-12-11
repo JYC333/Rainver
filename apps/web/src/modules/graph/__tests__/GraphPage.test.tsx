@@ -194,6 +194,33 @@ describe('GraphPage', () => {
     })))
   })
 
+  it('keeps unique cluster roots available when switching between kinds', async () => {
+    graphApiMock.projection
+      .mockResolvedValueOnce({
+        ...baseProjection,
+        nodes: [...baseProjection.nodes, ...expandedProjection.nodes],
+      })
+      .mockResolvedValueOnce(expandedProjection)
+    renderGraph('/spaces/space-1/graph')
+
+    await screen.findByText('nodes:3')
+    fireEvent.click(screen.getByRole('button', { name: 'Global' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Cluster' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Select a visible object…' }))
+    expect(screen.queryByRole('option', { name: 'All cluster' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('option', { name: 'All note' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+    await screen.findByText('nodes:1')
+    fireEvent.click(screen.getByRole('button', { name: 'All note' }))
+    expect(screen.getByRole('option', { name: 'All knowledge_item' })).toBeInTheDocument()
+    fireEvent.keyDown(screen.getByRole('option', { name: 'All knowledge_item' }), { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'Cluster' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Local' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Select a visible object…' }))
+    expect(screen.queryByRole('option', { name: 'All note' })).not.toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'Beta · note' })).toBeInTheDocument()
+  })
+
   it('merges a cluster expansion into the current projection', async () => {
     graphApiMock.projection
       .mockResolvedValueOnce(baseProjection)

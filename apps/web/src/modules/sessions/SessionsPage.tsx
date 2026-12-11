@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { MessageSquare } from 'lucide-react'
 import { toast } from 'sonner'
 import { useSearchParams } from 'react-router-dom'
@@ -8,6 +8,7 @@ import { errMsg, isNotFoundError } from '../../lib/utils'
 import type { Session, Message } from '../../types/api'
 import { Card, CardTitle } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
+import { Pagination } from '../../components/ui/pagination'
 import { Input } from '../../components/ui/input'
 import { Label } from '../../components/ui/label'
 import { Textarea } from '../../components/ui/textarea'
@@ -18,10 +19,20 @@ import { ProjectFolderSelectors } from '../../components/ProjectFolderSelectors'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 
+const PAGE_SIZE = 50
 const MESSAGE_ROLES = new Set(['user', 'assistant', 'system'])
 
 export default function SessionsPage() {
   const { activeSpaceId, activeSpaceName } = useSpace()
+  const autoOpenRef = useRef(false)
+  return <SpaceSessions key={activeSpaceId ?? ''} activeSpaceId={activeSpaceId} activeSpaceName={activeSpaceName} autoOpenRef={autoOpenRef} />
+}
+
+function SpaceSessions({ activeSpaceId, activeSpaceName, autoOpenRef }: {
+  activeSpaceId: ReturnType<typeof useSpace>['activeSpaceId']
+  activeSpaceName: ReturnType<typeof useSpace>['activeSpaceName']
+  autoOpenRef: { current: boolean }
+}) {
   const { t } = useAppTranslation()
   const [searchParams] = useSearchParams()
   const [sessions, setSessions]             = useState<Session[]>([])
@@ -33,29 +44,61 @@ export default function SessionsPage() {
   const [folder, setFolder]           = useState('')
   const [msgInput, setMsgInput]             = useState('')
   const [loading, setLoading]               = useState(false)
-  const autoOpenRef = useRef(false)
+  const [offset, setOffset] = useState(0)
+  const [total, setTotal] = useState(0)
+  const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState<string | null>(null)
+  const [refresh, setRefresh] = useState(0)
 
-  const loadSessions = useCallback(async () => {
+  useEffect(() => {
     if (!activeSpaceId) {
       setSessions([])
+      setTotal(0)
+      setListLoading(false)
       return
     }
-    try { setSessions((await sessionsApi.list()).items) }
-    catch (e) { toast.error(errMsg(e)) }
-  }, [activeSpaceId])
+    let current = true
+    setListLoading(true)
+    setListError(null)
+    sessionsApi.list({ limit: String(PAGE_SIZE), offset: String(offset) })
+      .then(result => {
+        if (!current) return
+        setSessions(result.items)
+        setTotal(result.total)
+      })
+      .catch(error => {
+        if (!current) return
+        setSessions([])
+        setTotal(0)
+        setListError(errMsg(error))
+      })
+      .finally(() => { if (current) setListLoading(false) })
+    return () => { current = false }
+  }, [activeSpaceId, offset, refresh])
 
-  useEffect(() => { loadSessions() }, [loadSessions])
+  const sessionRequest = useRef(0)
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+
+  function isCurrentSessionRequest(request: number) {
+    return mounted.current && request === sessionRequest.current
+  }
 
   // Auto-open a specific session when deep-linked via ?open=<sessionId> (e.g. from Space Today).
   useEffect(() => {
-    if (autoOpenRef.current) return
+    if (!activeSpaceId || autoOpenRef.current) return
     const openId = searchParams.get('open')
     if (!openId) return
     autoOpenRef.current = true
     openSession(openId)
   // openSession is redeclared every render; the deep link is honoured once, guarded by autoOpenRef.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams])
+  }, [activeSpaceId, searchParams])
 
   async function createSession() {
     if (!activeSpaceId) {
@@ -66,17 +109,24 @@ export default function SessionsPage() {
       await sessionsApi.create({ title: title || undefined, project_id: projectId || undefined, project_folder_id: folder || undefined })
       setTitle(''); setProjectId(''); setFolder('')
       toast.success(t('sessions_ui.sessions.created'))
-      await loadSessions()
+      setOffset(0)
+      setRefresh(value => value + 1)
     } catch (e) { toast.error(errMsg(e)) }
   }
 
   async function openSession(id: string) {
+    const request = ++sessionRequest.current
     setSessionNotFound(false)
+    setActiveSession(null)
+    setMessages([])
+    setMsgInput('')
     try {
       const [sess, msgs] = await Promise.all([sessionsApi.get(id), sessionsApi.messages(id)])
+      if (!isCurrentSessionRequest(request)) return
       setActiveSession(sess)
       setMessages(msgs)
     } catch (e) {
+      if (!isCurrentSessionRequest(request)) return
       if (isNotFoundError(e)) {
         setActiveSession(null)
         setMessages([])
@@ -87,22 +137,60 @@ export default function SessionsPage() {
     }
   }
 
+  function showMissingSession(request: number) {
+    if (!isCurrentSessionRequest(request)) return
+    sessionRequest.current++
+    setActiveSession(null)
+    setMessages([])
+    setSessionNotFound(true)
+    setRefresh(value => value + 1)
+  }
+
+  async function reportSessionActionError(error: unknown, id: string, request: number) {
+    // An operation 404 can also mean the action itself was unavailable.
+    if (isCurrentSessionRequest(request) && isNotFoundError(error)) {
+      try {
+        await sessionsApi.get(id)
+      } catch (readError) {
+        if (isCurrentSessionRequest(request) && isNotFoundError(readError)) {
+          showMissingSession(request)
+          return
+        }
+      }
+    }
+    if (mounted.current) toast.error(errMsg(error))
+  }
+
   async function sendMessage() {
     if (!activeSession || !msgInput.trim()) return
+    const request = sessionRequest.current
+    const draft = msgInput
     try {
-      await sessionsApi.addMessage(activeSession.id, { content: msgInput.trim() })
-      setMsgInput('')
-      setMessages(await sessionsApi.messages(activeSession.id))
-    } catch (e) { toast.error(errMsg(e)) }
+      await sessionsApi.addMessage(activeSession.id, { content: draft.trim() })
+    } catch (e) {
+      await reportSessionActionError(e, activeSession.id, request)
+      return
+    }
+    if (!isCurrentSessionRequest(request)) return
+    setMsgInput(current => current === draft ? '' : current)
+    try {
+      const updated = await sessionsApi.messages(activeSession.id)
+      if (isCurrentSessionRequest(request)) setMessages(updated)
+    } catch (e) {
+      if (!isCurrentSessionRequest(request)) return
+      if (isNotFoundError(e)) showMissingSession(request)
+      else toast.error(errMsg(e))
+    }
   }
 
   async function reflect() {
     if (!activeSession) return
+    const request = sessionRequest.current
     setLoading(true)
     try {
       const result = await sessionsApi.reflect(activeSession.id)
-      toast.success(t('sessions_ui.sessions.reflected', { count: result.proposals_created }))
-    } catch (e) { toast.error(errMsg(e)) }
+      if (mounted.current) toast.success(t('sessions_ui.sessions.reflected', { count: result.proposals_created }))
+    } catch (e) { await reportSessionActionError(e, activeSession.id, request) }
     finally { setLoading(false) }
   }
 
@@ -147,7 +235,19 @@ export default function SessionsPage() {
 
       <Card>
         <CardTitle>{t('sessions_ui.sessions.list')}</CardTitle>
-        {sessions.length === 0
+        {listLoading ? <div className="h-24" aria-busy="true" /> : listError !== null ? (
+          <div role="alert" className="mt-2 space-y-2 text-sm text-destructive">
+            <p>{listError}</p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => setRefresh(value => value + 1)}>{t('pagination.retry')}</Button>
+              {offset > 0 && (
+                <Button size="sm" variant="outline" onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>
+                  {t('core_ui.pagination.previous')}
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : sessions.length === 0
           ? <p className="text-muted-foreground text-center py-10 text-sm">
               {activeSpaceId ? t('sessions_ui.sessions.empty') : t('sessions_ui.sessions.select_space')}
             </p>
@@ -174,6 +274,7 @@ export default function SessionsPage() {
               </TableBody>
             </Table>
           )}
+        {!listLoading && listError === null && <Pagination total={total} limit={PAGE_SIZE} offset={offset} onChange={setOffset} />}
       </Card>
 
       {sessionNotFound && (

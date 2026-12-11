@@ -131,10 +131,19 @@ and [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDAR
    enablements → consent (`FOR SHARE`); disable and revocation take the install
    and consent rows `FOR UPDATE`. It rechecks actor, audience, dependency
    enablement and consent, merges `plugin_reads` into the Run's merge-only taint
-   and writes the content-free attribution row. After a sensitive read every
-   outward Agent write is refused by a hard invariant; Memory writes become
+   and writes the content-free attribution row. After an egress-restricted
+   sensitive read, outward Agent writes are refused by a hard invariant; Memory writes become
    gated proposals carrying at least `sensitive`; persona changes are refused.
    There is no owner-approved egress review path; outward writes stay refused.
+   A browser tab explicitly shared by the instructing person is audited as
+   `core:browser_page`. Its marker protects content visibility and follows the
+   conversation's history. Ordinary browser-tab inspection alone does not
+   restrict workspace integration, public web collection or other explicitly
+   authorized operations. This applies to current and previously recorded
+   inspections. A direct observation from listing or preparing interaction
+   controls remains subject to the outward-write gate in the Run that obtained
+   it. The instructing person's own ordinary inspections do not prevent that
+   person's explicitly enabled interaction with the current shared tab.
    Current-conversation runtime selections may be saved after a sensitive read
    when directly instructed by the person and validated against the bound
    backend's advertised choices. The existing session and Room checks apply.

@@ -102,7 +102,8 @@ describe('agentsApi.chat', () => {
           },
         },
         { event: 'turn.model_changed', data: { type: 'turn.model_changed', run_id: 'run-1', model_selection: { requested: 'ops', reported: 'canonical-ops', status: 'reported' } } },
-        { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: 'run-1', state: 'done', blocked_on: null } },
+        { event: 'turn.state_changed', data: { type: 'turn.state_changed', run_id: 'run-1', state: 'done', blocked_on: null,
+          outputs: [{ ref: 'a'.repeat(32), state: 'delivered', files: ['chart.png'] }] } },
       ]))
       .mockResolvedValueOnce(jsonResponse([{
         id: 'message-assistant-1',
@@ -111,7 +112,7 @@ describe('agentsApi.chat', () => {
         user_id: 'user-1',
         role: 'assistant',
         content: 'Durable reply.',
-        metadata_json: { artifact_refs: ['artifact-1'] },
+        metadata_json: { artifact_refs: ['artifact-1'], output_ref: 'a'.repeat(32) },
         parent_message_id: 'message-user-1',
         run_id: 'run-1',
         created_at: '2026-07-26T10:00:02.000Z',
@@ -130,7 +131,7 @@ describe('agentsApi.chat', () => {
       // The stream is what the person watched; the message is what the
       // conversation keeps, and it is the reply.
       reply: 'Durable reply.',
-      assistant_message: { id: 'message-assistant-1', artifact_refs: ['artifact-1'] },
+      assistant_message: { id: 'message-assistant-1', artifact_refs: ['artifact-1'], output_ref: 'a'.repeat(32) },
     })
 
     // One keyed core command; the turn stream and messages are reads.
@@ -138,7 +139,7 @@ describe('agentsApi.chat', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0][1].body))).toEqual({ message: 'Hello', agent_id: 'agent-1' })
     expect(new Headers(fetchMock.mock.calls[0][1].headers).get('Idempotency-Key')).toEqual(expect.any(String))
     expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/runs/run-1/turn/stream')
-    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/sessions/session-1/messages')
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/sessions/session-1/messages?reply_to_run=run-1')
     expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ run_id: 'run-1' }))
 
     // Each frame hands the caller the whole turn as it now stands.
@@ -149,7 +150,9 @@ describe('agentsApi.chat', () => {
       ['tool_call', 'text'],
       ['tool_call', 'text'],
     ])
-    expect(turns[turns.length - 1]).toMatchObject({ state: 'done', model_selection: { requested: 'ops', reported: 'canonical-ops', status: 'reported' } })
+    expect(turns[turns.length - 1]).toMatchObject({ state: 'done', model_selection: { requested: 'ops', reported: 'canonical-ops', status: 'reported' },
+      // What the launch delivered arrives with the state, so its links become openable.
+      outputs: [{ ref: 'a'.repeat(32), state: 'delivered', files: ['chart.png'] }] })
     expect(turns[1]!.parts[0]).toMatchObject({ status: 'succeeded' })
   })
 
@@ -293,7 +296,10 @@ describe('agentsApi.chat', () => {
     expect(blocked.blocked_on).toBe('authorization')
   })
 
-  it('reports a failed turn from its own diagnostic, without reading a message', async () => {
+  it.each([false, true])('keeps the failure diagnostic and reads the saved reply for verification failure (%s)', async verificationFailed => {
+    const errorCode = verificationFailed ? 'verification_failed' : 'provider_unavailable'
+    const outputRef = 'b'.repeat(32)
+    const content = '[Report](/__run_output__/report.txt)\n\nRun verification did not pass.'
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ status: 'succeeded', data: {
         space_id: 'space-1',
@@ -316,7 +322,7 @@ describe('agentsApi.chat', () => {
             source: 'run_events',
             parts: [{
               type: 'diagnostic', index: 0, level: 'error',
-              text: 'Upstream refused.', error_code: 'provider_unavailable',
+              text: 'Upstream refused.', error_code: errorCode,
             }],
             blocked_on: null,
             cursor: 0,
@@ -324,17 +330,23 @@ describe('agentsApi.chat', () => {
           },
         },
       }]))
+    if (verificationFailed) fetchMock.mockResolvedValueOnce(jsonResponse([{
+      id: 'assistant-2', session_id: 'session-1', run_id: 'run-2', role: 'assistant',
+      content: 'Waiting for review.', metadata_json: { status: 'waiting_for_review' },
+    }])).mockResolvedValueOnce(jsonResponse([{
+      id: 'assistant-2', session_id: 'session-1', run_id: 'run-2', role: 'assistant',
+      content, metadata_json: { output_ref: outputRef }, created_at: '2026-07-26T10:00:02.000Z',
+    }]))
     globalThis.fetch = fetchMock as unknown as typeof fetch
 
     await expect(agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' }))
       .resolves.toMatchObject({
         ok: false,
         error: 'Upstream refused.',
-        error_code: 'provider_unavailable',
-        assistant_message: null,
+        error_code: errorCode,
+        assistant_message: verificationFailed ? { content, output_ref: outputRef } : null,
       })
-    // No message read: a failed turn has no durable reply to fetch.
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenCalledTimes(verificationFailed ? 4 : 2)
   })
 })
 
@@ -466,7 +478,7 @@ describe('followTurn — a dropped connection is not the turn ending', () => {
         '/api/v1/runs/run-1/turn/stream',
         '/api/v1/runs/run-1/turn/stream',
         '/api/v1/runs/run-1/turn/stream',
-        '/api/v1/sessions/session-1/messages',
+        '/api/v1/sessions/session-1/messages?reply_to_run=run-1',
       ])
       // The turn command itself is never sent twice.
       expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('agent.chat.send'))).toHaveLength(1)
@@ -633,9 +645,9 @@ describe('the reply of a turn the server settled as done', () => {
       expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
         '/api/v1/actions/agent.chat.send',
         '/api/v1/runs/run-1/turn/stream',
-        '/api/v1/sessions/session-1/messages',
-        '/api/v1/sessions/session-1/messages',
-        '/api/v1/sessions/session-1/messages',
+        '/api/v1/sessions/session-1/messages?reply_to_run=run-1',
+        '/api/v1/sessions/session-1/messages?reply_to_run=run-1',
+        '/api/v1/sessions/session-1/messages?reply_to_run=run-1',
       ])
     } finally {
       vi.useRealTimers()
@@ -652,6 +664,45 @@ describe('the reply of a turn the server settled as done', () => {
     await expect(agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' }))
       .rejects.toMatchObject({ name: 'TurnReplyRefusedError', status: 404, runId: 'run-1' })
     // A refusal is not read again.
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps the server\'s failed verdict on a refused read of a verification failure\'s reply', async () => {
+    const failed: RunTurn = { ...done, state: 'failed', parts: [
+      { type: 'diagnostic', index: 0, level: 'error', text: 'Checks failed.', error_code: 'verification_failed' },
+    ] }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(accepted())
+      .mockResolvedValueOnce(sse([{ event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: failed } }]))
+      .mockResolvedValueOnce(jsonResponse({ detail: 'Session not found' }, 404))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' }))
+      .rejects.toMatchObject({ name: 'TurnReplyRefusedError', status: 404, runId: 'run-1', state: 'failed' })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('reads a verification failure\'s reply once the server settles it, however long finalization took', async () => {
+    // The server holds the turn `working` until `chat_completed`; the reply,
+    // with its output ref, is there on the first read after `failed`.
+    const outputRef = 'c'.repeat(32)
+    const working: RunTurn = { ...done, state: 'working', cursor: 1 }
+    const failed: RunTurn = { ...done, state: 'failed', cursor: 2, parts: [
+      { type: 'diagnostic', index: 0, level: 'error', text: 'Checks failed.', error_code: 'verification_failed' },
+    ] }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(accepted())
+      .mockResolvedValueOnce(sse([
+        { event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: working } },
+        { event: 'turn.snapshot', data: { type: 'turn.snapshot', turn: failed } },
+      ]))
+      .mockResolvedValueOnce(jsonResponse([{ ...reply, content: 'Report.', metadata_json: { status: 'failed', output_ref: outputRef } }]))
+    globalThis.fetch = fetchMock as unknown as typeof fetch
+
+    await expect(agentsApi.chat('agent-1', { message: 'Hello' }, { spaceId: 'space-1' })).resolves.toMatchObject({
+      ok: false, error_code: 'verification_failed',
+      assistant_message: { content: 'Report.', output_ref: outputRef },
+    })
     expect(fetchMock).toHaveBeenCalledTimes(3)
   })
 

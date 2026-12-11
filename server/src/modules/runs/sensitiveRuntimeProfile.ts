@@ -1,4 +1,4 @@
-import type { HostLaunchIsolation, LaunchWorkspace } from "@rainver/protocol";
+import { BROWSER_PAGE_READ, type HostLaunchIsolation, type LaunchWorkspace } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 import { launchRecordResetSql } from "../hosts/agentHostResetGeneration.js";
 import { coreDataTool, coreDataTools, projectBoundConsentIds, projectBoundPin } from "../plugins/coreDataTools.js";
@@ -303,10 +303,10 @@ export async function conversationCarriesIsolatingReads(db: Queryable, spaceId: 
   return frozen || isolatingSensitiveReads(inheritedReads(await sensitiveConversationReads(db, spaceId, sessionId))).length > 0;
 }
 
-/** The inherited reads that make a Run `sensitive_conversation`: all but the Project-bound core reads (ADR 0033 §6). */
+/** The inherited reads that make a Run `sensitive_conversation`: except core reads scoped to the chosen conversation/runtime. */
 export function isolatingSensitiveReads<T extends { pluginId: string }>(reads: readonly T[]): T[] {
   const projectBound = new Set(projectBoundConsentIds());
-  return reads.filter((read) => !projectBound.has(read.pluginId));
+  return reads.filter((read) => read.pluginId !== BROWSER_PAGE_READ && !projectBound.has(read.pluginId));
 }
 
 export type SensitiveLaunchRefusal = { code: string; message: string };

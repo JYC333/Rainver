@@ -150,15 +150,13 @@ export const experimentsApi = {
   approveVersion:async(projectId:string,definitionId:string,versionId:string,key:string=crypto.randomUUID())=>
     currentExperimentVersion(await noteObjectCall('experiment.version.approve',{project_id:projectId,definition_id:definitionId,version_id:versionId},key)),
   listRuns:(projectId:string,definitionId:string)=>get<ExperimentRun[]>(`/projects/${encodeURIComponent(projectId)}/experiments/definitions/${encodeURIComponent(definitionId)}/runs`),
+  listObservations:(projectId:string,definitionId:string,runId:string)=>get<ExperimentObservation[]>(`/projects/${encodeURIComponent(projectId)}/experiments/definitions/${encodeURIComponent(definitionId)}/runs/${encodeURIComponent(runId)}/observations`),
   createRun:async(projectId:string,definitionId:string,versionId:string,data:Omit<OperationInput<'experiment.run.create'>,'project_id'|'definition_id'|'version_id'>,key:string=crypto.randomUUID())=>
     currentExperimentRun(await noteObjectCall('experiment.run.create',{...data,project_id:projectId,definition_id:definitionId,version_id:versionId},key)),
   launchRun:async(projectId:string,definitionId:string,versionId:string,data:Omit<OperationInput<'experiment.run.launch'>,'project_id'|'definition_id'|'version_id'>,key:string=crypto.randomUUID())=>
     currentExperimentRun(await noteObjectCall('experiment.run.launch',{...data,project_id:projectId,definition_id:definitionId,version_id:versionId},key)),
-  completeRun:async(projectId:string,definitionId:string,runId:string,data:Omit<OperationInput<'experiment.run.complete'>,'project_id'|'definition_id'|'experiment_run_id'>,key:string=crypto.randomUUID())=>{
-    const receipt=await noteObjectCall('experiment.run.complete',{...data,project_id:projectId,definition_id:definitionId,experiment_run_id:runId},key);
-    const run=await currentExperimentRun(receipt),observations=await get<ExperimentObservation[]>(`/projects/${encodeURIComponent(receipt.project_id)}/experiments/definitions/${encodeURIComponent(receipt.definition_id)}/runs/${encodeURIComponent(receipt.id)}/observations`,{spaceId:receipt.space_id});
-    return {...run,observations};
-  },
+  completeRun:(projectId:string,definitionId:string,runId:string,data:Omit<OperationInput<'experiment.run.complete'>,'project_id'|'definition_id'|'experiment_run_id'>,key:string=crypto.randomUUID())=>
+    noteObjectCall('experiment.run.complete',{...data,project_id:projectId,definition_id:definitionId,experiment_run_id:runId},key),
   listInterpretations:(projectId:string,definitionId:string)=>get<ExperimentInterpretation[]>(`/projects/${encodeURIComponent(projectId)}/experiments/definitions/${encodeURIComponent(definitionId)}/interpretations`),
   createInterpretation:async(projectId:string,definitionId:string,data:Omit<OperationInput<'experiment.interpretation.create'>,'project_id'|'definition_id'>,key:string=crypto.randomUUID())=>
     currentExperimentInterpretation(await noteObjectCall('experiment.interpretation.create',{...data,project_id:projectId,definition_id:definitionId},key)),

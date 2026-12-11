@@ -4,6 +4,9 @@ import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { loadSelectedSkills } from "../skills/selectedSkills.js";
 import { declaredRoleSystemResources } from "./roleSystemResources.js";
 import { UNAVAILABLE_DATA_PACK_VERSION } from "../dataPacks/catalog.js";
+import { lineagesRelease } from "../retrieval/lineageRelease.js";
+import type { ObjectSourceLineage } from "../retrieval/objectSourceConnections.js";
+import type { RetrievalEgressDestination } from "../retrieval/egress/egressPolicy.js";
 
 export class RevokedResumeResourceError extends HttpError {
   constructor(readonly threadId: string, readonly sessionId: string) {
@@ -31,6 +34,8 @@ interface ResumeSkillScope {
   projectId: string | null;
   agentId: string | null;
   sessionId: string | null;
+  /** This Run's actual model destination, as the Delivery gate resolved it. */
+  destination: RetrievalEgressDestination;
 }
 
 /**
@@ -39,11 +44,14 @@ interface ResumeSkillScope {
  * a time range on the thread. A dispatched resume may have exposed its Delivery
  * even without an acknowledgement. The launch adapter independently refuses a
  * resume unless the current pointer or this Run's parked launch admits it.
+ *
+ * A Project Brief the session already holds is rechecked by its whole Source
+ * lineage for today's person, this Run's Agent and its actual destination
+ * (`lineagesRelease`), exactly as a fresh delivery would be: leaving it out of
+ * the new envelope does not take it out of the vendor's history.
  */
-export async function assertResumedResourcesAuthorized(
-  db: Queryable, spaceId: string, runId: string, items: readonly ContextItem[], scope: ResumeSkillScope,
-): Promise<void> {
-  const held = (await db.query<HeldResource>(
+export async function discoverResumedResources(db: Queryable, spaceId: string, runId: string): Promise<HeldResource[]> {
+  return (await db.query<HeldResource>(
     `WITH target AS (
        SELECT r.host_task_thread_id AS thread, r.model_override_json #>> '{host_thread,runtime_session_id}' AS session
          FROM runs r WHERE r.space_id=$1 AND r.id=$2 AND r.host_task_thread_id IS NOT NULL
@@ -75,12 +83,36 @@ export async function assertResumedResourcesAuthorized(
                OR r.model_override_json #>> '{host_thread,runtime_session_id}'=t.session
                OR (r.output_json->>'schema_version'='run_output.v1' AND r.output_json #>> '{result,external_session_id}'=t.session))
         )
-        AND (delivered.ref->>'type' IN ('role_system_skill','skill_package_binding')
+        AND (delivered.ref->>'type' IN ('role_system_skill','skill_package_binding','project_brief_version')
           OR (delivered.ref->>'type'='system_data_pack' AND delivered.ref->>'version'<>$3))`,
     [spaceId, runId, UNAVAILABLE_DATA_PACK_VERSION],
   )).rows;
+}
+
+export function resumedBriefIds(held: readonly HeldResource[]): string[] {
+  return [...new Set(held.filter(resource => resource.type === "project_brief_version").map(resource => resource.id))].sort();
+}
+
+export async function assertResumedBriefsAuthorized(
+  db: Queryable, spaceId: string, held: readonly HeldResource[], scope: ResumeSkillScope,
+  briefLineages: ReadonlyMap<string, ObjectSourceLineage | null>,
+): Promise<void> {
+  const heldBriefs = held.filter(resource => resource.type === "project_brief_version");
+  if (heldBriefs.length) {
+    const released = await lineagesRelease(db, spaceId, heldBriefs.map(resource => briefLineages.get(resource.id) ?? null), {
+      viewerUserId: scope.viewerUserId, agentId: scope.agentId, destination: scope.destination,
+    });
+    const withheld = heldBriefs.find((_resource, index) => released[index] !== null);
+    if (withheld) throw new RevokedResumeResourceError(withheld.thread, withheld.session);
+  }
+}
+
+export async function assertResumedSkillsAndDataPacksAuthorized(
+  db: Queryable, spaceId: string, held: readonly HeldResource[], items: readonly ContextItem[], scope: ResumeSkillScope,
+): Promise<void> {
   const selections = new Map<string, Awaited<ReturnType<typeof loadSelectedSkills>>>();
   for (const resource of held) {
+    if (resource.type === "project_brief_version") continue;
     const revoked = () => new RevokedResumeResourceError(resource.thread, resource.session);
     if (resource.type === "system_data_pack") {
       if (!items.some(({ source_ref: ref }) => ref.type === resource.type && ref.id === resource.id

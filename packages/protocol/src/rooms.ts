@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { WorkspaceIntegrationStatusSchema } from "./executionWorkspaces.js";
 import { ConversationInputPartsSchema } from "./conversationInput.js";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
 import {
@@ -303,6 +304,7 @@ export type RoomConversation = z.infer<typeof RoomConversationSchema>;
  * all of it has to exist — and it has to be one list, not one Room at a time.
  */
 export const ProjectConversationSchema = z.object({
+  workspace_integration_status: WorkspaceIntegrationStatusSchema.optional(),
   id: IdSchema,
   room_id: IdSchema,
   room_title: z.string(),
@@ -325,6 +327,18 @@ export const ProjectConversationSchema = z.object({
   last_message_preview: z.string().nullable(),
   message_count: z.number().int().nonnegative(),
   is_running: z.boolean().optional(),
+  /**
+   * The unfinished Runs (not held for review) that make `is_running` true,
+   * read together with it, each with its database-owned `status_version` in
+   * that read. A client clears `is_running` only on a later state of one of
+   * these Runs (a higher version), never on whichever response arrived last.
+   * Null when the viewer cannot read every one of them: only `is_running` is
+   * said then.
+   */
+  running_runs: z.array(z.object({
+    run_id: IdSchema,
+    status_version: z.number().int().nonnegative(),
+  }).strict()).nullable().optional(),
   /** This conversation's own audience; narrower than its Room's when frozen. */
   audience: ConversationAudienceSchema.optional(),
 }).strict();
@@ -360,6 +374,13 @@ export const ProjectConversationsResponseSchema = z.object({
    * point of the chat panel for a viewer.
    */
   viewer_can_write: z.boolean(),
+  /**
+   * Digest of the whole conversation list this page was cut from (its rows
+   * and order), read in one snapshot with `total`, also for a page past the
+   * end; pages of one list join only under the same version. A page-level
+   * field: never on an item. Null only for an empty list.
+   */
+  list_version: z.string().nullable().optional(),
 }).strict();
 export type ProjectConversationsResponse = z.infer<typeof ProjectConversationsResponseSchema>;
 
@@ -368,6 +389,8 @@ export const RoomMessageSchema = z.object({
   space_id: IdSchema,
   session_id: IdSchema,
   user_id: IdSchema.nullish(),
+  /** The current display name of the human author of a user message, when available. */
+  author_display_name: z.string().optional(),
   sender_agent_id: IdSchema.nullish(),
   role: z.enum(["user", "assistant", "system", "tool"]),
   content: z.string(),
@@ -508,9 +531,22 @@ export const RoomLiveInputCandidateSchema = z.object({
 }).strict();
 export type RoomLiveInputCandidate = z.infer<typeof RoomLiveInputCandidateSchema>;
 
+/**
+ * How the text of a person's Room message was entered, as the sender's own composer describes it: `typed` — every
+ * character was typed into the composer's editor; `appended` — anything else reached it: a long paste, a text file or a
+ * voice transcript appended to it (the browser merges them into one text), a paste, drop or dictation into the editor
+ * however short, a draft restored from storage, or an undo or redo (which can bring back any of these). The server
+ * records it with the message it writes for this send (`room_message_text_origins`); a send without it, or with input
+ * parts, records nothing. It describes the input alone: a client's own word proves nothing about where the text came
+ * from, so it never decides what anyone, the personal Assistant's model included, may read.
+ */
+export const RoomMessageTextOriginSchema = z.enum(["typed", "appended"]);
+export type RoomMessageTextOrigin = z.infer<typeof RoomMessageTextOriginSchema>;
+
 export const SendRoomMessageRequestSchema = z.object({
   content: z.string().trim().default(""),
   input_parts: ConversationInputPartsSchema.default([]),
+  text_origin: RoomMessageTextOriginSchema.optional(),
   focus_refs: z.array(RoomMessageFocusRefSchema).max(4).nullish(),
   /** Join this exact active discussion; omitted means an ordinary Room message. */
   discussion_id: IdSchema.nullish(),

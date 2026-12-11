@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, FileCode, FileText, Folder, Loader } from 'l
 import type { FileNode, GitChangedFile } from '../../types/api'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../../components/ui/dropdown-menu'
 import { useAppTranslation } from '../../i18n'
+import { formatBytes } from '../../i18n/format'
 
 export const STATUS_VARIANT: Record<string, string> = {
   modified:  'bg-amber-500/15 text-amber-600',
@@ -131,7 +132,7 @@ export function FileTreeNode({
         <span className="ml-auto pr-2 flex items-center gap-1.5 text-[10px]">
           {node.size !== undefined && (
             <span className="opacity-40">
-              {node.size < 1024 ? `${node.size}B` : `${(node.size / 1024).toFixed(0)}k`}
+              {formatBytes(node.size)}
             </span>
           )}
           {tint && <span className="font-semibold" aria-label={status ?? undefined}>{tint.letter}</span>}

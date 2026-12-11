@@ -29,6 +29,23 @@ beforeEach(async()=>{
   __setAuthIdentityForTests(identity());
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
+it.each([
+  ['50%', '50% done', '500 widgets'],
+  ['one_two', 'one_two', 'one-two'],
+  ['path\\file', 'path\\file', 'pathfile'],
+])('matches %s literally in Task titles and descriptions', async (query, literal, similar) => {
+  const repository = new PgTaskRepository(db.pool);
+  const byTitle = await repository.createTask(identity(), { title: literal, visibility: 'private' });
+  const byDescription = await repository.createTask(identity(), { title: 'Description match', description: literal, visibility: 'private' });
+  await repository.createTask(identity(), { title: similar, description: similar, visibility: 'private' });
+
+  const response = await app.inject({ method: 'GET', url: '/api/v1/tasks?' + new URLSearchParams({ q: query }) });
+  expect(response.statusCode).toBe(200);
+  const { items, total } = response.json();
+  expect(total).toBe(2);
+  expect(items.map((item: { id: string }) => item.id).sort()).toEqual([byTitle.id, byDescription.id].sort());
+});
+
 it('commits placement with contract edits once and shares formal/generic replay',async()=>{
   const key=randomUUID(),changes={board_id:boardId,column_id:columnId,title:'Edited together',max_runs:3,tags:['keep']};
   const one=await formal(changes,key);expect(one.statusCode,one.body).toBe(200);

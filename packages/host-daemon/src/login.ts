@@ -35,6 +35,7 @@ interface LoginSession {
 }
 
 const sessions = new Map<string, LoginSession>();
+const terminalSessions = new Set<LoginSession>();
 
 function resolveAuthAgentLaunch(frame: LoginOpenFrame): { command: string; args: string[]; env: Record<string, string>; home: string } {
   if (frame.installation !== OWN_INSTALLATION) {
@@ -410,6 +411,7 @@ export function openLoginSession(
   if (!terminalAuthAvailable()) throw new Error("Interactive login requires the script(1) terminal utility on this host.");
   const resolved = resolveLoginCommand(frame);
   const pty = ptyArgv(resolved.command);
+  const started = performance.now();
   log(`login ${frame.runtime_key} ${frame.installation}: ${resolved.command.join(" ")}`);
   const env: Record<string, string> = { ...resolved.env, TERM: "xterm-256color", COLUMNS: String(LOGIN_TERMINAL_COLS), LINES: String(LOGIN_TERMINAL_ROWS) };
   const child: ChildProcess = spawn(pty.command, pty.args, { env, cwd: resolved.home, stdio: ["pipe", "pipe", "pipe"] });
@@ -425,10 +427,17 @@ export function openLoginSession(
     if (exited) return;
     exited = true;
     let exitCode = code ?? -1;
-    let loginState = launchFailed ? null : frame.login_action === "logout"
-      ? (resolved.state ? loggedIn(resolved.home, resolved.state) : code === 0 ? false : null)
-      : frame.auth_method?.type === "terminal" || frame.login_action === "cli" ? code === 0 : loggedIn(resolved.home, resolved.state);
+    let loginState: boolean | null = null;
     try {
+      if (!launchFailed) {
+        if (frame.login_action === "logout" && !resolved.state) {
+          loginState = code === 0 ? false : null;
+        } else if (frame.auth_method?.type === "terminal" || frame.login_action === "cli") {
+          loginState = code === 0;
+        } else {
+          loginState = await loggedIn(frame.runtime_key, resolved.home, resolved.state);
+        }
+      }
       if (loginState === true && frame.login_action !== "logout" && resolved.verification_command?.length) {
         const [command, ...args] = resolved.verification_command;
         const version = await probeVersion(command!, 4000, { args, env, cwd: resolved.home });
@@ -441,7 +450,19 @@ export function openLoginSession(
       }
     } finally {
       releaseLogin();
+      terminalSessions.delete(session);
       if (sessions.get(frame.session_id) === session) sessions.delete(frame.session_id);
+    }
+    if (frame.runtime_key === "claude_code") {
+      log(`claude_oauth_login ${JSON.stringify({
+        installation: frame.installation,
+        session_id: frame.session_id,
+        action: frame.login_action === "logout" ? "logout" : "login",
+        exit_code: exitCode,
+        logged_in: loginState,
+        launch_failed: launchFailed,
+        elapsed_ms: Math.round(performance.now() - started),
+      })}`);
     }
     send({
       type: "login_exit",
@@ -487,7 +508,12 @@ export function openLoginSession(
     },
   };
   sessions.set(frame.session_id, session);
+  terminalSessions.add(session);
   return session;
+}
+
+export function closeTerminalLoginSessions(): void {
+  for (const session of terminalSessions) session.close();
 }
 
 export function loginSession(sessionId: string): LoginSession | undefined {

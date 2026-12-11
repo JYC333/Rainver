@@ -10,13 +10,6 @@ import type {
   DeploymentStageStatus,
 } from "@rainver/protocol";
 
-/** Postgres unique-violation; the single-active index raises it on a race. */
-const UNIQUE_VIOLATION = "23505";
-
-export function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error) && typeof error === "object" && (error as { code?: unknown }).code === UNIQUE_VIOLATION;
-}
-
 const JOB_COLUMNS = `
   id, job_type, status, requested_by_user_id,
   requested_at, started_at, ended_at,

@@ -1,5 +1,5 @@
 import {deferIfSourceReleasePending} from './workspaceSourceFence.js';
-import {advanceWorkspaceIntegration,failWorkspaceIntegration} from './workspaceIntegrations.js';
+import {advanceWorkspaceIntegration,failWorkspaceIntegration,type WorkspaceIntegrationDeps} from './workspaceIntegrations.js';
 import {withRunTerminalOwner} from '../systemActions/operations/proposalTransitions.js';
 import { createHash, randomUUID } from "node:crypto";
 import type { HostTaskWorkspace, TaskMergeBlockedOutcome, TaskMergeOutcome } from "@rainver/protocol";
@@ -361,7 +361,7 @@ export async function wakeTaskMergesForHost(db: Queryable, hostId: string): Prom
 export function registerTaskMergeHandler(
   registry: JobHandlerRegistry,
   config: ServerConfig,
-  deps: Partial<TaskMergeDeps> = {},
+  deps: Partial<TaskMergeDeps> & Pick<WorkspaceIntegrationDeps, "repair"> = {},
 ): void {
   if (!config.databaseUrl) return;
   const engine = deps.verify ? null : PgVerificationEngine.fromConfig(config);
@@ -378,7 +378,7 @@ export function registerTaskMergeHandler(
     let generic=false;
     try {
       generic=Boolean((await db.query('SELECT 1 FROM task_merges WHERE id=$1 AND space_id=$2 AND workspace_id IS NOT NULL',[mergeId,job.space_id])).rowCount);
-      if(generic)return await advanceWorkspaceIntegration(db,config,mergeId,job.space_id,{hosts:resolved.hosts,verify:deps.verify});
+      if(generic)return await advanceWorkspaceIntegration(db,config,mergeId,job.space_id,{hosts:resolved.hosts,verify:deps.verify,repair:deps.repair});
       return await advanceTaskMerge(db, config, resolved, mergeId, job.space_id);
     } catch (error) {
       if (error instanceof JobDeferredError) throw error;

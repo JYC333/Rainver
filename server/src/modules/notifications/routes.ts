@@ -11,16 +11,17 @@ import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { resolveIdentity } from "../routeUtils/common.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
-import { notificationWebhookPolicy } from "./service.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { notificationWebhookPolicyPersonRead } from "./personReads.js";
+import { registerBrowserConnectorRoutes } from "./browserConnectorRoutes.js";
 import { registerPersonalNotificationRoutes } from "./personalRoutes.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   registerPersonalNotificationRoutes(app, context.config);
-  app.get("/api/v1/server/notifications/webhooks/policy", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    return notificationWebhookPolicy(context.config);
-  });
+  registerBrowserConnectorRoutes(app, context.config);
+  // Shared with the personal Assistant (`notifications.webhook_policy`): the same function, body and refusals.
+  registerPersonReadRoute(app, notificationWebhookPolicyPersonRead, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => context.config);
   registerOperationAdapters(app, context.config, [
     { method: "POST", url: "/api/v1/server/notifications/webhooks/dispatch", operation: "notification.webhook.dispatch" },
   ]);

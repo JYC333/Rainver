@@ -22,7 +22,7 @@ export function ReadingMethodComparisonExample({ spaceId, projectId, disabled, s
       <Input aria-label={t('reading.search')} value={draft} onChange={event => setDraft(event.target.value)} maxLength={500}/>
       <Button type="submit" variant="outline">{t('reading.searchSubmit')}</Button>
     </form>
-    {feed.error != null && <ReadingError error={feed.error} retry={() => void feed.reload()}/>}
+    {feed.error != null && <ReadingError error={feed.error} retry={() => void feed.retry()}/>}
     <Select ariaLabel={t('readingMethod.example')} disabled={feed.loading || disabled} value={selected} onChange={setSelected}
       options={[{value:'',label:t('readingMethod.choose_a_sample_first')},...items.map(item => ({value:item.key,label:item.title}))]}/>
     {feed.page?.next_cursor && <Button variant="ghost" disabled={feed.loading} onClick={() => void feed.more()}>{t('reading.more')}</Button>}

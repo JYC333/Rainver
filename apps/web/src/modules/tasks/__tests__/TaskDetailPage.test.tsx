@@ -1,4 +1,10 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { toast } from 'sonner'
+import { ApiRequestError } from '../../../api/transport'
+import { clearTabResidue } from '../../../lib/sessionResidue'
+import { formatDate } from '../../../i18n/format'
+import userEvent from '@testing-library/user-event'
+import { artifactsApi } from '../../../api/client'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRuntimeProfileOut, Task } from '../../../types/api'
@@ -26,6 +32,7 @@ const mocked = vi.hoisted(() => ({
   navigate: vi.fn(),
   delete: vi.fn(),
   get: vi.fn(),
+  updateCommand: vi.fn(),
   runs: vi.fn(),
   artifacts: vi.fn(),
   proposals: vi.fn(),
@@ -45,7 +52,7 @@ vi.mock('../../../api/client', () => ({
     plan: mocked.plan,
     createRun: mocked.createRun,
     requestPlan: mocked.requestPlan,
-    update: vi.fn(),
+    updateCommand: mocked.updateCommand,
   },
   agentsApi: { list: vi.fn(async () => []), listRuntimeProfiles: mocked.listRuntimeProfiles },
   artifactsApi: { export: vi.fn() },
@@ -96,6 +103,14 @@ beforeEach(() => {
 })
 
 describe('TaskDetailPage — runtime profile on the default path', () => {
+  it('displays a date-only deadline as a calendar date', async () => {
+    mocked.get.mockResolvedValue({ ...TASK, due_at: '2026-12-01T00:00:00.000Z', due_date_only: true })
+    mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
+    renderPage()
+    expect(await screen.findByText(`Due ${formatDate('2026-12-01T00:00:00.000Z', { timeZone: 'UTC' })}`)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy link for Notes' })).toBeVisible()
+  })
+
   it('discards the previous task when its response arrives after navigation', async () => {
     let finishFirst!: (task: Task) => void
     mocked.get.mockImplementationOnce(() => new Promise<Task>(resolve => { finishFirst = resolve }))
@@ -191,7 +206,7 @@ describe('TaskDetailPage — runtime profile on the default path', () => {
 })
 
  it('deletes only after confirmation and navigates back, while cancellation does nothing',async()=>{
-  mocked.delete.mockResolvedValue({task_id:'task-1',deleted:true});
+  mocked.delete.mockResolvedValue({status:'succeeded',data:{task_id:'task-1',deleted:true}});
   renderPage();
   fireEvent.click(await screen.findByRole('button',{name:'Delete task'}));
   expect(mocked.delete).not.toHaveBeenCalled();
@@ -210,6 +225,118 @@ it('keeps the Task and confirmation open when deletion is refused',async()=>{
  fireEvent.click(await screen.findByRole('button',{name:'Delete task'}));
  const buttons=screen.getAllByRole('button',{name:'Delete task'});fireEvent.click(buttons[buttons.length-1]!);
  await waitFor(()=>expect(mocked.delete).toHaveBeenCalledWith('task-1',expect.any(String)));
+ expect(toast.error).toHaveBeenCalledWith('Stop unfinished Runs first');
  expect(mocked.navigate).not.toHaveBeenCalled();
  expect(screen.getByRole('dialog')).toBeInTheDocument();
 });
+
+
+it('refreshes the Task artifact list after an export returns 404', async () => {
+  mocked.artifacts.mockResolvedValue({ items: [{
+    id: 'link', artifact: { id: 'artifact', title: 'Linked artifact', artifact_type: 'context_brief' },
+  }] })
+  vi.mocked(artifactsApi.export).mockRejectedValueOnce(Object.assign(new Error('Artifact not found'), { status: 404 }))
+  renderPage()
+  await userEvent.click(await screen.findByRole('tab', { name: 'Artifacts' }))
+  const exportButton = await screen.findByRole('button', { name: 'Export' })
+  const initialReads = mocked.artifacts.mock.calls.length
+  mocked.artifacts.mockResolvedValue({ items: [] })
+  await userEvent.click(exportButton)
+  expect(await screen.findByText('No artifacts linked.')).toBeVisible()
+  expect(mocked.artifacts).toHaveBeenCalledTimes(initialReads + 1)
+})
+
+it('keeps the refreshed artifacts when an older Task reload finishes later', async () => {
+  const linked = { items: [{
+    id: 'link', artifact: { id: 'artifact', title: 'Linked artifact', artifact_type: 'context_brief' },
+  }] }
+  mocked.artifacts.mockResolvedValue(linked)
+  mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
+  vi.mocked(artifactsApi.export).mockRejectedValueOnce(Object.assign(new Error('Artifact not found'), { status: 404 }))
+  renderPage()
+  const createRun = await screen.findByRole('button', { name: 'Create queued run' })
+  let finishReload!: () => void
+  mocked.plan.mockImplementationOnce(() => new Promise(resolve => { finishReload = () => resolve(null) }))
+  fireEvent.click(createRun)
+  await waitFor(() => expect(finishReload).toBeDefined())
+  mocked.artifacts.mockResolvedValue({ items: [] })
+  await userEvent.click(screen.getByRole('tab', { name: 'Artifacts' }))
+  await userEvent.click(await screen.findByRole('button', { name: 'Export' }))
+  await screen.findByText('No artifacts linked.')
+  await act(async () => finishReload())
+  expect(screen.getByText('No artifacts linked.')).toBeVisible()
+})
+
+it('disables export when the Task artifact is marked unavailable', async () => {
+  mocked.artifacts.mockResolvedValue({ items: [{
+    id: 'link', artifact: { id: 'artifact', title: 'Linked summary', artifact_type: 'context_brief', exportable: false },
+  }] })
+  renderPage()
+  await userEvent.click(await screen.findByRole('tab', { name: 'Artifacts' }))
+  expect(await screen.findByRole('button', { name: 'Export' })).toBeDisabled()
+})
+
+it('retries only reads after a contract save succeeds and the detail read fails', async () => {
+  mocked.listRuntimeProfiles.mockResolvedValue([profile({})])
+  mocked.get.mockResolvedValueOnce(TASK).mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValue({...TASK,title:'Saved contract'})
+  renderPage()
+  fireEvent.click(await screen.findByRole('button',{name:'Edit contract'}))
+  fireEvent.change(screen.getByLabelText('Title'),{target:{value:'Saved contract'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save contract'}))
+  const retry = await screen.findByRole('button',{name:'Retry refresh'})
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(retry)
+  expect(await screen.findByRole('heading',{name:'Saved contract'})).toBeVisible()
+  expect(mocked.updateCommand).toHaveBeenCalledTimes(1)
+  expect(mocked.get).toHaveBeenCalledTimes(3)
+})
+
+it('keeps a refused contract edit available without starting a refresh', async () => {
+  mocked.listRuntimeProfiles.mockResolvedValue([])
+  mocked.updateCommand.mockRejectedValueOnce(new Error('Contract update refused'))
+  renderPage()
+  fireEvent.click(await screen.findByRole('button',{name:'Edit contract'}))
+  fireEvent.change(screen.getByLabelText('Title'),{target:{value:'Draft contract'}})
+  fireEvent.click(screen.getByRole('button',{name:'Save contract'}))
+  await waitFor(() => expect(screen.getByRole('button',{name:'Save contract'})).toBeEnabled())
+  expect(toast.error).toHaveBeenCalledWith('Contract update refused')
+  expect(screen.getByLabelText('Title')).toHaveValue('Draft contract')
+  expect(mocked.get).toHaveBeenCalledTimes(1)
+  expect(mocked.updateCommand).toHaveBeenCalledTimes(1)
+})
+
+describe.each(['delete', 'save contract'] as const)('pending Task Detail %s', action => {
+  it.each([
+    ['unmount', 'success'], ['unmount', 'failure'],
+    ['switch', 'success'], ['switch', 'failure'],
+    ['mounted', 'account_switched'],
+  ])('handles %s before %s settles', async (lifecycle, result) => {
+    const command = action === 'delete' ? mocked.delete : mocked.updateCommand
+    let succeed!: () => void
+    let reject!: (cause: Error) => void
+    command.mockImplementationOnce(() => new Promise((resolve, fail) => {
+      succeed = () => resolve({status: 'succeeded', data: {task_id: TASK.id, deleted: true}})
+      reject = fail
+    }))
+    mocked.listRuntimeProfiles.mockResolvedValue([])
+    const page = renderPage()
+    const deleting = action === 'delete'
+    fireEvent.click(await screen.findByRole('button', {name: deleting ? 'Delete task' : 'Edit contract'}))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', {name: deleting ? 'Delete task' : 'Save contract'}))
+    expect(command).toHaveBeenCalledTimes(1)
+
+    if (lifecycle === 'unmount') page.unmount()
+    if (lifecycle === 'switch') clearTabResidue()
+    await act(async () => {
+      if (result === 'success') succeed()
+      else reject(new ApiRequestError('Late refusal', 409, result))
+    })
+    expect(mocked.navigate).not.toHaveBeenCalled()
+    expect(mocked.get).toHaveBeenCalledTimes(1)
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+    if (lifecycle !== 'unmount') expect(dialog).toBeVisible()
+  })
+})

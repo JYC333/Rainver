@@ -256,6 +256,24 @@ describe("a history import's outcome", () => {
     expect(await read(id)).toMatchObject({ status: "succeeded", error: null, result: { sessions_written: 1, error: null } });
   });
 
+  it("refuses a queued private import when the saved audience is shared", async ctx => {
+    if (!db.available) return ctx.skip();
+    const daemon = host([replay("must-not-import")], true, null);
+    const accepted = await commands.submit(app!, {
+      method: "POST",
+      url: `/api/v1/workspace-locations/${LOCATION}/ambient-sessions/sync`,
+      payload: { runtime_key: "claude_code", expected_visibility: "private" },
+    });
+    expect(accepted.statusCode, accepted.body).toBe(202);
+    await commands.process();
+    expect(await read(accepted.json().data.id)).toMatchObject({
+      status: "failed",
+      error: { detail: expect.stringContaining("visibility changed") },
+    });
+    expect(daemon).not.toHaveBeenCalled();
+    expect(await sessions()).toBe(0);
+  });
+
   it("repeats an import whose Host was lost before anything was committed, and never calls it success meanwhile", async (ctx) => {
     if (!db.available) return ctx.skip();
     host([], false, "host_disconnected");

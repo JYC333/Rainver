@@ -11,6 +11,7 @@ import type {
   KnowledgeItemRow,
   NoteCollectionRow,
   NoteRow,
+  NoteSummaryRow,
   ObjectRelationRow,
   SourceRow,
 } from "./knowledgeRepositoryRows.js";
@@ -174,6 +175,15 @@ export function sourceOut(row: WithAccessLevel<SourceRow>): Record<string, unkno
 }
 
 /**
+ * A Source record as its detail reads return it: `lineage_withheld` says its
+ * body was withheld for its Source lineage, so the read was not recorded as a
+ * detail read (`knowledge.sources.get`'s receipt says the same).
+ */
+export function sourceRecordOut(row: WithAccessLevel<SourceRow> & { lineage_withheld: boolean }): Record<string, unknown> {
+  return { ...sourceOut(row), lineage_withheld: row.lineage_withheld };
+}
+
+/**
  * Every folder the note is placed in, in placement order. A note with no
  * placement (nothing has filed it yet) has an empty list, not a null folder.
  */
@@ -187,7 +197,7 @@ function notePlacementsOut(value: unknown): Array<Record<string, unknown>> {
   });
 }
 
-export function noteSummaryOut(row: WithAccessLevel<NoteRow>): Record<string, unknown> {
+export function noteSummaryOut(row: WithAccessLevel<NoteSummaryRow>): Record<string, unknown> {
   return {
     id: row.id,
     space_id: row.space_id,
@@ -201,6 +211,7 @@ export function noteSummaryOut(row: WithAccessLevel<NoteRow>): Record<string, un
     role_project_id: row.role_project_id,
     placements: notePlacementsOut(row.placements),
     version: numberValue(row.version) ?? 1,
+    can_read_content: !isSummaryOnly(row),
     // A hash confirms a guessed body, so it is withheld with the body.
     content_hash: isSummaryOnly(row) ? null : row.content_hash,
     updated_by_user_id: row.updated_by_user_id,

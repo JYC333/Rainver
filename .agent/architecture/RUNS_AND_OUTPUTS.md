@@ -6,6 +6,14 @@ execution or coordinator. A Run must be auditable: request metadata, selected
 Profile/runtime, status, output, errors, activities, artifacts, and proposals
 must be inspectable after execution.
 
+The Run Artifact list shares its Run access check and Artifact repository with
+the Web personal Assistant. The model release attributes the producing Run and
+each returned Artifact, checks the Artifact's Source lineage and producing
+Run, and omits totals over Artifacts outside the released page. The browser
+retains its reader-visible pagination and count. The Run gate and Artifact
+page use one writable browser snapshot because derived Artifact origin
+checks can lock and audit reads. The Assistant joins its launch transaction.
+
 ## Logical input and output contracts
 
 The protocol defines three runtime-neutral contracts:
@@ -92,6 +100,13 @@ semantic runtime vocabulary, and permission-filters Artifact references. The
 event filter is applied in SQL (`listRunEvents` with the vocabulary), so a long
 Run's operational events are not read to be discarded; a `summary` viewer's
 read does not query events at all. `/trace` still returns every event.
+Both project events through `runEventToOut`, which omits internal audit keys
+of event metadata (`runs/internalEventMetadata.ts`: a personal account read's
+per-object receipt, whose object ids a Run reader may since have lost, and
+its selector key, an HMAC of the selector before evidence redaction); the
+stored event keeps them. An account read's stored selector is served as a
+reader may see it (`publicAccountSelection`): only the path params its route
+names, and a credential-shaped query name an older receipt kept redacted.
 Run Detail renders this view separately from phase audit data.
 It opens on logical I/O, with routing/model/profile provenance, verification,
 attempt/fallback evidence, Artifacts, Proposals, and actionable review recovery
@@ -339,6 +354,26 @@ behind its dead job) — and
 the handler settles the Run `failed` when its own last attempt throws — which
 is the only thing that finishes a Run the worker never dispatched, because
 `recoverStaleRuns` reclaims only rows that actually started.
+A failure ending never takes a committed stop's Run: while a Run is
+`cancelling` and its `run_cancellation_reconcile` Job is still active
+(`PgRunRepository.cancellationOwnsRun`, read under the Run row lock), neither
+a final `failJob`/reclaim exhaustion (`endRunBehindJob`) nor
+`failBoundedProviderTaskRun` writes it; the Job still ends, and the canceller
+settles the Run `cancelled`. A `cancelling` Run without such an owner is still
+failed by them. If the canceller itself exhausts after its Run's own Job has
+already ended, recovery's `cancellation_intent` step ensures a new reconcile Job
+(`listCancellingRunsWithoutCanceller`) for a ProviderTask Run that never started
+(no provider references, so no send to confirm or repeat), as it does for an Agent
+Run; that Job settles it `cancelled` without redispatching the task. A started
+ProviderTask Run is not swept by that step. It records no Host launch, so
+recovery's `stale_preparation` step (`recoverStaleRuns`) settles it once
+`started_at` is an hour old: `cancelled` with `error_code: "cancelled"`
+(`orphaned` if it was still `running`). For a started ProviderTask, `cancelled`
+is not evidence that no send happened — an ordinary stop also settles it
+`cancelled` with no process to confirm while its send may still be in flight —
+and neither step redispatches anything; whether the task may run again is
+decided by the owning domain's Job effect markers (daily reports:
+[activity](../modules/activity.md)).
 
 A bounded task whose caller should not wait for it — because it writes durable
 records the request path must not lose — is admitted on the request path and
@@ -356,10 +391,29 @@ refuse once the claim moved. A worker that lost it neither sends, nor publishes,
 nor fails the Run (`runBoundedProviderTask` returns `job_claim_lost` without
 settling); the reclaim or cancel that took the Job ends the Run, and the start
 fence makes reclaim fail the Job as outcome-unknown instead of repeating it.
+A domain that admits each physical send in its own transaction, rather than
+declaring the task claim-bound, takes the Run and Job half of that admission
+with `lockSendableProviderTaskRun`: the Run row `FOR SHARE` while it is still
+`running` (else `run_not_sendable`), then the Job row `FOR UPDATE` under its
+current claim (else `JobEffectLeaseLost`), the order cancel and reclaim take
+them; a worker refused either way settles nothing (the synthesis critique,
+`PROJECTS.md`). A refused send or attempt gate settles as
+`provider_send_refused` and a redirected guarded send as
+`provider_redirect_refused` (`provider-policy.md`).
+`providerTaskRunHandler` settles the outcomes a Job retry cannot change
+whatever budget the Job has left: a refusal (`BOUNDED_TASK_PERMANENT_REFUSALS`)
+fails the Run under the Job's claim on its first attempt and is not retried; a
+Run another authority took out of `queued`/`running`
+(`BOUNDED_TASK_OWNERSHIP_EXITS`, a cancel) is skipped for its canceller; a lost
+claim rethrows `JobEffectLeaseLost`. Anything else, an attempt gate's database
+error included, throws for the next attempt, and on the last one
+`job_exhausted` never overwrites a `cancelling` Run.
 Every failure terminal the worker writes is settled under the Job's current
 claim, claim-bound or not: `failBoundedProviderTaskRunUnderClaim` fails the Run
-in a Run-terminal transaction that first locks the Job row under that claim
-(`lockCurrentJobClaim`), for a provider or contract failure of any task the handler
+in a Run-terminal transaction that locks the Run row and then the Job row under
+that claim (`lockCurrentJobClaim`) — the order queue cancel (`cancelJob`) and the
+send admission take — and, under those locks, writes nothing over a Run already
+terminal or `cancelling` (its canceller settles it), for a provider or contract failure of any task the handler
 performs (it passes its Job as `failureClaim`; Reading and Research tasks included),
 an unregistered task kind and the exhaustion path — a preparer that
 throws before any claim-bound work started included. A worker whose Job was
@@ -515,6 +569,14 @@ space-scoped result read model.
 
 ## Attempts, cancellation, and supervision
 
+`runs.status_version` counts the Run's status changes. The database owns it:
+the `runs_status_version` trigger bumps it whenever `status` changes (a failed
+Run requeued under its id, a review hold resumed, any writer) and keeps it on
+every other update, so no writer sets it. Readers use it only to order two
+reads of the same Run by server state (the conversation directory against the
+attention projection; see [Agent Attention](../modules/agent-attention.md)),
+never as a clock or a cross-Run order.
+
 ACP failures keep safe normalized evidence in `error_json.runtime_failure` on
 the Run and physical attempt: RPC/vendor codes, category, human message,
 observation time and an optional reset instant. The original `error.data` is
@@ -532,7 +594,10 @@ successor attempt through `rooms/quotaRecovery.ts` and the existing
 Run stays queued without a new job, releases its dispatch lock and conversation
 turn, and is not projected as terminal to its parent. A task contract or an
 explicit task-scoped collaboration defaults to automatic continuation; ordinary
-chat defaults to a paused choice. Managed fail-fast work retains its own failure
+chat defaults to a paused choice unless the instructing person enabled automatic
+continuation in Conversation settings. The user's conversation preference is
+rechecked before admission when it is the source of continuation consent.
+Managed fail-fast work retains its own failure
 surface. The existing attempt and cost caps still apply, and quota recovery
 always uses the same route, without a model/funding fallback or a new
 collaboration budget.
@@ -684,7 +749,8 @@ are the daemon's (ADR 0016). `RunExecutionControl` owns this protocol for user
 cancellation, explicit deadlines and lost-worker recovery. An empty local
 process registry is not proof that a persisted Host launch exited. Persisted
 `cancelling` intent with no live job is re-enqueued through the canonical queue,
-so a request-process crash does not lose the stop obligation.
+so a request-process crash or an exhausted reconcile Job does not lose the stop
+obligation.
 When the cancellation Job gets confirmation from the recorded Host for the
 current launch, it can reclaim the exact backing `agent_run` Job after three
 missed 30-second worker heartbeats. The queue rechecks the nonce, current

@@ -1,15 +1,19 @@
+import { runtimeProfileName } from './runtimeChoiceLabels'
 import { InitializedSummary, localizedWorkspaceReason } from './ConversationEnvironmentSummary'
 import { runtimeChoice } from './runtimeChoice'
 import type {ConversationPinnedRuntime} from '@rainver/protocol'
-import { ConversationAgentSessionConfigs, ConversationAgentConfiguration, type AgentSessionConfiguration } from './ConversationSessionConfig'
+import { ConversationAgentSessionConfigs, ConversationAgentConfiguration, type AgentSessionConfiguration, type ConversationQuotaAutoContinue } from './ConversationSessionConfig'
 import { ConversationParticipantsEditor, ConversationDraftParticipants } from './ConversationParticipantsEditor'
 import { ConversationScope, useConversationScope } from './ConversationScope'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Info, Loader2, RefreshCw, Shield } from 'lucide-react'
 import { toast } from 'sonner'
 import { roomsApi, sessionsApi } from '../../api/client'
+import { CreatedConversationReadError } from '../../api/rooms'
 import { ConversationLink as Link } from './ConversationScope'
 import { errMsg } from '../../lib/utils'
+import { isConversationAccessRefusal } from '../../lib/conversationPageCache'
+import { confirmDraftSetupCreated, draftSetupKey, forgetDraftSetupKey } from './draftSetupKey'
 import i18n, { useAppTranslation } from '../../i18n'
 import type {
   ConversationAttachmentAccessMode,
@@ -35,6 +39,7 @@ export interface ConversationExecutionPreflightProps {
   settingsOpen?: boolean
   onSettingsOpenChange?: (open: boolean) => void
   agentConfigurations?: AgentSessionConfiguration[]
+  quotaAutoContinue?: ConversationQuotaAutoContinue
   disabled?: boolean
   executionActive?: boolean
   spaceId?: string
@@ -46,10 +51,22 @@ export interface ConversationExecutionPreflightProps {
   preferredProjectFolderId?: string | null
   detail?: RoomDetail | null
   onConversationCreated?: (conversation: RoomConversationRecord) => void
+  /**
+   * The new-conversation draft this setup is for (supplied by the
+   * conversation surface). Its setup request keeps one idempotency key until
+   * the draft has become its conversation; see `draftSetupKey`.
+   */
+  draftId?: string
   onNewConversation?: () => void
   onReadyChange?: (ready: boolean) => void
   onSummaryChange?: (summary: ConversationExecutionSummary | null) => void
 }
+
+const SETUP_NOTICE = {
+  expired: 'conversation_ui.preflight.setup_expired',
+  created_unreadable: 'conversation_ui.preflight.setup_created_unreadable',
+  replay_refused: 'conversation_ui.preflight.setup_replay_refused',
+} as const
 
 /**
  * The execution contract shown next to every Room composer. It is deliberately
@@ -73,10 +90,12 @@ export function ConversationExecutionPreflightContent({
   preferredParticipantId,
   detail: suppliedDetail,
   onConversationCreated,
+  draftId,
   onNewConversation,
   onReadyChange,
   onSummaryChange,
   agentConfigurations = [],
+  quotaAutoContinue,
   disabled = false,
   executionActive = false,
 }: ConversationExecutionPreflightProps) {
@@ -95,6 +114,11 @@ export function ConversationExecutionPreflightContent({
   const [baselineMode,setBaselineMode]=useState<'committed'|'snapshot'|''>('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Why the draft (as `openDraft` names it) offers setting it up anew: its setup
+  // was asked so long ago that asking again could make a second conversation,
+  // the conversation its setup created could not be read, or asking again
+  // after an answer that never arrived was refused.
+  const [setupNotice, setSetupNotice] = useState<{ draft: string; reason: 'expired' | 'created_unreadable' | 'replay_refused' } | null>(null)
   const requestSequence = useRef(0)
   const executionScope = useMemo(() => ({ scope, roomId, sessionId }), [scope, roomId, sessionId])
   const activeScope = useRef(executionScope)
@@ -288,12 +312,37 @@ export function ConversationExecutionPreflightContent({
 
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready, scope])
 
-  async function openDraft(): Promise<void> {
+  const setupDraft = `${scope.actionUserId ?? ''}:${roomId}:${draftId ?? ''}`
+  /** `anew`: the person, told the earlier setup may already have made a conversation, chose to set this draft up as a new one. */
+  async function openDraft({ anew = false }: { anew?: boolean } = {}): Promise<void> {
     const sequence = requestSequence.current
+    const setupRequest = { space_id: scope.spaceId ?? null, room_id: roomId, reuse_open_draft: false }
+    if (anew) forgetDraftSetupKey(setupDraft)
+    // This draft is a new conversation the person chose: never an older
+    // unused one, which their choices for this draft would then land in.
+    // Asking again from the same draft reuses its key, so a conversation the
+    // server already created for it is read again, never created twice —
+    // while the server still has the record that answers with it. After that
+    // nothing is asked until the person has been told and chooses.
+    const attempt = draftSetupKey(setupDraft, setupRequest)
+    if ('expired' in attempt) {
+      setError(null)
+      setSetupNotice({ draft: setupDraft, reason: 'expired' })
+      return
+    }
+    setSetupNotice(null)
     setBusy(true)
     setError(null)
     try {
-      const conversation = await roomsApi.createConversation(roomId, scope)
+      // A conversation this draft's setup already created is only read again.
+      // A new answer is kept for this draft and key the moment it arrives —
+      // before the read or the roster, and whether or not the person is still
+      // on this draft — so no later step left unfinished asks the command
+      // again. A key asked anew since then keeps nothing of it.
+      const conversation = await roomsApi.createConversation(roomId, { ...scope, idempotencyKey: attempt.key },
+        attempt.created
+          ? { reuseOpenDraft: false, created: attempt.created }
+          : { reuseOpenDraft: false, onReceipt: receipt => confirmDraftSetupCreated(setupDraft, attempt.key, receipt) })
       if (activeScope.current !== executionScope || scope.signal?.aborted || sequence !== requestSequence.current) return
       // The Room response can be older than the provisioning transaction that
       // just completed. Refresh the authoritative roster before rendering the
@@ -301,9 +350,26 @@ export function ConversationExecutionPreflightContent({
       const nextDetail = await roomsApi.get(roomId, scope).catch(() => null)
       if (activeScope.current !== executionScope || scope.signal?.aborted || sequence !== requestSequence.current) return
       if (nextDetail) setDetail(nextDetail)
-      if (activeScope.current === executionScope && !scope.signal?.aborted) onConversationCreated?.(conversation)
+      if (activeScope.current === executionScope && !scope.signal?.aborted) {
+        forgetDraftSetupKey(setupDraft)
+        onConversationCreated?.(conversation)
+      }
     } catch (cause) {
+      const created = cause instanceof CreatedConversationReadError
+      // The server created the conversation and only the read of it failed:
+      // the draft already keeps the receipt (`onReceipt`), so asking again —
+      // once access is back — reads that conversation and never makes
+      // another. The create command refused (or rejected as invalid) on the
+      // key's first request made nothing under it, so the next setup asks
+      // anew. A replay refused says nothing of what the earlier request
+      // made — the server authorizes the replay itself — so its key stays,
+      // like after any other failure (a lost connection, a 5xx), and the
+      // person may set the draft up anew.
+      const refused = !created && (isConversationAccessRefusal(cause) || (cause as { status?: unknown } | null)?.status === 422)
+      if (refused && !attempt.replay) forgetDraftSetupKey(setupDraft)
       if (activeScope.current !== executionScope || scope.signal?.aborted || sequence !== requestSequence.current) return
+      if (created) setSetupNotice({ draft: setupDraft, reason: 'created_unreadable' })
+      else if (refused && attempt.replay) setSetupNotice({ draft: setupDraft, reason: 'replay_refused' })
       const message = errMsg(cause)
       setError(message)
       toast.error(message)
@@ -438,8 +504,15 @@ export function ConversationExecutionPreflightContent({
           onChange={(id, participating) => setDraftParticipants(current => ({ ...current, [id]: participating }))}
           disabled={locked} renderAgent={renderAgent} />
     return <ConversationAgentSessionConfigs agents={agentConfigurations} executionActive={dispatchActive && !configLocked} open={settingsOpen} onOpenChange={onSettingsOpenChange} participantCount={unavailable ? null : ids.length}
+      quotaAutoContinue={detail?.viewer_can_write && scope.actionRole !== 'worker' && scope.actionRole !== 'viewer' ? quotaAutoContinue : undefined}
       participants={participants} environment={environment} environmentIssue={unavailable ? null : !ready ? error ?? effectiveDraftBlockedReason ?? t('conversation_ui.preflight.review_first') : null} disabled={locked} />
   }
+
+  // Shown wherever a setup can be asked from, so an expired one is never just a button that does nothing.
+  const expiredNotice = setupNotice?.draft === setupDraft && <div className="space-y-2" role="alert">
+    <p className="text-xs text-destructive">{t(SETUP_NOTICE[setupNotice.reason])}</p>
+    <Button size="sm" variant="outline" disabled={busy || disabled || executionActive || scope.actionRole === 'worker' || scope.actionRole === 'viewer' || !detail?.viewer_can_write} onClick={() => void openDraft({ anew: true })}>{t('conversation_ui.preflight.setup_anew')}</Button>
+  </div>
 
   if (!sessionId) {
     return settings(
@@ -450,6 +523,7 @@ export function ConversationExecutionPreflightContent({
           <Button size="sm" disabled={busy || disabled || executionActive || scope.actionRole === 'worker' || scope.actionRole === 'viewer' || !detail?.viewer_can_write} onClick={() => void openDraft()}>{busy ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : null}{t('conversation_ui.preflight.configure')}</Button>
           <Link to="/command-center" className="inline-flex items-center text-xs underline">{t('conversation_ui.preflight.configure_host')}</Link>
         </div>
+        {expiredNotice}
         {error && <p className="text-xs text-destructive">{error}</p>}
       </div>
     )
@@ -540,6 +614,7 @@ export function ConversationExecutionPreflightContent({
             {/* The Host chosen above, when there is one; otherwise the overview. */}
             <Link to={hostId ? commandCenterHostPath(hostId, 'runtime') : '/command-center'} className="inline-flex items-center text-xs underline">{t('conversation_ui.preflight.configure_host')}</Link>
           </div>
+          {expiredNotice}
         </fieldset>
       )}
 
@@ -636,7 +711,7 @@ function runtimeProfileOptions(profiles: ConversationExecutionRuntimeProfile[]) 
   const labels = profiles.map(profile => {
     const label = runtimeProfileLabel(profile)
     if (profiles.filter(other => runtimeProfileLabel(other) === label).length === 1) return label
-    const details = [profile.profile_name, label].filter(Boolean).join(' · ')
+    const details = [runtimeProfileName(profile.profile_name, profile.runtime_key), label].filter(Boolean).join(' · ')
     return profile.preferred ? `${details} · ${i18n.t('conversation_ui.preflight.profile_default')}` : details
   })
   const seen = new Map<string, number>()

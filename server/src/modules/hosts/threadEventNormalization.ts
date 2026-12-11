@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { HostThreadEventType } from "./threadEventRepository.js";
+import { createAcpReadRecovery } from "../runtimeAdapters/acpReadRecovery.js";
 import { createAcpToolCallLifecycle, isTerminalAcpToolStatus } from "../runtimeAdapters/acpToolCallLifecycle.js";
 import { normalizeToolName } from "../runtimeAdapters/toolName.js";
 import { createAcpRuntimeStatusProjector } from "../runtimeAdapters/acpRuntimeStatus.js";
-import type { ToolCallDetails } from "@rainver/protocol";
+import type { HostToolCallDetails } from "../runs/turnProjection.js";
 import { createAcpToolPresentation, safeToolText } from "./acpToolPresentation.js";
 import { createAcpSubagentObservations } from "./acpSubagentObservations.js";
 import { createPrivateToolCallFilter } from "../runtimeAdapters/privateToolCalls.js";
@@ -16,7 +17,7 @@ export interface ThreadEventDraft {
   tool_input_summary?: string | null;
   tool_kind?: string | null;
   tool_result_summary?: string | null;
-  tool_details_json?: ToolCallDetails | null;
+  tool_details_json?: HostToolCallDetails | null;
   status?: string | null;
 }
 
@@ -42,11 +43,13 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
   const projectRuntimeStatus = createAcpRuntimeStatusProjector();
   const subagents = createAcpSubagentObservations();
   const toolCalls = createAcpToolCallLifecycle();
+  const trackReadRecovery = createAcpReadRecovery();
   const toolFingerprints = new Map<string, string>();
   const terminalTools = new Map<string, string>();
   const presentTool = createAcpToolPresentation();
   const withholdPrivateCall = createPrivateToolCallFilter();
   const pendingOutput = new Map<string, ThreadEventDraft>();
+  const emittedToolStatuses = new Map<string, string>();
   const outputEmittedAt = new Map<string, number>();
   let outputTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -58,7 +61,9 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
         pendingOutput.delete(id);
         return false;
       }
-      if (draft.event_type === "tool_activity_finished" && draft.status === null && draft.tool_result_summary !== null) {
+      const repeatedProgress = (draft.status === "pending" || draft.status === "in_progress") &&
+        emittedToolStatuses.get(id) === draft.status;
+      if (draft.event_type === "tool_activity_finished" && (draft.status === null || repeatedProgress) && draft.tool_result_summary !== null) {
         if (Date.now() - (outputEmittedAt.get(id) ?? 0) < 250) {
           pendingOutput.set(id, draft);
           if (onDeferredOutput && outputTimer === null) outputTimer = setTimeout(() => {
@@ -76,6 +81,7 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
       }
       pendingOutput.delete(id);
       toolFingerprints.set(id, fingerprint);
+      if (draft.status != null) emittedToolStatuses.set(id, draft.status);
       if (draft.tool_result_summary != null) outputEmittedAt.set(id, Date.now());
       return true;
     });
@@ -132,6 +138,11 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
   function pushAcpProtocolEvent(received: Record<string, unknown>): ThreadEventDraft[] {
     // A private action's arguments and result never reach the persisted thread (privateToolCalls.ts).
     const event = withholdPrivateCall(received);
+    // A reduced update starts its call's presentation afresh: output cached before the call was recognised as private
+    // (or before its image output arrived) is not presented again, and its row tells the turn projection to replace
+    // the card's earlier input, output and details instead of keeping them as it does for an ordinary update's
+    // missing fields.
+    const withheld = event !== received;
     const subagent = subagents.push(event);
     if (subagent.events.length) return [...flushTextSegment(), ...subagent.events];
     if (subagent.handled) return [];
@@ -150,11 +161,19 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
     }
     const callId = stringValue(update.toolCallId ?? update.tool_call_id);
     if (update.sessionUpdate === "tool_call") {
-      const status = acpToolStatus(stringValue(update.status)) ?? "pending";
       const toolName = normalizeToolName(stringValue(update.title ?? update.name));
       const lifecycle = toolCalls.started({ callId, name: toolName, status: stringValue(update.status) });
-      if (terminalTools.has(lifecycle.callId) && !isTerminalAcpToolStatus(stringValue(update.status))) return flushTextSegment();
-      const presentation = presentTool(lifecycle.callId, update);
+      const terminal = terminalTools.get(lifecycle.callId);
+      // A late progress update after a terminal status is ignored, unless it reduces the call: then it is kept with the
+      // terminal status so the reset still clears the card's earlier presentation.
+      const lateProgress = terminal !== undefined && !isTerminalAcpToolStatus(stringValue(update.status));
+      if (lateProgress && !withheld) return flushTextSegment();
+      const status = acpToolStatus(lateProgress ? terminal : stringValue(update.status)) ?? "pending";
+      if (withheld) presentTool.forget(lifecycle.callId);
+      const presentation: { output: string | null; details?: HostToolCallDetails } = presentTool(lifecycle.callId, update);
+      if (withheld) presentation.details = { ...presentation.details, presentation_reset: true };
+      const resolved = trackReadRecovery(received, lifecycle.callId);
+      if (resolved.length) presentation.details = { ...presentation.details, retry_resolves: resolved };
       if (subagent.key) presentation.details = { ...presentation.details, subagent_key: subagent.key };
       const input = summarizeInput(update.rawInput ?? update.raw_input);
       if (input !== null) presentation.details = { ...presentation.details, input_truncated: input.length > MAX_TOOL_INPUT_SUMMARY_CHARS };
@@ -183,8 +202,14 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
       const toolInput = summarizeInput(update.rawInput ?? update.raw_input);
       const lifecycle = toolCalls.updated({ callId, name: toolName, status });
       const terminal = terminalTools.get(lifecycle.callId);
-      if (terminal && status && !isTerminalAcpToolStatus(status)) return flushTextSegment();
-      const presentation = presentTool(lifecycle.callId, update);
+      // As for a late start: progress after a terminal status is ignored unless it reduces the call, which keeps the terminal status.
+      const lateProgress = terminal !== undefined && status !== null && !isTerminalAcpToolStatus(status);
+      if (lateProgress && !withheld) return flushTextSegment();
+      if (withheld) presentTool.forget(lifecycle.callId);
+      const presentation: { output: string | null; details?: HostToolCallDetails } = presentTool(lifecycle.callId, update);
+      if (withheld) presentation.details = { ...presentation.details, presentation_reset: true };
+      const resolved = trackReadRecovery(received, lifecycle.callId);
+      if (resolved.length) presentation.details = { ...presentation.details, retry_resolves: resolved };
       if (subagent.key) presentation.details = { ...presentation.details, subagent_key: subagent.key };
       if (toolInput !== null) presentation.details = { ...presentation.details, input_truncated: toolInput.length > MAX_TOOL_INPUT_SUMMARY_CHARS };
       if (isTerminalAcpToolStatus(status)) terminalTools.set(lifecycle.callId, status!);
@@ -207,7 +232,7 @@ export function createThreadEventNormalizer(onDeferredOutput?: (drafts: ThreadEv
           tool_name: toolName,
           tool_input_summary: toolInput,
           tool_kind: toolKind,
-          status: acpToolStatus(status ?? terminal ?? null),
+          status: acpToolStatus(lateProgress ? terminal : status ?? terminal ?? null),
           tool_result_summary: presentation.output,
           ...(presentation.details ? { tool_details_json: presentation.details } : {}),
         }]),

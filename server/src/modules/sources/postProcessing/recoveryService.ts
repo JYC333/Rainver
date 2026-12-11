@@ -130,7 +130,7 @@ export class SourcePostProcessingRecoveryService {
       };
     }
 
-    const rules = await this.recoveryRepository.activeRules(scope.spaceId, scope.ruleIds);
+    const rules = await this.recoveryRepository.activeRules(scope.spaceId, scope.projectId, scope.ruleIds);
     if (rules.length === 0) {
       return {
         status: "failed",

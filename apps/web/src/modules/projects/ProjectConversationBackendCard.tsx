@@ -5,6 +5,7 @@ import { agentsApi } from '../../api/client'
 import type { AgentOut, AgentRuntimeProfileOut } from '../../types/api'
 import { Button } from '../../components/ui/button'
 import { Label } from '../../components/ui/label'
+import { useAppTranslation } from '../../i18n'
 import { errMsg } from '../../lib/utils'
 import HostExecutionTargetPicker, { type HostExecutionSelection } from '../command_center/HostExecutionTargetPicker'
 import { ConversationBackendSetupCard } from '../agent_groups/conversation/ConversationBackendSetupCard'
@@ -16,9 +17,11 @@ import { ConversationBackendSetupCard } from '../agent_groups/conversation/Conve
  * still owns the immutable Conversation pin.
  */
 export default function ProjectConversationBackendCard({ projectId, canConfigure }: { projectId: string; canConfigure: boolean }) {
+  const { t } = useAppTranslation()
   const [assistant, setAssistant] = useState<AgentOut | null>(null)
   const [profiles, setProfiles] = useState<AgentRuntimeProfileOut[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [hostSelection, setHostSelection] = useState<HostExecutionSelection | null>(null)
@@ -26,12 +29,14 @@ export default function ProjectConversationBackendCard({ projectId, canConfigure
   const reload = useCallback(async () => {
     if (!canConfigure) return
     setLoading(true)
+    setLoadFailed(false)
     try {
       const { assistant: found } = await agentsApi.getSystemAssistant(projectId)
+      const rows = found ? await agentsApi.listRuntimeProfiles(found.id) : []
       setAssistant(found)
-      setProfiles(found ? await agentsApi.listRuntimeProfiles(found.id) : [])
-    } catch (e) {
-      toast.error(errMsg(e))
+      setProfiles(rows)
+    } catch {
+      setLoadFailed(true)
     } finally {
       setLoading(false)
     }
@@ -39,11 +44,11 @@ export default function ProjectConversationBackendCard({ projectId, canConfigure
 
   useEffect(() => { void reload() }, [reload])
 
-  async function setDefault(profileId: string) {
-    if (!assistant) return
+  async function setDefault(profile: AgentRuntimeProfileOut) {
+    if (!assistant || busy || !profile.enabled) return
     setBusy(true)
     try {
-      await agentsApi.updateRuntimeProfile(assistant.id, profileId, { is_default: true })
+      await agentsApi.updateRuntimeProfile(assistant.id, profile.id, { is_default: true })
       await reload()
     } catch (e) {
       toast.error(errMsg(e))
@@ -76,6 +81,12 @@ export default function ProjectConversationBackendCard({ projectId, canConfigure
 
   if (!canConfigure) return <p className="text-xs text-muted-foreground">Only the Project owner can change the Assistant’s default CLI.</p>
   if (loading) return <p className="text-xs text-muted-foreground flex items-center gap-1.5"><Loader2 className="size-3 animate-spin" /> Loading conversation backend…</p>
+  if (loadFailed) return (
+    <div className="flex flex-wrap items-center gap-2">
+      <p role="alert" className="text-sm text-destructive">{t('management_ui.project_assistant_runtime_load_failed')}</p>
+      <Button type="button" size="sm" variant="outline" onClick={() => void reload()}>{t('pagination.retry')}</Button>
+    </div>
+  )
   if (!assistant) {
     return (
       <div className="space-y-2">
@@ -103,11 +114,11 @@ export default function ProjectConversationBackendCard({ projectId, canConfigure
               type="radio"
               name="conversation-backend-default"
               checked={profile.is_default}
-              disabled={busy}
-              onChange={() => void setDefault(profile.id)}
+              disabled={busy || !profile.enabled}
+              onChange={() => void setDefault(profile)}
             />
             <span className="truncate">
-              {profile.name}
+              {profile.enabled ? profile.name : t('management_ui.runtime_profile_disabled', { name: profile.name })}
               <span className="ml-1 text-muted-foreground">
                 {profile.execution_host_id
                   ? profile.workspace_mode === 'location'

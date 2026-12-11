@@ -1,4 +1,5 @@
-import {loadSourceConnectionIdsForTargets,lockSourceLineageEntries,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
+import {lockSourceLineageEntries,sourceLineageReadableTargets} from '../retrieval/sourcePolicy.js';
+import {lineageConnectionIds} from '../retrieval/objectSourceConnections.js';
 import type {ServerConfig} from '../../config.js';
 import {assertFrozenSourcesReadable,assertResearchProviderSourceEgress,frozenResearchSourcePins} from './providerSourceAccess.js';
 import type {Queryable,SpaceUserIdentity} from '../routeUtils/common.js';
@@ -20,8 +21,9 @@ export async function discoverNotebookChat(db:Queryable,identity:SpaceUserIdenti
  const lineageReadable=await sourceLineageReadableTargets(db,identity.spaceId,'note',candidates.map(note=>note.id),{viewerUserId:identity.userId});
  const notes=candidates.filter(note=>lineageReadable.has(note.id));
  const sources=(await db.query<{id:string;project_id:string|null;connection_id:string|null;parent_project_id:string|null}>(`SELECT DISTINCT si.id,si.project_id,si.connection_id,sc.project_id AS parent_project_id FROM project_corpus_items pci JOIN project_corpus_item_sources pcis ON pcis.corpus_item_id=pci.id AND pcis.space_id=pci.space_id JOIN source_items si ON si.id=pcis.source_item_id AND si.space_id=pcis.space_id LEFT JOIN source_connections sc ON sc.id=si.connection_id AND sc.space_id=si.space_id WHERE pci.space_id=$1 AND pci.project_id=$2 AND pci.status='active' AND si.id=ANY($3::varchar[]) AND si.deleted_at IS NULL AND ${sourceItemFullContentReadClause('si','$4')} ORDER BY si.id`,[identity.spaceId,projectId,sourceIds,identity.userId])).rows;
- const derived=new Set<string>();for(const refs of (await loadSourceConnectionIdsForTargets(db,identity.spaceId,'note',notes.map(note=>note.id))).values())for(const id of refs)derived.add(id);
- const noteConnections=(await db.query<{id:string;project_id:string|null}>('SELECT id,project_id FROM source_connections WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id',[identity.spaceId,[...derived]])).rows;
+ // The context Notes' whole lineage (a Note drawn from an Artifact carries the Artifact's Sources), so admission holds and egress-checks them.
+ const derived=await lineageConnectionIds(db,identity.spaceId,notes.map(note=>({resource_type:'space_object',id:note.id})));
+ const noteConnections=(await db.query<{id:string;project_id:string|null}>('SELECT id,project_id FROM source_connections WHERE space_id=$1 AND id=ANY($2::varchar[]) ORDER BY id',[identity.spaceId,derived])).rows;
  return {notes,sources,noteConnections};
 }
 /**

@@ -14,7 +14,7 @@ import {runMemoryReport} from '../memory/reportWork.js';
 import {knowledgeRetrievalRegistry} from '../knowledge/retrievalAdapter.js';
 import {memoryRetrievalRegistry} from '../memory/retrievalAdapter.js';
 import {projectRetrievalRegistry} from '../projects/retrievalAdapter.js';
-import {lockRetrievalReleaseClosure,withheldPinnedReleaseRefs,type ReleaseRef} from './releaseClosure.js';
+import {IncompleteSummaryReleaseClosure,lockRetrievalReleaseClosure,withheldPinnedReleaseRefs,type ReleaseRef} from './releaseClosure.js';
 import {schemaSuggestionFindingsClosed} from './reportClosureContract.js';
 
 export const isContextReport=(operation:string)=>Object.hasOwn(CONTEXT_REPORT_OPERATION_SCHEMAS,operation);
@@ -84,7 +84,13 @@ export async function withheldContextReport(tx:Queryable,i:SpaceUserIdentity,op:
  // `report.findings`, stored report `findings`); a count without its rows
  // (an older result) cannot be rechecked.
  if(op==='knowledge.object_schema.suggestions.scan'){const v=value&&typeof value==='object'?value as {report?:{findings?:unknown};findings?:unknown}:{};if(!schemaSuggestionFindingsClosed(v.report?v.report.findings:v.findings))return 1;}
- await pinReportReleaseBatch(tx,i,[input,value]);
+ try{
+  await pinReportReleaseBatch(tx,i,[input,value]);
+ }catch(error){
+  if(!(error instanceof IncompleteSummaryReleaseClosure))throw error;
+  await authorizeContextReport(tx,i,op,input);
+  return 1;
+ }
  const all=contextReportReferences([input,value]).filter(r=>!exclude||r.type!==exclude.type||r.id!==exclude.id);
  const refs=all.filter(r=>r.type!=='project_public_summary');
  const summaries:ReleaseRef[]=all.filter(r=>r.type==='project_public_summary').map(r=>({object_type:'project_public_summary',object_id:r.id}));
@@ -92,7 +98,13 @@ export async function withheldContextReport(tx:Queryable,i:SpaceUserIdentity,op:
  for(const r of refs){if(r.type==='memory')memory.push({object_type:'memory_entry',object_id:r.id});
   if(r.type==='space_object'){const row=(await tx.query<{object_type:RetrievalObjectType}>('SELECT object_type FROM space_objects WHERE space_id=$1 AND id=$2',[i.spaceId,r.id])).rows[0];if(row&&knowledgeRetrievalRegistry.objectTypes().includes(row.object_type))knowledge.push({object_type:row.object_type,object_id:r.id});}}
  const groups=[{registry:knowledgeRetrievalRegistry,refs:knowledge},{registry:memoryRetrievalRegistry,refs:memory},{registry:projectRetrievalRegistry,refs:summaries}].filter(g=>g.refs.length);
- await lockRetrievalReleaseClosure(tx,i.spaceId,i.userId,groups,refs.map(r=>({object_type:r.type as never,object_id:r.id})));
+ try{
+  await lockRetrievalReleaseClosure(tx,i.spaceId,i.userId,groups,refs.map(r=>({object_type:r.type as never,object_id:r.id})));
+ }catch(error){
+  if(!(error instanceof IncompleteSummaryReleaseClosure))throw error;
+  await authorizeContextReport(tx,i,op,input);
+  return 1;
+ }
  await authorizeContextReport(tx,i,op,input);
  for(const r of refs){if(!contentResourceDefinition(r.type)||await contentDecisionFromDb(tx,i,r.type,r.id)!=='full')return 1;}
  const withheld=await withheldPinnedReleaseRefs(tx,i,groups,null,{canonical:true});

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentDataRead } from "@rainver/protocol";
 import type { Queryable } from "../routeUtils/common.js";
 
-/** Bounded identifiers only; the log never stores content. */
+/** Identifiers per log row; the log never stores content. A larger read is written as several rows. */
 export const AGENT_READ_MAX_IDS = 100;
 
 /**
@@ -26,12 +26,15 @@ export async function recordAgentDataRead(db: Queryable, entry: {
   /** The Run launch a launch-bound release went to (ADR 0034); omitted for every other read. */
   launchId?: string | null;
 }): Promise<void> {
-  const ids = [...new Set(entry.resourceIds.filter((id) => typeof id === "string" && id.length > 0 && id.length <= 128))].sort().slice(0, AGENT_READ_MAX_IDS);
-  await db.query(
-    `INSERT INTO agent_data_read_logs (id, space_id, owner_user_id, run_id, agent_id, action_id, resource_type, resource_ids_json, data_class, grant_id, launch_id, accessed_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,now())`,
-    [randomUUID(), entry.spaceId, entry.ownerUserId, entry.runId, entry.agentId, entry.actionId, entry.resourceType, JSON.stringify(ids), entry.dataClass, entry.grantId, entry.launchId ?? null],
-  );
+  const ids = [...new Set(entry.resourceIds.filter((id) => typeof id === "string" && id.length > 0 && id.length <= 128))].sort();
+  // Every released identifier is recorded, in batches; a read of nothing still records the read.
+  for (let start = 0; start === 0 || start < ids.length; start += AGENT_READ_MAX_IDS) {
+    await db.query(
+      `INSERT INTO agent_data_read_logs (id, space_id, owner_user_id, run_id, agent_id, action_id, resource_type, resource_ids_json, data_class, grant_id, launch_id, accessed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,now())`,
+      [randomUUID(), entry.spaceId, entry.ownerUserId, entry.runId, entry.agentId, entry.actionId, entry.resourceType, JSON.stringify(ids.slice(start, start + AGENT_READ_MAX_IDS)), entry.dataClass, entry.grantId, entry.launchId ?? null],
+    );
+  }
 }
 
 /** Ids of returned rows: `id` of the object itself and of `items[]`, nothing nested and never values. */

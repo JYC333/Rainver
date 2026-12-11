@@ -12,11 +12,15 @@ import { HttpError, type Queryable, type SpaceUserIdentity } from '../routeUtils
 import { PgRunRepository } from './repository.js';
 import { bodyWithheld } from '../access/contentAccessTypes.js';
 import { PgArtifactRepository } from '../artifacts/repository.js';
+import { HOST_RUN_OUTPUT_ROW, currentOutputLaunch, hostOutputRefSql, legacyOutputScope, outputRef, readOutputDelivery } from '../hosts/runOutputDelivery.js';
+import { OUTPUT_OPEN_RUN_STATUSES } from './turnOutputs.js';
 import { PgProjectFolderRepository } from '../projectFolders/repository.js';
 import { resolveActiveLocationWithHost, locationAbsoluteRoot } from '../projectFolders/workspaceLocations.js';
 
 /** Never interpret a model-written path as authority to read a host file. */
-export async function readRunFilePreview(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, runId: string, source: string): Promise<RunFilePreview> {
+export async function readRunFilePreview(db: Queryable, config: ServerConfig, identity: SpaceUserIdentity, runId: string, source: string,
+  /** The producing launch's `output_ref` (`RunTurn.outputs`): a Run output is then read from that launch only. */
+  outputRefParam?: string | null): Promise<RunFilePreview> {
   const run = await new PgRunRepository(db).getVisibleRun(identity.spaceId, identity.userId, runId);
   if (!run || bodyWithheld(run.effective_access_level)) throw new HttpError(404, 'Preview unavailable');
   try {
@@ -35,12 +39,29 @@ export async function readRunFilePreview(db: Queryable, config: ServerConfig, id
   if (path.startsWith(RUN_OUTPUT_LINK_PREFIX)) {
     const name = path.slice(RUN_OUTPUT_LINK_PREFIX.length);
     if (!name || name.split('/').some(part => !part || part === '.' || part === '..')) throw new HttpError(422, 'Invalid output name');
+    let ref = outputRefParam || null;
+    if (ref !== null && !/^[0-9a-f]{32}$/.test(ref)) throw new HttpError(422, 'Invalid output reference');
+    // Without a reference (a reply saved before messages recorded their
+    // launch, text written before events did) the link is read only when the
+    // Run is known to have had one launch: with several, which one wrote it
+    // cannot be told, and another launch's same-named file is never offered.
+    if (ref === null) {
+      const legacy = await legacyOutputScope(db, identity.spaceId, runId);
+      if (legacy.ambiguous) return { kind: 'output_unavailable', name, reason: 'launch_unknown' };
+      ref = legacy.ref;
+    }
+    if (ref === null) return { kind: 'output_unavailable', name, reason: await missingOutputReason(db, identity.spaceId, runId, run.status, run.output_json, name, ref) };
+    // The uploader's own record of the file, whatever type a declaration
+    // later gave it (`hosts/runOutputDelivery`), from the launch that wrote the link only.
     const rows = await db.query<{ id: string }>(
-      `SELECT id FROM artifacts WHERE space_id = $1 AND run_id = $2 AND artifact_type = 'remote_output'
-         AND metadata_json->>'source_filename' = $3 ORDER BY created_at DESC, id DESC LIMIT 1`,
-      [identity.spaceId, runId, name],
+      `SELECT id FROM artifacts WHERE space_id = $1 AND run_id = $2 AND ${HOST_RUN_OUTPUT_ROW}
+         AND metadata_json->>'source_filename' = $3
+         AND ${hostOutputRefSql("metadata_json->>'launch_id'")} = $4
+       ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [identity.spaceId, runId, name, ref],
     );
-    const artifact = rows.rows[0] ? await new PgArtifactRepository(db, config).getVisible(identity.spaceId, identity.userId, rows.rows[0].id, true) : null;
+    if (!rows.rows[0]) return { kind: 'output_unavailable', name, reason: await missingOutputReason(db, identity.spaceId, runId, run.status, run.output_json, name, ref) };
+    const artifact = await new PgArtifactRepository(db, config).getVisible(identity.spaceId, identity.userId, rows.rows[0].id, true);
     if (!artifact || artifact.content === null) throw new HttpError(404, 'Preview unavailable or expired');
     if (artifact.metadata_json?.encoding === 'base64') {
       const bytes = Buffer.from(artifact.content, 'base64');
@@ -113,6 +134,39 @@ export async function readRunFilePreview(db: Queryable, config: ServerConfig, id
     return { kind: 'image', name: rel, mime_type: mime, content_base64: bytes.toString('base64') };
   }
   return { kind: 'workspace', project_id: run.project_id, folder_id: run.project_folder_id, path: rel, ...(line ? { line } : {}) };
+}
+
+/**
+ * Why a `/__run_output__/` name has no file, from what the Run's output upload
+ * actually carried. `pending`: the current attempt has not uploaded yet.
+ * `rejected`: it was uploaded and refused (type, size or name limits).
+ * `not_delivered`: the upload did not include it. `not_received`: the Run
+ * ended and no upload of this attempt arrived (the Host keeps a recovery copy
+ * of a failed upload; see `.agent/modules/hosts.md`).
+ */
+async function missingOutputReason(db: Queryable, spaceId: string, runId: string, runStatus: string, outputJson: unknown, name: string, ref: string | null): Promise<'pending' | 'rejected' | 'not_delivered' | 'not_received'> {
+  const delivery = readOutputDelivery(outputJson);
+  const current = await currentOutputLaunch(db, spaceId, runId);
+  const currentLaunch = current?.launch_id ?? null;
+  // Pending only while the current launch can still upload: a supervisor
+  // review holds an attempt that already ended, and its files are missing.
+  const open = OUTPUT_OPEN_RUN_STATUSES.has(runStatus) && current?.open === true;
+  if (ref !== null) {
+    // The launch the link names: its own delivery record, or still to come
+    // only while it is the Run's current launch.
+    if (delivery && outputRef(delivery.launch_id) === ref) return delivery.skipped.includes(name) ? 'rejected' : 'not_delivered';
+    if (open && currentLaunch && outputRef(currentLaunch) === ref) return 'pending';
+    const other = await db.query(
+      `SELECT 1 FROM artifacts WHERE space_id = $1 AND run_id = $2 AND ${HOST_RUN_OUTPUT_ROW}
+         AND ${hostOutputRefSql("metadata_json->>'launch_id'")} = $3 LIMIT 1`,
+      [spaceId, runId, ref],
+    );
+    return other.rows.length > 0 ? 'not_delivered' : 'not_received';
+  }
+  if (delivery && (!open || delivery.launch_id === currentLaunch)) {
+    return delivery.skipped.includes(name) ? 'rejected' : 'not_delivered';
+  }
+  return open ? 'pending' : 'not_received';
 }
 
 /**

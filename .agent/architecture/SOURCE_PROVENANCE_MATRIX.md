@@ -78,22 +78,46 @@ Citation lineage from a `knowledge_item` to a `sources` object (the
 `space_objects` source row), with `relation_type`, locator, and quote. It does
 not carry a connection id. Created and deleted directly by the Knowledge
 item-source routes; read by the Knowledge retrieval adapter (retrieval edges)
-and item-source listings, not by source-policy read gating.
+and item-source listings. A listing shows a link (its quote, locator and note)
+only while the reader reads the cited Source object's whole lineage
+(`readableObjectLineage`: its connection live, not archived, and admitting
+them), and the personal Assistant's model receives it only when that lineage
+releases it.
 
 ### `claim_sources`
 **Role: Audit lineage**
 Sources of a `claim`, each with its own `source_connection_id`. Written during
 `claim_create` apply and replaced wholesale (delete then re-insert) when a
 `claim_update` payload carries sources. Claim evidence rendering drops rows
-whose `source_connection_id` denies the viewer.
+whose `source_connection_id`, cited object or typed reference denies the
+viewer, each by its own read gate and Source lineage. The claim's own lineage
+(`retrieval/objectSourceConnections.ts`, shared by retrieval projection, the
+person's reads and model release) is every row's connection, cited object and
+typed reference, so a claim cited only through a Note or a typed reference is
+read at summary level when that lineage is not readable.
 
 ### `provenance_links`
 **Role: Audit lineage**
 Generic many-to-many between a canonical object (`target_type`, `target_id`) and
 the source artifact (`source_type`, `source_id`) that produced it. Covers note,
 memory, and other object types that lack a dedicated `*_sources` join table. Read
-by `loadSourceConnectionIdsForTargets` to resolve the `connection_id` for each
-target.
+by `objectSourceLineage` (`retrieval/objectSourceConnections.ts`) for an object's
+whole lineage, following Note, Artifact and Memory entries to their own
+lineage; `loadSourceConnectionIdsForTargets` reads only a target's own
+Source-record rows (the direct half a Note's captured-text gate and a Task use;
+relation discovery and the object-schema suggestion scan read the whole
+lineage). A research call's output Artifact also carries its call's inputs
+(`researchInputLineageRefs`, `projectResearch/researchInputLineage.ts`, the
+parse the Research result egress uses too): each input Note and Thread by its
+lineage, each input Artifact by its whole lineage (another Research output's
+inputs included), and each input Task by its own Source-record rows; and every
+Source item and evidence row the Operation's persisted reports cite
+(`researchReportSources`, `projectResearch/researchReportSources.ts`, shared with
+the Research result egress), an evidence row by its own lineage.
+Retrieval projections (`loadCanonical` of Notes, Knowledge items and Memory
+entries) carry the whole lineage's connections (`lineageConnectionsById`), so
+Runtime Context Delivery and embedding backfill judge the same Sources; an
+unverifiable lineage is not projected.
 
 ### `retrieval_objects`
 **Role: Derived index**
@@ -122,10 +146,12 @@ items, claims, policies) are authoritative post-accept.
 ## Read-gating authority
 
 Source-policy gating (`sourcePolicyAllowsRead`) consults `source_connections`
-for consent and policy fields. It resolves connection IDs via
-`loadSourceConnectionIdsForTargets`, which reads only `provenance_links` and
-resolves each connection id through `source_items`, `source_snapshots`, or
-`extracted_evidence`. **Never gate reads on `retrieval_objects`
+for consent and policy fields. An egress, audience or inheritance gate resolves
+connection IDs over the whole lineage (`objectSourceConnections`, or
+`lineageConnectionIds`, which refuses an unverifiable lineage with 403), never
+only an object's own Source-record rows: a Note drawn from an Artifact carries
+the Artifact's Sources, and an Artifact the connections its metadata names
+(`source_connection_id(s)`). **Never gate reads on `retrieval_objects`
 status alone.**
 
 ---

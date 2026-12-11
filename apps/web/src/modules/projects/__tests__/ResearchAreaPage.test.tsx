@@ -28,15 +28,6 @@ vi.mock('../../../contexts/AuthContext', () => ({
   useAuth: () => ({ currentUser: { id: 'user-1' } }),
 }))
 
-// This file covers the Area's own documents. The workbench and standing panel
-// are covered against the real components in
-// ResearchAreaPage.workbench.test.tsx.
-vi.mock('../FocusResearchWorkbench', () => ({
-  FocusResearchWorkbench: () => <div>Focus workbench</div>,
-  numberValue: () => 0,
-  objectValue: () => ({}),
-  researchOperationStage: () => null,
-}))
 vi.mock('../ProjectResearchStandingPanel', () => ({
   ProjectResearchStandingPanel: () => <div>Standing overview</div>,
 }))
@@ -171,6 +162,16 @@ describe('ResearchAreaPage', () => {
     if (tab !== 'checklist') expect(projectResearchApi.area).not.toHaveBeenCalled()
   })
 
+  it('requests the selected workflow before paginating and resets when clearing the filter', async () => {
+    vi.mocked(projectResearchApi.reportPage).mockResolvedValueOnce({ items: [], next_cursor: null })
+    renderPage('?tab=reports&workflow_id=workflow-1')
+    expect(await screen.findByText('No report snapshots')).toBeVisible()
+    expect(projectResearchApi.reportPage).toHaveBeenLastCalledWith('project-1', undefined, 'workflow-1')
+    fireEvent.click(screen.getByRole('button', { name: 'Show all workflows' }))
+    expect(await screen.findByText('How?')).toBeVisible()
+    expect(projectResearchApi.reportPage).toHaveBeenLastCalledWith('project-1', undefined, undefined)
+  })
+
   it('ignores a report page that arrives after a refresh replaced the list', async () => {
     const pending = deferred<Awaited<ReturnType<typeof projectResearchApi.reportPage>>>()
     const report = area.reports[0]!
@@ -178,8 +179,9 @@ describe('ResearchAreaPage', () => {
       .mockResolvedValueOnce({ items: [report], next_cursor: 'next' } as never)
       .mockReturnValueOnce(pending.promise)
       .mockResolvedValue({ items: [{ ...report, research_question: 'New reports' }], next_cursor: null } as never)
-    renderPage('?tab=reports')
+    renderPage('?tab=reports&workflow_id=workflow-1')
     fireEvent.click(await screen.findByRole('button', { name: 'More reports' }))
+    expect(projectResearchApi.reportPage).toHaveBeenLastCalledWith('project-1', 'next', 'workflow-1')
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
     expect(await screen.findByText('New reports')).toBeVisible()
     await act(async () => pending.resolve({

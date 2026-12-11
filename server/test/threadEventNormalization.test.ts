@@ -1,7 +1,82 @@
 import { describe, expect, it } from "vitest";
-import { createThreadEventNormalizer } from "../src/modules/hosts/threadEventNormalization.js";
+import { createThreadEventNormalizer, type ThreadEventDraft } from "../src/modules/hosts/threadEventNormalization.js";
+import { createHostTurnProjector, projectHostThreadTurn, projectRunEventTurn, type HostThreadEventRow } from "../src/modules/runs/turnProjection.js";
+import { normalizeVendorEvents } from "../src/modules/runs/runtimeEventNormalization.js";
+
+/** Normalized drafts as persisted host thread rows (the repository stores missing fields as null). */
+function asRows(drafts: ThreadEventDraft[]): HostThreadEventRow[] {
+  return drafts.map((draft, index) => ({
+    event_index: index + 1, event_type: draft.event_type, text: draft.text ?? null,
+    tool_call_id: draft.tool_call_id ?? null, tool_name: draft.tool_name ?? null, tool_input_summary: draft.tool_input_summary ?? null,
+    tool_kind: draft.tool_kind ?? null, tool_result_summary: draft.tool_result_summary ?? null,
+    tool_details_json: draft.tool_details_json ?? null, status: draft.status ?? null,
+  }));
+}
 
 describe("createThreadEventNormalizer", () => {
+  it("resolves a failed private read using complete arguments across different call IDs, without persisting them", () => {
+    const update = (sessionId: string, value: Record<string, unknown>) => ({ method: "session/update", params: { sessionId, update: value } });
+    const action = "source.gmail.delegated.read";
+    const args = { query: "private-search", max_messages: 20, page_token: "private-page-one" };
+    const read = (toolCallId: string, input: object, session = "s", actionId = action) => update(session, {
+      sessionUpdate: "tool_call", toolCallId, kind: "execute", status: "pending", title: actionId,
+      rawInput: { command: `"$RAINVER_CLI" call ${actionId} '${JSON.stringify(input)}'` },
+    });
+    const end = (toolCallId: string, status: string, session = "s", exit_code?: number) => update(session, {
+      sessionUpdate: "tool_call_update", toolCallId, status, rawOutput: { exit_code, secret_result: "private-result" },
+    });
+    const events = [
+      read("failed-one", args), end("failed-one", "failed"),
+      read("failed-two", args), end("failed-two", "failed"),
+      read("other-page", { ...args, page_token: "private-page-two" }), end("other-page", "completed"),
+      read("other-session:read", args, "other-session"), end("other-session:read", "completed", "other-session"),
+      read("unclear-outcome", args), end("unclear-outcome", "completed", "s", 1),
+      read("new-failure", args), end("new-failure", "failed"),
+      read("successful-retry", { page_token: args.page_token, max_messages: 20, query: args.query }),
+      end("successful-retry", "completed"),
+      end("failed-one", "failed", "s", 1),
+      read("write-old", { delegation_id: "private-id" }, "s", "source.gmail.delegation.end"), end("write-old", "failed"),
+      read("write-new", { delegation_id: "private-id" }, "s", "source.gmail.delegation.end"), end("write-new", "completed"),
+    ];
+    const normalizer = createThreadEventNormalizer();
+    const hostRows = asRows(events.flatMap(event => normalizer.pushAcpProtocolEvent(event))).map(row => ({ ...row, launch_id: "launch" }));
+    const managedRows = normalizeVendorEvents("codex_cli", events, "2026-12-11T12:00:00Z").map((event, event_index) => ({
+      event_index, attempt_number: 1, event_type: event.type, status: "running", summary: event.summary ?? null,
+      error_code: null, error_message: null, metadata_json: Object.assign({ call_id: event.call_id }, event.metadata_json),
+    }));
+    for (const parts of [projectHostThreadTurn(hostRows).parts, projectRunEventTurn(managedRows).parts]) {
+      expect(parts.filter(part => part.type === "tool_call" && part.recovered)).toMatchObject([
+        { call_id: "failed-one", status: "failed" },
+        { call_id: "failed-two", status: "failed" },
+        { call_id: "new-failure", status: "failed" },
+      ]);
+      const prefix = parts.find(part => part.type === "tool_call" && part.call_id === "unclear-outcome");
+      expect(prefix).not.toHaveProperty("recovered");
+      expect(JSON.stringify(parts)).not.toContain("retry_resolves");
+    }
+    expect(JSON.stringify([hostRows, managedRows])).not.toMatch(/private-(?:search|page|result)/);
+  });
+
+  it("recognizes sequential native read retries and keeps overlapping or incomplete shell calls independent", () => {
+    const normalizer = createThreadEventNormalizer();
+    const row = (update: Record<string, unknown>) => normalizer.pushAcpProtocolEvent({ method: "session/update", params: { sessionId: "s", update } });
+    const start = (toolCallId: string, path: string) => row({
+      sessionUpdate: "tool_call", toolCallId, kind: "read", name: "read_file", rawInput: { path }, status: "pending",
+    });
+    const shell = (toolCallId: string) => row({
+      sessionUpdate: "tool_call", toolCallId, kind: "execute", title: "Rainver read", status: "pending",
+      rawInput: { command: '$RAINVER_CLI call source.gmail.mail.read @query.json' },
+    });
+    const finish = (toolCallId: string, status: string) => row({ sessionUpdate: "tool_call_update", toolCallId, status });
+    const rows = asRows([
+      ...start("first", "notes.md"), ...finish("first", "failed"), ...start("retry", "notes.md"), ...finish("retry", "completed"),
+      ...start("parallel-a", "other.md"), ...start("parallel-b", "other.md"), ...finish("parallel-a", "failed"), ...finish("parallel-b", "completed"),
+      ...shell("shell-a"), ...finish("shell-a", "failed"), ...shell("shell-b"), ...finish("shell-b", "completed"),
+    ]).map(event => ({ ...event, launch_id: "launch" }));
+    expect(projectHostThreadTurn(rows).parts.filter(part => part.type === "tool_call" && part.recovered))
+      .toMatchObject([{ call_id: "first", status: "failed" }]);
+  });
+
   it("projects bounded auth, compaction, retry and child states without account secrets or duplicate samples", () => {
     const normalizer = createThreadEventNormalizer();
     const auth = { method: "_auth/status_update", params: { authStatus: { kind: "account", account: { email: "private@test.invalid" }, detail: "do not persist" } } };
@@ -37,6 +112,128 @@ describe("createThreadEventNormalizer", () => {
     expect(JSON.stringify(rows)).not.toMatch(/dean@|Interview|admissions|owner@|Admissions|p-1/);
     // Other tool calls keep their input.
     expect(normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "ls", title: "ls", rawInput: { command: "ls" } }))[0]).toMatchObject({ tool_input_summary: '{"command":"ls"}' });
+  });
+
+  it("keeps a viewed browser capture's path and image out of the persisted thread when only locations or output name it", () => {
+    const normalizer = createThreadEventNormalizer();
+    const update = (u: Record<string, unknown>) => ({ method: "session/update", params: { sessionId: "s", update: u } });
+    const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+    const rows = [
+      // The path only in locations, then image output without it.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "v1", kind: "read", status: "pending", title: "View Image", locations: [{ path }] })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v1", status: "completed", rawOutput: { image: "iVBORw0KGgoPIXELS" }, content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: "iVBORw0KGgoPIXELS" } }] })),
+      // A start that names nothing, whose output first names the file, then raw output bytes.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "v2", kind: "read", status: "pending", title: "Tool" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v2", status: "in_progress", rawOutput: { output: `opened ${path}` } })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v2", status: "completed", rawOutput: "iVBORw0KGgoPIXELS" })),
+      ...normalizer.finish(),
+    ];
+    expect(rows.map((row) => [row.tool_call_id, row.status])).toEqual(expect.arrayContaining([["v1", "succeeded"], ["v2", "succeeded"]]));
+    expect(JSON.stringify(rows)).not.toMatch(/browser-page-use-capture|tools-x|iVBORw0KGgo/);
+    for (const row of rows.filter((row) => row.tool_call_id === "v1")) expect(row).toMatchObject({ tool_name: "browser.page.use", tool_result_summary: null });
+  });
+
+  it("persists neither image output that precedes the capture path nor a summary cached before a late path or error names it", () => {
+    const normalizer = createThreadEventNormalizer();
+    const update = (u: Record<string, unknown>) => ({ method: "session/update", params: { sessionId: "s", update: u } });
+    const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+    const image = { type: "content", content: { type: "image", mimeType: "image/png", data: "iVBORw0KGgoPIXELS" } };
+    const rows = [
+      // Image output first, the path only afterwards.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "v3", kind: "read", status: "pending", title: "Tool" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v3", status: "in_progress", rawOutput: { data: "iVBORw0KGgoPIXELS" }, content: [image] })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v3", status: "completed", locations: [{ path }] })),
+      // Plain text output is presented, then the path arrives in a top-level error: the cached text is not re-presented.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "v4", kind: "read", status: "pending", title: "Tool" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v4", status: "in_progress", rawOutput: "cached summary" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "v4", status: "failed", error: `cannot open ${path}` })),
+      ...normalizer.finish(),
+    ];
+    expect(JSON.stringify(rows)).not.toMatch(/browser-page-use-capture|tools-x|iVBORw0KGgo/);
+    const last = (id: string) => rows.filter((row) => row.tool_call_id === id).at(-1);
+    expect(last("v3")).toMatchObject({ tool_name: "browser.page.use", status: "succeeded", tool_result_summary: null });
+    expect(last("v4")).toMatchObject({ tool_name: "browser.page.use", status: "failed", tool_result_summary: null });
+    expect(JSON.stringify(last("v4"))).not.toContain("cached summary");
+    for (const row of rows.filter((row) => row.tool_call_id === "v3")) expect(row.tool_result_summary ?? null).toBeNull();
+  });
+
+  it("clears a card's earlier summary on the final tool card, live and on replay, once a late update reduces the call", () => {
+    const normalizer = createThreadEventNormalizer();
+    const update = (u: Record<string, unknown>) => ({ method: "session/update", params: { sessionId: "s", update: u } });
+    const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+    const rows = asRows([
+      // Recognised only after its summary, input and locations were presented.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "p1", kind: "read", status: "pending", title: "Read page", rawInput: { file: "page.txt" }, locations: [{ path: "/tmp/page.txt" }] })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "p1", status: "in_progress", rawOutput: "synthetic summary" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "p1", status: "completed", rawOutput: `opened ${path}` })),
+      // An ordinary call: a later update without output keeps the earlier summary.
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call", toolCallId: "o1", kind: "read", status: "pending", title: "Read notes", rawInput: { file: "notes.txt" } })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "o1", status: "in_progress", rawOutput: "ordinary summary" })),
+      ...normalizer.pushAcpProtocolEvent(update({ sessionUpdate: "tool_call_update", toolCallId: "o1", status: "completed" })),
+      ...normalizer.finish(),
+    ]);
+    // The early plain-text row stays in history (documented); the final card no longer shows it.
+    expect(rows.some((row) => row.tool_result_summary === "synthetic summary")).toBe(true);
+    const live = createHostTurnProjector();
+    for (const row of rows) live.append([row]);
+    for (const parts of [projectHostThreadTurn(rows).parts, live.snapshot().parts]) {
+      const card = (id: string) => parts.find((part) => part.type === "tool_call" && part.call_id === id);
+      expect(card("p1")).toEqual({ type: "tool_call", index: 0, call_id: "p1", name: "browser.page.use", kind: "read", status: "succeeded", input: null, output: null });
+      expect(JSON.stringify(parts)).not.toMatch(/synthetic summary|page\.txt|presentation_reset|browser-page-use-capture/);
+      expect(card("o1")).toMatchObject({ name: "Read notes", status: "succeeded", input: '{"file":"notes.txt"}', output: "ordinary summary" });
+    }
+  });
+
+  it("keeps a finished call's terminal status while a late reduced progress update clears its card, live and on replay", () => {
+    const normalizer = createThreadEventNormalizer();
+    const update = (u: Record<string, unknown>) => ({ method: "session/update", params: { sessionId: "s", update: u } });
+    const path = "/home/me/.rainver-host/runs/r/tools-x/browser-page-use-capture-0b4f4c2e-5d0f-4a5c-9d1e-1f2a3b4c5d6e.png";
+    const push = (u: Record<string, unknown>) => normalizer.pushAcpProtocolEvent(update(u));
+    const drafts: ThreadEventDraft[] = [
+      // Finished before it was recognised: summary, input and locations already presented.
+      ...push({ sessionUpdate: "tool_call", toolCallId: "t1", kind: "read", status: "pending", title: "Read page", rawInput: { file: "page.txt" }, locations: [{ path: "/tmp/page.txt" }] }),
+      ...push({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "synthetic summary" }),
+    ];
+    // A late in_progress update names the capture: kept, reduced, with the terminal status.
+    const lateUpdate = push({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress", rawOutput: `opened ${path}` });
+    expect(lateUpdate).toEqual([expect.objectContaining({ event_type: "tool_activity_finished", tool_call_id: "t1", tool_name: "browser.page.use", status: "succeeded", tool_result_summary: null, tool_details_json: { presentation_reset: true } })]);
+    drafts.push(...lateUpdate);
+    // Repeating it persists nothing new; a late pending start of the now-private call never reopens it.
+    expect(push({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress", rawOutput: `opened ${path}` })).toEqual([]);
+    const lateStart = push({ sessionUpdate: "tool_call", toolCallId: "t1", kind: "read", status: "pending", title: "Read page", rawInput: { file: "page.txt" } });
+    expect(lateStart).toEqual([expect.objectContaining({ event_type: "tool_activity_started", tool_name: "browser.page.use", tool_input_summary: null, status: "succeeded" })]);
+    drafts.push(...lateStart);
+    drafts.push(...push({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "pending" }));
+    // A failed call stays failed under a late reduced pending start.
+    drafts.push(
+      ...push({ sessionUpdate: "tool_call", toolCallId: "t2", kind: "read", status: "pending", title: "Tool", rawInput: { file: "other.txt" } }),
+      ...push({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed", rawOutput: "cached failure" }),
+      ...push({ sessionUpdate: "tool_call", toolCallId: "t2", status: "pending", title: "Tool", locations: [{ path }] }),
+    );
+    // An ordinary late progress update is still ignored and leaves the finished card as it was.
+    drafts.push(
+      ...push({ sessionUpdate: "tool_call", toolCallId: "o2", kind: "read", status: "pending", title: "Read notes", rawInput: { file: "notes.txt" } }),
+      ...push({ sessionUpdate: "tool_call_update", toolCallId: "o2", status: "completed", rawOutput: "ordinary summary" }),
+    );
+    expect(push({ sessionUpdate: "tool_call_update", toolCallId: "o2", status: "in_progress", rawOutput: "late text" })).toEqual([]);
+    expect(push({ sessionUpdate: "tool_call", toolCallId: "o2", status: "pending", title: "Read notes" })).toEqual([]);
+    drafts.push(...normalizer.finish());
+    const rows = asRows(drafts);
+    const reduced = drafts.filter((draft) => draft.tool_details_json?.presentation_reset);
+    expect(reduced.map((row) => [row.tool_call_id, row.event_type, row.status])).toEqual([
+      ["t1", "tool_activity_finished", "succeeded"], ["t1", "tool_activity_started", "succeeded"],
+      ["t1", "tool_activity_finished", "succeeded"], ["t2", "tool_activity_started", "failed"],
+    ]);
+    expect(JSON.stringify(reduced)).not.toMatch(/browser-page-use-capture|tools-x|page\.txt|other\.txt|synthetic summary|cached failure/);
+    const live = createHostTurnProjector();
+    for (const row of rows) live.append([row]);
+    for (const parts of [projectHostThreadTurn(rows).parts, live.snapshot().parts]) {
+      const card = (id: string) => parts.find((part) => part.type === "tool_call" && part.call_id === id);
+      expect(card("t1")).toMatchObject({ name: "browser.page.use", kind: "read", status: "succeeded", input: null, output: null });
+      expect(card("t2")).toMatchObject({ name: "browser.page.use", status: "failed", input: null, output: null });
+      expect(JSON.stringify(parts)).not.toMatch(/synthetic summary|cached failure|page\.txt|other\.txt|presentation_reset|browser-page-use-capture|late text/);
+      expect(card("o2")).toMatchObject({ name: "Read notes", status: "succeeded", input: '{"file":"notes.txt"}', output: "ordinary summary" });
+    }
   });
 
   it("redacts a child title before truncating across a credential boundary", () => {

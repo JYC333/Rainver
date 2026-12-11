@@ -36,6 +36,20 @@ interface CustomSourceFetchOptions {
   guard?: OutboundGuard;
 }
 
+export function sourceStepFetchOptions(ctx: {
+  deadlineAt: number;
+  limits: { max_download_bytes: number };
+  credential: CustomSourceFetchCredential | null;
+  guard?: OutboundGuard;
+}): CustomSourceFetchOptions {
+  return {
+    signal: AbortSignal.timeout(Math.max(1, ctx.deadlineAt - Date.now())),
+    credential: ctx.credential,
+    maxDownloadBytes: ctx.limits.max_download_bytes,
+    ...(ctx.guard ? { guard: ctx.guard } : {}),
+  };
+}
+
 export async function fetchCustomSourceEndpointHtml(
   endpointUrl: string | null,
   settings: SourceExecutionSettings,

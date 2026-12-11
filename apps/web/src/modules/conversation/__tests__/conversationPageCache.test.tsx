@@ -3,18 +3,26 @@ import { toast } from 'sonner'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ApiRequestError, roomsApi } from '../../../api/client'
+import { agentAttentionApi, agentWorkspacesApi, ApiRequestError, projectsApi, roomsApi, runsApi } from '../../../api/client'
 import type { RoomDetail, RoomMessage } from '../../../types/api'
 import { ConversationSurface } from '../ConversationSurface'
 import { conversationPageCacheStats } from '../../../lib/conversationPageCache'
 import { clearSessionResidue } from '../../../lib/sessionResidue'
-import { deferred } from '../../agent_work/fixtures.test-support'
+import { deferred, run, turn } from '../../agent_work/fixtures.test-support'
+import { workspaceChange } from '../../runs/workspaceFixtures.test-support'
+import { AgentAttentionProvider } from '../../agent_work/AgentAttentionProvider'
 
 vi.mock('../../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', spaces: [{ id: 'space-a', name: 'A', role: 'member' }] }) }))
 vi.mock('../../../api/client', async original => ({
   ...await original<typeof import('../../../api/client')>(),
   roomsApi: { messages: vi.fn(), sendMessage: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null), discussions: vi.fn(async () => ({ items: [] })) },
-  runsApi: { get: vi.fn(), turn: vi.fn() },
+  runsApi: { get: vi.fn(), turn: vi.fn(), artifacts: vi.fn(async () => ({ items: [] })) },
+  projectsApi: { streamUpdates: vi.fn(() => new Promise<void>(() => {})) },
+  agentWorkspacesApi: { conversationChanges: vi.fn(async () => ({ items: [], next_cursor: null })) },
+  agentAttentionApi: {
+    stream: vi.fn(() => new Promise<void>(() => {})),
+    recordViews: vi.fn(async () => ({ read_count: 0, read_states: [] })),
+  },
 }))
 
 type Page = Awaited<ReturnType<typeof roomsApi.messages>>
@@ -53,9 +61,78 @@ async function visitOnce(api: ReturnType<typeof serve>, sessionId: string, items
 
 const probeCalls = () => vi.mocked(roomsApi.messages).mock.calls.filter(call => call[2]?.limit === 1)
 
-beforeEach(() => { vi.clearAllMocks() })
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.mocked(agentWorkspacesApi.conversationChanges).mockResolvedValue({ items: [], next_cursor: null })
+})
 
 describe('conversation latest-page cache on the surface', () => {
+  it('reports the exact failed result that the Room renders without an assistant reply', async () => {
+    const session = 'failure-view'
+    const failed = run({ id: 'failed-run', status: 'failed' })
+    const version = { attempt_id: 'displayed-attempt', revision: 'failed:displayed-version' }
+    const question = { ...msg(session, 'question', 'Run the check'), metadata_json: { run_ids: [failed.id] } }
+    vi.mocked(roomsApi.messages).mockResolvedValue(page(session, [question]))
+    vi.mocked(runsApi.get).mockResolvedValue(failed)
+    vi.mocked(runsApi.turn).mockResolvedValue(turn({ run_id: failed.id, state: 'failed', result_version: version }))
+    render(<MemoryRouter><AgentAttentionProvider userId="user">
+      <ConversationSurface roomId="room-a" conversationId={session} spaceId="space-a" variant="panel" detail={detail} readOnly />
+    </AgentAttentionProvider></MemoryRouter>)
+    expect(await screen.findByTestId('turn-failed-run')).toBeVisible()
+    await waitFor(() => expect(agentAttentionApi.recordViews).toHaveBeenCalledWith(expect.objectContaining({
+      space_id: 'space-a', session_id: session, run_results: [{ run_id: failed.id, ...version }],
+    }), expect.objectContaining({ idempotencyKey: expect.any(String) })))
+  })
+
+  it('clears a settled workspace warning and its older notice on a Project update without reopening the conversation', async () => {
+    const session = 'merge-live'
+    const change = workspaceChange({ state: 'blocked', cleanup_state: 'cleaned' })
+    const blocked = run({ id: 'blocked-run', status: 'succeeded', workspace_changes: [change] })
+    const settled = run({ ...blocked, workspace_changes: [{ ...change, state: 'no_changes', revision: change.revision + 1 }] })
+    const reply = { ...msg(session, 'reply', 'Changes are saved.'), role: 'assistant' as const, run_id: blocked.id }
+    const latest = [...Array.from({ length: 49 }, (_, i) => msg(session, `message-${i}`, `Message ${i}`)), reply]
+    const notice = (id: string, changeId: string): RoomMessage => ({
+      ...msg(session, id, 'Prior integration stopped'), role: 'system',
+      metadata_json: { room_display: 'system_notice', execution_event: 'workspace_integration', execution_details: {
+        schema_version: 'workspace_integration_notice.v1', run_id: blocked.id, integration_id: id, attempt_id: id,
+        change_set_id: changeId, target_ref: 'refs/heads/dev', outcome: 'verification_failed', reason: null,
+        repair_status: 'not_needed', verification_status: 'not_run', checks_passed: 0, checks_failed: 0,
+        candidate_ready: false, preserved: true,
+      } },
+    })
+    const stale = notice('stale-notice', change.change_set_id)
+    const unrelated = notice('unrelated-notice', 'other-change')
+    let merged = false
+    vi.mocked(runsApi.get).mockImplementation(async () => merged ? settled : blocked)
+    vi.mocked(runsApi.turn).mockResolvedValue(turn({ run_id: blocked.id, state: 'done' }))
+    vi.mocked(agentWorkspacesApi.conversationChanges).mockImplementation(async () => ({
+      items: merged ? [] : [{
+        change: { ...change, change_set_id: 'other-pending' }, run: { id: 'another-run', status: 'succeeded', agent_id: null },
+      }], next_cursor: null,
+    }))
+    vi.mocked(roomsApi.messages).mockImplementation(async (_room, _session, params) => page(session,
+      params?.messageId === stale.id && merged ? [] : params?.messageId === unrelated.id ? [unrelated]
+        : params?.offset ? [stale, unrelated] : latest))
+    render(<Surface conversationId={session} />)
+    expect(await screen.findByTestId('turn-workspace-summary')).toHaveTextContent('Needs your decision')
+    expect(await screen.findByTestId('conversation-pending-work')).toHaveTextContent('Needs your decision')
+    fireEvent.click(screen.getByRole('button', { name: 'Load older' }))
+    expect(await screen.findByTestId('integration-notice-stale-notice')).toBeVisible()
+    expect(screen.getByTestId('integration-notice-unrelated-notice')).toBeVisible()
+    const [project, emit, streamScope] = vi.mocked(projectsApi.streamUpdates).mock.lastCall!
+    expect(project).toBe('project-a')
+    expect(streamScope?.spaceId).toBe('space-a')
+    merged = true
+    act(() => emit({ type: 'changed' }))
+    await waitFor(() => {
+      expect(screen.queryByTestId('turn-workspace-summary')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('conversation-pending-work')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('integration-notice-stale-notice')).not.toBeInTheDocument()
+    })
+    expect(screen.getByTestId('integration-notice-unrelated-notice')).toBeVisible()
+    expect(screen.getByText('Changes are saved.')).toBeVisible()
+  })
+
   it('spaces out foreground retries and warns once until a read succeeds', async () => {
     const api = serve()
     const error = vi.spyOn(toast, 'error').mockImplementation(() => 'test-toast')

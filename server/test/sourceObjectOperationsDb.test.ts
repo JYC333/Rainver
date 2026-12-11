@@ -14,6 +14,14 @@ import {loadConfig} from '../src/config.js';
 import {PgKnowledgeRepository} from '../src/modules/knowledge/repository.js';
 import {operationRuntime} from '../src/modules/systemActions/operations/runtime.js';
 import {runActor} from '../src/modules/systemActions/operations/actor.js';
+import {saveSourceReadingDocument} from '../src/modules/sources/materialProcessing/documents.js';
+import {readerContentFromFetchedText} from '../src/modules/sources/contentParsing.js';
+import {RetrievalProjectionService} from '../src/modules/retrieval/projectionService.js';
+import {RetrievalToolService} from '../src/modules/retrieval/tool/service.js';
+import {RetrievalSearchService} from '../src/modules/retrieval/searchService.js';
+import {knowledgeRetrievalRegistry} from '../src/modules/knowledge/retrievalAdapter.js';
+import {withheldReleaseRefs} from '../src/modules/retrieval/releaseClosure.js';
+import {withTransaction} from '../src/db/tx.js';
 import {PgRunRepository} from '../src/modules/runs/repository.js';
 
 const db=useTestDatabase(import.meta.filename,{max:6});
@@ -257,4 +265,134 @@ it('purges expired trash once per key: replay returns its count and never delete
   const other=await expire('Private');await db.pool.query("UPDATE space_objects SET visibility='private' WHERE id=$1",[other]);const member=randomUUID();await seedSpaceMember(db.pool,{space,user:member,role:'member'});as(member);
   expect((await rest('POST','/api/v1/knowledge/notes/deleted/purge',{})).json().data.deleted).toBe(0);
   expect(await rows('SELECT id FROM space_objects WHERE id=$1',[other])).toHaveLength(1);
+});
+
+it('captures a current Reader excerpt with a stable backlink and withholds it when the original is removed', async () => {
+  const item = await seedItem({project});
+  const text = 'A captured paper passage';
+  const {artifactId} = await saveSourceReadingDocument(db.pool, {
+    spaceId: space, itemId: item,
+    document: {
+      schema_version: 1, kind: 'reader_document', extraction_method: 'plain_text_v1',
+      title: null, source_uri: 'https://example.test/a', plain_text: text,
+      image_policy: 'none', image_count: 0, content_json: {type: 'doc', content: [{type: 'paragraph', content: [{type: 'text', text}]}]},
+    },
+  });
+  const key = randomUUID();
+  const input = {project_id: project, text, reader_excerpt: {item_id: item, artifact_id: artifactId}};
+  const created = await call('knowledge.note.jot', input, key);
+  expect(created.statusCode, created.body).toBe(201);
+  const note = created.json().data.id;
+  expect(created.body).not.toContain(text);
+  expect((await call('knowledge.note.jot', input, key)).json()).toEqual(created.json());
+  const foreignProject = randomUUID();
+  await db.pool.query(
+    "INSERT INTO projects (id, space_id, owner_user_id, name, status, created_at, updated_at) VALUES ($1,$2,$3,'Other','active',now(),now())",
+    [foreignProject, space, owner],
+  );
+  expect((await call('knowledge.note.jot', {...input, project_id: foreignProject})).statusCode).toBe(404);
+  expect((await call('knowledge.note.jot', {...input, text: 'Unrelated quote'})).statusCode).toBe(409);
+  expect(await rows('SELECT object_id FROM notes WHERE space_id=$1', [space])).toEqual([{object_id: note}]);
+
+  const repo = new PgKnowledgeRepository(db.pool);
+  const captured = await repo.getNote({spaceId: space, userId: owner}, note);
+  expect(captured).toMatchObject({title: 'Reader excerpt', primary_project_id: project});
+  expect(await rows('SELECT visibility FROM space_objects WHERE id=$1', [note])).toEqual([{visibility: 'private'}]);
+  const backlinkRoute = `/api/v1/knowledge/block-backlinks/source-item/${item}`;
+  const backlinks = await app.inject({method: 'GET', url: backlinkRoute});
+  expect(backlinks.statusCode, backlinks.body).toBe(200);
+  expect(backlinks.json()).toEqual([
+    {note_id: note, title: 'Reader excerpt', block_id: expect.any(String), excerpt: expect.stringContaining(text)},
+  ]);
+
+  const other = randomUUID();
+  await seedSpaceMember(db.pool, {space, user: other});
+  as(other);
+  const denied = await app.inject({method: 'GET', url: backlinkRoute});
+  expect(denied.statusCode).toBe(404);
+  expect(denied.body).not.toContain(text);
+
+  as(owner);
+  await db.pool.query("UPDATE source_items SET extracted_artifact_id=NULL WHERE id=$1", [item]);
+  await db.pool.query("UPDATE source_snapshots SET artifact_id=NULL WHERE source_item_id=$1", [item]);
+  await db.pool.query("DELETE FROM artifacts WHERE id=$1", [artifactId]);
+  expect(await repo.getNote({spaceId: space, userId: owner}, note)).toBeNull();
+  const hidden = await app.inject({method: 'GET', url: backlinkRoute});
+  expect(hidden.statusCode).toBe(200);
+  expect(hidden.json()).toEqual([]);
+  expect((await call('knowledge.note.jot', input, key)).statusCode).toBe(404);
+});
+
+it.each([false, true])('revalidates captured Reader Notes with a Source connection pinned: %s', async (pinned) => {
+  const item = await seedItem({project});
+  if (pinned) await db.pool.query('UPDATE source_items SET connection_id=$2 WHERE id=$1', [item, connection]);
+  const document = readerContentFromFetchedText(
+    '<p>Intro with quasar<br>evidence.</p><p>Next paragraph.</p><table><tr><th>Measure</th><th>Outcome</th></tr><tr><td>Stable</td><td>Confirmed</td></tr></table>',
+    'text/html', 'https://example.test/a',
+  );
+  expect(document.plain_text).toContain('Measure | Outcome');
+  const {artifactId} = await saveSourceReadingDocument(db.pool, {spaceId: space, itemId: item, document});
+  const text = 'quasar\nevidence.\nNext paragraph.\nMeasure\nOutcome\nStable';
+  const input = {project_id: project, text, reader_excerpt: {item_id: item, artifact_id: artifactId}};
+  for (const forged of [
+    text.replace('quasar\nevidence.', 'quasarevidence.'),
+    text.replace('Next paragraph.\n', ''),
+    text.replace('Measure\nOutcome', 'Measure | Outcome'),
+    text.replace('Stable', 'Unstable'),
+  ]) {
+    expect((await call('knowledge.note.jot', {...input, text: forged})).statusCode).toBe(409);
+  }
+  const created = await call('knowledge.note.jot', input);
+  expect(created.statusCode, created.body).toBe(201);
+  const note = created.json().data.id;
+  expect(await rows(
+    "SELECT evidence_json->'source_connection_ids' AS pins FROM provenance_links WHERE target_type='note' AND target_id=$1", [note],
+  )).toEqual([{pins: pinned ? [connection] : []}]);
+
+  const identity = {spaceId: space, userId: owner};
+  const viewer = {spaceId: space, viewerUserId: owner};
+  const repo = new PgKnowledgeRepository(db.pool);
+  const search = new RetrievalSearchService(db.pool, knowledgeRetrievalRegistry);
+  const tool = new RetrievalToolService(search);
+  const agent = {spaceId: space, instructedByUserId: owner, agentId: randomUUID()};
+  const refs = [{object_type: 'note' as const, object_id: note}];
+  const key = 'note:' + note;
+  await new RetrievalProjectionService(db.pool, knowledgeRetrievalRegistry).reindexAll(space);
+  const check = async (allowed: boolean) => {
+    expect(Boolean(await repo.getNote(identity, note))).toBe(allowed);
+    expect((await search.search({...viewer, query: 'quasar', mode: 'lexical'})).items.some(row => row.object_id === note)).toBe(allowed);
+    expect((await tool.toolSearch(agent, {query: 'quasar', mode: 'lexical'})).items.some(row => row.object_id === note)).toBe(allowed);
+    expect((await search.revalidateForRelease({...viewer, agentId: agent.agentId}, refs, null)).has(key)).toBe(allowed);
+    expect(await withTransaction(db.pool, tx => withheldReleaseRefs(tx, identity, [{registry: knowledgeRetrievalRegistry, refs}], null))).toBe(allowed ? 0 : 1);
+  };
+  await check(true);
+  const sourceOwner = randomUUID();
+  const grant = randomUUID();
+  await seedSpaceMember(db.pool, {space, user: sourceOwner});
+  await db.pool.query("UPDATE spaces SET oversight_mode='none' WHERE id=$1", [space]);
+  await db.pool.query("UPDATE source_items SET visibility='selected_users', owner_user_id=$2 WHERE id=$1", [item, sourceOwner]);
+  await db.pool.query(
+    `INSERT INTO content_access_grants(id,space_id,resource_type,resource_id,grantee_user_id,access_level,granted_by_user_id,created_at,updated_at)
+     VALUES($1,$2,'source_item',$3,$4,'full',$5,now(),now())`,
+    [grant, space, item, owner, sourceOwner],
+  );
+  await check(true);
+  await db.pool.query('UPDATE content_access_grants SET revoked_at=now() WHERE id=$1', [grant]);
+  await check(false);
+  await db.pool.query('UPDATE content_access_grants SET revoked_at=NULL WHERE id=$1', [grant]);
+  await check(true);
+  await db.pool.query('UPDATE source_items SET deleted_at=now() WHERE id=$1', [item]);
+  await check(false);
+  await db.pool.query('UPDATE source_items SET deleted_at=NULL WHERE id=$1', [item]);
+  await check(true);
+  if (pinned) {
+    await db.pool.query("UPDATE source_connections SET status='archived' WHERE id=$1", [connection]);
+    await check(false);
+    await db.pool.query("UPDATE source_connections SET status='active' WHERE id=$1", [connection]);
+    await check(true);
+  }
+  await db.pool.query('UPDATE source_items SET extracted_artifact_id=NULL WHERE id=$1', [item]);
+  await db.pool.query('UPDATE source_snapshots SET artifact_id=NULL WHERE artifact_id=$1', [artifactId]);
+  await db.pool.query('DELETE FROM artifacts WHERE id=$1', [artifactId]);
+  await check(false);
 });

@@ -17,7 +17,8 @@ import type { SourceConnectionRow } from './sourceRepositoryRows.js';
 import { assertReadingRunEgress } from './readingMethods/context.js';
 import { readPublicOriginal } from './publicOriginalRead.js';
 import { currentWebOriginal, evidenceAttempt, originalReadReceipt } from './webOriginal.js';
-import { loadSourceConnectionIdsForTargets, sourceConnectionIdsFromMetadata } from '../retrieval/sourcePolicy.js';
+import { sourceConnectionIdsFromMetadata } from '../retrieval/sourcePolicy.js';
+import { lineageConnectionIds } from '../retrieval/objectSourceConnections.js';
 
 /** Project conversations read the same retained materials as Reading, without
  * opening documents, changing progress, starting research or asking for a grant. */
@@ -89,7 +90,8 @@ export class ProjectReadingTools {
          LEFT JOIN source_snapshots o ON o.space_id=s.space_id AND o.id=s.original_snapshot_id
          WHERE s.space_id=$1 AND s.artifact_id=$2`, [this.run.space_id, id]);
       for (const origin of origins.rows) { if (origin.connection_id) connections.add(origin.connection_id); if (origin.original_artifact_id) pending.push(origin.original_artifact_id); }
-      for (const ids of (await loadSourceConnectionIdsForTargets(this.db, this.run.space_id, 'artifact', [id])).values()) for (const connection of ids) connections.add(connection);
+      // The Artifact's whole lineage (provenance, metadata, copied items); an unverifiable one is refused.
+      for (const connection of await lineageConnectionIds(this.db, this.run.space_id, [{ resource_type: 'artifact', id }])) connections.add(connection);
       const refs = row.metadata_json?.reading_history_refs;
       if (Array.isArray(refs)) for (const ref of refs) {
         if (!ref || typeof ref.artifact_id !== 'string') throw new HttpError(403, 'Invalid Reading provenance');

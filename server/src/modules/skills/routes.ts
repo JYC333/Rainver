@@ -1,4 +1,4 @@
-import { findSpec } from "../agentRoles/routes.js";
+import { findSpec } from "../agentRoles/specs.js";
 import { assertLibraryPackageVisible, hiddenBuiltinKeys } from "./libraryAccess.js";
 import { getDbPool } from "../../db/pool.js";
 import { listSystemResourceOptions, listSystemResources } from "../dataPacks/library.js";

@@ -1,3 +1,4 @@
+import { AffiliationDateSchema, affiliationDatesInOrder } from "@rainver/protocol";
 import {discoverKnowledgeProposalAuthority,lockKnowledgeProposalAuthority} from './proposalAuthority.js';
 import { checkLinkTypeAllowed } from "../ontology/validation.js";
 import { hasDeclaration } from "../ontology/linkTypes.js";
@@ -1239,10 +1240,11 @@ async function applyObjectRelationDeleteProposal(
 
   const now = new Date().toISOString();
   const metadataPatch = strictMetadataObject(payload.metadata_patch, "metadata_patch");
-  const metadata = validatedObjectRelationMetadata(relation.link_type, {
-    ...strictMetadataObject(relation.metadata_json, "stored relation metadata"),
-    ...metadataPatch,
-  });
+  const storedMetadata = strictMetadataObject(relation.metadata_json, "stored relation metadata");
+  // A plain archive must also work for legacy affiliations with invalid dates.
+  const metadata = relation.link_type === "affiliated_with" && Object.keys(metadataPatch).length === 0
+    ? storedMetadata
+    : validatedObjectRelationMetadata(relation.link_type, { ...storedMetadata, ...metadataPatch });
   await context.db.query(
     `UPDATE object_relations
         SET status = 'archived',
@@ -2400,7 +2402,14 @@ function validatedObjectRelationMetadata(
       if (fieldValue !== null && fieldValue !== undefined && typeof fieldValue !== "string") {
         throw new KnowledgeApplyValidationError(`affiliated_with ${field} must be an ISO timestamp or null`);
       }
-      if (fieldValue !== undefined) normalized[field] = optionalDateIso(fieldValue);
+      if (typeof fieldValue === "string") {
+        const parsed = AffiliationDateSchema.safeParse(fieldValue);
+        if (!parsed.success) throw new KnowledgeApplyValidationError("invalid timestamp value");
+        normalized[field] = optionalDateIso(parsed.data);
+      }
+    }
+    if (!affiliationDatesInOrder(optionalString(normalized.start_date), optionalString(normalized.end_date))) {
+      throw new KnowledgeApplyValidationError("affiliated_with end_date must not precede start_date");
     }
     const source = metadata.source;
     if (source !== null && source !== undefined) {

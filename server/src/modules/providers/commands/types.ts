@@ -33,6 +33,27 @@ export class ProviderCommandForbiddenError extends Error {
   }
 }
 
+/** A send refused because the Provider no longer resolves to the target it was admitted for (`resolveProviderApiKey`). */
+export class ProviderSendBindingChangedError extends ProviderCommandForbiddenError {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProviderSendBindingChangedError";
+  }
+}
+
+/**
+ * One send's admission, run by `resolveProviderApiKey` inside its one short transaction: `beforeProvider` can
+ * hold the owning Run before taking Provider locks. `holds` judges the Provider
+ * as it stands (its row and grant held `FOR SHARE`), then `route` — on the same transaction, after those locks, in the
+ * send gates' order Provider → grant → network profile — reads and holds the route the send will take (refusing by
+ * throwing). The credential is chosen only after both, under the same holds.
+ */
+export interface ProviderSendAdmission {
+  beforeProvider?(tx: Queryable): Promise<void>;
+  holds(provider: Record<string, unknown>): boolean;
+  route(tx: Queryable): Promise<void>;
+}
+
 export interface ModelProviderCreateInput {
   name: string;
   provider_type: string;
@@ -199,7 +220,14 @@ export interface ProviderCommandStore {
     refs: ProviderTaskAttemptRefs,
     result: { status: "accepted" | "failed"; error_code?: string | null },
   ): Promise<void>;
-  resolveProviderApiKey(spaceId: string, providerId: string): Promise<string>;
+  /**
+   * The Provider's API key for one send. With `admission`, resolved in one short transaction holding the Provider and
+   * its grant, after `admission.holds` accepted them as they stand (else `ProviderSendBindingChangedError`) and
+   * `admission.route` took the send's route on that same transaction.
+   */
+  resolveProviderApiKey(
+    spaceId: string, providerId: string, admission?: ProviderSendAdmission,
+  ): Promise<string>;
   resolveCredentialApiKey(spaceId: string, credentialId: string): Promise<string>;
   listConfiguredModels(spaceId: string, providerId: string): Promise<string[]>;
   listPool(spaceId: string, providerId: string): Promise<unknown>;

@@ -1,10 +1,11 @@
-import type {OperationActor,RegisteredSystemActionDefinition,RetrievalBriefRequest,RetrievalBriefResponse} from '@rainver/protocol';
+import {PROJECT_SUMMARY_BRIEF_JOB,RetrievalBriefResponseSchema,type OperationActor,type RegisteredSystemActionDefinition,type RetrievalBriefRequest,type RetrievalBriefResponse} from '@rainver/protocol';
 import type {ServerConfig} from '../../config.js';
 import {getDbPool} from '../../db/pool.js';
-import type {SpaceUserIdentity} from '../routeUtils/common.js';
+import {withQueryableTransaction,type Queryable,type SpaceUserIdentity} from '../routeUtils/common.js';
 import type {JobHandlerRegistry,JobEnvelopeForHandler} from '../jobs/handlerRegistry.js';
 import {PgJobQueueRepository} from '../jobs/repository.js';
-import {JobEffectLeaseLost} from '../jobs/effectAuthority.js';
+import {JobEffectLeaseLost,lockCurrentJobClaim} from '../jobs/effectAuthority.js';
+import {settleJobReceipt} from '../jobs/settleReceipt.js';
 import type {OperationRegistration} from '../systemActions/operations/types.js';
 import {hidden} from '../systemActions/operations/errors.js';
 import {RetrievalSearchService,persistRetrievalBriefArtifact} from '../retrieval/index.js';
@@ -14,10 +15,23 @@ import {ProviderQueryEmbedder} from '../retrieval/embedding/queryEmbedder.js';
 import {ProviderSynthesizer} from '../retrieval/synthesisProvider/providerSynthesizer.js';
 import {resolveProviderCommandStore} from '../providers/commands/store.js';
 import {projectRetrievalRegistry} from './retrievalAdapter.js';
+import {retrievalContributingRefs,withheldRetrievalRefs} from '../retrieval/artifactRelease.js';
+import {createRetrievalSendAuthority} from '../retrieval/sendAuthority.js';
+import {executeSourceDispatch} from '../sources/sourceDispatchExecution.js';
 
 const OPERATION='project.summary.brief.request';
-/** One requested public-summary Context Brief; the result is readable only by its requester. */
-export const PROJECT_SUMMARY_BRIEF_JOB='project_summary_brief';
+/** Release a completed owner's receipt using the same dependencies as its stored Brief. */
+export async function releaseProjectSummaryBrief(db:Queryable,identity:SpaceUserIdentity,raw:unknown):Promise<RetrievalBriefResponse|null>{
+ const parsed=RetrievalBriefResponseSchema.safeParse(raw);
+ if(!parsed.success)return null;
+ const {items,brief}=parsed.data;
+ const {refs,malformed}=retrievalContributingRefs({item_refs:items,citations:brief.citations,gap_analysis:brief.gap_analysis});
+ if(malformed||refs.some(ref=>ref.object_type!=='project_public_summary'))return null;
+ return withQueryableTransaction(db,async tx=>{
+  const withheld=await withheldRetrievalRefs(tx,identity,projectRetrievalRegistry,refs,'Project Brief result read');
+  return withheld?null:parsed.data;
+ });
+}
 
 /** Admission only: provider embedding/rerank/synthesis never run inside the core transaction. */
 export function projectSummaryBriefRegistration(definitions:ReadonlyMap<string,RegisteredSystemActionDefinition>):OperationRegistration{return {
@@ -38,7 +52,15 @@ export function registerProjectSummaryBriefJob(registry:JobHandlerRegistry,confi
  if(!config.databaseUrl)return;
  registry.register(PROJECT_SUMMARY_BRIEF_JOB,async job=>{
   if(!job.user_id)throw new Error('project_summary_brief requires its requesting person');
-  return buildProjectSummaryBrief(config,{spaceId:job.space_id,userId:job.user_id},job.payload.request as RetrievalBriefRequest,job) as unknown as Record<string,unknown>;
+  const pool=getDbPool(config.databaseUrl!);
+  const identity={spaceId:job.space_id,userId:job.user_id};
+  const result=await executeSourceDispatch(pool,job,()=>buildProjectSummaryBrief(config,identity,job.payload.request as RetrievalBriefRequest,job));
+  return settleJobReceipt(pool,job,async tx=>{
+   await lockCurrentJobClaim(tx,job);
+   const released=await releaseProjectSummaryBrief(tx,identity,result);
+   if(!released)throw hidden();
+   return released;
+  });
  });
 }
 
@@ -47,12 +69,14 @@ async function buildProjectSummaryBrief(config:ServerConfig,identity:SpaceUserId
  const pool=getDbPool(config.databaseUrl!);
  const retrievalSettings=await readSpaceRetrievalSettings(pool,identity.spaceId);
  const store=resolveProviderCommandStore(config);
- const egressPolicy={externalEgressEnabled:retrievalSettings.externalEgressEnabled};
+ const authority=createRetrievalSendAuthority(pool,identity);
+ const egressPolicy={externalEgressEnabled:retrievalSettings.externalEgressEnabled,authorizeSend:authority.query};
  const search=new RetrievalSearchService(pool,projectRetrievalRegistry,{
   egressPolicy,
-  queryEmbedder:new ProviderQueryEmbedder(store,{kind:'person',user_id:identity.userId},null,undefined,retrievalSettings.embeddingDimensions,egressPolicy),
-  reranker:retrievalSettings.rerankEnabled?new ProviderReranker(store,{spend:{kind:'person',user_id:identity.userId},databaseUrl:config.databaseUrl,surface:'project_public_summary_brief',egressPolicy}):undefined,
-  synthesizer:new ProviderSynthesizer(store,{spend:{kind:'person',user_id:identity.userId},databaseUrl:config.databaseUrl,surface:'project_public_summary_brief',egressPolicy}),
+  sendAuthority:authority.forRegistry(projectRetrievalRegistry),
+  queryEmbedder:new ProviderQueryEmbedder(store,{kind:'person',user_id:identity.userId},null,undefined,retrievalSettings.embeddingDimensions,egressPolicy,true),
+  reranker:retrievalSettings.rerankEnabled?new ProviderReranker(store,{spend:{kind:'person',user_id:identity.userId},databaseUrl:config.databaseUrl,surface:'project_public_summary_brief',egressPolicy,singleAttempt:true}):undefined,
+  synthesizer:new ProviderSynthesizer(store,{spend:{kind:'person',user_id:identity.userId},databaseUrl:config.databaseUrl,surface:'project_public_summary_brief',egressPolicy,singleAttempt:true}),
  });
  const maxResults=body.max_results??retrievalSettings.maxResultsDefault;
  const includeTrace=body.include_trace??retrievalSettings.includeTrace;

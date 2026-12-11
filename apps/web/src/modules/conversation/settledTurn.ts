@@ -1,3 +1,4 @@
+import { TurnOutputRefSchema } from '@rainver/protocol'
 import type { RunTurn } from '../../types/api'
 
 /**
@@ -18,6 +19,8 @@ export function settledTurn(
   streamed: RunTurn | null | undefined,
   state: RunTurn['state'],
   text: string,
+  /** The saved reply's producing launch (`metadata_json.output_ref`), when the message recorded it. */
+  replyOutputRef?: string | null,
 ): RunTurn | null {
   if (!streamed) return null
   // The Host trace retains prose separated by tool calls. Keep those boundaries
@@ -26,28 +29,44 @@ export function settledTurn(
   const recordedParts = streamed.parts.filter(part => part.type !== 'text' || !part.streamed)
   let recordedText = ''
   let lastReply: string | undefined
+  let lastReplyRef: string | undefined
   for (const part of recordedParts) {
     if (part.type !== 'text') continue
     recordedText += part.text
     lastReply = part.text
+    lastReplyRef = part.output_ref
   }
   const recordedReply = recordedText.trim()
   const savedReply = text.trim()
+  const matchesLastReply = lastReply?.trim() === savedReply
+  const replyMatchesTrace = recordedReply === savedReply || matchesLastReply
   const preserveSegments = streamed.source === 'host_thread_events'
     && recordedReply.length > 0
-    && (recordedReply === savedReply || lastReply?.trim() === savedReply)
+    && replyMatchesTrace
+    && (!replyOutputRef || (matchesLastReply
+      ? lastReplyRef === replyOutputRef
+      : recordedParts.every(part => part.type !== 'text' || part.output_ref === replyOutputRef)))
+  // A matching trace can recover text boundaries, but only the saved
+  // message can bind its own prose to an output launch.
+  const preservedParts = !replyOutputRef
+    ? recordedParts.map(part => part.type === 'text' && part.output_ref
+      ? { type: part.type, index: part.index, text: part.text }
+      : part)
+    : recordedParts
   const steps = streamed.parts.filter(part => part.type !== 'text')
   // Steps keep their stream positions (a host turn interleaves text with
   // them), so the reply takes the first index above every kept step rather
   // than `steps.length`, which can land on a step and double a React key.
   const textIndex = steps.reduce((max, part) => Math.max(max, part.index), -1) + 1
+  // Any replacement text uses the saved reply's own launch. Earlier
+  // streamed text cannot prove who produced a different body.
   return {
     ...streamed,
     state,
     // Only a settled turn has nothing left to wait on. A blocked one keeps
     // what it is blocked on, because that is what names the link out.
     blocked_on: state === 'blocked' ? streamed.blocked_on : null,
-    parts: preserveSegments ? recordedParts : [...steps, { type: 'text', index: textIndex, text }],
+    parts: preserveSegments ? preservedParts : [...steps, { type: 'text', index: textIndex, text, ...(replyOutputRef ? { output_ref: replyOutputRef } : {}) }],
   }
 }
 
@@ -74,4 +93,29 @@ export function readBackTurnState(
   if (state === 'working') return 'done'
   if (state === 'blocked' && blockedOn === 'workspace') return 'done'
   return state
+}
+
+/** A saved reply's producing launch (`metadata_json.output_ref`), or null for a reply saved before it was recorded. */
+export function messageOutputRef(metadata: Record<string, unknown> | null | undefined): string | null {
+  const ref = TurnOutputRefSchema.safeParse(metadata?.output_ref)
+  return ref.success ? ref.data : null
+}
+
+/**
+ * How a message settles when the server ended its turn but refused this
+ * reader the saved reply. The server's state stands: a done turn stays done
+ * with what streamed, and a failed one stays failed — marked as an error and
+ * carrying the turn's own failure reason (or `fallbackNote`), as a failed turn
+ * without a saved reply does.
+ */
+export function refusedReplySettlement(
+  message: { content: string; turn?: RunTurn | null },
+  state: 'done' | 'failed',
+  fallbackNote: string,
+): { content: string; error?: true; turn: RunTurn | null } {
+  if (state === 'done') return { content: message.content, turn: settledTurn(message.turn, 'done', message.content) }
+  const failure = message.turn?.parts.find(part => part.type === 'diagnostic' && part.level === 'error')
+  const note = failure?.type === 'diagnostic' && failure.text ? failure.text : fallbackNote
+  const content = message.content ? `${message.content}\n\n${note}` : note
+  return { content, error: true, turn: settledTurn(message.turn, 'failed', content) }
 }

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Queryable } from "../routeUtils/common.js";
 import { objectValue } from "../routeUtils/common.js";
 import {ResearchContentReadAuditError} from './workspaceErrors.js';
@@ -171,6 +171,50 @@ export class ProjectResearchArtifactService {
     );
     return artifactId;
   }
+}
+
+/** The digest a Run's contract freezes of an Artifact body it was given: `sha256` of its UTF-8 content, in hex. */
+export function researchContentSha256(content: string): string {
+  return createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+/**
+ * The version of an evidence matrix a synthesis Run is given, frozen on its contract: the digest of its content and
+ * the Source connections it names (`ensureEvidenceMatrix` rewrites both in place on every later queue). The
+ * model channel attributes the Run's text only while the matrix is still that version (`runModelClosure.ts`).
+ */
+export async function evidenceMatrixVersion(
+  db: Queryable, spaceId: string, projectId: string, artifactId: string,
+): Promise<{ sha256: string; sourceConnectionIds: string[] }> {
+  const { rows: [matrix] } = await db.query<{ content: string | null; connections: unknown }>(
+    `SELECT content, metadata_json->'source_connection_ids' AS connections FROM artifacts
+      WHERE id=$1 AND space_id=$2 AND project_id=$3 AND artifact_type='evidence_matrix'`, [artifactId, spaceId, projectId]);
+  if (!matrix?.content) throw new Error("Evidence matrix is unavailable");
+  const connections = Array.isArray(matrix.connections) ? matrix.connections.filter((id): id is string => typeof id === "string") : [];
+  return { sha256: researchContentSha256(matrix.content), sourceConnectionIds: connections };
+}
+
+type FrozenEvidenceMatrix = { artifactId: string; sha256: string; sourceConnectionIds: string[] };
+
+/**
+ * The evidence matrix version a Run's contract froze (`workflow_input_json.project_research`, written by
+ * `synthesisCoordinator.queue`), or null when the contract names no matrix or was written before the version was
+ * frozen: such a Run cannot say which version it was given, so nothing delivers a matrix to it.
+ */
+export function frozenEvidenceMatrix(contract: unknown): FrozenEvidenceMatrix | null {
+  const research = objectValue(objectValue(objectValue(contract).workflow_input_json).project_research);
+  const artifactId = research.evidence_matrix_artifact_id, sha256 = research.evidence_matrix_sha256;
+  const connections = research.evidence_matrix_source_connection_ids;
+  if (typeof artifactId !== "string" || !artifactId || typeof sha256 !== "string" || !sha256
+    || !Array.isArray(connections) || !connections.every(id => typeof id === "string" && !!id)) return null;
+  return { artifactId, sha256, sourceConnectionIds: [...new Set(connections as string[])].sort() };
+}
+
+/** Whether a matrix body and the Source connections its row names now are exactly the version frozen. */
+export function evidenceMatrixVersionHeld(frozen: FrozenEvidenceMatrix, content: string | null, connections: unknown): boolean {
+  if (content === null || researchContentSha256(content) !== frozen.sha256) return false;
+  if (!Array.isArray(connections) || !connections.every(id => typeof id === "string")) return false;
+  return JSON.stringify([...new Set(connections as string[])].sort()) === JSON.stringify(frozen.sourceConnectionIds);
 }
 
 function citationReference(row: MatrixRow): Record<string, string> | null {

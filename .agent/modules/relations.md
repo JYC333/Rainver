@@ -44,6 +44,11 @@ Relations writes object-backed records through the shared object model:
   edge's `metadata_json`, so there is no domain-table dual write. The proposal
   applier validates relation-type-specific metadata (including affiliation
   timestamps and authored-by position/boolean fields) before canonical write.
+  Affiliation dates accept ISO calendar dates (UTC midnight) and timestamps
+  with a timezone. When both dates are known, the end must be on or after the
+  start. Ending an affiliation checks both date formats and order before creating
+  the proposal. A plain
+  archive preserves existing affiliation metadata, including legacy dates.
   It also validates typed endpoints: `affiliated_with` is person → organization
   and `authored_by` is source → person. Domain readers join those subtype tables
   rather than treating an arbitrary object edge as a valid typed relation.
@@ -78,6 +83,88 @@ homepage, identity values, note bodies, source-link reference and note,
 affiliation role/title), and every full-level cross-person read is recorded in
 `content_access_logs` before it is served (see
 [SECURITY_AND_ACCESS_BOUNDARIES](../architecture/SECURITY_AND_ACCESS_BOUNDARIES.md)).
+
+The personal Assistant pins an affiliation's full model delivery through the
+relation's own gate. It locks the endpoints, provenance objects and other
+delivered Space-object roots in one ID-ordered batch before locking the
+relations. The incoming Note link writer uses the same Space-object ID order.
+Model lists sort by disclosed start date, then creation time and ID. Browser
+lists retain their existing start-date ordering and wire fields. Identity and
+note cards record the first full display when the receipt lacks a full-read
+flag, including when the list is empty. Name search (`GET /api/v1/relations/search`,
+`relations.search`) is shared too: it serves each readable person or
+organization's id, kind and name at any level, records no B11 read in the
+browser or a card, and gives the model each object by name alone, pinned
+through its own gate at summary level as a summary-level list row is
+(`personReadsDb` "serves a Relations name search": the same rows and order in
+browser, card and model, per-member notices, no B11 read, an undisclosed or
+egress-closed Space given nothing; "stops a continued Relations search
+context": a formal revocation stops it at the formal queueing,
+`POST /api/v1/me/assistant/turns`, and at the actual Host bind through the
+real Host adapter with synthetic frames — the revocation committed at the
+adapter's `observeModel` point, after its check before launch passed, so only
+the bind's own judgement refuses and the Host receives no frame — while an
+unchanged grant resumes it). Person and organization objects carry no Source lineage of their
+own (no formal materializer writes them), so the Space's model-source gates
+are what restrict a search. Source links (`GET
+/api/v1/relations/:objectId/source-links`, `relations.source_links`) are
+shared as identities and notes are: the object's read gate (404 when
+unreadable), its B11 `detail_read` at full level with or without rows (a
+card's redisplay excepted, receipt `read_recorded`), and each link listed only
+while the Activity, Source item or evidence it names is readable. The model is
+given a link's external reference and note only when the object is held in full
+through its own gate (pinned there; a demotion or revocation stops a continued
+context), else both are null as in the browser, the object pinned at summary
+level. The Activity, Source item or evidence is named by id alone, never
+counted as read and none of its content given, but only as that target is read
+now through its own formal gate as the person alone at summary level
+(`ownGatedId`, root `id_only`) with its Source lineage released to the
+destination: judged again under the release's locks (a revocation committed
+after the listing makes the read run again without that link) and pinned to the
+reader's generation there, so a revocation — even re-granted — stops a continued
+context at the queue and the actual Host bind. A Source item is given through
+its own read as the person alone (gate `own`: never through oversight, which the
+browser's listing admits), with every internal origin it was copied from (an
+Activity, a Run's event, an Artifact) read in full as the person alone, locked
+after the item and pinned to its generation, so only that origin's revocation
+and re-grant stops the context too. An Artifact origin that is a Reader document
+or raw snapshot is read in full only while the Source item or snapshot its body
+copies is, as the person alone too; the Source rows the item's lineage visits
+are held with the item (items, then snapshots, then connections) before the
+Artifact, and that item or snapshot is pinned in the Artifact's generation. An Activity given by id alone is held at
+summary level through its own gate and is no internal origin of itself (a
+formal summary-level grant suffices); the other Sources it carries — its
+producing Run's output among them — keep their gates. An Activity or Source item
+held only through oversight keeps its link on the card. Each receipt names
+`source_link_projection`; a context or Personal Space reply gathered from a Run
+whose receipt of a delivered source link read lacks the current one (written
+when a target was named under no root, or an item pinned without its origins) is
+never continued or given back. A member's notice names a linked evidence row
+only while that member reads the Source it was derived from and, for a copy,
+the internal origin it was copied from as themselves (`personReadsDb`
+"attributes the Relations reads", "pins what a Relations read gives",
+"receipts an identity or note read", "gives a Relations source link's Activity,
+Source item or evidence id", "names a Relations source link's evidence", "never
+continues or gives back a context whose Run was given a Relations source link
+read before", "judges an older Relations source link receipt", "Source item
+copied from a source_reader_document Artifact", "Source item to the model only through the item's own read",
+"evidence copied from an Activity in a member's notice", "Activity held through
+a formal summary-level grant").
+
+The five Academic GETs are person reads shared with the personal Assistant
+(`academic/personReads.ts`). The browser bodies are unchanged; author and
+citation rows carry their `object_relation_id` for model attribution only, and
+the route strips it. The browser still serves a summary-level paper's
+bibliographic fields; the model receives them only for a paper held in full
+through its own gate, and an author position or cited paper's identifiers only
+through the relation's own gate. Names and ties given without those fields are
+pinned at summary level, the model's paper page and author order use only what
+it is given, and a materialized paper carries every Source item linked to it
+through `source_item_references` — followed by the model channel's lineage walk
+wherever it reaches the paper (a relation drawn from it), each linked item judged
+and pinned through its own read at the level the row gave the object reaching it
+— while the formal merge and the model channel share the paper row's lock (see
+[agents.md](agents.md#account-personal-assistant)).
 
 ## Project And Academic Workflow
 
@@ -137,6 +224,7 @@ Use real-Postgres tests for schema/FK/constraint behavior:
 - `server/test/relationsDb.test.ts`
 - `server/test/decisionRelationContentAccessDb.test.ts` (summary projection, B11 audit)
 - `server/test/academicDb.test.ts`
+- `server/test/personReadsDb.test.ts` (Relations and Academic reads shared with the personal Assistant)
 - `server/test/projectCorpusGraph.test.ts`
 
 Use route/service unit tests for route contracts and authorization where a fake

@@ -23,9 +23,20 @@ ADR 0030. The core registry reserves their identifiers. Gmail grants are
 read-only, with Project scope only. Each is bound to the mailbox owner, one
 Project, one connection at its current generation, and one purpose. On-demand reads use `core:gmail` with
 `on_demand_read`. Summaries and application updates use `core:gmail_digest`
-with distinct purposes. The grant stands until ended under §4.
+with distinct purposes. The grant stands until ended under §4. A person connects each Google mailbox
+once. Its encrypted credential is owned by that person. The Space connection
+IDs used by grants and rules refer to this same credential.
 
 ### 2. The owner confirms the exact scope
+
+In Connectors → Gmail, the mailbox owner can select Projects across their
+Spaces and share read-only access with their current members in one submission.
+Each selected Project gets an on-demand grant for the owner and a Project-wide
+read delegation for its members, both tied to the owner's connection generation.
+The server rechecks the signed-in owner and their current Project access under
+the Project's lock. Members can ask an Agent to search and read in that Project
+using the shared grant. An earlier owner-only consent remains personal until
+the owner selects the Project for sharing.
 
 The owner's own manual turn in an ordinary Project conversation may request
 a grant after the mailbox owner opts in on an active connection. The opt-in
@@ -59,17 +70,21 @@ mail. The tool arguments and result stay out of the Run event logs.
 The owner can revoke immediately. Opt-out, disconnect, reconnect,
 reauthorization, loss of Project membership, and account disablement end the
 applicable grants. A changed connection generation blocks admission
-independently of cleanup. Restoring access or opting in again requires a new
-card. Pending requests expire and their waiting Runs are cancelled when their
+independently of cleanup. Restoring access requires new owner confirmation in Connectors or on a card. Pending requests expire and their waiting Runs are cancelled when their
 authority ends. Writers serialize on the connection and request locks.
 Forgetting a disconnected mailbox removes its connection and monitoring data.
 Ended grants and approved requests retain their frozen audit evidence.
 
 ### 5. Management
 
-Sources → Access and Gmail shows each connection, its allowed Projects and
-purposes, last use, and revocation controls. Combined cards (§8) still create
-independently managed grants.
+Connectors → Gmail lists the signed-in person's mailboxes and lets that person
+manage shared Project assignments for their own bindings. Separate Rainver
+accounts can independently authorize the same Google mailbox. Project use
+grants convey no control over another person's binding, including for Project
+or Space administrators. Removing an assigned Project also ends the binding's scheduled
+consents and delegations in that Project. The Space selector under Gmail rules
+shows scheduled rules, monitoring, last use, and delegated access. Combined
+cards (§8) still create independently managed grants.
 
 ### 6. In-place reads and inherited scope
 
@@ -138,7 +153,13 @@ Every send and release requires both people,
 the current connection, the delegation, and all readers to remain eligible.
 
 Results retain the mailbox owner's taint and audit attribution, including in
-later turns. A delegated read cannot qualify for a consent-based write exception.
+later turns. An individual delegated read cannot qualify for a consent-based write exception.
+A read made under a live Project-wide share qualifies a Project editor's same-Project
+Applications, contact and bounded Task writes; coverage uses only provenance recorded
+at release. A later share does not cover reads made under another grant: the owner
+agreed to share future reads, not to requalify earlier ones, so the recovery is a new
+conversation that reads again under the share. The owner's other private content in
+that context is never covered by the share.
 The owner's audit shows the delegate's actor, use count, and last
 use. Revocation, connection endings, departure of either person from the
 Project, or account disablement stop future sends and withhold any result

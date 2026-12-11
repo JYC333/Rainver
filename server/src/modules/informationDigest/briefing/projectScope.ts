@@ -1,6 +1,8 @@
 import { excerptHead } from "../../../text.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { canReadProject, canWriteProject, projectReaderIds } from "../../projects/access.js";
+import { briefReadableByAll } from "../../projects/briefReadability.js";
+import { briefReachesExecution, type BriefingEgress } from "./execution.js";
 import { contentAccessLevelSql } from "../../access/contentAccessSql.js";
 import { contentResourceDefinition } from "../../access/contentAccessRegistry.js";
 import { goalCollectionReadableSql } from "../../sources/goals/itemVisibility.js";
@@ -106,7 +108,8 @@ export function projectBriefingScope(spaceId: string, projectId: string): Briefi
         [spaceId, projectId],
       )).rows[0];
       const entries: BriefingContextEntry[] = [];
-      if (brief) {
+      // The Brief restates its citations: it frames the briefing only while the whole audience reads its Source lineage.
+      if (brief && await briefReadableByAll(db, spaceId, brief.id, audience)) {
         const source = { type: "brief_version" as const, id: brief.id, revision: brief.version };
         const add = (kind: BriefingContextEntry["kind"], label: string, text: string | null) => {
           if (text?.trim()) entries.push({ kind, label, text: excerptHead(text.trim(), 1200), source });
@@ -170,7 +173,7 @@ export function projectBriefingScope(spaceId: string, projectId: string): Briefi
       return new Map(rows.rows.map((row) => [signalKey(row), signalRevision(row.label, row.text?.trim() || null)]));
     },
 
-    async contextState(db: Queryable, sources: BriefingContextEntry["source"][]) {
+    async contextState(db: Queryable, sources: BriefingContextEntry["source"][], options: { egress?: BriefingEgress } = {}) {
       const audience = await projectReaderIds(db, spaceId, projectId);
       const allowed = new Set<string>();
       let outdated = false;
@@ -180,10 +183,15 @@ export function projectBriefingScope(spaceId: string, projectId: string): Briefi
           `SELECT active_brief_version_id FROM projects WHERE space_id = $1 AND id = $2 AND deleted_at IS NULL`,
           [spaceId, projectId],
         )).rows[0];
-        // A brief version is Project-level context every reader shares; a newer one makes this outdated, not secret.
+        // A brief version is Project-level context; a newer one makes this
+        // outdated, not secret. It restates its citations, so it stays
+        // allowed only while the whole audience reads its Source lineage and,
+        // for a model call, that lineage still reaches its Agent and destination.
         if (active) for (const id of briefIds) {
-          allowed.add(`brief_version:${id}`);
           if (active.active_brief_version_id !== id) outdated = true;
+          if (!await briefReadableByAll(db, spaceId, id, audience)) continue;
+          if (options.egress && !await briefReachesExecution(db, spaceId, id, audience, options.egress)) continue;
+          allowed.add(`brief_version:${id}`);
         }
       }
       const taskSources = sources.filter((source) => source.type === "task");

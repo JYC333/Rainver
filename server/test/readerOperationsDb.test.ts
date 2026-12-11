@@ -270,5 +270,6 @@ describe('Reader body-reading writers', () => {
     const files = new ReaderFilePreparation();
     files.seal();
     await expect(files.read(config(), 'other.json')).rejects.toMatchObject({ statusCode: 409 });
+    await expect(files.body(config(), 'other.json', { artifactId: 'artifact', snapshotId: null })).rejects.toMatchObject({ statusCode: 409 });
   });
 });

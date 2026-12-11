@@ -690,6 +690,7 @@ export const financeLedgerRepository = {
     spaceId: string,
     bookId: string,
     viewerUserId?: string,
+    postedOnly = false,
   ): Promise<Array<FinanceTransactionRow & { directive: FinanceDirectiveRow }>> {
     const params: string[] = viewerUserId
       ? [spaceId, bookId, viewerUserId]
@@ -706,7 +707,7 @@ export const financeLedgerRepository = {
               d.created_by_user_id, d.created_at::text, d.updated_at::text
          FROM finance_transactions t
          JOIN finance_directives d ON d.id = t.directive_id
-        WHERE t.space_id = $1 AND t.book_id = $2${visibilityClause}
+        WHERE t.space_id = $1 AND t.book_id = $2${postedOnly ? " AND d.status = 'posted'" : ""}${visibilityClause}
         ORDER BY d.date DESC, d.sequence DESC`,
       params,
     );
@@ -739,6 +740,28 @@ export const financeLedgerRepository = {
       [spaceId, bookId, directiveId],
     );
     return result.rows;
+  },
+
+  async postingsByTransaction(
+    db: Queryable, spaceId: string, bookId: string, directiveIds: string[], viewerUserId?: string,
+  ): Promise<Map<string, FinancePostingRow[]>> {
+    const groups = new Map<string, FinancePostingRow[]>();
+    if (!directiveIds.length) return groups;
+    const visible = viewerUserId
+      ? ` AND NOT ${transactionTouchesHiddenAccountSql("p.transaction_directive_id", "p.space_id", "$4")}`
+      : "";
+    const { rows } = await db.query<FinancePostingRow>(
+      `${POSTING_SELECT} WHERE p.space_id=$1 AND p.book_id=$2
+        AND p.transaction_directive_id=ANY($3::varchar[])${visible}
+        ORDER BY p.transaction_directive_id, p.sort_order`,
+      viewerUserId ? [spaceId, bookId, directiveIds, viewerUserId] : [spaceId, bookId, directiveIds],
+    );
+    for (const posting of rows) {
+      const group = groups.get(posting.transaction_directive_id);
+      if (group) group.push(posting);
+      else groups.set(posting.transaction_directive_id, [posting]);
+    }
+    return groups;
   },
 
   async getAccountLedger(

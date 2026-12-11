@@ -1,3 +1,4 @@
+import { AmbientImageSchema, AMBIENT_RECORD_MAX_IMAGES, AMBIENT_SESSION_IMAGE_MAX_CHARS } from "./ambientImages.js";
 /**
  * Ambient session import contracts.
  *
@@ -50,6 +51,8 @@ export const AMBIENT_PARSER_VERSION = "ambient-record.v1";
 /** Rainver's own window over a host's history; no adapter applies one of its own. */
 export const AMBIENT_DEFAULT_WINDOW_DAYS = 30;
 export const AMBIENT_DEFAULT_MAX_SESSIONS = 50;
+/** Upper bound on transcripts buffered by one explicit import. */
+export const AMBIENT_MAX_SELECTED_SESSIONS = 200;
 
 export const AmbientSessionSummarySchema = z.object({
   /** The runtime's own opaque id, in its own format. */
@@ -59,6 +62,21 @@ export const AmbientSessionSummarySchema = z.object({
   updated_at: z.string().max(64).nullable(),
 });
 export type AmbientSessionSummary = z.infer<typeof AmbientSessionSummarySchema>;
+
+/** Owner-requested preview metadata. Never includes a local directory or transcript. */
+export const AmbientSessionCandidateSchema = AmbientSessionSummarySchema.omit({ cwd: true });
+export type AmbientSessionCandidate = z.infer<typeof AmbientSessionCandidateSchema>;
+
+/** Position within a vendor list page, including vendors that return the whole list at once. */
+export const AmbientHistoryCursorSchema = z.object({
+  vendor_cursor: z.string().min(1).max(2048).nullable(),
+  offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type AmbientHistoryCursor = z.infer<typeof AmbientHistoryCursorSchema>;
+export interface AmbientHistoryPage {
+  sessions: AmbientSessionCandidate[];
+  next_cursor: AmbientHistoryCursor | null;
+}
 
 /**
  * One trimmed record: a whole message, or a whole tool call with its result.
@@ -83,6 +101,9 @@ export const AmbientRecordSchema = z.object({
   tool_output: z.string().max(AMBIENT_TOOL_OUTPUT_MAX_BYTES * 2).nullable(),
   /** Set only for `unknown`: the update as received, truncated. */
   raw_json: z.string().max(AMBIENT_RAW_MAX_BYTES * 2).nullable(),
+  /** Redacted message replay can retain bounded raster attachments separately from text. */
+  images: z.array(AmbientImageSchema).max(AMBIENT_RECORD_MAX_IMAGES).optional(),
+  images_omitted: z.literal(true).optional(),
   /** Whether any field above lost bytes to a limit. */
   truncated: z.boolean(),
 });
@@ -114,7 +135,11 @@ export const AmbientSessionImportSchema = z.object({
   records: z.array(AmbientRecordSchema),
   usage: z.array(AmbientUsageSchema),
   error: z.string().max(1024).nullable(),
-});
+}).refine(
+  session => session.records.reduce((size, record) =>
+    size + (record.images ?? []).reduce((total, image) => total + image.data.length, 0), 0) <= AMBIENT_SESSION_IMAGE_MAX_CHARS,
+  "Imported images exceed the session size limit",
+);
 export type AmbientSessionImport = z.infer<typeof AmbientSessionImportSchema>;
 
 /** Trim limits the server sends with a request; the daemon keeps no policy of its own. */

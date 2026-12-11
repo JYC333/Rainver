@@ -1,3 +1,4 @@
+import i18n from '../../../i18n'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -56,6 +57,27 @@ it('shows only the status and overview above Reading until opened, then the cite
   fireEvent.click(screen.getByRole('button', { name: 'Show less' }))
   expect(screen.queryByText('Gripper launch')).not.toBeInTheDocument()
   expect(api.overview).toHaveBeenCalledWith('s')
+})
+
+it('formats briefing timestamps and history in the selected interface language', async () => {
+  const latest = briefing({ checked_at: '2026-10-31T10:00:00Z' })
+  const previous = briefing({ id: 'older', cutoff_at: '2026-10-29T08:00:00Z' })
+  api.overview.mockResolvedValue(overview(latest, [latest, previous]))
+  const view = render(panel())
+  try {
+    await screen.findByText(/Still current when checked/)
+    fireEvent.click(screen.getByRole('button', { name: 'Show full briefing' }))
+    await act(async () => { await i18n.changeLanguage('zh-CN') })
+    const dateTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+    const date = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium' })
+    expect(screen.getByText(dateTime.format(new Date(latest.cutoff_at)))).toBeVisible()
+    expect(screen.getByText(`${dateTime.format(new Date(latest.checked_at!))} 检查时仍是最新。`)).toBeVisible()
+    expect(screen.getAllByRole('option').find(option => option.getAttribute('value') === previous.id))
+      .toHaveTextContent(date.format(new Date(previous.cutoff_at)))
+  } finally {
+    view.unmount()
+    await i18n.changeLanguage('en')
+  }
 })
 
 it('lets its owner generate, then follows the new version to its briefing', async () => {

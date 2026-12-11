@@ -1,3 +1,4 @@
+import { useFileSnapshotRequest } from './useFileSnapshotRequest'
 import { hasSkillReference, SelectedSkillChips } from './conversationSkills'
 import { useConversationScope } from './ConversationScope'
 import { fileReferenceBody } from './fileReferenceBody'
@@ -17,7 +18,7 @@ import {
   ConversationImageMediaTypeSchema,
 } from '@rainver/protocol'
 import { conversationInputApi, projectFoldersApi } from '../../api/client'
-import type { FileNode } from '../../types/api'
+import { useConversationFiles, type FileCandidate } from './useConversationFiles'
 import { errMsg } from '../../lib/utils'
 import i18n, { useAppTranslation } from '../../i18n'
 import { formatBytes } from '../../i18n/format'
@@ -31,15 +32,6 @@ interface UploadState {
   progress: number
   media?: ConversationInputImagePart
   error?: string
-}
-
-interface FileCandidate {
-  projectFolderId: string
-  workspaceLocationId: string
-  source: string
-  path: string
-  name: string
-  size: number
 }
 
 export interface ConversationInputFileSource {
@@ -123,18 +115,15 @@ export function useConversationInputDraft({
   const scope = useConversationScope()
   const { t } = useAppTranslation()
   const [uploads, setUploads] = useState<UploadState[]>([])
+  const [blockedRetryId, setBlockedRetryId] = useState<string | null>(null)
   const [fileMenuOpen, setFileMenuOpen] = useState(false)
   const [fileQuery, setFileQuery] = useState('')
-  const [fileTrees, setFileTrees] = useState<Array<{ source: ConversationInputFileSource & { workspaceLocationId: string }; tree: FileNode }>>([])
-  const [searchCandidates, setSearchCandidates] = useState<FileCandidate[] | null>(null)
-  const [fileLoading, setFileLoading] = useState(false)
-  const [fileLoadingPath, setFileLoadingPath] = useState<string | null>(null)
+  const { path: fileLoadingPath, start: startSnapshot } = useFileSnapshotRequest(resetToken, projectId, sessionId)
   const [fileError, setFileError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const partsRef = useRef(parts)
   const uploadsRef = useRef(uploads)
   const inputRef = useRef<HTMLInputElement>(null)
-  const fileSearchControllerRef = useRef<AbortController | null>(null)
   const cancelledUploadsRef = useRef(new Set<string>())
 
   partsRef.current = parts
@@ -145,9 +134,6 @@ export function useConversationInputDraft({
     : [], [projectFolderId, t, scope])
   const inputFileSources = fileSources ?? fallbackFileSources
   const inputFileSourceKey = inputFileSources.map(source => `${source.projectFolderId}:${source.workspaceLocationId ?? ''}:${source.label}`).join('|')
-  const inputFileSourcesRef = useRef(inputFileSources)
-  inputFileSourcesRef.current = inputFileSources
-
   const changeParts = useCallback((next: ConversationInputPart[]) => {
     partsRef.current = next
     onPartsChange?.(next)
@@ -160,8 +146,8 @@ export function useConversationInputDraft({
   }, [scope])
 
   // Images that count against the cap: attached parts plus uploads still in
-  // flight, which have no part yet. A failed upload holds no slot; its retry
-  // passes `retryLocalId` and skips the check.
+  // flight, which have no part yet. A failed upload releases its slot and
+  // must reserve a new one before retrying.
   const imageSlotsUsed = useCallback(() => (
     partsRef.current.filter(part => part.kind === 'image').length
     + uploadsRef.current.filter(upload => !upload.media && !upload.error && !cancelledUploadsRef.current.has(upload.localId)).length
@@ -169,13 +155,14 @@ export function useConversationInputDraft({
 
   const uploadImage = useCallback(async (file: File, retryLocalId?: string) => {
     if (!ConversationImageMediaTypeSchema.options.includes(file.type as never)) return
-    if (imageSlotsUsed() >= CONVERSATION_MAX_IMAGES && !retryLocalId) {
-      setFileError(t('conversation_ui.input.too_many_images', { max: CONVERSATION_MAX_IMAGES }))
+    const current = retryLocalId ? uploadsRef.current.find(upload => upload.localId === retryLocalId) : undefined
+    if (retryLocalId && (!current?.error || cancelledUploadsRef.current.has(retryLocalId))) return
+    if (imageSlotsUsed() >= CONVERSATION_MAX_IMAGES) {
+      if (retryLocalId) setBlockedRetryId(retryLocalId)
+      else setFileError(t('conversation_ui.input.too_many_images', { max: CONVERSATION_MAX_IMAGES }))
       return
     }
     const localId = retryLocalId ?? crypto.randomUUID()
-    cancelledUploadsRef.current.delete(localId)
-    const current = uploadsRef.current.find(upload => upload.localId === localId)
     const previewUrl = current?.previewUrl ?? URL.createObjectURL(file)
     const started: UploadState = { localId, file, previewUrl, progress: 0 }
     // Mirror the state update synchronously so the next file in the same
@@ -252,76 +239,19 @@ export function useConversationInputDraft({
   const onDragLeave = useCallback(() => setDragging(false), [scope])
 
   useEffect(() => {
-    setFileTrees([])
-    setSearchCandidates(null)
     setFileMenuOpen(false)
     setFileQuery('')
     setFileError(null)
-  }, [inputFileSourceKey, projectId, scope])
+  }, [inputFileSourceKey, projectId, sessionId, resetToken, scope])
 
-  const loadFiles = useCallback(async () => {
-    if (!projectId || inputFileSourcesRef.current.length === 0) return
-    fileSearchControllerRef.current?.abort()
-    const controller = new AbortController()
-    fileSearchControllerRef.current = controller
-    setFileLoading(true)
-    setFileError(null)
-    try {
-      if (sessionId) {
-        const response = await conversationInputApi.searchFiles(sessionId, fileQuery, controller.signal, scope)
-        if (controller.signal.aborted) return
-        setSearchCandidates(response.items.map(item => ({
-          projectFolderId: item.project_folder_id,
-          workspaceLocationId: item.workspace_location_id,
-          source: item.source,
-          path: item.relative_path,
-          name: item.display_name,
-          size: item.size_bytes,
-        })))
-        return
-      }
-      const loaded = await Promise.all(inputFileSourcesRef.current.map(async source => {
-        const tree = await projectFoldersApi.tree(projectId, source.projectFolderId, undefined, undefined, scope)
-        if (source.workspaceLocationId) return { source: source as ConversationInputFileSource & { workspaceLocationId: string }, tree }
-        const locations = await projectFoldersApi.locations(projectId, source.projectFolderId, scope)
-        const location = locations.find(candidate => candidate.status === 'active' && candidate.execution_ready !== false)
-          ?? locations.find(candidate => candidate.status === 'active')
-        if (!location) return null
-        return { source: { ...source, workspaceLocationId: location.id }, tree }
-      }))
-      const usable = loaded.filter((item): item is { source: ConversationInputFileSource & { workspaceLocationId: string }; tree: FileNode } => item !== null)
-      if (controller.signal.aborted) return
-      setFileTrees(usable)
-      if (usable.length !== loaded.length) setFileError(t('conversation_ui.input.locations_unavailable'))
-    } catch (error) {
-      if (controller.signal.aborted) return
-      setSearchCandidates(null)
-      setFileTrees([])
-      setFileError(t('conversation_ui.input.files_unavailable', { error: errMsg(error) }))
-    } finally {
-      if (fileSearchControllerRef.current === controller) setFileLoading(false)
-    }
-  }, [fileQuery, projectId, sessionId, scope])
+  const { files: candidates, navigation, loading: fileLoading, error: listingError } = useConversationFiles(
+    projectId, sessionId, inputFileSources, fileMenuOpen ? fileQuery : null, resetToken, 12,
+  )
 
-  useEffect(() => {
-    if (fileMenuOpen && sessionId) void loadFiles()
-  }, [fileMenuOpen, fileQuery, loadFiles, sessionId, scope])
-
-  useEffect(() => () => fileSearchControllerRef.current?.abort(), [scope])
-
-  const openFileMenu = useCallback(() => {
-    if (disabled || !projectId || inputFileSources.length === 0) return
+  function openFileMenu() {
     setFileMenuOpen(open => !open)
     setFileError(null)
-    if (!sessionId && fileTrees.length === 0) void loadFiles()
-  }, [disabled, fileTrees.length, inputFileSources.length, loadFiles, projectId, sessionId, scope])
-
-  const candidates = useMemo(() => {
-    const query = fileQuery.trim().toLowerCase()
-    return (searchCandidates ?? fileTrees.flatMap(({ source, tree }) => flattenFileTree(tree, source)))
-      .filter(file => !query || file.path.toLowerCase().includes(query) || file.name.toLowerCase().includes(query))
-      .slice(0, 12)
-  }, [fileQuery, fileTrees, searchCandidates, scope])
+  }
 
   const addFile = useCallback(async (candidate: FileCandidate) => {
     if (!projectId) {
@@ -336,16 +266,17 @@ export function useConversationInputDraft({
       setFileError(t('conversation_ui.input.file_too_large', { path: candidate.path, max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) }))
       return
     }
-    setFileLoadingPath(candidate.path)
+    const request = startSnapshot(candidate.path)
+    if (!request) return
     setFileError(null)
     try {
-      const content = await projectFoldersApi.file(projectId, candidate.projectFolderId, candidate.path, scope)
-      if (scope.signal?.aborted) return
+      const content = await projectFoldersApi.file(projectId, candidate.projectFolderId, candidate.path, { ...scope, signal: request.signal })
+      if (request.signal.aborted) return
       const snapshot = await fileReferenceBody(content, {
         encoding: t('conversation_ui.input.file_not_utf8'),
         size: t('conversation_ui.input.file_too_large_error', { max: formatBytes(CONVERSATION_MAX_FILE_SNAPSHOT_BYTES) }),
       })
-      if (scope.signal?.aborted) return
+      if (request.signal.aborted) return
       const part: ConversationInputFileReferencePart = {
         kind: 'file_reference',
         project_folder_id: candidate.projectFolderId,
@@ -359,11 +290,12 @@ export function useConversationInputDraft({
       setFileMenuOpen(false)
       setFileQuery('')
     } catch (error) {
+      if (request.signal.aborted) return
       setFileError(t('conversation_ui.input.reference_failed', { path: candidate.path, error: errMsg(error) }))
     } finally {
-      setFileLoadingPath(null)
+      request.finish()
     }
-  }, [changeParts, projectId, scope, t])
+  }, [changeParts, projectId, scope, startSnapshot, t])
 
   const discardUpload = useCallback((upload: UploadState) => {
     removePendingUpload(upload)
@@ -413,7 +345,11 @@ export function useConversationInputDraft({
     }
   }, [scope])
 
-  const unresolved = uploads.some(upload => !upload.media || Boolean(upload.error))
+  if (blockedRetryId && (imageSlotsUsed() < CONVERSATION_MAX_IMAGES || !uploads.some(upload => upload.localId === blockedRetryId))) {
+    setBlockedRetryId(null)
+  }
+
+  const unresolved = fileLoadingPath !== null || uploads.some(upload => !upload.media || Boolean(upload.error))
   return {
     parts,
     unresolved,
@@ -428,6 +364,7 @@ export function useConversationInputDraft({
         extraAttachment={extraAttachment}
         parts={parts}
         uploads={uploads}
+        blockedRetryId={blockedRetryId}
         dragging={dragging}
         onRemove={removePart}
         onRemoveUpload={discardUpload}
@@ -452,7 +389,7 @@ export function useConversationInputDraft({
         <Button type="button" size="icon-sm" variant="ghost" aria-label={t('conversation_ui.input.attach_image')} title={t('conversation_ui.input.attach_image')} disabled={disabled} onClick={() => inputRef.current?.click()}>
           <ImagePlus className="size-4" />
         </Button>
-        <div className="relative">
+        {projectId && <div className="relative">
           <Button
             type="button"
             size="icon-sm"
@@ -472,15 +409,21 @@ export function useConversationInputDraft({
               </div>
               <label className="relative block">
                 <Search className="pointer-events-none absolute left-2 top-2 size-3.5 text-muted-foreground" />
-                <Input autoFocus value={fileQuery} onChange={event => setFileQuery(event.target.value)} placeholder={t('conversation_ui.input.search_placeholder')} className="h-8 pl-7 text-xs" aria-label={t('conversation_ui.input.search_label')} />
+                <Input autoFocus value={fileQuery} onChange={event => setFileQuery(event.target.value)} placeholder={t(sessionId ? 'conversation_ui.input.search_placeholder' : 'conversation_ui.input.page_filter')} className="h-8 pl-7 text-xs" aria-label={t('conversation_ui.input.search_label')} />
               </label>
               {fileLoading && <p className="flex items-center gap-1.5 px-2 py-3 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" /> {t('conversation_ui.input.loading_files')}</p>}
-              {!fileLoading && candidates.length === 0 && !fileError && <p className="px-2 py-3 text-xs text-muted-foreground">{t('conversation_ui.input.no_files')}</p>}
-              {!fileLoading && candidates.length > 0 && (
+              {!fileLoading && candidates.length === 0 && !fileError && !listingError && !navigation.length && <p className="px-2 py-3 text-xs text-muted-foreground">{t('conversation_ui.input.no_files')}</p>}
+              {(navigation.length > 0 || candidates.length > 0) && (
                 <div role="listbox" aria-label={t('conversation_ui.input.files_list')} className="mt-2 max-h-56 overflow-auto">
+                  {navigation.map((link, index) => (
+                    <button key={index} type="button" role="option" disabled={fileLoadingPath !== null} onClick={link.go}
+                      className="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-accent">
+                      <span className="block truncate">{link.label}</span><span className="block truncate text-muted-foreground">{link.detail}</span>
+                    </button>
+                  ))}
                   {candidates.map(candidate => (
                     <button
-                      key={candidate.path}
+                      key={`${candidate.projectFolderId}:${candidate.workspaceLocationId}:${candidate.path}`}
                       type="button"
                       role="option"
                       disabled={fileLoadingPath !== null || candidate.size > CONVERSATION_MAX_FILE_SNAPSHOT_BYTES}
@@ -493,10 +436,10 @@ export function useConversationInputDraft({
                   ))}
                 </div>
               )}
-              {fileError && <p className="mt-2 text-xs text-destructive" role="alert">{fileError}</p>}
+              {(fileError || listingError) && <p className="mt-2 text-xs text-destructive" role="alert">{fileError || listingError}</p>}
             </div>
           )}
-        </div>
+        </div>}
       </div>
     ),
     onPaste,
@@ -510,6 +453,7 @@ function ConversationInputAttachments({
   extraAttachment,
   parts,
   uploads,
+  blockedRetryId,
   dragging,
   onRemove,
   onRemoveUpload,
@@ -517,6 +461,7 @@ function ConversationInputAttachments({
 }: {
   parts: ConversationInputPart[]
   uploads: UploadState[]
+  blockedRetryId: string | null
   extraAttachment?: ReactNode
   dragging: boolean
   onRemove: (part: ConversationInputPart) => void
@@ -541,6 +486,9 @@ function ConversationInputAttachments({
           {upload.error ? (
             <>
               <span className="truncate text-[10px] text-destructive" title={upload.error}>{t('conversation_ui.input.upload_failed')}</span>
+              {blockedRetryId === upload.localId && (
+                <span role="alert" className="text-xs text-destructive">{t('conversation_ui.input.too_many_images', { max: CONVERSATION_MAX_IMAGES })}</span>
+              )}
               <button type="button" className="text-left text-[10px] text-accent-foreground underline" onClick={() => onRetry(upload)}>{t('conversation_ui.input.retry_upload')}</button>
             </>
           ) : <progress value={upload.progress} max="100" className="h-1 w-full" aria-label={t('conversation_ui.input.uploading', { name: upload.file.name })} />}
@@ -651,25 +599,6 @@ function AuthenticatedImage({ mediaId, alt, className }: { mediaId: string; alt:
   if (error) return <div role="img" aria-label={t('conversation_ui.input.image_unavailable_label', { alt })} className={`${className ?? ''} flex items-center justify-center bg-muted/40 px-2 text-center text-[10px] text-muted-foreground`}>{t('conversation_ui.input.image_unavailable')}</div>
   if (!src) return <div className={`${className ?? ''} flex items-center justify-center bg-muted/40`}><Loader2 className="size-4 animate-spin text-muted-foreground" /></div>
   return <img src={src} alt={alt} className={className} />
-}
-
-function flattenFileTree(root: FileNode | null, source: ConversationInputFileSource & { workspaceLocationId: string }): FileCandidate[] {
-  if (!root) return []
-  const files: FileCandidate[] = []
-  const visit = (node: FileNode) => {
-    if (files.length >= 200) return
-    if (node.type === 'file' && node.path !== '.') files.push({
-      projectFolderId: source.projectFolderId,
-      workspaceLocationId: source.workspaceLocationId,
-      source: source.label,
-      path: node.path,
-      name: node.name,
-      size: node.size ?? 0,
-    })
-    node.children?.forEach(visit)
-  }
-  visit(root)
-  return files
 }
 
 function samePart(a: ConversationInputPart, b: ConversationInputPart): boolean {

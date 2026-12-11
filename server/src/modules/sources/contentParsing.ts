@@ -1,5 +1,12 @@
 import { excerptHead } from "../../text.js";
-import { markdownToReaderDocument, normalizeReaderDocument } from "@rainver/reader-document";
+import { HttpError } from "../routeUtils/common.js";
+import {
+  markdownToReaderDocument,
+  markdownToReaderDocumentBounded,
+  normalizeReaderDocument,
+  normalizeReaderDocumentBounded,
+} from "@rainver/reader-document";
+export { readerNodeText } from "@rainver/reader-document";
 
 export interface ReaderPmMark {
   type: string;
@@ -75,6 +82,12 @@ export function excerpt(input: string, maxLength = 2048): string | null {
   return excerptHead(value, maxLength);
 }
 
+/** Fetched originals are consumed as complete documents by evidence and artifact writers. */
+function completeFetchedDocument(result: ReturnType<typeof normalizeReaderDocumentBounded>): ReaderPmDoc {
+  if (result.truncated) throw new HttpError(413, "Fetched source exceeds Reader document node limit");
+  return result.document;
+}
+
 export function extractStructuredReaderContent(
   html: string,
   sourceUri: string | null,
@@ -86,9 +99,8 @@ export function extractStructuredReaderContent(
   const fallbackText = stripHtml(readableHtml);
   const finalPlainText = plainText.trim() || fallbackText;
   // Stored through the shared normalizer, so the tree is valid for the Reader schema.
-  const finalContentJson = normalizeReaderDocument(contentJson.content.length > 0
-    ? contentJson
-    : plainTextToPmDoc(finalPlainText)) as ReaderPmDoc;
+  const tree = contentJson.content.length > 0 ? contentJson : plainTextToPmDoc(finalPlainText);
+  const finalContentJson = completeFetchedDocument(normalizeReaderDocumentBounded(tree));
   return {
     schema_version: 1,
     kind: "reader_document",
@@ -124,7 +136,9 @@ export function fetchedTextSyntax(contentType: string | null, url: string): "htm
 export function readerContentFromFetchedText(text: string, contentType: string | null, sourceUri: string): StructuredReaderContent {
   const syntax = fetchedTextSyntax(contentType, sourceUri);
   if (syntax === "html") return extractStructuredReaderContent(text, sourceUri);
-  const contentJson = (syntax === "markdown" ? markdownToReaderDocument(text) : normalizeReaderDocument(plainTextToPmDoc(text))) as ReaderPmDoc;
+  const contentJson = completeFetchedDocument(syntax === "markdown"
+    ? markdownToReaderDocumentBounded(text, value => resolveRemoteUrl(value, sourceUri))
+    : normalizeReaderDocumentBounded(plainTextToPmDoc(text)));
   const plainText = pmDocToPlainText(contentJson) || text.trim();
   return {
     schema_version: 1,
@@ -278,6 +292,7 @@ function matchingElements(
   html: string,
   predicate: (tag: string, openTag: string) => boolean,
   limit = 80,
+  descendThrough?: ReadonlySet<string>,
 ): string[] {
   const matches: string[] = [];
   const openRe = /<([a-z][a-z0-9:-]*)\b[^>]*>/gi;
@@ -285,9 +300,14 @@ function matchingElements(
   while ((match = openRe.exec(html)) !== null) {
     const openTag = match[0];
     const tag = match[1]?.toLowerCase();
-    if (!tag || VOID_TAGS.has(tag) || !predicate(tag, openTag)) continue;
+    if (!tag || VOID_TAGS.has(tag)) continue;
+    const matched = predicate(tag, openTag);
+    if (!matched && (!descendThrough || descendThrough.has(tag))) continue;
     const end = findElementEnd(html, match.index, tag);
     if (end === null) continue;
+    // A scoped scan skips the whole subtree of each match and non-wrapper.
+    if (descendThrough) openRe.lastIndex = end;
+    if (!matched) continue;
     matches.push(html.slice(match.index, end));
     if (matches.length >= limit) break;
   }
@@ -385,15 +405,18 @@ function anchorCount(html: string): number {
   return html.match(/<a\b/gi)?.length ?? 0;
 }
 
+const TABLE_SECTIONS = new Set(["thead", "tbody", "tfoot"]);
+const NO_WRAPPERS = new Set<string>();
+
 function tableHtmlToReaderPmNode(tableHtml: string, sourceUri: string | null): ReaderPmNode | null {
-  const rows = matchingElements(tableHtml, (tag) => tag === "tr", 200)
+  const rows = matchingElements(innerElementHtml(tableHtml), (tag) => tag === "tr", 200, TABLE_SECTIONS)
     .map((rowHtml) => tableRowHtmlToReaderPmNode(rowHtml, sourceUri))
     .filter((row): row is ReaderPmNode => row !== null);
   return rows.length > 0 ? { type: "table", content: rows } : null;
 }
 
 function tableRowHtmlToReaderPmNode(rowHtml: string, sourceUri: string | null): ReaderPmNode | null {
-  const cells = matchingElements(rowHtml, (tag) => tag === "td" || tag === "th", 80)
+  const cells = matchingElements(innerElementHtml(rowHtml), (tag) => tag === "td" || tag === "th", 80, NO_WRAPPERS)
     .map((cellHtml) => tableCellHtmlToReaderPmNode(cellHtml, sourceUri))
     .filter((cell): cell is ReaderPmNode => cell !== null);
   return cells.length > 0 ? { type: "tableRow", content: cells } : null;

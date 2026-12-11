@@ -4,7 +4,7 @@
  * the retired manual search/select flow (Gmail V2 removed adding them). Rows
  * are keyed by the caller as owner everywhere; nobody else — Project owner,
  * Space admin or another member — can list, read or remove them (hidden 404).
- * Remove is a hard delete under the owner + Space mutex and needs no Project
+ * Remove is a hard delete under the owner mutex and needs no Project
  * access, so a person who lost access can still clean up. Selections store no
  * subject, snippet, address or body.
  */
@@ -12,7 +12,7 @@ import type { GmailThreadSelection } from "@rainver/protocol";
 import { accessibleProjectIds } from "../../projects/access.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { hidden } from "../../systemActions/operations/errors.js";
-import { lockGmailOwnerSpace } from "./gmailConnections.js";
+import { lockGmailOwner } from "./gmailConnections.js";
 import { gmailWebUrl } from "./gmailMessageText.js";
 import { withGmailReadTransaction, type GmailPageScope } from "./gmailReadDeadline.js";
 
@@ -20,7 +20,7 @@ type Identity = { spaceId: string; userId: string };
 
 /** Locks the caller's own selection under the mutex; anything else is the hidden 404. */
 export async function lockOwnedGmailSelection(db: Queryable, identity: Identity, selectionId: string): Promise<void> {
-  await lockGmailOwnerSpace(db, identity);
+  await lockGmailOwner(db, identity);
   const row = await db.query(`SELECT 1 FROM gmail_project_thread_selections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR UPDATE`,
     [selectionId, identity.spaceId, identity.userId]);
   if (!row.rows.length) throw hidden();

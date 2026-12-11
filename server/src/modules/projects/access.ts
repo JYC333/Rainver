@@ -186,6 +186,23 @@ export async function accessibleProjectIds(
   return accessible;
 }
 
+function projectMemberCanWrite(role: string | null | undefined): boolean {
+  return role === "owner" || role === "member";
+}
+
+/** Non-locking writer projection for read models that span several Projects. */
+export async function writableProjectIds(db: Queryable, spaceId: string, userId: string, projectIds: string[]): Promise<Set<string>> {
+  if (!projectIds.length) return new Set();
+  const { rows } = await db.query<{ id: string; owner_user_id: string | null; space_role: string | null; project_role: string | null }>(
+    `SELECT p.id,p.owner_user_id,sm.role AS space_role,pm.role AS project_role
+       FROM projects p
+       LEFT JOIN space_memberships sm ON sm.space_id=p.space_id AND sm.user_id=$2 AND sm.status='active'
+       LEFT JOIN project_members pm ON pm.space_id=p.space_id AND pm.project_id=p.id AND pm.user_id=$2 AND pm.status='active'
+       WHERE p.space_id=$1 AND p.id=ANY($3::varchar[]) AND p.deleted_at IS NULL`, [spaceId,userId,[...new Set(projectIds)]],
+  );
+  return new Set(rows.filter(row => row.owner_user_id === userId || isSpaceOwnerOrAdmin(row.space_role) || projectMemberCanWrite(row.project_role)).map(row => row.id));
+}
+
 export async function canWriteProject(
   db: Queryable,
   spaceId: string,
@@ -228,7 +245,7 @@ export async function canWriteProject(
     [spaceId, projectId, userId],
   );
   const memberRole = projectRole.rows[0]?.role;
-  return memberRole === "owner" || memberRole === "member";
+  return projectMemberCanWrite(memberRole);
 }
 
 export async function assertProjectWriterForMutation(
@@ -316,11 +333,12 @@ export async function lockActiveProjectForMutation(
   db: Queryable,
   spaceId: string,
   projectId: string,
+  options: { allowForeignKeyChecks?: boolean } = {},
 ): Promise<void> {
   const project = await db.query<{ status: string }>(
     `SELECT status FROM projects
       WHERE id=$1 AND space_id=$2 AND deleted_at IS NULL
-      FOR UPDATE`,
+      FOR ${options.allowForeignKeyChecks ? "NO KEY UPDATE" : "UPDATE"}`,
     [projectId, spaceId],
   );
   if (!project.rows[0]) throw new HttpError(404, "Project not found");

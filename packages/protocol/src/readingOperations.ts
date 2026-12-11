@@ -15,7 +15,7 @@ export const READING_OPERATION_SCHEMAS = {
   'reading.annotation.retry': { input: SourceAnnotationRetryRequestSchema.extend({space_id:IdSchema}).strict(), output:z.object({space_id:IdSchema,user_id:IdSchema,reopened:z.number().int().nonnegative(),item_ids:z.array(IdSchema),episode_id:IdSchema.optional(),connection_id:IdSchema.optional()}).strict() },
   'reading.deep_read.start': {
     input: deepRequest.extend({ ...target, project_id: IdSchema }).strict().refine(v => !!v.agent_id === !!v.runtime_profile_id, 'Select Agent and Profile together').refine(v => !(v.rerun_of && v.retry_of), 'Choose rerun or retry'),
-    output: z.object({ ...target, project_id: IdSchema, user_id: IdSchema, status: z.string().min(1), processing_id: IdSchema.optional(), run_id: IdSchema.optional(), source_id: IdSchema.optional(), source_name: z.string().optional(), can_request_consent: z.boolean().optional() }).strict(),
+    output: z.object({ ...target, project_id: IdSchema, user_id: IdSchema, status: z.string().min(1), processing_id: IdSchema.optional(), run_id: IdSchema.optional(), reused_generation: z.number().int().positive().optional(), source_id: IdSchema.optional(), source_name: z.string().optional(), can_request_consent: z.boolean().optional() }).strict(),
   },
   'reading.deep_read.cancel': {
     input: z.object({ space_id: IdSchema, project_id: IdSchema, operation_id: IdSchema }).strict(),

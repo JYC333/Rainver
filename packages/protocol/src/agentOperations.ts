@@ -34,6 +34,15 @@ export const AgentSystemResourcesSchema=z.object({
 }).strict();
 export type AgentSystemResources=z.infer<typeof AgentSystemResourcesSchema>;
 
+const conversationSettings=ConversationSessionConfigSaveSchema.extend({
+ ...agent,
+ allow_quota_auto_continue:z.boolean().optional(),
+}).partial({runtime_profile_id:true,session_config:true}).strict().refine(body=>
+ body.allow_quota_auto_continue===undefined
+  ? body.runtime_profile_id!==undefined && body.session_config!==undefined
+  : body.runtime_profile_id===undefined && body.session_config===undefined && body.allow_quota_model_switch===undefined,
+ {message:'Save either runtime configuration or the conversation auto-continue preference'});
+
 export const AGENT_OPERATION_SCHEMAS={
  'agent.create':{input:z.object({project_id:id.nullable().optional(),name:z.string(),role_instruction:text,capabilities_json:z.array(z.unknown()).nullable().optional(),tool_permissions_json:record,...definition}).strict(),output:AgentReceiptSchema},
  'agent.role.instantiate':{input:z.object({role_id:z.string().trim().min(1).max(128),role_version_id:z.string().nullable().optional(),project_id:id.nullable().optional(),name:z.string().nullable().optional(),...definition}).strict(),output:AgentReceiptSchema},
@@ -46,7 +55,7 @@ export const AGENT_OPERATION_SCHEMAS={
  'agent.runtime_profile.create':{input:AgentRuntimeProfileCreateBodySchema.extend(agent).strict(),output:AgentRuntimeProfileReceiptSchema},
  'agent.runtime_profile.update':{input:AgentRuntimeProfileUpdateBodySchema.extend({...agent,profile_id:id}).strict(),output:AgentRuntimeProfileReceiptSchema},
  'agent.runtime_profile.ensure_host':{input:z.object({...agent,execution_host_id:id,workspace_location_id:id.nullable().optional(),workspace_mode:z.enum(['location','managed']),runtime_key:z.string().trim().min(1),runtime_installation:z.string().trim().min(1)}).strict(),output:AgentRuntimeProfileReceiptSchema},
- 'conversation.session_config.save':{input:ConversationSessionConfigSaveSchema.extend(agent).strict(),output:z.object({id,space_id:id,agent_id:id,session_id:id}).strict()},
+ 'conversation.session_config.save':{input:conversationSettings,output:z.object({id,space_id:id,agent_id:id,session_id:id}).strict()},
  'agent.run.create':{input:z.object({...agent,...runCreate}).strict(),output:z.object({id,space_id:id,agent_id:id,run_id:id}).strict()},
  'agent.chat.reset_context':{input:z.object({...agent,
   // The person's own direct conversation (Project or not): the Host container its turns use is reset — its own

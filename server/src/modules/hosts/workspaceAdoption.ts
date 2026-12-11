@@ -132,20 +132,20 @@ export async function reconcileWorkspaceAdoption(db:Queryable,w:ExecutionWorkspa
  const git=await hostLocationGit(db,w,candidate.originating_run_id,hosts,workspaceRoot,userId);
  const tip=(await git(['rev-parse','--verify','--quiet',`${w.target_ref}^{commit}`]))?.trim();
  if(!tip||!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(tip))return empty>0;
- const checked=w.retention_json?.adoption_check as {target?:string;source?:string;at?:string}|undefined;
- if(checked?.target===tip&&checked.source===candidate.source_commit&&Date.parse(checked.at??'')>Date.now()-PROOF_RECHECK_MS)return empty>0;
- const remember=()=>db.query(`UPDATE execution_workspaces SET retention_json=retention_json||jsonb_build_object('adoption_check',jsonb_build_object('target',$2::text,'source',$3::text,'at',now())) WHERE id=$1`,[w.id,tip,candidate.source_commit]).then(()=>empty>0);
- const paths=await adoptionPaths(git,candidate.base_commit,candidate.source_commit);
- if(!paths)return remember();
- const adoptedAt=await findHistoricalAdoption(git,candidate.base_commit,candidate.source_commit,tip,paths);
- if(!adoptedAt)return remember();
+ const checked=w.retention_json?.adoption_check as {target?:string;base?:string;source?:string;at?:string}|undefined;
+ if(checked?.target===tip&&checked.base===candidate.base_commit&&checked.source===candidate.source_commit&&Date.parse(checked.at??'')>Date.now()-PROOF_RECHECK_MS)return empty>0;
+ const proof=await findHistoricalAdoption(git,candidate.base_commit,candidate.source_commit,tip);
+ if(!proof){
+  await db.query(`UPDATE execution_workspaces SET retention_json=retention_json||jsonb_build_object('adoption_check',jsonb_build_object('target',$2::text,'source',$3::text,'base',$4::text,'at',now())) WHERE id=$1`,[w.id,tip,candidate.source_commit,candidate.base_commit]);
+  return empty>0;
+ }
  return withQueryableTransaction(db,async tx=>{
   await assertProjectWriterForMutation(tx,w.space_id,w.project_id,userId);
   const current=(await tx.query<ExecutionWorkspaceRow>('SELECT * FROM execution_workspaces WHERE id=$1 AND space_id=$2 FOR UPDATE',[w.id,w.space_id])).rows[0];
   if(!current||current.state==='blocked'||current.generation!==w.generation||current.head_commit!==candidate.source_commit||current.target_ref!==w.target_ref)return empty>0;
   const changed=await tx.query(`UPDATE workspace_change_sets c SET state='no_changes',revision=revision+1,verification_json=verification_json||$4::jsonb,updated_at=now()
    WHERE c.id=$1 AND c.workspace_id=$5 AND c.state='open' AND c.revision=$2 AND c.source_commit=$3 AND ${SETTLED_GUARDS} RETURNING c.id`,
-   [candidate.id,candidate.revision,candidate.source_commit,JSON.stringify({adoption_proof:'target_paths_match',already_present_at:adoptedAt,adoption_base:candidate.base_commit,adoption_source:candidate.source_commit,adoption_generation:w.generation,adoption_target_ref:w.target_ref,adoption_paths:paths.length}),w.id]);
+   [candidate.id,candidate.revision,candidate.source_commit,JSON.stringify({adoption_proof:'target_paths_match',already_present_at:proof.at,adoption_base:candidate.base_commit,adoption_source:candidate.source_commit,adoption_generation:w.generation,adoption_target_ref:w.target_ref,adoption_paths:proof.pathCount}),w.id]);
   return Boolean(changed.rowCount)||empty>0;
  });
 }

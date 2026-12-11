@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ServerConfig } from "../../../config.js";
 import { insertProposalRow } from "../../proposals/reviewPackets.js";
-import { HttpError, type Queryable, type SpaceUserIdentity } from "../../routeUtils/common.js";
+import { isUniqueViolation, HttpError, type Queryable, type SpaceUserIdentity } from "../../routeUtils/common.js";
 import { AdaptiveQueryOrchestrator } from "./adaptiveQueryOrchestrator.js";
 import {
   DEFAULT_RESEARCH_MONITORING_FEEDBACK_POLICY,
@@ -158,10 +158,6 @@ export class ResearchMonitoringCoordinator {
       return { proposal_id: concurrent.rows[0].id, direction: decision.direction, reason: "A concurrent scan already created the query adaptation proposal." };
     }
   }
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "23505");
 }
 
 function mapObservation(row: ObservationRow): ResearchQueryPerformanceObservation {

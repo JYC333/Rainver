@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import ExperimentAreaPage from '../ExperimentAreaPage'
 import { agentsApi, experimentsApi, inquiryApi, projectFoldersApi, projectsApi } from '../../../api/client'
+import { deferred } from './deferred.test-support'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../../core/spaceNav', () => ({
@@ -23,6 +24,7 @@ vi.mock('../../../api/client', () => ({
     createVersion: vi.fn(),
     approveVersion: vi.fn(),
     listRuns: vi.fn(),
+    listObservations: vi.fn(),
     createRun: vi.fn(),
     completeRun: vi.fn(),
     listInterpretations: vi.fn(),
@@ -54,6 +56,7 @@ beforeEach(() => {
   vi.mocked(experimentsApi.listDefinitions).mockResolvedValue([DEFINITION])
   vi.mocked(experimentsApi.getDefinition).mockResolvedValue({ ...DEFINITION, versions: [] })
   vi.mocked(experimentsApi.listRuns).mockResolvedValue([])
+  vi.mocked(experimentsApi.listObservations).mockResolvedValue([])
   vi.mocked(experimentsApi.listInterpretations).mockResolvedValue([])
 })
 
@@ -71,21 +74,108 @@ describe('ExperimentAreaPage', () => {
   it('shows the experiment selected last, not one whose slower detail arrived later', async () => {
     const second = { ...DEFINITION, id: 'definition-2', name: 'Second test', objective: 'Measure throughput' }
     vi.mocked(experimentsApi.listDefinitions).mockResolvedValue([DEFINITION, second])
-    let answerFirst: (value: typeof DEFINITION & { versions: never[] }) => void = () => {}
+    const firstDetail = deferred<typeof DEFINITION & { versions: never[] }>()
     vi.mocked(experimentsApi.getDefinition).mockImplementation((_projectId, id) => id === DEFINITION.id
-      ? new Promise(resolve => { answerFirst = resolve })
+      ? firstDetail.promise
       : Promise.resolve({ ...second, versions: [] }))
     renderPage()
 
     // The first experiment is selected on load and its detail is still loading
     // when the person picks the second.
+    await waitFor(() => expect(experimentsApi.getDefinition).toHaveBeenCalledWith('project-1', DEFINITION.id))
     fireEvent.click(await screen.findByRole('button', { name: /Second test/ }))
     expect(await screen.findByRole('heading', { name: 'Second test' })).toBeInTheDocument()
 
-    answerFirst({ ...DEFINITION, versions: [] })
-    await waitFor(() => expect(experimentsApi.getDefinition).toHaveBeenCalledWith('project-1', DEFINITION.id))
+    await act(async () => firstDetail.resolve({ ...DEFINITION, versions: [] }))
     expect(screen.getByRole('heading', { name: 'Second test' })).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Cache test' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the selected experiment when a save on another experiment finishes', async () => {
+    const second = { ...DEFINITION, id: 'definition-2', name: 'Second test' }
+    vi.mocked(experimentsApi.listDefinitions).mockResolvedValue([DEFINITION, second])
+    vi.mocked(experimentsApi.getDefinition).mockImplementation(async (_projectId, id) => ({
+      ...(id === DEFINITION.id ? DEFINITION : second), versions: [],
+    }))
+    let finishSave!: () => void
+    vi.mocked(experimentsApi.createVersion).mockImplementation(() => new Promise(resolve => {
+      finishSave = () => resolve({} as never)
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /new manual protocol version/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Second test/ }))
+    await screen.findByRole('heading', { name: 'Second test' })
+    await act(async () => finishSave())
+    expect(experimentsApi.getDefinition).toHaveBeenLastCalledWith('project-1', second.id)
+    expect(screen.getByRole('heading', { name: 'Second test' })).toBeInTheDocument()
+  })
+
+  it('offers manual completion only for a Run that allows it', async () => {
+    vi.mocked(experimentsApi.listRuns).mockResolvedValue([
+      { id: 'governed', status: 'running', run_id: null, manual_completion_allowed: false, is_baseline: true },
+      { id: 'manual', status: 'running', run_id: null, manual_completion_allowed: true },
+    ] as never)
+    renderPage()
+    expect(await screen.findByText('Baseline')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Complete' })).toHaveLength(1)
+  })
+
+  it('shows recorded observations under their Run', async () => {
+    vi.mocked(experimentsApi.listRuns).mockResolvedValue([{ id: 'run-1', status: 'completed' }] as never)
+    vi.mocked(experimentsApi.listObservations).mockResolvedValue([
+      { id: 'observation-1', metric_name: 'accuracy', value_number: 0, is_primary: true },
+    ] as never)
+    renderPage()
+    expect(await screen.findByText('accuracy')).toBeInTheDocument()
+    expect(screen.getByText('0')).toBeInTheDocument()
+    expect(screen.getByText('Primary')).toBeInTheDocument()
+    expect(experimentsApi.listObservations).toHaveBeenCalledWith('project-1', DEFINITION.id, 'run-1')
+  })
+
+  it('unblocks editing after a save even while observation reads are pending', async () => {
+    vi.mocked(experimentsApi.listRuns).mockResolvedValue([{ id: 'run-1', status: 'completed' }] as never)
+    vi.mocked(experimentsApi.listObservations).mockImplementation(() => new Promise(() => {}))
+    vi.mocked(experimentsApi.createVersion).mockResolvedValue({} as never)
+    renderPage()
+    const button = await screen.findByRole('button', { name: /new manual protocol version/i })
+    fireEvent.click(button)
+    await waitFor(() => expect(experimentsApi.listObservations).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(button).toBeEnabled())
+  })
+
+  it('shows a completed Run even when the following detail refresh fails', async () => {
+    vi.mocked(experimentsApi.listRuns)
+      .mockResolvedValueOnce([{ id: 'run-1', status: 'running', manual_completion_allowed: true }] as never)
+      .mockRejectedValueOnce(new Error('Refresh unavailable'))
+    vi.mocked(experimentsApi.completeRun).mockResolvedValue({ id: 'run-1' } as never)
+    renderPage()
+    fireEvent.change(await screen.findByLabelText('Metric value'), { target: { value: '1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Complete' }))
+    expect(await screen.findByText('completed')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Complete' })).toBeNull()
+  })
+
+  it('keeps a newly created experiment when an older background index read returns', async () => {
+    const created = { ...DEFINITION, id: 'new-definition', name: 'New experiment' }
+    let finishOldIndex!: () => void
+    vi.mocked(experimentsApi.listDefinitions)
+      .mockResolvedValueOnce([DEFINITION])
+      .mockImplementationOnce(() => new Promise(resolve => { finishOldIndex = () => resolve([DEFINITION]) }))
+      .mockResolvedValue([DEFINITION, created])
+    vi.mocked(experimentsApi.listRuns).mockResolvedValueOnce([
+      { id: 'run-1', status: 'running', manual_completion_allowed: true },
+    ] as never)
+    vi.mocked(experimentsApi.completeRun).mockResolvedValue({ id: 'run-1' } as never)
+    vi.mocked(experimentsApi.createDefinition).mockResolvedValue(created as never)
+    renderPage()
+    fireEvent.change(await screen.findByLabelText('Metric value'), { target: { value: '1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Complete' }))
+    await waitFor(() => expect(experimentsApi.listDefinitions).toHaveBeenCalledTimes(2))
+    fireEvent.change(screen.getByLabelText('Name', { exact: true }), { target: { value: created.name } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    await screen.findByRole('button', { name: /New experiment/ })
+    await act(async () => finishOldIndex())
+    expect(screen.getByRole('button', { name: /New experiment/ })).toBeInTheDocument()
   })
 
   it('links to a preselected Hypothesis creation flow when none exist', async () => {

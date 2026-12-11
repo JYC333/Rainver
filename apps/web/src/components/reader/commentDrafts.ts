@@ -8,7 +8,7 @@ import { registerInMemoryResidue } from '../../lib/sessionResidue'
  *
  * Privacy: the text lives only in this tab's memory — never localStorage,
  * sessionStorage or the network — so a reload or closed tab ends it (the
- * browser asks first while any live draft exists). Drafts are keyed by Space,
+ * browser asks first while any live draft exists). Drafts are keyed by user, Space,
  * document and annotation, and are dropped on logout/401/another tab's logout,
  * when the document or its annotations become unreadable, when their
  * annotation is no longer listed with its full body, after 24 hours, and
@@ -20,7 +20,7 @@ import { registerInMemoryResidue } from '../../lib/sessionResidue'
  * reads already treat an expired draft as gone, so what is shown, counted and
  * warned about on unload agree.
  */
-export interface ReaderDraftScope { spaceId: string; documentType: string; documentId: string }
+export interface ReaderDraftScope { userId: string | null; spaceId: string; documentType: string; documentId: string }
 
 export const COMMENT_DRAFT_MAX_AGE_MS = 24 * 60 * 60 * 1000
 export const COMMENT_DRAFT_MAX_DOCUMENTS = 20
@@ -124,7 +124,7 @@ export function commentDraftsVersion(): number {
 }
 
 export function readerDraftScopeKey(scope: ReaderDraftScope): string {
-  return [scope.spaceId, scope.documentType, scope.documentId].map(part => encodeURIComponent(part)).join('|')
+  return [scope.userId ?? "", scope.spaceId, scope.documentType, scope.documentId].map(part => encodeURIComponent(part)).join('|')
 }
 
 /** The document's live unsent comments by annotation id. Never modifies the store. */
@@ -153,15 +153,23 @@ export function writeCommentDraft(scope: ReaderDraftScope, annotationId: string,
   if (written || pruned) changed()
 }
 
-/** Keeps only drafts whose annotation is in the authorized list with its full body. */
+/** Keeps drafts and send claims only for annotations still readable in full. */
 export function retainCommentDrafts(scope: ReaderDraftScope, annotationIds: Iterable<string>): void {
   const key = readerDraftScopeKey(scope)
   const drafts = store.get(key)
-  if (!drafts) return
   const keep = new Set(annotationIds)
   let removed = false
-  for (const id of drafts.keys()) if (!keep.has(id)) { drafts.delete(id); removed = true }
-  if (!drafts.size) store.delete(key)
+  if (drafts) {
+    for (const id of drafts.keys()) if (!keep.has(id)) { drafts.delete(id); removed = true }
+    if (!drafts.size) store.delete(key)
+  }
+  const prefix = `${key}#`
+  for (const claim of sending.keys()) {
+    if (claim.startsWith(prefix) && !keep.has(claim.slice(prefix.length))) {
+      sending.delete(claim)
+      removed = true
+    }
+  }
   if (removed) { scheduleExpiry(); changed() }
 }
 
@@ -190,6 +198,10 @@ export function commentSending(scope: ReaderDraftScope, annotationId: string): b
 
 export interface CommentSend { key: string; scope: ReaderDraftScope; annotationId: string; body: string; epoch: number; token: number }
 
+export function isCommentSendCurrent(claim: CommentSend): boolean {
+  return claim.epoch === epoch && sending.get(claim.key)?.token === claim.token
+}
+
 /**
  * Claims the send of this annotation's comment. Null while another send for it
  * is in flight anywhere in this tab, so leaving and returning cannot post the
@@ -211,8 +223,7 @@ export function beginCommentSend(scope: ReaderDraftScope, annotationId: string, 
  * changes nothing. Returns whether the claim was still current.
  */
 export function finishCommentSend(claim: CommentSend, succeeded: boolean): boolean {
-  const current = sending.get(claim.key)
-  if (claim.epoch !== epoch || current?.token !== claim.token) return false
+  if (!isCommentSendCurrent(claim)) return false
   sending.delete(claim.key)
   if (succeeded) {
     const key = readerDraftScopeKey(claim.scope)

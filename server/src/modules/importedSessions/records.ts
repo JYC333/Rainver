@@ -15,6 +15,13 @@
 import { createHash } from "node:crypto";
 import type { AmbientRecord } from "@rainver/protocol";
 
+export function ambientRecordRawJson(record: AmbientRecord): string | null {
+  if (record.images?.length || record.images_omitted) {
+    return JSON.stringify({ images: record.images ?? [], images_omitted: record.images_omitted ?? false });
+  }
+  return record.raw_json ?? null;
+}
+
 function canonicalPayload(record: AmbientRecord): string {
   return JSON.stringify([
     record.record_key,
@@ -24,7 +31,7 @@ function canonicalPayload(record: AmbientRecord): string {
     record.tool_status ?? null,
     record.tool_input ?? null,
     record.tool_output ?? null,
-    record.raw_json ?? null,
+    ambientRecordRawJson(record),
   ]);
 }
 

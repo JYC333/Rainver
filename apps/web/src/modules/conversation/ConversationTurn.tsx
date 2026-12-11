@@ -1,7 +1,8 @@
 import { ConversationSubagents } from './ConversationSubagents'
 import { ConversationFilePreview } from "./ConversationFilePreview"
+import { MarkdownOutputScope } from "../../components/ai-elements/markdownFileContext"
 import { RunModelLabel } from './RunModelLabel'
-import { AlertTriangle, ChevronRight, CircleHelp, Info, ListChecks } from 'lucide-react'
+import { AlertTriangle, ChevronRight, Info, ListChecks } from 'lucide-react'
 import type { RunTurn, TurnPart } from '../../types/api'
 import { Message, MessageContent, MessageResponse } from '../../components/ai-elements/message'
 import {
@@ -12,7 +13,7 @@ import { ConversationLink as SpaceLink } from './ConversationScope'
 import { cn } from '../../lib/utils'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
-import { presentConversationParts, progressTextIndexes, conversationWorkItems, isDebugDiagnostic } from './turnPresentation'
+import { presentConversationParts, progressTextIndexes, conversationWorkItems, historicalRetryWaits, isDebugDiagnostic } from './turnPresentation'
 import { ConversationToolGroup, ConversationToolStep } from './ConversationToolStep'
 import { Button } from '../../components/ui/button'
 import { useConversationDisclosure } from '../../components/ai-elements/conversation'
@@ -63,14 +64,19 @@ export function ConversationTurn({
   /** The Room is already showing the dependency wait above this turn. */
   paused?: boolean
 }) {
-  const presentedParts = presentConversationParts(turn.parts)
   const { t } = useAppTranslation()
+  const historicalWaits = historicalRetryWaits(turn.parts, turn.state === 'done' || turn.state === 'failed')
+  const presentedParts = presentConversationParts(turn.parts, historicalWaits)
   const [disclosure, setDisclosure] = useConversationDisclosure(turn.run_id)
   const { work: showWork, diagnostics: showDiagnostics, tools: expanded } = disclosure
   const onExpand = (id: string, open: boolean) => {
     setDisclosure(current => ({ ...current, tools: { ...current.tools, [id]: open } }))
   }
-  const debugText = [...new Set(turn.parts.filter(isDebugDiagnostic).flatMap(part => part.type === 'diagnostic' ? part.text.split('\n') : []))].join('\n')
+  const debugText = [...new Set(turn.parts.flatMap(part => {
+    if (part.type !== 'diagnostic') return []
+    if (historicalWaits.has(part.index)) return [diagnosticText(part, t)]
+    return isDebugDiagnostic(part) ? part.text.split('\n') : []
+  }))].join('\n')
   const subagents = presentedParts.filter(part => part.type === 'subagent')
   const childTools = new Map<string, Extract<TurnPart, { type: 'tool_call' }>[]>()
   for (const part of presentedParts) {
@@ -94,7 +100,7 @@ export function ConversationTurn({
   // what is happening.
   const stepsOpen = working || blocked || turn.state === 'failed' || showWork
   return (
-    <ConversationFilePreview key={turn.run_id} runId={turn.run_id}><Message from="assistant" className={cn('gap-1.5', className)}>
+    <ConversationFilePreview key={turn.run_id} runId={turn.run_id} outputs={turn.outputs ?? (working || blocked ? [] : undefined)} allowLegacyOutputs={!working && !blocked}><Message from="assistant" className={cn('gap-1.5', className)}>
       <MessageContent className="w-full gap-2">
         <RunModelLabel model={turn.model_selection} />
         {/*
@@ -123,10 +129,10 @@ export function ConversationTurn({
               if (progress.has(part.index)) {
                 if (!stepsOpen) return null
                 return <div key={part.index} className="my-1 border-l-2 border-border pl-3 text-sm text-muted-foreground">
-                  <MessageResponse>{part.text}</MessageResponse>
+                  <MarkdownOutputScope outputRef={part.output_ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>
                 </div>
               }
-              return <MessageResponse key={part.index}>{part.text}</MessageResponse>
+              return <MarkdownOutputScope key={part.index} outputRef={part.output_ref}><MessageResponse>{part.text}</MessageResponse></MarkdownOutputScope>
             }
             if (part.type === 'action_preview' || part.type === 'reasoning') return null
             const attention = part.type === 'diagnostic' && (part.level === 'warning' || part.level === 'error')
@@ -136,7 +142,7 @@ export function ConversationTurn({
                 parts={subagents} toolsByChild={childTools} expanded={expanded} onExpand={onExpand}
                 settled={!working && !blocked} />
             }
-            if (part.type === 'tool_call') return <ConversationToolStep key={part.call_id ?? part.index} part={part} expanded={expanded} onExpand={onExpand} settled={turn.state === 'done' || turn.state === 'failed'} />
+            if (part.type === 'tool_call') return <ConversationToolStep key={part.index} part={part} expanded={expanded} onExpand={onExpand} settled={turn.state === 'done' || turn.state === 'failed'} />
             return <TurnStep key={part.index} part={part} />
           })}
         </div>
@@ -185,20 +191,6 @@ export function ConversationTurn({
         </div>}
       </MessageContent>
     </Message></ConversationFilePreview>
-  )
-}
-
-/**
- * Under a reply that is a question for the person (`awaiting_answer`): the
- * runtime asked mid-turn, the turn ended on it, and the answer is the next
- * message. Done, not blocked — nothing is held open waiting for it.
- */
-export function AwaitingAnswerMarker() {
-  const { t } = useAppTranslation()
-  return (
-    <span className="mt-1 flex w-fit items-center gap-1.5 text-xs text-muted-foreground">
-      <CircleHelp className="size-3" /> {t('conversation_ui.turn.awaiting_answer')}
-    </span>
   )
 }
 

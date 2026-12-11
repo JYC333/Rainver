@@ -25,7 +25,6 @@ import {
   requiredString,
   resolveIdentity,
   sendRouteError,
-  toDbDate,
 } from "../routeUtils/common.js";
 import { requireInstanceAdmin } from "../routeUtils/access.js";
 import { enforceSources } from "./enforceSources.js";
@@ -38,6 +37,9 @@ import { SourceBackfillPlanningService } from "./sourceBackfillService.js";
 import { SourceChannelService } from "./channels/sourceChannelService.js";
 import { SourceProviderCatalogService } from "./catalog/sourceProviderCatalogService.js";
 
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { sourcePersonReads } from "./personReads.js";
+
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   registerSourceMonitorOperationRoutes(app,context);
   registerGmailRoutes(app,context);
@@ -45,20 +47,14 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   registerSourceRetrievalRoutes(app,context);
   registerBackfillOperationRoutes(app,context);
   registerSourceSubscriptionOperationRoutes(app,context);
+  for (const entry of Object.values(sourcePersonReads)) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context.config, request, reply),
+      () => entry.deps(dbPool(context.config), context.config));
+  }
   const repository = () => new PgSourcesRepository(dbPool(context.config), context.config);
   const backfills = () => new SourceBackfillPlanningService(dbPool(context.config), context.config);
   const channels = () => new SourceChannelService(dbPool(context.config), context.config);
   const catalog = () => new SourceProviderCatalogService(dbPool(context.config));
-
-  app.get("/api/v1/sources/providers", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await catalog().listPublicProviders());
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
   app.post('/api/v1/sources/channels',{config:{operation:'source.channel.create'}},async(request,reply)=>{
     const requestId=resolveRequestId(request);reply.header('cache-control','private, no-store');
@@ -75,7 +71,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     if (!identity) return reply;
     try {
       const q = query(request);
-      return reply.send(await channels().list(identity, { status: optionalString(q.status), providerKey: optionalString(q.provider_key) }));
+      return reply.send(await channels().list(identity, { status: optionalString(q.status), providerKey: optionalString(q.provider_key), connectionId: optionalString(q.source_connection_id) }));
     } catch (error) {
       return sendRouteError(reply, error);
     }
@@ -271,6 +267,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         projectId: optionalString(q.project_id),
         ruleId: optionalString(q.rule_id),
         relevance: optionalString(q.relevance),
+        excludeNotRelevant: q.exclude_not_relevant === "true",
         reviewStatus: optionalString(q.review_status),
         limit,
         offset,
@@ -289,6 +286,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       return reply.send(await postProcessing().listBriefings(identity, {
         connectionId: optionalString(q.channel_id),
         projectId: optionalString(q.project_id),
+        date: optionalString(q.date),
         limit,
         offset,
       }));
@@ -311,43 +309,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/sources/items", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(await repository().listItems(identity, {
-        libraryStatus: optionalString(q.library_status),
-        readStatus: optionalString(q.read_status),
-        contentState: optionalString(q.content_state),
-        connectionId: optionalString(q.connection_id),
-        itemType: optionalString(q.item_type),
-        libraryType: optionalString(q.library_type),
-        sourceDomain: optionalString(q.source_domain),
-        createdAfter: toDbDate(q.created_after),
-        occurredAfter: toDbDate(q.occurred_after),
-        q: optionalString(q.q),
-        limit,
-        offset,
-      }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
 
-  app.get("/api/v1/sources/items/:itemId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const item = await repository().getItem(identity, params(request).itemId ?? "");
-      if (!item) return reply.code(404).send({ detail: "Source item not found" });
-      return reply.send(item);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+
+
 
 
 
@@ -378,38 +343,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     const key=request.headers['idempotency-key'];const result=await(await operationRuntime(context.config)).execute('source.extraction.dispatch',body,sessionActor({spaceId:auth.spaceId,userId:auth.userId}),requestId,typeof key==='string'?key:undefined);return reply.code(result.http_status).send(result.body);
   });
 
-  app.get("/api/v1/sources/evidence", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(await repository().listEvidence(identity, {
-        status: optionalString(q.status),
-        evidenceType: optionalString(q.evidence_type),
-        sourceItemId: optionalString(q.source_item_id),
-        projectId: optionalString(q.project_id),
-        connectionId: optionalString(q.connection_id),
-        limit,
-        offset,
-      }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
 
-  app.get("/api/v1/sources/evidence/:evidenceId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const evidence = await repository().getEvidence(identity, params(request).evidenceId ?? "");
-      if (!evidence) return reply.code(404).send({ detail: "Evidence not found" });
-      return reply.send(evidence);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+
+
 
 
   app.get("/api/v1/sources/evidence-links", async (request, reply) => {
@@ -431,29 +368,6 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-
-  app.get("/api/v1/sources/project-items", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(await repository().listProjectItems(identity, {
-        projectId: requiredString(q.project_id, "project_id"),
-        sourceChannelId: optionalString(q.source_channel_id),
-        itemType: optionalString(q.item_type),
-        sourceDomain: optionalString(q.source_domain),
-        matchedDate: optionalString(q.matched_date),
-        createdAfter: toDbDate(q.created_after),
-        occurredAfter: toDbDate(q.occurred_after),
-        q: optionalString(q.q),
-        limit,
-        offset,
-      }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
   app.get("/api/v1/sources/project-source-summary", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);

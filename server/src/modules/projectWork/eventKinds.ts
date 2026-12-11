@@ -44,6 +44,7 @@ export function registeredWorkEventKinds(): readonly WorkEventKindDefinition[] {
 }
 
 function registerCoreWorkEventKinds(): void {
+  registerWorkEventKind({ kind: "opportunity.matched", subjects: ["activity"], owner: "phd_application" });
   const taskKinds: readonly ProjectWorkEventKind[] = [
     "task.created",
     "task.content_changed",

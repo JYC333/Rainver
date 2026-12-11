@@ -40,6 +40,13 @@ export const memoryEntries = pgTable("memory_entries", {
 	createdBy: varchar("created_by", { length: 64 }),
 	approvedBy: varchar("approved_by", { length: 64 }),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `memory_entries_access_revision` trigger (migration 0044) on any change of its Space, scope, owner, subject, Agent, Project, visibility, access level, sensitivity, status, deletion or content, by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 	version: integer().notNull(),
 	accessCount: integer("access_count").notNull(),
 	lastAccessedAt: timestamp("last_accessed_at", { withTimezone: true, mode: 'string' }),

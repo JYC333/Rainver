@@ -5,14 +5,10 @@ import { sourcesApi } from '../../api/client'
 import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Card, CardTitle } from '../../components/ui/card'
+import { useAppTranslation } from '../../i18n'
+import { formatBytes } from '../../i18n/format'
 import { errMsg } from '../../lib/utils'
 import type { CustomSourceInstanceRunnerSettings } from '../../types/api'
-
-function bytesLabel(value: number): string {
-  if (value >= 1024 * 1024) return `${Math.round(value / (1024 * 1024))} MB`
-  if (value >= 1024) return `${Math.round(value / 1024)} KB`
-  return `${value} B`
-}
 
 function msLabel(value: number): string {
   if (value >= 1000) return `${Math.round(value / 1000)} s`
@@ -24,6 +20,7 @@ function AvailabilityBadge({ available }: { available: boolean }) {
 }
 
 export function SourceExecutionSettingsPanel() {
+  useAppTranslation()
   const [settings, setSettings] = useState<CustomSourceInstanceRunnerSettings | null>(null)
   const [draftRunnerEnabled, setDraftRunnerEnabled] = useState<boolean | null>(null)
   const [loading, setLoading] = useState(false)
@@ -137,11 +134,11 @@ export function SourceExecutionSettingsPanel() {
             </div>
             <div className="rounded-md border border-border p-3">
               <div className="text-xs text-muted-foreground">Output max</div>
-              <div className="mt-1 text-sm font-medium">{bytesLabel(settings.output_bytes_max)}</div>
+              <div className="mt-1 text-sm font-medium">{formatBytes(settings.output_bytes_max)}</div>
             </div>
             <div className="rounded-md border border-border p-3">
               <div className="text-xs text-muted-foreground">Log max</div>
-              <div className="mt-1 text-sm font-medium">{bytesLabel(settings.log_bytes_max)}</div>
+              <div className="mt-1 text-sm font-medium">{formatBytes(settings.log_bytes_max)}</div>
             </div>
             <div className="rounded-md border border-border p-3">
               <div className="text-xs text-muted-foreground">File count max</div>

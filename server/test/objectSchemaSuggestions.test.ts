@@ -3,7 +3,7 @@ import { scanObjectSchemaSuggestions } from "../src/modules/ontology/objectSchem
 import type { QueryResult, Queryable } from "../src/modules/routeUtils/common.js";
 
 class FakeObjectSchemaSuggestionDb implements Queryable {
-  async query<Row = Record<string, unknown>>(sql: string): Promise<QueryResult<Row>> {
+  async query<Row = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<Row>> {
     // Ignore quoted enum/string literals (for example the canonical access
     // predicate's `'summary'` level) while still rejecting raw content column
     // selections such as `SELECT content`.
@@ -54,11 +54,31 @@ class FakeObjectSchemaSuggestionDb implements Queryable {
         rowCount: 6,
       };
     }
-    if (/FROM provenance_links pl/.test(sql)) {
+    // The whole-lineage gate (`objectSourceLineage`): every usage object
+    // resolves by its root row; `summary-hidden` was drawn (through a Run
+    // record) with the restricted connection pinned, `source-hidden` names it
+    // in its Source metadata, and `claim-hidden` cites it.
+    if (/FROM space_objects so LEFT JOIN sources s/.test(sql)) {
+      const ids = (params?.[1] ?? []) as string[];
       return {
-        rows: [{ target_id: "summary-hidden", source_connection_id: "source-restricted" }] as Row[],
-        rowCount: 1,
+        rows: ids.map((id) => {
+          const type = id.startsWith("claim") ? "claim" : id.startsWith("source") ? "source" : "knowledge_item";
+          return {
+            id,
+            object_type: type,
+            source_row: type === "source" ? id : null,
+            metadata_json: id === "source-hidden" ? { source_connection_id: "source-restricted" } : type === "source" ? {} : null,
+          };
+        }) as Row[],
+        rowCount: ids.length,
       };
+    }
+    if (/FROM provenance_links/.test(sql)) {
+      const ids = (params?.[2] ?? []) as string[];
+      const rows = ids.includes("summary-hidden")
+        ? [{ target_id: "summary-hidden", source_type: "run", source_id: "run-1", evidence_json: { source_connection_ids: ["source-restricted"] } }]
+        : [];
+      return { rows: rows as Row[], rowCount: rows.length };
     }
     if (/FROM source_connections/.test(sql)) {
       return {
@@ -105,7 +125,9 @@ class FakeObjectSchemaSuggestionDb implements Queryable {
           {
             claim_id: "claim-hidden",
             source_connection_id: "source-restricted",
-            source_metadata_json: {},
+            source_object_id: null,
+            source_ref_type: null,
+            source_ref_id: null,
           },
         ] as Row[],
         rowCount: 1,
@@ -114,12 +136,8 @@ class FakeObjectSchemaSuggestionDb implements Queryable {
     if (/FROM sources s/.test(sql)) {
       return {
         rows: [
-          { object_id: "source-1", object_profile: "paper", metadata_json: {} },
-          {
-            object_id: "source-hidden",
-            object_profile: "email",
-            metadata_json: { source_connection_id: "source-restricted" },
-          },
+          { object_id: "source-1", object_profile: "paper" },
+          { object_id: "source-hidden", object_profile: "email" },
         ] as Row[],
         rowCount: 2,
       };
@@ -189,8 +207,8 @@ describe("scanObjectSchemaSuggestions", () => {
 
 describe("scanObjectSchemaSuggestions on kinds without a usage loader", () => {
   class WithSourceItemKindDb extends FakeObjectSchemaSuggestionDb {
-    override async query<Row = Record<string, unknown>>(sql: string) {
-      const base = await super.query<Row>(sql);
+    override async query<Row = Record<string, unknown>>(sql: string, params?: unknown[]) {
+      const base = await super.query<Row>(sql, params);
       if (!/FROM space_object_profiles/.test(sql)) return base;
       return {
         rows: [

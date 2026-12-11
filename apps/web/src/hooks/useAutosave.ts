@@ -28,14 +28,16 @@ export function useAutosave(
   const onSaveRef = useRef(onSave)
   onSaveRef.current = onSave
 
+  const cancelScheduledSave = useCallback(() => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = null
+  }, [])
+
   // Saves can overlap (a debounce, Cmd/Ctrl+S, a flush); "saved" waits for
   // the last of them rather than the first to finish.
   const inFlightRef = useRef(0)
   const performSave = useCallback(async () => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
+    cancelScheduledSave()
     inFlightRef.current += 1
     setState('saving')
     try {
@@ -46,7 +48,7 @@ export function useAutosave(
       inFlightRef.current -= 1
       setState('error')
     }
-  }, [])
+  }, [cancelScheduledSave])
 
   const scheduleSave = useCallback(() => {
     setState('dirty')
@@ -78,5 +80,5 @@ export function useAutosave(
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [performSave])
 
-  return { state, setState, scheduleSave, performSave }
+  return { state, setState, scheduleSave, performSave, cancelScheduledSave }
 }

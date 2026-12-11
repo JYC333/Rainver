@@ -8,7 +8,9 @@ import {
 // Runtime imports name their own files, not the retrieval barrel: registries register this adapter at
 // module load, so this module must stay outside the import cycle the barrel belongs to.
 import { RetrievalRegistry } from "../retrieval/registry.js";
-import { sourceConnectionIdsFromSourceRefs } from "../retrieval/sourcePolicy.js";
+import { noteCaptureReadableTargets } from "../retrieval/sourcePolicy.js";
+import { citedSourceLineages } from "../retrieval/objectSourceConnections.js";
+import { withReadSnapshot } from "../routeUtils/common.js";
 
 const PROJECT_PUBLIC_SUMMARY_OBJECT_TYPES = ["project_public_summary"] as const;
 
@@ -26,6 +28,11 @@ interface ProjectPublicSummaryProjectionRow {
   published_at: Date | string | null;
 }
 
+type ProjectPublicSummaryReadRow = ProjectPublicSummaryProjectionRow & {
+  publication_id: string;
+  source_draft_version: number;
+};
+
 /**
  * Projects domain adapter for the shared zero-LLM retrieval engine.
  *
@@ -41,6 +48,8 @@ export const projectRetrievalAdapter: RetrievalDomainAdapter = {
   async loadCanonical(db, spaceId, _objectType, objectId): Promise<CanonicalObject | null> {
     const row = await loadSummaryRow(db, spaceId, objectId);
     if (!row || row.status !== "active") return null;
+    const [lineage] = await citedSourceLineages(db, spaceId, [row.source_refs_json]);
+    if (!lineage) return null;
     const topics = stringArray(row.topics_json);
     const highlights = stringArray(row.highlights_json);
     return {
@@ -62,17 +71,22 @@ export const projectRetrievalAdapter: RetrievalDomainAdapter = {
         topics.join("\n"),
         highlights.join("\n"),
       ]),
-      sourceConnectionIds: sourceConnectionIdsFromSourceRefs(row.source_refs_json),
+      // The published version's whole cited lineage; one that cannot be verified is not projected.
+      sourceConnectionIds: lineage.connections,
+      summaryPublication: {
+        publication_id: row.publication_id,
+        source_draft_version: Number(row.source_draft_version),
+      },
       updatedAt: summaryIsoOrNull(row.published_at),
     };
   },
 
-  async revalidate(db, spaceId, _objectType, objectId): Promise<RevalidatedObject | null> {
-    return (await revalidateProjectSummaries(db, spaceId, [objectId])).get(objectId) ?? null;
+  async revalidate(db, spaceId, _objectType, objectId, viewerUserId): Promise<RevalidatedObject | null> {
+    return (await revalidateProjectSummaries(db, spaceId, [objectId], viewerUserId)).get(objectId) ?? null;
   },
 
-  async revalidateMany(db, spaceId, _objectType, objectIds): Promise<Map<string, RevalidatedObject>> {
-    return revalidateProjectSummaries(db, spaceId, objectIds);
+  async revalidateMany(db, spaceId, _objectType, objectIds, viewerUserId): Promise<Map<string, RevalidatedObject>> {
+    return revalidateProjectSummaries(db, spaceId, objectIds, viewerUserId);
   },
 
   async listObjectIds(db, spaceId): Promise<RetrievalObjectRef[]> {
@@ -101,11 +115,17 @@ async function revalidateProjectSummaries(
   db: Parameters<RetrievalDomainAdapter["revalidate"]>[0],
   spaceId: string,
   projectIds: readonly string[],
+  viewerUserId: string,
 ): Promise<Map<string, RevalidatedObject>> {
   const ids = uniqueIds(projectIds);
   if (ids.length === 0) return new Map();
-  const result = await db.query<ProjectPublicSummaryProjectionRow>(
+  // The version, the lineage of what it cites and the Notes on the way, from one snapshot (as the Knowledge and
+  // Memory adapters read theirs): an edit between them never pairs one version's text with another's lineage.
+  return withReadSnapshot(db, async (db) => {
+  const result = await db.query<ProjectPublicSummaryReadRow>(
     `SELECT pub.project_id,
+            pub.id AS publication_id,
+            pub.source_draft_version,
             p.name,
             p.description,
             p.current_focus,
@@ -125,29 +145,46 @@ async function revalidateProjectSummaries(
         AND p.status = 'active'`,
     [spaceId, ids],
   );
+  // The published version's citations, read in the same statement, and the whole lineage they carry now
+  // (`citedSourceLineages`: through any cited Note, Memory entry or Artifact). A version whose lineage cannot
+  // be verified is dropped, and so is one carrying a Note whose captured text the viewer may not read.
+  const lineages = await citedSourceLineages(db, spaceId, result.rows.map((row) => row.source_refs_json));
+  const notes = [...new Set(lineages.flatMap((found) => found?.notes ?? []))];
+  const readableNotes = notes.length ? await noteCaptureReadableTargets(db, spaceId, "note", notes, { viewerUserId }) : new Set<string>();
   return new Map(
-    result.rows.map((row) => [
-      row.project_id,
-      {
+    result.rows.flatMap((row, index) => {
+      const lineage = lineages[index];
+      if (!lineage || !lineage.notes.every((note) => readableNotes.has(note))) return [];
+      const topics = stringArray(row.topics_json);
+      return [[row.project_id, {
+        sourceConnectionIds: lineage.connections,
         title: row.name,
+        exactAliases: topics,
+        summaryPublication: {
+          publication_id: row.publication_id,
+          source_draft_version: row.source_draft_version,
+        },
         text: joinText([
           row.current_focus,
           row.summary_text,
-          stringArray(row.topics_json).join("\n"),
+          topics.join("\n"),
           stringArray(row.highlights_json).join("\n"),
         ]),
-      },
-    ]),
+      }] as const];
+    }),
   );
+  });
 }
 
 async function loadSummaryRow(
   db: Parameters<RetrievalDomainAdapter["loadCanonical"]>[0],
   spaceId: string,
   projectId: string,
-): Promise<ProjectPublicSummaryProjectionRow | null> {
-  const result = await db.query<ProjectPublicSummaryProjectionRow>(
+): Promise<ProjectPublicSummaryReadRow | null> {
+  const result = await db.query<ProjectPublicSummaryReadRow>(
     `SELECT pub.project_id,
+            pub.id AS publication_id,
+            pub.source_draft_version,
             p.name,
             p.description,
             p.current_focus,

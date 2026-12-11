@@ -13,8 +13,15 @@ export interface RichTextSnapshot {
 
 export interface RichTextEditorHandle {
   getSnapshot: () => RichTextSnapshot
+  getPlainText: () => string
   focus: () => void
 }
+
+export interface InlineNoteLink { id: string; label: string; href: string }
+export type InlineNoteLinkSearch = (query: string, blocksOnly: boolean, signal: AbortSignal) => Promise<InlineNoteLink[]>
+export interface InlineNoteBlock { label: string; sourceBlockId: string }
+export interface ManuscriptNote { id: string; title: string }
+export type InlineBlockLoad = (noteId: string, signal: AbortSignal) => Promise<InlineNoteBlock[]>
 
 export interface RichTextEditorProps {
   initialContent: RichTextDocument
@@ -25,6 +32,12 @@ export interface RichTextEditorProps {
    */
   variant?: 'default' | 'notes' | 'page'
   className?: string
+  noteTools?: { scope: string; reading: boolean; onReadingChange: (reading: boolean) => void; openNotes?: ManuscriptNote[] }
+  targetBlockId?: string
+  inlineNoteLinks?: { scope: string; search: InlineNoteLinkSearch; loadBlocks: InlineBlockLoad }
+  onNoteLinkGesture?: (event: MouseEvent) => boolean
+  onCopyBlockLink?: (blockId: string, pinned?: boolean) => void
+  onMissingBlock?: () => void
   /** Fired on user-driven content edits (not when content is set programmatically). */
   onChange?: () => void
 }

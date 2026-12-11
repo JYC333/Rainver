@@ -12,7 +12,7 @@ export async function recordWorkspaceLanding(db:Queryable,integrationId:string){
    'target_ref',m.target_ref,'landed_commit',COALESCE(m.merged_commit,m.onto_commit),
    'publication_status',m.status,'cleanup_key','source-g'||m.generation::text))
   WHERE m.id=$1 AND m.status IN ('merged','no_changes') AND m.base_commit IS NOT NULL AND m.source_commit IS NOT NULL
-   AND NOT(m.detail_json ? 'lifecycle')`,[integrationId]);
+   AND NOT(m.detail_json ? 'lifecycle') AND NOT(m.detail_json ? 'adopted_by_integration_id')`,[integrationId]);
 }
 
 /** Called beside cleanup persistence, never sends Git commands. A completed
@@ -47,7 +47,8 @@ export async function backfillWorkspaceLifecycle(db:Queryable,workspaceId:string
   WHERE m.workspace_id=$1 AND m.status IN ('merged','no_changes','verifying') AND c.state IN ('integrated','no_changes')
    AND m.base_commit IS NOT NULL AND m.source_commit IS NOT NULL
    AND m.generation=c.generation AND m.base_commit=c.base_commit
-   AND (m.source_commit=c.source_commit OR m.task_commit=c.source_commit AND m.task_commit=m.merged_commit) AND NOT(m.detail_json ? 'lifecycle') ORDER BY m.completed_at,m.id LIMIT 32`,[workspaceId])).rows;
+   AND (m.source_commit=c.source_commit OR m.task_commit=c.source_commit AND m.task_commit=m.merged_commit)
+   AND NOT(m.detail_json ? 'lifecycle') AND NOT(m.detail_json ? 'adopted_by_integration_id') ORDER BY m.completed_at,m.id LIMIT 32`,[workspaceId])).rows;
  let recorded=0;
  for(const row of rows){
   if(row.status==='verifying'&&!(await settleLegacyCleanupPublication(db,row.change_set_id)).settleLegacy)continue;

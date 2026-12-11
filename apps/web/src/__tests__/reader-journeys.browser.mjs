@@ -1206,6 +1206,44 @@ test('main Reading arrival chip matches the reported material card without addin
 });
 
 
+test('Briefing article navigation stays inside the selected day on desktop and mobile', async () => {
+  const output = process.env.READER_BRIEFING_OUT ?? '/tmp/reader-briefing-browser'
+  mkdirSync(output, { recursive: true })
+  for (const { width, theme, locale } of [
+    { width: 1280, theme: 'dark', locale: 'en' },
+    { width: 390, theme: 'light', locale: 'zh-CN' },
+  ]) {
+    const page = await newPage(makeServer(), { width, theme, locale })
+    const date = '2026-07-07'
+    const day = `/spaces/${spaceId}/library/digests/reader-source/${date}`
+    try {
+      await page.route(`**/api/v1/sources/briefings/reader-source/${date}`, route => route.fulfill({ json: {
+        date, connection_name: 'Synthetic briefing', digests: [], item_summaries: [],
+        item_decisions: ['item-1', 'item-2'].map((id, index) => ({
+          id, source_item_id: id, relevance: index ? 'maybe' : 'relevant', confidence: null,
+          item: { title: `Synthetic article ${id}` },
+        })),
+      } }))
+      await page.goto(`${baseUrl}${day}`)
+      const article = page.getByRole('link', { name: 'Synthetic article item-1' })
+      await article.waitFor()
+      await page.screenshot({ path: join(output, `${locale}-${width}-briefing.png`), animations: 'disabled' })
+      await article.click()
+      await page.locator('.reader-surface p').first().waitFor()
+      const next = page.getByRole('link', { name: locale === 'en' ? 'Next item' : '下一篇' })
+      await next.waitFor()
+      assert.equal(await next.getAttribute('href'), `${day}/items/item-2`)
+      await page.screenshot({ path: join(output, `${locale}-${width}-article.png`), animations: 'disabled' })
+      await next.click()
+      await page.waitForURL(`**${day}/items/item-2`)
+      await page.getByRole('link', { name: 'Synthetic briefing' }).click()
+      await article.waitFor()
+    } finally {
+      await page.context().close()
+    }
+  }
+})
+
 test('Version history — header entry, retained body, read-only state and return in both themes and languages', async () => {
   const output = process.env.READER_HISTORY_OUT ?? '/tmp/reader-history-browser'
   mkdirSync(output, { recursive: true })
@@ -1546,3 +1584,74 @@ test('Overview sections stay concise and full analyses return to the same topic 
   }finally{await page.context().close()}
  }
 })
+
+for (const width of [1280, 390]) {
+  test(`Reader selection saves a Project Note (${width}px)`, async () => {
+    const base = makeServer()
+    const passage = 'The original paper describes a stable citation workflow.'
+    const second = 'The next paragraph introduces the measurements.'
+    const doc = markdownToReaderDocument(`${passage}\n\n${second}\n\n| Measure | Outcome |\n| --- | --- |\n| Stable | Confirmed |`)
+    const artifact = 'paper-original'
+    let saved
+    const fixture = {
+      route(route) {
+        const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
+        if (path === '/reader/documents/source_item/paper') {
+          return route.fulfill({ json: {
+            ...documentFor('paper', doc),
+            project_id: 'test-project', artifact_id: artifact, can_capture_excerpt: true,
+          } })
+        }
+        if (path === '/reader/source-items/paper/records') {
+          return route.fulfill({ json: {
+            items: [], original: { snapshot_id: 'paper-original-snapshot', artifact_id: artifact, role: 'original', captured_at: now },
+            original_availability: 'retained', next_offset: null,
+          } })
+        }
+        if (path.endsWith('/reading/items/paper/favorite')) {
+          return route.fulfill({ json: { item_id: 'paper', favorite: false } })
+        }
+        if (path === '/actions/knowledge.note.jot') {
+          saved = route.request().postDataJSON()
+          return route.fulfill({ status: 201, json: { status: 'succeeded', data: { id: 'excerpt-note', space_id: spaceId } } })
+        }
+        if (path === '/knowledge/notes/excerpt-note') {
+          return route.fulfill({ json: { id: 'excerpt-note' } })
+        }
+        return base.route(route)
+      },
+    }
+    const page = await newPage(fixture, { width })
+    page.setDefaultTimeout(12_000)
+    try {
+      await openItem(page, 'paper', '?projectId=test-project')
+      const surface = page.locator('.reader-surface')
+      await surface.locator('table').waitFor()
+      await surface.evaluate(el => {
+        const start = el.querySelector('p').firstChild
+        const end = el.querySelector('td p').firstChild
+        const range = document.createRange()
+        range.setStart(start, 4)
+        range.setEnd(end, end.textContent.length)
+        const selection = window.getSelection()
+        selection.removeAllRanges()
+        selection.addRange(range)
+      })
+      const save = page.getByRole('button', { name: 'Save selection to Project Notes' })
+      await save.waitFor()
+      const bounds = await save.boundingBox()
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width)
+      const shots = process.env.NOTES_REFERENCE_SHOTS
+      if (shots) await page.screenshot({ path: `${shots}/reader-project-excerpt-${width}.png` })
+      await save.click()
+      await page.getByText('Excerpt saved to Project Notes').waitFor()
+      assert.deepEqual(saved.reader_excerpt, { item_id: 'paper', artifact_id: artifact })
+      assert.equal(saved.project_id, 'test-project')
+      assert.equal(saved.text, [passage.slice(4), second, 'Measure', 'Outcome', 'Stable'].join('\n'))
+      await page.getByRole('button', { name: 'Open note', exact: true }).click()
+      await page.waitForURL(new RegExp(`/spaces/${spaceId}/projects/test-project/notes/excerpt-note$`))
+    } finally {
+      await page.context().close()
+    }
+  })
+}

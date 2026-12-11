@@ -370,7 +370,7 @@ describe("Leaf domain repository behavior", () => {
       sourceChannelId: null,
       itemType: null,
       sourceDomain: null,
-      matchedDate: null,
+      matchedDayBounds: null,
       createdAfter: null,
       occurredAfter: null,
       q: null,
@@ -499,6 +499,8 @@ describe("Leaf domain repository behavior", () => {
     let activityUpdateSql = "";
     let activityUpdateParams: readonly unknown[] | null = null;
     const db = new FakeDb((sql, params) => {
+      if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
+      if (sql === "SELECT txid_current()::text AS id") return [{ id: "1" }];
       if (sql.includes("FROM activity_records")) return [activityRow()];
       if (sql.includes("FROM retrieval_aliases")) return [];
       if (sql.includes("FROM retrieval_chunks")) {
@@ -922,6 +924,13 @@ describe("Leaf domain repository behavior", () => {
         expect(params).toEqual(["space-1", "user-1", "claim-1"]);
         return [objectRelationRow({ id: "claim-relation-1" })];
       }
+      // The relation's evidence summary needs every object it names read in full (`readableRelationRows`).
+      if (norm.includes("AS level FROM space_objects so")) return (params[1] as string[]).map(id => ({ id, level: "full" }));
+      // The relation's own Source lineage (`readableObjectLineage`): drawn from no claim or object.
+      if (norm.startsWith("SELECT id, source_claim_id, source_object_id FROM object_relations")) return (params[1] as string[]).map(id => ({ id, source_claim_id: null, source_object_id: null }));
+      // Each end's own Source lineage: claims with no evidence carry none.
+      if (norm.includes("FROM space_objects so LEFT JOIN sources s")) return (params[1] as string[]).map(id => ({ id, object_type: "claim", source_row: null, metadata_json: null }));
+      if (norm.includes("FROM claim_sources WHERE")) return [];
       throw new Error(`unexpected SQL: ${sql}`);
     });
 
@@ -950,6 +959,12 @@ describe("Leaf domain repository behavior", () => {
         expect(params).toEqual(["space-1", "user-1", "claim-1"]);
         return [objectRelationRow()];
       }
+      if (norm.includes("AS level FROM space_objects so")) return (params[1] as string[]).map(id => ({ id, level: "full" }));
+      // The relation's own Source lineage (`readableObjectLineage`): drawn from no claim or object.
+      if (norm.startsWith("SELECT id, source_claim_id, source_object_id FROM object_relations")) return (params[1] as string[]).map(id => ({ id, source_claim_id: null, source_object_id: null }));
+      // Each end's own Source lineage: claims with no evidence carry none.
+      if (norm.includes("FROM space_objects so LEFT JOIN sources s")) return (params[1] as string[]).map(id => ({ id, object_type: "claim", source_row: null, metadata_json: null }));
+      if (norm.includes("FROM claim_sources WHERE")) return [];
       throw new Error(`unexpected SQL: ${sql}`);
     });
 
@@ -967,6 +982,12 @@ describe("Leaf domain repository behavior", () => {
         expect(params).toEqual(["space-1", "user-1"]);
         return [objectRelationRow({ from_object_id: "project-1", from_object_type: "project", to_object_type: "claim" })];
       }
+      if (norm.includes("AS level FROM space_objects so")) return (params[1] as string[]).map(id => ({ id, level: "full" }));
+      // The relation's own Source lineage (`readableObjectLineage`): drawn from no claim or object.
+      if (norm.startsWith("SELECT id, source_claim_id, source_object_id FROM object_relations")) return (params[1] as string[]).map(id => ({ id, source_claim_id: null, source_object_id: null }));
+      // Each end's own Source lineage: claims with no evidence carry none.
+      if (norm.includes("FROM space_objects so LEFT JOIN sources s")) return (params[1] as string[]).map(id => ({ id, object_type: "claim", source_row: null, metadata_json: null }));
+      if (norm.includes("FROM claim_sources WHERE")) return [];
       throw new Error(`unexpected SQL: ${sql}`);
     });
 
@@ -986,6 +1007,12 @@ describe("Leaf domain repository behavior", () => {
     const db = new FakeDb((sql, params) => {
       seenSql.push(sql);
       const norm = sql.replace(/\s+/g, " ");
+      if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
+      if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
+      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) {
+        expect(params).toEqual(["space-1", ["note-1"], "user-1"]);
+        return [];
+      }
       if (norm.includes("count(DISTINCT n.object_id)")) {
         expect(sql).toContain("LEFT JOIN note_collection_items nci_filter");
         expect(sql).toContain("nci_filter.space_id = n.space_id");
@@ -1016,13 +1043,16 @@ describe("Leaf domain repository behavior", () => {
     });
 
     expect(out).toMatchObject({ total: 1 });
-    expect(seenSql).toHaveLength(2);
+    expect(seenSql.filter(sql => /FROM\s+notes n\b/.test(sql))).toHaveLength(2);
   });
 
   it("rejects note statuses outside the note lifecycle", async () => {
     let updateCount = 0;
     const db = new FakeDb((sql) => {
       const norm = sql.replace(/\s+/g, " ");
+      if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
+      if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
+      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
       // The one write check reads the object's own visibility and owner before
       // any update: readable is not writable.
@@ -1048,6 +1078,9 @@ describe("Leaf domain repository behavior", () => {
     const db = new FakeDb((sql, params) => {
       seenSql.push(sql);
       const norm = sql.replace(/\s+/g, " ");
+      if (sql.includes("SELECT target_id, source_type, source_id, evidence_json FROM provenance_links")) return [];
+      if (sql.includes("FROM space_objects so LEFT JOIN sources s")) return [{ id: "note-1", object_type: "note", source_row: null, metadata_json: {} }];
+      if (norm.startsWith("SELECT DISTINCT pl.target_id FROM provenance_links pl")) return [];
       if (norm.includes("FROM notes n")) return [noteRow()];
       if (norm.includes("SELECT so.visibility, so.owner_user_id, so.primary_project_id")) {
         return [{ visibility: "space_shared", owner_user_id: null, primary_project_id: null, effective_access_level: "full" }];

@@ -1,4 +1,6 @@
 import {registerProjectLiveUpdates} from './liveUpdates.js';
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { projectPersonReads } from "./personReads.js";
 import {registerProjectAgentRoutes} from './projectAgentRoutes.js';
 import {registerProjectSourceProposalOperationRoutes} from './sourceProposalOperationRoutes.js';
 import {registerProjectCorpusOperationRoutes} from './corpusOperationRoutes.js';
@@ -11,7 +13,7 @@ import { operationRuntime } from '../systemActions/operations/runtime.js';
 import { sessionActor } from '../systemActions/operations/actor.js';
 import { OperationError } from '../systemActions/operations/errors.js';
 import { registerMonitoringRoutes } from "./monitoring/routes.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import {
   dbPool,
@@ -25,7 +27,6 @@ import {
   resolveIdentity,
   sendRouteError,
 } from "../routeUtils/common.js";
-import { projectReaders } from "./access.js";
 import { ProjectCorpusRepository } from "./corpusRepository.js";
 import { PgProjectRepository } from "./repository.js";
 import { ProjectSourceBindingService } from "./projectSourceBindingService.js";
@@ -80,7 +81,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     try {
       const p = params(request);
       const q=query(request),limit=q.limit===undefined?100:Number(q.limit);
-      const items=await operations().list(identity,requiredString(p.projectId,"project_id"),{limit,after_id:optionalString(q.after_id)??undefined});
+      const kind = q.kind;
+      if (kind !== undefined && (typeof kind !== "string" || !kind.trim() || kind.length > 32))
+        throw new HttpError(422, "Invalid operation kind");
+      const items=await operations().list(identity,requiredString(p.projectId,"project_id"),{limit,after_id:optionalString(q.after_id)??undefined,kind});
       if(items.length===limit)reply.header("X-Next-Cursor",items[items.length-1]!.id);
       return reply.send(items);
     } catch (error) {
@@ -99,28 +103,10 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/projects/:projectId/sources/bindings", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      const q = query(request);
-      return reply.send(await sourceBindings().listBindings(identity, { projectId: requiredString(p.projectId, "project_id"), sourceChannelId: optionalString(q.source_channel_id) }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.sourceBindings,
+    (request, reply) => resolveIdentity(context.config, request, reply), () => dbPool(context.config));
 
-  app.get("/api/v1/projects/:projectId/sources/extraction-profiles", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const p = params(request);
-      return reply.send(await sourceBindings().listExtractionProfiles(identity, requiredString(p.projectId, "project_id")));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.sourceExtractionProfiles, (request, reply) => resolveIdentity(context.config, request, reply), sourceBindings);
 
   app.get("/api/v1/projects/:projectId/sources/health", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -137,65 +123,16 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.get("/api/v1/projects", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q, 50);
-      const status = optionalString(q.status);
-      if (status && !["active", "archived"].includes(status)) {
-        return reply.code(422).send({ detail: "status must be active or archived" });
-      }
-      return reply.send(await repository().list(identity, { status, limit, offset }));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.list, (request, reply) => resolveIdentity(context.config, request, reply), repository);
 
-  app.get("/api/v1/projects/public-summaries", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q, 50);
-      return reply.send(
-        await repository().listPublicSummaries(identity, {
-          limit,
-          offset,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.publicSummaries, (request, reply) => resolveIdentity(context.config, request, reply), repository);
 
 
 
 
-  app.get("/api/v1/projects/:projectId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const project = await repository().get(identity, params(request).projectId ?? "");
-      if (!project) return reply.code(404).send({ detail: "Project not found" });
-      return reply.send(project);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.get, (request, reply) => resolveIdentity(context.config, request, reply), repository);
 
-  app.get("/api/v1/projects/:projectId/public-summary", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const summary = await repository().getPublicSummary(identity, params(request).projectId ?? "");
-      if (!summary) return reply.code(404).send({ detail: "Project public summary not found" });
-      return reply.send(summary);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.publicSummary, (request, reply) => resolveIdentity(context.config, request, reply), repository);
 
   app.get("/api/v1/projects/:projectId/public-summary/editor", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -218,15 +155,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.get("/api/v1/projects/:projectId/summary", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().summary(identity, params(request).projectId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.summary, (request, reply) => resolveIdentity(context.config, request, reply), repository);
 
   app.get("/api/v1/projects/:projectId/corpus", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -253,45 +182,6 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  // Project membership = the project-level memory access ACL. List is open to
-  // any space member; add/remove require the project owner or a space owner/admin.
-  app.get("/api/v1/projects/:projectId/members", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().listMembers(identity, params(request).projectId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  /**
-   * Everyone who can read this Project.
-   *
-   * Distinct from `/members`, which is the Project-level memory ACL and omits
-   * the owner. This is the roster picker's candidate source: a Room's audience
-   * is chosen from it, and offering anyone outside it produces an invitation
-   * the server then refuses.
-   *
-   * The gate is the answer itself. A caller who is not among the readers
-   * cannot read the Project, and so gets the same 404 a Project that does not
-   * exist would give — no roster, and no signal that there was one.
-   */
-  app.get("/api/v1/projects/:projectId/readers", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = params(request).projectId ?? "";
-      const readers = await projectReaders(dbPool(context.config), identity.spaceId, projectId);
-      if (!readers.some((reader) => reader.user_id === identity.userId)) {
-        throw new HttpError(404, "Project not found");
-      }
-      return reply.send({ readers });
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
   // Folder listing/creation/update/deletion all live in the projectFolders
   // module under this same `/api/v1/projects/:projectId/folders` path.
 
@@ -300,59 +190,14 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   const attention = () => ProjectAttentionService.fromConfig(context.config);
   const overview = () => ProjectOverviewService.fromConfig(context.config);
 
-  app.get("/api/v1/projects/:projectId/brief-versions", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await kernel().listBriefVersions(identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  const identityOf = (request: FastifyRequest, reply: FastifyReply) => resolveIdentity(context.config, request, reply);
+  registerPersonReadRoute(app, projectPersonReads.members, identityOf, () => dbPool(context.config));
+  registerPersonReadRoute(app, projectPersonReads.readers, identityOf, () => dbPool(context.config));
+  registerPersonReadRoute(app, projectPersonReads.briefVersions, identityOf, kernel);
+  registerPersonReadRoute(app, projectPersonReads.activeBrief, identityOf, kernel);
+  registerPersonReadRoute(app, projectPersonReads.instructionVersions, identityOf, kernel);
+  registerPersonReadRoute(app, projectPersonReads.activeInstruction, identityOf, kernel);
+  registerPersonReadRoute(app, projectPersonReads.attention, identityOf, attention);
 
-  app.get("/api/v1/projects/:projectId/brief-versions/active", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await kernel().getActiveBriefVersion(identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/projects/:projectId/instruction-versions", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply); if (!identity) return reply;
-    try { return reply.send(await kernel().listInstructionVersions(identity, requiredString(params(request).projectId, "project_id"))); }
-    catch (error) { return sendRouteError(reply, error); }
-  });
-
-  app.get("/api/v1/projects/:projectId/instruction-versions/active", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply); if (!identity) return reply;
-    try { return reply.send(await kernel().getActiveInstructionVersion(identity, requiredString(params(request).projectId, "project_id"))); }
-    catch (error) { return sendRouteError(reply, error); }
-  });
-
-  app.get("/api/v1/projects/:projectId/attention", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await attention().listAttentionItems(identity, projectId, "personal"));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/projects/:projectId/overview", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await overview().getOverview(identity, projectId, "personal"));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  registerPersonReadRoute(app, projectPersonReads.overview, (request, reply) => resolveIdentity(context.config, request, reply), overview);
 }

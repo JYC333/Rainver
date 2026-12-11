@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { IdSchema, ISODateTimeSchema, SecretResponseGuards } from "./common.js";
 import { RoomSchema } from "./rooms.js";
+import { ConversationBackendOptionSchema } from "./memorySessions.js";
+import { RuntimeSessionConfigSelectionSchema } from "./hosts.js";
 
 /**
  * A Project's Agent list and its Rooms index.
@@ -98,11 +100,33 @@ const id = z.string().trim().min(1).max(36);
 const link = { project_id: id, agent_id: id };
 export const ProjectAgentReceiptSchema = z.object({ id, space_id: id, project_id: id, agent_id: id }).strict();
 
+export const ProjectAgentConversationDefaultSchema = z.object({
+  runtime_profile_id: IdSchema,
+  session_config: z.array(RuntimeSessionConfigSelectionSchema.extend({
+    category: z.literal("model"),
+    type: z.literal("select"),
+    value: z.string().max(1000),
+  })).max(1),
+}).strict();
+export type ProjectAgentConversationDefault = z.infer<typeof ProjectAgentConversationDefaultSchema>;
+
+export const ProjectAgentConversationDefaultResponseSchema = z.object({
+  conversation_default: ProjectAgentConversationDefaultSchema.nullable(),
+  options: z.array(ConversationBackendOptionSchema),
+  last_used_selection: ProjectAgentConversationDefaultSchema.optional(),
+}).strict();
+export type ProjectAgentConversationDefaultResponse = z.infer<typeof ProjectAgentConversationDefaultResponseSchema>;
+
 export const PROJECT_AGENT_OPERATION_SCHEMAS = {
   "project.agent.add": { input: z.object(link).strict(), output: ProjectAgentReceiptSchema },
   "project.agent.remove": { input: z.object(link).strict(), output: ProjectAgentReceiptSchema },
+  "project.agent.default_model.save": {
+    input: z.object({ ...link, conversation_default: ProjectAgentConversationDefaultSchema.nullable() }).strict(),
+    output: ProjectAgentReceiptSchema,
+  },
 } as const;
 export const PROJECT_AGENT_OPERATION_TITLES: Record<keyof typeof PROJECT_AGENT_OPERATION_SCHEMAS, string> = {
   "project.agent.add": "Add an existing Agent to a Project",
   "project.agent.remove": "Remove an Agent from a Project",
+  "project.agent.default_model.save": "Save an Agent's default model for new Project conversations",
 };

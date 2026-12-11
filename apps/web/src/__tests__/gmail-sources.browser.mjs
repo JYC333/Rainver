@@ -6,6 +6,8 @@ import { preview } from 'vite'
 import { phdPluginId, phdFrontendEntries } from './phd-plugin-fixture.mjs'
 import { gmailUiEn } from '../i18n/gmailUi.en.ts'
 import { gmailUiZhCN } from '../i18n/gmailUi.zh-CN.ts'
+import { shellUiEn } from '../i18n/shellUi.en.ts'
+import { shellUiZhCN } from '../i18n/shellUi.zh-CN.ts'
 
 // The built app's personal Gmail surfaces with synthetic APIs only (no Google,
 // no real mailbox): the Sources page entry beside its neighbours, the Access
@@ -49,7 +51,7 @@ async function mockApi(page) {
   const fixture = { configured: true, connections: [conn('conn-active', 'avery@example.test', 'active'), conn('conn-expired', 'avery.work@example.test', 'reauth_required'),
     conn('conn-old', 'old.address@example.test', 'disconnected')], selections: [legacySelection], readFailure: null, external: [], disconnects: [],
     monitors: [monitorRow('mon-1', 'Replies from the city about the permit', 'paused')], drafts: [draftRow], accepted: [], partial: true, agentRead: [],
-    digestTime: '09:00', digestStatus: 'paused', shared: [], audience: ['Avery', 'Morgan'] }
+    digestTime: '09:00', digestStatus: 'paused', applicationReauth: false, shared: [], audience: ['Avery', 'Morgan'], projectAutomationStatus: 'paused', projectStatusCalls: [] }
   await page.route('**/*', async route => {
     const url = new URL(route.request().url())
     if (!['127.0.0.1', 'localhost'].includes(url.hostname)) { fixture.external.push(url.href); return route.abort() }
@@ -60,6 +62,8 @@ async function mockApi(page) {
     const receipt = data => ok({ status: 'succeeded', data })
     if (path === '/me') return ok({ id: 'user-mail', name: 'Avery', email: 'avery@example.test', default_space_id: space.id, instance_role: 'member' })
     if (path === '/me/spaces') return ok([space])
+    if (path === '/me/connectors/wechat') return ok({ status: 'disconnected' })
+    if (path === '/me/connectors/browser') return ok({ paired: false, pairing: false, tab_origin: null })
     if (path === '/me/agent-attention' || path === '/me/agent-attention/snapshot') return ok({ type: 'attention.snapshot', seq: 1, version: 'f', unread_count: 0, notices: [], page: { items: [], total: 0, limit: 50, offset: 0 }, items: [], total: 0, limit: 50, offset: 0 })
     if (path === '/me/agent-attention/stream') return route.fulfill({ contentType: 'text/event-stream', body: '' })
     if (path === '/plugins/effective') return ok({ plugins: {} })
@@ -107,6 +111,19 @@ async function mockApi(page) {
       fixture.digestTime = route.request().postDataJSON().local_time
       return receipt({ digest_id: 'digest-browser', space_id: space.id, status: 'paused' })
     }
+    // ADR 0034 §8: another member's shared automation, as this Project editor sees it (content-free).
+    if (path === '/queries/source.gmail.application_updates.project_list') return receipt({ automations: [{
+      digest_id: 'shared-browser', owner_user_id: 'user-morgan', owner_name: 'Morgan', mine: false, status: fixture.projectAutomationStatus,
+      effects: ['interview'], agent_name: 'Mail Assistant', model_label: 'Original model', covered_until: now, last_delivered_at: now,
+      last_run: { status: 'delivered', finished_at: now, error_code: null }, last_error_code: null, retry_at: null, failure_count: 0,
+      can_pause: fixture.projectAutomationStatus === 'active', can_resume: fixture.projectAutomationStatus === 'paused',
+    }] })
+    if (path === '/actions/source.gmail.application_updates.project_set_status') {
+      const body = route.request().postDataJSON()
+      fixture.projectStatusCalls.push(body)
+      fixture.projectAutomationStatus = body.status
+      return receipt({ digest_id: body.digest_id, project_id: body.project_id, status: body.status })
+    }
     if (path === '/sources/gmail/digests/digest-browser/status') {
       fixture.digestStatus = route.request().postDataJSON().status
       return receipt({ digest_id: 'digest-browser', space_id: space.id, status: fixture.digestStatus })
@@ -121,18 +138,39 @@ async function mockApi(page) {
       last_delivery: { status: 'failed', window_start: '2026-11-15T09:00:00.000Z', window_end: now, message_count: 50, gap_before: false,
         error_code: 'gmail_digest_read_limit', finished_at: now }, created_at: now,
     }, {
-      id: 'application-browser', connection_id: 'conn-active', project_id: project.id, project_name: project.name,
+      id: 'application-browser', connection_id: fixture.applicationReauth ? 'conn-expired' : 'conn-active', project_id: project.id, project_name: project.name,
       session_id: privateSession, agent_id: agent.id, kind: 'application', local_time: null, time_zone: null,
-      status: 'active', covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: now,
-      failure_count: 0, last_error_code: null, last_delivery: null, created_at: now,
+      status: fixture.applicationReauth ? 'ended' : 'active', covered_until: now, next_run_at: null, retry_at: null, last_delivered_at: now,
+      failure_count: 0, last_error_code: fixture.applicationReauth ? 'gmail_reauth_required' : null, last_delivery: null, created_at: now,
       runtime: { agent_name: 'Mail Assistant', model_label: 'Original model' }, mail_items: { pending: 2, review: 1, failed: 0 },
-      mail_recovery: 'partial',
-      ...(url.searchParams.get('application_review_project_id') === project.id ? {
+      ...(fixture.applicationReauth ? {} : { mail_recovery: 'partial' }),
+      ...(!fixture.applicationReauth && url.searchParams.get('application_review_project_id') === project.id ? {
         review_items: [{ message_id: 'abc321', received_at: now, reason: 'no_matching_application', gmail_url: 'https://mail.google.com/mail/u/0/#all/abc321' }],
       } : {}),
     }] })
+    if (path === '/me/connectors/gmail') return ok({
+      owner_user_id: 'user-mail',
+      configured: fixture.configured,
+      projects: [project, other].map(item => ({ id: item.id, space_id: space.id, name: item.name, space_name: space.name })),
+      mailboxes: fixture.connections.map(connection => ({
+        connection, project_ids: connection.agent_read_grants.map(grant => grant.project_id),
+        owner_only_project_ids: connection.id === 'conn-active' && !fixture.projectAccess ? [project.id] : [],
+      })),
+    })
+    if (/^\/me\/connectors\/gmail\/[^/]+\/projects$/.test(path) && method === 'PUT') {
+      const change = route.request().postDataJSON()
+      fixture.projectAccess = change
+      const selected = path.split('/')[4]
+      fixture.connections = fixture.connections.map(connection => connection.id === selected ? {
+        ...connection, agent_read_enabled: true, agent_read_grants: change.allow.map(id => ({
+          grant_id: 'grant-' + id, project_id: id, project_name: [project, other].find(item => item.id === id).name,
+          purpose: 'on_demand_read', created_at: now, last_used_at: null,
+        })),
+      } : connection)
+      return route.fulfill({ status: 204 })
+    }
     if (path === '/sources/gmail/connections') return ok({ configured: fixture.configured, connections: fixture.connections })
-    if (path === '/sources/gmail/oauth/start') return ok({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=fixture' })
+    if (path === '/sources/gmail/oauth/start' || path === '/me/connectors/gmail/oauth/start') return ok({ authorize_url: 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&state=fixture' })
     if (path === '/actions/source.gmail.connection.set_agent_read' && method === 'POST') {
       const body = route.request().postDataJSON(); fixture.agentRead.push([body.connection_id, body.enabled])
       // Turning reads on shows the Project the owner allowed earlier in a conversation (ADR 0033); off ends it.
@@ -143,7 +181,7 @@ async function mockApi(page) {
     if (path.endsWith('/disconnect') && method === 'POST') {
       const id = path.split('/')[4]; fixture.disconnects.push(id)
       fixture.connections = fixture.connections.map(c => c.id === id ? { ...c, status: 'disconnected', disconnected_at: now } : c)
-      return receipt({ connection_id: id, space_id: space.id, status: 'disconnected', generation: 4, remote_revocation: 'not_requested', manual_revocation_url: 'https://myaccount.google.com/connections' })
+      return ok({ connection_id: id, space_id: space.id, status: 'disconnected', generation: 4, remote_revocation: 'not_requested', manual_revocation_url: 'https://myaccount.google.com/connections' })
     }
     if (path === '/sources/gmail/selections' && method === 'GET') {
       const projectId = url.searchParams.get('project_id')
@@ -214,6 +252,7 @@ const noOverflow = async (page, label) => {
 
 for (const locale of ['en', 'zh-CN']) {
   const L = (locale === 'en' ? gmailUiEn : gmailUiZhCN).gmail_ui
+  const nav = (locale === 'en' ? shellUiEn : shellUiZhCN).nav
   for (const theme of ['dark', 'light']) {
     test(`Gmail connection, monitoring, Project panel and reader (${locale}, ${theme})`, async () => {
       for (const width of [390, 1280]) {
@@ -227,17 +266,28 @@ for (const locale of ['en', 'zh-CN']) {
           const fixture = await mockApi(page)
           if (process.env.GMAIL_DEBUG) { page.on('console', m => { if (m.type() === 'error') console.log('console:', m.text().slice(0, 600)) }); page.on('request', r => { if (r.url().includes('/api/v1/')) console.log('req', r.method(), new URL(r.url()).pathname) }) }
 
-          // 1. The entry on the Sources page, beside Refresh and the primary action.
           await page.goto(`${baseUrl}/spaces/${space.id}/sources`)
-          const entry = page.getByRole('link', { name: L.entry })
+          if (width < 768) await page.getByRole('button', { name: nav.more, exact: true }).click()
+          const entry = page.getByRole('link', { name: nav.connectors, exact: true })
           await entry.waitFor({ timeout: 15_000 })
-          await shot('sources-entry')
+          await shot('connector-entry')
           await entry.click()
 
-          // 2. Access page: administrator note, then the person's own connections.
-          await page.getByText(L.connections.title).waitFor()
-          await page.getByText('avery.work@example.test').waitFor()
-          await shot('access-connections')
+          const account = page.locator('[aria-labelledby="gmail-connections-title"]')
+          await account.getByText('avery.work@example.test').waitFor()
+          await shot('gmail-account')
+          await account.getByRole('button', { name: L.connector.project_access }).click()
+          const access = page.getByRole('dialog')
+          await access.getByText(L.connector.owner_only, { exact: true }).waitFor()
+          await shot('gmail-project-access-personal')
+          await access.getByRole('checkbox', { name: new RegExp(project.name) }).check()
+          await access.getByRole('checkbox', { name: new RegExp(other.name) }).check()
+          await shot('gmail-project-access')
+          await access.getByRole('button', { name: L.connector.save }).click()
+          await access.waitFor({ state: 'hidden' })
+          assert.equal(fixture.projectAccess.share_with_project_members, true)
+          assert.deepEqual(fixture.projectAccess.allow, [project.id, other.id])
+          await page.getByRole('link', { name: L.connector.open_rules }).click()
           const openApplications = page.getByRole('link', { name: L.digests.open_project_applications.replace('{{project}}', project.name) })
           await openApplications.click()
           const updates = page.locator('#gmail-application-updates')
@@ -248,7 +298,15 @@ for (const locale of ['en', 'zh-CN']) {
           const reviewLink = updates.getByRole('link', { name: L.digests.review_open_gmail })
           const reviewUrl = 'https://mail.google.com/mail/u/0/#all/abc321'
           assert.equal(await reviewLink.getAttribute('href'), reviewUrl)
+          // Another member's shared automation in the same card: status and controls, never their mail.
+          await updates.getByText(L.digests.project.title, { exact: true }).waitFor()
+          await updates.getByText(L.digests.project.owner.replace('{{owner}}', 'Morgan'), { exact: true }).waitFor()
+          await updates.getByText(L.digests.project.paused_by_hand, { exact: true }).waitFor()
+          assert.equal(await updates.getByText(L.digests.application_load_failed, { exact: true }).count(), 0)
           await shot('project-application-updates')
+          await updates.getByRole('button', { name: L.digests.resume, exact: true }).click()
+          await updates.getByRole('button', { name: L.digests.pause, exact: true }).last().waitFor()
+          assert.deepEqual(fixture.projectStatusCalls.at(-1), { project_id: project.id, digest_id: 'shared-browser', status: 'active' })
           await page.context().route('https://mail.google.com/**', route => route.fulfill({ contentType: 'text/plain', body: 'Fixture Gmail message' }))
           const opened = page.waitForEvent('popup')
           await reviewLink.click()
@@ -256,23 +314,29 @@ for (const locale of ['en', 'zh-CN']) {
           await mail.waitForURL(reviewUrl)
           await mail.close()
           await updates.getByText(L.digests.application, { exact: true }).waitFor()
-          await page.goBack()
+          fixture.applicationReauth = true
+          await page.reload()
+          await updates.getByText(L.digests.reauth_required, { exact: true }).waitFor()
+          // The owner's own automation offers no Pause once Google refused it (the shared one beside it keeps its controls).
+          const ownItem = updates.getByRole('listitem').filter({ has: page.getByText(L.digests.reauth_required, { exact: true }) })
+          assert.equal(await ownItem.getByRole('button', { name: L.digests.pause }).count(), 0)
+          const gmailAccess = updates.getByRole('link', { name: L.digests.open_gmail_access })
+          await gmailAccess.scrollIntoViewIfNeeded()
+          await shot('project-application-reauth')
+          await gmailAccess.click()
           await page.getByText(L.connections.title).waitFor()
+          const reconnect = account.getByRole('listitem').filter({ has: page.getByText('avery.work@example.test', { exact: true }) })
+            .getByRole('button', { name: L.connections.reconnect, exact: true })
+          await reconnect.scrollIntoViewIfNeeded()
+          await shot('access-reconnect')
+          fixture.applicationReauth = false
 
-          // 2a. The owner's opt-in for on-demand Agent reads: only on the active connection, off by default.
           const agentRead = page.getByLabel(L.connections.agent_read.title)
-          await agentRead.waitFor()
-          assert.equal(await agentRead.count(), 1)
-          await agentRead.getByText(L.connections.agent_read.off, { exact: true }).waitFor()
-          await agentRead.getByRole('button', { name: L.connections.agent_read.enable }).click()
           await agentRead.getByText(L.connections.agent_read.on, { exact: true }).waitFor()
-          assert.deepEqual(fixture.agentRead, [['conn-active', true]])
-          // The one management place: each allowed Project, its last use and a confirmed revoke.
           const allowed = agentRead.getByRole('list', { name: L.connections.agent_read.grants_title })
           await allowed.getByText(project.name).waitFor()
-          await allowed.getByRole('button', { name: L.connections.agent_read.revoke_label.replace('{{project}}', project.name) }).waitFor()
-          await agentRead.scrollIntoViewIfNeeded()
-          await shot('access-agent-read')
+          await allowed.getByText(other.name).waitFor()
+          await shot('gmail-rules')
           const digest = page.getByText(L.digests.read_limit, { exact: true })
           await page.getByText(L.digests.daily, { exact: true }).waitFor()
           await digest.waitFor()
@@ -357,17 +421,17 @@ for (const locale of ['en', 'zh-CN']) {
           // 4. Not configured: explanation, no secret field, no connect action.
           fixture.configured = false
           await page.reload()
-          await page.getByText(L.connections.not_configured).waitFor()
+          await account.getByText(L.connections.not_configured).waitFor()
           assert.equal(await page.getByRole('button', { name: L.connections.connect }).count(), 0)
-          await page.getByText(L.connections.not_configured).scrollIntoViewIfNeeded()
+          await account.getByText(L.connections.not_configured).scrollIntoViewIfNeeded()
           await shot('access-not-configured')
           fixture.configured = true
           fixture.connections = fixture.connections.map(c => c.id === 'conn-active' ? { ...c, status: 'active', disconnected_at: null } : c)
 
-          // 5. The OAuth callback lands on the Space's Access page with a fixed notice.
-          await page.goto(`${baseUrl}/sources?gmail=connected`)
+          // 5. The OAuth callback lands on Connectors with a fixed notice.
+          await page.goto(`${baseUrl}/connectors?gmail=connected#gmail`)
           await page.getByText(L.connections.callback.connected).waitFor()
-          assert.equal(new URL(page.url()).pathname, `/spaces/${space.id}/sources/access`)
+          assert.equal(new URL(page.url()).pathname, `/connectors`)
           assert.equal(new URL(page.url()).search, '')
 
           // 6. Project Sources: private panel with the monitoring pointer and earlier selections only, then the reader.

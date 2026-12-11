@@ -1,34 +1,18 @@
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
-import { dbPool, parsePage, params, resolveIdentity, sendRouteError } from "../routeUtils/common.js";
+import { dbPool, resolveIdentity } from "../routeUtils/common.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { planPersonReads } from "./personReads.js";
 import { registerOperationAdapters } from "../systemActions/operations/routeAdapter.js";
 import { PgPlanRepository } from "./repository.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   const repository = () => new PgPlanRepository(dbPool(context.config), context.config);
 
-  app.get("/api/v1/plans", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const page = parsePage(request.query as Record<string, string | undefined>, 50);
-      return reply.send(await repository().listPlans(identity, page.limit, page.offset));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/plans/:planId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const plan = await repository().getPlan(identity, params(request).planId ?? "");
-      if (!plan) return reply.code(404).send({ detail: "Plan not found" });
-      return reply.send(plan);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // The browser and the personal Assistant share these reads (`planPersonReads`).
+  for (const entry of [planPersonReads.list, planPersonReads.get]) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context.config, request, reply), repository);
+  }
 
   // Formal adapters over the Plan owner's commands; no domain logic here.
   registerOperationAdapters(app, context.config, [

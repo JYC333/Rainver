@@ -391,6 +391,156 @@ export function independentPoolOrNull(db: Queryable): Pool | null {
   return db as unknown as Pool;
 }
 
+/**
+ * Runs a multi-statement read in one `REPEATABLE READ, READ ONLY` snapshot
+ * when `db` is a pool, so a page, its `total` and the gates judged on it see
+ * one state. Inside a caller's transaction (a checked-out client) the read
+ * joins it and its snapshot is the caller's to choose.
+ */
+export async function withReadSnapshot<T>(db: Queryable, read: (db: Queryable) => Promise<T>): Promise<T> {
+  if (!independentPoolOrNull(db)) return read(db);
+  return withQueryableTransaction(db, async (tx) => {
+    await tx.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+    return read(tx);
+  });
+}
+
+/** A `withRepeatableRead` attempt needed a fence it was not opened under; it runs again with its fences read anew. */
+export class SnapshotFenceMissed extends Error {
+  constructor(key: string) { super(`The read's snapshot was not fenced by ${key}`); }
+}
+
+/**
+ * The error a failed content-read audit becomes: 503, the content withheld.
+ * A serialization failure stays itself, so a `withRepeatableRead` read whose
+ * audit met it runs again on a fresh snapshot rather than failing.
+ */
+export function contentAuditFailure(error: unknown): unknown {
+  return isSerializationFailure(error) ? error : new HttpError(503, "Content audit unavailable");
+}
+
+/** PostgreSQL `unique_violation`, optionally on a specific constraint. */
+export function isUniqueViolation(error: unknown, constraint?: string): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const failure = error as { code?: unknown; constraint?: unknown };
+  return failure.code === "23505" && (constraint === undefined || failure.constraint === constraint);
+}
+
+/** PostgreSQL `serialization_failure`: a REPEATABLE READ transaction locked or wrote a row changed after its snapshot. */
+export function isSerializationFailure(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "40001";
+}
+
+/**
+ * Runs `fn` in one `REPEATABLE READ` transaction on its own connection, so
+ * every statement of a gated read (its rows, page and `total`, the lineage
+ * judged on them, and the receipt written with them) sees one snapshot
+ * within the same transaction that holds the caller's row and advisory locks.
+ *
+ * With `lockKey`, the connection first holds that advisory lock as a session
+ * lock (it conflicts with `pg_advisory_xact_lock` of the same key, which the
+ * session may still take again inside), and only then opens the transaction:
+ * its snapshot starts after every earlier holder committed, never while it
+ * waited. A lock `fn` takes on a row changed after the snapshot fails with
+ * `40001`; the whole transaction is rolled back and `fn` runs again on a fresh
+ * snapshot, up to `attempts` times (the advisory lock held throughout), then
+ * `onExhausted` is thrown. Nothing of a failed attempt is kept.
+ *
+ * A writer that fences its change with an advisory lock and updates no row
+ * the reader locks (a Space's egress setting) cannot fail the reader's lock
+ * with `40001`: committed after the snapshot, it would go unseen. `fences`
+ * names such locks for each attempt, read on the connection before its
+ * transaction; each is held shared as a session lock (`pg_advisory_lock_shared`
+ * of `hashtext(key)`) from before the snapshot until the attempt ends, so a
+ * fenced writer commits before the snapshot or after the attempt. `fn` gets
+ * the keys held; a key it needs that is not held (the set it was derived from
+ * changed before the snapshot) is {@link SnapshotFenceMissed}, and the attempt
+ * runs again with fences read anew. `retryOn` adds an error the caller knows
+ * a fresh snapshot resolves.
+ */
+export async function withRepeatableRead<T>(
+  db: Queryable,
+  fn: (tx: Queryable, attempt: number, fenced: ReadonlySet<string>) => Promise<T>,
+  options: {
+    lockKey?: string;
+    attempts?: number;
+    onExhausted?: () => Error;
+    fences?: (db: Queryable) => Promise<readonly string[]>;
+    /**
+     * Work no transaction may hold, run before every attempt — before its fences and snapshot, outside any transaction,
+     * on this call's own connection (`db`: no transaction open on it, holding only `lockKey`; never a second connection
+     * of the pool, which a full pool would never give while every holder waits for this lock): an attempt run again
+     * prepares again for the snapshot it will open, rather than reuse what an earlier attempt prepared. A throw ends
+     * the call.
+     */
+    beforeAttempt?: (attempt: number, db: Queryable) => Promise<void>;
+    /** Fences whose writers use hashtextextended(key, 0). Acquired after hashtext fences. */
+    extendedFences?: readonly string[];
+    retryOn?: (error: unknown) => boolean;
+  } = {},
+): Promise<T> {
+  const pool = independentPoolOrNull(db);
+  if (!pool) throw new Error("A repeatable-read transaction requires an independent pool");
+  const attempts = options.attempts ?? 4;
+  const client = await pool.connect();
+  let locked = false;
+  let broken: Error | undefined;
+  try {
+    if (options.lockKey) {
+      await client.query("SELECT pg_advisory_lock(hashtext($1))", [options.lockKey]);
+      locked = true;
+    }
+    for (let attempt = 1; ; attempt++) {
+      let boundary = false;
+      let begun = false;
+      const fenced: string[] = [];
+      const extended: string[] = [];
+      try {
+        // Outside the transaction, before this attempt's fences: preparation for the snapshot it opens.
+        await options.beforeAttempt?.(attempt, client);
+        // Outside the transaction: a fence waits for its writer before the snapshot exists.
+        for (const key of [...new Set(options.fences ? await options.fences(client) : [])].sort()) {
+          await client.query("SELECT pg_advisory_lock_shared(hashtext($1))", [key]);
+          fenced.push(key);
+        }
+        for (const key of [...new Set(options.extendedFences)].sort()) {
+          await client.query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))", [key]);
+          extended.push(key);
+        }
+        begun = true;
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        boundary = openCommitBoundary(client);
+        const result = await fn(client, attempt, new Set(fenced));
+        runCommitBoundary(client);
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        // Only a transaction this attempt opened is rolled back: a preparation or fence that failed opened none.
+        if (begun) await client.query("ROLLBACK").catch((rollback: Error) => { broken = rollback; });
+        const retry = isSerializationFailure(error) || error instanceof SnapshotFenceMissed || options.retryOn?.(error) === true;
+        if (broken || !retry) throw error;
+        if (attempt >= attempts) throw options.onExhausted?.() ?? error;
+      } finally {
+        if (boundary) closeCommitBoundary(client);
+        for (const key of extended.reverse()) {
+          if (broken) break;
+          await client.query("SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))", [key]).catch((error: Error) => { broken = error; });
+        }
+        for (const key of fenced) {
+          if (broken) break;
+          await client.query("SELECT pg_advisory_unlock_shared(hashtext($1))", [key]).catch((error: Error) => { broken = error; });
+        }
+      }
+    }
+  } finally {
+    if (locked && !broken) {
+      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [options.lockKey]).catch((error: Error) => { broken = error; });
+    }
+    // A connection that may still hold the session lock never returns to the pool.
+    client.release(broken);
+  }
+}
+
 export async function withQueryableTransaction<T>(
   db: Queryable,
   fn: (db: Queryable) => Promise<T>,
@@ -466,6 +616,53 @@ export function page<T>(
   offset: number,
 ): { items: T[]; total: number; limit: number; offset: number } {
   return { items, total, limit, offset };
+}
+
+/**
+ * One page of a filtered list together with the whole list's `total` and
+ * `list_version`, all from a single statement and so one snapshot: the three
+ * always describe the same list, also when it is empty or the page lies past
+ * its end (the summary row is still returned, with no page row).
+ *
+ * `list` selects the whole filtered list and names every column `order` and
+ * `versionKeys` use; `order` must be total (end on a unique key). The version
+ * is an order-independent digest of every row, `count:sum` of a 64-bit hash of
+ * its version keys; those keys determine the order, so equal versions mean the
+ * same rows in the same order, and a client joins pages only of one version.
+ * An empty list has none (null). Columns needed only for shown rows are
+ * computed for the page alone: `pageColumns` / `pageJoins` see it as
+ * `list_page`. Read the result with `listPageOf`.
+ */
+export function listPageSql(input: {
+  list: string; order: string; versionKeys: readonly string[]; limit: string; offset: string;
+  pageColumns?: string; pageJoins?: string;
+}): string {
+  const keys = input.versionKeys.map(key => `list_rows.${key}::text`).join(", ");
+  return `WITH list_rows AS (${input.list}),
+    list_summary AS (
+      SELECT count(*)::text AS list_total,
+             count(*)::text || ':' || sum(hashtextextended(concat_ws('@', ${keys}), 0)::numeric)::text AS list_version
+        FROM list_rows),
+    list_page AS (
+      SELECT paged.*, row_number() OVER (ORDER BY ${input.order}) AS list_position
+        FROM (SELECT * FROM list_rows ORDER BY ${input.order} LIMIT ${input.limit} OFFSET ${input.offset}) paged)
+    SELECT list_summary.list_total, list_summary.list_version, list_page.*${input.pageColumns ? `, ${input.pageColumns}` : ""}
+      FROM list_summary
+      LEFT JOIN list_page ON true
+      ${input.pageJoins ?? ""}
+     ORDER BY list_page.list_position`;
+}
+
+/** The rows `listPageSql` paged (its summary columns removed) and the list's total and version. */
+export type ListPageRow<Row> = Row & { list_total: string; list_version: string | null; list_position: string | number | null };
+export function listPageOf<Row>(rows: readonly ListPageRow<Row>[]): { rows: Row[]; total: number; list_version: string | null } {
+  return {
+    rows: rows
+      .filter(row => row.list_position !== null)
+      .map(({ list_total: _total, list_version: _version, list_position: _position, ...row }) => row as unknown as Row),
+    total: Number(rows[0]?.list_total ?? 0),
+    list_version: rows[0]?.list_version ?? null,
+  };
 }
 
 export function countFromRow(row: { total?: unknown } | undefined): number {

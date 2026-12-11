@@ -40,6 +40,7 @@ import { ensureDefaultRuntimeProfile, seedAgentWithVersion, seedRoomManager, see
 import { joinedInvocation, occurrences } from "./support/promptProvenance.js";
 import { SyntheticAcpHost } from "./support/syntheticAcpHost.js";
 import { resetTables } from "./support/resetTables.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 /**
@@ -336,13 +337,12 @@ describe("joined prompt provenance: Room", () => {
     await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 second' WHERE job_type='agent_run' AND payload_json->>'run_id'=$1 AND status='pending'",[next.run_ids[0]]);
     const nextResult=await w.execute(next.run_ids[0]!);
     expect(nextResult,JSON.stringify(nextResult)).toMatchObject({ status: "succeeded" });
-    const resumed = await joinedInvocation(db.pool, host!, next.run_ids[0]!,1);
-    // The retry envelope is new; standing context and earlier image are not resent.
+    const resumed = await joinedInvocation(db.pool, host!, next.run_ids[0]!);
+    // The deferral happened before admission. The next turn resumes the
+    // current session with just its own input and no supervisor retry envelope.
     expect(resumed.acp).toMatchObject({ sessionMethod: "session/resume", sessionId: turn.acp.sessionId });
-    expect(resumed.snapshot.sourceRefs).toEqual([{type:'supervisor_retry',id:next.run_ids[0]!},{ type: "message", id: next.message.id }]);
-    expect(resumed.deliveredContents).toHaveLength(2);
-    expect(resumed.deliveredContents[0]).toContain('[Supervisor retry]');
-    expect(resumed.deliveredContents[1]).toBe("Which step is riskiest?");
+    expect(resumed.snapshot.sourceRefs).toEqual([{ type: "message", id: next.message.id }]);
+    expect(resumed.deliveredContents).toEqual(["Which step is riskiest?"]);
     expect(occurrences(resumed.text, "Plan the release from this board.")).toBe(0);
     expect(resumed.attachments).toEqual([]);
   });
@@ -376,6 +376,82 @@ describe("joined prompt provenance: Room", () => {
     expect(retry.attachments).toEqual([imageBlock]);
     expect(retry.acp).toMatchObject({ sessionMethod: "session/resume", sessionId: original.acp.sessionId });
     expect(retry.deliveredContents.filter((content) => content === MANAGER_INSTRUCTION)).toHaveLength(1);
+  });
+
+  it.each([
+    { kind: "released to this Agent", consent: {}, delivered: true },
+    { kind: "locked to another Agent", consent: { allowed_agent_ids: [randomUUID()] }, delivered: false },
+  ])("sends a fresh Room session the Project goal only while its Brief's Source is $kind", async ({ consent, delivered }) => {
+    const w = await roomWorld("server");
+    const goal = "Ship the embargoed launch plan";
+    const connection = await seedSourceConnection(db.pool, { spaceId: w.space, ownerUserId: w.owner, consent });
+    const brief = randomUUID();
+    await db.pool.query(
+      `INSERT INTO project_brief_versions (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES ($1,$2,$3,'v1',$4,'active',$5::jsonb,'published',now(),$6,now())`,
+      [brief, w.space, w.project, goal, JSON.stringify([{ source_type: "project", source_id: w.project, source_connection_id: connection }]), w.owner],
+    );
+    await db.pool.query("UPDATE projects SET active_brief_version_id=$2 WHERE id=$1", [w.project, brief]);
+    const sent = await w.send({ content: "What are we shipping?" });
+    const runId = sent.run_ids[0]!;
+    expect(await w.execute(runId)).toMatchObject({ status: "succeeded" });
+    const turn = await joinedInvocation(db.pool, host!, runId);
+    expect(turn.acp.sessionMethod).toBe("session/new");
+    // What the Host was actually sent, and what the Snapshot says was delivered, agree.
+    expect(occurrences(turn.text, goal)).toBe(delivered ? 1 : 0);
+    expect(turn.snapshot.sourceRefs.some((ref) => ref.type === "project_brief_version")).toBe(delivered);
+  });
+
+  it.each([
+    { kind: "still released", revoke: false },
+    { kind: "withdrawn from this Agent", revoke: true },
+  ])("resumes a Room session holding the Project goal only while its Brief's Source is $kind", async ({ revoke }) => {
+    const w = await roomWorld("server");
+    const goal = "Ship the embargoed launch plan";
+    const connection = await seedSourceConnection(db.pool, { spaceId: w.space, ownerUserId: w.owner });
+    const brief = randomUUID();
+    await db.pool.query(
+      `INSERT INTO project_brief_versions (id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES ($1,$2,$3,'v1',$4,'active',$5::jsonb,'published',now(),$6,now())`,
+      [brief, w.space, w.project, goal, JSON.stringify([{ source_type: "project", source_id: w.project, source_connection_id: connection }]), w.owner],
+    );
+    await db.pool.query("UPDATE projects SET active_brief_version_id=$2 WHERE id=$1", [w.project, brief]);
+    const first = (await w.send({ content: "What are we shipping?" })).run_ids[0]!;
+    expect(await w.execute(first)).toMatchObject({ status: "succeeded" });
+    const opened = await joinedInvocation(db.pool, host!, first);
+    expect(opened.acp.sessionMethod).toBe("session/new");
+    expect(occurrences(opened.text, goal)).toBe(1);
+
+    if (revoke) await setSourceConnectionPolicy(db.pool, connection, {
+      spaceId: w.space, ownerUserId: w.owner, consent: { allowed_agent_ids: [w.specialist] },
+    });
+    const next = (await w.send({ content: "And who signs it off?" })).run_ids[0]!;
+    if (!revoke) {
+      // Still released: the session that holds the goal continues, sent only the new message.
+      expect(await w.execute(next)).toMatchObject({ status: "succeeded" });
+      const resumed = await joinedInvocation(db.pool, host!, next);
+      expect(resumed.acp).toMatchObject({ sessionMethod: "session/resume", sessionId: opened.acp.sessionId });
+      expect(resumed.deliveredContents).toEqual(["And who signs it off?"]);
+      expect(occurrences(resumed.text, goal)).toBe(0);
+      return;
+    }
+    // Withdrawn: the held session is never resumed or replayed into; the turn
+    // fails before dispatch and only that session is retired.
+    expect(await w.execute(next)).toMatchObject({ status: "failed" });
+    expect(host!.promptsFor(next)).toEqual([]);
+    const thread = (await db.pool.query<{ vendor_session_id: string | null; retired_vendor_session_ids: string[] }>(
+      "SELECT vendor_session_id,retired_vendor_session_ids FROM host_threads WHERE session_id=$1 AND agent_id=$2",
+      [w.conversation.id, w.agent],
+    )).rows;
+    expect(thread).toEqual([{ vendor_session_id: null, retired_vendor_session_ids: [opened.acp.sessionId] }]);
+    // The next turn opens a fresh session without the withheld goal.
+    const fresh = (await w.send({ content: "Start over, please." })).run_ids[0]!;
+    expect(await w.execute(fresh)).toMatchObject({ status: "succeeded" });
+    const reopened = await joinedInvocation(db.pool, host!, fresh);
+    expect(reopened.acp.sessionMethod).toBe("session/new");
+    expect(reopened.acp.sessionId).not.toBe(opened.acp.sessionId);
+    expect(occurrences(reopened.text, goal)).toBe(0);
+    expect(reopened.snapshot.sourceRefs.some((ref) => ref.type === "project_brief_version")).toBe(false);
   });
 
   it("delegates with the child's own request, never the parent's message or attachment", async () => {

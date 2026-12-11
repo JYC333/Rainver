@@ -8,7 +8,7 @@ import {contentResourceDefinition} from '../access/contentAccessRegistry.js';
 import {ContentAccessAuditService} from '../contentAccess/audit.js';
 import {contextReportReferences} from '../retrieval/contextReports.js';
 import {retrievalContributingRefs} from '../retrieval/artifactRelease.js';
-import {lockRetrievalReleaseClosure,withheldPinnedReleaseRefs,type ReleaseGroup} from '../retrieval/releaseClosure.js';
+import {IncompleteSummaryReleaseClosure,lockRetrievalReleaseClosure,withheldPinnedReleaseRefs,type ReleaseGroup} from '../retrieval/releaseClosure.js';
 import {knowledgeRetrievalRegistry} from '../knowledge/retrievalAdapter.js';
 import {memoryRetrievalRegistry} from '../memory/retrievalAdapter.js';
 import {projectRetrievalRegistry} from '../projects/retrievalAdapter.js';
@@ -29,6 +29,10 @@ export async function releaseAskResult(tx:Queryable,identity:SpaceUserIdentity,r
  }
  for(const p of value.provenance){
   if(!registries[p.domain].objectTypes().includes(p.object_type))return {result:null,withheld:1};
+  if(p.object_type==='project_public_summary'){
+   if(!groups.some(g=>g.registry===registries[p.domain]&&g.refs.some(ref=>ref.object_type===p.object_type&&ref.object_id===p.object_id)))return {result:null,withheld:1};
+   continue;
+  }
   groups.push({registry:registries[p.domain],refs:[p]});
  }
  const extra=contextReportReferences(value).filter(r=>r.type!=='project_public_summary').map(r=>r.type==='inquiry_thread'?{type:'space_object',id:r.id}:r);
@@ -41,7 +45,12 @@ export async function releaseAskResult(tx:Queryable,identity:SpaceUserIdentity,r
   const registry=Object.values(registries).find(r=>row&&r.objectTypes().includes(row.object_type));
   if(registry&&row)groups.push({registry,refs:[{object_type:row.object_type,object_id:ref.id}]});
  }
- await lockRetrievalReleaseClosure(tx,identity.spaceId,identity.userId,groups,extra.map(r=>({object_type:r.type as never,object_id:r.id})));
+ try{
+  await lockRetrievalReleaseClosure(tx,identity.spaceId,identity.userId,groups,extra.map(r=>({object_type:r.type as never,object_id:r.id})));
+ }catch(error){
+  if(error instanceof IncompleteSummaryReleaseClosure)return {result:null,withheld:1};
+  throw error;
+ }
  await lockActivePerson(tx,identity.spaceId,identity.userId);
  for(const ref of extra)if(!contentResourceDefinition(ref.type)||await contentDecisionFromDb(tx,identity,ref.type,ref.id,{includeOversight:false})!=='full')return {result:null,withheld:1};
  const withheld=await withheldPinnedReleaseRefs(tx,identity,groups,null,{canonical:true});

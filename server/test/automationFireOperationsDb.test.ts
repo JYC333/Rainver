@@ -28,6 +28,25 @@ const send=(url:string,payload:object={},key:string|null=randomUUID())=>app.inje
 const fire=(key:string|null=randomUUID(),body:object={})=>send(`${base()}/${id}/fire`,body,key);
 const work=()=>new JobWorker(queue,registry,'fire-test',[AUTOMATION_FIRE_JOB]).processOne();
 const result=(job:string)=>app.inject({method:'GET',url:`${base()}/${id}/fire-requests/${job}`});
+
+async function expectNoTargetWork() {
+  expect((await db.pool.query('SELECT id FROM runs')).rows).toEqual([]);
+  expect((await db.pool.query('SELECT id FROM automation_runs')).rows).toEqual([]);
+  expect((await db.pool.query("SELECT id FROM jobs WHERE job_type='agent_run'")).rows).toEqual([]);
+}
+
+async function expectUnsettledReplacementClaim(jobId: string) {
+  expect(await queue.getJob(jobId)).toMatchObject({
+    status: 'running',
+    claimed_by: 'replacement',
+    error: null,
+    completed_at: null,
+  });
+  expect(await queue.getEvents(jobId)).toMatchObject([
+    {event_type: 'status_change', message: 'Job started by server worker'},
+  ]);
+}
+
 beforeEach(async()=>{
  if(!db.available)return;
  await resetTables(db.pool,['spaces','users','machines'],{cascade:true});
@@ -92,35 +111,92 @@ describe('formal durable automation.fire',()=>{
   }finally{await db.pool.query('DROP TRIGGER refuse_fire_audit ON policy_decision_records');}
   expect((await fire(key)).statusCode).toBe(202);
  });
- it('refuses an invalidated worker claim at the target owner and never repeats unknown work',async()=>{
-  const original=automationTargetHandlerRegistry.get('agent_run')!;
-  await db.pool.query("UPDATE automations SET config_json='{\"target_type\":\"context_ops_review_cycle\"}' WHERE id=$1",[id]);
-  let jobId:string;
-  automationTargetHandlerRegistry.register('context_ops_review_cycle',{preflight:async()=>({executable:true}),execute:async c=>{
-   await db.pool.query("UPDATE jobs SET claimed_by='replacement' WHERE id=$1",[jobId]);
-   return original.execute(c);
-  }},'contextOps');
-  const accepted=await fire();expect(accepted.statusCode,accepted.body).toBe(202);jobId=accepted.json().data.job_id;
-  expect((await work()).status).toBe('failed');
-  expect((await db.pool.query('SELECT id FROM runs')).rows).toHaveLength(0);
-  await db.pool.query("UPDATE jobs SET status='running',claimed_by='fire-test' WHERE id=$1",[accepted.json().data.job_id]);
-  const row=await queue.getJob(accepted.json().data.job_id);
-  await expect(registry.dispatch({job_id:row!.id,space_id:space,user_id:owner,job_type:AUTOMATION_FIRE_JOB,attempts:row!.attempts,max_attempts:1,worker_id:'fire-test',payload:row!.payload_json!})).rejects.toThrow('will not be repeated');
-  expect((await db.pool.query('SELECT id FROM runs')).rows).toHaveLength(0);
+ it('refuses an invalidated worker claim at the target owner and never repeats unknown work', async () => {
+   const original = automationTargetHandlerRegistry.get('agent_run')!;
+   await db.pool.query("UPDATE automations SET config_json='{\"target_type\":\"context_ops_review_cycle\"}' WHERE id=$1", [id]);
+   const key = randomUUID();
+   let jobId: string;
+   let targetCalls = 0;
+   automationTargetHandlerRegistry.register('context_ops_review_cycle', {
+     preflight: async () => ({executable: true}),
+     execute: async (context) => {
+       targetCalls++;
+       await db.pool.query("UPDATE jobs SET claimed_by='replacement' WHERE id=$1", [jobId]);
+       return original.execute(context);
+     },
+   }, 'contextOps');
+   const accepted = await fire(key);
+   expect(accepted.statusCode, accepted.body).toBe(202);
+   jobId = accepted.json().data.job_id;
+
+   expect(await work()).toEqual({status: 'skipped', job_id: jobId});
+   await expectUnsettledReplacementClaim(jobId);
+   await expectNoTargetWork();
+   const row = (await queue.getJob(jobId))!;
+   expect(row.result_json).toEqual({source_dispatch: 'started'});
+   expect((await result(jobId)).json()).toMatchObject({status: 'running', outcome: 'pending', result: null, error: null});
+   // Even a dispatch carrying the replacement claim must stop at the start fence.
+   await expect(registry.dispatch({
+     job_id: jobId, space_id: space, user_id: owner, job_type: AUTOMATION_FIRE_JOB,
+     attempts: row.attempts, max_attempts: row.max_attempts, worker_id: 'replacement', payload: row.payload_json!,
+   })).rejects.toThrow('will not be repeated');
+   expect(targetCalls).toBe(1);
+
+   const reclaimed = await queue.reclaimStuckJobs(600, new Date(Date.now() + 3_600_000));
+   expect(reclaimed).toMatchObject({reclaimed_count: 1, exhausted_jobs: [{id: jobId}], failures: []});
+   expect((await result(jobId)).json()).toMatchObject({
+     status: 'failed', outcome: 'unknown', result: null, error: 'Execution outcome unknown; fire will not be repeated',
+   });
+   const replay = await fire(key);
+   expect(replay.statusCode, replay.body).toBe(202);
+   expect(replay.json()).toEqual(accepted.json());
+   expect(await work()).toEqual({status: 'idle'});
+   expect((await db.pool.query('SELECT id FROM jobs WHERE job_type=$1', [AUTOMATION_FIRE_JOB])).rows).toEqual([{id: jobId}]);
+   await expectNoTargetWork();
  });
- it.each(['authority','claim'] as const)('rechecks %s at the actual external effect after asynchronous preparation',async kind=>{
-  await db.pool.query("UPDATE automations SET config_json='{\"target_type\":\"context_ops_review_cycle\"}' WHERE id=$1",[id]);
-  let jobId:string,effects=0;
-  const incoming=new AsyncResource('test incoming Host event');
-  automationTargetHandlerRegistry.register('context_ops_review_cycle',{preflight:async()=>({executable:true}),execute:async()=>{
-   if(kind==='authority')await db.pool.query("UPDATE users SET status='disabled' WHERE id=$1",[owner]);
-   else await db.pool.query("UPDATE jobs SET claimed_by='replacement' WHERE id=$1",[jobId]);
-   const send=bindJobEffectAuthority(()=>performJobEffect(()=>{effects++;}));
-   await incoming.runInAsyncScope(send);
-   return {sent:true};
-  }},'contextOps');
-  const accepted=await fire();expect(accepted.statusCode,accepted.body).toBe(202);jobId=accepted.json().data.job_id;
-  expect((await work()).status).toBe('failed');expect(effects).toBe(0);
+
+ it.each(['authority', 'claim'] as const)('rechecks %s at the actual external effect after asynchronous preparation', async (kind) => {
+   await db.pool.query("UPDATE automations SET config_json='{\"target_type\":\"context_ops_review_cycle\"}' WHERE id=$1", [id]);
+   let jobId: string;
+   const incoming = new AsyncResource('test incoming Host event');
+   let boundaryCalls = 0;
+   let sends = 0;
+   automationTargetHandlerRegistry.register('context_ops_review_cycle', {
+     preflight: async () => ({executable: true}),
+     execute: async () => {
+       const send = bindJobEffectAuthority(() => performJobEffect(() => { sends++; }));
+       if (kind === 'authority') {
+         await db.pool.query("UPDATE users SET status='disabled' WHERE id=$1", [owner]);
+       } else {
+         await db.pool.query("UPDATE jobs SET claimed_by='replacement' WHERE id=$1", [jobId]);
+       }
+       boundaryCalls++;
+       await incoming.runInAsyncScope(send);
+       return {sent: true};
+     },
+   }, 'contextOps');
+   const accepted = await fire();
+   expect(accepted.statusCode, accepted.body).toBe(202);
+   jobId = accepted.json().data.job_id;
+
+   const outcome = await work();
+   expect(boundaryCalls).toBe(1);
+   expect(sends).toBe(0);
+   const row = await queue.getJob(jobId);
+   expect(row?.result_json).toEqual({source_dispatch: 'started'});
+   if (kind === 'claim') {
+     expect(outcome).toEqual({status: 'skipped', job_id: jobId});
+     await expectUnsettledReplacementClaim(jobId);
+   } else {
+     expect(outcome).toMatchObject({status: 'failed', job_id: jobId, error: expect.any(String)});
+     expect(row).toMatchObject({status: 'failed', claimed_by: 'fire-test', completed_at: expect.anything()});
+     expect(row?.error).toBeTruthy();
+     expect(await queue.getEvents(jobId)).toMatchObject([
+       {event_type: 'status_change', message: 'Job started by server worker'},
+       {event_type: 'error', message: expect.stringMatching(/^Job failed: /)},
+     ]);
+   }
+   await expectNoTargetWork();
  });
 
  it('scheduler sweeps commit the same single-attempt intent once per due slot and use the same worker',async()=>{

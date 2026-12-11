@@ -58,6 +58,8 @@ export function ContentAccessControl({
 }: ContentAccessControlProps) {
   const { activeSpaceId, spaces = [], userId = '' } = useSpace()
   const [open, setOpen] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [publishing, setPublishing] = useState(false)
@@ -90,6 +92,7 @@ export function ContentAccessControl({
     if (!open || !activeSpaceId || !canManage) return
     let cancelled = false
     setLoading(true)
+    setLoadError(null)
     // What was on screen last time — possibly an edit that was never saved,
     // possibly another resource's policy — is not this resource's current
     // policy. Nothing is editable or saveable until this load has answered.
@@ -109,12 +112,12 @@ export function ContentAccessControl({
       setDemotionDisclosure(null)
       setAccessLogs(null)
     }).catch(error => {
-      if (!cancelled) toast.error(errMsg(error))
+      if (!cancelled) setLoadError(errMsg(error))
     }).finally(() => {
       if (!cancelled) setLoading(false)
     })
     return () => { cancelled = true }
-  }, [open, activeSpaceId, canManage, resourceType, resourceId])
+  }, [open, activeSpaceId, canManage, resourceType, resourceId, loadAttempt])
 
   if (!canManage || !activeSpaceId) return null
 
@@ -219,7 +222,12 @@ export function ContentAccessControl({
           <DialogTitle>Content access</DialogTitle>
         </DialogHeader>
 
-        {loading || !policy ? (
+        {!loading && loadError !== null ? (
+          <div className="space-y-2">
+            <p role="alert">Could not load access settings. {loadError}</p>
+            <Button size="sm" variant="outline" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Try again</Button>
+          </div>
+        ) : loading || !policy ? (
           <div className="space-y-3">
             <Skeleton className="h-9 w-full" />
             <Skeleton className="h-24 w-full" />

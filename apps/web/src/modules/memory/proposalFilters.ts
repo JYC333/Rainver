@@ -26,16 +26,11 @@ const KNOWLEDGE_PROPOSAL_TYPES = [
 
 export function apiTypesForFilter(type: string): string[] {
   if (!type) return []
-  if (type === 'memory') return ['memory_create', 'memory_update', 'memory_archive']
+  if (type === 'memory') return ['memory_create', 'memory_update', 'memory_archive', 'memory_maintenance_packet']
   if (type === 'knowledge') return KNOWLEDGE_PROPOSAL_TYPES
   return [type]
 }
 
 export function proposalMatchesTypeFilter(p: Pick<Proposal, 'proposal_type'>, type: string): boolean {
-  if (!type) return true
-  if (type === 'memory') return p.proposal_type.startsWith('memory_')
-  if (type === 'knowledge') {
-    return KNOWLEDGE_PROPOSAL_TYPES.includes(p.proposal_type)
-  }
-  return p.proposal_type === type
+  return !type || apiTypesForFilter(type).includes(p.proposal_type)
 }

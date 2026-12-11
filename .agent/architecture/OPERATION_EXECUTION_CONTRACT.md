@@ -264,6 +264,12 @@ collisions may cause conservative temporary 409s, never merge rows or replay
 another identity. Key length/format is bounded transport input. Replaying across
 transports requires equal actor and scope as well as key.
 
+A command migrating its input normalization may supply a legacy fingerprint
+representation for matching an existing receipt of the same operation version.
+New receipts use only the current representation. When the historical defaults
+coincide with an explicit value that now has different semantics from omission,
+the current fingerprint representation must distinguish itself from the old one.
+
 ### Explicit retry key propagation
 
 The CLI implements `rainver call <action> --idempotency-key <key> [input]`
@@ -643,9 +649,8 @@ combine it with the already verified Run/attempt identity in its owning service,
 and retain any separate domain producer keys. Replay never calls the writer
 again. Registrations that do not need invocation identity ignore the argument.
 
-A formal REST route's owner step outside the transaction (`prepare`, such as a
-provider-billed imported-session summary, or `around`, such as plugin in-process
-effects) runs only after `OperationExecutor.preflight`: the same actor, surface,
+A formal REST route's owner step outside the transaction (`prepare` or
+`around`, such as plugin in-process effects) runs only after `OperationExecutor.preflight`: the same actor, surface,
 grant, input-schema and transport-key admission `execute` begins with, reads
 only. A request execute would refuse with 422/404 is refused with that same
 response before anything is spent; `execute` still repeats every check and

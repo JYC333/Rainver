@@ -44,6 +44,84 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); Object.defineProperty(navigator,'locks',{configurable:true,value:undefined}) })
 describe('Shell AgentAttentionProvider', () => {
+  it('updates the list from a confirmed conversation view without waiting for the stream', async () => {
+    vi.useFakeTimers()
+    const read = { ...work().read_states[0]!, subject: {
+      kind: 'message' as const, schema_version: 1 as const, message_id: 'm1', revision: 'message-v1',
+    } }
+    const source = work({ read_states: [read] })
+    const result = deferred<Awaited<ReturnType<typeof agentAttentionApi.recordViews>>>()
+    vi.mocked(agentAttentionApi.recordViews).mockReturnValueOnce(result.promise)
+    render(<MemoryRouter><AgentAttentionProvider userId="user">
+      <Probe viewing displayed={{ ids: ['m1'], ready: true }} />
+      <PaginatedProbe />
+    </AgentAttentionProvider></MemoryRouter>)
+    act(() => sinks[0]!({ ...frame(), page: page([source]) }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+    expect(screen.getByText('Build the report:unread')).toBeVisible()
+    await act(async () => result.resolve({ read_count: 1, read_states: [{ ...read, unread: false, state_version: 1 }] }))
+    expect(screen.getByText('Build the report:read')).toBeVisible()
+    act(() => sinks[0]!({ ...frame(2), page: page([source]) }))
+    expect(screen.getByText('Build the report:read')).toBeVisible()
+    const newMessage = { ...read, subject: { ...read.subject, revision: 'message-v2' } }
+    act(() => sinks[0]!({ ...frame(3), page: page([{ ...source, read_states: [newMessage] }]) }))
+    expect(screen.getByText('Build the report:unread')).toBeVisible()
+  })
+  it('keeps unread badges for other spaces, remaining subjects and undisplayed pages', () => {
+    const store = new AttentionStore()
+    const read = work().read_states[0]!
+    const other = { ...read, subject: { ...read.subject, revision: 'other-revision' } }
+    const items = [
+      work({ work_key: 'other-space', space_id: 'other-space' }),
+      work({ work_key: 'other-subject', read_states: [other] }),
+      work({ work_key: 'partial', runs_next_cursor: 'more' }),
+      work({ work_key: 'complete' }),
+    ]
+    store.apply({ ...frame(), page: page(items) })
+    store.confirmViews('space-b', [{ ...read, unread: false, state_version: 1 }])
+    expect(store.entry(PERSONAL_QUERY).state.page!.items.map(item => item.unread)).toEqual([true, true, true, false])
+  })
+  it('updates conversation badges from the same receipt while keeping another conversation and pending action', () => {
+    const store = new AttentionStore()
+    const chat = { ...work().read_states[0]!, conversation_session_id: 'viewed' }
+    const another = { ...chat, conversation_session_id: 'other', subject: {
+      kind: 'message' as const, schema_version: 1 as const, message_id: 'another', revision: 'second',
+    } }
+    const proposal = { ...work().read_states[0]!, subject: {
+      kind: 'proposal' as const, schema_version: 1 as const, proposal_id: 'proposal', revision: 'pending',
+    } }
+    const item = work({ read_states: [chat, another, proposal], unread_session_ids: ['other', 'viewed'] })
+    const original = { ...frame(), page: page([item]) }
+    store.apply(original)
+    store.confirmViews(item.space_id, [{ ...chat, unread: false }])
+    const current = () => store.entry(PERSONAL_QUERY).state.page!.items[0]!
+    expect(current()).toMatchObject({ unread: true, unread_session_ids: ['other'], read_states: [
+      expect.objectContaining({ unread: false }), another, proposal,
+    ] })
+    store.apply({ ...original, seq: 2 })
+    expect(current().unread_session_ids).toEqual(['other'])
+    const unresolved = work({ read_states: [another], unread_session_ids: ['other'] })
+    store.apply({ ...frame(3), page: page([unresolved]), unread_count: 1 })
+    store.confirmViews(unresolved.space_id, [{ ...another, unread: false, state_version: another.state_version + 1 }])
+    expect(store.state.unread).toBe(0)
+    store.apply({ ...frame(3, 'attention.heartbeat'), seq: 4, page: null, unread_count: 1 })
+    expect(store.state.unread).toBe(0)
+    store.close()
+  })
+  it('applies a receipt to the first filtered page even if the page was already in flight', async () => {
+    const store = new AttentionStore()
+    const read = { ...work().read_states[0]!, conversation_session_id: 'chat' }
+    const item = work({ read_states: [read], unread_session_ids: ['chat'] })
+    const pending = deferred<Awaited<ReturnType<typeof agentAttentionApi.list>>>()
+    vi.mocked(agentAttentionApi.list).mockReturnValueOnce(pending.promise)
+    const entry = store.entry(JSON.stringify({ project_id: item.project_id }))
+    const loading = store.refresh(entry)
+    store.confirmViews(item.space_id, [{ ...read, unread: false, state_version: 1 }])
+    pending.resolve(page([item]))
+    await loading
+    expect(entry.state.page?.items[0]).toMatchObject({ unread: false, unread_session_ids: [] })
+    store.close()
+  })
   it.each([false, true])('records an already displayed conversation across provider initialization (StrictMode=%s)', async strict => {
     vi.useFakeTimers()
     const content = showViewing()
@@ -80,6 +158,9 @@ describe('Shell AgentAttentionProvider', () => {
     rerender(view({ ids: ['m1', 'm2', 'm3'], ready: true }))
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
     expect(agentAttentionApi.recordViews).toHaveBeenLastCalledWith({ space_id: 'space-b', session_id: 'session-b', message_ids: ['m3'] }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    visibility.mockReturnValue('hidden')
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    visibility.mockReturnValue('visible')
     act(() => { document.dispatchEvent(new Event('visibilitychange')) })
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
     expect(agentAttentionApi.recordViews).toHaveBeenCalledTimes(3)
@@ -89,6 +170,23 @@ describe('Shell AgentAttentionProvider', () => {
     act(() => { document.dispatchEvent(new Event('visibilitychange')) })
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
     expect(agentAttentionApi.recordViews).toHaveBeenCalledTimes(3)
+  })
+  it('waits for window focus while the tab stays visible, then reports without reopening', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    const focus = vi.spyOn(document, 'hasFocus')
+    render(showViewing())
+    focus.mockReturnValue(false)
+    act(() => { window.dispatchEvent(new Event('blur')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(agentAttentionApi.recordViews).not.toHaveBeenCalled()
+    focus.mockReturnValue(true)
+    act(() => { window.dispatchEvent(new Event('focus')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(agentAttentionApi.recordViews).toHaveBeenCalledTimes(1)
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(agentAttentionApi.recordViews).toHaveBeenCalledTimes(1)
   })
   it('reports a reply updated in place again, and never re-reports an unchanged body', async () => {
     vi.useFakeTimers()

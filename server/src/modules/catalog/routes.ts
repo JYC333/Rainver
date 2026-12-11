@@ -13,20 +13,18 @@
 import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { resolveIdentity } from "../routeUtils/common.js";
-import { catalogSummary, listAgentRoles, listCapabilities } from "./service.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { catalogPersonReads } from "./personReads.js";
+import { listCapabilities } from "./service.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   const catalogRoot = context.config.catalogRoot;
-  app.get("/api/v1/server/catalog", async (request, reply) => {
-    if (!(await resolveIdentity(context.config, request, reply))) return reply;
-    return catalogSummary(catalogRoot);
-  });
+  // The summary and the Agent role definitions are person reads shared with the personal Assistant (`personReads.ts`).
+  for (const entry of Object.values(catalogPersonReads)) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context.config, request, reply), () => catalogRoot);
+  }
   app.get("/api/v1/server/catalog/capabilities", async (request, reply) => {
     if (!(await resolveIdentity(context.config, request, reply))) return reply;
     return listCapabilities(catalogRoot);
-  });
-  app.get("/api/v1/server/catalog/agent-roles", async (request, reply) => {
-    if (!(await resolveIdentity(context.config, request, reply))) return reply;
-    return listAgentRoles(catalogRoot);
   });
 }

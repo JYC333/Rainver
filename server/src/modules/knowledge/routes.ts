@@ -1,3 +1,5 @@
+import { knowledgePersonReads, readNoteBlock, validationMessage } from "./personReads.js";
+import { registerPersonReadRoute, type PersonReadEntry } from "../systemActions/personReadEntry.js";
 import {registerContentRetrievalRoutes} from '../retrieval/contentRequests.js';
 import {registerOperationAdapters} from "../systemActions/operations/routeAdapter.js";
 import {registerNoteLinkOperationRoutes} from "./noteLinkOperationRoutes.js";
@@ -6,10 +8,10 @@ import {registerNoteObjectOperationRoutes} from './noteObjectOperationRoutes.js'
 import {registerNoteControlOperationRoutes} from './noteControlOperationRoutes.js';
 import type {FastifyInstance,FastifyReply,FastifyRequest} from "fastify";
 import * as protocol from "@rainver/protocol";
-import type {ClaimTrajectoryRequest,SpaceObjectProfileListRequest} from "@rainver/protocol";
+import type {ClaimTrajectoryRequest} from "@rainver/protocol";
 import type {ServerConfig} from "../../config.js";
 import type {ModuleContext} from "../../gateway/routeRegistry.js";
-import {csvQuery,dbPool,HttpError,numberValue,optionalString,parsePage,params,query,resolveIdentity,sendRouteError} from "../routeUtils/common.js";
+import {dbPool,HttpError,jsonBody,optionalString,params,query,resolveIdentity,sendRouteError} from "../routeUtils/common.js";
 import {requireSpaceOwnerOrAdmin} from "../routeUtils/access.js";
 
 import {PgKnowledgeRepository} from "./repository.js";
@@ -26,6 +28,13 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   registerNoteObjectOperationRoutes(app,context);
   registerKnowledgeReviewRoutes(app,context,'evidence');
   const repository = () => new PgKnowledgeRepository(dbPool(context.config));
+  // The person's Notes, Knowledge items and claims: one read for the browser and the Web personal Assistant (`knowledgePersonReads`).
+  const resolve = (request: FastifyRequest, reply: FastifyReply) => resolveIdentity(context.config, request, reply);
+  // Each read builds its own dependencies, as the Assistant's dispatcher does (`entry.deps(db, config)`).
+  const { blockReference, ...jsonReads } = knowledgePersonReads;
+  for (const entry of Object.values(jsonReads) as PersonReadEntry<unknown>[]) {
+    registerPersonReadRoute(app, entry, resolve, () => entry.deps(dbPool(context.config), context.config));
+  }
 
   app.get("/api/v1/knowledge", knowledgeHealth(context));
   app.get("/api/v1/knowledge/", knowledgeHealth(context));
@@ -86,42 +95,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   // scan authority; emits a single batched proposal packet — never a direct edge
   // or item write.
 
-  app.get("/api/v1/knowledge/object-schema/profiles", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      const body = parseSpaceObjectProfileListRequest(protocol.SpaceObjectProfileListRequestSchema, {
-        ...(optionalString(q.base_object_type) ? { base_object_type: optionalString(q.base_object_type) } : {}),
-        ...(optionalString(q.status) ? { status: optionalString(q.status) } : {}),
-        limit,
-        offset,
-      });
-      return reply.send(
-        await repository().listObjectProfiles(identity, {
-          baseObjectType: body.base_object_type ?? null,
-          status: body.status ?? null,
-          limit: body.limit,
-          offset: body.offset,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/object-schema/profiles/:profileId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const kind = await repository().getObjectProfile(identity, params(request).profileId ?? "");
-      if (!kind) return reply.code(404).send({ detail: "Object kind not found" });
-      return reply.send(kind);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // The object-kind registry and one kind are person reads (`knowledgePersonReads.objectProfiles` / `objectProfile`).
 
   app.get("/api/v1/knowledge/object-schema/export", async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
@@ -134,213 +108,21 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/knowledge/items", async (request, reply) => {
+
+  // Source records, one Source and the items citing it are person reads
+  // (`knowledgePersonReads.sources` / `source` / `sourceItems`).
+
+  app.post("/api/v1/knowledge/notes/query", { bodyLimit: 4096 }, async (request, reply) => {
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(
-        await repository().listItems(identity, {
-          knowledgeKind: optionalString(q.knowledge_kind),
-          status: optionalString(q.status) ?? "active",
-          visibility: optionalString(q.visibility),
-          projectId: optionalString(q.project_id),
-          projectFolderId: optionalString(q.project_folder_id),
-          q: optionalString(q.q),
-          limit,
-          offset,
-        }),
-      );
+      const definition = parseProtocolBody(protocol.NoteQueryRequestSchema, jsonBody(request));
+      return reply.send(await repository().evaluateNoteQuery(identity, definition));
     } catch (error) {
       return sendRouteError(reply, error);
     }
   });
 
-  app.get("/api/v1/knowledge/items/:itemId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const item = await repository().getItem(identity, params(request).itemId ?? "");
-      if (!item) return reply.code(404).send({ detail: "Knowledge item not found" });
-      return reply.send(item);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/items/:itemId/relations", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().itemRelations(identity, params(request).itemId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/items/:itemId/backlinks", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(
-        await repository().entityLinks(identity, {
-          target_type: "knowledge_item",
-          target_id: params(request).itemId ?? "",
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/claims", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(
-        await repository().listClaims(identity, {
-          claimKind: optionalString(q.claim_kind),
-          status: optionalString(q.status) ?? "active",
-          subjectObjectId: optionalString(q.subject_object_id),
-          q: optionalString(q.q),
-          limit,
-          offset,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/claims/:claimId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const claim = await repository().getClaim(identity, params(request).claimId ?? "");
-      if (!claim) return reply.code(404).send({ detail: "Claim not found" });
-      return reply.send(claim);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/claims/:claimId/sources", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().claimSources(identity, params(request).claimId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/claims/:claimId/relations", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().claimRelations(identity, params(request).claimId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/object-relations", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().objectRelations(identity, query(request)));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/sources", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(
-        await repository().listSources(identity, {
-          sourceType: optionalString(q.source_type),
-          status: optionalString(q.status),
-          q: optionalString(q.q),
-          limit,
-          offset,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/sources/:sourceId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const source = await repository().getSource(identity, params(request).sourceId ?? "");
-      if (!source) return reply.code(404).send({ detail: "Source not found" });
-      return reply.send(source);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/sources/:sourceId/items", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().listSourceItems(identity, params(request).sourceId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/items/:itemId/sources", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().listItemSources(identity, params(request).itemId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/entity-links", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().entityLinks(identity, query(request)));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/notes", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const q = query(request);
-      const { limit, offset } = parsePage(q);
-      return reply.send(
-        await repository().listNotes(identity, {
-          status: optionalString(q.status),
-          projectId: optionalString(q.project_id),
-          collectionId: optionalString(q.collection_id),
-          collectionIds: csvQuery(q.collection_ids),
-          includeProjectNotes: q.include_project_notes === "true",
-          q: optionalString(q.q),
-          limit,
-          offset,
-        }),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
   /**
    * The Project's notes folder, created on first use. The Project notes surface
@@ -349,15 +131,6 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
    * create this folder from the Research Area.
    */
 
-  app.get("/api/v1/notes/collections", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().listNoteCollections(identity));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
   registerOperationAdapters(app, context.config, [{ method: 'POST', url: '/api/v1/knowledge/notes/deleted/purge', operation: 'knowledge.note.trash.purge' }]);
 
@@ -365,99 +138,38 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   // to) a note and makes the note_link in one call, so the connection is
   // recorded without a trip to the Notes page and back for an id.
 
-  // The reverse of a jot: what notes cite this object. The note backlinks
-  // route cannot answer it — that one is note-keyed on both sides.
-  app.get("/api/v1/knowledge/objects/:objectId/note-links", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const objectId = params(request).objectId ?? "";
-      return reply.send(await repository().notesLinkingToObject(identity, objectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/notes/:noteId", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const note = await repository().getNote(identity, params(request).noteId ?? "");
-      if (!note) return reply.code(404).send({ detail: "Note not found" });
-      return reply.send(note);
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
   /**
    * Placements. A note may sit in several folders at once; adding one is a
    * separate action from moving the note, and removing the last one is refused
    * rather than quietly leaving a note no tree can reach.
    */
 
-  /**
-   * Cross-Project shares. Listing is gated by the note's own read gate, so
-   * a caller who cannot see the note cannot learn which Projects can.
-   */
-  app.get("/api/v1/knowledge/notes/:noteId/shares", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().listNoteProjectShares(identity, params(request).noteId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Cross-Project shares, the items a Note produced and its revisions are
+  // person reads (`knowledgePersonReads`: notes.shares, notes.promoted,
+  // notes.revisions). Shares are gated by the note's own read gate, so a
+  // caller who cannot see the note cannot learn which Projects can.
 
   // Promote a selected passage into a Knowledge Item. Builds an ordinary
   // knowledge_create proposal — the review gate still applies — and records the
   // originating Note as provenance.
 
-  // The reverse of a promotion: what this note produced.
-  app.get("/api/v1/knowledge/notes/:noteId/promoted", async (request, reply) => {
+  app.get(blockReference.url, { config: { personRead: blockReference.id } }, async (request, reply) => {
+    reply.header("Cache-Control", "private, no-store");
     const identity = await resolveIdentity(context.config, request, reply);
     if (!identity) return reply;
     try {
-      const noteId = params(request).noteId ?? "";
-      return reply.send(await repository().knowledgeItemsPromotedFromNote(identity, noteId));
+      const block = await readNoteBlock(dbPool(context.config), identity, {
+        params: params(request), query: query(request),
+      }, request.headers["if-none-match"]);
+      reply.header("ETag", block.etag);
+      return block.body ? reply.send(block.body) : reply.code(304).send();
     } catch (error) {
       return sendRouteError(reply, error);
     }
   });
 
-  app.get("/api/v1/knowledge/notes/:noteId/revisions", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const limit = numberValue(query(request).limit) ?? undefined;
-      return reply.send(
-        await repository().listNoteRevisions(identity, params(request).noteId ?? "", limit),
-      );
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // A Note's block backlinks are a person read (`knowledgePersonReads.blockBacklinks`: notes.block_backlinks).
 
-  app.get("/api/v1/knowledge/notes/:noteId/links", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().noteLinks(identity, params(request).noteId ?? ""));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
-
-  app.get("/api/v1/knowledge/notes/:noteId/backlinks", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository().noteLinks(identity, params(request).noteId ?? "", true));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
 
 }
 
@@ -490,22 +202,8 @@ function parseClaimTrajectoryBody(
   return parseProtocolBody(schema, value);
 }
 
-function parseSpaceObjectProfileListRequest(
-  schema: ProtocolSchema<SpaceObjectProfileListRequest>,
-  value: unknown,
-): SpaceObjectProfileListRequest {
-  return parseProtocolBody(schema, value);
-}
-
 function parseProtocolBody<T>(schema: ProtocolSchema<T>, value: unknown): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new HttpError(422, validationMessage(parsed.error.issues));
   return parsed.data;
-}
-
-function validationMessage(issues: Array<{ path: Array<string | number>; message: string }>): string {
-  const issue = issues[0];
-  if (!issue) return "Invalid request body";
-  const path = issue.path.length ? `${issue.path.join(".")}: ` : "";
-  return `${path}${issue.message}`;
 }

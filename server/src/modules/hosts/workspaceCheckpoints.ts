@@ -15,6 +15,46 @@ import {PgRunRepository} from '../runs/repository.js';
 import {assertProjectWriterForMutation} from '../projects/access.js';
 import type {CheckpointRecovery} from '../projectFolders/workspaceCheckpointState.js';
 import {checkpointFailurePolicy,confirmCheckpointExit} from '../projectFolders/workspaceCheckpointRecovery.js';
+import {workspaceCheckpointRunSettledSql} from '../projectFolders/workspacePolicy.js';
+
+/** The Host may still owe a newer physical launch of a Run whose earlier
+ * checkpoint was saved. Recover that writer before judging an older refusal. */
+async function recoverPendingWorkspaceLaunch(db:Queryable,w:ExecutionWorkspaceRow,userId:string,pendingKey:string|null|undefined,
+ hosts:HostConnectionRegistry,workspaceRoot?:string){
+ const match=pendingKey?.match(/^([0-9a-f-]{36}):([0-9a-f-]{36}):g([1-9][0-9]*):s([1-9][0-9]*)$/u);
+ if(!match||match[2]!==w.id||Number(match[3])!==w.generation)return false;
+ const runId=match[1]!,sequence=Number(match[4]);
+ if(!Number.isSafeInteger(sequence)||sequence>2147483647)return false;
+ const runs=new PgRunRepository(db);
+ const run=await runs.getRun(w.space_id,runId);
+ if(!run)return false;
+ const candidate=(await db.query(`SELECT 1 FROM execution_workspace_runs WHERE run_id=$1 AND workspace_id=$2 AND space_id=$3 AND launch_sequence<$4`,
+  [runId,w.id,w.space_id,sequence])).rowCount;
+ if(!candidate)return false;
+ const previous=await runs.getLatestRunAttempt(w.space_id,runId);
+ if(!previous?.launch_id||previous.launch_host_id!==w.execution_host_id
+  ||!((await confirmCheckpointExit(db,w.space_id,runId,w.execution_host_id,hosts)).confirmed))return false;
+ const reply=await hosts.requestTaskBranch(w.execution_host_id,'execution_workspace_command',{
+  workspace:await workspaceLocationFrame(db,w,workspaceReference(w),workspaceRoot,userId),action:'inspect',
+  run_id:runId,operation_id:randomUUID(),retain_branch:true});
+ const receipt=reply.launch_info;
+ if(!reply.ok||reply.inventory?.active!==false||reply.inventory.pending_run_id!==pendingKey
+  ||receipt?.id!==w.id||receipt.generation!==w.generation||receipt.workspace_location_id!==w.workspace_location_id
+  ||receipt.launch_sequence!==sequence)return false;
+ return withQueryableTransaction(db,async tx=>{
+  const owner=(await tx.query<{state:string;generation:number}>(`SELECT state,generation FROM execution_workspaces
+   WHERE id=$1 AND space_id=$2 AND execution_host_id=$3 AND workspace_location_id=$4 FOR UPDATE`,
+   [w.id,w.space_id,w.execution_host_id,w.workspace_location_id])).rows[0];
+  if(!owner||owner.generation!==w.generation||['blocked','retired'].includes(owner.state))return false;
+  const current=(await tx.query(`SELECT 1 FROM runs r WHERE r.id=$1 AND r.space_id=$2 AND ${workspaceCheckpointRunSettledSql('r')}
+   AND NOT EXISTS(SELECT 1 FROM run_execution_locks l WHERE l.run_id=r.id) FOR NO KEY UPDATE`,[runId,w.space_id])).rowCount;
+  if(!current)return false;
+  const latest=await new PgRunRepository(tx).getLatestRunAttempt(w.space_id,runId);
+  if(latest?.id!==previous.id||latest.launch_id!==previous.launch_id)return false;
+  await recordWorkspaceLaunch(tx,run,receipt);
+  return true;
+ });
+}
 
 export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:string,hosts:HostConnectionRegistry=sharedHostConnectionRegistry,workspaceRoot?:string,
  attempt:{exhausted?:boolean;recoveryId?:string;workspaceId?:string;launchSequence?:number;confirmParkedExit?:boolean}={}){
@@ -44,7 +84,11 @@ export async function checkpointWorkspaceRun(db:Queryable,runId:string,spaceId:s
      workspace:await workspaceLocationFrame(db,w,workspaceReference(w),workspaceRoot,w.user_id),action:'inspect',run_id:runId,operation_id:randomUUID(),retain_branch:true});
     if(!inspected.ok){if(workspaceHostFailureIsTemporary(inspected.error))throw new JobDeferredError(inspected.error!,30000);throw new Error(inspected.error??'workspace_host_unavailable');}
     const origin=await new PgRunRepository(db).getRun(spaceId,runId);
-    if(!inspected.launch_info||!origin)throw new Error('workspace_launch_identity_missing');
+    if(!inspected.launch_info||!origin){
+     if(await recoverPendingWorkspaceLaunch(db,w,w.user_id,inspected.inventory?.pending_run_id,hosts,workspaceRoot))
+      throw new JobDeferredError('workspace_checkpoint_recovering',1000);
+     throw new Error('workspace_launch_identity_missing');
+    }
     await recordWorkspaceLaunch(db,origin,inspected.launch_info);
     const current=(await db.query<{start_commit:string;launch_sequence:number;recovery:CheckpointRecovery}>(`SELECT start_commit,launch_sequence,checkpoint_recovery_json AS recovery FROM execution_workspace_runs WHERE run_id=$1 AND workspace_id=$2`,[runId,w.id])).rows[0]!;
     if(attempt.launchSequence!==undefined&&current.launch_sequence!==attempt.launchSequence){superseded=true;continue;}

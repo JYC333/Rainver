@@ -22,6 +22,10 @@ const snapshot=async()=>({channel:(await db.pool.query('SELECT id,name,status,fe
 beforeEach(async()=>{
  await resetTables(db.pool,['spaces','users','source_provider_connectors','source_providers','source_connectors'],{cascade:true});space=randomUUID();owner=randomUUID();await seedCustomSourceWorld(db.pool,{spaceId:space,userId:owner});const config=loadConfig({SERVER_DATABASE_URL:db.connectionUri});
  const made=await new SourceRecipeCreateService(db.pool,config).createSource({spaceId:space,userId:owner},{name:'Feed',endpoint_url:'https://fixture.test/rss',source_type:'rss'});channel=made.connection.source_channel_id;connection=made.connection.id;
+ // These Monitor tests start with an activated recipe. Recipe creation alone
+ // leaves the connection paused and cannot authorize a scan.
+ await db.pool.query("UPDATE source_recipe_versions SET status='active',activated_at=now() WHERE id=$1",[made.recipe_version.id]);
+ await db.pool.query("UPDATE source_connections SET status='active',active_recipe_version_id=$2 WHERE id=$1",[connection,made.recipe_version.id]);
  app=buildModuleServer(config,[sourcesModule,systemActionsModule]);__setAuthIdentityForTests({spaceId:space,userId:owner});
 });
 afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
@@ -32,6 +36,17 @@ it('saves Monitor/Source labels and scheduling atomically, and replays through e
  expect((await update({status:'paused'})).statusCode).toBe(200);const paused=await snapshot();expect(paused.scheduler[0]?.next_run_at).toBeNull();expect(paused.channel[0]?.schedule_rule_json).toEqual(changes.schedule_rule);
  expect((await update({fetch_frequency:'manual'})).statusCode).toBe(200);expect((await snapshot()).channel[0]?.schedule_rule_json).toBeNull();
 });
+it('uses the default rule when only the monitor frequency changes', async () => {
+ const daily={frequency:'daily',hour:9,minute:30};
+ expect((await update({status:'active',fetch_frequency:'daily',schedule_rule:daily})).statusCode).toBe(200);
+ expect((await update({fetch_frequency:'weekly',schedule_rule:daily})).statusCode).toBe(422);
+ const weekly=await update({fetch_frequency:'weekly'});
+ expect(weekly.statusCode,weekly.body).toBe(200);
+ expect(weekly.json().data).toMatchObject({
+  fetch_frequency:'weekly',schedule_rule:{frequency:'weekly',weekday:1,hour:3,minute:0},
+ });
+ expect((await snapshot()).scheduler[0]?.next_run_at).not.toBeNull();
+});
 it('preserves the canonical archived Monitor behavior and scheduler pause',async()=>{
  const result=await update({status:'archived'});expect(result.statusCode,result.body).toBe(200);expect(result.json().data.status).toBe('archived');expect((await snapshot()).scheduler[0]?.next_run_at).toBeNull();
 });
@@ -40,6 +55,55 @@ it('returns a 202 durable enqueue receipt and never repeats external scan work f
  const saved=await snapshot();expect(saved.jobs).toHaveLength(1);expect(saved.jobs[0]?.started_at).toBeNull();expect((await generic('source.channel.scan',{source_channel_id:channel},key)).json()).toEqual(result.json());expect(await snapshot()).toEqual(saved);
  await db.pool.query("UPDATE extraction_jobs SET status='succeeded',completed_at=now() WHERE id=$1",[result.json().data.id]);expect((await scan(key)).json()).toEqual(result.json());expect((await snapshot()).jobs).toHaveLength(1);
  expect((await scan()).statusCode).toBe(202);expect((await snapshot()).jobs).toHaveLength(2);
+});
+it('enqueues the active Custom Source Handler for a paused Monitor and returns the strict receipt', async () => {
+ const version=randomUUID();
+ await db.pool.query(
+  `INSERT INTO source_handler_versions (id,space_id,source_connection_id,version_number,language,entrypoint,manifest_json,policy_envelope_json,checksum,status,created_at,activated_at)
+   VALUES ($1,$2,$3,1,'declarative_pipeline_v1','pipeline','{}','{}','fixture','active',now(),now())`,
+  [version,space,connection],
+ );
+ await db.pool.query("UPDATE source_connections SET handler_kind='generated_custom',active_handler_version_id=$2 WHERE id=$1",[connection,version]);
+ expect((await update({status:'paused'})).statusCode).toBe(200);
+
+ const result=await scan();
+ expect(result.statusCode,result.body).toBe(202);
+ const receipt=result.json().data;
+ expect(receipt).toEqual({
+  id:expect.any(String),space_id:space,connection_id:connection,job_type:'connection_scan',status:'pending',
+  metadata_json:{source_channel_id:channel,created_by:'manual_scan'},created_at:expect.any(String),
+ });
+ const jobs=(await snapshot()).jobs;
+ expect(jobs).toHaveLength(1);
+ expect(jobs[0]?.metadata_json).toMatchObject({handler_kind:'generated_custom'});
+ expect((await db.pool.query('SELECT handler_version_id,status FROM source_handler_runs WHERE extraction_job_id=$1',[receipt.id])).rows)
+  .toEqual([{handler_version_id:version,status:'queued'}]);
+});
+it.each(['paused', 'archived'] as const)('refuses monitor updates under a %s connection without changing state', async status => {
+ await db.pool.query("UPDATE source_connections SET status=$2 WHERE id=$1", [connection, status]);
+ await db.pool.query("UPDATE source_channels SET status=$2 WHERE id=$1", [channel, status]);
+ const before=await snapshot();
+ const result=await update({status:'active',source_name:'Renamed feed'});
+ expect(result.statusCode,result.body).toBe(409);
+ expect(await snapshot()).toEqual(before);
+});
+it('refuses a manual scan on a paused connection before enqueueing anything', async () => {
+ await update({status:'paused'});
+ await db.pool.query("UPDATE source_connections SET status='paused' WHERE id=$1",[connection]);
+ const result=await scan();
+ expect(result.statusCode,result.body).toBe(404);
+ expect((await snapshot()).jobs).toHaveLength(0);
+});
+it('refuses fresh scan keys while the channel already has an open scan', async () => {
+ const first=await scan();
+ expect(first.statusCode,first.body).toBe(202);
+ const job=first.json().data.id;
+ const pending=await scan();
+ expect(pending.statusCode,pending.body).toBe(409);
+ await db.pool.query("UPDATE extraction_jobs SET status='running',started_at=now() WHERE id=$1",[job]);
+ const running=await scan();
+ expect(running.statusCode,running.body).toBe(409);
+ expect((await snapshot()).jobs).toHaveLength(1);
 });
 it('withholds replay receipts after current creator or Space membership is revoked',async()=>{
  const key=randomUUID();expect((await scan(key)).statusCode).toBe(202);const other=randomUUID();await seedSpaceMember(db.pool,{space,user:other,role:'admin'});__setAuthIdentityForTests({spaceId:space,userId:other});expect((await update({name:'Admin override'})).statusCode).toBe(404);expect((await scan(key)).statusCode).toBe(404);

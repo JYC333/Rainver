@@ -44,13 +44,6 @@ existing external directory is available only on a paired trusted host.
 Read [UI Style Guide](architecture/UI_STYLE_GUIDE.md) for the shared visual
 contract and acceptance checklist before changing presentation.
 
-**Always use `Select` from `components/ui/select.tsx` for dropdowns.**
-
-Never use a bare `<select>` element — it won't pick up the design system
-styling (border, bg-input, ring, dark mode). The custom `Select` takes
-`options: { value, label }[]`, `value`, `onChange`, `size` (`sm` | `md`),
-and an optional `dropUp` flag.
-
 ---
 
 ## PathPolicy

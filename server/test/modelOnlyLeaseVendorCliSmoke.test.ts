@@ -135,7 +135,11 @@ describe.skipIf(!SMOKE)("model-only lease with the installed vendor CLIs (smoke)
     upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
     proxy = await startProviderProxyServer(loadConfig({}), {
       leaseRegistry: leases,
-      commandStore: { async resolveProviderApiKey() { return UPSTREAM_KEY; } },
+      // The admission's route taken on a transaction where no Provider names a network profile (a direct route).
+      commandStore: { async resolveProviderApiKey(_space, _provider, admission) {
+        await admission?.route({ async query() { return { rows: [] }; } } as never);
+        return UPSTREAM_KEY;
+      } },
       resolveUsageAttribution: async () => ({ owner_user_id: "user-1", visibility: "private", access_level: "full", source_resource_type: null, source_resource_id: null, project_folder_id: null, project_id: null, grant_snapshots: [] }),
       async recordUsageObservation() {},
     });

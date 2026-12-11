@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { useParams } from 'react-router-dom'
 import { toast } from 'sonner'
 import { ArrowLeft, BookOpenText } from 'lucide-react'
@@ -16,6 +16,9 @@ import { Badge } from '../../components/ui/badge'
 import { Button } from '../../components/ui/button'
 import { Skeleton } from '../../components/ui/skeleton'
 import { EmptyState } from '../../components/ui/empty-state'
+import { useSpace } from '../../contexts/SpaceContext'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 
 type BriefingItemSummary = SourcePostProcessingBriefingDetail['item_summaries'][number]
 
@@ -91,26 +94,31 @@ function groupFirstDecisionsByRelevance(
 
 export default function LibraryDetailPage() {
   const { connectionId = '', date = '' } = useParams<{ connectionId: string; date: string }>()
+  const { activeSpaceId, userId } = useSpace()
+  const epoch = useSyncExternalStore(registerInMemoryResidue, sessionEpoch)
+  return <BriefingDetail key={JSON.stringify([epoch, userId, activeSpaceId, connectionId, date])} connectionId={connectionId} date={date} spaceId={activeSpaceId} />
+}
+
+function BriefingDetail({ connectionId, date, spaceId }: { connectionId: string; date: string; spaceId: string | null }) {
+  const inScope = useMountedSession()
   const [briefing, setBriefing] = useState<SourcePostProcessingBriefingDetail | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(Boolean(connectionId && date && spaceId))
   const [notFound, setNotFound] = useState(false)
 
-  const load = useCallback(async () => {
-    if (!connectionId || !date) return
-    setLoading(true)
-    setNotFound(false)
-    try {
-      const result = await sourcesApi.briefing(connectionId, date)
-      setBriefing(result)
-    } catch (e) {
-      if (isNotFoundError(e)) setNotFound(true)
-      else toast.error(errMsg(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [connectionId, date])
-
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    if (!connectionId || !date || !spaceId) return
+    const controller = new AbortController()
+    const current = () => !controller.signal.aborted && inScope()
+    void sourcesApi.briefing(connectionId, date, { spaceId, signal: controller.signal })
+      .then(result => { if (current()) setBriefing(result) })
+      .catch(error => {
+        if (!current()) return
+        if (isNotFoundError(error)) setNotFound(true)
+        else toast.error(errMsg(error))
+      })
+      .finally(() => { if (current()) setLoading(false) })
+    return () => controller.abort()
+  }, [connectionId, date, inScope, spaceId])
 
   if (loading && !briefing) {
     return (

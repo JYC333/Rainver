@@ -1,3 +1,4 @@
+import type { AmbientHistoryCursor, AmbientHistoryPage } from '@rainver/protocol'
 import { readLoginEvents } from './streams'
 import { sessionEpoch } from '../lib/sessionResidue'
 import type {
@@ -35,7 +36,15 @@ export const ambientSessionsApi = {
     get<{ policy: AmbientImportPolicy; counts: AmbientSessionCount[]; attention: import('@rainver/protocol').AmbientImportAttention }>(
       `/workspace-locations/${encodeURIComponent(locationId)}/ambient-sessions/offer`,
     ),
-  setPolicy: async (locationId: string, body: { runtime_key: string; installation?: string; sync: boolean; default_visibility?: 'private' | 'space_shared'; auto_extract?: boolean }, key: string = crypto.randomUUID()): Promise<AmbientImportPolicy> =>
+  candidates: (locationId: string, runtimeKey: string, installation: string, cursor: AmbientHistoryCursor | null, options?: RequestOptions) => {
+    const query = new URLSearchParams({ runtime_key: runtimeKey, installation })
+    if (cursor) query.set('cursor', JSON.stringify(cursor))
+    return get<AmbientHistoryPage>(
+      `/workspace-locations/${encodeURIComponent(locationId)}/ambient-sessions/candidates?${query}`,
+      options,
+    )
+  },
+  setPolicy: async (locationId: string, body: { runtime_key: string; installation?: string; sync?: boolean; default_visibility?: 'private' | 'space_shared'; auto_extract?: boolean }, key: string = crypto.randomUUID()): Promise<AmbientImportPolicy> =>
     (await operationAt<{ policy: AmbientImportPolicy }>('PUT', `/workspace-locations/${encodeURIComponent(locationId)}/ambient-sessions/policy`, body, key)).policy,
   setReminder: async (locationId: string, mode: 'later' | 'never' | 'enable', key: string = crypto.randomUUID()): Promise<AmbientImportPolicy> =>
     (await operationAt<{ policy: AmbientImportPolicy }>('POST', `/workspace-locations/${encodeURIComponent(locationId)}/ambient-sessions/reminder`, { mode }, key)).policy,
@@ -49,7 +58,7 @@ export const ambientSessionsApi = {
    * An import that ended in an error still answers its real report (its `error` set, and what it
    * committed counted), so what was written is never shown as not having happened.
    */
-  sync: async (locationId: string, body: { runtime_key: string; installation?: string; session_ids?: string[] | null; visibility?: 'private' | 'space_shared' }, key?: string): Promise<AmbientSyncReport> => {
+  sync: async (locationId: string, body: { runtime_key: string; installation?: string; session_ids?: string[] | null; visibility?: 'private' | 'space_shared'; expected_visibility?: 'private' | 'space_shared' }, key?: string): Promise<AmbientSyncReport> => {
     try {
       return await hostCommand<AmbientSyncReport>('POST', `/workspace-locations/${encodeURIComponent(locationId)}/ambient-sessions/sync`, body, 'History import', key)
     } catch (error) {
@@ -125,8 +134,8 @@ export const hostsApi = {
   /** The cached subscription quota for each copy on a host; a read, never a probe. */
   usage: (hostId: string) => get<{ items: HostRuntimeUsage[] }>(`/hosts/${encodeURIComponent(hostId)}/usage`),
   /** Asks one copy now, on the host that holds its login. */
-  refreshUsage: (hostId: string, runtimeKey: string, installation: string, key?: string, options?: RequestOptions) =>
-    hostCommand<HostRuntimeUsage>('POST', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/usage`, {}, 'Quota check', key, options),
+  refreshUsage: (hostId: string, runtimeKey: string, installation: string, key?: string, options?: RequestOptions & { force?: boolean }) =>
+    hostCommand<HostRuntimeUsage>('POST', `${hostPath(hostId)}/installations/${encodeURIComponent(runtimeKey)}/${encodeURIComponent(installation)}/usage`, options?.force === false ? { force: false } : {}, 'Quota check', key, options),
   /**
    * The login terminal for one copy of a runtime on a host: the daemon runs
    * the copy's login command on a PTY and this relays it, frame by frame,

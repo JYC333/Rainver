@@ -13,6 +13,9 @@
  * - `signal`: aborted when the caller goes away, so work after the business step (a release transaction)
  *   stops instead of committing for a caller that no longer waits.
  *
+ * - `imageFiles`: the caller's Host declared `run_tool_image_files` on its current connection, so it saves a
+ *   captured image from the response as a private Run file and never prints the bytes (`browserPage.ts`).
+ *
  * Outside a Run tool request (`runToolRequest()` is undefined) nothing is known about the caller's launch,
  * and launch-bound work refuses.
  */
@@ -22,6 +25,7 @@ export interface RunToolRequestFacts {
   readonly launchId: string | null;
   readonly startedAt: number;
   readonly signal?: AbortSignal;
+  readonly imageFiles?: boolean;
 }
 
 const current = new AsyncLocalStorage<RunToolRequestFacts>();

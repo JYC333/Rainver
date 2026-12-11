@@ -6,6 +6,7 @@ import { Button } from '../../../components/ui/button'
 import { Card } from '../../../components/ui/card'
 import { Skeleton } from '../../../components/ui/skeleton'
 import { useAppTranslation } from '../../../i18n'
+import { formatDate, formatDateTime } from '../../../i18n/format'
 import { sessionEpoch } from '../../../lib/sessionResidue'
 import { errMsg } from '../../../lib/utils'
 import { BriefingView } from './BriefingView'
@@ -188,10 +189,10 @@ export function BriefingPanel({ api, evidenceHref, title, hint, readOnlyNote, te
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">{t('briefing.version', { version: shown.version })}</span>
             <span>{t(`briefing.kind.${shown.kind}`)}{shown.period_date ? ` · ${shown.period_date}` : ''}</span>
-            <time dateTime={shown.cutoff_at}>{new Date(shown.cutoff_at).toLocaleString()}</time>
+            <time dateTime={shown.cutoff_at}>{formatDateTime(shown.cutoff_at)}</time>
           </div>
           <BriefingStatus briefing={shown} />
-          {shown.checked_at ? <p className="text-xs text-muted-foreground">{t('briefing.checked', { when: new Date(shown.checked_at).toLocaleString() })}</p> : null}
+          {shown.checked_at ? <p className="text-xs text-muted-foreground">{t('briefing.checked', { when: formatDateTime(shown.checked_at) })}</p> : null}
           {shown.status === 'ready' && shown.outcome === 'briefing'
             ? open ? <BriefingView briefing={shown} evidenceHref={evidenceHref} highlightActions={actionsFor(shown)} /> : <p className="line-clamp-3 text-sm">{shown.overview?.text}</p>
             : null}
@@ -205,7 +206,7 @@ export function BriefingPanel({ api, evidenceHref, title, hint, readOnlyNote, te
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">{t('briefing.last_briefing')}</span>
             <span>{t('briefing.version', { version: lastBriefing.version })}</span>
-            <time dateTime={lastBriefing.cutoff_at}>{new Date(lastBriefing.cutoff_at).toLocaleString()}</time>
+            <time dateTime={lastBriefing.cutoff_at}>{formatDateTime(lastBriefing.cutoff_at)}</time>
           </div>
           <BriefingView briefing={lastBriefing} evidenceHref={evidenceHref} highlightActions={actionsFor(lastBriefing)} />
         </section>
@@ -220,7 +221,7 @@ export function BriefingPanel({ api, evidenceHref, title, hint, readOnlyNote, te
           >
             {overview.history.map(entry => (
               <option key={entry.id} value={entry.id}>
-                {t('briefing.version', { version: entry.version })} · {t(`briefing.kind.${entry.kind}`)}{entry.period_date ? ` ${entry.period_date}` : ''} · {new Date(entry.cutoff_at).toLocaleDateString()}
+                {t('briefing.version', { version: entry.version })} · {t(`briefing.kind.${entry.kind}`)}{entry.period_date ? ` ${entry.period_date}` : ''} · {formatDate(entry.cutoff_at)}
               </option>
             ))}
           </select>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { dailyReportApi } from '../../api/client'
 import { useAppTranslation } from '../../i18n'
@@ -7,6 +7,7 @@ import type {
   DailyReportRunResponse,
   DailyReportArtifactItem,
 } from '../../types/api'
+import { Button } from '../../components/ui/button'
 import { formatDateTime } from '../../i18n/format'
 
 function errMsg(e: unknown): string {
@@ -26,23 +27,40 @@ export default function DailyReportSettingsPage() {
   const [error, setError] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
 
+  const [reportsFailed, setReportsFailed] = useState(false)
+  const reportRequest = useRef(0)
+
+  async function loadReports() {
+    const request = ++reportRequest.current
+    setReportsFailed(false)
+    try {
+      const rows = await dailyReportApi.listReports(5)
+      if (request === reportRequest.current) setReports(rows)
+    } catch {
+      if (request === reportRequest.current) setReportsFailed(true)
+    }
+  }
+
   useEffect(() => {
-    setLoading(true)
-    Promise.all([
-      dailyReportApi.getSettings(),
-      dailyReportApi.listReports(5),
-    ])
-      .then(([s, r]) => {
-        setSetting(s)
-        setReports(r)
-      })
-      .catch(e => setError(errMsg(e)))
-      .finally(() => setLoading(false))
+    let current = true
+    void dailyReportApi.getSettings()
+      .then(s => { if (current) setSetting(s) })
+      .catch(e => { if (current) setError(errMsg(e)) })
+      .finally(() => { if (current) setLoading(false) })
+    void loadReports()
+    return () => {
+      current = false
+      reportRequest.current++
+    }
   }, [])
 
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(toastTimer.current), [])
+
   function showToast(msg: string) {
+    clearTimeout(toastTimer.current)
     setToast(msg)
-    setTimeout(() => setToast(null), 3000)
+    toastTimer.current = setTimeout(() => setToast(null), 3000)
   }
 
   async function toggleEnabled() {
@@ -117,8 +135,7 @@ export default function DailyReportSettingsPage() {
       const result = await dailyReportApi.run({})
       setLastRun(result)
       showToast(result.status === 'completed' ? 'Report already completed. View the run for its result.' : result.status === 'running' ? 'Report running. View the run for its result.' : 'Report queued. View the run for its result.')
-      const updated = await dailyReportApi.listReports(5)
-      setReports(updated)
+      void loadReports()
     } catch (e) {
       setError(errMsg(e))
     } finally {
@@ -251,9 +268,15 @@ export default function DailyReportSettingsPage() {
       </div>
 
       {/* Recent reports */}
-      {reports.length > 0 && (
+      {(reports.length > 0 || reportsFailed) && (
         <div className="border-t pt-4 space-y-2">
-          <div className="text-sm font-medium">Recent reports</div>
+          <div className="text-sm font-medium">{t('digest_reports.daily_recent_reports')}</div>
+          {reportsFailed && (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-sm text-destructive">{t('digest_reports.daily_reports_load_failed')}</p>
+              <Button size="sm" variant="outline" onClick={() => void loadReports()}>{t('pagination.retry')}</Button>
+            </div>
+          )}
           {reports.map(r => (
             <div key={r.id} className="flex items-center justify-between text-sm">
               <span className="text-gray-700">{r.report_date || r.title}</span>
@@ -307,6 +330,7 @@ function ScheduleEditor({
           <input
             type="time"
             value={time}
+            disabled={disabled}
             onChange={e => { setTime(e.target.value); setDirty(true) }}
             className="block border rounded px-2 py-1 text-sm mt-0.5"
           />
@@ -316,6 +340,7 @@ function ScheduleEditor({
           <input
             type="text"
             value={tz}
+            disabled={disabled}
             onChange={e => { setTz(e.target.value); setDirty(true) }}
             placeholder="UTC"
             className="block border rounded px-2 py-1 text-sm mt-0.5 w-40"

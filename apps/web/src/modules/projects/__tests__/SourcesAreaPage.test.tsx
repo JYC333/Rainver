@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import SourcesAreaPage from '../SourcesAreaPage'
 vi.mock('../../../core/spaceNav',async()=>({SpaceLink:(await import('react-router-dom')).Link}))
@@ -8,8 +8,9 @@ vi.mock('../sourcesArea/MonitoringPanel',()=>({default:()=> <div>All candidates<
 vi.mock('../ProjectSourcesPage',()=>({default:({view}:{view:string})=><div>{view==='materials'?'Project material':'Linked source manager'}</div>}))
 vi.mock('../sourcesArea/gmail/ProjectGmailThreads',()=>({ProjectGmailThreads:({projectId}:{projectId:string})=><div>Private Gmail threads for {projectId}</div>}))
 vi.mock('../ProjectRawMaterialPage',()=>({default:()=> <div>Approval queue</div>}))
+function Back() { const navigate = useNavigate(); return <button onClick={() => navigate(-1)}>Browser back</button> }
 function Location(){const l=useLocation();return <output>{l.pathname+l.search}</output>}
-function page(search='') {render(<MemoryRouter initialEntries={['/projects/project-1/sources'+search]}><Routes><Route path="/projects/:projectId/sources" element={<><SourcesAreaPage/><Location/></>}/><Route path="/projects/:projectId" element={<Location/>}/></Routes></MemoryRouter>)}
+function page(search='') {render(<MemoryRouter initialEntries={['/projects/project-1/sources'+search]}><Routes><Route path="/projects/:projectId/sources" element={<><SourcesAreaPage/><Location/><Back/></>}/><Route path="/projects/:projectId" element={<Location/>}/></Routes></MemoryRouter>)}
 describe('Project reading entry',()=>{
   it('lands on the unified reading API consumer instead of monitoring candidates',()=>{
     page()
@@ -47,6 +48,35 @@ it('preserves the settings return while switching source-management tabs',()=>{
   expect(screen.getByText('All candidates')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('link',{name:'Back to project settings'}))
   expect(screen.getByRole('status').textContent).toBe('/projects/project-1?settings=project')
+})
+
+it('keeps the linked source manager mounted while viewing candidates', () => {
+  page('?tab=settings')
+  const manager = screen.getByText('Linked source manager')
+  const details = manager.closest('details')!
+  details.open = true
+
+  fireEvent.click(screen.getByRole('button', { name: 'All monitoring candidates' }))
+  expect(manager).not.toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Following settings' }))
+
+  expect(screen.getByText('Linked source manager')).toBe(manager)
+  expect(manager).toBeVisible()
+})
+
+it('keeps the linked source manager mounted through Following and back', () => {
+  page('?tab=settings')
+  const manager = screen.getByText('Linked source manager')
+  manager.closest('details')!.open = true
+
+  fireEvent.click(screen.getByRole('link', { name: 'Following' }))
+  expect(screen.getByText('Project Reading views')).toBeVisible()
+  expect(manager).not.toBeVisible()
+  expect(screen.queryByText(/Private Gmail threads/)).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Browser back' }))
+
+  expect(screen.getByText('Linked source manager')).toBe(manager)
+  expect(manager).toBeVisible()
 })
 
 it('old dated daily links open the unified overview at the same archived day',()=>{

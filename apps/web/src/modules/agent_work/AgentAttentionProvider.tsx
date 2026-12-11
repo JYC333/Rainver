@@ -6,10 +6,13 @@ import { AgentAttentionStreamFrameSchema } from '@rainver/protocol'
 import { agentAttentionApi } from '../../api/client'
 import { AttentionStore, failureKind, PERSONAL_QUERY } from './attentionStore'
 import { AttentionDelivery } from './attentionDelivery'
-import { shownVersion, ViewReporter } from './viewReports'
+import { isReadingForeground, shownVersion, ViewReporter, type ShownRunResult, type ViewReportGroup } from './viewReports'
 import { useAppTranslation } from '../../i18n'
+import { LocalActivityStore } from './localActivity'
 
-type AttentionContext = { store: AttentionStore; delivery: AttentionDelivery | null; views: ViewReporter; sound: boolean; desktop: boolean
+type AttentionContext = { store: AttentionStore
+  /** This tab's in-flight command hints for list rows; presentation only. */
+  activity: LocalActivityStore; delivery: AttentionDelivery | null; views: ViewReporter; sound: boolean; desktop: boolean
   /** Sound is on but this delivery tab needs a user gesture before it can play. */
   soundPending: boolean
   /** Alert delivery failed or permission was refused; separate from data freshness. */
@@ -17,7 +20,7 @@ type AttentionContext = { store: AttentionStore; delivery: AttentionDelivery | n
   enableSound: () => Promise<void>; enableDesktop: () => Promise<void> }
 const Context = createContext<AttentionContext | null>(null)
 /** The explicit open whose manual decision may pause the conversation surfaces below it. */
-const ViewingGroup = createContext<object | undefined>(undefined)
+const ViewingGroup = createContext<ViewReportGroup | undefined>(undefined)
 export const AttentionViewingGroup = ViewingGroup.Provider
 export const useOptionalAttention = () => useContext(Context)
 export function useAttention() { const value = useContext(Context); if (!value) throw new Error('AgentAttentionProvider is required'); return value }
@@ -33,7 +36,12 @@ export function AgentAttentionProvider({ userId, children }: { userId: string; c
 }
 function AccountAttention({ userId, children }: { userId: string; children: ReactNode }) {
   const [store] = useState(() => new AttentionStore())
-  const [views] = useState(() => new ViewReporter((body, signal) => agentAttentionApi.recordViews(body, { signal })))
+  const [activity] = useState(() => new LocalActivityStore())
+  const [views] = useState(() => new ViewReporter(async (body, signal, idempotencyKey) => {
+    const result = await agentAttentionApi.recordViews(body, { signal, idempotencyKey })
+    if (!signal.aborted) store.confirmViews(body.space_id, result.read_states)
+    return result
+  }))
   const [delivery, setDelivery] = useState<AttentionDelivery | null>(null)
   const [, render] = useState(0)
   const [deliveryLimited, setDeliveryLimited] = useState(false)
@@ -43,6 +51,7 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
   const display = useRef({ t, navigate }); display.current = { t, navigate }
   useEffect(() => {
     store.closed = false
+    activity.open()
     views.start()
     for (const entry of store.entries.values()) if (entry.key !== PERSONAL_QUERY && entry.listeners.size && !entry.state.page && !entry.state.loading) void store.refresh(entry)
     let alive = true
@@ -104,22 +113,30 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
     }
     const online = () => { views.resume(); clearTimeout(retry); void store.refresh(store.entry(PERSONAL_QUERY), undefined, true); void connect() }
     const offline = () => { connection?.abort(); clearTimeout(retry); store.status('offline', 'offline') }
+    let readingForeground = isReadingForeground()
+    const readingFocusChanged = () => {
+      const foreground = isReadingForeground()
+      if (foreground && !readingForeground) views.resume()
+      readingForeground = foreground
+    }
     const visible = () => {
+      readingFocusChanged()
       if (document.visibilityState === 'visible') {
-        views.resume()
         coordinator.flushToasts(notice => !store.isWorkRead(notice.work_key)).forEach(showToast)
         if (store.state.freshness !== 'live') { clearTimeout(retry); void connect() }
       }
     }
     window.addEventListener('online', online); window.addEventListener('offline', offline)
+    window.addEventListener('focus', readingFocusChanged); window.addEventListener('blur', readingFocusChanged)
     document.addEventListener('visibilitychange', visible)
     void connect()
     return () => {
-      alive = false; for (const notification of notifications) notification.close(); connection?.abort(); clearTimeout(retry); coordinator.close(); views.close(); store.close()
+      alive = false; for (const notification of notifications) notification.close(); connection?.abort(); clearTimeout(retry); coordinator.close(); views.close(); store.close(); activity.close()
       window.removeEventListener('online', online); window.removeEventListener('offline', offline); document.removeEventListener('visibilitychange', visible)
+      window.removeEventListener('focus', readingFocusChanged); window.removeEventListener('blur', readingFocusChanged)
       void audio.current?.close().catch(() => {}); audio.current = null
     }
-  }, [store, views, userId])
+  }, [store, views, activity, userId])
   // Every same-account tab shows the shared choice; only the delivery tab changes or uses it.
   const coordinated = Boolean(delivery?.supported)
   const ready = coordinated && Boolean(delivery?.leader)
@@ -157,7 +174,7 @@ function AccountAttention({ userId, children }: { userId: string; children: Reac
       delivery.setPreferences({ ...delivery.preferences, desktop: allowed === 'granted' }); setDeliveryLimited(allowed !== 'granted')
     } catch { setDeliveryLimited(true) }
   }
-  return <Context.Provider value={{ store, delivery, views, sound, desktop, soundPending, deliveryLimited, enableSound, enableDesktop }}>{children}</Context.Provider>
+  return <Context.Provider value={{ store, activity, delivery, views, sound, desktop, soundPending, deliveryLimited, enableSound, enableDesktop }}>{children}</Context.Provider>
 }
 export function useAttentionState() {
   const { store } = useAttention()
@@ -174,7 +191,7 @@ const ENTRY = '\u0001', SEPARATOR = '\u0002'
  * reads. A reply updated in place (same id, new body) is a new view of it.
  * The surface never learns revisions or work identities or suppresses alerts.
  */
-export function useAttentionViewing(spaceId: string | undefined, sessionId: string | null | undefined, displayed?: { messages: DisplayedMessage[]; ready: boolean }) {
+export function useAttentionViewing(spaceId: string | undefined, sessionId: string | null | undefined, displayed?: { messages?: DisplayedMessage[]; results?: ShownRunResult[]; ready: boolean }) {
   const context = useOptionalAttention()
   const views = context?.views
   const group = useContext(ViewingGroup)
@@ -186,7 +203,7 @@ export function useAttentionViewing(spaceId: string | undefined, sessionId: stri
   }, [views, spaceId, sessionId, surface])
   // Fingerprint each body once; an unchanged string is not rehashed on rerender.
   const fingerprints = useRef(new Map<string, { content: string; awaiting: boolean; shown: string }>())
-  const shown = displayed?.ready ? displayed.messages.map(message => {
+  const shown = displayed?.ready ? (displayed.messages ?? []).map(message => {
     const awaiting = message.awaitingAnswer === true
     const cached = fingerprints.current.get(message.id)
     if (cached && cached.content === message.content && cached.awaiting === awaiting) return `${message.id}${ENTRY}${cached.shown}`
@@ -194,11 +211,12 @@ export function useAttentionViewing(spaceId: string | undefined, sessionId: stri
     fingerprints.current.set(message.id, next)
     return `${message.id}${ENTRY}${next.shown}`
   }).join(SEPARATOR) : ''
+  const results = JSON.stringify(displayed?.ready ? displayed.results ?? [] : [])
   useEffect(() => {
-    if (!views || !spaceId || !sessionId || !shown) return
-    views.displayed(surface, spaceId, sessionId, shown.split(SEPARATOR).map(entry => {
+    if (!views || !spaceId || !sessionId) return
+    views.displayed(surface, spaceId, sessionId, (shown ? shown.split(SEPARATOR) : []).map(entry => {
       const [id = '', version = ''] = entry.split(ENTRY)
       return { id, shown: version }
-    }), group)
-  }, [views, spaceId, sessionId, shown, surface, group])
+    }), group, JSON.parse(results) as ShownRunResult[])
+  }, [views, spaceId, sessionId, shown, results, surface, group])
 }

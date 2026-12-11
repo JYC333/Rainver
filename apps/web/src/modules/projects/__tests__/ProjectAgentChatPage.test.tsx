@@ -44,6 +44,13 @@ describe('Project Agent chat page', () => {
     expect(screen.queryByText(notOnList)).not.toBeInTheDocument()
   })
 
+  it('opens chat while Project header metadata is pending', async () => {
+    vi.mocked(projectsApi.get).mockReturnValueOnce(new Promise(() => {}))
+    vi.mocked(projectsApi.agent).mockReturnValueOnce(new Promise(() => {}))
+    renderChat()
+    expect(await screen.findByText('Chat panel')).toBeVisible()
+  })
+
   it('warns only when the server says the Agent is not on the list', async () => {
     vi.mocked(projectsApi.agent).mockRejectedValue(new ApiRequestError('Agent not found', 404))
     renderChat()

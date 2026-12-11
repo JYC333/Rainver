@@ -1,3 +1,4 @@
+import { browserInteractionRegistration, browserPageRegistration } from "../../runs/browserPageOperation.js";
 import {accountOperationRegistrations} from '../../auth/accountOperations.js';
 import {daemonWorkspaceRegistrations} from '../../hosts/workspaceOperations.js';
 import {contextOpsRegistrations} from '../../contextOps/operations.js';
@@ -120,6 +121,7 @@ import {gmailDigestReadRegistration} from '../../sources/gmail/gmailDigestReadOp
 import {gmailDelegatedReadRegistration} from '../../sources/gmail/gmailDelegatedReadOperation.js';
 import {gmailDelegationRevokeRegistration} from '../../sources/gmail/gmailOperations.js';
 import {gmailApplicationExecutionRegistrations} from '../../sources/gmail/gmailApplicationExecution.js';
+import {gmailProjectApplicationUpdateRegistrations} from '../../sources/gmail/gmailProjectApplicationUpdates.js';
 import {sourceRecipeCreateRegistration} from '../../sources/sourceRecipeCreateOperation.js';
 import {sourceSubscriptionRegistrations} from '../../sources/sourceSubscriptionOperations.js';
 import {projectSourceRegistrations} from '../../projects/projectSourceOperations.js';
@@ -289,11 +291,14 @@ export function operationRuntime(config: ServerConfig): Promise<OperationExecuto
       ...gmailMonitorRegistrations(definitions),
       ...gmailDigestRegistrations(definitions),
       gmailAgentReadSettingRegistration(definitions),
+      browserPageRegistration(definitions),
+      browserInteractionRegistration(definitions),
       gmailAgentReadRegistration(definitions,config),
       gmailDigestReadRegistration(definitions,config),
       gmailDelegatedReadRegistration(definitions,config),
       gmailDelegationRevokeRegistration(definitions),
       ...gmailApplicationExecutionRegistrations(definitions),
+      ...gmailProjectApplicationUpdateRegistrations(definitions,config),
       gmailSummaryShareRegistration(definitions),
       gmailSummaryPreviewRegistration(definitions),
       sourceRecipeCreateRegistration(config,definitions),

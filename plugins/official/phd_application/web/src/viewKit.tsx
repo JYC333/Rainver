@@ -4,16 +4,20 @@ import type { PluginOperationId, PluginViewContext, OperationOutcome } from '@ra
 
 /** The host's shared controls and helpers as the bundled views see them (structural types), and the views' common helpers. */
 export type El<P> = ComponentType<P>;
-export interface NextTask { id: string; title: string; due_at: string | null; status: string }
+export interface NextTask { id: string; title: string; due_at: string | null; due_date_only?: boolean; start_after?: string | null; priority?: string; updated_at?: string; status: string }
 export interface UI {
   loadProjectTasks: () => Promise<NextTask[]>;
   TaskLink: El<{ id: string; children: ReactNode }>;
+  CalendarDayLink?: El<{ day: string; children: ReactNode }>;
+  ProjectUpdatesLink?: El<Record<string, never>>;
+  renderOverviewGmailNotice?: () => ReactNode;
   hasProjectOverview: boolean;
-  renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }) => ReactNode;
+  renderAgentSetup: (shortcut?: { setupEntry: string; label: string; setupLabel?: string; hideWhenUnconfigured?: boolean }, options?: { compact?: boolean }) => ReactNode;
   formatInstant: (instant: string, options?: {timeZone?: string}) => string;
   Button: El<ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'default' | 'secondary' | 'outline' | 'ghost' | 'destructive' | 'success'; size?: 'default' | 'sm' | 'lg' | 'icon' }>;
   Input: El<InputHTMLAttributes<HTMLInputElement>>;
   Textarea: El<TextareaHTMLAttributes<HTMLTextAreaElement>>;
+  DatePicker: El<{ value: string; onChange: (value: string) => void; ariaLabel: string; disabled?: boolean; triggerClassName?: string }>;
   Select: El<{ options: { value: string; label: string; disabled?: boolean }[]; value: string; onChange: (value: string) => void; ariaLabel?: string; size?: 'sm' | 'md'; disabled?: boolean; className?: string }>;
   Badge: El<HTMLAttributes<HTMLSpanElement> & { variant?: 'default' | 'secondary' | 'success' | 'warning' | 'destructive' | 'muted' | 'outline' }>;
   Card: El<HTMLAttributes<HTMLDivElement>>;
@@ -44,9 +48,12 @@ export interface UI {
   ProjectFilesLink: El<{ folderId?: string; path?: string; children: ReactNode }>;
   NoteLink: El<{ noteId: string; children: ReactNode }>;
   entrySearch: string;
+  captureViewAlerts?: (signal: AbortSignal) => Promise<(
+    isViewing: (search: string, titles: readonly string[]) => boolean,
+  ) => Promise<boolean>>;
   navigateEntry: (entry: string, search: string) => void;
   setEntrySearch: (search: string) => void;
-  EntryLink: El<{ entry: string; search?: string; action?: boolean; children: ReactNode }>;
+  EntryLink: El<{ entry: string; search?: string; action?: boolean | 'back'; children: ReactNode }>;
 }
 export type Ctx = PluginViewContext<UI>;
 
@@ -95,6 +102,24 @@ export function deadlineLabel(ui: UI, deadline: UpcomingDeadline) {
 
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
   return <label className={field}><span className="font-medium">{label}</span>{children}{hint && <span className="block text-xs text-muted-foreground">{hint}</span>}</label>;
+}
+
+export function DateField({ ctx, label, value, onChange, disabled }: {
+  ctx: Ctx; label: string; value: string; onChange: (value: string) => void; disabled?: boolean;
+}) {
+  const { DatePicker } = ctx.ui;
+  return <div className={field}><span className="font-medium">{label}</span>
+    <DatePicker ariaLabel={label} value={value} onChange={onChange} disabled={disabled} triggerClassName={touch} />
+  </div>;
+}
+
+export function Disclosure({ title, children }: { title: string; children: ReactNode }) {
+  return <details className="rounded-lg border border-border px-3">
+    <summary className="cursor-pointer rounded-sm py-3 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-ring">
+      {title}
+    </summary>
+    <div className="space-y-3 pb-3">{children}</div>
+  </details>;
 }
 
 export function Notice({ text, tone = 'status' }: { text: string; tone?: 'status' | 'alert' }) {

@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { createMemoryRouter, Link, MemoryRouter, Route, RouterProvider, Routes } from 'react-router-dom'
 import { useEffect } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { projectFoldersApi } from '../../api/client'
+import { notesApi, projectFoldersApi } from '../../api/client'
 import ProjectFilesPage from './ProjectFilesPage'
 import { ProjectFolderConversationProvider, useProjectFolderConversation, type CurrentFileAttachment } from '../projects/ProjectFolderConversationContext'
 import { sha256Utf8 } from './draftController'
@@ -17,7 +17,10 @@ vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }))
 
+vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ activeSpaceId: 'space-1', userId: 'file-test-user' }) }))
+
 vi.mock('../../api/client', () => ({
+  notesApi: { projectFileBlockBacklinks: vi.fn() },
   hostsApi: { executionTargets: vi.fn().mockResolvedValue({ targets: [] }), browseDirectories: vi.fn(), registerWorkspace: vi.fn() },
   projectFoldersApi: {
     list: vi.fn(),
@@ -103,15 +106,27 @@ function renderPage(
 }
 
 describe('Project Files & Code Area', () => {
-  it('opens the exact linked file in the requested Folder using the ordinary read path', async () => {
-    vi.mocked(projectFoldersApi.list).mockResolvedValue({ items: [folder('folder-1', 'Source'), folder('folder-2', 'Reports')], total: 2 } as never)
+  it('opens the exact linked file in a Folder on a later page', async () => {
+    const firstPage = [folder('folder-1', 'Source'), ...Array.from({ length: 199 }, (_, i) => folder(`extra-${i}`, `Extra ${i}`))]
+    vi.mocked(projectFoldersApi.list)
+      .mockResolvedValueOnce({ items: firstPage, total: 201, limit: 200, offset: 0 })
+      .mockResolvedValueOnce({ items: [folder('folder-2', 'Reports')], total: 201, limit: 200, offset: 200 })
     vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
     vi.mocked(projectFoldersApi.tree).mockResolvedValue({ name: 'Reports', path: '.', type: 'dir', children: [] })
     vi.mocked(projectFoldersApi.file).mockResolvedValue({ path: '.agent/report.md', content: '# Linked report\nsecond line', size: 27, line_count: 2, encoding: 'utf8', writable: true })
     renderPage('/projects/project-1/files?folder=folder-2&path=.agent%2Freport.md&line=2')
     expect(await screen.findByText('.agent/report.md')).toBeInTheDocument()
+    expect(projectFoldersApi.list).toHaveBeenLastCalledWith('project-1', { limit: '200', offset: '200' })
     expect(projectFoldersApi.file).toHaveBeenCalledWith('project-1', 'folder-2', '.agent/report.md')
     expect(projectFoldersApi.file).not.toHaveBeenCalledWith('project-1', 'folder-1', '.agent/report.md')
+    vi.mocked(notesApi.projectFileBlockBacklinks).mockResolvedValue([
+      { note_id: 'cite', block_id: 'file-section', title: 'Citing note', excerpt: 'File excerpt' },
+    ])
+    fireEvent.click(screen.getByRole('button', { name: 'Citing notes' }))
+    expect(await screen.findByRole('link', { name: 'Citing note' }))
+      .toHaveAttribute('href', '/knowledge/notes/cite#note-block-file-section')
+    expect(notesApi.projectFileBlockBacklinks).toHaveBeenCalledWith('project-1', 'folder-2', '.agent/report.md',
+      expect.objectContaining({ spaceId: 'space-1' }))
     fireEvent.click(screen.getByRole('button', { name: 'Reports' }))
     fireEvent.click(await screen.findByRole('option', { name: 'Source' }))
     await waitFor(() => expect(screen.getByRole('button', { name: 'Source' })).toBeInTheDocument())
@@ -342,6 +357,16 @@ describe('Project Files & Code Area', () => {
     await waitFor(() => expect(screen.getByRole('heading', { name: 'New Project Folder' })).toBeInTheDocument())
   })
 
+  it('keeps the setup dialog mounted when the folder list fails', async () => {
+    const list = deferred<Awaited<ReturnType<typeof projectFoldersApi.list>>>()
+    vi.mocked(projectFoldersApi.list).mockReturnValueOnce(list.promise)
+    renderPage('/projects/project-1/files?setup=folder')
+    const heading = await screen.findByRole('heading', { name: 'New Project Folder' })
+    list.reject(new Error('Folders unavailable'))
+    expect(await screen.findByText('Folders unavailable')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'New Project Folder' })).toBe(heading)
+  })
+
   it('keeps the one dialog it opened on arrival while the Folders load', async () => {
     // The dialog is showing before the Folder list answers; the switch to the
     // empty state must keep that instance rather than mount a second one,
@@ -375,13 +400,13 @@ describe('Project Files & Code Area', () => {
   /** Unregistering removes the registration row outright and the toolbar
    *  button acts on whatever is selected, not on a Folder named in a list. */
   it('names the Folder and spares the directory before unregistering', async () => {
-    vi.mocked(projectFoldersApi.list).mockResolvedValue({
+    vi.mocked(projectFoldersApi.list).mockResolvedValueOnce({
       items: [{
         id: 'folder-1', project_id: 'project-1', space_id: 'space-1',
         name: 'Source', kind: 'code', status: 'active', root_path: '/managed/source',
-      } as never],
-      total: 1, limit: 200, offset: 0,
-    })
+      } as never, folder('folder-2', 'Reports')],
+      total: 2, limit: 200, offset: 0,
+    }).mockRejectedValueOnce(new Error('Folder refresh unavailable'))
     vi.mocked(projectFoldersApi.tree).mockResolvedValue({ name: 'source', path: '.', type: 'dir', children: [] })
     vi.mocked(projectFoldersApi.gitStatus).mockResolvedValue({ is_repo: false, branch: null, files: [], truncated: false })
 
@@ -394,6 +419,8 @@ describe('Project Files & Code Area', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /unregister folder/i }))
     await waitFor(() => expect(projectFoldersApi.unregister).toHaveBeenCalledWith('project-1', 'folder-1', false))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Folder refresh unavailable')
+    expect(screen.queryByTitle('Unregister Source')).not.toBeInTheDocument()
   })
 
   /** The server refuses while recovery drafts are live and reports how many it
@@ -432,7 +459,7 @@ describe('Project Files & Code Area', () => {
       name: 'source', path: '.', type: 'dir', children: [
         { name: 'src', path: 'src', type: 'dir', children: [
           { name: 'app.ts', path: 'src/app.ts', type: 'file', size: 10 },
-          { name: 'clean.ts', path: 'src/clean.ts', type: 'file', size: 10 },
+          { name: 'clean.ts', path: 'src/clean.ts', type: 'file', size: 5 * 1024 * 1024 },
         ] },
         { name: 'backups', path: 'backups', type: 'dir', children: [
           { name: 'dump.sql', path: 'backups/dump.sql', type: 'file', size: 10 },
@@ -452,12 +479,13 @@ describe('Project Files & Code Area', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^src$/ }))
     fireEvent.click(screen.getByRole('button', { name: /^backups$/ }))
     const modified = await screen.findByTitle('app.ts · modified')
+    expect(modified).toHaveTextContent('10B')
     expect(modified.className).toContain('text-amber-600')
     expect(within(modified).getByLabelText('modified')).toHaveTextContent('M')
     // An untracked directory covers the files beneath it, the way git reports it.
     const untracked = await screen.findByTitle('dump.sql · untracked')
     expect(untracked.className).toContain('text-emerald-600')
-    expect(screen.getByRole('button', { name: 'clean.ts 10B' }).className).not.toContain('text-amber-600')
+    expect(screen.getByRole('button', { name: 'clean.ts 5 MB' }).className).not.toContain('text-amber-600')
     expect(screen.getByRole('button', { name: /^src$/ }).className).toContain('text-amber-600')
     // A folder whose only changes are new files is green, matching the files inside it.
     expect(screen.getByRole('button', { name: /^backups$/ }).className).toContain('text-emerald-600')

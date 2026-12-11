@@ -2,13 +2,15 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '../../../types/api'
+import i18n from '../../../i18n'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn(), dismiss: vi.fn() } }))
 vi.mock('../../../contexts/SpaceContext', () => ({
-  useSpace: () => ({ activeSpaceId: 'team-1', activeSpaceName: 'Team', personalSpaceId: 'personal-1' }),
+  useSpace: () => ({ activeSpaceId: mocked.activeSpaceId, activeSpaceName: 'Team', personalSpaceId: 'personal-1' }),
 }))
 
 const mocked = vi.hoisted(() => ({
+  activeSpaceId: 'team-1',
   listTasks: vi.fn(),
   setStatus:vi.fn(),
   updateTask:vi.fn(),
@@ -35,19 +37,24 @@ function Where() {
   return <p data-testid="where">{useLocation().pathname}</p>
 }
 
-function renderPage() {
-  return render(
+function page() {
+  return (
     <MemoryRouter initialEntries={['/spaces/team-1/tasks']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
       <Routes>
         <Route path="/spaces/:spaceId/tasks" element={<TasksPage />} />
         <Route path="*" element={<Where />} />
       </Routes>
-    </MemoryRouter>,
+    </MemoryRouter>
   )
+}
+
+function renderPage() {
+  return render(page())
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocked.activeSpaceId = 'team-1'
   mocked.listTasks.mockResolvedValue({ items: [TASK] })
   mocked.listBoards.mockImplementation(async (_params: unknown, options?: { spaceId?: string }) => ({
     items: options?.spaceId === 'personal-1'
@@ -62,6 +69,23 @@ beforeEach(() => {
 })
 
 describe('TasksPage', () => {
+  it('updates a timed due date when the app language changes', async () => {
+    const due = new Date('2026-12-08T15:45:00Z')
+    const formattedDue = (locale: string) =>
+      `Due ${new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(due)}`
+    mocked.listTasks.mockResolvedValue({ items: [{ ...TASK, due_at: due.toISOString() }] })
+    const originalLanguage = i18n.language
+    await i18n.changeLanguage('en')
+    try {
+      renderPage()
+      expect(await screen.findByText(formattedDue('en'))).toBeInTheDocument()
+      await act(() => i18n.changeLanguage('zh-CN'))
+      expect(screen.getByText(formattedDue('zh-CN'))).toBeInTheDocument()
+    } finally {
+      await act(() => i18n.changeLanguage(originalLanguage))
+    }
+  })
+
   it('opens a Task in the Space that holds it', async () => {
     renderPage()
     fireEvent.click(await screen.findByText('Ship it'))
@@ -100,6 +124,53 @@ describe('TasksPage', () => {
     await waitFor(()=>expect(mocked.setStatus).toHaveBeenCalledWith('task-1',{status:'in_progress'},expect.any(String)))
     await waitFor(()=>expect(mocked.listTasks).toHaveBeenCalledTimes(2))
     expect(mocked.updateTask).not.toHaveBeenCalled()
+  })
+
+  it('pages through Tasks and applies a status filter from the first page', async () => {
+    mocked.listTasks.mockImplementation(async (params: Record<string, string>) => {
+      if (params.status === 'done') return { items: [{ ...TASK, title: 'Completed task' }], total: 1 }
+      if (params.offset === '50') return { items: [{ ...TASK, title: 'Older task' }], total: 201 }
+      return { items: [TASK], total: 201 }
+    })
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('Older task')).toBeInTheDocument()
+    expect(mocked.listTasks).toHaveBeenLastCalledWith(expect.objectContaining({ offset: '50' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Any' })[0]!)
+    fireEvent.click(screen.getByRole('option', { name: 'done' }))
+    expect(await screen.findByText('Completed task')).toBeInTheDocument()
+    expect(mocked.listTasks).toHaveBeenLastCalledWith(expect.objectContaining({ offset: '0', status: 'done' }))
+  })
+
+  it('clears the Board filter when switching Spaces', async () => {
+    const { rerender } = renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'All boards' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'Team board' }))
+    await waitFor(() => expect(mocked.listTasks).toHaveBeenLastCalledWith(
+      expect.objectContaining({ board_id: 'board-team' }),
+    ))
+
+    mocked.activeSpaceId = 'team-2'
+    await act(async () => { rerender(page()) })
+    expect(screen.getByRole('button', { name: 'All boards' })).toBeInTheDocument()
+    expect(mocked.listTasks).toHaveBeenLastCalledWith({ limit: '50', offset: '0', assigned_to_me: 'true' })
+  })
+
+  it('ignores Boards that arrive after switching Spaces', async () => {
+    let finishOld!: (result: { items: { id: string; name: string }[] }) => void
+    mocked.listBoards
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce({ items: [{ id: 'board-new', name: 'New board' }] })
+    const { rerender } = renderPage()
+    await waitFor(() => expect(mocked.listBoards).toHaveBeenCalledTimes(1))
+
+    mocked.activeSpaceId = 'team-2'
+    await act(async () => { rerender(page()) })
+    fireEvent.click(screen.getByRole('button', { name: 'All boards' }))
+    expect(await screen.findByRole('option', { name: 'New board' })).toBeInTheDocument()
+    await act(async () => { finishOld({ items: [{ id: 'board-old', name: 'Old board' }] }) })
+    expect(screen.getByRole('option', { name: 'New board' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Old board' })).not.toBeInTheDocument()
   })
 
   it('ignores a slower answer for a filter that is no longer selected', async () => {

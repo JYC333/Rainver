@@ -15,7 +15,7 @@ import type { OperationActor, OperationInput, RegisteredSystemActionDefinition }
 import type { Queryable } from "../../routeUtils/common.js";
 import { hidden } from "../../systemActions/operations/errors.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
-import { disconnectGmailConnectionIn, forgetGmailConnectionIn, lockGmailOwnerSpace, lockOwnedGmailConnection, setGmailAgentReadIn } from "./gmailConnections.js";
+import { disconnectGmailConnectionIn, forgetGmailConnectionIn, lockGmailOwner, lockOwnedGmailConnection, setGmailAgentReadIn } from "./gmailConnections.js";
 import { lockOwnedGmailSelection, removeGmailSelectionIn } from "./gmailSelections.js";
 import { authorizeGmailMonitorCommand, deleteGmailMonitorIn, setGmailMonitorStatusIn } from "./gmailMonitors.js";
 import { authorizeGmailDigestCommand, endGmailDigestIn, setGmailDigestStatusIn, setGmailDigestTimeIn } from "./gmailDigests.js";
@@ -39,9 +39,9 @@ export function gmailConnectionRegistrations(definitions: ReadonlyMap<string, Re
     },
     async authorize(db, raw, actor) {
       if (actor.principal.kind !== "user") throw hidden();
-      // After the core's actor pin: the owner + Space mutex, then the connection row in the
+      // After the core's actor pin: the owner mutex, then the connection row in the
       // mode execute needs (FOR UPDATE), so no SHARE lock is ever upgraded (gmailConnections.ts lock order).
-      await lockGmailOwnerSpace(db, person(actor));
+      await lockGmailOwner(db, person(actor));
       await lockOwnedGmailConnection(db, person(actor), (raw as Input).connection_id);
     },
     async authorizeResult(db, raw, actor) {
@@ -141,7 +141,7 @@ export function gmailAgentReadSettingRegistration(definitions: ReadonlyMap<strin
     },
     async authorize(db, raw, actor) {
       if (actor.principal.kind !== "user") throw hidden();
-      await lockGmailOwnerSpace(db, person(actor));
+      await lockGmailOwner(db, person(actor));
       await lockOwnedGmailConnection(db, person(actor), (raw as SetAgentRead).connection_id);
     },
     async authorizeResult(db, raw, actor) {

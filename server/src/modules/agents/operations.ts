@@ -16,7 +16,7 @@ import {directChatMayReadSensitive} from '../runs/sensitiveRuntimeProfile.js';
 import {PgConversationBackendRepository,ConversationBackendError} from '../sessions/conversationBackendRepository.js';
 import {PgConversationRuntimeSessionRepository} from '../sessions/conversationRuntimeSessionRepository.js';
 import {ConversationSessionConfigError,validateSessionConfig} from '../sessions/sessionConfig.js';
-import {saveConversationModelSwitch} from '../sessions/conversationQuotaPolicy.js';
+import {saveConversationAutoContinue,saveConversationModelSwitch} from '../sessions/conversationQuotaPolicy.js';
 import {PgHostThreadRepository} from '../hosts/threadRepository.js';
 import {PgAgentChatRepository,PgAgentRepository} from './repository.js';
 import {AgentMutationError} from './agentMutationError.js';
@@ -119,6 +119,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
     case 'conversation.session_config.save':{
      await assertDirectInstructionActor(db,a);
      if(a.principal.kind==='agent'){
+      if(i.allow_quota_auto_continue!==undefined)throw hidden();
       const run=(await db.query<{session_id:string|null}>(`SELECT session_id FROM runs WHERE id=$1 AND space_id=$2`,[a.run_id,a.space_id])).rows[0];
       if(!run?.session_id || run.session_id!==i.session_id || a.effective_origin!=='manual')throw hidden();
      }
@@ -216,7 +217,12 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
      return {id:profile.id,space_id:a.space_id,agent_id:agentId,profile_id:profile.id};
     }
     case 'conversation.session_config.save':{
-     const b=raw as {session_id:string;runtime_profile_id:string;session_config:never[];allow_quota_model_switch?:boolean};
+     const b=raw as {session_id:string;runtime_profile_id:string;session_config:never[];allow_quota_model_switch?:boolean;allow_quota_auto_continue?:boolean};
+     const receipt={id:b.session_id,space_id:a.space_id,agent_id:agentId,session_id:b.session_id};
+     if(b.allow_quota_auto_continue!==undefined){
+      await saveConversationAutoContinue(db,a.space_id,b.session_id,p.userId,b.allow_quota_auto_continue);
+      return receipt;
+     }
      const backends=new PgConversationBackendRepository(db);
      const backend=await backends.resolveBinding({space_id:a.space_id,user_id:p.userId,session_id:b.session_id,agent_id:agentId,requested:{runtime_profile_id:b.runtime_profile_id}});
      const selections=validateSessionConfig(b.session_config,backend.session_config_options??[]);
@@ -225,7 +231,7 @@ export function agentOperationRegistrations(definitions:ReadonlyMap<string,Regis
       if(b.allow_quota_model_switch&&!backend.session_config_options?.some(option=>option.category==='model'&&option.type==='select'&&option.options.length>1))throw new AgentMutationError(422,'This CLI does not advertise alternative models');
       await saveConversationModelSwitch(db,a.space_id,b.session_id,agentId,p.userId,b.runtime_profile_id,backend.runtime_key,b.allow_quota_model_switch);
      }
-     return {id:b.session_id,space_id:a.space_id,agent_id:agentId,session_id:b.session_id};
+     return receipt;
     }
     case 'agent.run.create':{
      const {agent_id:_agent,...body}=i;

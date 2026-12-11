@@ -32,5 +32,15 @@ export const RunFilePreviewSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('text'), name: z.string(), content: z.string() }),
   /** The Run's exact file version was released by workspace retention after its history period. */
   z.object({ kind: z.literal('expired'), name: z.string(), expired_at: z.string().nullable() }),
+  /**
+   * A `/__run_output__/` name the Run has no file for, and why: its current
+   * attempt has not uploaded yet (`pending`), the upload refused it
+   * (`rejected`: type, size or name), the upload did not include it
+   * (`not_delivered`), the Run ended without its upload arriving (`not_received`),
+   * or the link names no launch and the Run had more than one, so which
+   * launch's file it meant cannot be told (`launch_unknown`): another launch's
+   * same-named file is never offered in its place.
+   */
+  z.object({ kind: z.literal('output_unavailable'), name: z.string(), reason: z.enum(['pending', 'rejected', 'not_delivered', 'not_received', 'launch_unknown']) }),
 ]);
 export type RunFilePreview = z.infer<typeof RunFilePreviewSchema>;

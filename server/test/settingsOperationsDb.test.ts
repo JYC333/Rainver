@@ -348,17 +348,27 @@ describe("notification webhook dispatch", () => {
     expect(row.frozen_json.payload).toBeUndefined();
   });
 
-  it("marks a send that never reported needs_attention and does not send it again", async (ctx) => {
+  it.for([503, null])("reports the webhook outcome without resending (HTTP response %s)", async (upstreamStatus, ctx) => {
     if (!db.available || !app) return ctx.skip();
     const targetUrl = "https://hooks.example.test/proposal";
     await app.close();
     config = loadConfig({ SERVER_DATABASE_URL: db.connectionUri, RAINVER_HOME: home, SERVER_ENABLE_NOTIFICATION_WEBHOOK_EGRESS: "true", SERVER_NOTIFICATION_WEBHOOK_ALLOWLIST: targetUrl });
     app = buildModuleServer(config, [notificationsModule, systemCommandsModule], { logger: false });
     commands = systemCommandHarness(db.pool, config);
-    const transport = vi.fn(async () => { throw new Error("socket hang up"); });
+    const transport = vi.fn(async () => {
+      if (upstreamStatus === null) throw new Error("socket hang up");
+      return { statusCode: upstreamStatus };
+    });
     __setNotificationWebhookTransportForTests(transport);
-    const { status } = await commands.run(app, { method: "POST", url: "/api/v1/server/notifications/webhooks/dispatch", payload: { target_url: targetUrl, event_type: "proposal.pending" } });
-    expect(status).toMatchObject({ status: "needs_attention", result: null, error: { code: "system_command_outcome_unknown" } });
+    const key = randomUUID();
+    const request = { method: "POST" as const, url: "/api/v1/server/notifications/webhooks/dispatch", payload: { target_url: targetUrl, event_type: "proposal.pending" } };
+    const { receipt, status } = await commands.run(app, request, key);
+    if (upstreamStatus === null) {
+      expect(status).toMatchObject({ status: "needs_attention", result: null, error: { code: "system_command_outcome_unknown" } });
+    } else {
+      expect(status).toMatchObject({ status: "failed", result: null, error: { code: "notification_webhook_http_error", detail: "Webhook target returned HTTP 503." } });
+    }
+    expect(succeeded(await keyed(app, request, key), 202)).toMatchObject({ id: receipt.id });
     await commands.process();
     expect(transport).toHaveBeenCalledTimes(1);
   });

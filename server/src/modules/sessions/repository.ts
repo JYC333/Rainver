@@ -16,6 +16,8 @@ import {
 import { projectReadAccessSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { sensitiveConversationReads } from "../runs/contextTaint.js";
 import { ROOT_BRANCH_PATH, visibleRoomTranscriptSql } from "./messagePath.js";
+import { listPageOf, listPageSql, type ListPageRow } from "../routeUtils/common.js";
+import { directSessionReadableSql } from "./releaseGate.js";
 import {
   actionPreviewsForViewerChecked,
   loadChatActionPreviewsByRunIds,
@@ -118,40 +120,42 @@ export class PgSessionRepository {
     limit: number,
     offset: number,
   ): Promise<SessionPage> {
-    const totalResult = await this.db.query<{ total: string | number }>(
-      `SELECT count(s.id)::text AS total
-         FROM sessions s
-        WHERE s.space_id = $1
-          AND s.user_id = $2
-          AND s.room_id IS NULL
-          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
-          AND (
-            s.project_id IS NULL
-            OR ${projectReadAccessSql("s.space_id", "s.project_id", "$2")}
-          )
-          AND s.status = 'active'`,
-      [spaceId, userId],
-    );
-    const rowsResult = await this.db.query<SessionRow>(
-      `${sessionSelectSql()}
-        WHERE s.space_id = $1
-          AND s.user_id = $2
-          AND s.room_id IS NULL
-          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
-          AND (
-            s.project_id IS NULL
-            OR ${projectReadAccessSql("s.space_id", "s.project_id", "$2")}
-          )
-          AND s.status = 'active'
-        ORDER BY s.updated_at DESC
-        LIMIT $3 OFFSET $4`,
+    // Total, version and page from one statement: one snapshot of one list.
+    // A direct conversation's Agent, so a directory can open it in its own chat:
+    // the recorded Agent, else its bound backend, else its latest Agent reply.
+    // Each is an indexed per-row lookup bounded by the page, never a client fan-out.
+    const listed = listPageOf((await this.db.query<ListPageRow<SessionRow & { direct_agent_id: string | null }>>(
+      listPageSql({
+        list: `SELECT s.id, s.space_id, s.user_id, s.project_folder_id, s.project_id,
+                      s.room_id, s.title, s.status, s.created_at, s.updated_at, s.agent_id
+                 FROM sessions s
+                WHERE s.space_id = $1
+                  AND ${directSessionReadableSql("s", "$2")}`,
+        order: "updated_at DESC, id DESC",
+        versionKeys: ["id", "updated_at"],
+        limit: "$3",
+        offset: "$4",
+        pageColumns: `COALESCE(
+                list_page.agent_id,
+                (SELECT b.agent_id FROM session_conversation_backends b
+                  WHERE b.space_id = list_page.space_id AND b.session_id = list_page.id
+                  ORDER BY b.updated_at DESC, b.id DESC LIMIT 1),
+                (SELECT COALESCE(m.sender_agent_id, r.agent_id) FROM messages m
+                   LEFT JOIN runs r ON r.id = m.run_id AND r.space_id = m.space_id
+                  WHERE m.space_id = list_page.space_id AND m.session_id = list_page.id
+                    AND m.role = 'assistant'
+                    AND COALESCE(m.sender_agent_id, r.agent_id) IS NOT NULL
+                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+              ) AS direct_agent_id`,
+      }),
       [spaceId, userId, limit, offset],
-    );
+    )).rows);
     return {
-      items: rowsResult.rows.map(sessionToOut),
-      total: numberValue(totalResult.rows[0]?.total) ?? 0,
+      items: listed.rows.map(row => ({ ...sessionToOut(row), agent_id: row.direct_agent_id })),
+      total: listed.total,
       limit,
       offset,
+      list_version: listed.list_version,
     };
   }
 
@@ -187,14 +191,7 @@ export class PgSessionRepository {
       `${sessionSelectSql()}
         WHERE s.id = $1
           AND s.space_id = $2
-          AND s.user_id = $3
-          AND s.room_id IS NULL
-          AND s.metadata_json->'wechat_personal' IS DISTINCT FROM 'true'::jsonb
-          AND (
-            s.project_id IS NULL
-            OR ${projectReadAccessSql("s.space_id", "s.project_id", "$3")}
-          )
-          AND s.status = 'active'`,
+          AND ${directSessionReadableSql("s", "$3")}`,
       [sessionId, spaceId, userId],
     );
     const row = result.rows[0];
@@ -282,12 +279,13 @@ export class PgSessionRepository {
     sessionId: string,
     limit: number,
     offset: number,
+    view?: "workspace_integration" | { replyToRun: string },
   ): Promise<MessageOut[] | null> {
     // 404 (null) when the session is not visible to this user in
     // this space, even if message rows exist.
     const session = await this.getSession(spaceId, userId, sessionId);
     if (!session) return null;
-    return this.loadMessagePage(spaceId, sessionId, limit, offset);
+    return this.loadMessagePage(spaceId, sessionId, limit, offset, null, view);
   }
 
   async messageById(
@@ -295,10 +293,12 @@ export class PgSessionRepository {
     userId: string,
     sessionId: string,
     messageId: string,
+    /** The page filter the message must also pass (`listMessages`' `view`): outside it, none is returned. */
+    view?: "workspace_integration" | { replyToRun: string },
   ): Promise<MessageOut | null> {
     const session = await this.getSession(spaceId, userId, sessionId);
     if (!session) return null;
-    return (await this.loadMessagePage(spaceId, sessionId, 1, 0, messageId))[0] ?? null;
+    return (await this.loadMessagePage(spaceId, sessionId, 1, 0, messageId, view))[0] ?? null;
   }
 
   /**
@@ -316,16 +316,16 @@ export class PgSessionRepository {
     offset: number,
     /** One message by id, through this same projection rather than a second one. */
     messageId: string | null = null,
+    view?: "personal_assistant" | "workspace_integration" | { replyToRun: string },
   ): Promise<MessageOut[]> {
     const result = await this.db.query<MessageRow>(
       // Newest-first with LIMIT/OFFSET selects the window, then the outer
       // query returns it in transcript order. `path` restricts both to the
-      // conversation's visible branch. Ordering is by `path_depth`,
-      // which is the conversation's own order — `created_at` would order two
+      // conversation's visible branch.
+      // A notice poll selects from this same window before projecting input parts.
+      // Ordering is by conversation depth — `created_at` would order two
       // branches by when each was written rather than by where each sits.
-      `SELECT *
-         FROM (
-           SELECT m.id,
+      `SELECT m.id,
                   m.session_id,
                   m.space_id,
                   m.user_id,
@@ -369,24 +369,46 @@ export class PgSessionRepository {
                   ), '[]'::jsonb) AS input_parts,
                   m.path_depth,
                   m.created_at
-             FROM messages m
+             FROM (
+           SELECT m.* FROM messages m
             WHERE m.session_id = $1
               AND m.space_id = $2
               AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "$2", sessionParam: "$1" })}
               AND ($5::varchar IS NULL OR m.id = $5)
+              ${typeof view === "object" ? "AND m.role = 'assistant' AND m.run_id = $7" : ""}
+              AND (NOT $6::boolean OR m.role IN ('user','assistant'))
             ORDER BY m.path_depth DESC, m.id DESC
             LIMIT $3 OFFSET $4
-         ) message_page
-        ORDER BY message_page.path_depth ASC, message_page.id ASC`,
-      [sessionId, spaceId, limit, offset, messageId],
+         ) m
+        ${view === "workspace_integration" ? `WHERE m.role = 'system'
+          AND m.metadata_json->>'room_display' = 'system_notice'
+          AND m.metadata_json->>'execution_event' = 'workspace_integration'` : ""}
+        ORDER BY m.path_depth ASC, m.id ASC`,
+      [sessionId, spaceId, limit, offset, messageId, view === "personal_assistant",
+        ...(typeof view === "object" ? [view.replyToRun] : [])],
     );
     return result.rows.map(messageToOut);
   }
 
-  private async projectRoomActionPreviews(
+  private async projectRoomMessageAuthors(messages: MessageOut[]): Promise<MessageOut[]> {
+    const authorIds = [...new Set(messages.flatMap((message) =>
+      message.role === "user" && message.user_id ? [message.user_id] : []))];
+    if (authorIds.length === 0) return messages;
+    const { rows } = await this.db.query<{ id: string; display_name: string }>(
+      "SELECT id, display_name FROM users WHERE id = ANY($1::varchar[])",
+      [authorIds],
+    );
+    const names = new Map(rows.map(({ id, display_name }) => [id, display_name.trim()]));
+    return messages.map((message) => {
+      const name = message.role === "user" && message.user_id ? names.get(message.user_id) : undefined;
+      return name ? { ...message, author_display_name: name } : message;
+    });
+  }
+
+  private async projectRoomMessages(
     spaceId: string,
     userId: string,
-    messages: readonly MessageOut[],
+    messages: MessageOut[],
   ): Promise<MessageOut[]> {
     const runIds = messages.flatMap((message) =>
       message.role === "assistant" && message.run_id ? [message.run_id] : []);
@@ -395,7 +417,8 @@ export class PgSessionRepository {
     for (const [runId, previews] of previewsByRun) {
       visibleByRun.set(runId, await actionPreviewsForViewerChecked(this.db, spaceId, previews, userId));
     }
-    return messages.map((message) => {
+    const attributedMessages = await this.projectRoomMessageAuthors(messages);
+    return attributedMessages.map((message) => {
       if (message.role !== "assistant" || !message.run_id) return message;
       const visible = visibleByRun.get(message.run_id) ?? [];
       const metadata = { ...(message.metadata_json ?? {}) } as MessageMetadata;
@@ -423,7 +446,7 @@ export class PgSessionRepository {
     );
     if (!session) return null;
     const messages = await this.loadMessagePage(spaceId, sessionId, limit, offset);
-    return this.projectRoomActionPreviews(spaceId, userId, messages);
+    return this.projectRoomMessages(spaceId, userId, messages);
   }
 
   /**
@@ -443,7 +466,7 @@ export class PgSessionRepository {
     const session = await this.getRoomConversation(spaceId, userId, sessionId, roomId);
     if (!session) return null;
     const page = await this.loadMessagePage(spaceId, sessionId, 1, 0, messageId);
-    return (await this.projectRoomActionPreviews(spaceId, userId, page))[0] ?? null;
+    return (await this.projectRoomMessages(spaceId, userId, page))[0] ?? null;
   }
 
   async roomMessageByRunId(
@@ -652,9 +675,26 @@ export class PgSessionRepository {
     return result.rows[0] ? sessionToOut(result.rows[0]) : null;
   }
 
-  async addWechatPersonalMessage(spaceId: string, userId: string, sessionId: string, content: string): Promise<MessageOut | null> {
+  async latestPersonalAssistantReplyId(spaceId: string, sessionId: string, userId: string): Promise<string | null> {
+    const { rows } = await this.db.query<{ id: string }>(
+      `SELECT m.id FROM messages m
+       WHERE m.space_id=$1 AND m.session_id=$2 AND m.user_id=$3 AND m.role='assistant'
+         AND btrim(m.content)<>''
+         AND ${visibleRoomTranscriptSql({ alias: "m", spaceParam: "$1", sessionParam: "$2" })}
+       ORDER BY m.path_depth DESC,m.id DESC LIMIT 1`,
+      [spaceId, sessionId, userId],
+    );
+    return rows[0]?.id ?? null;
+  }
+
+  async listPersonalAssistantMessages(spaceId: string, userId: string, limit: number, offset: number) {
+    const session = await this.getWechatPersonalSession(spaceId, userId);
+    return session ? this.loadMessagePage(spaceId, session.id, limit, offset, null, "personal_assistant") : [];
+  }
+
+  async addWechatPersonalMessage(spaceId: string, userId: string, sessionId: string, content: string, requestId?: string, inputFingerprint?: string): Promise<MessageOut | null> {
     if (!await this.getWechatPersonalSession(spaceId, userId, sessionId)) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, { role: "user", content });
+    return this.insertAttributedMessage(spaceId, userId, sessionId, { role: "user", content }, userId, requestId, inputFingerprint);
   }
 
   async addMessage(
@@ -775,10 +815,11 @@ export class PgSessionRepository {
       roomId,
     );
     if (!session) return null;
-    return this.insertAttributedMessage(spaceId, userId, sessionId, {
+    const message = await this.insertAttributedMessage(spaceId, userId, sessionId, {
       ...input,
       role: "user",
     });
+    return (await this.projectRoomMessageAuthors([message]))[0]!;
   }
 
   async addRoomInternalInstruction(
@@ -1056,6 +1097,8 @@ export class PgSessionRepository {
     sessionId: string,
     input: AddMessageInput,
     storedUserId: string | null = userId,
+    personalRequestId?: string,
+    personalInputFingerprint?: string,
   ): Promise<MessageOut> {
     const now = input.created_at ?? new Date().toISOString();
     // The append lock is taken first, in its own statement, so this insert's
@@ -1102,7 +1145,7 @@ export class PgSessionRepository {
         storedUserId,
         input.role,
         input.content,
-        messageMetadataParam(input.metadata),
+        personalRequestId ? JSON.stringify({ ...input.metadata, personal_request_id: personalRequestId, personal_input_fingerprint: personalInputFingerprint }) : messageMetadataParam(input.metadata),
         now,
         input.run_id ?? null,
         ROOT_BRANCH_PATH,
@@ -1513,7 +1556,7 @@ function messageToOut(row: MessageRow): MessageOut {
     sender_agent_id: row.sender_agent_id,
     role: row.role,
     content: row.content,
-    metadata_json: recordOrNull(row.metadata_json),
+    metadata_json: readableMessageMetadata(recordOrNull(row.metadata_json)),
     parent_message_id: row.parent_message_id,
     run_id: row.run_id,
     discussion_id: row.discussion_id ?? null,
@@ -1526,19 +1569,34 @@ function messageToOut(row: MessageRow): MessageOut {
   };
 }
 
+/**
+ * The inheritance record a copy keeps for the server (`runs/contextTaint.ts` reads it from the column): whose private
+ * data, which personal Memory grants and plugin reads its source conversation held, and that conversation's Project.
+ * It names people and grants the copy's readers were never shown, so no message read returns it — the copy's own
+ * text and its source link are what they see.
+ */
+const SERVER_ONLY_INHERITANCE_KEYS = ["sensitive_reads", "sensitive_reads_version", "source_facts", "source_facts_version", "source_project_id"] as const;
+
+function withoutInheritance(record: Record<string, unknown>): Record<string, unknown> {
+  if (!SERVER_ONLY_INHERITANCE_KEYS.some((key) => key in record)) return record;
+  const readable = { ...record };
+  for (const key of SERVER_ONLY_INHERITANCE_KEYS) delete readable[key];
+  return readable;
+}
+
+/** Stored message metadata as every message read returns it: shared Gmail text and Room references without their inheritance record. */
+function readableMessageMetadata(metadata: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!metadata) return metadata;
+  const readable = withoutInheritance(metadata), reference = metadata.reference;
+  return reference && typeof reference === "object" && !Array.isArray(reference)
+    ? { ...readable, reference: withoutInheritance(reference as Record<string, unknown>) }
+    : readable;
+}
+
 function recordOrNull(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function numberValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 function clampLimit(limit: number): number {

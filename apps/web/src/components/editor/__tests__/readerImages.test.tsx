@@ -89,12 +89,12 @@ describe('reader images', () => {
     } as never
 
     const closed = render(
-      <ReaderWorkspace document={document} annotations={[]} onAnnotationsChange={() => {}} />,
+      <ReaderWorkspace userId={null} document={document} annotations={[]} onAnnotationsChange={() => {}} />,
     ).container
     expect(fetchedSources(closed)).toEqual([])
 
     const opened = render(
-      <ReaderWorkspace document={document} annotations={[]} onAnnotationsChange={() => {}} remoteImages />,
+      <ReaderWorkspace userId={null} document={document} annotations={[]} onAnnotationsChange={() => {}} remoteImages />,
     ).container
     expect(fetchedSources(opened)).toEqual(['https://evil.example/p.png'])
   })

@@ -89,6 +89,18 @@ async function anchor(root: string): Promise<PinnedDirectory> {
 
 export interface LocalToolBridge { endpoint: string; mountDirectory?: string; close(): Promise<void> }
 
+/** Files the Host keeps beside this Run's bridge requests. They are removed with the bridge when the Run ends. */
+export interface PrivateBridgeFiles {
+  /** Writes a new 0600 file and returns the path the Run uses to open it. */
+  save(name: string, bytes: Uint8Array): Promise<string>;
+  remove(path: string): Promise<void>;
+}
+export interface LocalToolBridgeOptions {
+  /** Rewrites a response before the Run reads it, for example to keep bytes in a private file. */
+  transform?(response: ToolResponse, files: PrivateBridgeFiles): Promise<ToolResponse>;
+}
+const PRIVATE_FILE_NAME = /^[a-z0-9][a-z0-9-]{0,126}\.(?:png|jpg)$/;
+
 /**
  * File IPC deliberately survives a shell sandbox that prohibits every socket.
  * No domain code, credential, URL, or Run identity is accepted from the caller.
@@ -97,6 +109,7 @@ export interface LocalToolBridge { endpoint: string; mountDirectory?: string; cl
 export async function startLocalToolBridge(
   parent: string,
   invoke: (request: ToolRequest, signal: AbortSignal) => Promise<ToolResponse>,
+  options: LocalToolBridgeOptions = {},
 ): Promise<LocalToolBridge> {
   if (process.platform === "win32") return startPipeToolBridge(invoke);
   const directory = await mkdtemp(join(parent, "tools-"));
@@ -107,6 +120,17 @@ export async function startLocalToolBridge(
   let scanning = false;
   let closed = false;
   await writeFile(await pinned.at("active"), "1", { flag: "wx", mode: 0o600 });
+  const files: PrivateBridgeFiles = {
+    async save(name, bytes) {
+      if (!PRIVATE_FILE_NAME.test(name)) throw new Error("Invalid private bridge file name");
+      await writeFile(await pinned.at(name), bytes, { flag: "wx", mode: 0o600 });
+      return join(directory, name);
+    },
+    async remove(path) {
+      const name = path.startsWith(`${directory}/`) ? path.slice(directory.length + 1) : "";
+      if (PRIVATE_FILE_NAME.test(name)) await unlink(await pinned.at(name)).catch(() => {});
+    },
+  };
   async function execute(name: string): Promise<void> {
     processing.add(name);
     const claimed = `${name}.working`;
@@ -116,7 +140,8 @@ export async function startLocalToolBridge(
       const request = parseToolRequest(await readJson(await pinned.at(claimed), TOOL_REQUEST_LIMIT));
       if (`${request.id}.request` !== name) throw new Error("Bridge request id mismatch");
       if (closed) throw new Error("This Run's tool bridge has stopped");
-      const response = await invoke(request, abort.signal);
+      const received = await invoke(request, abort.signal);
+      const response = options.transform ? { ...await options.transform(received, files), acknowledge: received.acknowledge } : received;
       await publish(pinned, responseName, { status: response.status, text: response.text });
       response.acknowledge?.();
     } catch (error) {

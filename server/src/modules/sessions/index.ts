@@ -14,4 +14,4 @@ export {
 
 export { visibleRoomTranscriptSql, visibleMessagePathSql } from "./messagePath.js";
 export { openHumanQuestionSql } from "./messagePath.js";
-export { attentionSessionReadSql } from "./attentionRead.js";
+export { attentionSessionReadSql, assertConversationReadable } from "./attentionRead.js";

@@ -3,7 +3,9 @@ import { registerOperationAdapters } from "../systemActions/operations/routeAdap
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { PgSessionRepository } from "./repository.js";
-import { resolveIdentity as resolveRouteIdentity, dbPool, HttpError, sendRouteError } from "../routeUtils/common.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
+import { sessionPersonReads, voiceInputPersonRead, type SessionReader } from "./personReads.js";
+import { params, query, resolveIdentity as resolveRouteIdentity, dbPool, HttpError, sendRouteError } from "../routeUtils/common.js";
 import { ConversationExecutionContextService } from "./executionContextService.js";
 import { ConversationInputError, ConversationInputService } from "./conversationInputService.js";
 
@@ -12,12 +14,7 @@ import { transcribeVoice, voiceInputExtensions, VOICE_INPUT_MAX_BYTES } from "./
 import { readVoiceTranscriptionSettings } from "../settings/voiceTranscription.js";
 
 interface SessionServices {
-  repository: Pick<
-    PgSessionRepository,
-    | "listSessions"
-    | "getSession"
-    | "listMessages"
-  >;
+  repository: SessionReader;
 }
 
 type SessionServicesFactory = (context: ModuleContext) => SessionServices;
@@ -77,12 +74,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
   ]);
   const admitVoice = createVoiceAdmission();
   const voicePath = "/api/v1/conversation-inputs/voice";
-  app.get(voicePath, async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    reply.header("cache-control", "private, no-store");
-    return { available: (await readVoiceTranscriptionSettings(dbPool(context.config))).enabled };
-  });
+  // Shared with the personal Assistant (`conversation_inputs.voice`): the same switch, body and refusals.
+  registerPersonReadRoute(app, voiceInputPersonRead, (request, reply) => resolveIdentity(context, request, reply), () => dbPool(context.config));
 
   app.post(voicePath, async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
@@ -116,7 +109,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       if (!buffer.length) return reply.code(422).send({ code: "voice_invalid" });
       const audio = new Blob([new Uint8Array(buffer)], { type: mime });
       const result = await transcribeVoice(context.config, identity, audio, extension, controller.signal);
-      request.log.info({ recognition_ms: result.recognitionMs, cleanup_ms: result.cleanupMs, cleanup_outcome: result.outcome, transcript_chars: result.transcriptLength }, "voice transcription complete");
+      request.log.info({ recognition_ms: result.recognitionMs, cleanup_ms: result.cleanupMs, cleanup_prepare_ms: result.cleanupPrepareMs, cleanup_outcome: result.outcome, transcript_chars: result.transcriptLength }, "voice transcription complete");
       return { text: result.text };
     } catch (error) {
       if (error instanceof HttpError) return reply.code(error.statusCode).send({ code: error.message });
@@ -189,52 +182,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/sessions", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const parsed = parsePage(request, { limit: 50, maxLimit: 200 });
-    if ("error" in parsed) return reply.code(422).send({ detail: parsed.error });
-    const services = sessionServices(context);
-    const page = await services.repository.listSessions(
-      identity.spaceId,
-      identity.userId,
-      parsed.limit,
-      parsed.offset,
-    );
-    return reply.send(page);
-  });
-
-  app.get("/api/v1/sessions/:sessionId", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const sessionId = params(request).sessionId ?? "";
-    const services = sessionServices(context);
-    const session = await services.repository.getSession(
-      identity.spaceId,
-      identity.userId,
-      sessionId,
-    );
-    if (!session) return reply.code(404).send({ detail: "Session not found" });
-    return reply.send(session);
-  });
-
-  app.get("/api/v1/sessions/:sessionId/messages", async (request, reply) => {
-    const identity = await resolveIdentity(context, request, reply);
-    if (!identity) return reply;
-    const sessionId = params(request).sessionId ?? "";
-    const parsed = parsePage(request, { limit: 100, maxLimit: 500 });
-    if ("error" in parsed) return reply.code(422).send({ detail: parsed.error });
-    const services = sessionServices(context);
-    const messages = await services.repository.listMessages(
-      identity.spaceId,
-      identity.userId,
-      sessionId,
-      parsed.limit,
-      parsed.offset,
-    );
-    if (messages === null) return reply.code(404).send({ detail: "Session not found" });
-    return reply.send(messages);
-  });
+  for (const entry of [sessionPersonReads.list, sessionPersonReads.get, sessionPersonReads.messages]) {
+    registerPersonReadRoute(app, entry, (request, reply) => resolveIdentity(context, request, reply), () => sessionServices(context).repository);
+  }
 
   app.get("/api/v1/sessions/:sessionId/input-files", async (request, reply) => {
     const identity = await resolveIdentity(context, request, reply);
@@ -301,30 +251,6 @@ async function resolveIdentity(
       : identityOverride;
   }
   return resolveRouteIdentity(context.config, request, reply);
-}
-
-function parsePage(
-  request: FastifyRequest,
-  opts: { limit: number; maxLimit: number },
-): { limit: number; offset: number } | { error: string } {
-  const q = query(request);
-  const limit = intQuery(q.limit, opts.limit);
-  const offset = intQuery(q.offset, 0);
-  if (limit === null || limit < 0 || limit > opts.maxLimit) {
-    return { error: `limit must be between 0 and ${opts.maxLimit}` };
-  }
-  if (offset === null || offset < 0) return { error: "offset must be non-negative" };
-  return { limit, offset };
-}
-
-function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
-}
-
-
-
-function query(request: FastifyRequest): Record<string, string | undefined> {
-  return request.query as Record<string, string | undefined>;
 }
 
 function intQuery(value: string | undefined, fallback: number): number | null {

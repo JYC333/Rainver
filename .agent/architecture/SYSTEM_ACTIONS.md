@@ -337,11 +337,17 @@ see "Where an Agent gets an id".
 `CONVERSATION_TOOL_ALLOWANCE` also carries the conversation's own record:
 `conversation.search` (words, optional time window; excerpts from messages
 and Agent events, newest first) and `conversation.read` (whole messages by id
-or window, bounded). Both read only the Run's conversation along its visible
+or window, bounded). By default both read the Run's conversation along its visible
 message path (`sessions/conversationHistorySystemActionExecutors.ts`, policy
 action `conversation.history.read`). The vendor session is the Agent's
 working memory and Rainver keeps the record; a summary or a renewed session
 points here for what it left out, instead of the transcript being replayed.
+For the original records of a whole imported conversation, pass
+`imported_session_id` from its visible reference or a history result.
+`conversation.read` can page using the returned `next_after_record_id` as
+`after_record_id`. The source must remain in the same Project and readable
+at full access by the instructor and every current conversation reader.
+Results are bounded and quoted as external transcript data.
 
 Part of the allowance is proposal-gated (`project.propose_definition`,
 `inquiry.promote_knowledge`); `inquiry.create_thread`,
@@ -558,10 +564,26 @@ a Candidate stranded pending a second manual visit to Knowledge Review.
 The manual review path is two steps: create a Candidate, then decide it.
 
 `project.propose_definition` is the Room action for formal Project
-initialization. It drafts a complete next Brief version (preserving omitted
-fields from the active Brief); accepting the owner-review Proposal creates,
-reviews, publishes, and activates that immutable version through
-`ProjectKernelService`. An Inquiry Thread is downstream work and is not used as
+initialization. Its Proposal records only what the proposer supplied (the goal
+and any text fields it states), the active Brief it was drafted on
+(`base_brief_version_id`) and, from an import, the decisions, citations and
+constraint lines it adds (`added_*`); the base Brief's text is never copied
+into the Proposal, its tool receipt (id and status only), its reads or its
+review card, because its reader may have that Brief withheld. Accepting the
+owner-review Proposal composes the next Brief server-side — omitted fields
+inherited from the base version (`composeDefinitionBrief`; a base that no
+longer exists refuses with 409) — and creates, reviews, publishes, and
+activates that immutable version through `ProjectKernelService`. The base must
+still be the Project's active Brief, read under the Project lock: a Brief
+published after the draft refuses acceptance with 409, so an older base's
+inherited fields never overwrite it. An agent's pending draft is reused (retry,
+re-plan or the same wording) only when it was drafted on the current base;
+otherwise it is superseded by one on the current Brief. A Proposal stored before
+this shape carries its whole Brief and is applied as it is; because that Brief
+may restate cited Sources (and an imported goal), its title is withheld by
+Source lineage in lists, detail, run reads and Room review cards
+(`legacyDefinitionRelease.ts`, `proposalDisplayWithheld`) while apply keeps its
+existing checks. An Inquiry Thread is downstream work and is not used as
 the Project-initialization marker.
 
 These tools have concrete Zod input contracts and matching model-visible
@@ -694,9 +716,11 @@ absence is meaningful rather than an omission (ADR 0012 decision 8).
 
 The first three are Note actions: `note.promote_to_knowledge`,
 `note.raise_as_question`, and `note.link_to_evidence`. A surface rendering an
-object asks `systemActionsForObjectType()` what it can offer instead of
-hard-coding a menu; the note editor's selection bar is the first caller and
-derives both which items exist and their order from the registry. Only the
+object can ask `systemActionsForObjectType()` for full definitions.
+Browser surfaces use `objectActionIdsForType()` for the ordered IDs from
+the same protocol-owned bindings as `applies_to`. This lets the Note selection
+bar load the menu without importing service execution and validation schemas.
+A registry parity test covers every bound kind. Only the
 wording stays in the client — the registry's `title` is descriptive prose for
 audit and policy surfaces, not a toolbar label — and its label map is typed on
 `NoteSystemActionId`, so registering a fourth Note action fails the web build
@@ -778,6 +802,81 @@ Three layers keep a composed id out of an action:
 The Room focus sentence carries `task_id:` alongside the title, so the Task a
 person is looking at is addressable without a `task.list` round trip.
 
+### Module reads shared across entries
+
+`systemActions/moduleReads.ts` registers reads that more than one entry serves.
+Each reader is one typed table entry that calls its owning module's
+access-checked query. The registry adds no access rule and grants no tool. Run
+admission stays with `SystemActionDispatcher` and the gateway, and delivery
+stays with the caller. Two scopes exist, each with one call function:
+
+| Scope | Runs as | Call | Readers | Audience |
+| --- | --- | --- | --- | --- |
+| `project` | The Run's instructing person inside the Run's Project | `readProject` | `task.list` (`tasks/agentTaskRead.ts`) | That Run's Agent, as the action's tool result |
+| `account` | The signed-in person (browser) or the instructing owner of a live Web personal Assistant launch | `readAccount` | `projects`, `spaces`, `tasks`, `notifications`, `settings`, `reader_appearance`, `wechat_connector`, `catalog`, `notes_search` (each covered Space's own `notes.list`), `entry`, `materials` (browser only) | That person's browser; the launch only as `personal.account.read` releases it |
+
+The `task.list` executor in `projectWorkSystemActionExecutors.ts` calls
+`readProject`. Its result shape is unchanged, and the Task repository's read
+predicate still decides which Tasks the instructing person sees. A person who
+has lost Project access gets an empty list.
+
+#### Person reads shared with the browser route
+
+`systemActions/personReadEntry.ts` defines a person read: the browser route's
+whole body (parsing, the owning module's query, refusals as `HttpError`) as
+one `read(deps, identity, input)` function plus a `deps(db)` factory. The
+owning module keeps the entry beside its routes (`calendar/personReads.ts`,
+`sessions/personReads.ts`, `tasks/personReads.ts`, `projects/personReads.ts`)
+and registers its route with `registerPersonReadRoute`, passing its own
+identity resolver and dependency factory so existing test seams stay. The
+route is annotated `config.personRead`. `systemActions/personReads.ts` keys
+every entry by its catalog id (`PERSON_READ_CATALOG` in
+`packages/protocol/src/notifications.ts`, which also names the route and is
+the model's discovery list); a catalog id without an entry fails the
+typecheck. The table is built on first use because route modules sit on
+import cycles with the Run executors. `readPersonEntry` runs an entry as the
+person in the requested Space after the same active-membership check the
+browser session makes (403 "Not a member of this space"), returns the route's
+JSON body, and turns a 4xx into `{status, detail}`.
+
+Account readers have two callers, both in `agents`: the Assistant conversation
+read, which re-resolves selectors a `personal.account.read` call recorded,
+and `POST /api/v1/me/assistant/reads`; the `personal.account.read` executor
+also calls `readAccount` itself. It reads in the launch's own transaction
+after its live launch checks and releases to the model only rows of a Space
+the person is an active member of (Personal, Team or Household), each under
+that Space's own model egress setting, judged live, with the pointers the entry declares (`PersonReadEntry.pointers`) (see
+[agents.md](../modules/agents.md#account-personal-assistant) and B38A). A
+Project Run holding that grant is still refused by the executor's Web
+Assistant launch check. Account results are never sent through WeChat;
+WeChat navigation keeps its own pointer and release flow.
+
+A new account kind needs its request and result types in
+`packages/protocol/src/notifications.ts` and one reader entry. A new shared
+person read needs a catalog row, the module's entry (with `pointers` when a
+row's content is not just its own `id`, and `pagedArrays` for nested pages,
+with `pagedKeepsNewest` when a smaller page keeps their — or a list's — newest rows, and
+`browserBody` when the body holds a field only its attribution needs, which
+the browser route then leaves out of its public DTO)
+and its route registered through `registerPersonReadRoute`; `server/test/personReadCoverage.test.ts`
+then moves its inventory row to `assistant_read`. The browser card needs a
+branch only when the result has a new shape. `server/test/moduleReadsDb.test.ts`
+covers both audiences and `server/test/personReadsDb.test.ts` compares every
+catalog read with its route on real PostgreSQL.
+
+Reuse / Dependency Check. Existing capability: the readers reuse
+`listReadableProjects`, `listReadableSpaces`, `readPersonalTasks`,
+`readPersonalNotifications`, the Assistant model and shortcut settings, the
+cross-Space lookup pointers, `PgTaskRepository.listTasks`, and for person
+reads the routes' own repositories and services. Model delivery reuses the
+managed-search egress setting and lock, `recordAgentDataRead` and the
+`personal_web_retrieval` Session gate. Run exposure reuses the System Action
+gateway, grants and policy. Installed dependency: none needed. External
+option: not applicable, this is domain access wiring. Chosen approach: extend.
+A static typed table replaced the per-kind `switch` and the route's own
+branch, and person reads moved each route body into one shared function
+instead of a second selector or an in-process HTTP call.
+
 Action failures persist their reason: the dispatcher's `onFailed` writes
 `error_message` onto the `action_completed` Run event (alongside
 `error_code`), and `loadProjectChatActionPreviews` shows the message on the
@@ -799,7 +898,11 @@ execution retries retain the original Step/snapshot and expose failures. See
 [Research calls](PROJECT_RESEARCH_CALLS.md) for exact attempts and recovery.
 
 `research.read_result` reads a separately granted, permission-checked result
-package after fixed-Run Source egress admission. `research.adopt_result` explicitly assesses applicability in Inquiry
+package after fixed-Run Source egress admission (`assertResearchResultRunEgress`:
+every Source the Operation, its proven input origins and their persisted reports
+rest on — a report-cited Source item or evidence row by its whole lineage, the
+evidence's item, origin item, snapshot and copied Artifact each answering, the
+same lineage every Artifact of a Research output carries). `research.adopt_result` explicitly assesses applicability in Inquiry
 Verify with expected versions and idempotency; it cannot accept cognition or
 complete a Task/problem. Both take their Operation id from
 `research.list_operations` and enforce their own permissions.
@@ -1131,7 +1234,12 @@ decision (`assertPluginRoleAgentAdmittedLocked(…, 'release')`). A query's own
 transaction is read-only and cannot lock, so a Room removal or conversation
 audience freeze committed after the query ran is seen here: the result is
 withheld with the admission's 409 refusal, and a Room write that leaves the
-Agent authorized is waited for and then released. The same decision is asked first by
+Agent authorized is waited for and then released. Any other release-gate
+failure withholds the result as `operation_audit_unavailable` (503), except a
+gate's deliberate `OperationReleaseRefusal` (`operations/errors.ts`): its
+transaction rolls back like any failure, and the executor answers with the
+wrapped fixed domain refusal instead (the delegated Gmail read names an
+authorization that changed after its last send this way). The same decision is asked first by
 `SystemActionDispatcher.dispatch` for every tool call, gateway actions
 included, which refuses with the admission's `error_code`.
 
@@ -1540,17 +1648,19 @@ are user-only, ungrantable core commands under `source.gmail.connection.manage`.
 Authority is ownership of the row in the actor's Space; another person,
 including a Space owner/admin, gets the hidden 404. Disconnect is local and
 transactional (status, generation, credential deletion and the owner's OAuth
-attempts in the Space commit with the audit and receipt); it sends nothing to
+attempts commit with the audit and receipt). It sends nothing to
 Google and enqueues no Job. Its receipt carries `remote_revocation:
 "not_requested"` and `manual_revocation_url` (the person's Google Account
 third-party access page). Both the REST adapter and
 `POST /api/v1/actions/source.gmail.connection.disconnect` are plain entries to
-that one operation. Both operations take the owner + Space advisory mutex
-(`lockGmailOwnerSpace`) in `authorize` before the connection row. A same-key replay of a disconnect is
+that one operation. Both operations take the Gmail owner’s advisory mutex
+(`lockGmailOwner`) in `authorize` before the connection row. A same-key replay of a disconnect is
 admitted while the row exists; a fresh disconnect of a disconnected row is
 `409`. Forget refuses an active row (`409`) and, once the row is gone, its
 replay is the hidden 404. OAuth start/callback
-are not operations (see [Sources](../modules/sources.md)).
+are not operations (see [Sources](../modules/sources.md)). Connectors uses
+account-scoped disconnect and forget with the same lifecycle writers and an
+observed connection timestamp for safe retries.
 
 `source.gmail.selection.remove` (DELETE `/api/v1/sources/gmail/selections/:selectionId`)
 is a user-only, ungrantable core command under `source.gmail.selection.manage`
@@ -1595,7 +1705,12 @@ delivers into, and it reads no mail
 `source.gmail.application_updates.propose` (proposal type `gmail_digest_create`, kind
 `application`), `.list` and `.set_status` (`source.gmail.application_updates.manage`) are
 Agent-only conversation tools in `CONVERSATION_TOOL_ALLOWANCE` whose executors admit only the
-mailbox owner's own turn in a conversation only they read; `.flag` exists only in the
+requesting person's own turn in a conversation of the Project whose readers all read it
+(per-message outcomes only where the owner alone reads; other members' shared automations
+content-free, which a Project editor can pause or resume after a manual pause, ADR 0034 §8).
+`.project_list` (query) and `.project_set_status` (command), under
+`source.gmail.application_updates.project_manage`, are the same Project-level view and
+pause/resume for people (`public_api` only, `gmailProjectApplicationUpdates.ts`); `.flag` exists only in the
 automation's own Run (`APPLICATION_UPDATE_RUN_TOOLS`), as does
 `plugin.phd_application.mail_fact.apply`, which no allowance names
 ([ADR 0034](../decisions/0034-gmail-application-updates.md)).
@@ -1900,7 +2015,7 @@ same registrations. Families and owners:
 | Agent definition | `agent.create`, `agent.role.instantiate`, `agent.update`, `agent.config.update`, `agent.version.restore`, `agent.runtime_profile.create` / `.update` / `.ensure_host`, `agent.runtime_default.set`, `agent.assistant_settings.update` | `agents/operations.ts` |
 | Direct conversation | `agent.run.create`, `agent.chat.send`, `agent.chat.retry`, `agent.chat.reset_context`, `conversation.session_config.save` | `agents/operations.ts`, `agents/chatOperations.ts` |
 | Room | `room.create`, `room.agent.add` / `.add_preset` / `.remove` / `.reset_context` / `.summarize_context` / `.restart_from_summary`, `room.invitation.create` / `.decide`, `room.member.remove`, `room.owner.transfer` / `.claim`, `room.conversation.create` / `.attach_references`, `room.message.send` / `.withdraw_queued` / `.retry` / `.continue_after_proposal`, `room.quota.continue`, `room.discussion.start` / `.stop` / `.extend` | `rooms/operations.ts` |
-| Project Agent list | `project.agent.add`, `project.agent.remove` (policy action `project.management.write`; Project writer under the archive fence; the add accepts only an Agent the person may link) | `projects/projectAgentOperations.ts` |
+| Project Agent list | `project.agent.add`, `project.agent.remove`, `project.agent.default_model.save` (policy action `project.management.write`; Project writer under the archive fence; the add accepts only an Agent the person may link) | `projects/projectAgentOperations.ts` |
 | Agent group | `agent_group.create`, `.update`, `.message.send`, `.status.set` (pause/resume/cancel URLs fix `status`) | `agentGroups/operations.ts` |
 | Run | `run.stop`, `run.abandon`, `run.resume`, `run.execute`, `run.finalize`, `run.quota_recovery.update`, `run.live_input.submit` | `runs/operations.ts` |
 | Session | `session.create`, `session.delete`, `session.message.add`, `session.reflect` (`memory_create` Proposal), `conversation.execution.initialize`, `conversation.execution.attachment.mutate`; query `conversation.execution.preflight` | `sessions/operations.ts` |
@@ -1965,10 +2080,8 @@ No Host, process or provider IO runs in a core transaction:
   who could give that resume now: Run command standing for `new_attempt`, or
   approval authority for the risk recorded on the policy grant (`risk_level`,
   critical when absent) for `same_attempt`.
-- Imported-session summaries a reference needs are generated by the retained
-  references URL's explicit pre-transaction step (importedSessions-owned,
-  owner-funded); the command itself uses an existing current summary or
-  returns the domain's `reference_summary_unavailable` refusal.
+- The imported-session reference command attaches permission-checked
+  original-history lookup instructions directly.
 - `agent_group.status.set` to `active` commits an `agent_group_resume_wake` Job
   with the status (`agentGroups/resumeWakeJob.ts`, one pending per group). It
   re-evaluates Runs parked on a dependency only while the group is still active

@@ -1,7 +1,7 @@
 import { isPolicyAuditRecoveryActive } from '../../policy/auditWriter.js';
 import { randomUUID } from "node:crypto";
 import type { Queryable } from '../../routeUtils/common.js';
-import { OperationActorSchema, type OperationActor, type OperationOutcome } from '@rainver/protocol';
+import { OperationActorSchema, type OperationActor, type OperationOutcome, type PolicyCheckRequest } from '@rainver/protocol';
 import type { ServerConfig } from '../../../config.js';
 import { operationTransaction, runOperationWork } from '../../../db/operationTransaction.js';
 import type { ProposalApplierRegistry } from '../../proposals/applierRegistry.js';
@@ -15,6 +15,7 @@ import { sessionActor, assertCurrentActor, assertOperationGrant } from './actor.
 import { reserve, reconcile, canonical, fingerprint, requestScope, type RequestRow } from './repository.js';
 import { OperationError, OperationBusinessError, hidden } from './errors.js';
 import type { OperationRegistration,ResolvedOperation } from './types.js';
+import { gmailDerivedPolicyRefusal, registeredPolicyRequest } from './registrationSteps.js';
 type LinkedRequest = RequestRow & {
   principal_kind: string;
   principal_id: string;
@@ -111,11 +112,16 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
       }
       const port = operationTransaction(db);
       let resolved:ResolvedOperation;
+      let request:PolicyCheckRequest;
       try {
         await assertCurrentActor(port.db, frozen.actor, true, !item.approval.requiresLiveRun);
         await assertOperationGrant(port.db, frozen.actor, item.definition.id);
         resolved = await runOperationWork(()=>item.resolve(port.db, frozen.input, frozen.actor));
         await runOperationWork(()=>item.authorize(port.db, frozen.input, frozen.actor,resolved));
+        // The submission's own policy request, rebuilt for the frozen requester in this applying transaction:
+        // its sensitive-read egress facts come from the requester's Run as recorded now (never from the payload),
+        // and the grants admitting a Gmail-derived write are locked here until the approved effect commits.
+        request = await registeredPolicyRequest(port.db, item, frozen.input, frozen.actor, resolved, {space: row.space_id, metadata: {}});
         const proposal = (await db.query<{
           payload_json: unknown;
         }>('SELECT payload_json FROM proposals WHERE id=$1 AND space_id=$2', [id, row.space_id])).rows[0];
@@ -130,23 +136,16 @@ export function operationProposalDecisionHooks(config: ServerConfig, registratio
       const policy = await enforce({
         ...config,
         auditTransaction: db
-      }, await loadActionRegistry(config), {
-        action: item.definition.policy_action,
-        actor_type: frozen.actor.principal.kind,
-        actor_id: frozen.actor.principal.id,
-        space_id: row.space_id,
-        resource_space_id: row.space_id,
-        resource_type: resolved.resourceType,
-        resource_id: resolved.resourceId,
-        force_record: true,
-        proposal_id: id,
-        context: {
-          ...item.policyContext?.(frozen.input, frozen.actor, resolved),
-          action_id: item.definition.id,
-          trigger_origin: frozen.actor.effective_origin,
-          instructed_by_user_id: frozen.actor.on_behalf_of_user_id
-        }
-      }, satisfied);
+      }, await loadActionRegistry(config), {...request, proposal_id: id}, satisfied);
+      // A share revoked (or another restriction recorded) since submission: nothing applies, the request fails with
+      // the same public refusal its submission would now get, and the Proposal is decided as superseded.
+      const refusal = gmailDerivedPolicyRefusal(item.definition.id, frozen.actor, request, policy.decision);
+      if (refusal) {
+        if (policy.status === 'error' || !policy.policy_decision_record_id) throw new OperationError('operation_audit_unavailable', 503, true);
+        const body = refusal.body(randomUUID());
+        await db.query("UPDATE operation_idempotency SET state='failed',result_json=$2::jsonb,http_status=$3,terminal_at=now() WHERE id=$1 AND state='pending_approval'", [row.id, JSON.stringify(body), refusal.httpStatus]);
+        return {result_type: 'operation_failure', result: body as unknown as Record<string, unknown>, finalStatus: 'superseded'};
+      }
       if (policy.decision?.decision === 'deny') throw hidden();
       if (policy.status === 'error' || !policy.policy_decision_record_id) throw new OperationError('operation_audit_unavailable', 503, true);
       if (policy.status !== 'allow') throw hidden();

@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { scopedUserStorageKey } from '../../../../lib/sessionResidue'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-vi.mock('../../../../contexts/AuthContext', () => ({ useAuth: () => ({ currentUser: { id: 'user-1' } }) }))
+vi.mock('../../../../contexts/AuthContext', () => ({ useAuth: () => ({ currentUser: { id: 'user-1' } }), useCurrentUserId: () => 'user-1' }))
 
 const mocked = vi.hoisted(() => ({ messages: vi.fn(), rollback: vi.fn() }))
 vi.mock('../../../../api/client', () => ({

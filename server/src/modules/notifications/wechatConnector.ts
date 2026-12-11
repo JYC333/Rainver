@@ -10,6 +10,7 @@ import {
 } from "../providers/secretRefCrypto.js";
 import { HttpError, withQueryableTransaction, type Queryable } from "../routeUtils/common.js";
 import { withdrawQueuedExternalInputs } from "../rooms/index.js";
+import { wechatConnectorState } from "./wechatConnectorState.js";
 import { ILINK_ORIGIN, ILinkClient, ILinkError, ilinkOrigin, wechatSecretSchema, type WechatInboundText } from "./ilink.js";
 
 const challengeSchema = z.object({ qr: z.string(), origin: z.string() });
@@ -57,12 +58,8 @@ export class WechatConnector {
     return schema.parse(stored.value);
   }
 
-  async state(userId: string): Promise<WechatConnectorState> {
-    const result = await this.db.query<{ ready: boolean }>(
-      "SELECT ready FROM personal_notification_connectors WHERE user_id=$1 AND channel='wechat'", [userId],
-    );
-    const row = result.rows[0];
-    return { status: row ? row.ready ? "connected" : "awaiting_message" : "disconnected" };
+  state(userId: string): Promise<WechatConnectorState> {
+    return wechatConnectorState(this.db, userId);
   }
 
   async start(userId: string): Promise<WechatBindingChallenge> {

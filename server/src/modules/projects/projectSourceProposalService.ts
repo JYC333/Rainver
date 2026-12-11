@@ -123,11 +123,7 @@ export class ProjectSourceProposalService {
       );
 
       const sourceBody = objectValue(body.source);
-      const channel = await new SourceChannelService(db, this.config!).create(identity, {
-        ...sourceBody,
-        status: "paused",
-        _initial_status: "paused",
-      });
+      const channel = await new SourceChannelService(db, this.config!).createActivationDraft(identity, sourceBody);
       const channelId = requiredString(channel.id, "source_channel_id");
       const draftUpdatedAt = channel.updated_at instanceof Date ? channel.updated_at.toISOString() : requiredString(channel.updated_at, "draft_updated_at");
       const activationProposal = await insertProposalRow(db, {

@@ -14,7 +14,7 @@ type State = {application_id: string; owner: string; shared: boolean; previous_v
 type Change = {area: string; field: string; before: Scalar; after: Scalar};
 const tracked = new Set<ApplicationsOperation>([
   'application.create', 'application.share', 'application.update', 'application.update_status', 'application.record_submission',
-  'application.propose_status', 'deadline.add', 'deadline.update', 'deadline.remove', 'material.add', 'material.update',
+  'application.propose_status', 'deadline.add', 'deadline.update', 'deadline.confirm_attendance', 'deadline.remove', 'material.add', 'material.update',
   'material.remove', 'material.link_note', 'material.add_source', 'material.remove_source', 'material.mark_reviewed',
   'material.apply_generation', 'funding.link', 'funding.unlink', 'contact.create', 'contact.update', 'contact.log_event',
   'opportunity.prepare_outreach', 'opportunity_search.save',
@@ -53,7 +53,7 @@ async function snapshot({db}: PluginOperationContext, project: string, ids: stri
           'shared',a.project_shared,'submitted',a.submission_recorded_at IS NOT NULL) AS fields,
         NULL::text AS private_to, '{}'::jsonb AS private_fields, jsonb_build_object('details',jsonb_build_array(a.institution,a.program,a.department,a.intake,a.notes,a.source_label,a.source_url)::text,
           'result',a.result_note) AS redacted FROM a
-      UNION ALL SELECT a.id,'deadline',d.id,jsonb_build_object('kind',d.kind,'due_on',d.due_on),
+      UNION ALL SELECT a.id,'deadline',d.id,jsonb_build_object('kind',d.kind,'due_on',d.due_on,'attended',d.attended),
         NULL,'{}'::jsonb,jsonb_build_object('label',d.label) FROM a JOIN application_deadlines d
         ON d.space_id=a.space_id AND d.project_id=a.project_id AND d.application_id=a.id AND d.user_id=a.user_id
       UNION ALL SELECT a.id,'material',m.id,jsonb_build_object('kind',m.kind,'status',m.status,'required',m.required),

@@ -437,7 +437,7 @@ it("takes the thread subject only from messages inside the selection window, and
 // test's database, on this test's owner key (pg_locks splits the bigint key into classid/objid, objsubid=1), whose
 // backend is blocked by this test's blocker. Other files' waiters (other databases, keys or blockers) never match,
 // so no test can observe them or select their backend as a cancellation victim.
-const ownerLock = () => `gmail-owner:${space}:${owner}`;
+const ownerLock = () => `gmail-owner:${owner}`;
 type OwnerLockBlocker = { pid: number; end: () => Promise<void> };
 async function holdOwnerLock(): Promise<OwnerLockBlocker> {
   const blocker = await db.pool.connect();

@@ -203,6 +203,8 @@ export class AgentGroupRunLifecycleProjector {
   }): Promise<void> {
     const group = await input.groups.getGroup(input.delegation.space_id, input.delegation.group_id);
     if (!group?.room_id || !group.session_id) return;
+    // A recovery worker can resume the waiter before this completion is projected.
+    if (await input.groups.hasResumedWithDependency(group.space_id, group.id, input.run.id)) return;
     await input.client.query("SAVEPOINT room_delegation_continuation");
     try {
       if (await delegationTaskIsTerminal(input.client, group, input.delegation)) {
@@ -777,7 +779,7 @@ async function queueWaitingDependencyRunIfReady(input: {
     parent_message_id: parentMessageId,
     sender_actor_ref_json: {
       actor_type: "system",
-      reason: serialized ? "conversation_serialization_admitted" : "agent_wait_for_results_resumed",
+      reason: continuation ? "agent_wait_for_results_resumed" : "conversation_serialization_admitted",
     },
     message_type: "system_event",
     content: serialized

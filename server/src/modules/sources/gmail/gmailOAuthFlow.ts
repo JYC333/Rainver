@@ -20,7 +20,7 @@ import { createGmailSendBudget, evaluateGrantedGmailScopes, GMAIL_REQUESTED_SCOP
 import { GMAIL_ACCOUNT_QUOTA, GMAIL_OWNER_QUOTA, gmailQuotaGroups } from "./gmailQuota.js";
 import { googleSubjectFromIdToken } from "./gmailIdToken.js";
 import { exchangeGmailAuthorizationCode } from "./gmailOAuthTransport.js";
-import { gmailInstallWindowSql, gmailLockedNow, installGmailConnection, lockConsumedGmailAttempt, lockGmailOwnerSpace } from "./gmailConnections.js";
+import { gmailInstallWindowSql, gmailLockedNow, installGmailConnection, lockConsumedGmailAttempt, lockGmailOwner } from "./gmailConnections.js";
 
 /** State lifetime of an unconsumed attempt (SQL interval, from the locked start instant). */
 const GMAIL_OAUTH_ATTEMPT_TTL_SQL = "interval '10 minutes'";
@@ -59,22 +59,23 @@ function client(config: ServerConfig): GmailOAuthClientConfig {
  * records the target's generation, which the callback checks before spending
  * the code and the install rechecks under its locks.
  */
-export async function startGmailOAuth(config: ServerConfig, pool: Pool, input: { spaceId: string; userId: string; reconnectConnectionId?: string | null }): Promise<{ authorize_url: string }> {
+export async function startGmailOAuth(config: ServerConfig, pool: Pool, input: { spaceId: string; userId: string; reconnectConnectionId?: string | null; accountSettings?: boolean }): Promise<{ authorize_url: string }> {
   const oauth = client(config);
   const state = randomBytes(32).toString("base64url");
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
     try { await lockActivePerson(db, input.spaceId, input.userId); } catch { throw hidden(); }
-    // Owner + Space mutex, then attempts, then the connection row (lock order in gmailConnections.ts).
-    await lockGmailOwnerSpace(db, input);
+    // Owner mutex, then attempts, then the connection row (lock order in gmailConnections.ts).
+    await lockGmailOwner(db, input);
     const now = await gmailLockedNow(db);
     await db.query(`DELETE FROM gmail_oauth_attempts WHERE user_id=$1 AND space_id=$2 AND (consumed_at IS NULL OR NOT (${gmailInstallWindowSql("$3")}))`,
       [input.userId, input.spaceId, now]);
     let reconnectGeneration: number | null = null;
     if (input.reconnectConnectionId) {
-      const own = (await db.query<{ generation: number }>(`SELECT generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
-        [input.reconnectConnectionId, input.spaceId, input.userId])).rows[0];
+      const own = (await db.query<{ generation: number }>(`SELECT generation FROM gmail_connections
+        WHERE id=$1 AND owner_user_id=$2 AND ($3::varchar IS NULL OR space_id=$3) FOR SHARE`,
+        [input.reconnectConnectionId, input.userId, input.accountSettings ? null : input.spaceId])).rows[0];
       if (!own) throw hidden();
       reconnectGeneration = own.generation;
     }
@@ -130,7 +131,7 @@ async function consumeAttempt(pool: Pool, state: string, userId: string): Promis
     await db.query("BEGIN");
     let active = true;
     try { await lockActivePerson(db, found.space_id, userId); } catch { active = false; }
-    await lockGmailOwnerSpace(db, { spaceId: found.space_id, userId });
+    await lockGmailOwner(db, { spaceId: found.space_id, userId });
     const locked = (await db.query<{ id: string }>(
       `SELECT id FROM gmail_oauth_attempts WHERE state_sha256=$1 AND consumed_at IS NULL AND user_id=$2 AND space_id=$3 FOR UPDATE`,
       [stateHash, userId, found.space_id],
@@ -147,8 +148,8 @@ async function consumeAttempt(pool: Pool, state: string, userId: string): Promis
       result = { ok: true, attempt: { attemptId: row.id, spaceId: found.space_id, reconnectConnectionId: row.reconnect_connection_id, reconnectGeneration: row.reconnect_generation } };
       if (row.reconnect_connection_id) {
         const target = (await db.query<{ generation: number }>(
-          `SELECT generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3 FOR SHARE`,
-          [row.reconnect_connection_id, found.space_id, userId],
+          `SELECT generation FROM gmail_connections WHERE id=$1 AND owner_user_id=$2 FOR SHARE`,
+          [row.reconnect_connection_id, userId],
         )).rows[0];
         if (!target) result = { ok: false, code: "gmail_connection_unavailable" };
         else if (target.generation !== row.reconnect_generation) result = { ok: false, code: "gmail_oauth_superseded" };
@@ -179,12 +180,12 @@ async function admitAttemptSend(pool: Pool, userId: string, attempt: ConsumedAtt
     await db.query("BEGIN");
     try { await lockActivePerson(db, attempt.spaceId, userId); } catch { refusal = "gmail_connection_unavailable"; }
     if (!refusal) {
-      await lockGmailOwnerSpace(db, { spaceId: attempt.spaceId, userId });
+      await lockGmailOwner(db, { spaceId: attempt.spaceId, userId });
       const live = await lockConsumedGmailAttempt(db, { spaceId: attempt.spaceId, userId }, attempt.attemptId, "SHARE");
       if (!live) refusal = "gmail_oauth_superseded";
       else if (attempt.reconnectConnectionId) {
-        const target = (await db.query<{ generation: number }>(`SELECT generation FROM gmail_connections WHERE id=$1 AND space_id=$2 AND owner_user_id=$3`,
-          [attempt.reconnectConnectionId, attempt.spaceId, userId])).rows[0];
+        const target = (await db.query<{ generation: number }>(`SELECT generation FROM gmail_connections WHERE id=$1 AND owner_user_id=$2`,
+          [attempt.reconnectConnectionId, userId])).rows[0];
         if (!target) refusal = "gmail_connection_unavailable";
         else if (target.generation !== attempt.reconnectGeneration) refusal = "gmail_oauth_superseded";
       }

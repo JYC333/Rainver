@@ -25,11 +25,14 @@ type Status = 'checking' | 'offline' | 'available' | 'current' | 'updating' | 'k
 export function ModuleLoadFailurePanel() {
   const { t } = useAppTranslation()
   const [status, setStatus] = useState<Status>('checking')
+  const [target, setTarget] = useState<string>()
   const check = useCallback(async () => {
     setStatus('checking')
+    setTarget(undefined)
     if (!navigator.onLine) { setStatus('offline'); return }
     try {
       const latest = await fetchLatestBuild()
+      setTarget(latest.id)
       setStatus(latest.id === currentBuild.id ? 'current' : 'available')
     } catch { setStatus('offline') }
   }, [])
@@ -37,7 +40,7 @@ export function ModuleLoadFailurePanel() {
   async function update() {
     setStatus('updating')
     // Staying at the unsaved-input prompt keeps this panel and its update.
-    try { await reloadLatestBuild(); setStatus('kept') } catch { setStatus('error') }
+    try { await reloadLatestBuild(target); setStatus('kept') } catch { setStatus('error') }
   }
   const message = status === 'checking' ? t('app_version.checking')
     : status === 'updating' ? t('app_version.updating')

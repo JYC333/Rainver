@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { applyCardMove, mergeBoard } from '../mergeBoard'
+import { applyCardMove, mergeBoard, replaceMovedCard } from '../mergeBoard'
 import type { ProjectBoard, ProjectBoardCard } from '../../../../types/api'
 
 /**
@@ -35,7 +35,7 @@ const board = (cards: ProjectBoardCard[]): ProjectBoard => ({
   cards,
   viewer_user_id: 'u1',
   viewer_can_write: true,
-  filters: { all: cards.length, mine: 0, agents: 0, blocked: 0 },
+  filters: { all: cards.length, mine: cards.length, agent_held: 0, needs_me: 0 },
 } as unknown as ProjectBoard)
 
 describe('folding a Board read into the one already drawn', () => {
@@ -120,6 +120,17 @@ describe('drawing a drag where it was dropped', () => {
     expect(back.cards[1]?.column_key).toBe('inbox')
     expect(back.columns.find(c => c.status_key === 'inbox')?.count).toBe(2)
     expect(back.columns.find(c => c.status_key === 'done')?.count).toBe(0)
+  })
+
+  it('preserves totals outside the loaded subset when moving and restoring a blocked card', () => {
+    const blocked = { ...card('a', 'inbox'), status: 'blocked' }
+    const drawn = board([blocked])
+    drawn.columns[0]!.count = 12
+    drawn.filters = { all: 12, mine: 8, needs_me: 4, agent_held: 2 }
+    const moved = applyCardMove(drawn, 'a', 'done')
+    expect(moved.filters).toEqual({ ...drawn.filters, needs_me: 3 })
+    expect(moved.columns.map(column => column.count)).toEqual([11, 1])
+    expect(replaceMovedCard(moved, blocked)).toEqual(drawn)
   })
 
   it('changes nothing for a drop back onto the lane the card is in', () => {

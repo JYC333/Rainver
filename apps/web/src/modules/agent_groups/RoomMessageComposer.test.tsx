@@ -1,7 +1,9 @@
+import { deferred } from '../projects/__tests__/deferred.test-support'
 import { MemoryRouter } from 'react-router-dom'
+import { ConversationComposer } from '../conversation/ConversationComposer'
 import { ConversationScope } from '../conversation/ConversationScope'
 import { useState } from 'react'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { sha256Utf8 } from '../project_files/draftController'
@@ -49,28 +51,28 @@ function Harness() {
   )
 }
 
-function FileHarness({ sessionId, discoverLocation = false, initialText, initialParts = [] }: {
-  sessionId?: string; discoverLocation?: boolean; initialText?: string; initialParts?: ConversationInputPart[]
+function FileHarness({ sessionId, discoverLocation = false, initialText, initialParts = [], resetToken = 0, onSend = () => undefined }: {
+  resetToken?: number; onSend?: () => void; sessionId?: string; discoverLocation?: boolean; initialText?: string; initialParts?: ConversationInputPart[]
 }) {
   const [value, setValue] = useState(emptyRoomMessageComposerValue())
   const [parts, setParts] = useState<ConversationInputPart[]>(initialParts)
   return <>
-    <RoomMessageComposer
+    <ConversationComposer sending={false} sendDisabled={false} onSend={onSend} editor={<RoomMessageComposer
       value={value}
       onChange={setValue}
       agents={[{ id: 'agent-1', name: 'Builder', status: 'active' }]}
       members={[{ agent_id: 'agent-1', status: 'active' }]}
       disabled={false}
-      resetToken={0}
+      resetToken={resetToken}
       restore={initialText === undefined ? undefined : { token: 1, text: initialText }}
-      onSubmit={() => undefined}
+      onSubmit={onSend}
       sessionId={sessionId}
       projectId="project-1"
       projectFolderId="folder-1"
       fileSources={[{ projectFolderId: 'folder-1', workspaceLocationId: discoverLocation ? undefined : 'location-1', label: 'Primary · repo' }]}
       inputParts={parts}
       onInputPartsChange={setParts}
-    />
+    />} />
     <output data-testid="room-value">{JSON.stringify(value)}</output>
     <output data-testid="room-input-parts">{JSON.stringify(parts)}</output>
   </>
@@ -119,11 +121,11 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(skillsApi.availableSkills).mockResolvedValue([])
   vi.mocked(projectFoldersApi.tree).mockResolvedValue({
-    name: 'repo', path: '.', type: 'dir', children: [{ name: 'App.tsx', path: 'src/App.tsx', type: 'file', size: 20 }],
+    name: 'repo', path: '.', type: 'dir', children: [{ name: 'App.tsx', path: 'App.tsx', type: 'file', size: 20 }],
   })
-  vi.mocked(projectFoldersApi.file).mockResolvedValue({
-    path: 'src/App.tsx', content: 'export const App = 1', size: 20, line_count: 1, sha256: 'e'.repeat(64),
-  })
+  vi.mocked(projectFoldersApi.file).mockImplementation(async (_project, _folder, path) => ({
+    path, content: 'export const App = 1', size: 20, line_count: 1, sha256: 'e'.repeat(64),
+  }))
 })
 
 describe('RoomMessageComposer keyboard behavior', () => {
@@ -221,6 +223,42 @@ describe('RoomMessageComposer keyboard behavior', () => {
     await waitFor(() => expect(JSON.parse(screen.getByTestId('room-input-parts').textContent!)).toHaveLength(1))
   })
 
+  it('blocks both sends during an @file read and releases them on draft reset', async () => {
+    const user = userEvent.setup({ delay: null })
+    const pending = deferred<Awaited<ReturnType<typeof projectFoldersApi.file>>>()
+    vi.mocked(projectFoldersApi.file).mockReturnValueOnce(pending.promise)
+    const onSend = vi.fn()
+    const { rerender } = render(<FileHarness onSend={onSend} />, { wrapper: MemoryRouter })
+    const editor = await getEditor()
+    await user.type(editor, '@App')
+    await user.click(await screen.findByRole('option', { name: /App\.tsx/ }))
+    const send = screen.getByRole('button', { name: 'Send' })
+    expect(send).toBeDisabled()
+    fireEvent.click(send)
+    fireEvent.keyDown(editor, { key: 'Escape' })
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    expect(onSend).not.toHaveBeenCalled()
+    rerender(<FileHarness onSend={onSend} resetToken={1} />)
+    expect(send).toBeEnabled()
+    await user.type(editor, '@App')
+    pending.resolve({ path: 'App.tsx', content: 'late', size: 4, line_count: 1 })
+    await user.keyboard('{Escape}{Enter}')
+    expect(screen.getByTestId('room-input-parts')).toHaveTextContent('[]')
+    expect(onSend).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows the formatted limit when a listed file grows before it is loaded', async () => {
+    vi.mocked(projectFoldersApi.file).mockResolvedValueOnce({
+      path: 'App.tsx', content: 'x'.repeat(512 * 1024 + 1), size: 512 * 1024 + 1, line_count: 1,
+    })
+    const user = userEvent.setup({ delay: null })
+    render(<FileHarness />, { wrapper: MemoryRouter })
+    await user.type(await getEditor(), '@App')
+    await user.click(await screen.findByRole('option', { name: /App\.tsx/ }))
+    expect(await screen.findByText('Could not reference App.tsx: file is too large to reference (max 512 kB)')).toBeInTheDocument()
+    expect(screen.getByTestId('room-input-parts')).toHaveTextContent('[]')
+  })
+
   it('scopes tree and location discovery to B without a Session while URL is A', async () => {
     vi.mocked(projectFoldersApi.locations).mockResolvedValue([{ id: 'location-1', status: 'active', execution_ready: true }] as never)
     const user = userEvent.setup({ delay: null })
@@ -286,23 +324,71 @@ describe('RoomMessageComposer keyboard behavior', () => {
     await waitFor(() => expect(screen.queryByRole('option', { name: /App\.tsx/ })).not.toBeInTheDocument())
     // The body's digest, which the server admits, not the on-disk `sha256`.
     expect(JSON.parse(screen.getByTestId('room-input-parts').textContent ?? '[]')).toMatchObject([{
-      kind: 'file_reference', relative_path: 'src/App.tsx', sha256: await sha256Utf8('export const App = 1'),
+      kind: 'file_reference', relative_path: 'App.tsx', sha256: await sha256Utf8('export const App = 1'),
     }])
-    expect(document.querySelector('[data-file-reference]')).toHaveTextContent('src/App.tsx')
+    expect(document.querySelector('[data-file-reference]')).toHaveTextContent('App.tsx')
   })
 
-  it('finds a file beyond the first two hundred of a large Folder tree', async () => {
+  it('selects and inserts the highlighted file after navigating to a shorter directory', async () => {
     const user = userEvent.setup({ delay: null })
-    vi.mocked(projectFoldersApi.tree).mockResolvedValue({
-      name: 'repo', path: '.', type: 'dir', children: [
-        ...Array.from({ length: 220 }, (_, index) => ({ name: `file-${index}.ts`, path: `src/file-${index}.ts`, type: 'file' as const, size: 1 })),
-        { name: 'zeta.ts', path: 'src/zeta.ts', type: 'file', size: 1 },
-      ],
-    })
+    vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, path = '.') => ({
+      name: path, path, type: 'dir', children: path === '.'
+        ? [
+          ...['a.txt', 'b.txt', 'c.txt'].map(name => ({ name, path: name, type: 'file' as const })),
+          { name: 'docs', path: 'docs', type: 'dir' },
+        ]
+        : [{ name: 'short.txt', path: 'docs/short.txt', type: 'file' }],
+    }))
     render(<FileHarness />, { wrapper: MemoryRouter })
     const editor = await getEditor()
-    await user.type(editor, '@zeta')
-    expect(await screen.findByRole('option', { name: /zeta\.ts/ })).toBeInTheDocument()
+    await user.type(editor, '@.txt')
+    await screen.findByRole('option', { name: /docs\// })
+    fireEvent.keyDown(editor, { key: 'ArrowUp' })
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('docs/')
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await screen.findByRole('option', { name: /short\.txt/ })
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('short.txt')
+    fireEvent.keyDown(editor, { key: 'Enter' })
+    await waitFor(() => expect(screen.getByTestId('room-input-parts')).toHaveTextContent('docs/short.txt'))
+  })
+
+  it('navigates from a later root page into a directory through the @ menu', async () => {
+    const user = userEvent.setup({ delay: null })
+    vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, path = '.', offset) => {
+      if (path === '.' && offset === 0) return { name: 'repo', path, type: 'dir', children: [{ name: 'root.txt', path: 'root.txt', type: 'file' }], next_offset: 37 }
+      if (path === '.' && offset === 37) return { name: 'repo', path, type: 'dir', children: [{ name: 'src', path: 'src', type: 'dir' }] }
+      if (path === 'src' && offset === 0) return { name: 'src', path, type: 'dir', children: [{ name: 'App.tsx', path: 'src/App.tsx', type: 'file' }] }
+      throw new Error('Unexpected listing')
+    })
+    render(<FileHarness />, { wrapper: MemoryRouter })
+    await user.type(await getEditor(), '@App')
+    expect(projectFoldersApi.tree).toHaveBeenCalledTimes(1)
+    await user.click(await screen.findByRole('option', { name: /Next page/ }))
+    await user.click(await screen.findByRole('option', { name: /src\// }))
+    await user.click(await screen.findByRole('option', { name: /App\.tsx/ }))
+    await waitFor(() => expect(screen.getByTestId('room-input-parts')).toHaveTextContent('src/App.tsx'))
+    expect(conversationInputApi.searchFiles).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('ignores late directory %s after returning to the parent in the @ menu', async outcome => {
+    const user = userEvent.setup({ delay: null })
+    const pending = deferred<FileNode>()
+    vi.mocked(projectFoldersApi.tree).mockImplementation(async (_project, _folder, path) => {
+      if (path === 'src') return pending.promise
+      return { name: 'repo', path: '.', type: 'dir', children: [{ name: 'src', path: 'src', type: 'dir' }] }
+    })
+    render(<FileHarness />, { wrapper: MemoryRouter })
+    await user.type(await getEditor(), '@')
+    await user.click(await screen.findByRole('option', { name: /src\// }))
+    await user.click(await screen.findByRole('option', { name: /Parent directory/ }))
+    await screen.findByRole('option', { name: /src\// })
+    await act(async () => {
+      if (outcome === 'failure') pending.reject(new Error('expired listing'))
+      else pending.resolve({ name: 'src', path: 'src', type: 'dir', children: [{ name: 'old', path: 'src/old', type: 'file' }] })
+    })
+    expect(screen.getByRole('option', { name: /src\// })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /src\/old/ })).not.toBeInTheDocument()
+    expect(screen.queryByText(/expired listing/)).not.toBeInTheDocument()
   })
 
   it('keeps the @ menu open when authorized file search finishes with no matches', async () => {

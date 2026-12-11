@@ -1,82 +1,21 @@
-/**
- * Copying picked content into a Room conversation.
- *
- * The reference machinery has its own gates, its own cost (a model call per
- * unsummarized whole-session pick) and its own ordering rules, and shares
- * nothing with the rest of RoomService but the pool and the config. The
- * public endpoint stays on `RoomService`, which delegates the two halves
- * here — the pre-transaction preparation and the in-transaction copy — so
- * the transaction boundary is visible in one place.
- */
+/** Resolve and attach thread references inside the Room transaction. */
 
 import { RoomMutationError } from "./roomMutationError.js";
-import type { ServerConfig } from "../../config.js";
 import type { ThreadReferencePick } from "@rainver/protocol";
-import { ensureImportedHistorySummary } from "../importedSessions/summary.js";
 import { resolveBriefingHighlightReference } from "../informationDigest/briefing/followUp.js";
 import { HttpError, type Queryable } from "../routeUtils/common.js";
 import { PgSessionRepository } from "../sessions/repository.js";
-import { PgRoomRepository, type RoomRecord } from "./repository.js";
+import type { RoomRecord } from "./repository.js";
 import {
   REFERENCE_BATCH_TOKEN_BUDGET,
   assertDisclosureConfirmed,
-  assertSameProject,
   disclosureGainedBy,
-  readReferencedImportedSession,
   resolveThreadReference,
 } from "./threadReferences.js";
 
 type RoomIdentity = { spaceId: string; userId: string };
 
 export class RoomReferenceService {
-  constructor(
-    private readonly config: ServerConfig,
-    private readonly pool: Queryable,
-  ) {}
-
-  /**
-   * Writes any summary a whole-session pick will need, before the transaction.
-   *
-   * On the pool, deliberately: this makes a model call, and the attach path
-   * holds the Room row lock. Doing it here is what keeps that call out of the
-   * transaction while still letting the resolver treat the summary as
-   * something that simply exists.
-   *
-   * The access gate runs first and under the attacher's own identity. A
-   * summary is a metered call charged to the session's *owner*. Do not skip
-   * the gate. Naming a session id would spend a colleague's budget, and the
-   * timing would say whether it exists. `includeOversight`
-   * stays false for the same reason the copy does: oversight is audit, not a
-   * licence to publish, still less to spend.
-   */
-  async prepareSummaries(
-    identity: RoomIdentity,
-    roomId: string,
-    picks: readonly ThreadReferencePick[] | undefined,
-  ): Promise<void> {
-    const wanted = (picks ?? []).filter((pick) => pick.kind === "imported_session");
-    if (wanted.length === 0) return;
-    // The destination first. Reading a session is not licence to spend its
-    // owner's budget on behalf of a Room the asker cannot reach. Do not
-    // generate the summary first. Naming any Room id would generate — and
-    // bill — a summary per pick before the transaction got as far as its 404.
-    //
-    // Not a second authority. `requireRoom` inside the caller's own
-    // transaction still decides, and holds the row lock while it does; this is
-    // the same function, unlocked, run early for the same reason
-    // `prepareManagerIfMissing` runs its membership query early.
-    const room = await new PgRoomRepository(this.pool).getVisibleRoom(identity.spaceId, identity.userId, roomId);
-    if (!room) throw new HttpError(404, "Room not found in this space");
-    for (const pick of wanted) {
-      const read = await readReferencedImportedSession(this.pool, identity, pick.id);
-      // The same rule the resolvers apply, and the same function. Checked
-      // here because failing it *inside* the transaction means the session's
-      // owner has already been billed for a copy the attach could never use.
-      assertSameProject(read.session.project_id, room.project_id);
-      await ensureImportedHistorySummary(this.pool, this.config, identity, pick.id);
-    }
-  }
-
   /**
    * Copy picked content into a conversation, as `reference` messages.
    *

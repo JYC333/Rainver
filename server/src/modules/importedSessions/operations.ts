@@ -49,7 +49,7 @@ export function importedSessionRegistrations(definitions:ReadonlyMap<string,Regi
           if(!AmbientImportPolicyEntrySchema.shape.runtime_key.safeParse(i.runtime_key).success)throw new HostCommandRefusal(422,'runtime_key is not a valid runtime key');
           if(i.installation!==undefined&&!AmbientImportPolicyEntrySchema.shape.installation.safeParse(i.installation).success)throw new HostCommandRefusal(422,'installation must be 1 to 64 characters');
           const policy=await service.setPolicy(identity(a),String(i.location_id),{
-            runtime_key:String(i.runtime_key),installation:i.installation as string|undefined,sync:i.sync===true,
+            runtime_key:String(i.runtime_key),installation:i.installation as string|undefined,sync:i.sync as boolean|undefined,
             default_visibility:(i.default_visibility??undefined) as 'private'|'space_shared'|undefined,auto_extract:i.auto_extract as boolean|undefined,
           });
           return {location_id:String(i.location_id),space_id:a.space_id,policy};

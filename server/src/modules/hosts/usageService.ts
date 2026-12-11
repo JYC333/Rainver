@@ -142,7 +142,7 @@ async function writeHostUsage(pool: Pool, hostId: string, runtimeKey: string, in
  * probe; that always ends it. Unknown text keeps the reading: the admission
  * gate must not lose a 90 % reading to a probe it could not interpret.
  */
-const TRANSIENT_USAGE_FAILURE = /offline|Cursor quota is temporarily unavailable|did not answer|in time|before the check ended|unreachable|being upgraded|retry in a moment|could not (?:start|be started)|HTTP (?:408|429|5\d\d)\b/i;
+const TRANSIENT_USAGE_FAILURE = /offline|Claude usage will be available after Claude Code renews this login|Cursor quota is temporarily unavailable|did not answer|in time|before the check ended|unreachable|being upgraded|retry in a moment|could not (?:start|be started)|HTTP (?:408|429|5\d\d)\b/i;
 const LOGIN_USAGE_FAILURE = /log ?in|logged|sign(?:ed)? ?in|expired|scope|unauthori[sz]ed|forbidden|authenticat|HTTP 40[13]\b|\b40[13]\b|not have .+ installed|reinstall|account changed|no subscription quota/i;
 export function usageFailureEndsReading(quota: Pick<HostUsageQuota, "account" | "error">): boolean {
   if (quota.account === null) return true;
@@ -191,12 +191,13 @@ export function refreshHostUsage(
   runtimeKey: string,
   installation: string,
   registry: HostConnectionRegistry = sharedHostConnectionRegistry,
+  force = false,
 ): Promise<HostUsageRow> {
   const scope = loginScope(hostId, runtimeKey, installation);
   const key = JSON.stringify([scope, loginGenerations.get(scope) ?? 0]);
   const existing = inFlightProbes.get(key);
   if (existing) return existing;
-  const probe = probeAndCache(pool, hostId, runtimeKey, installation, registry)
+  const probe = probeAndCache(pool, hostId, runtimeKey, installation, registry, force)
     .finally(() => { if (inFlightProbes.get(key) === probe) inFlightProbes.delete(key); });
   inFlightProbes.set(key, probe);
   return probe;
@@ -208,10 +209,12 @@ async function probeAndCache(
   runtimeKey: string,
   installation: string,
   registry: HostConnectionRegistry,
+  force: boolean,
 ): Promise<HostUsageRow> {
   const generation = loginGenerations.get(loginScope(hostId, runtimeKey, installation)) ?? 0;
   const quota = hasSubscriptionQuota(runtimeKey)
     ? await registry.requestUsageProbe(hostId, {
+      ...(force && runtimeKey === "claude_code" ? { force: true } : {}),
       runtime_key: runtimeKey,
       installation,
       // The adapter spec is the source for where a runtime keeps its

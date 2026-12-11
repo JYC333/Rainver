@@ -419,23 +419,55 @@ describe("task.complete", () => {
       .rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it("refuses to close past a declared output that does not exist", async (ctx) => {
+  for (const declaration of [
+    { path: "report.md", artifact_type: "document" },
+    { type: "artifact_exists", artifact_type: "document" },
+  ]) {
+    it(`refuses to close with a missing output declared as ${JSON.stringify(declaration)}`, async (ctx) => {
+      if (!db.available) return ctx.skip();
+      const task = randomUUID();
+      await makeTask(task);
+      // Closing here would make the Task say it produced a file it did not.
+      await db.pool!.query(
+        `UPDATE tasks SET required_outputs_json = $2::jsonb WHERE id = $1`,
+        [task, JSON.stringify([declaration])],
+      );
+
+      await expect(completeTask(db.pool!, await agentContext(), { task_id: task, summary: "done anyway" }))
+        .rejects.toMatchObject({
+          statusCode: 422,
+          message: expect.stringContaining("required file outputs are missing: document"),
+        });
+      const row = await db.pool!.query<{ status: string }>(`SELECT status FROM tasks WHERE id = $1`, [task]);
+      expect(row.rows[0]?.status).not.toBe("done");
+    });
+  }
+
+  it("checks required outputs added while the Agent is waiting for the Task lock", async (ctx) => {
     if (!db.available) return ctx.skip();
     const task = randomUUID();
     await makeTask(task);
-    // Closing here would make the Task say it produced a file it did not.
-    await db.pool!.query(
-      `UPDATE tasks SET required_outputs_json = $2::jsonb WHERE id = $1`,
-      [task, JSON.stringify([{ path: "report.md", artifact_type: "document" }])],
-    );
-
-    await expect(completeTask(db.pool!, await agentContext(), { task_id: task, summary: "done anyway" }))
-      .rejects.toMatchObject({
+    const context = await agentContext();
+    const person = await db.pool!.connect();
+    try {
+      await person.query("BEGIN");
+      await person.query(
+        `UPDATE tasks SET required_outputs_json = $2::jsonb WHERE id = $1`,
+        [task, JSON.stringify(["report"])],
+      );
+      let settled = false;
+      const closing = completeTask(db.pool!, context, { task_id: task, summary: "finished" })
+        .finally(() => { settled = true; });
+      await waitForLockWaiter(db.pool!, { settled: () => settled });
+      await person.query("COMMIT");
+      await expect(closing).rejects.toMatchObject({
         statusCode: 422,
-        message: expect.stringContaining("required file outputs are missing: document"),
+        message: expect.stringContaining("required file outputs are missing: report"),
       });
-    const row = await db.pool!.query<{ status: string }>(`SELECT status FROM tasks WHERE id = $1`, [task]);
-    expect(row.rows[0]?.status).not.toBe("done");
+    } finally {
+      await person.query("ROLLBACK").catch(() => undefined);
+      person.release();
+    }
   });
 
   it("closes without an evaluation but records that it went past one", async (ctx) => {

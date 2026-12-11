@@ -77,7 +77,12 @@ export function useCommentThreads({ documentKey, onAccessLost }: {
   }, [documentKey])
 
   /** Runs a confirmed-by-server write for `annotationId`, coordinated as described above. */
-  const write = useCallback(async <R,>(annotationId: string, run: () => Promise<R>, apply: (result: R) => (current: ReaderCommentThread[]) => ReaderCommentThread[]): Promise<R> => {
+  const write = useCallback(async <R,>(
+    annotationId: string,
+    run: () => Promise<R>,
+    apply: (result: R) => (current: ReaderCommentThread[]) => ReaderCommentThread[],
+    canApply?: () => boolean,
+  ): Promise<R> => {
     const key = documentRef.current
     const entry = writes.current.get(annotationId) ?? { inFlight: 0, overlapped: false }
     if (entry.inFlight > 0) entry.overlapped = true
@@ -86,7 +91,7 @@ export function useCommentThreads({ documentKey, onAccessLost }: {
     const settle = (result: { ok: true; value: R } | { ok: false }) => {
       entry.inFlight -= 1
       completedWrites.current.set(annotationId, (completedWrites.current.get(annotationId) ?? 0) + 1)
-      if (result.ok && isShown(annotationId, key)) setThreads(apply(result.value))
+      if (result.ok && isShown(annotationId, key) && (canApply?.() ?? true)) setThreads(apply(result.value))
       if (entry.inFlight > 0) return
       writes.current.delete(annotationId)
       if (entry.overlapped) {

@@ -1,8 +1,13 @@
+import { prepareAuthenticatedTranslations } from '../i18n'
+
 // The signed-in app chunk: the Shell, every signed-in route and their strings.
 // App's route loads it once someone is signed in. The sign-in form starts it
 // early, when the person begins to sign in, so the first signed-in screen
 // does not wait for it after the password is accepted.
-export const loadAuthenticatedApp = () => import('../AuthenticatedApp')
+export const loadAuthenticatedApp = async () => {
+  const [app] = await Promise.all([import('../AuthenticatedApp'), prepareAuthenticatedTranslations()])
+  return app
+}
 
 let started = false
 

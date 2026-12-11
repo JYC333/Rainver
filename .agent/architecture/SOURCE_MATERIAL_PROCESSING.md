@@ -43,6 +43,17 @@ URLs. Read failure and link-only results are not fabricated into a body. An actu
 empty search remains distinct from an unavailable tool or failed read. Native
 request counts and cost can be unknown.
 
+Fetched HTML, Markdown and plain text must fit the shared Reader node budget.
+If conversion truncates the tree, extraction raises HTTP 413 before returning
+a document for storage, monitoring or a public original evidence receipt.
+
+Fetched Markdown resolves link and image destinations against the source URL
+through the same HTTP(S) URL check as HTML. Images remain remote references.
+Markdown supplied without a source base keeps its original destinations.
+
+HTML tables collect their own rows and cells. A nested table is retained
+inside its containing cell, including in the plain-text projection.
+
 HTML extraction retains positive integer image dimensions through the shared
 Reader normalizer and keeps figure captions as text. Images explicitly marked
 `aria-hidden="true"` or with `role="presentation"` / `role="none"` are omitted;
@@ -150,7 +161,10 @@ later trigger can revisit the same items.
 Metadata-only policy is enforced before starting a reading Run. The UI can
 request a single Source-wide `source_material_retention` proposal; only the
 current Source owner with current Project write access can accept it through the
-canonical proposal applier. A policy hash prevents accepting a stale decision.
+canonical proposal applier. The confirmation supplies the Source ID returned by
+preparation. The command checks the current material binding under a row lock
+and requires a fresh confirmation if it changed. A policy hash prevents
+accepting a stale decision.
 It changes only reference capture to text capture and retention to full text;
 it adds no archive, reader, credential, external-model egress or network grant.
 No legacy default is inferred as human consent, and no bulk live-data migration

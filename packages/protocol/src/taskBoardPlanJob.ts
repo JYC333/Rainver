@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {TaskCreateInputSchema} from './taskCreateInput.js';
+import {TaskCreateInputSchema,TaskScheduleDateSchema} from './taskCreateInput.js';
 import {TASK_STATUSES,TaskEntityLinkInputSchema} from './projectWork.js';
 
 // Group 2 operations: Task creation/editing/evaluation/execution, Board
@@ -59,8 +59,8 @@ const TaskUpdateFieldsSchema=z.object({
   acceptance_criteria_json:json.nullable().optional(),
   definition_of_done:nullableText(4_000),
   required_outputs_json:z.array(text(64).min(1)).max(20).nullable().optional(),
-  due_at:when.nullable().optional(),
-  start_after:when.nullable().optional(),
+  due_at:TaskScheduleDateSchema.nullable().optional(),
+  start_after:TaskScheduleDateSchema.nullable().optional(),
   estimated_effort:nullableText(256),
   actual_effort:nullableText(256),
   max_runs:z.number().int().min(1).max(10_000).nullable().optional(),

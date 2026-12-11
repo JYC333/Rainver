@@ -8,7 +8,45 @@ settlement uses this port for meaningful changes. It keeps the existing private
 pointer and stable aggregation, and its destination rechecks Project access.
 Personal briefings continue through the existing Inbox path.
 
+## Webhook dispatch
+
+For notification Webhooks, the dispatch receipt acknowledges admission. The
+issuer’s command status reports success for HTTP 2xx, failure with the HTTP
+status for other responses, and `needs_attention` for an unreported send.
+The worker makes one send attempt per dispatched command.
+
 ## Personal setup
+
+### Browser
+
+Open **Connectors → Browser** and generate a pairing code. Paste it into the
+[installed extension](../../apps/browser-extension/README.md) while a target
+tab is selected. The code is single-use and the browser profile stays paired
+to that Rainver account until disconnected or replaced. Keep a signed-in
+Rainver tab or installed PWA open in the same Chrome profile, and open the
+extension from the toolbar on the tab to share. The Connectors page can inspect that tab
+and navigate its same-origin links without starting a conversation. A person
+can also ask an Agent in a direct chat, Project chat, or Room to use the tab.
+Use **Read next section** for longer text. A final capture-limit message
+directs the reader back to the tab. Selecting another tab clears the old
+inspection even when both tabs have the same site address.
+The Room reply follows the conversation's usual member visibility. Other Room
+members use their own browser connection when they send a turn.
+On selection the server advertises `supports_wait`. An idle extension then
+uses a seven-second long poll, which wakes when a command arrives or sharing
+ends. The server waits outside a database transaction and rechecks the person,
+binding and applicable Run authority before delivery. Earlier peers continue
+using ordinary polls.
+
+### Gmail
+
+Open **Connectors → Gmail** to connect a Google mailbox once. **Manage Project
+access** assigns on-demand reading in the owner's own turns to selected
+Projects across Spaces. The owner can save several assignments at once.
+**Gmail rules and monitors** opens the existing rules in the selected Space.
+See [Sources and Gmail](sources.md#personal-gmail-connections-connection-lifecycle-new-mail-monitors-legacy-project-selections).
+
+### WeChat
 
 Open **Connectors** in the global left rail or in **More** on mobile. Choose
 **Scan to connect**, scan with the WeChat account you want to link, and confirm
@@ -34,20 +72,25 @@ the new binding is ready.
 
 Open **Notifications** on a Project to change your own WeChat preference. Inbox
 delivery is always enabled. The dialog shows whether your personal binding is
-ready. You can save your opt-in before connecting. Once the binding is ready,
+ready. The Web personal Assistant shares the browser preference read, with the
+same Project access check and the Project's Space egress policy for model delivery.
+You can save your opt-in before connecting. Once the binding is ready,
 the preference applies to future eligible events in that Project. The switch is
 off by default. Eligible events include new verified matches from scheduled PhD
 searches, verified changes to opportunity deadlines or availability, PhD
 application and task reminders, and sealed Project daily digests. Daily
 digest delivery uses the existing schedule and requires a published result.
 WeChat briefing and daily digest notices show up to two currently authorized
-changes or item summaries and link to Project Reading. If no preview qualifies,
-WeChat sends a generic reminder. From the personal route, send `/notifications`
+changes or item summaries and link to Project Reading. If a known briefing has no eligible preview, WeChat identifies the briefing
+and links to Project Reading without exposing restricted items. An empty daily
+digest explicitly says it contains no new entries. Other events
+can still use a generic reminder. From the personal route, send `/notifications`
 or ask about recent project notifications to retrieve successful sends from the
 current binding. “刚才那条通知” selects the latest one. A bare follow-up such
 as “具体内容是什么” refers to notifications only when a push arrived after the
 preceding user message. Multiple matches offer up to three numbered options.
 The bridge re-resolves the original event and checks read access at delivery.
+If the selected notification has no shareable summary, the reply links to the Inbox in the Space of that delivery.
 The Inbox links to the authorized opportunity
 or task, or opens Project Reading for a daily digest notice.
 
@@ -56,6 +99,11 @@ dialog reads the stored preference. If that read fails, reconnecting or using
 Retry reads the preference again. Recovery sends no additional save request.
 
 ## Personal and Project conversations over WeChat
+
+The personal conversation is the same account Session used by the
+[Web personal assistant](agents.md#account-personal-assistant). The browser
+works before a connector is bound. Explicit WeChat navigation and
+notification follow-up retain their current route and release checks.
 
 The first text after QR confirmation enters the user's project-free personal
 conversation. It belongs to the owner in their personal Space and has its own
@@ -71,7 +119,7 @@ Saved messages and runs remain available to the connector. For a long eligible
 reply the connector sends a link to its saved answer in Connectors. Proposal
 review stays on the existing approval surfaces.
 
-The connector page configures only the personal chat model. Automatic selection
+Personal Settings configures the model preference shared by the Web and WeChat personal assistant. Automatic selection
 uses zero-cost text models that both the built-in Server Host's OpenCode installation
 and the provider pricing catalog advertise. Explicit choices include the personal
 Assistant's eligible managed native CLI profiles and OpenCode profiles backed
@@ -97,26 +145,17 @@ back to Rainver without revealing the restricted content.
 Ask what Projects or conversations you can
 access, how a Project is progressing, or which of its Tasks are unfinished.
 Exact short commands such as `列出项目`, `列出对话`, and
-`打开对话：每周例会` work without a model. The configured personal Assistant can
-return a structured intent for other phrasings on its existing eligible
-backend. The bridge validates the intent and resolves names and permissions
-server-side. Only the latest personal input may establish a model-derived
-choice. Queries use the bound person's access to active Projects and Tasks
+`打开对话：每周例会` work without a model. Queries use the bound person's access to active Projects and Tasks
 across the Spaces they can read. Progress counts and up to ten visible
 unfinished Task titles per Project are refreshed before delivery, with the
 outgoing snapshot rechecked before each part. An exact command with one
-authorized conversation can switch directly. Partial, ambiguous and
-model-derived switches require a numbered selection.
+authorized conversation can switch directly. Partial and ambiguous switches require a numbered selection.
 
 In the personal route, ask “请帮我查找资料：实验设计” or
 “帮我查看历史对话「每周例会」”. English examples include “find materials:
 experiment design” and “read chat history: weekly review”. The server extracts
 a named query and runs it without a model, including when the selected chat
 model is unavailable. Results are limited to eight hits per request.
-For other phrasings, the personal Assistant can return a structured material
-or history lookup intent. The server checks that the requested name occurs in
-the original input and that the request is still the latest personal input.
-It resolves the lookup with the same server-side rules as the lexical command.
 Ordinary questions go to the personal Assistant. `交给项目研读：…` also works without a space
 before the Project name.
 
@@ -217,7 +256,10 @@ the bound user. The Room's own routing, runtime, model and history apply. A
 reply is the saved assistant message with a Rainver-generated Agent and
 conversation label. Pending replies follow the source queue item and Run even
 after switching the destination. Before sending, Rainver checks the binding
-generation, active account and source Conversation permissions. Navigation replies containing names also
+generation, active account and source Conversation permissions. If the queued
+input still exists but its conversation is no longer available, WeChat sends
+a fixed notice without the Room name, reply text or link and withdraws the
+input if it is still queued. Navigation replies containing names also
 recheck access. Room reply egress requires the existing positive Runtime Context
 baseline, which can withhold a reply that used resumed or restricted context.
 When an authorized saved reply fails the baseline, WeChat sends a fixed
@@ -229,7 +271,10 @@ pending work for the old binding.
 
 ## API and storage
 
-- `GET /api/v1/me/connectors/wechat` returns connection status.
+- `GET /api/v1/me/connectors/wechat` returns connection status
+  (`wechatConnectorState.ts`); the personal Assistant reads the same status
+  through its `wechat_connector` account selector (see
+  [agents.md](agents.md#account-personal-assistant)).
 - `GET /api/v1/me/connectors/wechat/results/:id` is a read-only, no-store view.
   It uses the browser session's authenticated person, the receipt owner and the
   current ready binding generation. The receipt ID confers no read authority.
@@ -276,7 +321,9 @@ go to iLink. The result records vendor acceptance, skipped delivery or failure.
 An HTTP success with a JSON object and no nonzero `ret` or `errcode` is accepted.
 The delivery record stores the outcome only.
 A worker crash after claiming can leave an attempted delivery with an unknown
-outcome. There is no automatic resend after an ambiguous result. The Inbox
+outcome. On replay the Job reads the delivery for its Space and owner. It reports
+`status: attempted` and `outcome: unknown` when the final write is missing,
+or the stored terminal status when available. Neither path sends again. The Inbox
 remains available across these outcomes. Conversation context is refreshed on
 request and during background polling for a confirmed binding. The iLink token lifetime and push limits still need
 live verification.
@@ -326,8 +373,6 @@ needed for this bridge.
 Personal model selection uses the existing conversation binding, ACP options,
 pricing catalog, provider eligibility and proxy leases. The connector extends
 its Room choices, ingress receipts, content-access SQL and pre-send checks.
-Structured intents reuse the configured personal chat Run and the existing Zod
-dependency. No separate classifier or external service receives the message.
 Model evidence is recorded only when supported by an unambiguous turn-scoped
 ACP report, such as a Claude answer's model field or a single model reported
 in quota usage. OpenCode and API proxy replies can remain unknown when the

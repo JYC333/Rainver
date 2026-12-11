@@ -1,3 +1,4 @@
+import i18n from '../../i18n'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +8,7 @@ import {workspaceChange} from '../runs/workspaceFixtures.test-support'
 const { artifactsApiMock, runsApiMock, authorizationApiMock } = vi.hoisted(() => ({
   artifactsApiMock: { get: vi.fn() },
   authorizationApiMock: { approve: vi.fn(), reject: vi.fn() },
-  runsApiMock: { liveInput: vi.fn().mockResolvedValue({ available: false, binding_id: null }), artifacts: vi.fn(), get: vi.fn(), stop: vi.fn(), resume: vi.fn(), authorizationRequests: vi.fn(), quotaRecovery: vi.fn() },
+  runsApiMock: { liveInput: vi.fn().mockResolvedValue({ available: false, binding_id: null }), artifacts: vi.fn(), get: vi.fn(), requestStop: vi.fn(), resume: vi.fn(), authorizationRequests: vi.fn(), quotaRecovery: vi.fn() },
 }))
 
 vi.mock('../../api/client', () => ({
@@ -132,7 +133,7 @@ describe('ConversationRunControls', () => {
 
   it('stops the selected old waiting run without stopping the replacement', async () => {
     const changed = vi.fn()
-    runsApiMock.stop.mockResolvedValue({})
+    runsApiMock.requestStop.mockResolvedValue({})
     runsApiMock.get.mockResolvedValue(run({ id: 'old-wait', status: 'cancelled' }))
     render(<ConversationScope spaceId="space-1" actionUserId="owner">
       <ConversationActivity runs={[
@@ -142,17 +143,19 @@ describe('ConversationRunControls', () => {
     </ConversationScope>)
     fireEvent.click(screen.getAllByRole('button', { name: 'Stop' })[0]!)
     await waitFor(() => expect(changed).toHaveBeenCalledWith(expect.objectContaining({ id: 'old-wait', status: 'cancelled' })))
-    expect(runsApiMock.stop).toHaveBeenCalledTimes(1)
-    expect(runsApiMock.stop).toHaveBeenCalledWith('old-wait', expect.objectContaining({ spaceId: 'space-1' }))
+    expect(runsApiMock.requestStop).toHaveBeenCalledTimes(1)
+    expect(runsApiMock.requestStop).toHaveBeenCalledWith('old-wait', expect.objectContaining({ spaceId: 'space-1' }))
   })
 
-  it('shows retained workspace actions on the latest failed turn even when it has no binding',async()=>{
+  it('explains that workspace changes are preserved on the latest failed turn without a binding',async()=>{
     const latest=run({status:'failed',contract_snapshot_json:{execution_workspace_version:1},workspace_changes:[],
       error_json:{error_code:'execution_workspace_unavailable'},error_message:'workspace_permission_violation_needs_review'})
     runsApiMock.get.mockResolvedValue({...latest,workspace_changes:[workspaceChange({state:'blocked',workspace_state:'blocked',source_commit:null,integration_detail:{checkpoint_blocked:true}})]})
     render(<MemoryRouter><ConversationRunControls runId={latest.id} run={latest}/></MemoryRouter>)
-    expect(await screen.findByRole('button',{name:'Keep without merging'})).toBeEnabled()
-    expect(screen.getByText(/you can continue the conversation in a fresh workspace/)).toBeInTheDocument()
+    const card = await screen.findByTestId('turn-workspace-summary')
+    fireEvent.click(card.querySelector('summary')!)
+    expect(screen.getByText(/you can continue the conversation in a fresh workspace/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Keep without merging' })).toBeNull()
   })
 
   it('does not offer per-run stop to another person or in read-only mode', () => {
@@ -173,6 +176,21 @@ describe('ConversationRunControls', () => {
     } },
   } })
 
+  it('updates the quota reset time when the interface language changes', async () => {
+    const view = render(<MemoryRouter><ConversationRunControls runId="run-1" run={quotaRun()} /></MemoryRouter>)
+    const resetTime = (locale: string) => new Intl.DateTimeFormat(locale, {
+      dateStyle: 'medium', timeStyle: 'short',
+    }).format(new Date('2026-10-22T00:00:00Z'))
+    try {
+      expect(screen.getByText(/Check after/)).toHaveTextContent(resetTime('en'))
+      await act(async () => { await i18n.changeLanguage('zh-CN') })
+      expect(screen.getByText(/后检查/)).toHaveTextContent(`${resetTime('zh-CN')} 后检查`)
+    } finally {
+      view.unmount()
+      await i18n.changeLanguage('en')
+    }
+  })
+
   it('cancels automatic continuation in the source Space and shows the canonical paused choice', async () => {
     runsApiMock.quotaRecovery.mockResolvedValue({})
     runsApiMock.get.mockResolvedValue(quotaRun(false))
@@ -182,7 +200,7 @@ describe('ConversationRunControls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel automatic continuation' }))
     await waitFor(() => expect(runsApiMock.quotaRecovery).toHaveBeenCalledWith('run-1', false, expect.objectContaining({ spaceId: 'source' })))
     expect(await screen.findByRole('button', { name: 'Continue automatically when quota recovers' })).toBeInTheDocument()
-    expect(runsApiMock.stop).not.toHaveBeenCalled()
+    expect(runsApiMock.requestStop).not.toHaveBeenCalled()
     expect(screen.getByText(/Paused · manual continuation required/)).toBeInTheDocument()
   })
 
@@ -222,7 +240,7 @@ describe('ConversationRunControls', () => {
     // One default-collapsed line; the exact diff lives inside it.
     const summary = screen.getByTestId('turn-workspace-summary')
     expect(summary).not.toHaveAttribute('open')
-    expect(summary).toHaveClass('w-full', 'min-w-0', 'max-w-full')
+    expect(summary).toHaveClass('min-w-0')
     expect(summary.querySelector('summary')).toHaveTextContent(/Changes\s*· Changes recorded/)
   })
 
@@ -283,7 +301,7 @@ describe('ConversationRunControls', () => {
   })
 
   it('stops an active Run and renders its cancelled state', async () => {
-    runsApiMock.stop.mockResolvedValue({})
+    runsApiMock.requestStop.mockResolvedValue({})
     runsApiMock.get.mockResolvedValue(run({ status: 'cancelled' }))
 
     render(
@@ -293,7 +311,7 @@ describe('ConversationRunControls', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: /stop/i }))
-    expect(runsApiMock.stop).toHaveBeenCalledWith('run-1', expect.any(Object))
+    expect(runsApiMock.requestStop).toHaveBeenCalledWith('run-1', expect.any(Object))
     expect(await screen.findByText('Turn cancelled; partial output is retained.')).toBeInTheDocument()
   })
 

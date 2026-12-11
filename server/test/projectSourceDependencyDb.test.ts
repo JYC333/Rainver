@@ -1,3 +1,4 @@
+import { SourceChannelService } from "../src/modules/sources/channels/sourceChannelService.js";
 import {assertSourceBindingDependency} from '../src/modules/projects/sourceBindingDependency.js';
 import {PgProposalRepository} from '../src/modules/proposals/repository.js';
 import {ProjectDefinitionProposalService} from '../src/modules/projects/projectDefinitionProposalService.js';
@@ -88,4 +89,38 @@ describe('activation dependency canonical review reach',()=>{
   else await expect(assertSourceBindingDependency(db.pool,identity,project,channel,parent.id,true)).rejects.toMatchObject({statusCode:404});
   if(kind!=='otherPrivate')expect(visible).not.toBeNull();
  });
+});
+
+it('keeps project source setup drafts independent of an existing provider connection', async () => {
+  if (!db.available) return;
+  const setup = new ProjectSourceProposalService(db.pool, config());
+  const propose = (key: string) => setup.proposeSourceSetup(identity, project, {
+    idempotency_key: key,
+    source: { provider_key: 'arxiv', project_id: project, source_name: 'arXiv', query: { search_query: 'all:agents' } },
+    binding: {},
+  });
+  const first = await propose('first');
+  const second = await propose('second');
+  expect(first.channel_draft.source_name).toBe('arXiv (2)');
+  expect(second.channel_draft.source_name).toBe('arXiv (3)');
+  expect(first.channel_draft.source_connection_id).not.toBe(second.channel_draft.source_connection_id);
+
+  const channels = new SourceChannelService(db.pool, config());
+  for (const search_query of ['all:agents', 'all:reasoning']) {
+    const monitor = await channels.create(identity, { provider_key: 'arxiv', project_id: project, query: { search_query } });
+    expect(monitor.status).toBe('active');
+    expect(monitor.source_connection_id).not.toBe(first.channel_draft.source_connection_id);
+    expect(monitor.source_connection_id).not.toBe(second.channel_draft.source_connection_id);
+  }
+  await expect(channels.create(identity, {
+    provider_key: 'arxiv', project_id: project,
+    source_connection_id: second.channel_draft.source_connection_id,
+    query: { search_query: 'all:reasoning' },
+  })).rejects.toMatchObject({ statusCode: 404 });
+
+  const approvals = new PgProposalApplyService(config());
+  await approvals.reject(String(first.source_proposal?.id), identity);
+  expect(await approvals.accept(String(second.source_proposal?.id), identity)).not.toBeNull();
+  const channelResult = await db.pool.query('SELECT status FROM source_channels WHERE id=$1', [second.channel_draft.id]);
+  expect(channelResult.rows).toEqual([{ status: 'active' }]);
 });

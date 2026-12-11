@@ -934,7 +934,8 @@ function persistedVisibility(value: string): ContentVisibility {
 
 function contextTaintForRun(run: RunRecord) {
   const taint = parseRunContextTaint(run.context_taint_json);
-  if (run.has_context_taint && !taint) {
+  // A stored summary that does not parse is never read as "no taint", whatever the flag says.
+  if ((run.has_context_taint || (run.context_taint_json !== null && run.context_taint_json !== undefined)) && !taint) {
     throw new Error(`Run ${run.id} has_context_taint without a valid context_taint_json summary`);
   }
   return taint;

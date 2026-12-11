@@ -31,17 +31,20 @@ export function isDebugDiagnostic(part: TurnPart): boolean {
 }
 
 /** Execution history stays intact; technical logs have their own disclosure. */
-export function presentConversationParts(parts: readonly TurnPart[]): TurnPart[] {
-  let showedGmailLimit = false
-  return parts.filter(part => {
-    if (part.type === 'reasoning' || isDebugDiagnostic(part)) return false
-    if (part.type !== 'tool_call' || part.status !== 'failed' || part.name !== 'source.gmail.mail.read') return true
-    const detail = part.details?.error ?? part.output ?? ''
-    if (!/gmail[ _](quota[ _]exhausted|rate[ _]limited)/i.test(detail)) return true
-    if (showedGmailLimit) return false
-    showedGmailLimit = true
-    return true
-  })
+export function historicalRetryWaits(parts: readonly TurnPart[], settled: boolean): Set<number> {
+  const historical = new Set<number>()
+  let ended = settled
+  for (let index = parts.length - 1; index >= 0; index--) {
+    const part = parts[index]
+    if (part.type !== 'diagnostic') continue
+    if (part.error_code === 'runtime_retry_finished') ended = true
+    if (ended && part.error_code === 'runtime_retry_waiting') historical.add(part.index)
+  }
+  return historical
+}
+
+export function presentConversationParts(parts: readonly TurnPart[], historicalWaits = new Set<number>()): TurnPart[] {
+  return parts.filter(part => part.type !== 'reasoning' && !isDebugDiagnostic(part) && !historicalWaits.has(part.index))
 }
 
 type ToolPart = Extract<TurnPart, { type: 'tool_call' }>
@@ -52,7 +55,7 @@ export function conversationWorkItems(parts: readonly TurnPart[]): ConversationW
   const items: ConversationWorkItem[] = []
   let group: ToolPart[] = []
   const flush = () => {
-    if (group.length > 1) items.push({ type: 'tools', id: `tools:${group[0].call_id ?? group[0].index}`, parts: group })
+    if (group.length > 1) items.push({ type: 'tools', id: `tools:${group[0].index}`, parts: group })
     else if (group[0]) items.push({ type: 'part', part: group[0] })
     group = []
   }

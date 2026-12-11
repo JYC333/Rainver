@@ -17,10 +17,6 @@ import { ScopeBadge } from '../../components/ScopeBadge'
 import { ContentAccessControl } from '../../components/ContentAccessControl'
 import { formatDateTime } from '../../i18n/format'
 
-function fmt(dt: string | null | undefined) {
-  return formatDateTime(dt)
-}
-
 function val(value: string | number | null | undefined) {
   return value === null || value === undefined || value === '' ? '-' : String(value)
 }
@@ -237,8 +233,8 @@ export default function MemoryDetailPage() {
                 <Field label="Layer" value={val(memory.memory_layer)} />
                 <Field label="Type" value={val(memory.type)} />
                 <Field label="Tags" value={(memory.tags ?? []).length ? memory.tags?.join(', ') : '-'} />
-                <Field label="Last confirmed" value={fmt(memory.last_confirmed_at)} />
-                <Field label="Last accessed" value={fmt(memory.last_accessed_at)} />
+                <Field label="Last confirmed" value={formatDateTime(memory.last_confirmed_at)} />
+                <Field label="Last accessed" value={formatDateTime(memory.last_accessed_at)} />
               </div>
             </Card>
 
@@ -286,7 +282,7 @@ export default function MemoryDetailPage() {
                         {version.memory.status}
                       </Badge>
                       {version.written_by_agent_id && <Badge variant="secondary">Agent</Badge>}
-                      <span className="text-xs text-muted-foreground">{fmt(version.memory.created_at)}</span>
+                      <span className="text-xs text-muted-foreground">{formatDateTime(version.memory.created_at)}</span>
                     </div>
                     {version.rationale && (
                       <p className="mt-1 text-xs text-muted-foreground">Why: {version.rationale}</p>
@@ -325,9 +321,9 @@ export default function MemoryDetailPage() {
             <Card>
               <CardTitle>Lifecycle</CardTitle>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <Field label="Created" value={fmt(memory.created_at)} />
-                <Field label="Updated" value={fmt(memory.updated_at)} />
-                <Field label="Deleted" value={fmt(memory.deleted_at)} />
+                <Field label="Created" value={formatDateTime(memory.created_at)} />
+                <Field label="Updated" value={formatDateTime(memory.updated_at)} />
+                <Field label="Deleted" value={formatDateTime(memory.deleted_at)} />
                 <Field label="Root memory" value={<code className="text-xs">{val(memory.root_memory_id)}</code>} />
                 <Field label="Supersedes" value={<code className="text-xs">{val(memory.supersedes_memory_id)}</code>} />
               </div>

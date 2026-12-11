@@ -1,5 +1,5 @@
 import i18n from '../../i18n'
-import type { SourceItem, SourceCapturePolicy, SourceScheduleRule } from '../../types/api'
+import type { SourceChannel, SourceItem, SourceCapturePolicy, SourceScheduleRule } from '../../types/api'
 
 export type ItemFilter = 'open' | 'new' | 'triaged' | 'selected' | 'ignored'
 
@@ -15,6 +15,14 @@ export const FREQUENCIES = [
   { value: 'daily', label: 'Daily' },
   { value: 'weekly', label: 'Weekly' },
 ]
+
+export function monitorFrequencyLabel(frequency: SourceChannel['fetch_frequency']): string {
+  return frequency === 'manual' ? 'Manual updates' : `Updates ${frequency}`
+}
+
+export function monitorLastScanLabel(value: string | null): string {
+  return value ? new Date(value).toLocaleString() : 'Not yet scanned'
+}
 
 export const WEEKDAY_OPTIONS = [
   { value: '1', label: 'Monday' },
@@ -141,4 +149,27 @@ export function preview(text: string | null | undefined, fallback = 'No excerpt'
   const raw = (text || '').trim()
   if (!raw) return fallback
   return raw.length > 280 ? `${raw.slice(0, 280)}...` : raw
+}
+
+
+export function sourceStatus(channels: readonly Pick<SourceChannel, 'status' | 'connection_status'>[]): SourceChannel['status'] | 'mixed' {
+  if (channels.length === 0) return 'paused'
+  if (channels[0]?.connection_status === 'archived' || channels.every(channel => channel.status === 'archived')) {
+    return 'archived'
+  }
+  if (channels[0]?.connection_status === 'paused') return 'paused'
+  const active = channels.filter(channel => channel.status === 'active').length
+  if (active === channels.length) return 'active'
+  return active === 0 ? 'paused' : 'mixed'
+}
+
+export function sourceStatusLabel(status: SourceChannel['status'] | 'mixed') {
+  if (status === 'active') return 'Running'
+  if (status === 'paused') return 'Paused'
+  if (status === 'mixed') return 'Mixed'
+  return 'Archived'
+}
+
+export function isSourceConnectionUnavailable(channel: Pick<SourceChannel, 'connection_status'>) {
+  return channel.connection_status === 'paused' || channel.connection_status === 'archived'
 }

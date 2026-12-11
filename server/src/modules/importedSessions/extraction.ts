@@ -509,17 +509,20 @@ export class ImportedHistoryExtractionService {
     },
     transitions:Awaited<ReturnType<typeof lockProposalTransitions>>,
   ): Promise<string | null> {
-    const active = await new ProjectKernelService(db).getActiveBriefVersion(identity, projectId);
+    const active = await new ProjectKernelService(db).activeBriefVersionForWrite(identity, projectId);
     // A Project with no goal gets one proposed, from what the extraction
     // actually read and with the records it came from cited — never a
     // placeholder, because the next Run reads the goal as the Project's
     // purpose. With no goal from either side there is nothing to define, and
     // the caller keeps the decisions as memory candidates rather than losing
     // them.
-    const existingGoal = typeof active?.goal === "string" ? active.goal.trim() : "";
-    const goal = existingGoal || input.goals[0]?.text?.trim() || "";
-    if (!goal) return null;
-    const existingDecisions = Array.isArray(active?.confirmed_decisions) ? active.confirmed_decisions : [];
+    // The active Brief is read here only to know whether it already has a
+    // goal: its text is never copied into the proposal, whose readers may
+    // not be allowed to read it. What it already holds is inherited when the
+    // proposal is accepted (`composeDefinitionBrief`).
+    const keepsGoal = typeof active?.goal === "string" && active.goal.trim() !== "";
+    const goal = keepsGoal ? null : input.goals[0]?.text?.trim() || null;
+    if (!keepsGoal && !goal) return null;
     // Strings, because that is what `confirmed_decisions` is everywhere —
     // protocol schema, Brief write request, and web type. An object here parses
     // fine into the proposal and then fails 422 at acceptance, which is a
@@ -559,7 +562,24 @@ export class ImportedHistoryExtractionService {
     );
     const waiting = pending.rows[0];
     if(waiting)transitions.assertCovered([waiting.id]);
+    const addedRefs = [...input.goals.flatMap((entry) => entry.source_refs), ...input.decisions.flatMap((entry) => entry.source_refs)];
+    const addedConstraints = [...new Set(input.constraints.map((entry) => entry.text.trim()).filter(Boolean))];
+    if (waiting && Object.hasOwn(waiting.payload_json ?? {}, "base_brief_version_id")) {
+      // A proposal drafted on a base Brief records additions; merge into them.
+      const payload = waiting.payload_json;
+      const list = (value: unknown) => Array.isArray(value) ? value : [];
+      const priorDecisions = list(payload.added_confirmed_decisions) as string[];
+      const priorConstraints = list(payload.added_constraints) as string[];
+      const merged = {
+        ...payload,
+        added_confirmed_decisions: [...priorDecisions, ...decisions.filter((text) => !priorDecisions.includes(text))],
+        added_source_refs: [...list(payload.added_source_refs), ...addedRefs],
+        added_constraints: [...priorConstraints, ...addedConstraints.filter((text) => !priorConstraints.includes(text))],
+      };
+      return revisePendingPayload(db,transitions,identity.spaceId,waiting.id,merged);
+    }
     if (waiting) {
+      // A proposal stored before base versions were recorded carries its whole Brief.
       const payload = waiting.payload_json ?? {};
       const priorDecisions = Array.isArray(payload.confirmed_decisions) ? payload.confirmed_decisions as string[] : [];
       const priorRefs = Array.isArray(payload.source_refs) ? payload.source_refs : [];
@@ -579,25 +599,17 @@ export class ImportedHistoryExtractionService {
       return revisePendingPayload(db,transitions,identity.spaceId,waiting.id,merged);
     }
 
-    const body: Record<string, unknown> = {
-      goal,
-      ...mergedConstraints(typeof active?.constraints === "string" ? active.constraints : null, input.constraints),
-    };
     const { proposal } = await new ProjectDefinitionProposalService(db).proposeDefinition(
       identity,
       projectId,
-      body,
+      goal ? { goal } : {},
       {
-        // Passed as an explicit argument rather than a body key: the same
+        // Passed as explicit arguments rather than body keys: the same
         // service backs an agent-callable action whose input schema is
-        // passthrough, and a body key would let an agent replace a Project's
-        // confirmed decisions — including emptying them — as a side effect.
-        confirmedDecisions: [...existingDecisions, ...decisions.filter((text) => !existingDecisions.includes(text))],
-        sourceRefs: [
-          ...(Array.isArray(active?.source_refs) ? active.source_refs : []),
-          ...input.goals.flatMap((entry) => entry.source_refs),
-          ...input.decisions.flatMap((entry) => entry.source_refs),
-        ],
+        // passthrough, and a body key would let an agent change a Project's
+        // confirmed decisions as a side effect.
+        keepGoal: keepsGoal,
+        additions: { confirmedDecisions: decisions, sourceRefs: addedRefs, constraints: addedConstraints },
       },
     );
     return String((proposal as { id: string }).id);

@@ -148,6 +148,85 @@ describe("ambient session sync", () => {
     await expect(spend()).rejects.toBeInstanceOf(CredentialSpendDeniedError);
   });
 
+  it("retains other import consent fields when changing a single setting", async () => {
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const runtime_key = "claude_code";
+    await service().setPolicy(identity, LOCATION, { runtime_key, sync: true, default_visibility: "private", auto_extract: true });
+    const stopped = await service().setPolicy(identity, LOCATION, { runtime_key, sync: false });
+    expect(stopped.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ runtime_key, sync: false, default_visibility: "private", auto_extract: true }),
+    ]));
+    const extract = await service().setPolicy(identity, LOCATION, { runtime_key, auto_extract: false });
+    expect(extract.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ runtime_key, sync: false, default_visibility: "private", auto_extract: false }),
+    ]));
+    const changed = await service().setPolicy(identity, LOCATION, { runtime_key, default_visibility: "space_shared" });
+    expect(changed.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ runtime_key, sync: false, default_visibility: "space_shared", auto_extract: false }),
+    ]));
+  });
+
+  it.each(["private", "space_shared"] as const)(
+    "refuses a queued import expecting %s after the saved audience changes",
+    async expected_visibility => {
+      const identity = { spaceId: SPACE, userId: OWNER };
+      const runtime_key = "claude_code";
+      const host = stubHost([replay("session-1")], ["session-1"]);
+      await service().setPolicy(identity, LOCATION, { runtime_key, default_visibility: expected_visibility });
+      const changed = expected_visibility === "private" ? "space_shared" : "private";
+      await service().setPolicy(identity, LOCATION, { runtime_key, default_visibility: changed });
+      await expect(service().sync(identity, LOCATION, { runtime_key, expected_visibility }))
+        .rejects.toMatchObject({ statusCode: 409, message: expect.stringContaining("visibility changed") });
+      expect(host).not.toHaveBeenCalled();
+      const repository = new PgImportedSessionRepository(db.pool);
+      await expect(repository.listForLocation(SPACE, LOCATION)).resolves.toEqual([]);
+
+      await expect(service().sync(identity, LOCATION, { runtime_key, expected_visibility: changed }))
+        .resolves.toMatchObject({ sessions_written: 1 });
+      expect(await repository.listForLocation(SPACE, LOCATION)).toEqual([
+        expect.objectContaining({ visibility: changed }),
+      ]);
+    },
+  );
+
+  it("pages local sessions without storing them and persists only the named replays", async () => {
+    const identity = { spaceId: SPACE, userId: OWNER };
+    const candidates = [
+      { session_id: "selected", title: "Parser review", updated_at: null },
+      { session_id: "other", title: "Other conversation", updated_at: null },
+    ];
+    const next = { vendor_cursor: "older", offset: 0 };
+    const host = vi.spyOn(sharedHostConnectionRegistry, "requestAmbientImport").mockResolvedValueOnce({
+      ok: true, error: null, session_count: 0, listed_session_ids: null, candidates, next_cursor: next,
+    }).mockResolvedValueOnce({
+      ok: true, error: null, session_count: 0, listed_session_ids: null, next_cursor: null,
+      candidates: [{ session_id: "older", title: "Initial design", updated_at: "2024-01-01T00:00:00Z" }],
+    });
+    const repository = new PgImportedSessionRepository(db.pool);
+    await expect(service().listCandidates(identity, LOCATION, "claude_code", "own")).resolves.toEqual({ sessions: candidates, next_cursor: next });
+    expect(host).toHaveBeenCalledWith(HOST, expect.objectContaining({ preview: true, preview_cursor: null, session_ids: [] }), expect.any(Function));
+    await expect(service().listCandidates(identity, LOCATION, "claude_code", "own", next))
+      .resolves.toMatchObject({ sessions: [{ session_id: "older" }], next_cursor: null });
+    expect(host).toHaveBeenLastCalledWith(HOST, expect.objectContaining({ preview: true, preview_cursor: next }), expect.any(Function));
+    expect(await repository.listForLocation(SPACE, LOCATION)).toEqual([]);
+    await expect(service().listCandidates({ ...identity, userId: OTHER }, LOCATION, "claude_code", "own"))
+      .rejects.toThrow("Only the host owner");
+    expect(host).toHaveBeenCalledTimes(2);
+    host.mockRestore();
+
+    const importHost = stubHost([replay("selected"), replay("other"), replay("older")], ["selected", "older", "other"]);
+    const result = await service().sync(identity, LOCATION, {
+      runtime_key: "claude_code", session_ids: ["selected", "older", "missing"], visibility: "private",
+    });
+    expect(importHost).toHaveBeenCalledWith(HOST, expect.objectContaining({ session_ids: ["selected", "older", "missing"] }), expect.any(Function));
+    expect(result).toMatchObject({ sessions_written: 2, marked_gone: 0, error: expect.stringMatching(/1 selected conversation/) });
+    const saved = await repository.listForLocation(SPACE, LOCATION);
+    expect(saved).toHaveLength(2);
+    expect(saved).toEqual(expect.arrayContaining(["selected", "older"].map(vendor_session_id =>
+      expect.objectContaining({ vendor_session_id, visibility: "private" }),
+    )));
+  });
+
   it("marks a session gone when the host stops listing it, even though the server still holds it", async () => {
     const identity = { spaceId: SPACE, userId: OWNER };
     const first = stubHost([replay("sess-1")], ["sess-1"]);

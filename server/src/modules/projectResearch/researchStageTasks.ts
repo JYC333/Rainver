@@ -5,10 +5,13 @@ import { enqueueProviderTaskRunJob, providerTaskRunPreparers } from "../runs/pro
 import { publishMaterializedProviderTaskRun } from "../runs/providerTaskRunPublication.js";
 import { PgRunRepository } from "../runs/repository.js";
 import type { ProviderStructuredOutput } from "../providers/invocation/invocation.js";
+import type { ProviderSendTarget } from "../retrieval/egress/egressPolicy.js";
 import type { ResolvedResearchProvider } from "./executionProfileService.js";
 import { RESEARCH_STAGES } from "./researchStages.js";
 import { HttpError } from "../routeUtils/common.js";
 import { comparisonBaselineAdmission } from "./notebookNotes.js";
+import { admitResearchCritiqueSend, authorizeResearchCritiqueAttempt } from "./critiqueAttemptAuthority.js";
+import { readSpaceRetrievalSettings } from "../retrieval/settings.js";
 
 /**
  * The queued Project Research stages, keyed by their stage identifier, and
@@ -99,7 +102,7 @@ export async function queueResearchStageTask(
  */
 export function registerResearchStageProviderTaskRuns(): void {
   for (const stage of Object.keys(QUEUED_STAGE_TASKS) as QueuedResearchStage[]) {
-    providerTaskRunPreparers.register(stage, async ({ db, config, run }) => {
+    providerTaskRunPreparers.register(stage, async ({ db, config, run, job }) => {
       const contract = objectValue(run.contract_snapshot_json);
       const hints = objectValue(contract.route_hints_json);
       const providerId = optionalString(hints.provider_id);
@@ -108,6 +111,7 @@ export function registerResearchStageProviderTaskRuns(): void {
       if (!providerId || !userId || Object.keys(objectValue(outputFormat.schema)).length === 0) {
         throw new Error(`Research stage Run '${run.id}' is missing its provider binding, instructing user or output contract`);
       }
+      const critique = objectValue(objectValue(contract.workflow_input_json).project_research).stage_key === "synthesis_critique";
       return {
         completion: "structured",
         outputFormat: outputFormat as unknown as ProviderStructuredOutput,
@@ -130,12 +134,34 @@ export function registerResearchStageProviderTaskRuns(): void {
         // queued before `baseline_note_id` was frozen cannot prove which Note it copied, so
         // it is refused rather than sent; requeueing it applies the admission rule. The
         // standing and focused merges apply the same check to an already terminal result.
-        authorizeAttempt: async (attemptDb) => {
+        // A critique's instruction carries the report Archive it renders: each attempt goes
+        // only to its frozen provider while that Archive version and its readers and Sources
+        // still admit it (`authorizeResearchCritiqueAttempt`).
+        authorizeAttempt: async (attemptDb, refs) => {
+          if (critique) {
+            await authorizeResearchCritiqueAttempt(attemptDb, run, refs);
+            return;
+          }
           if (stage !== RESEARCH_STAGES.monitor_compare) return;
           const admission = await comparisonBaselineAdmission(attemptDb, run.space_id, contract.workflow_input_json);
           if (admission === "not_frozen") throw new HttpError(409, "Comparison baseline was not frozen; requeue the comparison");
           if (admission === "withheld") throw new HttpError(404, "Comparison baseline is no longer admissible");
         },
+        // The attempt commit releases its locks before the request is prepared and fetched, so a
+        // critique re-proves the same gate at each physical send — every same-key retry, next key
+        // and structured correction — on the target that send actually uses, together with the Run
+        // still running and this worker's Job claim, in one admission transaction
+        // (`admitResearchCritiqueSend`); the fetch starts right after its commit. A refusal sends
+        // nothing and is not retried, and no fallback Provider is ever tried: the Archive goes only
+        // to the Provider the critique was queued for.
+        ...(critique ? {
+          allowProviderFallback: false,
+          egressPolicy: {
+            externalEgressEnabled: (await readSpaceRetrievalSettings(db, run.space_id)).externalEgressEnabled,
+            authorizeSend: (_destination: unknown, target: ProviderSendTarget) =>
+              withQueryableTransaction(db, (tx) => admitResearchCritiqueSend(tx, run, job, target)),
+          },
+        } : {}),
         // The stage is unattended: the Run spends for itself, on the
         // pre-authorization its managed `project_research` policy records.
         spend: { kind: "run", run },

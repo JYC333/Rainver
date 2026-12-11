@@ -113,8 +113,9 @@ active — which is how the chain answers "put back what the Agent replaced".
 The counterpart is that the writes are visible and reversible: the Memory
 page filters to what Agents wrote, shows each version with its rationale, run
 and session, and archives or restores the owner's own entry in one request
-(`DELETE /memory/:id` returns 200 with the entry, or 202 with a proposal for
-someone else's). In a Project run the write also appears in the Project's
+(`DELETE /memory/:id` returns 200 with the entry ID and `outcome: archived`,
+or with a proposal ID and `outcome: proposed` for an active entry the requester does not own, including an ownerless entry.
+An archive request for a visible inactive entry returns 409. Repeating the latter request reuses that person's pending proposal for the same entry). In a Project run the write also appears in the Project's
 updates as `memory.remembered` / `memory.revised` with a one-step
 `archive_memory` undo — except a persona **revision**, which is
 `agent.persona_revised`, carries what it replaced, and undoes as

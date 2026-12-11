@@ -31,8 +31,6 @@ import { formatDateTime, formatNumber } from '../../i18n/format'
 import { useAppTranslation } from '../../i18n'
 
 const TYPES:  MemoryType[]  = ['preference', 'semantic', 'episodic', 'procedural', 'project']
-function fmt(dt: string | null | undefined) { return formatDateTime(dt) }
-
 interface MemoryForm {
   title: string
   content: string
@@ -47,6 +45,11 @@ const EMPTY_FORM: MemoryForm = {
 const MEMORY_PAGE_SIZE = 50
 
 export default function MemoriesPage() {
+  const { activeSpaceId } = useSpace()
+  return <ScopedMemoriesPage key={activeSpaceId ?? ''} />
+}
+
+function ScopedMemoriesPage() {
   const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName } = useSpace()
   const { currentUser } = useAuth()
@@ -70,10 +73,15 @@ export default function MemoriesPage() {
   const sinceFilter = searchParams.get('since') ?? ''
   const statusFilter = searchParams.get('status') ?? 'active'
 
+  const [pendingMemoryActions, setPendingMemoryActions] = useState<ReadonlySet<string>>(() => new Set())
   const [memories, setMemories] = useState<Memory[]>([])
   const [memoryTotal, setMemoryTotal] = useState(0)
-  const [memoryOffset, setMemoryOffset] = useState(0)
+  const [pageRequest, setPageRequest] = useState({ filter: '', offset: 0 })
+  const [loadedMemoryOffset, setLoadedMemoryOffset] = useState(0)
+  const [settledFilter, setSettledFilter] = useState<string>()
+  const [pageError, setPageError] = useState<string | null>(null)
   const [agents, setAgents] = useState<AgentOut[]>([])
+  const [submittingProposal, setSubmittingProposal] = useState(false)
   const [form, setForm]         = useState<MemoryForm>(EMPTY_FORM)
   const [query, setQuery]       = useState('')
   const [searchResults, setSearchResults] = useState<RetrievalSearchResult[] | null>(null)
@@ -97,13 +105,38 @@ export default function MemoriesPage() {
 
   // Filters change faster than the list answers; only the latest request's
   // page is shown, so the rows always match the filter in the URL.
+  const actionsAwaitingRefresh = useRef(new Set<string>())
   const listRequest = useRef(0)
+  const searchRequest = useRef(0)
+  useEffect(() => () => { ++searchRequest.current }, [])
   // Any filter change starts from the first page; a page number from another
   // filter would skip or repeat rows.
   const filterKey = [activeSpaceId ?? '', projectFilter, agentFilter, statusFilter, scopeFilter, writtenByFilter, sessionFilter, runFilter, sinceFilter].join('\u0000')
-  useEffect(() => { setMemoryOffset(0) }, [filterKey])
+  if (pageRequest.filter !== filterKey) setPageRequest({ filter: filterKey, offset: 0 })
+  const loadingList = Boolean(activeSpaceId) && settledFilter !== filterKey
+  const requestedOffset = pageRequest.offset
+  const changePage = useCallback((offset: number) => setPageRequest({ filter: filterKey, offset }), [filterKey])
+  function refreshPage() {
+    setPageRequest(current => ({ ...current }))
+  }
+
+  function retryPage() {
+    setSettledFilter(undefined)
+    refreshPage()
+  }
+
+  const activeFilter = useRef<string | undefined>(undefined)
   const load = useCallback(async () => {
     const request = ++listRequest.current
+    const completedActions = [...actionsAwaitingRefresh.current]
+    setPageError(null)
+    if (activeFilter.current !== filterKey) {
+      activeFilter.current = filterKey
+      setSettledFilter(undefined)
+      setMemories([])
+      setMemoryTotal(0)
+      setLoadedMemoryOffset(0)
+    }
     if (!activeSpaceId) {
       setMemories([])
       setMemoryTotal(0)
@@ -112,7 +145,7 @@ export default function MemoriesPage() {
     try {
       const page = await memoryApi.list({
         limit: MEMORY_PAGE_SIZE,
-        offset: memoryOffset,
+        offset: requestedOffset,
         status: statusFilter,
         scope: scopeFilter || undefined,
         project_id: projectFilter || undefined,
@@ -125,9 +158,24 @@ export default function MemoriesPage() {
       if (request !== listRequest.current) return
       setMemories(page.items)
       setMemoryTotal(page.total)
+      setLoadedMemoryOffset(requestedOffset)
+      if (completedActions.length) {
+        for (const id of completedActions) actionsAwaitingRefresh.current.delete(id)
+        setPendingMemoryActions(current => {
+          const next = new Set(current)
+          for (const id of completedActions) next.delete(id)
+          return next
+        })
+      }
     }
-    catch (e) { if (request === listRequest.current) toast.error(errMsg(e)) }
-  }, [projectFilter, agentFilter, activeSpaceId, statusFilter, scopeFilter, writtenByFilter, sessionFilter, runFilter, sinceFilter, memoryOffset])
+    catch (e) {
+      if (request !== listRequest.current) return
+      setPageError(errMsg(e))
+      toast.error(errMsg(e))
+    } finally {
+      if (request === listRequest.current) setSettledFilter(filterKey)
+    }
+  }, [filterKey, projectFilter, agentFilter, activeSpaceId, statusFilter, scopeFilter, writtenByFilter, sessionFilter, runFilter, sinceFilter, pageRequest, requestedOffset])
 
   useEffect(() => { load() }, [load])
 
@@ -179,26 +227,29 @@ export default function MemoriesPage() {
       return
     }
     if (!q) {
-      setSearchResults(null)
-      setAppliedSearchQuery('')
+      clearSearch()
       return
     }
+    const request = ++searchRequest.current
     setSearching(true)
     try {
       const response = await memoryApi.retrievalSearch({
         query: q,
         object_types: ['memory_entry'],
       })
+      if (request !== searchRequest.current) return
       setSearchResults(response.items)
       setAppliedSearchQuery(q)
     } catch (e) {
-      toast.error(errMsg(e))
+      if (request === searchRequest.current) toast.error(errMsg(e))
     } finally {
-      setSearching(false)
+      if (request === searchRequest.current) setSearching(false)
     }
   }
 
   function clearSearch() {
+    ++searchRequest.current
+    setSearching(false)
     setQuery('')
     setSearchResults(null)
     setAppliedSearchQuery('')
@@ -216,6 +267,7 @@ export default function MemoriesPage() {
   }
 
   async function addMemory() {
+    if (submittingProposal) return
     if (!activeSpaceId) {
       toast.error(t('workspace_ui.memories.no_space_propose'))
       return
@@ -223,15 +275,17 @@ export default function MemoriesPage() {
     if (!form.title.trim() || !form.content.trim()) {
       toast.error(t('workspace_ui.memories.title_content_required')); return
     }
+    setSubmittingProposal(true)
     try {
       await memoryApi.create({
         ...form,
         project_id: projectFilter || null,
       })
-      setForm(EMPTY_FORM)
+      setForm(current => current === form ? EMPTY_FORM : current)
       toast.success(t('workspace_ui.memories.proposal_submitted'))
-      await load()
+      refreshPage()
     } catch (e) { toast.error(errMsg(e)) }
+    finally { setSubmittingProposal(false) }
   }
 
   // Your own memory archives on the spot; someone else's still goes through
@@ -245,28 +299,42 @@ export default function MemoriesPage() {
     })
   }
 
-  async function deleteMemory(id: string) {
+  async function runMemoryAction(id: string, action: () => Promise<void>) {
+    if (pendingMemoryActions.has(id)) return
+    setPendingMemoryActions(current => new Set(current).add(id))
     try {
+      await action()
+      actionsAwaitingRefresh.current.add(id)
+      refreshPage()
+    } catch (e) {
+      toast.error(errMsg(e))
+      setPendingMemoryActions(current => {
+        const next = new Set(current)
+        next.delete(id)
+        return next
+      })
+    }
+  }
+
+  function deleteMemory(id: string) {
+    return runMemoryAction(id, async () => {
       const result = await memoryApi.delete(id)
       toast(isMemory(result) ? t('workspace_ui.memories.archived_toast') : t('workspace_ui.memories.archive_proposal_submitted'))
-      await load()
-    } catch (e) { toast.error(errMsg(e)) }
+    })
   }
 
-  async function revertMemory(id: string) {
-    try {
+  function revertMemory(id: string) {
+    return runMemoryAction(id, async () => {
       await memoryApi.revert(id)
       toast(t('workspace_ui.memories.reverted'))
-      await load()
-    } catch (e) { toast.error(errMsg(e)) }
+    })
   }
 
-  async function restoreMemory(id: string) {
-    try {
+  function restoreMemory(id: string) {
+    return runMemoryAction(id, async () => {
       await memoryApi.restore(id)
       toast(t('workspace_ui.memories.restored'))
-      await load()
-    } catch (e) { toast.error(errMsg(e)) }
+    })
   }
 
   async function runMaintenanceScan(cursorOverride?: string | null) {
@@ -381,7 +449,7 @@ export default function MemoriesPage() {
           <Label>{t('workspace_ui.memories.field_content')}</Label>
           <Textarea value={form.content} onChange={e => setField('content', e.target.value)} placeholder={t('workspace_ui.memories.content_placeholder')} />
         </div>
-        <Button onClick={addMemory} disabled={!activeSpaceId}>{t('workspace_ui.memories.submit_proposal')}</Button>
+        <Button onClick={addMemory} disabled={!activeSpaceId || submittingProposal}>{t('workspace_ui.memories.submit_proposal')}</Button>
       </Card>
 
       <Card>
@@ -557,7 +625,7 @@ export default function MemoriesPage() {
               {showingSearch
                 ? t('workspace_ui.memories.search_results')
                 : statusFilter === 'archived' ? t('workspace_ui.memories.archived_memories') : t('workspace_ui.memories.active_memories')}
-              {' '}({showingSearch ? searchResults.length : memoryTotal})
+              {(showingSearch || !loadingList) && ` (${showingSearch ? searchResults.length : memoryTotal})`}
             </CardTitle>
             {!showingSearch && (
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -667,8 +735,12 @@ export default function MemoriesPage() {
             )}
           </form>
         </div>
-        {(showingSearch ? searchResults.length : memories.length) === 0
-          ? <p className="text-muted-foreground text-center py-10 text-sm">
+        {!showingSearch && loadingList ? (
+          <p role="status" className="text-muted-foreground text-center py-10 text-sm">
+            {t('workspace_ui.memories.loading_list')}
+          </p>
+        ) : (showingSearch ? searchResults.length : memories.length) === 0
+          ? !showingSearch && pageError ? null : <p className="text-muted-foreground text-center py-10 text-sm">
               {activeSpaceId
                 ? showingSearch ? t('workspace_ui.memories.no_search_results') : statusFilter === 'archived' ? t('workspace_ui.memories.no_archived') : t('workspace_ui.memories.no_active')
                 : t('workspace_ui.memories.no_space_browse')}
@@ -753,29 +825,30 @@ export default function MemoriesPage() {
                     <TableCell><ScopeBadge visibility={m.visibility} /></TableCell>
                     <TableCell className="font-mono text-xs text-muted-foreground">{m.namespace ?? '—'}</TableCell>
                     <TableCell className="text-muted-foreground">{formatNumber(m.importance, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</TableCell>
-                    <TableCell className="text-muted-foreground text-xs">{fmt(m.created_at)}</TableCell>
+                    <TableCell className="text-muted-foreground text-xs">{formatDateTime(m.created_at)}</TableCell>
                     <TableCell className="whitespace-nowrap">
                       {m.status === 'archived'
                         // Only the owner's own: restore has no proposal
                         // fallback the way archive does, so offering it on
                         // someone else's entry is a button that only 404s.
                         ? (m.owner_user_id === currentUser?.id
-                          ? <Button variant="outline" size="sm" onClick={() => restoreMemory(m.id)}>{t('workspace_ui.memories.restore')}</Button>
+                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => restoreMemory(m.id)}>{t('workspace_ui.memories.restore')}</Button>
                           : null)
                         : m.type === 'persona' && m.supersedes_memory_id && m.owner_user_id === currentUser?.id
                           // An Agent must have some persona, so the reversal
                           // is one action: retire this version, bring back the
                           // one it replaced.
-                          ? <Button variant="outline" size="sm" onClick={() => revertMemory(m.id)}>{t('workspace_ui.memories.undo_change')}</Button>
-                          : <Button variant="destructive" size="sm" onClick={() => deleteMemory(m.id)} aria-label={t('workspace_ui.memories.archive_aria', { title: m.title || t('workspace_ui.memories.untitled') })} title={t('workspace_ui.memories.archive')}>×</Button>}
+                          ? <Button variant="outline" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => revertMemory(m.id)}>{t('workspace_ui.memories.undo_change')}</Button>
+                          : <Button variant="destructive" size="sm" disabled={pendingMemoryActions.has(m.id)} onClick={() => deleteMemory(m.id)} aria-label={t('workspace_ui.memories.archive_aria', { title: m.title || t('workspace_ui.memories.untitled') })} title={t('workspace_ui.memories.archive')}>×</Button>}
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
           )}
-        {!showingSearch && (
-          <Pagination className="mt-3" total={memoryTotal} limit={MEMORY_PAGE_SIZE} offset={memoryOffset} onChange={setMemoryOffset} />
+        {!showingSearch && !loadingList && pageError && <div className="space-y-2"><p role="alert">{pageError}</p><Button variant="outline" size="sm" onClick={retryPage}>{t('core_ui.error_boundary.retry')}</Button></div>}
+        {!showingSearch && !loadingList && (
+          <Pagination className="mt-3" total={memoryTotal} limit={MEMORY_PAGE_SIZE} offset={loadedMemoryOffset} onChange={changePage} />
         )}
       </Card>
     </div>

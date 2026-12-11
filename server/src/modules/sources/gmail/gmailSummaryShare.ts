@@ -6,7 +6,7 @@ import { roomAudience } from "../../rooms/threadReferences.js";
 import type { Queryable } from "../../routeUtils/common.js";
 import { PgSessionRepository } from "../../sessions/repository.js";
 import { hidden, OperationError, OperationRefusal } from "../../systemActions/operations/errors.js";
-import { runSensitiveReads, SENSITIVE_READS_VERSION } from "../../runs/contextTaint.js";
+import { conversationSourceFacts, recordedSourceFacts, runSensitiveReads, SENSITIVE_READS_VERSION, SOURCE_FACTS_VERSION } from "../../runs/contextTaint.js";
 import type { OperationRegistration } from "../../systemActions/operations/types.js";
 
 const ACTION = "source.gmail.summary.share";
@@ -62,6 +62,8 @@ export function gmailSummaryShareRegistration(definitions: ReadonlyMap<string, R
       // inherit the source Run's sensitive reads (`sensitiveConversationReads`) — no Memory, nothing
       // materialized, no outward writes — and the Project stays the boundary (ADR 0033 §6, C).
       const sensitiveReads = await sourceSensitiveReads(db, actor, input.source_message_id);
+      // Its other source facts travel the same way, as every conversation copy carries them (`rooms/threadReferences.ts`).
+      const sourceFacts = await sourceConversationFacts(db, actor, input.source_message_id);
       const project = await sourceProject(db, actor, input.source_message_id);
       const message = await new PgSessionRepository(db).addRoomUserMessage(actor.space_id, actor.on_behalf_of_user_id!,
         input.room_id, input.session_id, { content: input.content, metadata: {
@@ -69,6 +71,8 @@ export function gmailSummaryShareRegistration(definitions: ReadonlyMap<string, R
           ...(project ? { source_project_id: project } : {}),
           sensitive_reads: sensitiveReads,
           sensitive_reads_version: SENSITIVE_READS_VERSION,
+          source_facts: sourceFacts,
+          source_facts_version: SOURCE_FACTS_VERSION,
         } });
       if (!message) throw hidden();
       return { message_id: message.id, source_message_id: input.source_message_id, room_id: input.room_id, session_id: input.session_id };
@@ -138,6 +142,22 @@ async function sourceSensitiveReads(db: Queryable, actor: OperationActor, source
   // A read log without a taint entry still names Gmail as the source (`sourceProject` requires the sharer's).
   if (reads.size === 0) reads.set("core:gmail", { plugin_id: "core:gmail", owner_user_id: sharer });
   return [...reads.values()].sort((a, b) => a.plugin_id.localeCompare(b.plugin_id));
+}
+
+/**
+ * The source facts besides sensitive reads of the private conversation whose reply is shared (`conversationSourceFacts`):
+ * the reply rests on its whole history. Text whose facts cannot all be determined is not shared.
+ */
+async function sourceConversationFacts(db: Queryable, actor: OperationActor, sourceId: string) {
+  const sessionId = (await db.query<{ session_id: string }>(
+    `SELECT session_id FROM messages WHERE id=$1 AND space_id=$2 AND session_id IS NOT NULL`, [sourceId, actor.space_id],
+  )).rows[0]?.session_id;
+  if (!sessionId) throw hidden();
+  const { complete, ...facts } = await conversationSourceFacts(db, actor.space_id, sessionId);
+  if (!complete) {
+    throw new OperationRefusal(409, "sources", "This reply holds data that is not provably your own mail, so it cannot be shared", { code: "gmail_summary_share_foreign_data" });
+  }
+  return recordedSourceFacts(facts);
 }
 
 async function sourceProject(db: Queryable, actor: OperationActor, sourceId: string, lock = false): Promise<string | null> {

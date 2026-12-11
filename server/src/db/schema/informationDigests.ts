@@ -118,7 +118,6 @@ export const informationDigestProbeRuns = pgTable("information_digest_probe_runs
   completedAt: timestamp("completed_at", { withTimezone: true, mode: "string" }),
 }, (t): PgTableExtraConfigValue[] => [
   unique("uq_information_digest_probe_runs_period").on(t.spaceId, t.userId, t.periodStart),
-  index("ix_information_digest_probe_runs_recent").on(t.spaceId, t.userId, t.periodStart),
   foreignKey({ columns: [t.spaceId], foreignColumns: [spaces.id], name: "information_digest_probe_runs_space_fkey" }),
   foreignKey({ columns: [t.userId], foreignColumns: [users.id], name: "information_digest_probe_runs_user_fkey" }).onDelete("cascade"),
   check("ck_information_digest_probe_runs_period", sql`period_start ~ '^\\d{4}-\\d{2}-\\d{2}$'`),

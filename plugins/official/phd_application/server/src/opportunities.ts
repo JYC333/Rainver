@@ -98,11 +98,12 @@ function record(ctx: PluginOperationContext, ids: string[]) {
 }
 
 export const opportunityHandlers = {
-  async 'opportunity.list'(input: {project_id: string}, ctx: PluginOperationContext) {
+  async 'opportunity.list'(input: {project_id: string; unstarted_only?: boolean}, ctx: PluginOperationContext) {
     const {rows} = await ctx.db.query<Row<SavedCandidate> & {application_id: string | null}>(
       `SELECT o.id,o.evidence,o.created_at,o.updated_at,a.id AS application_id FROM opportunities o
          LEFT JOIN applications a ON a.space_id=o.space_id AND a.project_id=o.project_id AND a.opportunity_id=o.id AND a.project_shared
-         WHERE o.space_id=current_setting('rainver.space_id') AND o.project_id=$1 ORDER BY CASE
+         WHERE o.space_id=current_setting('rainver.space_id') AND o.project_id=$1 AND (NOT $2::boolean OR a.id IS NULL)
+         ORDER BY CASE
            WHEN evidence->>'fit' = 'ineligible' THEN 4
            WHEN NOT (evidence ? 'verification') THEN 3
            WHEN evidence #>> '{verification,status,state}' = 'closed' THEN 4
@@ -121,21 +122,23 @@ export const opportunityHandlers = {
            ELSE 2
          END, CASE evidence->>'fit' WHEN 'strong' THEN 0 WHEN 'possible' THEN 1 ELSE 2 END,
          o.updated_at DESC,o.id LIMIT 100`,
-      [input.project_id]);
+      [input.project_id, input.unstarted_only === true]);
     record(ctx, rows.map(row => row.id));
     ctx.applicationRead?.recordRelatedApplications?.(rows.flatMap(row => row.application_id ? [row.application_id] : []));
     return {items: rankOpportunities(rows.map(row => ({
       ...unpack(row), ...(row.application_id ? {application_id: row.application_id} : {}),
     })), Date.now())};
   },
-  async 'opportunity_search.list'(input: {project_id: string}, ctx: PluginOperationContext) {
-    const {rows} = await ctx.db.query<Omit<SearchBatch, 'results' | 'created_at' | 'scope_kind' | 'outcome'> & {scope_kind: SearchBatch['scope_kind'] | null; outcome: SearchBatch['outcome'] | null; result_count: number; created_at: Date}>(
+  async 'opportunity_search.list'(input: {project_id: string; include_observations?: boolean}, ctx: PluginOperationContext) {
+    const {rows} = await ctx.db.query<Omit<SearchBatch, 'results' | 'created_at' | 'scope_kind' | 'outcome'> & {scope_kind: SearchBatch['scope_kind'] | null; outcome: SearchBatch['outcome'] | null; result_count: number; observations: Array<Pick<Opportunity, 'id' | 'title'>> | null; created_at: Date}>(
       `SELECT id,created_at,evidence->'criteria' AS criteria,evidence->'sources' AS sources,
               evidence->>'scope_kind' AS scope_kind,evidence->>'outcome' AS outcome,
-              evidence->'coverage_gaps' AS coverage_gaps,jsonb_array_length(evidence->'results') AS result_count
-         FROM opportunity_searches WHERE ${scope} ORDER BY created_at DESC,id LIMIT 30`, [input.project_id]);
+              evidence->'coverage_gaps' AS coverage_gaps,jsonb_array_length(evidence->'results') AS result_count,
+              CASE WHEN $2 THEN ARRAY(SELECT jsonb_build_object('id', item->>'id', 'title', item->>'title')
+                FROM jsonb_array_elements(evidence->'results') AS item) END AS observations
+         FROM opportunity_searches WHERE ${scope} ORDER BY created_at DESC,id LIMIT 30`, [input.project_id, input.include_observations === true]);
     record(ctx, rows.map(row => row.id));
-    return {items: rows.map(({scope_kind, outcome, ...row}) => ({...row, ...(scope_kind ? {scope_kind} : {}), ...(outcome ? {outcome} : {}), created_at: new Date(row.created_at).toISOString()}))};
+    return {items: rows.map(({scope_kind, outcome, observations, ...row}) => ({...row, ...(observations ? {observations} : {}), ...(scope_kind ? {scope_kind} : {}), ...(outcome ? {outcome} : {}), created_at: new Date(row.created_at).toISOString()}))};
   },
   async 'opportunity_search.get'(input: {project_id: string; batch_id: string}, ctx: PluginOperationContext) {
     const {rows: [row]} = await ctx.db.query<{id: string; created_at: Date; evidence: Omit<SearchBatch, 'id' | 'created_at'>}>(

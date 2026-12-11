@@ -1,7 +1,7 @@
 import { reconcileResearchCall } from "./researchProblemCalls.js";
 import { isDeepStrictEqual } from "node:util";
 import type { Queryable } from "../routeUtils/common.js";
-import { HttpError, objectValue, optionalString, withQueryableTransaction } from "../routeUtils/common.js";
+import { isUniqueViolation, HttpError, objectValue, optionalString, withQueryableTransaction } from "../routeUtils/common.js";
 import { ProjectOperationService } from "../projects/projectOperationService.js";
 
 /**
@@ -655,11 +655,6 @@ function applyStepOverrides(
     if (!override) return step;
     return { seq: step.seq, status: override.status ?? step.status, ...(override.detail ? { detail: override.detail } : {}) };
   });
-}
-
-function isUniqueViolation(error: unknown, indexName: string): boolean {
-  const value = error as { code?: string; constraint?: string } | null;
-  return Boolean(value && value.code === "23505" && value.constraint === indexName);
 }
 
 function stringArray(value: unknown): string[] {

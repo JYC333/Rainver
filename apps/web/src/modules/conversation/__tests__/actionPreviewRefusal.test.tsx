@@ -27,6 +27,20 @@ it.each([
  expect(next).not.toHaveBeenCalled()
 })
 
+it('a Gmail-derived write refused when its approval applied shows its fixed reason and recovery, never the stored text',async()=>{
+ api.get.mockResolvedValue({id:'p',status:'pending',expired:false})
+ api.accept.mockResolvedValue({proposal:{id:'p',status:'superseded',expired:false},result_type:'operation_failure',
+  result:{error:{code:'operation_conflict',message:'Stored text naming owner@gmail.example',request_id:'r',metadata:{code:'phd_application_restricted_context',reason:'restricted_source'}}}})
+ const next=vi.fn(async()=>{})
+ card(next)
+ fireEvent.click(await screen.findByRole('button',{name:'Accept'}))
+ expect(await screen.findByText(/this conversation also holds other restricted data, or a read whose source cannot be verified\. Start a new conversation in this Project/)).toBeInTheDocument()
+ expect(screen.queryByText(/owner@gmail\.example/)).toBeNull()
+ expect(screen.getByText('Duplicate · merged')).toBeInTheDocument()
+ expect(screen.queryByRole('button',{name:/Continue/})).toBeNull()
+ expect(next).not.toHaveBeenCalled()
+})
+
 it('an expired Proposal offers no decision; a refused reject shows the live state instead of stale buttons',async()=>{
  api.get.mockResolvedValue({id:'p',status:'pending',expired:true})
  const next=vi.fn(async()=>{})

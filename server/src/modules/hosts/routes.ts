@@ -12,15 +12,15 @@ import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { errorEnvelope, sendErrorEnvelope } from "../../gateway/errorEnvelope.js";
 import { REQUEST_ID_HEADER, resolveRequestId } from "../../gateway/requestContext.js";
 import { HostDaemonFrameSchema, HostHelloInfoSchema, HostRunDiffUploadSchema,
-  HostRunOutputsUploadSchema, repositoryAcpAdapter, type HostHelloInfo, LOGIN_CALLBACK_URL_MAX_CHARS, LOGIN_INPUT_MAX_CHARS } from "@rainver/protocol";
+  HostRunOutputsUploadSchema, repositoryAcpAdapter, type HostHelloInfo, LOGIN_CALLBACK_URL_MAX_CHARS, LOGIN_INPUT_MAX_CHARS, HOST_RUN_TOOL_IMAGE_FILES } from "@rainver/protocol";
 import { scheduleAmbientSyncs } from "../importedSessions/syncScheduler.js";
 import { authRepositoryFromConfig, sessionRefreshSink, sessionTokenFromRequest, introspectIdentity, type AuthFailure } from "../auth/identity.js";
 import { hostRepositoryFromConfig, type HostFailure, type DaemonHelloInfo, type HostRow, type HostUploadRefusal } from "./repository.js";
 import { PgWorkspaceLocationRepository } from "../projectFolders/workspaceLocations.js";
-import { HttpError, dbPool } from "../routeUtils/common.js";
+import { params, HttpError, dbPool } from "../routeUtils/common.js";
 import { requireInstanceAdmin } from "../routeUtils/access.js";
 import { hostRegisterRateLimited } from "./pairingRateLimit.js";
-import { MIN_HOST_DAEMON_VERSION, hostDaemonMeetsMinimumVersion } from "./daemonCompatibility.js";
+import { MIN_HOST_DAEMON_VERSION, hostDaemonMeetsMinimumVersion, hostUploadAdmitted } from "./daemonCompatibility.js";
 import type { Pool } from "../../db/pool.js";
 import { sharedHostConnectionRegistry, type HostFrameSink } from "./connectionRegistry.js";
 import { HostRunToolChannel } from "./runToolChannel.js";
@@ -60,8 +60,12 @@ function sendUploadRefusal(reply: FastifyReply, reason: HostUploadRefusal) {
   }
 }
 
-function params(request: FastifyRequest): Record<string, string | undefined> {
-  return request.params as Record<string, string | undefined>;
+/** 403, not 409: a released daemon keeps the copy unjudged on 403 and an updated daemon delivers it. */
+function sendOutdatedUpload(reply: FastifyReply, version: string | null) {
+  return reply.code(403).send({
+    detail: `rainver-host ${version || "unknown"} is older than the required ${MIN_HOST_DAEMON_VERSION}; update this host before it delivers Run outputs`,
+    code: "daemon_outdated",
+  });
 }
 
 /** The open login terminal per host × adapter × copy — one at a time, the newest wins. */
@@ -601,6 +605,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
     const host = await authenticateHost(request, hosts);
     if (!host) return reply.code(401).send({ detail: "Invalid host token" });
+    if (!hostUploadAdmitted(host.daemon_version)) return sendOutdatedUpload(reply, host.daemon_version);
     const runId = params(request).runId;
     if (!runId) return reply.code(400).send({ detail: "runId is required" });
     const parsed = HostRunDiffUploadSchema.safeParse(body(request));
@@ -622,6 +627,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
     const host = await authenticateHost(request, hosts);
     if (!host) return reply.code(401).send({ detail: "Invalid host token" });
+    if (!hostUploadAdmitted(host.daemon_version)) return sendOutdatedUpload(reply, host.daemon_version);
     const runId = params(request).runId;
     if (!runId) return reply.code(400).send({ detail: "runId is required" });
     const parsed = HostRunOutputsUploadSchema.safeParse(body(request));
@@ -669,6 +675,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
       // always the connected host's own kind by the time it is read.
       let probeHostKind: ProbeHostKind = "remote";
       let acknowledgesRunCompletion = false;
+      // Learned at hello: this daemon saves captured images from Run tool responses as private files.
+      let runToolImageFiles = false;
       const hosts = hostRepositoryFromConfig(context.config);
       const frameSink: HostFrameSink = {
         send: (frame) => socket.send(JSON.stringify(frame)),
@@ -684,6 +692,7 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
         (ref) => !socketGone() && sharedHostConnectionRegistry.acceptsRunToolRequest(hostId, frameSink, ref.run_id, ref.launch_id),
         (frame) => { if (socketGone()) throw new Error("Host socket closed"); frameSink.send(frame); },
         (error) => request.log.warn({ err: error, host_id: hostId }, "Host Run tool request failed"),
+        () => runToolImageFiles,
       );
 
       socket.on("message", (raw: Buffer) => {
@@ -764,8 +773,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               // Revoked while this hello was in flight: the registry has
               // closed the socket; no acknowledgement, no connection.
               acknowledgesRunCompletion = frame.capabilities_json.run_completion_ack === 1;
+              runToolImageFiles = frame.capabilities_json[HOST_RUN_TOOL_IMAGE_FILES] === 1;
               if (!sharedHostConnectionRegistry.registerConnection(host.id, frameSink, frame.capabilities_json.sources_execution === "isolated-v1", acknowledgesRunCompletion)) return;
-              frameSink.send({ type: "hello_ack", host_id: host.id, runtime_probes: acpRuntimeProbes(probeHostKind),
+              frameSink.send({ type: "hello_ack", host_liveness: true, host_id: host.id, runtime_probes: acpRuntimeProbes(probeHostKind),
                 ...(acknowledgesRunCompletion ? { run_completion_ack: true as const } : {}) });
               if (acknowledgesRunCompletion) sharedHostConnectionRegistry.probeReconnectedRuns(host.id, frameSink);
               void reconcilePendingManagedWorkspaceArchives(getDbPool(context.config.databaseUrl!), host.id,context.config.workspaceRoot)
@@ -795,6 +805,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
               return;
             case "run_tool_result_ack":
               runTools.acknowledge(frame);
+              return;
+            case "host_liveness":
+              if (!await hosts.recordLiveness(upgradeHostId)) cutOffRevokedHost(upgradeHostId);
               return;
             case "heartbeat": {
               // A revoke this process did not see (or whose immediate cut-off was lost) is
@@ -831,20 +844,12 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
             case "run_reconnect_state":
               if (acknowledgesRunCompletion) sharedHostConnectionRegistry.receiveReconnectedRun(hostId, frameSink, frame);
               return;
-            case "complete":
-              sharedHostConnectionRegistry.receiveComplete(hostId, frame.run_id, {
-                exit_code: frame.exit_code,
-                timed_out: frame.timed_out,
-                error: frame.error,
-                startup_failure: frame.startup_failure,
-                ...(frame.eof_reaped ? { eof_reaped: true } : {}),
-                egress: frame.egress,
-                task_worktree: frame.task_worktree,
-                time_zone: frame.time_zone,
-                native_runtime_version: frame.native_runtime_version,
-              }, frame.launch_id);
-              if (acknowledgesRunCompletion) frameSink.send({type: "run_completion_ack", run_id: frame.run_id, launch_id: frame.launch_id});
+            case "complete": {
+              const {type: _type, run_id, launch_id, ...completion} = frame;
+              sharedHostConnectionRegistry.receiveComplete(hostId, run_id, completion, launch_id);
+              if (acknowledgesRunCompletion) frameSink.send({type: "run_completion_ack", run_id, launch_id});
               return;
+            }
             case "task_run_settle_result":
             case "task_branch_delete_result":
             case "workspace_scope_result":
@@ -875,6 +880,8 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
                 error: frame.error,
                 session_count: frame.session_count,
                 listed_session_ids: frame.listed_session_ids,
+                candidates: frame.candidates,
+                next_cursor: frame.next_cursor,
               });
               return;
             case "folder_read_result": {

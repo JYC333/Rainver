@@ -10,21 +10,72 @@ import { dbPool, HttpError } from "../routeUtils/common.js";
 const task = "voice_transcript_cleanup";
 const maxTranscriptLength = 1_200;
 
+type VoiceIdentity = { spaceId: string; userId: string };
+/** A prepared single cleanup request; authorization is checked again when it is sent. */
+export type VoiceCleanupCall = (transcript: string, signal: AbortSignal) => Promise<string | null>;
+
 export async function polishVoiceTranscript(
-  config: ServerConfig, identity: { spaceId: string; userId: string }, transcript: string, signal: AbortSignal,
+  config: ServerConfig, identity: VoiceIdentity, transcript: string, signal: AbortSignal,
 ): Promise<{ text: string; outcome: string }> {
-  if (!transcript.trim() || transcript.length > maxTranscriptLength || signal.aborted) {
-    return { text: transcript, outcome: "skipped" };
-  }
-  return withVoiceCleanupDeadline(transcript, signal, async (attemptSignal) => {
-    const { spaceId, userId } = identity;
-    const store = resolveProviderCommandStore(config);
-    const db = dbPool(config);
-    const policy = await readVoiceTranscriptionPolicy(db);
-    const selection = policy.cleanup_binding;
-    if (!policy.enabled || !policy.cleanup_enabled || !selection || attemptSignal.aborted) return null;
-    const provider = await resolveVoiceCleanupBinding(db, config, selection);
-    if (!provider || attemptSignal.aborted) return null;
+  return startVoiceCleanup(config, identity, signal).polish(transcript);
+}
+
+/** Starts read-only cleanup preparation so it can overlap transcription. */
+export function startVoiceCleanup(config: ServerConfig, identity: VoiceIdentity, signal: AbortSignal) {
+  return overlapVoiceCleanup(prepareSignal => prepareVoiceCleanup(config, identity, prepareSignal), signal);
+}
+
+/**
+ * Runs `prepare` immediately. `polish` waits for any remaining preparation within
+ * the cleanup deadline, which starts only once the transcript is available.
+ */
+export function overlapVoiceCleanup(
+  prepare: (signal: AbortSignal) => Promise<VoiceCleanupCall | null>, signal: AbortSignal,
+) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const started = performance.now();
+  let prepareMs: number | undefined;
+  const settle = () => { prepareMs = Math.round(performance.now() - started); };
+  const prepared = (async () => prepare(AbortSignal.any([signal, controller.signal])))()
+    .then(call => { settle(); return call; }, (error: unknown) => { settle(); throw error; });
+  // A failed transcription or skipped transcript never consumes preparation.
+  prepared.catch(() => {});
+  return {
+    cancel,
+    get prepareMs() { return prepareMs; },
+    polish(transcript: string, timeoutMs?: number): Promise<{ text: string; outcome: string }> {
+      if (!transcript.trim() || transcript.length > maxTranscriptLength || signal.aborted) {
+        cancel();
+        return Promise.resolve({ text: transcript, outcome: "skipped" });
+      }
+      return withVoiceCleanupDeadline(transcript, signal, async attemptSignal => {
+        attemptSignal.addEventListener("abort", cancel, { once: true });
+        const call = await prepared;
+        return call && !attemptSignal.aborted ? call(transcript, attemptSignal) : null;
+      }, timeoutMs);
+    },
+  };
+}
+
+async function prepareVoiceCleanup(
+  config: ServerConfig, { spaceId, userId }: VoiceIdentity, signal: AbortSignal,
+): Promise<VoiceCleanupCall | null> {
+  const store = resolveProviderCommandStore(config);
+  const db = dbPool(config);
+  const policy = await readVoiceTranscriptionPolicy(db);
+  const selection = policy.cleanup_binding;
+  if (!policy.enabled || !policy.cleanup_enabled || !selection || signal.aborted) return null;
+  const provider = await resolveVoiceCleanupBinding(db, config, selection);
+  if (!provider || signal.aborted) return null;
+  const settings = await readSpaceRetrievalSettings(db, spaceId);
+  if (signal.aborted || (spaceId !== provider.space_id && !settings.externalEgressEnabled)) return null;
+  const prompt = await resolvePrompt(db, {
+    spaceId, userId, assetKey: "system.voice.transcript_cleanup",
+  });
+  const system = prompt.rendered_messages?.find(message => message.role === "system")?.content.trim();
+  if (!system || prompt.validation_errors.length || signal.aborted) return null;
+  return async (transcript, attemptSignal) => {
     const stillAuthorized = async () => {
       if (attemptSignal.aborted) return false;
       const current = await readVoiceTranscriptionPolicy(db);
@@ -33,13 +84,6 @@ export async function polishVoiceTranscript(
         && binding.model === selection.model && binding.owner_user_id === selection.owner_user_id
         && Boolean(await resolveVoiceCleanupBinding(db, config, selection));
     };
-    const settings = await readSpaceRetrievalSettings(db, spaceId);
-    if (attemptSignal.aborted || (spaceId !== provider.space_id && !settings.externalEgressEnabled)) return null;
-    const prompt = await resolvePrompt(db, {
-      spaceId, userId, assetKey: "system.voice.transcript_cleanup",
-    });
-    const system = prompt.rendered_messages?.find(message => message.role === "system")?.content.trim();
-    if (!system || prompt.validation_errors.length || attemptSignal.aborted) return null;
     const result = await completeProviderMessages(store, provider.space_id, {
       signal: attemptSignal,
       provider_id: selection.provider_id,
@@ -59,6 +103,7 @@ export async function polishVoiceTranscript(
       max_tokens: Math.min(1_536, Math.max(128, transcript.length * 2)),
       task,
       single_attempt: true,
+      allow_provider_fallback: false,
       spend: {
         kind: "setup", setup: task, user_id: selection.owner_user_id,
         record_id: "system.voice_transcription", still_authorized: stillAuthorized,
@@ -67,7 +112,7 @@ export async function polishVoiceTranscript(
     });
     return result.finish_reason && !["stop", "end_turn", "stop_sequence", "completed"].includes(result.finish_reason)
       ? null : result.text;
-  });
+  };
 }
 
 export async function withVoiceCleanupDeadline(

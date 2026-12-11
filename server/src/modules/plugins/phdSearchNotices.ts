@@ -6,6 +6,7 @@ import {assertProjectReadableLocked} from '../projects/access.js';
 import {HttpError, type Queryable} from '../routeUtils/common.js';
 import {lockActivePerson} from '../access/activePerson.js';
 import {operationPluginEnabled} from './operationEnablement.js';
+import {recordDomainWorkEvent} from '../projectWork/domainWorkEvents.js';
 import {pluginHostWrite} from './operationDb.js';
 
 export const phdNoticeKey = (parts: unknown[]) => 'phd:' + createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -51,11 +52,22 @@ export function phdSearchNotices(pdb: PluginDb, config: ServerConfig, actor: Ope
         const dedupeKey = phdNoticeKey([userId, batchId]);
         await emitProjectNotification(db, {projectId, eventKey: dedupeKey, alert: {
           kind: 'phd_opportunity_update', spaceId, projectId, userId,
-          title: `New verified PhD matches (${titles.length})`, message: titles.join('\n'),
+          title: `New PhD opportunities (${titles.length})`, message: titles.join('\n'),
           dedupeKey,
           payload: {batch_id: batchId},
           resurface: 'changed',
         }});
+        const {rows: [notice]} = await db.query<{id: string; occurred_at: Date}>(
+          'SELECT id,occurred_at FROM activity_records WHERE space_id=$1 AND project_id=$2 AND owner_user_id=$3 AND aggregate_key=$4',
+          [spaceId, projectId, userId, `operational_alert:${dedupeKey}`],
+        );
+        if (!notice) throw new Error('PhD match notification was not recorded');
+        await recordDomainWorkEvent(db, {
+          spaceId, projectId, userId, subjectType: 'activity', subjectId: notice.id,
+          eventKind: 'opportunity.matched', occurredAt: notice.occurred_at.toISOString(),
+          idempotencySuffix: batchId, data: {},
+          ...(actor.agent_id ? {provenance: {agentId: actor.agent_id}} : {}),
+        });
       });
     },
   };

@@ -270,7 +270,7 @@ describe("claimProposalApplier", () => {
         from_object_id: "project-1",
         to_object_id: "task-1",
         link_type: "affiliated_with",
-        metadata: { start_date: "not-a-date" },
+        metadata: { start_date: "2026-02-30" },
       }))).rejects.toThrow(/invalid timestamp value/);
 
       await expect(apply(db, proposal("object_relation_create", {

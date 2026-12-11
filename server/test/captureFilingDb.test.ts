@@ -153,6 +153,18 @@ describe("filing a personal capture into a Project (real Postgres)", () => {
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM notes`)).rows[0].n).toBe(0);
   });
 
+  it("keeps Source-derived captures out of shared Project Notes", async () => {
+    if (!db.available) return;
+    await db.pool.query(
+      `INSERT INTO provenance_links (id, space_id, target_type, target_id, source_type, source_id, evidence_json, created_at)
+       VALUES ($1, $2, 'activity', $3, 'source_item', $4, '{}'::jsonb, now())`,
+      [randomUUID(), PERSONAL, CAPTURE, randomUUID()],
+    );
+    await expect(filing().file({ userId: OWNER, activityId: CAPTURE, targetProjectId: PROJECT }))
+      .rejects.toMatchObject({ statusCode: 422 });
+    expect((await db.pool.query("SELECT status FROM activity_records WHERE id=$1", [CAPTURE])).rows[0]?.status).toBe("raw");
+  });
+
   it("refuses to file the same capture twice", async () => {
     if (!db.available) return;
     await filing().file({ userId: OWNER, activityId: CAPTURE, targetProjectId: PROJECT });

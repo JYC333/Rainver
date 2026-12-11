@@ -7,6 +7,7 @@ import {
 } from "./handlerRegistry.js";
 import type { JobQueuePort } from "./queuePort.js";
 import type { JobRecord } from "./repository.js";
+import { JobReceiptConfirmationError } from "./settleReceipt.js";
 import {
   safelyEmitOperationalAlert,
   type OperationalAlertPort,
@@ -16,9 +17,11 @@ type JobProcessResult =
   | { status: "idle" }
   | { status: "completed"; job_id: string }
   | { status: "deferred"; job_id: string }
+  | { status: "skipped"; job_id: string }
   | { status: "failed"; job_id: string; error: string };
 
 export class JobWorker {
+  readonly wakeGroup: string;
   constructor(
     private readonly queue: JobQueuePort,
     private readonly registry: JobHandlerRegistry,
@@ -26,19 +29,25 @@ export class JobWorker {
     private readonly claimableJobTypes: readonly string[],
     private readonly heartbeatIntervalMs: number = JOB_HANDLER_HEARTBEAT_INTERVAL_MS,
     private readonly alerts?: OperationalAlertPort | null,
-  ) {}
+  ) { this.wakeGroup = [...claimableJobTypes].sort().join("|"); }
 
-  async processOne(): Promise<JobProcessResult> {
+  acceptsJob(type: string): boolean {
+    return !this.claimableJobTypes.length || this.claimableJobTypes.includes(type);
+  }
+
+  async processOne(onClaim?: (type: string) => void): Promise<JobProcessResult> {
     const job = await this.queue.claimNext(
       this.workerId,
       this.claimableJobTypes.length > 0 ? this.claimableJobTypes : null,
     );
     if (!job) return { status: "idle" };
+    onClaim?.(job.job_type);
 
     const handler = this.registry.get(job.job_type);
     if (!handler) {
       const message = `No handler for job type: ${job.job_type}`;
       const status = await this.queue.failJob(job.id, message, this.workerId);
+      if (status === null) return { status: "skipped", job_id: job.id };
       await this.safeAppendEvent(job.id, "error", message);
       if (status === "failed") await this.alertExhausted(job, message);
       return { status: "failed", job_id: job.id, error: message };
@@ -78,8 +87,14 @@ export class JobWorker {
       }
 
       const result = await handler(envelope);
-      const completed = await this.queue.completeJob(job.id, result ?? null, this.workerId)
-        || await this.queue.confirmCompletedJob?.(job.id,result??null,this.workerId,job.attempts) === true;
+      let completed = await this.queue.completeJob(job.id, result ?? null, this.workerId);
+      if (!completed && this.queue.confirmCompletedJob) {
+        try {
+          completed = await this.queue.confirmCompletedJob(job.id, result ?? null, this.workerId, job.attempts);
+        } catch (cause) {
+          throw new JobReceiptConfirmationError(job.id, cause);
+        }
+      }
       if (!completed) {
         const message = "Job completion skipped because ownership or status changed";
         await this.safeAppendEvent(job.id, "warning", message, {
@@ -91,6 +106,9 @@ export class JobWorker {
       await this.safeAppendEvent(job.id, "status_change", "Job completed successfully");
       return { status: "completed", job_id: job.id };
     } catch (error) {
+      // The terminal write may already have committed. Report the database
+      // fault to the worker loop without attempting another Job transition.
+      if (error instanceof JobReceiptConfirmationError) throw error;
       const message = errorMessage(error);
       // A shared-source deletion fence (hosts/workspaceSourceFence) refused a
       // dependent write until the Host confirms the deletion: wait, never fail.
@@ -118,6 +136,7 @@ export class JobWorker {
       const status = error instanceof JobRetryError
         ? await this.queue.failJob(job.id, message, this.workerId, undefined, new Date(Date.now() + error.retryAfterMs))
         : await this.queue.failJob(job.id, message, this.workerId);
+      if (status === null) return { status: "skipped", job_id: job.id };
       await this.safeAppendEvent(job.id, "error", `Job failed: ${message}`);
       if (status === "failed") await this.alertExhausted(job, message);
       return { status: "failed", job_id: job.id, error: message };

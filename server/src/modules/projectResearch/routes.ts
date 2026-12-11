@@ -8,6 +8,8 @@ import { ProjectResearchPipelineService } from "./pipeline/researchPipelineServi
 import { ProjectResearchReportRepository } from "./reportRepository.js";
 import { ProjectResearchQuestionRefineService } from "./questionRefineService.js";
 import { registerProjectResearchAreaRoutes } from "./areaRoutes.js";
+import { screeningCriteriaPersonRead } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 import { ProjectResearchStandingComparisonService } from "./standingComparisonService.js";
 import { operationRuntime } from '../systemActions/operations/runtime.js';
 import { sessionActor } from '../systemActions/operations/actor.js';
@@ -215,15 +217,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
 
 
 
-  app.get(`${base}/screening-criteria`, async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      return reply.send(await repository(context).getScreeningCriteria(identity, requireParam(request, "projectId")));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`research.screening_criteria`): the same read, body and refusals.
+  registerPersonReadRoute(app, screeningCriteriaPersonRead, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => repository(context));
 
 
 

@@ -527,6 +527,12 @@ export async function reconcileProjectResearch(db: ReturnType<typeof getDbPool>,
     `SELECT DISTINCT space_id
        FROM project_operations
       WHERE kind='research' AND status IN ('active','waiting_review')
+      UNION
+     SELECT workflow.space_id
+       FROM project_research_workflows workflow
+       JOIN projects project ON project.id=workflow.project_id AND project.space_id=workflow.space_id
+      WHERE workflow.status='active' AND project.status='active'
+        AND jsonb_path_exists(workflow.state_json, '$.pending_incremental_source_item_ids[*] ? (@.type() == "string")')
       ORDER BY space_id`,
   );
   for (const row of spaces.rows) {

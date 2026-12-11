@@ -95,20 +95,22 @@ async function remind(db: Queryable, config: ServerConfig, recipient: Recipient,
   }
   for (const reminder of reminders) {
     await deliver(db, scope, [reminder.id, reminder.due_at.toISOString(), 'application'],
-      reminder.kind === 'interview' ? 'PhD interview coming up' : 'PhD application deadline coming up',
+      reminder.kind === 'interview' ? 'PhD interview coming up'
+        : reminder.kind === 'meeting' ? 'PhD meeting coming up' : 'PhD application deadline coming up',
       `${reminder.title} · ${reminder.due_on ?? reminder.due_at.toISOString()}${reminder.source ? ' · ' + reminder.source : ''}`,
       {kind: 'application', id: reminder.application_id});
   }
-  const tasks = await db.query<{id: string; title: string; due_at: Date}>(`
-    SELECT id,title,due_at FROM tasks WHERE space_id=$1 AND project_id=$2 AND (assigned_user_id=$3 OR (assigned_user_id IS NULL AND id=ANY($6::text[])))
+  const tasks = await db.query<{id: string; title: string; due_at: Date; due_date_only: boolean}>(`
+    SELECT id,title,due_at,due_date_only FROM tasks WHERE space_id=$1 AND project_id=$2 AND (assigned_user_id=$3 OR (assigned_user_id IS NULL AND id=ANY($6::text[])))
       AND deleted_at IS NULL AND status NOT IN ('done','cancelled')
       AND due_at > $4::timestamptz AND due_at <= $5::timestamptz
       ORDER BY due_at,id FOR SHARE`,
     [spaceId, projectId, userId, new Date(now.getTime() - dayMs).toISOString(), now.toISOString(), linkedTasks]);
   for (const task of tasks.rows) {
     if (await contentDecisionFromDb(db, scope, 'task', task.id, {includeOversight: false}) !== 'full') continue;
-    await deliver(db, scope, [task.id, task.due_at.toISOString(), 'task'], 'Project task due',
-      `${task.title} · ${task.due_at.toISOString()}`, {kind: 'task', id: task.id});
+    const dueAt = task.due_at.toISOString();
+    await deliver(db, scope, [task.id, dueAt, 'task'], 'Project task due',
+      `${task.title} · ${task.due_date_only ? dueAt.slice(0, 10) : dueAt}`, {kind: 'task', id: task.id});
   }
 }
 

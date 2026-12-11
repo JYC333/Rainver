@@ -28,20 +28,33 @@ export function useProjectPluginLayout(projectId: string | null, template?: stri
     : null;
 }
 
+function projectPluginEntry(pluginId: string, entryId: string) {
+  const bundle = bundledOperationPlugins.find(item => item.manifest.id === pluginId);
+  return bundle && pluginFrontendEntries(bundle.manifest).find(item => item.entry_id === entryId);
+}
+
+/** The Project's own route for a package entry, or null when the package declares no such entry. */
+export function projectPluginEntryPath(spaceId: string, projectId: string, pluginId: string, entryId: string) {
+  const entry = projectPluginEntry(pluginId, entryId);
+  return entry ? spacePath(spaceId, `/projects/${projectId}${entry.path}`) : null;
+}
+
 export function ProjectPluginNavLink({
-  pluginId, entryId, onNavigate,
+  pluginId, entryId, onNavigate, to, className,
 }: {
   pluginId: string;
   entryId: string;
   onNavigate: () => void;
+  /** Another route for the same entry (the standalone entry); the Project's own route by default. */
+  to?: string;
+  className?: string;
 }) {
   const { spaceId = '', projectId = '' } = useParams();
   const { t } = useAppTranslation();
-  const bundle = bundledOperationPlugins.find(item => item.manifest.id === pluginId);
-  const entry = bundle && pluginFrontendEntries(bundle.manifest).find(item => item.entry_id === entryId);
+  const entry = projectPluginEntry(pluginId, entryId);
   if (!entry) return null;
-  return <NavLink onClick={onNavigate} to={spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => cn(
-    'block rounded-md px-2 py-1.5 text-sm', isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
+  return <NavLink onClick={onNavigate} to={to ?? spacePath(spaceId, `/projects/${projectId}${entry.path}`)} className={({ isActive }) => cn(
+    'block rounded-md px-2 py-1.5 text-sm', className, isActive ? 'bg-primary text-primary-foreground' : 'hover:bg-muted',
   )}>{t(`modules.${entry.module_id}`, { defaultValue: entry.label })}</NavLink>;
 }
 

@@ -3,6 +3,8 @@ import type { FastifyInstance } from "fastify";
 import type { ModuleContext } from "../../gateway/routeRegistry.js";
 import { dbPool, params, query, requiredString, resolveIdentity, sendRouteError } from "../routeUtils/common.js";
 import { KnowledgePromotionCandidateService } from "./candidateService.js";
+import { knowledgeReviewSummaryPersonRead } from "./personReads.js";
+import { registerPersonReadRoute } from "../systemActions/personReadEntry.js";
 
 export function registerRoutes(app: FastifyInstance, context: ModuleContext): void {
   registerKnowledgeReviewRoutes(app,context,'candidate');
@@ -23,16 +25,9 @@ export function registerRoutes(app: FastifyInstance, context: ModuleContext): vo
     }
   });
 
-  app.get("/api/v1/projects/:projectId/knowledge-candidates-review-summary", async (request, reply) => {
-    const identity = await resolveIdentity(context.config, request, reply);
-    if (!identity) return reply;
-    try {
-      const projectId = requiredString(params(request).projectId, "project_id");
-      return reply.send(await candidates().getReviewSummary(identity, projectId));
-    } catch (error) {
-      return sendRouteError(reply, error);
-    }
-  });
+  // Shared with the personal Assistant (`knowledge.candidates.review_summary`): the same read, body and refusals.
+  registerPersonReadRoute(app, knowledgeReviewSummaryPersonRead, (request, reply) => resolveIdentity(context.config, request, reply),
+    () => knowledgeReviewSummaryPersonRead.deps(dbPool(context.config)));
 
 
 

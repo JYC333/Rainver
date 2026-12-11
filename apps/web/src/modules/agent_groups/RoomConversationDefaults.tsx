@@ -9,6 +9,8 @@ import {useAppTranslation} from '../../i18n'
 import {errMsg} from '../../lib/utils'
 import {ConversationSessionConfig} from '../conversation/ConversationSessionConfig'
 
+import { runtimeChoiceOptions } from '../conversation/runtimeChoiceLabels'
+
 export function RoomConversationDefaults({detail,onChanged}:{detail:RoomDetail;onChanged:()=>Promise<void>}){
  const {t}=useAppTranslation()
  const [changed,setChanged]=useState<Set<string>>(new Set())
@@ -32,7 +34,7 @@ export function RoomConversationDefaults({detail,onChanged}:{detail:RoomDetail;o
    const value=current(member.agent_id),options=catalogs[member.agent_id]??[],option=options.find(option=>option.runtime_profile_id===value.runtime_profile_id)
    return <div className="space-y-2 rounded-md border border-border p-3" key={member.agent_id}>
     <Button size="sm" variant={value.participating?'secondary':'outline'} aria-pressed={value.participating} disabled={busy||member.role==='manager'||!catalogs[member.agent_id]} onClick={()=>update({...value,participating:!value.participating})}>{member.agent_name} · {t(value.participating?'conversation_ui.participants.joined':'conversation_ui.participants.absent')}</Button>
-    {value.participating&&<><Select ariaLabel={member.agent_name} value={value.runtime_profile_id??''} disabled={busy||!catalogs[member.agent_id]} onChange={id=>update({...value,runtime_profile_id:id||null,session_config:[]})} options={[{value:'',label:t('conversation_ui.participants.runtime_default')},...options.map(option=>({value:option.runtime_profile_id,label:`${option.name} · ${option.runtime_key}`,disabled:option.usable===false}))]}/>
+    {value.participating&&<><Select ariaLabel={member.agent_name} value={value.runtime_profile_id??''} disabled={busy||!catalogs[member.agent_id]} onChange={id=>update({...value,runtime_profile_id:id||null,session_config:[]})} options={[{value:'',label:t(detail.room.project_id?'conversation_ui.participants.project_runtime_default':'conversation_ui.participants.runtime_default')},...runtimeChoiceOptions(options)]}/>
     {value.runtime_profile_id&&!option&&<p className="text-xs text-destructive">{t('conversation_ui.preflight.runtime_unavailable')}</p>}
     {option&&<div className="flex flex-wrap gap-2"><ConversationSessionConfig options={option.session_config_options??[]} value={value.session_config} disabled={busy} onChange={session_config=>update({...value,session_config})}/></div>}
     {!catalogs[member.agent_id]&&<p className="text-xs text-destructive">{t('conversation_ui.preflight.runtime_unavailable')}</p>}</>}

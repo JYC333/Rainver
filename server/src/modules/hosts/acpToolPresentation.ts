@@ -38,10 +38,13 @@ export function safeToolText(value: string, limit = OUTPUT_LIMIT, shape: "head" 
   return `${text.slice(0, half)}${OMITTED}${text.slice(-(limit - half - OMITTED.length))}`;
 }
 
-/** One bounded output snapshot per tool; v1 terminal extensions remain display-only. */
+/**
+ * One bounded output snapshot per tool; v1 terminal extensions remain display-only. `forget` drops a call's
+ * snapshot, so an update reduced as private (privateToolCalls.ts) never re-presents output cached before it.
+ */
 export function createAcpToolPresentation() {
   const calls = new Map<string, ToolPresentation>();
-  return (id: string, update: Record<string, unknown>): { output: string | null; details?: ToolCallDetails } => {
+  const present = (id: string, update: Record<string, unknown>): { output: string | null; details?: ToolCallDetails } => {
     let call = calls.get(id);
     if (!call) {
       if (calls.size >= 512) {
@@ -145,6 +148,7 @@ export function createAcpToolPresentation() {
       : call.text;
     return { output, ...(Object.keys(details).length ? { details: { ...details } } : {}) };
   };
+  return Object.assign(present, { forget: (id: string) => { calls.delete(id); } });
 }
 
 /** Keep the unfinished line raw in memory so redaction can match across chunks. */

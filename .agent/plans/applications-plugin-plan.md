@@ -58,6 +58,12 @@ Remaining (each needs its own authorization):
 - Open product decisions: Relations people/organizations (Relations person creation is user-only,
   organizations have no port); a timeline/calendar view; default landing
   Area, Project-scoped Jobs/holds and cross-Project views only on demonstrated need.
+- Implemented 2026-12-03, privately saved and not deployed: the first
+  [standalone entry](../architecture/OFFICIAL_OPTIONAL_MODULES.md#standalone-entry)
+  in `apps/web` for existing accounts and bound Projects. Still open, each by its
+  own decision: a public landing page, self-service registration and first-run
+  Project setup, a separate domain/server and cross-origin sign-in, a separate
+  `apps/` build, and an unsaved-edit prompt before Open in Rainver.
 - Deployment of the package uses the stopped-writer maintenance path
   (`maintenance-pending` reports it); not authorized here.
 

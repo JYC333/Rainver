@@ -155,7 +155,7 @@ export function roomOperationRegistrations(definitions:ReadonlyMap<string,Regist
     case 'room.conversation.delete':await service.deleteConversation(p,i.room_id!,i.session_id!);return {...base,id:i.session_id!,session_id:i.session_id!};
     case 'room.conversation.restore_deleted':await service.restoreDeletedConversation(p,i.room_id!,i.session_id!);return {...base,id:i.session_id!,session_id:i.session_id!};
     case 'room.conversation.delete_empty':await service.deleteEmptyConversation(p,i.room_id!,i.session_id!);return {...base,id:i.session_id!,session_id:i.session_id!};
-    case 'room.conversation.create':{const out=await service.createConversationDraft(p,i.room_id!) as {id:string};return {...base,id:out.id,session_id:out.id};}
+    case 'room.conversation.create':{const out=await service.createConversationDraft(p,i.room_id!,{reuseOpenDraft:(raw as {reuse_open_draft?:boolean}).reuse_open_draft!==false}) as {id:string};return {...base,id:out.id,session_id:out.id};}
     case 'room.conversation.attach_references':{
      const out=await service.attachConversationReferences(p,i.room_id!,i.session_id!,strip(raw,'room_id','session_id') as never);
      return {...base,id:i.session_id!,session_id:i.session_id!,attached:out.attached};

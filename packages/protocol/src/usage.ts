@@ -311,6 +311,23 @@ export const UsageBudgetPreviewResponseSchema = z.object({
 });
 export type UsageBudgetPreviewResponse = z.infer<typeof UsageBudgetPreviewResponseSchema>;
 
+export const UsageDashboardQuerySchema = UsageQuerySchema.extend({
+  custom_dimension_key: z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/).optional(),
+});
+
+export const UsageDashboardResponseSchema = z.object({
+  summary: UsageSummaryResponseSchema,
+  timeseries: UsageTimeseriesResponseSchema,
+  dimensions: UsageDimensionsResponseSchema,
+  subjects: UsageSubjectsResponseSchema,
+  sessions: UsageSessionsResponseSchema,
+  events: z.array(UsageEventDTOSchema).max(25),
+  dimension_summary: UsageSummaryResponseSchema.nullable(),
+  budget_preview: UsageBudgetPreviewResponseSchema,
+  ...SecretResponseGuards,
+});
+export type UsageDashboardResponse = z.infer<typeof UsageDashboardResponseSchema>;
+
 export const UsageOperationalTotalsQuerySchema = z.object({
   from: ISODateTimeSchema.optional(),
   to: ISODateTimeSchema.optional(),

@@ -25,9 +25,10 @@ it('follows the receipt Version, Run and reviewed Interpretation rather than ret
   expect(await experimentsApi.convertInterpretation('project/one','interpretation',0.9,'convert-key')).toEqual({id:'interpretation',status:'converted'});
   expect(String(vi.mocked(fetch).mock.calls[1]![0])).toBe('/api/v1/projects/project%2Fone/experiments/definitions/definition%2Fone/interpretations');
 });
-it('reads current observations after completing a Run and does not automatically retry a failed command',async()=>{
-  vi.mocked(fetch).mockResolvedValueOnce(response(receipt('run/one'))).mockResolvedValueOnce(response([{id:'run/one',status:'completed'}])).mockResolvedValueOnce(response([{id:'observation'}]));
-  expect(await experimentsApi.completeRun('project/one','definition/one','run/one',{status:'completed'},'complete-key')).toEqual({id:'run/one',status:'completed',observations:[{id:'observation'}]});
+it('returns the completion receipt without read-back and does not automatically retry a failed command',async()=>{
+  vi.mocked(fetch).mockResolvedValueOnce(response(receipt('run/one')));
+  expect(await experimentsApi.completeRun('project/one','definition/one','run/one',{status:'completed'},'complete-key')).toMatchObject({id:'run/one'});
+  expect(fetch).toHaveBeenCalledTimes(1);
   vi.mocked(fetch).mockClear().mockResolvedValueOnce(new Response(JSON.stringify({error:{code:'operation_conflict',message:'conflict'}}),{status:409}));
   await expect(experimentsApi.createRun('project/one','definition/one','version',{},'same-key')).rejects.toThrow();expect(fetch).toHaveBeenCalledTimes(1);
 });

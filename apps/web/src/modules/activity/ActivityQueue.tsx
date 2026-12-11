@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { activityApi, projectsApi } from '../../api/client'
 import { useSpace } from '../../contexts/SpaceContext'
 import { errMsg } from '../../lib/utils'
-import type { ActivityInboxRecord, ActivityStatus, ActivitySourceType, Project } from '../../types/api'
+import type { ActivityInboxRecord, ActivityStatus, Project } from '../../types/api'
 import { Card } from '../../components/ui/card'
 import { Button } from '../../components/ui/button'
 import { Badge } from '../../components/ui/badge'
@@ -14,123 +14,12 @@ import { EmptyState } from '../../components/ui/empty-state'
 import { ScopeBadge } from '../../components/ScopeBadge'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
+import { ActivityRecordBadges } from './ActivityRecordBadges'
+import { activityDestination, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
 
 type StatusFilter = ActivityStatus | 'all'
 const STATUS_FILTERS: StatusFilter[] = ['all', 'raw', 'proposals_generated', 'processed', 'failed', 'archived']
 const PAGE_SIZE = 50
-
-const SOURCE_COLORS: Record<ActivitySourceType, string> = {
-  user_capture: 'default',
-  web_capture: 'secondary',
-  file_import: 'secondary',
-  chat_message: 'secondary',
-  external_chat: 'secondary',
-  run_event: 'muted',
-  system_event: 'muted',
-  operational_alert: 'muted',
-  project_folder_event: 'muted',
-  external_source: 'secondary',
-  source: 'secondary',
-}
-
-interface BriefingPointer {
-  connectionId: string
-  date: string
-  counts: { relevant: number; maybe: number; not_relevant: number }
-  runCount: number
-}
-
-interface SourceRecommendationPointer {
-  connectionId: string
-  connectionName: string | null
-}
-
-interface ProjectSourceCollectionPointer {
-  projectId: string
-  date: string | null
-}
-
-interface AgentPersonaPointer {
-  memoryId: string
-  revision: boolean
-}
-
-function recordValue(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  return value as Record<string, unknown>
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value : null
-}
-
-function numberValue(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0
-}
-
-function briefingPointer(record: ActivityInboxRecord): BriefingPointer | null {
-  const metadata = recordValue(record.metadata_json)
-  const date = stringValue(metadata?.briefing_date)
-  const connectionId = stringValue(metadata?.source_connection_id)
-  if (!date || !connectionId) return null
-  const counts = recordValue(metadata?.decision_counts)
-  const runIds = Array.isArray(metadata?.post_processing_run_ids) ? metadata?.post_processing_run_ids : []
-  return {
-    connectionId,
-    date,
-    counts: {
-      relevant: numberValue(counts?.relevant),
-      maybe: numberValue(counts?.maybe),
-      not_relevant: numberValue(counts?.not_relevant),
-    },
-    runCount: numberValue(metadata?.run_count) || runIds.length,
-  }
-}
-
-function sourceRecommendationPointer(record: ActivityInboxRecord): SourceRecommendationPointer | null {
-  const metadata = recordValue(record.metadata_json)
-  const pointerType = stringValue(metadata?.pointer_type)
-  const connectionId = stringValue(metadata?.source_connection_id)
-  if (pointerType !== 'source_recommendation' || !connectionId) return null
-  return { connectionId, connectionName: stringValue(metadata?.source_connection_name) }
-}
-
-function projectSourceCollectionPointer(record: ActivityInboxRecord): ProjectSourceCollectionPointer | null {
-  const metadata = recordValue(record.metadata_json)
-  const pointerType = stringValue(metadata?.pointer_type)
-  const projectId = stringValue(metadata?.project_id)
-  if (pointerType !== 'project_source_collection' || !projectId) return null
-  return { projectId, date: stringValue(metadata?.local_date) }
-}
-
-/** A briefing's "new changes" notice: a pointer to the briefing surface, which re-authorizes on open. */
-function briefingChangesPath(record: ActivityInboxRecord): string | null {
-  const metadata = recordValue(record.metadata_json)
-  const kind = stringValue(metadata?.pointer_type)
-  if (kind === 'following_updates') {
-    const goalId = stringValue(metadata?.goal_id)
-    if (!goalId) return null
-    const projectId = stringValue(metadata?.project_id)
-    return projectId ? `/projects/${encodeURIComponent(projectId)}/sources/goals/${encodeURIComponent(goalId)}` : `/library/reading/goals/${encodeURIComponent(goalId)}`
-  }
-  // A Gmail monitor reminder: no subject or Project on it; the owner's Gmail page re-reads what matched.
-  if (kind === 'gmail_monitor_matches') return '/sources/access'
-  if (kind === 'project_daily_digest') {
-    const projectId = stringValue(metadata?.project_id)
-    return projectId ? `/projects/${encodeURIComponent(projectId)}/sources?tab=overview` : null
-  }
-  if (kind !== 'briefing_changes') return null
-  const projectId = stringValue(metadata?.project_id)
-  return projectId ? `/projects/${encodeURIComponent(projectId)}/sources?tab=digest` : '/library/reading'
-}
-
-function agentPersonaPointer(record: ActivityInboxRecord): AgentPersonaPointer | null {
-  const metadata = recordValue(record.metadata_json)
-  if (stringValue(metadata?.pointer_type) !== 'agent_persona_revision') return null
-  const memoryId = stringValue(metadata?.memory_id)
-  if (!memoryId) return null
-  return { memoryId, revision: metadata?.revision === true }
-}
 
 interface ActivityQueueProps {
   /**
@@ -300,27 +189,20 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
       )}
 
       {!loading && records.map(r => {
-        const briefing = briefingPointer(r)
-        const recommendation = sourceRecommendationPointer(r)
-        const projectCollection = projectSourceCollectionPointer(r)
-        const persona = agentPersonaPointer(r)
-        const briefingChanges = briefingChangesPath(r)
-        const operationalAlert = r.source_type === 'operational_alert' && r.target_path !== undefined
-        const targetPath = (operationalAlert ? r.target_path : null) ?? briefingChanges ?? (briefing
-          ? `/library/digests/${briefing.connectionId}/${briefing.date}`
-          : recommendation
-            ? `/sources?view=pending&connection_id=${encodeURIComponent(recommendation.connectionId)}`
-            : projectCollection
-              ? `/projects/${encodeURIComponent(projectCollection.projectId)}/sources${projectCollection.date ? `?date=${encodeURIComponent(projectCollection.date)}` : ''}`
-              : persona
-                ? `/memory/${encodeURIComponent(persona.memoryId)}`
-              : `/activity/${r.id}`)
+        const pointers = readActivityPointers(r)
+        const { briefing, recommendation, projectCollection, persona } = pointers
+        const destination = activityDestination(r, pointers) ?? {
+          path: `/activity/${r.id}`,
+          label: hasOperationalAlertTarget(r) ? 'activity_ui.queue.open_alert'
+            : isActivityPointer(r) || r.status !== 'raw' ? 'activity_ui.queue.open_record'
+              : 'activity_ui.queue.generate_proposals',
+        }
         return (
           <Card key={r.id}>
             <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-3">
               <div>
                 <span className="font-medium text-sm">
-                  <Link to={targetPath} className="text-accent-foreground hover:underline">
+                  <Link to={destination.path} className="text-accent-foreground hover:underline">
                     {r.title ?? r.content.slice(0, 80)}
                   </Link>
                 </span>
@@ -333,10 +215,9 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                     {briefing.runCount > 1 && <Badge variant="outline">{t('activity_ui.queue.runs', { count: briefing.runCount })}</Badge>}
                   </div>
                 )}
-                {recommendation && (
+                {recommendation?.connectionName && (
                   <div className="flex gap-1.5 flex-wrap mt-2">
-                    <Badge variant="secondary">{t('activity_ui.queue.source_recommendation')}</Badge>
-                    {recommendation.connectionName && <Badge variant="muted">{recommendation.connectionName}</Badge>}
+                    <Badge variant="muted">{recommendation.connectionName}</Badge>
                   </div>
                 )}
                 {projectCollection && (
@@ -368,9 +249,9 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                     disabled={busy === r.id}
                     asChild
                   >
-                    <Link to={targetPath}>
-                      {briefing && <Newspaper className="size-3.5 mr-1" />}
-                      {briefingChanges ? t('activity_ui.queue.open_reading') : briefing ? t('activity_ui.queue.open_digest') : recommendation ? t('activity_ui.queue.review_source') : projectCollection ? t('activity_ui.queue.open_sources') : persona ? t('activity_ui.queue.review_persona') : operationalAlert ? t(r.target_path ? 'activity_ui.queue.open_destination' : 'activity_ui.queue.open_alert') : t('activity_ui.queue.generate_proposals')}
+                    <Link to={destination.path}>
+                      {destination.label === 'activity_ui.queue.open_digest' && <Newspaper className="size-3.5 mr-1" />}
+                      {t(destination.label)}
                     </Link>
                   </Button>
                   <Button
@@ -385,10 +266,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
             </div>
 
             <div className="flex gap-1.5 flex-wrap mb-2">
-              <Badge variant={SOURCE_COLORS[r.source_type] as 'default' | 'secondary' | 'muted' ?? 'secondary'}>
-                {briefing ? t('activity_ui.queue.briefing') : recommendation ? t('activity_ui.queue.source_recommendation') : t(`activity_ui.source_type.${r.source_type}`, { defaultValue: r.source_type })}
-              </Badge>
-              <Badge variant="outline">{t(`activity_ui.status.${r.status}`, { defaultValue: r.status })}</Badge>
+              <ActivityRecordBadges record={r} pointers={pointers} />
               <ScopeBadge visibility={r.visibility} omitShared />
               {/* Which Project owns this. A capture made inside a Project lands
                   in the Space's raw queue by design. Do not omit the tag. The
@@ -398,7 +276,7 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                   type="button"
                   onClick={() => filterByProject(r.project_id!)}
                   title={t('activity_ui.queue.show_project_only')}
-                  aria-label={t('activity_ui.queue.filter_by_project', { name: projectNames.get(r.project_id) ?? r.project_id })}
+                  aria-label={t('activity_ui.queue.filter_by_project', { name: projectNames.get(r.project_id) ?? t('activity_ui.queue.project') })}
                 >
                   <Badge variant="secondary" className="cursor-pointer hover:opacity-80">
                     <FolderKanban className="size-3 mr-1" />
@@ -406,8 +284,8 @@ export function ActivityQueue({ projectId }: ActivityQueueProps) {
                   </Badge>
                 </button>
               )}
-              {r.project_folder_id && <Badge variant="muted">{t('activity_ui.queue.folder_badge', { id: r.project_folder_id.slice(0, 8) })}</Badge>}
-              {r.source_run_id && <Badge variant="muted">{t('activity_ui.queue.run_badge', { id: r.source_run_id.slice(0, 8) })}</Badge>}
+              {r.project_folder_id && <Badge variant="muted">{t('activity_ui.queue.folder_badge')}</Badge>}
+              {r.source_run_id && <Badge variant="muted">{t('activity_ui.queue.run_badge')}</Badge>}
             </div>
 
             <p className="text-xs text-muted-foreground">{formatDateTime(r.created_at)}</p>

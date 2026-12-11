@@ -104,6 +104,13 @@ export const extractedEvidence = pgTable("extracted_evidence", {
 	createdAt: timestamp("created_at", { withTimezone: true, mode: 'string' }).notNull(),
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `extracted_evidence_access_revision` trigger (migration 0044) on any change of its Space, Project, owner, visibility, access level, status, deletion, Source item, Artifact or content hash, by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_extracted_evidence_artifact_id").using("btree", table.artifactId.asc().nullsLast()),
 	index("ix_extracted_evidence_content_hash").using("btree", table.contentHash.asc().nullsLast()),
@@ -320,6 +327,13 @@ export const spaceObjects = pgTable("space_objects", {
 	updatedAt: timestamp("updated_at", { withTimezone: true, mode: 'string' }).notNull(),
 	archivedAt: timestamp("archived_at", { withTimezone: true, mode: 'string' }),
 	deletedAt: timestamp("deleted_at", { withTimezone: true, mode: 'string' }),
+	/**
+	 * Grant generation of the row's read policy (and, where named, its body): advanced by the
+	 * `space_objects_access_revision` trigger (migration 0044) on any change of its Space, owner, visibility, access level, Project, Folder, archive or deletion, by every writer. Text derived from the
+	 * row and released to a model as a Proposal's direct provenance is continued only while the row is still
+	 * at the revision it was released under, so a revocation followed by a re-grant stops the continuation.
+	 */
+	accessRevision: integer("access_revision").default(0).notNull(),
 }, (table): PgTableExtraConfigValue[] => [
 	index("ix_space_objects_created_by_user_id").using("btree", table.createdByUserId.asc().nullsLast()),
 	index("ix_space_objects_deleted_at").using("btree", table.deletedAt.asc().nullsLast()),

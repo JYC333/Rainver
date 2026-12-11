@@ -100,8 +100,9 @@ const JOB_SELECT_COLUMNS = `
   created_at, updated_at
 `;
 
-/** Job types that perform a Run: their job ending without it ends the Run. */
-const RUN_BACKED_JOB_TYPES = new Set(["agent_run", "provider_task_run", "daily_capture_report"]);
+/** Job types that perform a Run: their job ending without it ends the Run.
+ * The one registration shared by the queue and the public `job.cancel` operation. */
+export const RUN_BACKED_JOB_TYPES: ReadonlySet<string> = new Set(["agent_run", "provider_task_run", "daily_capture_report", "research_query_evaluation"]);
 /** A completed Run or a parked Run has no work left on this Job. */
 const RUN_NOT_ENDED_BY_JOB = new Set([
   "succeeded",
@@ -126,8 +127,10 @@ const STOP_CLAIM_RESERVED = `(attempts >= max_attempts AND job_type='agent_run' 
  * Ends the Run a job was going to perform, through the Run repository's one
  * terminal write — proposals, attempt, locks — never by writing `runs`
  * here. A Run already ended, or parked for a person's decision, is left
- * alone. Finalization, and with it the Task's settlement, follows from the
- * jobs worker's sweep of unfinalized Task Runs.
+ * alone, as is a failure of a Run whose committed stop still has its active
+ * canceller (`cancellationOwnsRun`): that canceller settles it `cancelled`.
+ * Callers hold the Run row (`lockBackingRun`). Finalization, and with it the
+ * Task's settlement, follows from the jobs worker's sweep of unfinalized Task Runs.
  */
 async function endRunBehindJob(
   db: Queryable,
@@ -139,6 +142,7 @@ async function endRunBehindJob(
   const runs = new PgRunRepository(db);
   const run = await runs.getRun(spaceId, runId);
   if (!run || RUN_NOT_ENDED_BY_JOB.has(run.status)) return;
+  if (ending.status === "failed" && await runs.cancellationOwnsRun(spaceId, runId)) return;
   await runs.markRunTerminal({
     run_id: runId,
     space_id: spaceId,
@@ -215,7 +219,7 @@ export class PgJobQueueRepository {
     );
     const row = result.rows[0];
     if (!row) throw new Error("Job enqueue returned no row");
-    if (isClaimableNow(input.scheduled_at, now)) wakeJobWorkers();
+    if (isClaimableNow(input.scheduled_at, now)) wakeJobWorkers(input.job_type);
     return row;
   }
 
@@ -311,7 +315,7 @@ export class PgJobQueueRepository {
     if (!result.rows[0]) {
       throw new Error("Agent Run job ensure returned no row");
     }
-    if (isClaimableNow(input.scheduled_at, now)) wakeJobWorkers();
+    if (isClaimableNow(input.scheduled_at, now)) wakeJobWorkers(input.job_type);
     return result.rows[0];
   }
 
@@ -352,7 +356,7 @@ export class PgJobQueueRepository {
       `SELECT ${JOB_SELECT_COLUMNS}
          FROM jobs
         WHERE ${clauses.join(" AND ")}
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT $${params.length - 1} OFFSET $${params.length}`,
       params,
     );
@@ -634,6 +638,10 @@ export class PgJobQueueRepository {
             SET status = 'cancelled',
                 payload_json = CASE WHEN job_type='activity_upload' THEN payload_json-'input' ELSE payload_json END,
                 error = CASE WHEN result_json->>'effect_started'='true' THEN 'Source dispatch cancelled after irreversible start; outcome unknown' ELSE error END,
+                -- A Research evaluation records source_dispatch (only while result_json IS NULL)
+                -- before any send, so cancelling it with no result proves nothing was admitted.
+                result_json = CASE WHEN job_type='research_query_evaluation' AND result_json IS NULL
+                  THEN '{"research_evaluation_retry_safe":true}'::jsonb ELSE result_json END,
                 heartbeat_at = NULL,
                 completed_at = $2::timestamptz,
                 updated_at = $2::timestamptz
@@ -643,7 +651,7 @@ export class PgJobQueueRepository {
          RETURNING id, job_type, space_id, payload_json->>'run_id' AS run_id`,
         [jobId, now.toISOString(), workerId, [...fromStatuses]],
       );
-      // Both Run-backed job types: cancelling the job that would have
+      // Every Run-backed job type: cancelling the job that would have
       // performed a queued ProviderTask Run has to end that Run too, or the
       // person sees a cancelled job beside a Run still listed as queued.
       for (const job of result.rows) {
@@ -816,6 +824,9 @@ export class PgJobQueueRepository {
                 heartbeat_at = NULL,
                 completed_at = $1::timestamptz,
                 error = CASE WHEN result_json->>'source_dispatch'='started' THEN 'Source dispatch outcome unknown; external work will not be repeated' ELSE 'job stuck and retry attempts exhausted' END,
+                -- As cancelJob: a Research evaluation with no result never recorded dispatch, so nothing was admitted.
+                result_json = CASE WHEN job_type='research_query_evaluation' AND result_json IS NULL
+                  THEN '{"research_evaluation_retry_safe":true}'::jsonb ELSE result_json END,
                 updated_at = $1::timestamptz
           WHERE id=$4 AND status IN ('claimed', 'running')
             AND COALESCE(heartbeat_at, updated_at) < $2::timestamptz

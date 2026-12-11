@@ -4,7 +4,8 @@ import * as protocol from "@rainver/protocol";
 import type { Pool } from "../../db/pool.js";
 import type { RuntimeContextResolvedPolicy, WorkContextSetupWriteRequest } from "@rainver/protocol";
 import { HttpError, dateIso, withQueryableTransaction, type Queryable, type SpaceUserIdentity } from "../routeUtils/common.js";
-import { assertProjectReadable, assertProjectReadableLocked } from "../projects/access.js";
+import { assertProjectReadable, assertProjectReadableLocked, canReadProject } from "../projects/access.js";
+import { briefReadableByAll } from "../projects/briefReadability.js";
 import { contentReadSql, roomConversationAudienceSql } from "../access/contentAccessSql.js";
 import { projectFolderReadAccessSql } from "../projectFolders/access.js";
 import { resolveRuntimeContextPolicyForExecution } from "../policy/runtimeContextPolicyRepository.js";
@@ -325,6 +326,7 @@ export function workContextRetrievalSwitchedOn(scopeKind: string, preferences: R
 export async function runRetrievalChoice(
   db: Queryable,
   run: { id: string; space_id: string; session_id: string | null },
+  options: { defaultEnabled?: boolean } = {},
 ): Promise<{ switchedOn: boolean; domains: readonly protocol.WorkRetrievalDomain[] }> {
   const result = await db.query<{ scope_kind: string; retrieval_preferences_json: unknown }>(
     `SELECT setup.scope_kind, setup.retrieval_preferences_json
@@ -338,9 +340,10 @@ export async function runRetrievalChoice(
     [run.space_id, run.id],
   );
   const row = result.rows[0];
-  if (!row) return { switchedOn: run.session_id === null, domains: [] };
+  if (!row) return { switchedOn: options.defaultEnabled || run.session_id === null, domains: [] };
   const choice = retrievalSwitchOut(run.id, row.scope_kind, row.retrieval_preferences_json, null);
-  return { switchedOn: choice.enabled, domains: choice.preferred_domains };
+  const preferences = recordValue(row.retrieval_preferences_json);
+  return { switchedOn: choice.enabled || (options.defaultEnabled === true && !Object.hasOwn(preferences, "enabled")), domains: choice.preferred_domains };
 }
 
 /** Transactional authority check for mutations against an active Work Context. */
@@ -643,14 +646,35 @@ function assertNoUnhandledReferenceType(type: never): never {
   throw new HttpError(422, `Unsupported explicit reference type: ${String(type)}`);
 }
 
+/**
+ * Resolves explicit references for the person. Pinning or attaching refuses a
+ * Brief the person may not read. A Run executing references pinned earlier
+ * passes `withheldBrief: "omit"`: a Brief the person has since lost (its
+ * Project or a cited Source) resolves to `null` at its position and is left
+ * out, so the rest of the turn's context continues.
+ */
+export async function resolveExplicitReferences(
+  db: Queryable,
+  identity: SpaceUserIdentity,
+  refs: WorkContextSetupWriteRequest["pinned_refs"],
+  expectedProjectId?: string | null,
+): Promise<Record<string, unknown>[]>;
+export async function resolveExplicitReferences(
+  db: Queryable,
+  identity: SpaceUserIdentity,
+  refs: WorkContextSetupWriteRequest["pinned_refs"],
+  expectedProjectId: string | null,
+  options: { withheldBrief: "omit" },
+): Promise<Array<Record<string, unknown> | null>>;
 export async function resolveExplicitReferences(
   db: Queryable,
   identity: SpaceUserIdentity,
   refs: WorkContextSetupWriteRequest["pinned_refs"],
   expectedProjectId: string | null = null,
-): Promise<Record<string, unknown>[]> {
+  options: { withheldBrief?: "omit" } = {},
+): Promise<Array<Record<string, unknown> | null>> {
     if (refs.length > 1000) throw new HttpError(422, "Too many explicit references");
-    const items: Record<string, unknown>[] = [];
+    const items: Array<Record<string, unknown> | null> = [];
     for (const ref of refs) {
       // Narrowed against the shared list before dispatch, so the branches
       // below are exhaustive over it and the compiler refuses a new member
@@ -662,8 +686,17 @@ export async function resolveExplicitReferences(
       if (type === "project_brief_version") {
         const result = await db.query(`SELECT bv.* FROM project_brief_versions bv JOIN projects p ON p.id=bv.project_id AND p.space_id=bv.space_id WHERE bv.id=$1 AND bv.space_id=$2 AND bv.status IN ('published','archived') AND bv.published_at IS NOT NULL AND p.deleted_at IS NULL`, [ref.id, identity.spaceId]);
         const row = result.rows[0] as Record<string, unknown> | undefined;
-        if (!row) throw new HttpError(404, "Published Project Brief reference not found");
-        await assertProjectReadable(db, identity.spaceId, String(row.project_id), identity.userId);
+        const withheld = () => {
+          if (options.withheldBrief !== "omit") throw new HttpError(404, "Published Project Brief reference not found");
+          items.push(null);
+        };
+        if (!row) { withheld(); continue; }
+        if (!await canReadProject(db, identity.spaceId, String(row.project_id), identity.userId)) {
+          if (options.withheldBrief !== "omit") throw new HttpError(404, "Project not found");
+          withheld(); continue;
+        }
+        // The Brief restates its citations: one whose Source lineage this person does not read is not theirs to pin.
+        if (!await briefReadableByAll(db, identity.spaceId, String(row.id), [identity.userId])) { withheld(); continue; }
         items.push(projectBriefReference(row));
       } else if (type === "project_instruction_version") {
         const result = await db.query(`SELECT iv.* FROM project_instruction_versions iv JOIN projects p ON p.id=iv.project_id AND p.space_id=iv.space_id WHERE iv.id=$1 AND iv.space_id=$2 AND iv.status='published' AND iv.published_at IS NOT NULL AND p.deleted_at IS NULL`, [ref.id, identity.spaceId]);

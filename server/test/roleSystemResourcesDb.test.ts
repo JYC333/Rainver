@@ -1,6 +1,6 @@
 import { PgProposalApplyService } from "../src/modules/proposals/applyService.js";
 import { PgRunRepository } from "../src/modules/runs/repository.js";
-import { assertResumedResourcesAuthorized, RevokedResumeResourceError } from "../src/modules/runtimeContext/resumedResources.js";
+import { assertResumedSkillsAndDataPacksAuthorized, discoverResumedResources, RevokedResumeResourceError } from "../src/modules/runtimeContext/resumedResources.js";
 import { agentsModule } from "../src/modules/agents/index.js";
 import { systemActionsModule } from "../src/modules/systemActions/index.js";
 import { PgAgentRepository } from "../src/modules/agents/repository.js";
@@ -34,6 +34,14 @@ import { withTransaction } from "../src/db/tx.js";
 import { loadConfig } from "../src/config.js";
 import { PluginHost } from "../src/modules/plugins/host/index.js";
 import { buildModuleServer } from "./support/moduleServer.js";
+import { PgSourcesRepository } from "../src/modules/sources/repository.js";
+import { seedSourceConnection, setSourceConnectionPolicy } from "./support/sourceConnectionSeed.js";
+import { insertArtifactRow } from "../src/modules/artifacts/reviewArtifactWriter.js";
+import { PgProjectRepository } from "../src/modules/projects/repository.js";
+import { projectBriefContextText, projectBriefVersionFields } from "../src/modules/projects/briefConversationProjection.js";
+import { normalizeContextItem } from "../src/modules/runtimeContext/itemNormalizer.js";
+import { RuntimeContextPlanner } from "../src/modules/runtimeContext/planner.js";
+import { waitForBlockedBy } from "./support/lockWait.js";
 import { runtimeContextModule } from "../src/modules/runtimeContext/index.js";
 import { registerRuntimeContextPreviewJob } from "../src/modules/runtimeContext/previewRequests.js";
 import { JobHandlerRegistry } from "../src/modules/jobs/handlerRegistry.js";
@@ -233,9 +241,10 @@ async function resumeHeldSession(): Promise<void> {
       model_override_json=jsonb_build_object('host_thread', jsonb_build_object('schema_version','host_thread.v1','thread_id',$2::varchar,'runtime_session_id','vendor-1','fresh',false))
     WHERE id=$1`, [RUN, THREAD]);
 }
-function checkResume(runId: string) {
-  return assertResumedResourcesAuthorized(db.pool, SPACE, runId, [], {
-    viewerUserId: USER, projectId: PROJECT, agentId: AGENT, sessionId: session,
+async function checkResume(runId: string) {
+  const held = await discoverResumedResources(db.pool, SPACE, runId);
+  return assertResumedSkillsAndDataPacksAuthorized(db.pool, SPACE, held, [], {
+    viewerUserId: USER, projectId: PROJECT, agentId: AGENT, sessionId: session, destination: "external_provider",
   });
 }
 
@@ -486,6 +495,142 @@ describe("Role system Skill and Data Pack delivery", () => {
     const fresh = await deliver(await plan());
     expect(fresh.delivery.skill_packages).toBeUndefined();
     expect(packRefs(fresh.snapshot.source_refs)).toEqual([]);
+  });
+
+  it("waits for ownership of a previously delivered Brief's Source before resuming", async () => {
+    await seedBuiltinSkillPackages(db.pool, SPACE);
+    await resumeHeldSession();
+    const earlier = await deliver(await plan());
+    await launch(RUN);
+    const item = randomUUID(), brief = randomUUID();
+    const connection = await seedSourceConnection(db.pool, { spaceId: SPACE, ownerUserId: USER });
+    await db.pool.query(
+      `INSERT INTO source_items(id,space_id,owner_user_id,connection_id,item_type,title,source_uri,canonical_uri,
+        first_seen_at,last_seen_at,content_state,retention_policy,metadata_json,created_at,updated_at)
+       VALUES($1,$2,$3,$4,'external_url','Cited URL','https://example.test/held','https://example.test/held',
+        now(),now(),'metadata_only','metadata_only','{"created_by":"manual_url"}',now(),now())`,
+      [item, SPACE, USER, connection],
+    );
+    await db.pool.query(
+      `INSERT INTO project_brief_versions(id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES($1,$2,$3,'v1','Prior context','active',$4,'published',now(),$5,now())`,
+      [brief, SPACE, PROJECT, JSON.stringify([{ source_type: "source_item", source_id: item }]), USER],
+    );
+    await db.pool.query(
+      `UPDATE invocation_snapshots SET safe_snapshot_json=jsonb_set(safe_snapshot_json, '{source_refs}',
+        (safe_snapshot_json->'source_refs') || $2::jsonb) WHERE id=$1`,
+      [earlier.snapshot.id, JSON.stringify([{ type: "project_brief_version", id: brief, version: "v1" }])],
+    );
+    const next = await plan();
+    expect(next.items.some(item => item.source_ref.type === "project_brief_version")).toBe(false);
+    const briefRow = (await db.pool.query("SELECT * FROM project_brief_versions WHERE id=$1", [brief])).rows[0]!;
+    const overlapping = new RuntimeContextPlanner().plan({
+      executionControlSnapshotId: CONTROL, setupRef: next.setup_ref, turn: next.turn_request,
+      model: next.window_plan.model, directItems: next.items, explicitItems: [normalizeContextItem({
+        sourceRef: { type: "project_brief_version", id: brief, version: "v1" }, acquisition: "explicit",
+        selection: "required", semanticRole: "reference_data", text: projectBriefContextText(projectBriefVersionFields(briefRow)),
+        trust: "system_approved", sensitivity: "normal", visibility: "private", spaceId: SPACE, ownerUserId: USER, egressEligible: true,
+        revalidation: { status: "live", checked_at: new Date().toISOString() },
+      })],
+    });
+    await expect(deliver(overlapping)).resolves.toBeDefined();
+    const policy = { spaceId: SPACE, ownerUserId: USER };
+    await setSourceConnectionPolicy(db.pool, connection, { ...policy, consent: { allowed_agent_ids: [randomUUID()] } });
+    await expect(deliver(overlapping)).rejects.toBeInstanceOf(RevokedResumeResourceError);
+    await setSourceConnectionPolicy(db.pool, connection, policy);
+    const writer = await db.pool.connect();
+    let finished = false;
+    let racing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await writer.query("BEGIN");
+      const pid = Number((await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await new PgSourcesRepository(writer, config).updateItem({ spaceId: SPACE, userId: USER }, item, { connection_id: null });
+      racing = Promise.allSettled([deliver(next).finally(() => { finished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => finished });
+      expect(finished).toBe(false);
+      await writer.query("COMMIT");
+      const result = (await racing)[0];
+      expect(result).toMatchObject({ status: "rejected", reason: { statusCode: 409,
+        message: "Invocation Delivery Project Brief source lineage changed; read again" } });
+      expect((result as PromiseRejectedResult).reason).not.toBeInstanceOf(RevokedResumeResourceError);
+    } finally {
+      await writer.query("ROLLBACK").catch(() => {});
+      writer.release();
+      await racing;
+    }
+    await expect(deliver(next)).resolves.toBeDefined();
+  });
+
+  it("waits on a publication bound through an Artifact cited by a held Brief", async () => {
+    await seedBuiltinSkillPackages(db.pool, SPACE);
+    await resumeHeldSession();
+    const earlier = await deliver(await plan());
+    await launch(RUN);
+    const identity = { spaceId: SPACE, userId: USER };
+    const repo = new PgProjectRepository(db.pool);
+    const citedProject = String((await repo.create(identity, { name: "Cited by held Brief" })).id);
+    await repo.upsertPublicSummary(identity, citedProject, { summary_text: "Synthetic public summary" });
+    await repo.publishPublicSummary(identity, citedProject, 1);
+    const { id: publication, published_at: publishedAt } = (await db.pool.query<{ id: string; published_at: Date }>(
+      "SELECT id,published_at FROM project_public_summary_publications WHERE project_id=$1", [citedProject],
+    )).rows[0]!;
+    const artifact = await insertArtifactRow(db.pool, {
+      spaceId: SPACE, ownerUserId: USER, artifactType: "retrieval_brief", title: "Synthetic retrieval Brief",
+      content: "Synthetic result", visibility: "private", canonicalFormat: "retrieval_brief.v1",
+      metadata: { item_refs: [{
+        object_type: "project_public_summary", object_id: citedProject, publication_id: publication, source_draft_version: 1,
+      }] },
+    });
+    const brief = randomUUID();
+    await db.pool.query(
+      `INSERT INTO project_brief_versions(id,space_id,project_id,version,goal,project_status,source_refs_json,status,published_at,created_by_user_id,created_at)
+       VALUES($1,$2,$3,'v1','Prior context','active',$4,'published',now(),$5,now())`,
+      [brief, SPACE, PROJECT, JSON.stringify([{ source_type: "artifact", source_id: artifact }]), USER],
+    );
+    await db.pool.query(
+      `UPDATE invocation_snapshots SET safe_snapshot_json=jsonb_set(safe_snapshot_json, '{source_refs}',
+        (safe_snapshot_json->'source_refs') || $2::jsonb) WHERE id=$1`,
+      [earlier.snapshot.id, JSON.stringify([{ type: "project_brief_version", id: brief, version: "v1" }])],
+    );
+    const next = await plan();
+    await expect(deliver(next)).resolves.toBeDefined();
+    const ranked = normalizeContextItem({
+      sourceRef: { type: "project_public_summary", id: citedProject }, acquisition: "retrieval",
+      selection: "ranked", semanticRole: "reference_data", text: "Cited by held Brief\nSynthetic public summary",
+      trust: "derived", sensitivity: "normal", visibility: "space_shared", spaceId: SPACE, ownerUserId: USER,
+      egressEligible: true, rank: 1, revalidation: {
+        status: "live", checked_at: publishedAt.toISOString(), source_updated_at: publishedAt.toISOString(),
+        source_connection_ids: [], publication_id: publication, source_draft_version: 1,
+      },
+    });
+    const overlapping = new RuntimeContextPlanner().plan({
+      executionControlSnapshotId: CONTROL, setupRef: next.setup_ref, turn: next.turn_request,
+      model: next.window_plan.model, directItems: next.items, retrievalItems: [ranked],
+    });
+    expect((await deliver(overlapping)).snapshot.source_refs).toContainEqual(
+      expect.objectContaining({ type: "project_public_summary", id: citedProject }),
+    );
+    const writer = await db.pool.connect();
+    let finished = false;
+    let racing: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    try {
+      await writer.query("BEGIN");
+      const pid = Number((await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+      await new PgProjectRepository(writer).revokePublicSummary(identity, citedProject);
+      racing = Promise.allSettled([deliver(overlapping).finally(() => { finished = true; })]);
+      await waitForBlockedBy(db.pool, pid, { settled: () => finished });
+      expect(finished).toBe(false);
+      await writer.query("COMMIT");
+      expect((await racing)[0]).toMatchObject({
+        status: "rejected", reason: { statusCode: 409, message: "Invocation Delivery Project Brief source lineage changed; read again" },
+      });
+    } finally {
+      await writer.query("ROLLBACK").catch(() => {});
+      writer.release();
+      await racing;
+    }
+    await expect(deliver(next)).rejects.toBeInstanceOf(RevokedResumeResourceError);
+    await expect(deliver(overlapping)).rejects.toBeInstanceOf(RevokedResumeResourceError);
   });
 
   it("does not attribute a different current session's fresh launch to an unbound resume", async () => {

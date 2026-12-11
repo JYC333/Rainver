@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { PoolClient } from "pg";
 import { PgArtifactRepository, type ArtifactPage } from "../src/modules/artifacts/repository.js";
 import type { Queryable } from "../src/modules/proposals/repository.js";
-import { seedSpaceMember } from "./support/domainSeeds.js";
+import { seedRun, seedSpaceMember } from "./support/domainSeeds.js";
 import { useTestDatabase } from "./support/testDatabase.js";
 
 // The Artifact list's `total` and `items` must describe one database state:
@@ -80,6 +80,49 @@ describe("Artifact list snapshot (real Postgres)", () => {
       const past = await repository().listVisible(SPACE, OWNER, { limit: 4, offset });
       expect(past).toMatchObject({ items: [], total: 25, limit: 4, offset });
     }
+  });
+
+  it("reads a page of ordinary artifacts without individual research queries", async () => {
+    if (!db.available) return;
+    for (let i = 0; i < 100; i += 1) await insertArtifact(db.pool);
+    let queries = 0;
+    const page = await repository({
+      async query<Row>(sql: string, params?: readonly unknown[]) {
+        queries += 1;
+        const result = await db.pool.query(sql, [...(params ?? [])]);
+        return { rows: result.rows as Row[], rowCount: result.rowCount };
+      },
+    }).listVisible(SPACE, OWNER, { limit: 100, offset: 0 });
+    expect(page.items).toHaveLength(100);
+    expect(page.items.every(row => row.content === null && row.has_inline_content)).toBe(true);
+    expect(queries).toBe(2);
+  });
+
+  it("distinguishes an empty inline body and a missing one from a nonempty body on the list", async () => {
+    if (!db.available) return;
+    const empty = await insertArtifact(db.pool), absent = await insertArtifact(db.pool);
+    await db.pool.query("UPDATE artifacts SET content=CASE WHEN id=$1 THEN '' ELSE NULL END WHERE id=ANY($2::varchar[])",[empty,[empty,absent]]);
+    const rows = await repository().listVisible(SPACE, OWNER, { limit: 5, offset: 0 });
+    expect(rows.items.map(row => [row.has_inline_content,row.content])).toEqual([[false,null],[false,null]]);
+  });
+
+  it("reads ordinary Run trace artifacts without individual research queries", async () => {
+    if (!db.available) return;
+    const runId = "artifact-trace-run";
+    await seedRun(db.pool, { id: runId, space: SPACE, owner: OWNER, agent: "trace-agent", version: "trace-version" });
+    const first = await insertArtifact(db.pool);
+    const second = await insertArtifact(db.pool);
+    await db.pool.query("UPDATE artifacts SET run_id=$1 WHERE id IN ($2,$3)", [runId, first, second]);
+    let queries = 0;
+    const items = await repository({
+      async query<Row>(sql: string, params?: readonly unknown[]) {
+        queries += 1;
+        const result = await db.pool.query(sql, [...(params ?? [])]);
+        return { rows: result.rows as Row[], rowCount: result.rowCount };
+      },
+    }).listVisibleForRun(SPACE, OWNER, runId);
+    expect(items.map(item => item.id)).toEqual([first, second]);
+    expect(queries).toBe(2);
   });
 
   it("keeps the read rules: an unreadable candidate counts for nobody who cannot read it", async () => {

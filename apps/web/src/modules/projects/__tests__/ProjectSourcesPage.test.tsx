@@ -1,13 +1,17 @@
+import { toast } from 'sonner'
+import { waitForJobResult } from '../../../api/jobReads'
 // This acquisition-surface fixture is an ordinary reader; method maintenance has its own scope/entry tests.
 vi.mock('../../../contexts/SpaceContext',()=>({useSpace:()=>({activeSpaceId:'space-1'})}))
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
 import ProjectSourcesPage from '../ProjectSourcesPage'
 import { projectSourceOptions } from '../sourcesArea/SaveProjectUrlDialog'
 import { projectResearchApi, projectsApi, readerApi, sourcesApi } from '../../../api/client'
+
+vi.mock('../../../api/jobReads', () => ({ waitForJobResult: vi.fn().mockResolvedValue({ status: 'completed' }) }))
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), error: vi.fn() },
@@ -55,6 +59,7 @@ vi.mock('../../../api/client', () => ({
     createProjectSourceBinding: vi.fn(),
     backfillProjectSourceBinding: vi.fn(),
     scanChannel: vi.fn(),
+    runJob: vi.fn(),
     updateProjectSourceBinding: vi.fn(),
     deleteProjectSourceBinding: vi.fn(),
     channelBackfillPlans: vi.fn(),
@@ -370,6 +375,24 @@ function renderPage(initialEntry = '/spaces/space-1/projects/project-1/sources')
 }
 
 describe('ProjectSourcesPage', () => {
+  it.each(['Add source', 'Save URL'])('closes the %s dialog when the retained manager is hidden', async name => {
+    const page = (visible: boolean) => (
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/sources']}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/sources" element={<ProjectSourcesPage visible={visible} />} />
+        </Routes>
+      </MemoryRouter>
+    )
+    const { rerender } = render(page(true))
+    fireEvent.click((await screen.findAllByRole('button', { name }))[0]!)
+    expect(await screen.findByRole('dialog')).toBeVisible()
+
+    rerender(page(false))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    rerender(page(true))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
   it('shows the items of the latest search, not of a slower earlier one', async () => {
     const basePage = await sourcesApi.projectItems({ project_id: 'project-1' })
     const pageWith = (id: string, title: string) => ({
@@ -393,6 +416,55 @@ describe('ProjectSourcesPage', () => {
     await waitFor(() => expect(sourcesApi.projectItems).toHaveBeenCalledWith(expect.objectContaining({ q: 'm' })))
     expect(screen.getByText('Machine learning paper')).toBeInTheDocument()
     expect(screen.queryByText('Mystery paper')).not.toBeInTheDocument()
+  })
+
+  it('retries the current item filter after its first load fails', async () => {
+    const basePage = await sourcesApi.projectItems({ project_id: 'project-1' })
+    const item = basePage.items[0]!
+    vi.mocked(sourcesApi.projectItems)
+      .mockResolvedValueOnce(basePage)
+      .mockRejectedValueOnce(new Error('Filtered items unavailable'))
+      .mockResolvedValueOnce({ ...basePage, total: 75, items: [
+        { ...item, item: { ...item.item, title: 'Filtered paper' } },
+      ] })
+    renderPage()
+
+    expect(await screen.findByText('Collected paper')).toBeVisible()
+    fireEvent.change(screen.getByPlaceholderText('Search items'), { target: { value: 'filter' } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('Filtered paper')).toBeVisible()
+    expect(screen.queryByText('Collected paper')).not.toBeInTheDocument()
+    expect(screen.getByText('Collected items', { selector: 'span' }).parentElement?.parentElement).toHaveTextContent('75')
+    expect(screen.getByRole('button', { name: /next page/i })).toBeEnabled()
+    expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'filter', offset: 0 }))
+  })
+
+  it('retries the second page without losing the current item filter', async () => {
+    const basePage = await sourcesApi.projectItems({ project_id: 'project-1' })
+    const item = basePage.items[0]!
+    const firstPage = { ...basePage, total: 75 }
+    vi.mocked(sourcesApi.projectItems)
+      .mockResolvedValueOnce(basePage)
+      .mockResolvedValueOnce(firstPage)
+      .mockRejectedValueOnce(new Error('Second page unavailable'))
+      .mockResolvedValueOnce({ ...firstPage, offset: 50, items: [
+        { ...item, item: { ...item.item, title: 'Second page paper' } },
+      ] })
+    renderPage()
+
+    const search = await screen.findByPlaceholderText('Search items')
+    fireEvent.change(search, { target: { value: 'filter' } })
+    fireEvent.click(await screen.findByRole('button', { name: /next page/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('Second page paper')).toBeVisible()
+    expect(screen.queryByText('Collected paper')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /previous page/i })).toHaveAttribute('aria-disabled', 'false')
+    expect(screen.getByRole('button', { name: /next page/i })).toHaveAttribute('aria-disabled', 'true')
+    expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'filter', offset: 50 }))
   })
 
   it('renders project source bindings and project items from project APIs', async () => {
@@ -452,6 +524,20 @@ describe('ProjectSourcesPage', () => {
     expect(projectsApi.get).toHaveBeenCalledWith('project-1')
   })
 
+  it('pages through collected items and resets the page when the date changes', async () => {
+    vi.mocked(sourcesApi.projectItems).mockImplementation(async ({ offset = 0 }) => ({
+      items: [], total: 75, offset, limit: 50,
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    expect(await screen.findByText('51–75 of 75')).toBeInTheDocument()
+    expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 }))
+    fireEvent.change(screen.getByLabelText('Collected date'), { target: { value: '2026-07-02' } })
+    await waitFor(() => expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({
+      matched_date: '2026-07-02', offset: 0,
+    })))
+  })
+
   it('uses the activity date query as a project item filter', async () => {
     renderPage('/spaces/space-1/projects/project-1/sources?date=2026-07-01')
 
@@ -460,8 +546,21 @@ describe('ProjectSourcesPage', () => {
       expect(sourcesApi.projectItems).toHaveBeenCalledWith(expect.objectContaining({
         project_id: 'project-1',
         matched_date: '2026-07-01',
+        matched_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }))
     })
+  })
+
+  it('keeps the notification date in UTC until the user selects a new date', async () => {
+    renderPage('/spaces/space-1/projects/project-1/sources?date=2026-07-01&date_zone=UTC')
+    const date = await screen.findByLabelText('Collected date')
+    expect(sourcesApi.projectItems).toHaveBeenCalledWith(expect.objectContaining({
+      matched_date: '2026-07-01', matched_timezone: 'UTC',
+    }))
+    fireEvent.change(date, { target: { value: '2026-07-02' } })
+    await waitFor(() => expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({
+      matched_date: '2026-07-02', matched_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    })))
   })
 
   it('runs scan and backfill from binding actions', async () => {
@@ -486,8 +585,31 @@ describe('ProjectSourcesPage', () => {
     }])
     renderPage()
 
+    let finishJob!: () => void
+    vi.mocked(waitForJobResult).mockImplementationOnce(() => new Promise(resolve => {
+      finishJob = () => resolve({ status: 'completed' } as never)
+    }))
+    let finishDispatch!: () => void
+    vi.mocked(sourcesApi.runJob).mockImplementationOnce(() => new Promise(resolve => {
+      finishDispatch = () => resolve({
+        job_id: 'dispatch-1', status: 'pending', source_channel_id: null,
+        extraction_job_id: 'job-1', extraction_status: 'pending',
+      })
+    }))
     fireEvent.click(await screen.findByRole('button', { name: /run scan/i }))
-    await waitFor(() => expect(sourcesApi.scanChannel).toHaveBeenCalledWith('channel-1'))
+    await waitFor(() => expect(sourcesApi.runJob).toHaveBeenCalledWith('job-1', { spaceId: 'space-1' }))
+    expect(sourcesApi.scanChannel).toHaveBeenCalledWith('channel-1', { spaceId: 'space-1' })
+    expect(toast.success).not.toHaveBeenCalled()
+    finishDispatch()
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith('Monitor scan queued'))
+    const scan = screen.getByRole('button', { name: /run scan/i })
+    expect(scan).toBeDisabled()
+    expect(screen.getByRole('button', { name: /^(enable|disable) standing$/i })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /import history/i })).toBeEnabled()
+    fireEvent.click(scan)
+    expect(sourcesApi.scanChannel).toHaveBeenCalledTimes(1)
+    await act(async () => finishJob())
+    await waitFor(() => expect(screen.getByRole('button', { name: /run scan/i })).toBeEnabled())
 
     fireEvent.click(await screen.findByRole('button', { name: /import history/i }))
     await waitFor(() => expect(projectsApi.proposeBindingBackfill).toHaveBeenCalledWith('project-1','binding-1',expect.objectContaining({strategy:expect.objectContaining({window_unit:'date_window'})})))
@@ -504,6 +626,142 @@ describe('ProjectSourcesPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /remove source/i }))
     await waitFor(() => expect(projectsApi.deleteSourceBinding).toHaveBeenCalledWith('project-1', 'binding-1'))
+  })
+
+  it('keeps a second removal dialog open when an earlier removal finishes', async () => {
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValue([binding!, { ...binding!, id: 'binding-2' }])
+    let finishFirst!: () => void
+    vi.mocked(projectsApi.deleteSourceBinding)
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishFirst = () => resolve({ id: 'binding-1', status: 'archived' })
+      }))
+      .mockResolvedValueOnce({ id: 'binding-2', status: 'archived' })
+    const page = (visible: boolean) => (
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/sources']}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/sources" element={<ProjectSourcesPage visible={visible} />} />
+        </Routes>
+      </MemoryRouter>
+    )
+    const { rerender } = render(page(true))
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Remove' }))[0]!)
+    fireEvent.click(screen.getByRole('button', { name: 'Remove source' }))
+    expect(projectsApi.deleteSourceBinding).toHaveBeenCalledWith('project-1', 'binding-1')
+
+    rerender(page(false))
+    rerender(page(true))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[1]!)
+    await act(async () => finishFirst())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove source' }))
+    await waitFor(() => expect(projectsApi.deleteSourceBinding).toHaveBeenLastCalledWith('project-1', 'binding-2'))
+  })
+
+  it('keeps add-source choices when an earlier removal refreshes configuration', async () => {
+    const [channel] = await sourcesApi.channels()
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    const alternative = { ...channel!, id: 'channel-2', name: 'Alternative source' }
+    vi.mocked(sourcesApi.channels).mockResolvedValue([channel!, alternative])
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValueOnce([binding!]).mockResolvedValue([])
+    let finishRemoval!: () => void
+    vi.mocked(projectsApi.deleteSourceBinding).mockImplementationOnce(() => new Promise(resolve => {
+      finishRemoval = () => resolve({ id: 'binding-1', status: 'archived' })
+    }))
+    vi.mocked(projectsApi.createSourceBinding).mockResolvedValueOnce({ id: 'binding-new' } as never)
+    const page = (visible: boolean) => (
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/sources']}>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/sources" element={<ProjectSourcesPage visible={visible} />} />
+        </Routes>
+      </MemoryRouter>
+    )
+    const { rerender } = render(page(true))
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove source' }))
+    rerender(page(false))
+    rerender(page(true))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add source' }))
+    expect(screen.getByText('Alternative source')).toBeVisible()
+    fireEvent.click(screen.getByRole('checkbox', { name: /Backfill existing items/ }))
+    await act(async () => finishRemoval())
+
+    expect(screen.getByText('Alternative source')).toBeVisible()
+    expect(screen.getByRole('checkbox', { name: /Backfill existing items/ })).not.toBeChecked()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!)
+    await waitFor(() => expect(projectsApi.createSourceBinding).toHaveBeenCalledWith('project-1', expect.objectContaining({
+      source_channel_id: 'channel-2',
+      backfill_history: false,
+    })))
+  })
+
+  it('keeps the reopened add-source draft when the prior submission succeeds', async () => {
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValue([])
+    let finishFirst!: () => void
+    vi.mocked(projectsApi.createSourceBinding).mockImplementationOnce(() => new Promise(resolve => {
+      finishFirst = () => resolve({ id: 'binding-new' } as never)
+    }))
+    renderPage()
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Add source' }))[0]!)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!)
+    fireEvent.click(screen.getByRole('checkbox', { name: /Backfill existing items/ }))
+    await act(async () => finishFirst())
+
+    expect(screen.getByRole('dialog')).toBeVisible()
+    expect(screen.getByRole('checkbox', { name: /Backfill existing items/ })).not.toBeChecked()
+    expect(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!).toBeEnabled()
+  })
+
+  it.each(['success', 'failure'])('prompts for a new source after configuration refresh: %s', async outcome => {
+    const [channel] = await sourcesApi.channels()
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    vi.mocked(sourcesApi.channels).mockResolvedValue([channel!, { ...channel!, id: 'channel-2', name: 'Alternative source' }])
+    let finishRefresh!: () => void
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValueOnce([]).mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finishRefresh = () => {
+        if (outcome === 'failure') reject(new Error('Bindings unavailable'))
+        else resolve([binding!])
+      }
+    })).mockResolvedValue([binding!])
+    let finishFirst!: () => void
+    vi.mocked(projectsApi.createSourceBinding).mockImplementationOnce(() => new Promise(resolve => {
+      finishFirst = () => resolve({ id: 'binding-1' } as never)
+    }))
+    renderPage()
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Add source' }))[0]!)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!)
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Add source' })[0]!)
+    fireEvent.click(screen.getByRole('checkbox', { name: /Backfill existing items/ }))
+    await act(async () => finishFirst())
+
+    const saving = screen.getByRole('button', { name: 'Adding...' })
+    expect(saving).toBeDisabled()
+    fireEvent.click(saving)
+    expect(projectsApi.createSourceBinding).toHaveBeenCalledTimes(1)
+    await act(async () => finishRefresh())
+
+    if (outcome === 'failure') {
+      expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+      const submit = screen.getAllByRole('button', { name: 'Add source' }).at(-1)!
+      expect(submit).toBeDisabled()
+      fireEvent.click(submit)
+      expect(projectsApi.createSourceBinding).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    }
+    expect(await screen.findByText(/Choose another source/)).toBeVisible()
+    const select = screen.getByRole('button', { name: 'Source' })
+    expect(select).not.toHaveTextContent('channel-1')
+    expect(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!).toBeDisabled()
+    fireEvent.click(select)
+    fireEvent.click(screen.getByRole('option', { name: 'Alternative source' }))
+    expect(screen.getAllByRole('button', { name: 'Add source' }).at(-1)!).toBeEnabled()
+    expect(screen.getByRole('checkbox', { name: /Backfill existing items/ })).not.toBeChecked()
   })
 
   it('binds a Source without implicitly opting into Standing deep research', async () => {
@@ -537,6 +795,111 @@ describe('ProjectSourcesPage', () => {
       'binding-1',
       { standing_comparison_enabled: true },
     ))
+  })
+
+  it('keeps Standing disabled until the newer of two overlapping refreshes finishes', async () => {
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    const second = { ...binding!, id: 'binding-2' }
+    const enabled = { ...binding!, standing_comparison_enabled: true }
+    let finishOlder!: () => void
+    let finishNewer!: () => void
+    vi.mocked(projectsApi.sourceBindings)
+      .mockResolvedValueOnce([binding!, second])
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishOlder = () => resolve([enabled, second])
+      }))
+      .mockImplementationOnce(() => new Promise(resolve => {
+        finishNewer = () => resolve([enabled, { ...second, status: 'paused' }])
+      }))
+    vi.mocked(projectsApi.updateSourceBinding).mockResolvedValue(enabled)
+    renderPage()
+
+    const enable = (await screen.findAllByRole('button', { name: 'Enable standing' }))[0]!
+    fireEvent.click(enable)
+    await waitFor(() => expect(finishOlder).toBeDefined())
+    fireEvent.click(screen.getAllByRole('button', { name: 'Pause' })[1]!)
+    await waitFor(() => expect(finishNewer).toBeDefined())
+    await act(async () => finishOlder())
+
+    expect(enable).toBeDisabled()
+    fireEvent.click(enable)
+    expect(projectsApi.updateSourceBinding).toHaveBeenCalledTimes(2)
+    await act(async () => finishNewer())
+    expect(screen.getByRole('button', { name: 'Disable standing' })).toBeEnabled()
+  })
+
+  it.each(['page', 'dialog'])('recovers an initial catalog failure from the %s retry', async entry => {
+    vi.mocked(projectsApi.sourceExtractionProfiles).mockRejectedValueOnce(new Error('Profiles unavailable'))
+    renderPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    if (entry === 'dialog') {
+      fireEvent.click(screen.getAllByRole('button', { name: 'Add source' })[0]!)
+      expect(screen.getByRole('dialog')).toBeVisible()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    if (entry === 'dialog') {
+      const select = await screen.findByRole('button', { name: 'Extraction profile' })
+      await waitFor(() => expect(select).toHaveTextContent('Generic document'))
+      fireEvent.click(select)
+      expect(screen.getByRole('option', { name: 'Academic paper' })).toBeVisible()
+      fireEvent.click(screen.getByRole('option', { name: 'Academic paper' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    }
+    const profile = await screen.findByRole('button', { name: /Extraction profile for/ })
+    expect(profile).toBeEnabled()
+    fireEvent.click(profile)
+    expect(screen.getByRole('option', { name: 'Academic paper' })).toBeVisible()
+    expect(projectsApi.sourceExtractionProfiles).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('heading', { name: 'Research Project' })).toBeVisible()
+    expect(screen.getByText('Collected items', { selector: 'span' }).parentElement?.parentElement).toHaveTextContent('1')
+  })
+
+  it('shows the saved extraction profile when refreshing materials fails', async () => {
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    const saved = {
+      ...binding!,
+      extraction_policy_json: { profile_key: 'academic_paper_v1' },
+      extraction_profile: { key: 'academic_paper_v1', display_name: 'Academic paper', entity_type: 'academic_paper', graph_lens_id: null },
+    }
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValueOnce([binding!]).mockResolvedValueOnce([saved])
+    vi.mocked(projectsApi.updateSourceBinding).mockResolvedValueOnce(saved)
+    renderPage()
+
+    const profile = await screen.findByRole('button', { name: /Extraction profile for/ })
+    vi.mocked(sourcesApi.projectItems).mockRejectedValueOnce(new Error('Materials unavailable'))
+    fireEvent.click(profile)
+    fireEvent.click(screen.getByRole('option', { name: 'Academic paper' }))
+
+    await waitFor(() => expect(profile).toHaveTextContent('Academic paper'))
+    expect(screen.getByRole('button', { name: 'Enable standing' })).toBeEnabled()
+    expect(screen.queryByText(/Could not refresh source settings/)).not.toBeInTheDocument()
+  })
+
+  it('blocks stale Standing changes until configuration reloads', async () => {
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    const enabled = { ...binding!, standing_comparison_enabled: true }
+    vi.mocked(projectsApi.sourceBindings)
+      .mockResolvedValueOnce([binding!])
+      .mockRejectedValueOnce(new Error('Bindings unavailable'))
+      .mockResolvedValue([enabled])
+    vi.mocked(projectsApi.updateSourceBinding).mockResolvedValue(enabled)
+    renderPage()
+
+    const enable = await screen.findByRole('button', { name: 'Enable standing' })
+    fireEvent.click(enable)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    expect(enable).toBeDisabled()
+    fireEvent.click(enable)
+    expect(projectsApi.updateSourceBinding).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    const disable = await screen.findByRole('button', { name: 'Disable standing' })
+    expect(disable).toBeEnabled()
+    fireEvent.click(disable)
+    expect(projectsApi.updateSourceBinding).toHaveBeenLastCalledWith('project-1', 'binding-1', {
+      standing_comparison_enabled: false,
+    })
   })
 
   it('shows domain screening fields only when a bound profile declares them', async () => {
@@ -671,6 +1034,111 @@ describe('ProjectSourcesPage derived source signals', () => {
    * "Import history" is not a substitute — that one is proposal-gated and
    * offered only for search channels.
    */
+  it('blocks stale Pause and re-link actions until configuration reloads after a failed refresh', async () => {
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    vi.mocked(projectsApi.sourceBindings)
+      .mockResolvedValueOnce([binding!])
+      .mockRejectedValueOnce(new Error('Bindings unavailable'))
+      .mockResolvedValueOnce([{ ...binding!, status: 'paused' }])
+    vi.mocked(projectsApi.updateSourceBinding).mockResolvedValueOnce({ ...binding!, status: 'paused' })
+    renderPage()
+
+    const pause = await screen.findByRole('button', { name: 'Pause' })
+    fireEvent.click(pause)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    expect(pause).toBeDisabled()
+    const relink = screen.getByRole('button', { name: /re-link collected items/i })
+    expect(relink).toBeDisabled()
+    fireEvent.click(relink)
+    expect(sourcesApi.backfillProjectSourceBinding).not.toHaveBeenCalled()
+    fireEvent.click(pause)
+    expect(projectsApi.updateSourceBinding).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('button', { name: 'Resume' })).toBeEnabled()
+    expect(relink).toBeDisabled()
+  })
+
+  it('offers a configuration retry when refreshing after a re-link fails', async () => {
+    const bindings = await projectsApi.sourceBindings('project-1')
+    vi.mocked(projectsApi.sourceBindings)
+      .mockResolvedValueOnce(bindings)
+      .mockRejectedValueOnce(new Error('Unavailable'))
+      .mockResolvedValueOnce([])
+    vi.mocked(sourcesApi.backfillProjectSourceBinding).mockResolvedValueOnce({ created_links: 1 } as never)
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /re-link collected items/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh source settings')
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /re-link collected items/i })).not.toBeInTheDocument()
+    expect(sourcesApi.backfillProjectSourceBinding).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a configuration refresh after navigating to another project', async () => {
+    type Bindings = Awaited<ReturnType<typeof projectsApi.sourceBindings>>
+    const original = await projectsApi.sourceBindings('project-1')
+    let finish!: (bindings: Bindings) => void
+    vi.mocked(projectsApi.sourceBindings).mockClear()
+      .mockResolvedValueOnce(original)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce([])
+    vi.mocked(sourcesApi.backfillProjectSourceBinding).mockResolvedValueOnce({ created_links: 1 } as never)
+    render(
+      <MemoryRouter initialEntries={['/spaces/space-1/projects/project-1/sources']}>
+        <Link to="/spaces/space-1/projects/project-2/sources">Switch project</Link>
+        <Routes>
+          <Route path="/spaces/:spaceId/projects/:projectId/sources" element={<ProjectSourcesPage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /re-link collected items/i }))
+    await waitFor(() => expect(projectsApi.sourceBindings).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByRole('link', { name: 'Switch project' }))
+    await waitFor(() => expect(projectsApi.sourceBindings).toHaveBeenLastCalledWith('project-2'))
+    await act(async () => finish(original))
+    expect(screen.queryByRole('button', { name: /re-link collected items/i })).not.toBeInTheDocument()
+  })
+
+  it('refreshes the current page when a re-link finishes after paging', async () => {
+    type Result = Awaited<ReturnType<typeof sourcesApi.backfillProjectSourceBinding>>
+    let finish!: (result: Result) => void
+    vi.mocked(sourcesApi.backfillProjectSourceBinding).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(sourcesApi.projectItems).mockImplementation(async ({ offset = 0 }) => ({
+      items: [], total: 75, offset, limit: 50,
+    }))
+    renderPage()
+    fireEvent.click(await screen.findByRole('button', { name: /re-link collected items/i }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Next page' }))
+    await screen.findByText('51–75 of 75')
+    const callsBeforeRefresh = vi.mocked(sourcesApi.projectItems).mock.calls.length
+    finish({ created_links: 1 } as Result)
+    await waitFor(() => expect(sourcesApi.projectItems).toHaveBeenCalledTimes(callsBeforeRefresh + 1))
+    expect(sourcesApi.projectItems).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 }))
+  })
+
+  it('keeps each binding disabled when another re-link fails', async () => {
+    type Result = Awaited<ReturnType<typeof sourcesApi.backfillProjectSourceBinding>>
+    const [binding] = await projectsApi.sourceBindings('project-1')
+    vi.mocked(projectsApi.sourceBindings).mockResolvedValue([binding!, { ...binding!, id: 'binding-2' }])
+    const completions: Array<(result: Result) => void> = []
+    let fail!: (error: Error) => void
+    const pending = () => new Promise<Result>(resolve => completions.push(resolve))
+    vi.mocked(sourcesApi.backfillProjectSourceBinding).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+      .mockImplementationOnce(pending)
+    renderPage()
+    const buttons = await screen.findAllByRole('button', { name: /re-link collected items/i })
+    fireEvent.click(buttons[0]!)
+    fireEvent.click(buttons[1]!)
+    expect(buttons[0]).toBeDisabled()
+    expect(buttons[1]).toBeDisabled()
+    await act(async () => fail(new Error("Re-link failed")))
+    expect(buttons[0]).toBeEnabled()
+    expect(buttons[1]).toBeDisabled()
+    await act(async () => completions[0]!({ created_links: 1 } as Result))
+    expect(buttons[1]).toBeEnabled()
+  })
+
   it('re-links already-collected items without going through a history-import proposal', async () => {
     renderPage()
 

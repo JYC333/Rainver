@@ -1,21 +1,13 @@
 /**
- * Reading this machine's own CLI history over the Agent Client Protocol.
+ * Reading this machine's own CLI history.
  *
- * Every supported runtime exposes its past sessions through `session/list`
- * and replays one through `session/load`. This is one generic client. Do not
- * add a vendor session-file parser. Those formats are undocumented and change
- * under the daemon: broken parent chains, sessions rewritten on resume, one
- * conversation split across files by compaction.
- *
- * This module holds no dependency beyond Node and the ACP adapters the daemon
- * already ships, and no knowledge of any vendor: the server names the adapter
- * and the argv, and the limits below arrive in the request. What the daemon
- * does own is trimming and redaction, because both must happen before
- * anything leaves the machine — a raw replay carries every tool result in
- * full, which is most of the volume and where a leaked key would be.
+ * Codex can list and read persisted turns through its App Server. Other
+ * runtimes expose their history through ACP session listing and replay.
+ * Trimming and redaction happen here before records leave the machine.
  * Reconciliation, identity, and storage are the server's.
  */
 
+import { AMBIENT_DEFAULT_MAX_SESSIONS, type AmbientHistoryCursor, type AmbientHistoryPage } from "@rainver/protocol";
 import type {
   AmbientRecord as ProtocolAmbientRecord,
   AmbientSessionImport as ProtocolAmbientSessionImport,
@@ -160,6 +152,10 @@ class AcpProcess {
     }
   }
 
+  notify(method: string): void {
+    this.write({ jsonrpc: "2.0", method });
+  }
+
   request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<Record<string, unknown>> {
     if (this.closed) return Promise.reject(this.closed);
     const id = this.nextId++;
@@ -279,6 +275,199 @@ function parseSessionList(result: Record<string, unknown>): { sessions: AmbientS
   return { sessions, cursor: stringOrNull(result.nextCursor) };
 }
 
+interface AmbientHistoryReader {
+  listPage(cursor: string | null): Promise<ReturnType<typeof parseSessionList>>;
+  readHistory(sessionId: string): Promise<{
+    updates: Record<string, unknown>[];
+    loadState: "complete" | "partial";
+    error: string | null;
+  }>;
+  close(): void;
+}
+
+async function readCodexHistory(runtime: AcpProcess, sessionId: string): ReturnType<AmbientHistoryReader["readHistory"]> {
+  const pages: Record<string, unknown>[][] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  const deadline = Date.now() + LOAD_TIMEOUT_MS;
+  do {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Codex history read timed out");
+    const page = await runtime.request("thread/turns/list", {
+      threadId: sessionId, itemsView: "full", sortDirection: "desc", limit: 25,
+      ...(cursor ? { cursor } : {}),
+    }, remaining);
+    if (!Array.isArray(page.data)) throw new Error("Codex returned an invalid history page");
+    pages.push(page.data);
+    cursor = stringOrNull(page.nextCursor);
+    if (cursor && seen.has(cursor)) throw new Error("Codex repeated a history cursor");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  const itemIds = new Set<string>();
+  let partial = false;
+  const updates = pages.reverse().flatMap(page => page.reverse().flatMap(turn => {
+    if (turn.status === "inProgress") {
+      partial = true;
+      return [];
+    }
+    if (!Array.isArray(turn.items)) throw new Error("Codex returned an invalid history turn");
+    return turn.items.flatMap(item => {
+      const id = stringOrNull(item?.id);
+      if (!id || itemIds.has(id)) throw new Error("Codex returned a missing or duplicate history item ID");
+      itemIds.add(id);
+      return codexHistoryItemUpdates(item);
+    });
+  }));
+  return { updates, loadState: partial ? "partial" : "complete",
+    error: partial ? "Codex has an unfinished turn; retry after it ends" : null };
+}
+
+function codexHistoryItemUpdates(item: Record<string, unknown>): Record<string, unknown>[] {
+  const id = stringOrNull(item.id);
+  if (!id) return [];
+  switch (item.type) {
+    case "userMessage":
+      return Array.isArray(item.content) ? item.content.flatMap(block => {
+        const update = { sessionUpdate: "user_message_chunk", messageId: id };
+        if (block?.type === "text") return [{ ...update, content: block }];
+        if (block?.type === "localImage" || block?.type === "image") {
+          const match = typeof block.url === "string" ? /^data:(image\/[\w.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(block.url) : null;
+          return [{ ...update, content: { type: "image", mimeType: match?.[1], data: match?.[2] } }];
+        }
+        return [];
+      }) : [];
+    case "agentMessage":
+    case "plan":
+      return [{ sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text: item.text } }];
+    case "commandExecution":
+      return [{ sessionUpdate: "tool_call", toolCallId: id, title: item.command, status: item.status, rawOutput: item.aggregatedOutput,
+        rawInput: { command: item.command, cwd: item.cwd } }];
+    case "mcpToolCall":
+    case "dynamicToolCall":
+      return [{ sessionUpdate: "tool_call", toolCallId: id, title: item.tool, status: item.status, rawInput: item.arguments, rawOutput: item.result }];
+    case "fileChange":
+    case "webSearch":
+    case "imageView":
+    case "imageGeneration":
+    case "collabAgentToolCall":
+      return [{ sessionUpdate: "tool_call", toolCallId: id, title: item.type, status: item.status }];
+    default:
+      return [];
+  }
+}
+
+async function openHistoryReader(
+  target: AmbientRuntimeTarget,
+  cwd: string,
+  resolveLaunch: AcpLaunchResolver,
+): Promise<AmbientHistoryReader | null> {
+  const [command, ...args] = target.argv;
+  const launch = target.runtime_key === "codex_cli" && command
+    ? resolveLaunch(command, args, target.installation, target.runtime_key) : null;
+  if (launch?.env.CODEX_PATH) {
+    const codex = new AcpProcess(launch.env.CODEX_PATH, ["-s", "read-only", "-a", "never", "app-server"], launch.env, cwd, target.runtime_key);
+    try {
+      await codex.request("initialize", { clientInfo: { name: "rainver-history", version: "1" } }, INITIALIZE_TIMEOUT_MS);
+      codex.notify("initialized");
+    } catch (error) {
+      codex.kill();
+      throw error;
+    }
+    return {
+      async listPage(cursor) {
+        const page = await codex.request("thread/list", { cwd, ...(cursor ? { cursor } : {}) }, LIST_TIMEOUT_MS);
+        if (!Array.isArray(page.data)) throw new Error("Codex returned an invalid conversation list");
+        return parseSessionList({
+          nextCursor: page.nextCursor,
+          sessions: page.data.map(thread => ({
+            sessionId: thread.id, cwd: thread.cwd, title: thread.name || thread.preview,
+            updatedAt: typeof thread.updatedAt === "number" ? new Date(thread.updatedAt * 1000).toISOString() : null,
+          })),
+        });
+      },
+      async readHistory(sessionId) {
+        try {
+          return await readCodexHistory(codex, sessionId);
+        } catch (failure) {
+          return { updates: [], loadState: "partial", error: sanitizeFailure(failure) };
+        }
+      },
+      close: () => codex.kill(),
+    };
+  }
+  const runtime = await openRuntime(target, cwd, resolveLaunch);
+  if (!runtime) return null;
+  return {
+    async listPage(cursor) {
+      return parseSessionList(await runtime.request("session/list", cursor ? { cwd, cursor } : { cwd }, LIST_TIMEOUT_MS));
+    },
+    async readHistory(sessionId) {
+      runtime.takeUpdates();
+      let error: string | null = null;
+      try {
+        await runtime.request("session/load", { sessionId, cwd, mcpServers: [] }, LOAD_TIMEOUT_MS);
+        if (!await drainUpdates(runtime)) {
+          error = "the replay was still streaming when the drain ceiling was reached";
+        }
+      } catch (failure) {
+        error = sanitizeFailure(failure);
+      }
+      return { updates: runtime.takeUpdates(), loadState: error === null ? "complete" : "partial", error };
+    },
+    close: () => runtime.kill(),
+  };
+}
+
+/** One bounded response, with no date cutoff. The next request resumes within or after this vendor page. */
+export async function browseAmbientSessions(
+  target: AmbientRuntimeTarget,
+  cwd: string,
+  cursor: AmbientHistoryCursor | null,
+  resolveLaunch: AcpLaunchResolver,
+): Promise<AmbientHistoryPage> {
+  const reader = await openHistoryReader(target, cwd, resolveLaunch);
+  if (!reader) throw new Error("This runtime does not support listing and loading sessions");
+  try {
+    return await browseSessionPage(reader, cwd, cursor);
+  } finally {
+    reader.close();
+  }
+}
+
+async function browseSessionPage(reader: Pick<AmbientHistoryReader, "listPage">, cwd: string, cursor: AmbientHistoryCursor | null): Promise<AmbientHistoryPage> {
+  const vendorCursor = cursor?.vendor_cursor ?? null;
+  const page = await reader.listPage(vendorCursor);
+  const matching = page.sessions.filter(session => samePath(session.cwd, cwd));
+  const offset = cursor?.offset ?? 0;
+  const end = offset + AMBIENT_DEFAULT_MAX_SESSIONS;
+  const sessions = matching.slice(offset, end).map(({ session_id, title, updated_at }) => ({ session_id, title, updated_at }));
+  const nextCursor = end < matching.length
+    ? { vendor_cursor: vendorCursor, offset: end }
+    : page.cursor && page.cursor !== vendorCursor ? { vendor_cursor: page.cursor, offset: 0 } : null;
+  return { sessions, next_cursor: nextCursor };
+}
+
+async function findSelectedSessions(reader: Pick<AmbientHistoryReader, "listPage">, cwd: string, ids: string[]): Promise<AmbientEnumeration> {
+  const outstanding = new Set(ids);
+  const selected: AmbientSessionSummary[] = [];
+  const visited = new Set<string>();
+  let cursor: string | null = null;
+  const deadline = Date.now() + 2 * LIST_TIMEOUT_MS;
+  while (outstanding.size > 0) {
+    const page = await reader.listPage(cursor);
+    for (const session of page.sessions) {
+      if (samePath(session.cwd, cwd) && outstanding.delete(session.session_id)) selected.push(session);
+    }
+    if (!page.cursor || outstanding.size === 0) break;
+    if (visited.has(page.cursor) || Date.now() >= deadline) {
+      throw new Error("Could not finish looking up the selected conversations. Refresh the list and try again");
+    }
+    visited.add(page.cursor);
+    cursor = page.cursor;
+  }
+  return { selected, held: selected.map(session => session.session_id), conclusive: true };
+}
+
 /**
  * Enumerates the sessions a runtime holds for one directory.
  *
@@ -287,7 +476,7 @@ function parseSessionList(result: Record<string, unknown>): { sessions: AmbientS
  * window is full.
  */
 async function listSessions(
-  runtime: AcpProcess,
+  reader: Pick<AmbientHistoryReader, "listPage">,
   cwd: string,
   maxSessions: number,
   windowDays: number,
@@ -301,12 +490,7 @@ async function listSessions(
   let cursor: string | null = null;
   const PAGE_BUDGET = 20;
   for (let page = 0; page < PAGE_BUDGET; page += 1) {
-    const result: Record<string, unknown> = await runtime.request(
-      "session/list",
-      cursor ? { cwd, cursor } : { cwd },
-      LIST_TIMEOUT_MS,
-    );
-    const parsed = parseSessionList(result);
+    const parsed = await reader.listPage(cursor);
     if (parsed.sessions.length > 0) returnedAny = true;
     for (const session of parsed.sessions) {
       // The filter is the runtime's, and it is checked rather than trusted:
@@ -365,7 +549,7 @@ export function listSessionsForTest(
 ): Promise<AmbientEnumeration> {
   let page = 0;
   const fake = {
-    request: async () => ({
+    listPage: async () => parseSessionList({
       sessions: sessions.map((session) => ({
         ...session,
         // A distinct id per page, so a never-ending listing does not merely
@@ -374,7 +558,7 @@ export function listSessionsForTest(
       })),
       nextCursor: options.alwaysPaginate ? "more" : null,
     }),
-  } as unknown as AcpProcess;
+  };
   return listSessions(fake, cwd, maxSessions, windowDays, keepIds);
 }
 
@@ -441,14 +625,14 @@ export async function importAmbientSessions(
   resolveLaunch: AcpLaunchResolver,
   log: (line: string) => void,
 ): Promise<{ sessions: AmbientSessionImport[]; enumeration: AmbientEnumeration }> {
-  const runtime = await openRuntime(request.target, request.cwd, resolveLaunch);
-  if (!runtime) throw new Error(`${request.target.runtime_key} does not support listing and loading sessions`);
+  const reader = await openHistoryReader(request.target, request.cwd, resolveLaunch);
+  if (!reader) throw new Error(`${request.target.runtime_key} does not support listing and loading sessions`);
   try {
-    const keepIds = new Set([...(request.session_ids ?? []), ...request.retry_session_ids]);
-    const enumeration = await listSessions(runtime, request.cwd, request.max_sessions, request.window_days, keepIds);
+    const enumeration = request.session_ids
+      ? await findSelectedSessions(reader, request.cwd, request.session_ids)
+      : await listSessions(reader, request.cwd, request.max_sessions, request.window_days, new Set(request.retry_session_ids));
     const wanted = enumeration.selected.filter((session) => {
-      if (request.session_ids && !request.session_ids.includes(session.session_id)) return false;
-      if (request.retry_session_ids.includes(session.session_id)) return true;
+      if (request.session_ids || request.retry_session_ids.includes(session.session_id)) return true;
       const held = request.unchanged.get(session.session_id);
       if (held === undefined || session.updated_at === null) return true;
       // Compared as instants, not strings: the server renders its stored
@@ -461,30 +645,11 @@ export async function importAmbientSessions(
     });
     const results: AmbientSessionImport[] = [];
     for (const session of wanted) {
-      runtime.takeUpdates();
-      let loadState: "complete" | "partial" = "complete";
-      let error: string | null = null;
-      try {
-        await runtime.request("session/load", {
-          sessionId: session.session_id,
-          cwd: request.cwd,
-          mcpServers: [],
-        }, LOAD_TIMEOUT_MS);
-        if (!await drainUpdates(runtime)) {
-          loadState = "partial";
-          error = "the replay was still streaming when the drain ceiling was reached";
-        }
-      } catch (failure) {
-        loadState = "partial";
-        // A runtime's failure text routinely names absolute paths on this
-        // machine and can quote what it was working on; it is reported, so it
-        // is redacted and stripped of paths like anything else.
-        error = sanitizeFailure(failure);
-        log(`ambient import: session ${session.session_id} replay failed: ${error}`);
-      }
-      const built = buildAmbientRecords(runtime.takeUpdates(), request.limits);
-      results.push({ session, load_state: loadState, records: built.records, usage: built.usage, error });
-      if (loadState === "partial") {
+      const history = await reader.readHistory(session.session_id);
+      if (history.error) log(`ambient import: session ${session.session_id} read failed: ${history.error}`);
+      const built = buildAmbientRecords(history.updates, request.limits);
+      results.push({ session, load_state: history.loadState, records: built.records, usage: built.usage, error: history.error });
+      if (history.loadState === "partial") {
         // Stop after any unfinished replay. If it produced nothing the runtime
         // is not answering and further loads only pay the timeout again; if it
         // produced something it is by definition still emitting, and those
@@ -495,7 +660,7 @@ export async function importAmbientSessions(
     }
     return { sessions: results, enumeration };
   } finally {
-    runtime.kill();
+    reader.close();
   }
 }
 
@@ -507,11 +672,11 @@ export async function countAmbientSessions(
   maxSessions: number,
   resolveLaunch: AcpLaunchResolver,
 ): Promise<{ sessions: AmbientSessionSummary[] } | null> {
-  const runtime = await openRuntime(target, cwd, resolveLaunch);
-  if (!runtime) return null;
+  const reader = await openHistoryReader(target, cwd, resolveLaunch);
+  if (!reader) return null;
   try {
-    return { sessions: (await listSessions(runtime, cwd, maxSessions, windowDays)).selected };
+    return { sessions: (await listSessions(reader, cwd, maxSessions, windowDays)).selected };
   } finally {
-    runtime.kill();
+    reader.close();
   }
 }

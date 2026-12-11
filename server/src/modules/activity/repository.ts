@@ -35,6 +35,7 @@ import {
 } from "../access/contentAccessTypes.js";
 import { evidenceProvenanceReadableClause, sourceItemReadableClause } from "../sources/sourceItemAccess.js";
 import { enforceSourceDerivedImportTarget } from "../sources/sourceConsent.js";
+import { publicActivityPayload } from "../sourceAnnotation/recoveryOrigins.js";
 
 const ACTIVITY_SUMMARY_EVIDENCE_ACCESS = contentResourceDefinition("extracted_evidence")!;
 const ACTIVITY_SUMMARY_SOURCE_ACCESS = contentResourceDefinition("source_item")!;
@@ -244,7 +245,7 @@ export class PgActivityRepository {
   async get(
     identity: SpaceUserIdentity,
     activityId: string,
-    options: { forChange?: boolean } = {},
+    options: { forChange?: boolean; recordRead?: boolean } = {},
   ): Promise<WithAccessLevel<ActivityRow> | null> {
     const result = await this.db.query<WithAccessLevel<ActivityRow>>(
       `SELECT ${activitySelectSql("$3")}
@@ -255,7 +256,8 @@ export class PgActivityRepository {
     );
     const row = result.rows[0];
     if (!row) return null;
-    await recordDetailRead(this.db, {
+    // A card showing a read again records nothing (`PersonReadInput.redisplay`).
+    if (options.recordRead !== false) await recordDetailRead(this.db, {
       spaceId: identity.spaceId,
       viewerUserId: identity.userId,
       resourceType: "activity",
@@ -264,8 +266,8 @@ export class PgActivityRepository {
     return row;
   }
 
-  async getOut(identity: SpaceUserIdentity, activityId: string): Promise<Record<string, unknown> | null> {
-    const row = await this.get(identity, activityId);
+  async getOut(identity: SpaceUserIdentity, activityId: string, options: { recordRead?: boolean } = {}): Promise<Record<string, unknown> | null> {
+    const row = await this.get(identity, activityId, options);
     return row ? (await this.readableOutputs(identity, [row]))[0]! : null;
   }
 
@@ -657,7 +659,7 @@ function buildActivityWhere(
   };
   if (filters.userId) clauses.push(`user_id = ${add(filters.userId)}`);
   if (filters.projectFolderId) clauses.push(`project_folder_id = ${add(filters.projectFolderId)}`);
-  if (filters.sourceType) clauses.push(`activity_type = ${add(normalizeSourceType(filters.sourceType))}`);
+  if (filters.sourceType) clauses.push(`activity_type = ${add(normalizeSourceType(filters.sourceType, { allowOperationalAlert: true }))}`);
   if (filters.sourceRunId) clauses.push(`source_run_id = ${add(filters.sourceRunId)}`);
   if (filters.status) clauses.push(`status = ${add(filters.status)}`);
   if (filters.projectId) clauses.push(`project_id = ${add(filters.projectId)}`);
@@ -680,7 +682,8 @@ function activityToOut(row: WithAccessLevel<ActivityRow>): Record<string, unknow
     source_session_id: row.session_id,
     source_url: row.source_url,
     status: row.status,
-    metadata_json: summaryOnly ? {} : objectValue(row.payload_json),
+    // A recovery notice's attribution record is internal bookkeeping (`publicActivityPayload`).
+    metadata_json: summaryOnly ? {} : publicActivityPayload(row.activity_type, objectValue(row.payload_json)),
     aggregate_key: row.aggregate_key,
     visibility: row.visibility,
     access_level: row.access_level,
@@ -692,10 +695,10 @@ function activityToOut(row: WithAccessLevel<ActivityRow>): Record<string, unknow
   };
 }
 
-function normalizeSourceType(sourceType: string): string {
+function normalizeSourceType(sourceType: string, options?: { allowOperationalAlert: boolean }): string {
   const value = sourceType.trim().toLowerCase();
   const normalized = SOURCE_TYPE_ALIASES[value] ?? value;
-  if (!SOURCE_TYPES.has(normalized)) {
+  if (!SOURCE_TYPES.has(normalized) && !(options?.allowOperationalAlert && normalized === "operational_alert")) {
     throw new HttpError(422, `invalid source_type: ${JSON.stringify(sourceType)}`);
   }
   return normalized;

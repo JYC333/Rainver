@@ -42,3 +42,37 @@ export function useMobileConversation(enabled: boolean) {
     }
   }, [enabled])
 }
+
+// Direct chats can also be embedded in an already keyboard-sized Work surface.
+// Limit the panel to the visible bottom without subtracting the keyboard twice.
+export function fitDirectChatViewport(node: HTMLDivElement | null) {
+  const viewport = window.visualViewport
+  if (!node || !viewport) return
+  const update = () => {
+    const { keyboard: overlapsKeyboard, top } = mobileViewportGeometry(viewport)
+    const keyboard = snapshot() && overlapsKeyboard
+    node.toggleAttribute('data-keyboard-visible', keyboard)
+    if (keyboard) {
+      node.style.setProperty('--direct-visual-top', `${top}px`)
+      node.style.maxHeight = `${Math.max(0, top + viewport.height - node.getBoundingClientRect().top)}px`
+      node.style.setProperty('--direct-draft-max-height', `${viewport.height * 0.3}px`)
+    } else {
+      node.style.removeProperty('--direct-visual-top')
+      node.style.removeProperty('max-height')
+      node.style.removeProperty('--direct-draft-max-height')
+    }
+  }
+  update()
+  viewport.addEventListener('resize', update)
+  viewport.addEventListener('scroll', update)
+  window.addEventListener('resize', update)
+  return () => {
+    node.removeAttribute('data-keyboard-visible')
+    node.style.removeProperty('--direct-visual-top')
+    node.style.removeProperty('--direct-draft-max-height')
+    node.style.removeProperty('max-height')
+    viewport.removeEventListener('resize', update)
+    viewport.removeEventListener('scroll', update)
+    window.removeEventListener('resize', update)
+  }
+}

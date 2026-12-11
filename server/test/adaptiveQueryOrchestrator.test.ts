@@ -85,9 +85,9 @@ describe("AdaptiveQueryOrchestrator", () => {
 
     expect(pageSizes).toContain(100);
     const selected = store.selected[0];
-    expect(selected?.coverageWarning ?? "").toContain("did not answer at the 100-result page size");
-    // The plan is still selected: the import narrows its page and may succeed,
-    // so this is a warning about what was proven, not a rejection.
+    expect(selected?.coverageWarning).toContain("the larger preview check failed");
+    expect(selected?.coverageWarning).toContain("if the connector supports it");
+    // The warning preserves the selected plan and describes the limits of the check.
     expect(store.selected).toHaveLength(1);
     expect(store.unavailable).toEqual([]);
   });

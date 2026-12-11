@@ -14,6 +14,8 @@ import {PgProjectRepository} from '../src/modules/projects/repository.js';
 import {PgJobQueueRepository} from '../src/modules/jobs/repository.js';
 import {providerTaskRunPreparers} from '../src/modules/runs/providerTaskRunHandler.js';
 import {PUBLIC_SUMMARY_DRAFT_CAPABILITY,registerPublicSummaryDraftRuns} from '../src/modules/projects/publicSummaryDraftOperation.js';
+import {ProjectPublicSummaryGenerator} from '../src/modules/projects/publicSummaryGenerator.js';
+import * as draftLineage from '../src/modules/projects/publicSummaryDraftLineage.js';
 import {ContentAccessService} from '../src/modules/contentAccess/service.js';
 import {RoomRosterService} from '../src/modules/rooms/rosterService.js';
 import {PgRoomRosterRepository} from '../src/modules/rooms/rosterRepository.js';
@@ -23,6 +25,14 @@ import {createResearchWorkflow} from '../src/modules/projectResearch/workflowOnt
 import {createBoundResearchOperation} from '../src/modules/projectResearch/researchProblemCalls.js';
 import {seedRelevantCorpusItem} from './support/researchSeeds.js';
 import {openSubscriptionWindow} from '../src/modules/sources/channels/subscriptionWindows.js';
+import {waitForBlockedBy,waitForLockWaiter} from './support/lockWait.js';
+import {interceptProviderWindows,performQueuedProviderTaskJob,seedTestModelProvider} from './support/providerTaskFixture.js';
+import {__setProviderCommandStoreForTests} from '../src/modules/providers/commands/store.js';
+import {__setNetworkRetryDelayForTests,__setProviderHttpClientForTests} from '../src/modules/providers/invocation/invocation.js';
+import {updateSpaceRetrievalSettings} from '../src/modules/retrieval/settings.js';
+import {openAiChatResponse} from './support/piAiHttp.js';
+import {claimJobForHandler} from './support/jobClaim.js';
+import {acceptInvitation,createInvitation} from '../src/modules/spaces/writers.js';
 
 // Draft generation is admitted by the core and performed by the provider_task
 // worker: the request commits a private queued Run and its Job, never a provider call.
@@ -36,7 +46,13 @@ beforeEach(async()=>{
  config=loadConfig({SERVER_DATABASE_URL:db.connectionUri,RAINVER_HOME:'/tmp/rainver-p5-tests'});
  app=buildModuleServer(config,[projectsModule,systemActionsModule]);__setAuthIdentityForTests({spaceId:space,userId:owner});
 });
-afterEach(async()=>{__setAuthIdentityForTests(null);await app?.close();});
+afterEach(async()=>{
+ __setAuthIdentityForTests(null);
+ __setProviderCommandStoreForTests(null);
+ __setProviderHttpClientForTests(null);
+ __setNetworkRetryDelayForTests(null);
+ await app?.close();
+});
 
 it('commits one private queued Run and Job per key, and the worker writes the draft with server-authored provenance',async()=>{
  const key=randomUUID(),first=await draft({model_provider_id:'provider-1'},key);
@@ -69,7 +85,9 @@ const completion=(summary_text:string)=>({text:JSON.stringify({summary_text,topi
 async function workerRequest(runId:string){
  registerPublicSummaryDraftRuns(config);
  const run=(await new PgRunRepository(db.pool).getRun(space,runId))!;
- return providerTaskRunPreparers.get(PUBLIC_SUMMARY_DRAFT_CAPABILITY)!({db:db.pool,config,run,job:{} as never});
+ const {id:jobId}=(await db.pool.query("SELECT id FROM jobs WHERE space_id=$1 AND payload_json->>'run_id'=$2",[space,runId])).rows[0]!;
+ const job=await claimJobForHandler(db.pool,jobId);
+ return providerTaskRunPreparers.get(PUBLIC_SUMMARY_DRAFT_CAPABILITY)!({db:db.pool,config,run,job});
 }
 async function startRun(runId:string){
  const provider=randomUUID();
@@ -78,6 +96,582 @@ async function startRun(runId:string){
  expect(await new PgRunRepository(db.pool).startQueuedProviderTaskRun({run_id:runId,space_id:space,provider_id:provider,control_id:randomUUID(),delivery_id:randomUUID(),invocation_snapshot_id:randomUUID()})).toBe(true);
 }
 const attempt=(request:Awaited<ReturnType<typeof workerRequest>>)=>withTransaction(db.pool,client=>request.authorizeAttempt!(client,{} as never));
+
+it.each([
+ 'allowed','local when egress disabled','egress already disabled','egress disabled after attempt','source revoked after attempt',
+ 'provider changed after attempt','claim moved after attempt','run cancelling after attempt',
+ 'account disabled after attempt','membership removed after attempt',
+] as const)(
+ 'checks physical draft send authority: %s',async scenario=>{
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const peer=randomUUID(),memory=randomUUID();
+ await seedSpaceMember(db.pool,{space,user:peer});
+ await db.pool.query(`INSERT INTO memory_entries (id,space_id,project_id,scope_type,memory_type,status,visibility,access_level,sensitivity_level,confidence,importance,version,access_count,title,content,owner_user_id,created_at,updated_at)
+  VALUES ($1,$2,$3,'project','fact','active','space_shared','full','normal',1,0.9,1,0,'Peer finding','DRAFT_SOURCE_MARKER',$4,now(),now())`,[memory,space,project,peer]);
+ const turnOffEgress=()=>updateSpaceRetrievalSettings(db.pool,space,{external_egress_enabled:false},{actorUserId:owner});
+ const local=scenario==='local when egress disabled';
+ if(local)await db.pool.query(`UPDATE model_providers SET base_url='http://127.0.0.1:11434/v1',
+  config_json='{"deployment":"trusted_local"}'::jsonb WHERE id=$1`,[provider]);
+ if(local||scenario==='egress already disabled')await turnOffEgress();
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId,job_id:jobId}=queued.json().data;
+ const afterAttemptCommit=vi.fn(async()=>{
+  expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
+  if(scenario==='egress disabled after attempt')await turnOffEgress();
+  if(scenario==='source revoked after attempt')await db.pool.query("UPDATE memory_entries SET visibility='private' WHERE id=$1",[memory]);
+  if(scenario==='provider changed after attempt')await db.pool.query("UPDATE model_providers SET base_url='https://changed.invalid/v1' WHERE id=$1",[provider]);
+  if(scenario==='account disabled after attempt')await db.pool.query("UPDATE users SET status='disabled' WHERE id=$1",[owner]);
+  if(scenario==='membership removed after attempt')await db.pool.query("UPDATE space_memberships SET status='inactive' WHERE space_id=$1 AND user_id=$2",[space,owner]);
+  if(scenario==='claim moved after attempt')await db.pool.query("UPDATE jobs SET claimed_by='new-worker',attempts=attempts+1 WHERE id=$1",[jobId]);
+  if(scenario==='run cancelling after attempt')await new PgRunRepository(db.pool).markRunCancelling({
+   run_id:runId,space_id:space,requested_at:new Date().toISOString(),
+  });
+ });
+ interceptProviderWindows(config,{afterAttemptCommit});
+ const sent=vi.fn(async(_url:unknown,_init?:{body?:unknown})=>openAiChatResponse({
+  choices:[{message:{content:completion('Verified draft text.').text}}],model:'test-model',usage:{},
+ }));
+ __setProviderHttpClientForTests({fetch:sent});
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:scenario==='claim moved after attempt'?'skipped':'completed'});
+ expect(afterAttemptCommit).toHaveBeenCalledTimes(scenario==='egress already disabled'?0:1);
+ const run=(await db.pool.query("SELECT status,error_json->>'error_code' AS code FROM runs WHERE id=$1",[runId])).rows[0];
+ const summaries=(await db.pool.query("SELECT summary_text FROM project_public_summaries WHERE project_id=$1",[project])).rows;
+ if(local||scenario==='allowed'){
+  expect(sent).toHaveBeenCalledTimes(1);
+  expect(String(sent.mock.calls[0]?.[1]?.body)).toContain('DRAFT_SOURCE_MARKER');
+  expect(run).toEqual({status:'succeeded',code:null});
+  expect(summaries).toEqual([{summary_text:'Verified draft text.'}]);
+ }else if(scenario==='claim moved after attempt'||scenario==='run cancelling after attempt'){
+  expect(sent).not.toHaveBeenCalled();
+  expect(run).toEqual(scenario==='claim moved after attempt'
+   ?{status:'running',code:null}
+   :{status:'cancelling',code:'run_cancel_requested'});
+  expect(summaries).toEqual([]);
+ }else{
+  expect(sent).not.toHaveBeenCalled();
+  expect(run).toEqual({status:'failed',code:'provider_send_refused'});
+  expect(summaries).toEqual([]);
+ }
+});
+
+it.each(['before attempt','during local request','Source consent during local request'] as const)(
+'keeps a local Provider failure retryable when external egress closes %s',async timing=>{
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const fallback=await seedTestModelProvider(db.pool,{space,owner,config});
+ await db.pool.query(`UPDATE model_providers SET base_url='http://127.0.0.1:11434/v1',
+  config_json=jsonb_build_object('deployment','trusted_local','fallback_provider_ids',jsonb_build_array($2::text))
+  WHERE id=$1`,[provider,fallback]);
+ const turnOffEgress=()=>updateSpaceRetrievalSettings(db.pool,space,{external_egress_enabled:false},{actorUserId:owner});
+ if(timing==='before attempt')await turnOffEgress();
+ const source=timing==='Source consent during local request'?await seedDraftSourceChain():null;
+ if(source){
+  await seedConnectedDraftMemory(source.item);
+  await setDraftSourceEgress(db.pool,source.connection,'external');
+ }
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId,job_id:jobId}=queued.json().data;
+ let recovering=false;
+ const sent=vi.fn(async(url:unknown)=>{
+  expect(String(url)).toContain('127.0.0.1:11434');
+  if(!recovering){
+   if(timing==='during local request'&&sent.mock.calls.length===1)await turnOffEgress();
+   if(source&&sent.mock.calls.length===1)await setDraftSourceEgress(db.pool,source.connection,'local');
+   return new Response('{}',{status:503});
+  }
+  return openAiChatResponse({choices:[{message:{content:completion('Retried draft.').text}}],model:'test-model',usage:{}});
+ });
+ __setNetworkRetryDelayForTests(async()=>{});
+ __setProviderHttpClientForTests({fetch:sent});
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'failed'});
+ expect(sent).toHaveBeenCalled();
+ expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
+ expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
+ const fallbackAttempts=(await db.pool.query("SELECT provider_id FROM provider_task_deliveries WHERE provider_id=$1",[fallback])).rows;
+ expect(fallbackAttempts).toEqual(timing==='before attempt'?[]:[{provider_id:fallback}]);
+ recovering=true;
+ await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 minute' WHERE id=$1",[jobId]);
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
+ expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'completed',attempts:2});
+ expect((await db.pool.query("SELECT summary_text FROM project_public_summaries WHERE project_id=$1",[project])).rows)
+  .toEqual([{summary_text:'Retried draft.'}]);
+});
+
+async function seedDraftSourceChain(){
+ const peer=randomUUID();
+ await seedSpaceMember(db.pool,{space,user:peer});
+ return seedSourceChain(peer,project);
+}
+
+function setDraftSourceEgress(client:Pick<typeof db.pool,'query'>,connection:string,scope:'external'|'local'|'internal',reader:string|null=owner){
+ const policy=scope==='external'?'external_provider_allowed':scope==='local'?'local_provider_allowed':'internal_only';
+ return client.query(`UPDATE source_connections SET
+  consent_json=jsonb_build_object('schema_version',1,'owner_user_id',owner_user_id,
+    'allowed_reader_user_ids',to_jsonb(array_remove(ARRAY[$2::text],NULL)),'allow_local_provider_egress',$3::boolean,
+    'allow_external_model_egress',$4::boolean),
+  policy_json=jsonb_build_object('schema_version',1,'source_egress_class',$5::text)
+  WHERE id=$1`,[connection,reader,scope!=='internal',scope==='external',policy]);
+}
+
+async function seedConnectedDraftMemory(sourceId:string,sourceType:'source_item'|'activity'|null='source_item'){
+ const id=randomUUID();
+ await db.pool.query(`INSERT INTO memory_entries
+  (id,space_id,project_id,scope_type,memory_type,status,visibility,access_level,sensitivity_level,confidence,
+   importance,version,access_count,title,content,owner_user_id,created_at,updated_at)
+  VALUES($1,$2,$3,'project','fact','active','space_shared','full','normal',1,0.9,1,0,'Source finding',
+   'SOURCE_MEMORY_EXCERPT',$4,now(),now())`,[id,space,project,owner]);
+ if(sourceType)await db.pool.query(`INSERT INTO provenance_links(id,space_id,target_type,target_id,source_type,source_id,created_at)
+  VALUES($1,$2,'memory',$3,$4,$5,now())`,[randomUUID(),space,id,sourceType,sourceId]);
+ else await db.pool.query("UPDATE memory_entries SET source_id=$2 WHERE id=$1",[id,sourceId]);
+ return id;
+}
+
+async function draftSourceBindingRace(binding:'detach'|'rebind'){
+ const source=await seedDraftSourceChain();
+ const destination=binding==='detach'?null:(await seedDraftSourceChain()).connection;
+ // The binding command accepts only manually saved URLs with full item reach.
+ await db.pool.query(`UPDATE source_items SET item_type='external_url', owner_user_id=$2,
+  metadata_json='{"created_by":"manual_url"}',retention_policy='metadata_only',content_state='metadata_only'
+  WHERE id=$1`,[source.item,owner]);
+ await seedConnectedDraftMemory(source.item);
+ const change=()=>app.inject({method:'POST',url:'/api/v1/actions/source.item.update',
+  headers:{'idempotency-key':randomUUID()},payload:{source_item_id:source.item,connection_id:destination}});
+ return {source,destination,change};
+}
+
+it.each(['detach','rebind'] as const)('rejects queue admission when a Source item can %s before its lineage is locked',async binding=>{
+ const {source,destination,change}=await draftSourceBindingRace(binding);
+ const resolveLineage=draftLineage.publicSummaryDraftLineage;
+ const resolve=vi.spyOn(draftLineage,'publicSummaryDraftLineage').mockImplementationOnce(async(...args)=>{
+  const discovered=await resolveLineage(...args);
+  expect(discovered.connections).toEqual([source.connection]);
+  const written=await change();
+  expect(written.statusCode,written.body).toBe(200);
+  return discovered;
+ });
+ try{
+  const input={model_provider_id:'provider-1'},key=randomUUID();
+  const response=await draft(input,key);
+  expect(response.statusCode,response.body).toBe(409);
+  expect(response.json().error).toMatchObject({code:'operation_conflict',domain:'projects'});
+  const replay=await draft(input,key);
+  expect(replay.statusCode,replay.body).toBe(409);
+  expect(replay.json().error).toMatchObject({code:'operation_conflict',domain:'projects'});
+  expect(resolve).toHaveBeenCalledTimes(2);
+  expect((await db.pool.query('SELECT connection_id FROM source_items WHERE id=$1',[source.item])).rows)
+   .toEqual([{connection_id:destination}]);
+  expect((await db.pool.query('SELECT id FROM runs WHERE space_id=$1',[space])).rows).toEqual([]);
+  expect((await db.pool.query("SELECT id FROM jobs WHERE space_id=$1 AND job_type='provider_task_run'",[space])).rows).toEqual([]);
+ }finally{
+  resolve.mockRestore();
+ }
+});
+
+it.each(['detach','rebind'] as const)('freezes rendered text to its original connection when a Source writer tries to %s',async binding=>{
+ const {source,destination,change}=await draftSourceBindingRace(binding);
+ let rendered!:()=>void,release!:()=>void;
+ const afterRender=new Promise<void>(resolve=>{rendered=resolve;});
+ const resume=new Promise<void>(resolve=>{release=resolve;});
+ const prepare=ProjectPublicSummaryGenerator.prototype.prepareDraft;
+ const pause=vi.spyOn(ProjectPublicSummaryGenerator.prototype,'prepareDraft').mockImplementationOnce(async function(
+  this:ProjectPublicSummaryGenerator,...args
+ ){
+  const prepared=await prepare.apply(this,args);
+  rendered();
+  await resume;
+  return prepared;
+ });
+ const queued=draft({model_provider_id:'provider-1'});
+ let writer:ReturnType<typeof change>|undefined, writerFinished=false;
+ try{
+  await Promise.race([afterRender,queued.then(result=>{throw new Error(`Draft returned before rendering: ${result.statusCode}`);})]);
+  writer=change().finally(()=>{writerFinished=true;});
+  await waitForLockWaiter(db.pool,{settled:()=>writerFinished});
+  expect(writerFinished).toBe(false);
+  release();
+  const response=await queued;
+  expect(response.statusCode,response.body).toBe(202);
+  const written=await writer;
+  expect(written.statusCode,written.body).toBe(200);
+  const run=await new PgRunRepository(db.pool).getRun(space,response.json().data.run_id);
+  expect(run?.instruction).toContain('SOURCE_MEMORY_EXCERPT');
+  expect(run?.contract_snapshot_json).toMatchObject({workflow_input_json:{
+   public_summary_draft:{sourceConnections:[source.connection]},
+  }});
+  expect((await db.pool.query('SELECT connection_id FROM source_items WHERE id=$1',[source.item])).rows)
+   .toEqual([{connection_id:destination}]);
+ }finally{
+  release();
+  await Promise.allSettled([queued,writer]);
+  pause.mockRestore();
+ }
+});
+
+function setDraftBriefingOrigin(client:Pick<typeof db.pool,'query'>,activity:string,channel:string){
+ return client.query(`UPDATE activity_records SET aggregate_key=$2,
+  payload_json=jsonb_build_object('source_channel_id',$3::text,'briefing_date','2026-01-02',
+   'post_processing_run_ids','[]'::jsonb,'artifact_ids','[]'::jsonb) WHERE id=$1`,
+  [activity,`source:briefing:${channel}:2026-01-02`,channel]);
+}
+
+async function seedDraftActivityMemory(channel:string|null,sourceType:'activity'|null='activity'){
+ const activity=await seedPeerActivity(owner,'ORIGIN_ACTIVITY_EXCLUDED_FROM_PROMPT','private');
+ await db.pool.query('UPDATE activity_records SET project_id=NULL WHERE id=$1',[activity]);
+ if(channel)await setDraftBriefingOrigin(db.pool,activity,channel);
+ const memory=await seedConnectedDraftMemory(activity,sourceType);
+ return {activity,memory};
+}
+
+it.each([
+ ['memory','local','external',false],
+ ['memory','local','local',true],
+ ['memory','internal','local',false],
+ ['activity','internal','external',false],
+ ['briefing memory','local','external',false],
+ ['briefing memory','local','local',true],
+ ['legacy briefing memory','local','external',false],
+ ['ordinary activity memory','internal','external',true],
+ ['untyped legacy source ID','internal','external',true],
+ ['research','local','external',false],
+ ['research','external','external',true],
+ ['proposal','internal','external',false],
+ ['legacy connected memory','local','external',false],
+ ['legacy','internal','external',true],
+] as const)('checks the actual %s draft payload with %s consent on an %s route',async(kind,scope,route,allowed)=>{
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ if(route==='local')await db.pool.query(`UPDATE model_providers SET base_url='http://127.0.0.1:11434/v1',
+  config_json='{"deployment":"trusted_local"}' WHERE id=$1`,[provider]);
+ const source=await seedDraftSourceChain();
+ await setDraftSourceEgress(db.pool,source.connection,scope);
+ const activityMemory=kind.endsWith('briefing memory')||kind==='ordinary activity memory'||kind==='untyped legacy source ID';
+ const memory=kind==='memory'||kind==='legacy connected memory'||activityMemory;
+ const marker=memory?'SOURCE_MEMORY_EXCERPT':`SOURCE_MARKER_${kind}`;
+ if(activityMemory)await seedDraftActivityMemory(kind==='ordinary activity memory'?null:source.channel,
+  kind==='untyped legacy source ID'?null:'activity');
+ else if(memory)await seedConnectedDraftMemory(source.item);
+ if(kind==='activity'){
+  const activity=await seedPeerActivity(owner,marker);
+  await setDraftBriefingOrigin(db.pool,activity,source.channel);
+ }
+ if(kind==='research')await seedResearchArtifact(owner,marker,{item:source.item,channelIds:[source.channel]});
+ if(kind==='proposal'){
+  const proposal=await seedPeerProposal(owner,marker);
+  await db.pool.query(`UPDATE proposals SET payload_json=jsonb_build_object('provenance_entries',
+   jsonb_build_array(jsonb_build_object('source_type','source_item','source_id',$2::text))) WHERE id=$1`,[proposal,source.item]);
+ }
+ if(kind==='legacy')await seedPeerProposal(owner,marker);
+ // A Source decision never contributes copied content, even if the person reads the item.
+ const decision=await seedPeerProposal(owner,'SOURCE_DECISION_MUST_STAY_OUT');
+ await db.pool.query(`UPDATE proposals SET proposal_type='knowledge_create',payload_json=jsonb_build_object(
+  'metadata',jsonb_build_object('generated_by','source_post_processing_decision_review'),
+  'source_refs',jsonb_build_array(jsonb_build_object('type','source_item','id',$2::text))) WHERE id=$1`,[decision,source.item]);
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const runId=queued.json().data.run_id;
+ const run=await new PgRunRepository(db.pool).getRun(space,runId);
+ expect(run?.instruction).toContain(marker);
+ expect(run?.instruction).not.toContain('ORIGIN_ACTIVITY_EXCLUDED_FROM_PROMPT');
+ expect(run?.instruction).not.toContain(decision);
+ if(kind.startsWith('legacy'))await db.pool.query(`UPDATE runs SET contract_snapshot_json=contract_snapshot_json
+  #- '{workflow_input_json,public_summary_draft,sourceConnections}' WHERE id=$1`,[runId]);
+
+ const sent=vi.fn(async(_url:unknown,_init?:{body?:unknown})=>openAiChatResponse({
+  choices:[{message:{content:completion('Destination checked.').text}}],model:'test-model',usage:{},
+ }));
+ __setProviderHttpClientForTests({fetch:sent});
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
+ expect(sent).toHaveBeenCalledTimes(allowed?1:0);
+ if(allowed)expect(String(sent.mock.calls[0]?.[1]?.body)).toContain(marker);
+ const result=(await db.pool.query("SELECT status,error_json->>'error_code' AS code FROM runs WHERE id=$1",[runId])).rows[0];
+ expect(result).toEqual(allowed?{status:'succeeded',code:null}:{status:'failed',code:'provider_send_refused'});
+ expect((await db.pool.query('SELECT summary_text FROM project_public_summaries WHERE project_id=$1',[project])).rows)
+  .toEqual(allowed?[{summary_text:'Destination checked.'}]:[]);
+});
+
+it.each(['reader withdrawn','origin replaced before send','origin replaced while send waits'] as const)(
+ 'refuses a physical send of frozen briefing Memory when %s',async scenario=>{
+ const source=await seedDraftSourceChain();
+ await setDraftSourceEgress(db.pool,source.connection,'external');
+ const replacement=scenario==='reader withdrawn'?null:await seedDraftSourceChain();
+ if(replacement)await setDraftSourceEgress(db.pool,replacement.connection,'external');
+ const {activity}=await seedDraftActivityMemory(source.channel);
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const runId=queued.json().data.run_id;
+ const run=await new PgRunRepository(db.pool).getRun(space,runId);
+ expect(run?.instruction).toContain('SOURCE_MEMORY_EXCERPT');
+ expect(run?.instruction).not.toContain('ORIGIN_ACTIVITY_EXCLUDED_FROM_PROMPT');
+ expect(run?.contract_snapshot_json).toMatchObject({workflow_input_json:{
+  public_summary_draft:{sourceConnections:[source.connection]},
+ }});
+ const writer=scenario==='origin replaced while send waits'?await db.pool.connect():null;
+ let entered!:(pid:number)=>void;
+ const holding=new Promise<number>(resolve=>{entered=resolve;});
+ const afterAttemptCommit=vi.fn(async()=>{
+  if(!replacement){
+   await setDraftSourceEgress(db.pool,source.connection,'external',null);
+  }else if(writer){
+   await writer.query('BEGIN');
+   await setDraftBriefingOrigin(writer,activity,replacement.channel);
+   entered((await writer.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid);
+  }else{
+   await setDraftBriefingOrigin(db.pool,activity,replacement.channel);
+   // The replacement allows external egress. The frozen body still carries the old Source.
+   await setDraftSourceEgress(db.pool,source.connection,'local');
+  }
+ });
+ interceptProviderWindows(config,{afterAttemptCommit});
+ const sent=vi.fn(async()=>openAiChatResponse({choices:[{message:{content:completion('Should be withheld.').text}}]}));
+ __setProviderHttpClientForTests({fetch:sent});
+ let finished=false;
+ const job=settled(performQueuedProviderTaskJob(db.pool,config,runId)).finally(()=>{finished=true;});
+ if(writer){
+  try{
+   await waitForBlockedBy(db.pool,await Promise.race([holding,job.then(()=>{throw new Error('Job finished before Activity update');})]),{settled:()=>finished});
+   expect(sent).not.toHaveBeenCalled();
+   await writer.query('COMMIT');
+  }finally{
+   await writer.query('ROLLBACK');
+   writer.release();
+   await job;
+  }
+ }
+ expect(await job).toMatchObject({ok:true,v:{status:'completed'}});
+ expect(afterAttemptCommit).toHaveBeenCalledTimes(1);
+ expect(sent).not.toHaveBeenCalled();
+ expect((await db.pool.query("SELECT status,error_json->>'error_code' AS code FROM runs WHERE id=$1",[runId])).rows)
+  .toEqual([{status:'failed',code:'provider_send_refused'}]);
+ expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
+});
+
+it.each(['same binding','detached since queue'] as const)('waits for a Source consent withdrawal at physical send (%s)',async binding=>{
+ const source=await seedDraftSourceChain();
+ await setDraftSourceEgress(db.pool,source.connection,'external');
+ await seedConnectedDraftMemory(source.item);
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const runId=queued.json().data.run_id;
+ if(binding==='detached since queue')await db.pool.query("UPDATE source_items SET connection_id=NULL WHERE id=$1",[source.item]);
+ const writer=await db.pool.connect();
+ let locked!:(pid:number)=>void;
+ const inside=new Promise<number>(resolve=>{locked=resolve;});
+ interceptProviderWindows(config,{afterAttemptCommit:async()=>{
+  await writer.query('BEGIN');
+  await setDraftSourceEgress(writer,source.connection,'local');
+  locked((await writer.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid);
+ }});
+ const sent=vi.fn(async()=>openAiChatResponse({choices:[{message:{content:completion('Should be withheld.').text}}]}));
+ __setProviderHttpClientForTests({fetch:sent});
+ let finished=false;
+ const job=settled(performQueuedProviderTaskJob(db.pool,config,runId)).finally(()=>{finished=true;});
+ try{
+  await waitForBlockedBy(db.pool,await Promise.race([inside,job.then(()=>{throw new Error('Job finished before Source update');})]),{settled:()=>finished});
+  expect(finished).toBe(false);
+  expect(sent).not.toHaveBeenCalled();
+  await writer.query('COMMIT');
+ }finally{
+  await writer.query('ROLLBACK');
+  writer.release();
+  await job;
+ }
+ expect(await job).toMatchObject({ok:true,v:{status:'completed'}});
+ expect(sent).not.toHaveBeenCalled();
+ expect((await db.pool.query("SELECT status,error_json->>'error_code' AS code FROM runs WHERE id=$1",[runId])).rows)
+  .toEqual([{status:'failed',code:'provider_send_refused'}]);
+ expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
+});
+
+it('waits for the invitee account before taking the Space lock for draft authority',async()=>{
+ const email=(await db.pool.query("SELECT email FROM users WHERE id=$1",[owner])).rows[0]!.email;
+ const token=randomUUID();
+ await createInvitation(db.pool,owner,space,{email,role:'member',token});
+ const queued=await draft({model_provider_id:'provider-1'});
+ const request=await workerRequest(queued.json().data.run_id);
+ let checking:ReturnType<typeof attempt>|undefined;
+ await withTransaction(db.pool,async inviter=>{
+  await inviter.query("SET LOCAL lock_timeout='1s'");
+  await inviter.query("SELECT id FROM users WHERE id=$1 FOR UPDATE",[owner]);
+  const pid=(await inviter.query("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+  checking=attempt(request);
+  await waitForBlockedBy(db.pool,pid);
+  await expect(acceptInvitation(inviter,owner,token)).rejects.toMatchObject({statusCode:409});
+ }).finally(async()=>{await checking;});
+});
+
+it('leaves the draft and Run untouched when the Job claim moves after a send',async()=>{
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId,job_id:jobId}=queued.json().data;
+ const sent=vi.fn(async()=>{
+  await db.pool.query("UPDATE jobs SET claimed_by='new-worker',attempts=attempts+1 WHERE id=$1",[jobId]);
+  return openAiChatResponse({choices:[{message:{content:completion('Reply for the previous worker.').text}}],model:'test-model',usage:{}});
+ });
+ __setProviderHttpClientForTests({fetch:sent});
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'skipped'});
+ expect(sent).toHaveBeenCalledTimes(1);
+ expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
+ expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'running',claimed_by:'new-worker',attempts:2});
+ expect((await db.pool.query("SELECT id FROM project_public_summaries WHERE project_id=$1",[project])).rows).toEqual([]);
+});
+
+it.each(['frozen reader', 'live reader', 'Provider destination'] as const)(
+ 'checks local draft authority when %s consent is withdrawn after a send',async withdrawal=>{
+ const {source,destination,change}=await draftSourceBindingRace('rebind');
+ await setDraftSourceEgress(db.pool,source.connection,'external');
+ await setDraftSourceEgress(db.pool,destination!,'external');
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId,job_id:jobId}=queued.json().data;
+ // Exercise the normal failure terminal on the last Job attempt.
+ await db.pool.query('UPDATE jobs SET max_attempts=1 WHERE id=$1',[jobId]);
+ const responseText='Reply received after consent changed.';
+ let changedAfterSend=false;
+ const sent=vi.fn(async(_url:unknown,init?:{body?:unknown})=>{
+  expect(String(init?.body)).toContain('SOURCE_MEMORY_EXCERPT');
+  const rebound=await change();
+  expect(rebound.statusCode,rebound.body).toBe(200);
+  if(withdrawal==='Provider destination')await setDraftSourceEgress(db.pool,source.connection,'internal');
+  else await setDraftSourceEgress(db.pool,withdrawal==='frozen reader'?source.connection:destination!,'external',null);
+  changedAfterSend=true;
+  return openAiChatResponse({choices:[{message:{content:completion(responseText).text}}],model:'test-model',usage:{}});
+ });
+ __setProviderHttpClientForTests({fetch:sent});
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
+ expect(sent).toHaveBeenCalledTimes(1);
+ expect(changedAfterSend).toBe(true);
+ expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'completed',attempts:1});
+ expect((await db.pool.query('SELECT connection_id FROM source_items WHERE id=$1',[source.item])).rows)
+  .toEqual([{connection_id:destination}]);
+ const run=await new PgRunRepository(db.pool).getRun(space,runId);
+ expect(run?.contract_snapshot_json).toMatchObject({workflow_input_json:{
+  public_summary_draft:{sourceConnections:[source.connection]},
+ }});
+ const drafts=(await db.pool.query('SELECT summary_text,generated_by_run_id FROM project_public_summaries WHERE project_id=$1',[project])).rows;
+ if(withdrawal==='Provider destination'){
+  expect(run?.status).toBe('succeeded');
+  expect(drafts).toEqual([{summary_text:responseText,generated_by_run_id:runId}]);
+ }else{
+  expect(run).toMatchObject({status:'failed',error_json:{error_code:'public_summary_draft_rejected'}});
+  expect(drafts).toEqual([]);
+ }
+});
+
+it('waits for an in-flight reader consent withdrawal before settling a sent draft',async()=>{
+ const source=await seedDraftSourceChain();
+ await seedConnectedDraftMemory(source.item);
+ await setDraftSourceEgress(db.pool,source.connection,'external');
+ const provider=await seedTestModelProvider(db.pool,{space,owner,config});
+ const queued=await draft({model_provider_id:provider});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId,job_id:jobId}=queued.json().data;
+ const writer=await db.pool.connect();
+ const {pid}=(await writer.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!;
+ const sent=vi.fn(async()=>{
+  await writer.query('BEGIN');
+  await setDraftSourceEgress(writer,source.connection,'external',null);
+  return openAiChatResponse({choices:[{message:{content:completion('This reply must be withheld.').text}}],model:'test-model',usage:{}});
+ });
+ __setProviderHttpClientForTests({fetch:sent});
+ let finished=false;
+ const job=settled(performQueuedProviderTaskJob(db.pool,config,runId)).finally(()=>{finished=true;});
+ try{
+  await waitForBlockedBy(db.pool,pid,{settled:()=>finished});
+  expect(finished).toBe(false);
+  expect(sent).toHaveBeenCalledTimes(1);
+  expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
+  await writer.query('COMMIT');
+ }finally{
+  await writer.query('ROLLBACK');
+  writer.release();
+  await job;
+ }
+ expect(await job).toMatchObject({ok:true,v:{status:'failed'}});
+ expect((await new PgRunRepository(db.pool).getRun(space,runId))?.status).toBe('running');
+ expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
+ expect(await new PgJobQueueRepository(db.pool).getJob(jobId)).toMatchObject({status:'pending',attempts:1});
+ await db.pool.query("UPDATE jobs SET scheduled_at=now()-interval '1 minute' WHERE id=$1",[jobId]);
+ await expect(performQueuedProviderTaskJob(db.pool,config,runId)).resolves.toMatchObject({status:'completed'});
+ expect(sent).toHaveBeenCalledTimes(1);
+ expect(await new PgRunRepository(db.pool).getRun(space,runId))
+  .toMatchObject({status:'failed',error_json:{error_code:'provider_send_refused'}});
+ expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
+});
+
+it('refuses an editor still holding old text after verified generation replaces the draft',async()=>{
+ const save=(payload:object)=>app.inject({
+  method:'PUT',url:`/api/v1/projects/${project}/public-summary`,payload,headers:{'idempotency-key':randomUUID()},
+ });
+ const staleText='Previously opened draft text';
+ const missing=await save({summary_text:staleText,expected_draft_version:1});
+ expect(missing.statusCode,missing.body).toBe(409);
+ expect(missing.json().error.metadata).toMatchObject({
+  code:'project_public_summary_draft_changed',current_draft_version:0,
+ });
+ const initial=await save({summary_text:staleText,expected_draft_version:0});
+ expect(initial.statusCode,initial.body).toBe(200);
+ const queued=await draft({model_provider_id:'provider-1'});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId}=queued.json().data;
+ const request=await workerRequest(runId);
+ await startRun(runId);
+ await request.finalize!(completion('Fresh verified generation'),runId);
+
+ for(const payload of [
+  {summary_text:staleText,expected_draft_version:0},
+  {summary_text:staleText,expected_draft_version:1},
+  {summary_text:staleText},
+ ]){
+  const refused=await save(payload);
+  expect(refused.statusCode,refused.body).toBe(409);
+  expect(refused.json().error.metadata).toMatchObject({
+   code:'project_public_summary_draft_changed',current_draft_version:2,
+  });
+ }
+ const current=await db.pool.query('SELECT summary_text,draft_version,generated_by_run_id FROM project_public_summaries WHERE project_id=$1',[project]);
+ expect(current.rows).toEqual([{summary_text:'Fresh verified generation',draft_version:2,generated_by_run_id:runId}]);
+ const valid=await save({summary_text:'Reviewed fresh generation',expected_draft_version:2});
+ expect(valid.statusCode,valid.body).toBe(200);
+});
+
+it('waits for the Project before locking a generating Run that a manual save can reference',async()=>{
+ const queued=await draft({model_provider_id:'provider-1'});
+ expect(queued.statusCode,queued.body).toBe(202);
+ const {run_id:runId}=queued.json().data;
+ const request=await workerRequest(runId);
+ await startRun(runId);
+ const editor=await db.pool.connect();
+ let settled=false;
+ let finalized:ReturnType<NonNullable<typeof request.finalize>>|undefined;
+ try{
+  await editor.query('BEGIN');
+  const pid=(await editor.query<{pid:number}>('SELECT pg_backend_pid() AS pid')).rows[0]!.pid;
+  await editor.query('SELECT id FROM projects WHERE id=$1 AND space_id=$2 FOR UPDATE',[project,space]);
+  finalized=request.finalize!(completion('Generated while the editor was open'),runId).finally(()=>{settled=true;});
+  void finalized.catch(()=>{});
+  await waitForBlockedBy(db.pool,pid,{settled:()=>settled});
+  expect(settled).toBe(false);
+  // A save holding the Project must be able to take its provenance read lock.
+  const run=await editor.query('SELECT status FROM runs WHERE id=$1 AND space_id=$2 FOR SHARE NOWAIT',[runId,space]);
+  expect(run.rows).toEqual([{status:'running'}]);
+  await new PgProjectRepository(editor).upsertPublicSummary({spaceId:space,userId:owner},project,{
+   summary_text:'Editor draft',source_refs:[],generated_by_run_id:runId,
+  });
+  await editor.query('COMMIT');
+ }finally{
+  await editor.query('ROLLBACK');
+  editor.release();
+  await finalized;
+ }
+ const stored=await db.pool.query('SELECT status FROM runs WHERE id=$1',[runId]);
+ expect(stored.rows).toEqual([{status:'succeeded'}]);
+ const summary=await db.pool.query('SELECT summary_text,draft_version,generated_by_run_id FROM project_public_summaries WHERE project_id=$1',[project]);
+ expect(summary.rows).toEqual([{summary_text:'Generated while the editor was open',draft_version:2,generated_by_run_id:runId}]);
+});
 
 it('re-checks the whole frozen source closure without oversight before each provider attempt and before publishing',async()=>{
  const peer=randomUUID(),memory=randomUUID();await seedSpaceMember(db.pool,{space,user:peer});
@@ -100,8 +694,8 @@ it('re-checks the whole frozen source closure without oversight before each prov
 
 it('publishes nothing for a cancelled Run and rolls the draft back when the Run terminal write fails',async()=>{
  const receipt=(await draft({model_provider_id:'provider-1'})).json().data,request=await workerRequest(receipt.run_id);
- // The person cancels the queued Job; its Run ends cancelled through the queue's own path.
- expect(await new PgJobQueueRepository(db.pool).cancelJob(receipt.job_id,null,new Date(),['pending'])).toBe(true);
+ // The queue cancels the Job and its backing Run while the worker holds the claim.
+ expect(await new PgJobQueueRepository(db.pool).cancelJob(receipt.job_id,null,new Date(),['running'])).toBe(true);
  await request.finalize!(completion('Too late'),receipt.run_id);
  expect((await db.pool.query('SELECT id FROM project_public_summaries WHERE project_id=$1',[project])).rows).toEqual([]);
  const second=(await draft({model_provider_id:'provider-1'})).json().data,retry=await workerRequest(second.run_id);
@@ -475,6 +1069,8 @@ async function crossProjectDrafts(){
 
 it('admits both Projects of crossed research closures in one order, so two attempts queue instead of deadlocking',async()=>{
  const x=await crossProjectDrafts();
+ await setDraftSourceEgress(db.pool,x.sourceA.connection,'external');
+ await setDraftSourceEgress(db.pool,x.sourceB.connection,'external');
  await expect(attempt(x.requestA)).resolves.toBeUndefined();
  await expect(attempt(x.requestB)).resolves.toBeUndefined();
  // Both attempts start while the Space row is held, so each has taken its

@@ -602,7 +602,22 @@ describe("annotation service", () => {
 
     expect(await service().annotatePendingBatch(SPACE)).toMatchObject({ status: "blocked", failed: 0 });
     expect(await repo().getByItemId(SPACE, itemId)).toMatchObject({ status: "pending", wait_reason: "provider_unavailable", attempt_count: 0, next_retry_at: null });
+    const episode = (await repo().getByItemId(SPACE, itemId))!.episode_id;
+    const fullKey = `operational_alert:source_annotation:${OWNER}:${episode}:provider_unavailable`;
+    expect(fullKey.length).toBeGreaterThan(128);
+    const alerts = async () => (await db.pool.query<{ id: string; aggregate_key: string; status: string }>(
+      "SELECT id, aggregate_key, status FROM activity_records WHERE space_id=$1 AND activity_type='operational_alert'",
+      [SPACE],
+    )).rows;
+    const first = await alerts();
+    expect(first).toEqual([{ id: expect.any(String), aggregate_key: fullKey.slice(0, 128), status: "raw" }]);
+    await new SourceAnnotationRecoveryNotifier(db.pool).sync(SPACE);
+    expect(await alerts()).toEqual(first);
     expect(await service().annotatePendingBatch(SPACE)).toMatchObject({ status: "no_work" });
+
+    await db.pool.query("UPDATE agent_runtime_profiles SET enabled=TRUE WHERE space_id=$1 AND agent_id=$2", [SPACE, agent.id]);
+    expect(await service().recoverWaiting(SPACE)).toBe(1);
+    expect(await alerts()).toEqual([{ ...first[0], status: "archived" }]);
   });
 
   it("runs one annotation pass per space at a time, whoever queued the job", async () => {

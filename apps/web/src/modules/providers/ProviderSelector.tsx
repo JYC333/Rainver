@@ -99,28 +99,27 @@ export default function ProviderSelector({
     incompatibleReason(provider) === null
   ), [incompatibleReason])
 
+  const selectedProvider = providers.find(provider => provider.id === value?.provider_id)
   useEffect(() => {
-    if (!value?.provider_id) return
-    const selected = providers.find(p => p.id === value.provider_id)
-    if (selected && !isSelectable(selected)) onChange(null)
-  }, [isSelectable, onChange, providers, value?.provider_id])
+    if (selectedProvider && !isSelectable(selectedProvider)) onChange(null)
+  }, [isSelectable, onChange, selectedProvider])
 
   useEffect(() => {
-    if (!value?.provider_id) { setModels([]); setModelsFor(null); return }
-    const providerId = value.provider_id
+    if (!selectedProvider) { setModels([]); setModelsFor(null); return }
+    setModelsFor(null)
+    const providerId = selectedProvider.id
     let current = true
-    const minimax = providers.some(p => p.id === providerId && p.provider_type === 'minimax')
+    const minimax = selectedProvider.provider_type === 'minimax'
     const request = minimax ? providersApi.models(providerId, true) : providersApi.models(providerId)
     request
       .then(r => { if (current) { setModels(r.models); setModelsFor(providerId) } })
       .catch(() => {
         if (!current) return
-        const p = providers.find(x => x.id === providerId)
-        setModels(p?.available_models ?? (p?.default_model ? [p.default_model] : []))
+        setModels(selectedProvider.available_models ?? (selectedProvider.default_model ? [selectedProvider.default_model] : []))
         setModelsFor(providerId)
       })
     return () => { current = false }
-  }, [value?.provider_id, providers])
+  }, [selectedProvider])
 
   // A select whose value is not among its options shows the first option
   // while the value stays as it was, so what is saved and what is shown
@@ -136,7 +135,7 @@ export default function ProviderSelector({
   }
 
   const hasSelectableProvider = providers.some(isSelectable)
-  const selectedMiniMax = providers.some(p => p.id === value?.provider_id && p.provider_type === 'minimax')
+  const selectedMiniMax = selectedProvider?.provider_type === 'minimax'
 
   if (providers.length === 0 || (required && !hasSelectableProvider)) {
     return (
@@ -204,7 +203,7 @@ export default function ProviderSelector({
       {value?.provider_id && (
         <div className="space-y-1.5">
           <label className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider">Model</label>
-          {models.length > 0 ? (
+          {modelsFor === value.provider_id && models.length > 0 ? (
             <select
               disabled={disabled}
               value={value.model}

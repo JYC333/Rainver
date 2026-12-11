@@ -7,14 +7,27 @@ import type { RoomDetail, RoomMessage } from '../../types/api'
 import { ConversationSurface } from '../conversation/ConversationSurface'
 import { ConversationScope } from '../conversation/ConversationScope'
 import { deferred, run, turn } from './fixtures.test-support'
+import { useLocalActivities } from './useLocalActivity'
+import { fireEvent } from '@testing-library/react'
+import { toast } from 'sonner'
 
 vi.mock('../../contexts/SpaceContext', () => ({ useSpace: () => ({ userId: 'user', activeSpaceId: 'space-a', preferredSpaceId: 'space-a', spaces: [{id:'space-a',name:'A',role:'member'},{id:'space-b',name:'B',role:'owner'}] }) }))
 vi.mock('../../api/client', async original => ({
   ...await original<typeof import('../../api/client')>(),
-  roomsApi: { messages: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null) },
-  runsApi: { get: vi.fn(), turn: vi.fn() },
+  roomsApi: { messages: vi.fn(), conversationQuota: vi.fn(async () => null), summary: vi.fn(async () => null), sendMessage: vi.fn() },
+  runsApi: { get: vi.fn(), turn: vi.fn(), streamTurn: vi.fn() },
   agentAttentionApi: { recordViews: vi.fn(async () => ({ read_count: 0, read_states: [] })), stream: vi.fn(async (_sink, options) => { await new Promise<void>(resolve => options?.signal?.addEventListener('abort', () => resolve(), { once: true })) }) },
 }))
+// Only the rich editor is stood in for, with the real value shape and route helpers, as the Room suite does.
+vi.mock('../agent_groups/RoomMessageComposer', async () => {
+  const actual = await vi.importActual<typeof import('../agent_groups/RoomMessageComposer')>('../agent_groups/RoomMessageComposer')
+  type Value = ReturnType<typeof actual.emptyRoomMessageComposerValue>
+  return {
+    ...actual,
+    RoomMessageComposer: ({ value, onChange }: { value: { text: string }; onChange: (value: Value) => void }) =>
+      <textarea aria-label="Room message" value={value.text} onChange={event => onChange({ ...actual.emptyRoomMessageComposerValue(), text: event.target.value })} />,
+  }
+})
 const detail = { room: { id: 'room-b', project_id: 'project-b', project_folder_id: null }, viewer_can_write: false, agent_members: [] } as unknown as RoomDetail
 const message: RoomMessage = { space_id: 'space-b', id: 'message-b', session_id: 'session-b', user_id: 'user', role: 'user', content: 'Visible source message', metadata_json: {}, created_at: '2026-10-21T00:00:00Z' }
 function show(onMessagesDisplayed: (ids: string[]) => void, onReadError = vi.fn()) {
@@ -76,5 +89,66 @@ describe('workbench shared transcript boundary', () => {
     if (retry) expect(controls.some(control => within(control).queryByRole('button', { name: 'Retry turn' }))).toBe(true)
     else expect(screen.queryByRole('button', { name: 'Retry turn' })).not.toBeInTheDocument()
     expect(screen.queryByText(/Only the Run owner/)).not.toBeInTheDocument()
+  })
+})
+
+/** What the Agent Work rows are told about this tab's in-flight commands. */
+function Hints() {
+  const hints = useLocalActivities()
+  return <output aria-label="Row hints">{hints.map(hint => `${hint.kind}:${hint.spaceId}:${hint.sessionId}:${hint.phase}:${hint.runIds.join('+')}`).join(' ')}</output>
+}
+describe('room send feedback for Agent Work rows', () => {
+  it('holds a sending hint for the source Space and conversation until the slow send is answered, and drops it on failure', async () => {
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [message], total: 1, limit: 50, offset: 0 } as never)
+    const failing = deferred<never>()
+    vi.mocked(roomsApi.sendMessage).mockReturnValueOnce(failing.promise)
+    render(<MemoryRouter><AgentAttentionProvider userId="user"><ConversationScope spaceId="space-b" actionUserId="user" actionRole="member">
+      <ConversationSurface roomId="room-b" conversationId="session-b" spaceId="space-b" variant="panel" detail={{ ...detail, viewer_can_write: true }} />
+    </ConversationScope><Hints /></AgentAttentionProvider></MemoryRouter>)
+    const hints = screen.getByLabelText('Row hints')
+    fireEvent.change(await screen.findByLabelText('Room message'), { target: { value: 'Please continue' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:pending:'))
+    await act(async () => failing.reject(new Error('offline')))
+    await waitFor(() => expect(hints).toHaveTextContent(/^$/))
+    // The retained draft is sent again; once accepted, the hint names the Runs the server started.
+    const accepted = deferred<Awaited<ReturnType<typeof roomsApi.sendMessage>>>()
+    vi.mocked(roomsApi.sendMessage).mockReturnValueOnce(accepted.promise)
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:pending:'))
+    await act(async () => accepted.resolve({ message: { ...message, id: 'message-new', content: 'Please continue' }, task_group_ids: [], run_ids: ['run-new'] } as never))
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:confirmed:run-new'))
+  })
+
+  it('confirms from the acceptance receipt when the message reread fails: Runs watched, hint kept, no second send', async () => {
+    vi.mocked(roomsApi.messages).mockResolvedValue({ items: [message], total: 1, limit: 50, offset: 0 } as never)
+    vi.mocked(runsApi.streamTurn).mockImplementation(() => new Promise(() => {}))
+    const warning = vi.spyOn(toast, 'warning')
+    const failure = vi.spyOn(toast, 'error')
+    let failRead!: (error: Error) => void
+    vi.mocked(roomsApi.sendMessage).mockImplementationOnce((_room, _session, _body, options) => {
+      // The server records the message and names two Runs; reading it back then fails.
+      options?.onAccepted?.({ runIds: ['run-a', 'run-b'] })
+      return new Promise((_resolve, reject) => { failRead = reject })
+    })
+    render(<MemoryRouter><AgentAttentionProvider userId="user"><ConversationScope spaceId="space-b" actionUserId="user" actionRole="member">
+      <ConversationSurface roomId="room-b" conversationId="session-b" spaceId="space-b" variant="panel" detail={{ ...detail, viewer_can_write: true }} />
+    </ConversationScope><Hints /></AgentAttentionProvider></MemoryRouter>)
+    const hints = screen.getByLabelText('Row hints')
+    const composer = await screen.findByLabelText('Room message')
+    fireEvent.change(composer, { target: { value: 'Please continue' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    // Before the reread answers, the receipt alone confirms the hint and starts watching both Runs.
+    await waitFor(() => expect(hints).toHaveTextContent('sending:space-b:session-b:confirmed:run-a+run-b'))
+    expect(runsApi.streamTurn).toHaveBeenCalledWith('run-a', expect.anything())
+    expect(runsApi.streamTurn).toHaveBeenCalledWith('run-b', expect.anything())
+    await act(async () => failRead(new Error('read unavailable')))
+    // The reread failure is reported as such, not as a failed send; the confirmed hint stays.
+    await waitFor(() => expect(warning).toHaveBeenCalledWith('Sent. The conversation could not be reloaded yet; it is retried automatically, so do not send it again.'))
+    expect(failure).not.toHaveBeenCalled()
+    expect(hints).toHaveTextContent('sending:space-b:session-b:confirmed:run-a+run-b')
+    // The draft was consumed by the accepted send, so nothing invites sending it again.
+    expect(composer).toHaveValue('')
+    expect(roomsApi.sendMessage).toHaveBeenCalledOnce()
   })
 })

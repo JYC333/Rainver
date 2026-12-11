@@ -8,6 +8,8 @@ export function sourceGoalErrorKind(error:unknown){
   source_goal_execution_setup_required:'errorSetup',source_goal_run_in_progress:'errorBusy',
   source_goal_preview_in_progress:'errorPreviewBusy',source_goal_stopped:'errorStopped',source_goal_exploration_budget_exhausted:'errorBudget',
   source_goal_access_required:'errorAccess',source_goal_message_superseded:'errorConflict',
+  // Rereading or retrying cannot change it: only a new topic (a new conversation) recovers.
+  source_goal_isolated_conversation_required:'errorIsolatedConversation',
   source_goal_source_inactive:'errorSourceInactive',
   source_goal_transfer_changed:'errorConflict',source_goal_owns_schedule:'errorConflict',
   source_quota_exhausted:'errorLimited',source_cooldown:'errorLimited',
@@ -27,4 +29,35 @@ export function sourceGoalErrorKind(error:unknown){
  if(e?.status===403)return 'errorAccess'
  if(e?.status===409)return 'errorConflict'
  return 'errorHint'
+}
+
+/**
+ * The newest still-pending submitted message of a topic read, and the lasting refusal the read reports on it
+ * (`source_goal_dispatch_error`, computed by the server for that read and never stored) when it is one resubmitting
+ * cannot change. While a read shows the pending message, that read decides: it shows the recovery and no resume while
+ * it reports the refusal, and supersedes an earlier returned refusal once it no longer does.
+ */
+export function pendingDispatchState(messages: readonly {role:string;run_id?:string|null;metadata_json?:Record<string,unknown>|null}[]|null|undefined): {pending:boolean;refusal:string|null}{
+ for(let i=(messages?.length??0)-1;i>=0;i--){
+  const message=messages![i]
+  if(message.role!=='user')continue
+  const metadata=message.metadata_json
+  if(message.run_id||metadata?.source_goal_dispatch_pending!==true||!metadata.source_goal_message_key)continue
+  const code=typeof metadata.source_goal_dispatch_error==='string'?metadata.source_goal_dispatch_error:undefined
+  return {pending:true,refusal:code&&sourceGoalErrorKind({code})==='errorIsolatedConversation'?code:null}
+ }
+ return {pending:false,refusal:null}
+}
+
+/**
+ * Whether a fresh read supersedes an isolated-launch refusal the server returned, so it is withdrawn rather than shown:
+ * the read shows the refused message (`messageKey`, when the refusal answered a submission) already bound to a Run —
+ * another tab resumed it — or shows the newest pending message without reporting the refusal. Otherwise the refusal
+ * stands, including for a new message the server rolled back (the read cannot show it).
+ */
+export function refusalSuperseded(error: unknown, messages: Parameters<typeof pendingDispatchState>[0], messageKey: string|null): boolean{
+ if(error==null||sourceGoalErrorKind(error)!=='errorIsolatedConversation')return false
+ const dispatch=pendingDispatchState(messages)
+ if(dispatch.pending&&!dispatch.refusal)return true
+ return !!messageKey&&!!messages?.some(message=>message.role==='user'&&!!message.run_id&&message.metadata_json?.source_goal_message_key===messageKey)
 }

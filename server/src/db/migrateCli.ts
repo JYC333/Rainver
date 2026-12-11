@@ -9,7 +9,7 @@
 import { resolve } from "node:path";
 import { loadConfig } from "../config.js";
 import { getDbPool } from "./pool.js";
-import { status } from "./migrator.js";
+import { pendingMaintenance, status } from "./migrator.js";
 import { migrateUp } from "./migrateUp.js";
 import { DEFAULT_APP_ROLE, DEFAULT_BACKUP_ROLE, grantPluginRuntimeMemberships, inspectRuntimeRoles, reconcileRuntimeRoles } from "./runtimeRoles.js";
 
@@ -59,9 +59,7 @@ async function main(): Promise<void> {
       const existing = rows.some((row) => row.applied);
       const {operationPluginsPending}=await import("../modules/plugins/offline.js");
       const pluginPending=existing?await operationPluginsPending(pool):[];
-      const pending = existing
-        ? rows.filter((row) => !row.applied && row.maintenance)
-        : [];
+      const pending = pendingMaintenance(rows);
       for (const row of pending) console.log(`${row.version}_${row.name}`);
       for(const id of pluginPending)console.log(id);
       process.exitCode = pending.length+pluginPending.length > 0 ? 10 : 0;

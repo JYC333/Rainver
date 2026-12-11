@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, useRef, useSyncExternalStore } from 'react'
+import { useMountedSession } from '../../hooks/useMountedSession'
+import { registerInMemoryResidue, sessionEpoch } from '../../lib/sessionResidue'
 import { useParams } from 'react-router-dom'
 import { SpaceLink as Link } from '../../core/spaceNav'
 import { ArrowLeft } from 'lucide-react'
@@ -17,9 +19,19 @@ import { ContentAccessControl } from '../../components/ContentAccessControl'
 import { useAppTranslation } from '../../i18n'
 import { formatDateTime } from '../../i18n/format'
 import { proposalTitle } from '../memory/proposalTitle'
+import { ActivityRecordBadges } from './ActivityRecordBadges'
+import { activityDestination, hasOperationalAlertTarget, isActivityPointer, readActivityPointers } from './activityPointers'
 
 export default function ActivityDetailPage() {
   const { activityId = '' } = useParams()
+  const { activeSpaceId, userId } = useSpace()
+  const epoch = useSyncExternalStore(registerInMemoryResidue, sessionEpoch)
+  return <ActivityDetail key={JSON.stringify([epoch, userId, activeSpaceId, activityId])} activityId={activityId} />
+}
+
+function ActivityDetail({ activityId }: { activityId: string }) {
+  const inScope = useMountedSession()
+  const readVersion = useRef(0)
   const { t } = useAppTranslation()
   const { activeSpaceId, activeSpaceName } = useSpace()
   const [row, setRow] = useState<ActivityInboxRecord | null>(null)
@@ -28,49 +40,56 @@ export default function ActivityDetailPage() {
   const [generatedProposals, setGeneratedProposals] = useState<Awaited<ReturnType<typeof activityApi.consolidate>> | null>(null)
   const [relocating, setRelocating] = useState(false)
 
-  const load = useCallback(async () => {
-    if (!activityId) return
-    if (!activeSpaceId) {
+  const load = useCallback(async (afterConsolidate = false) => {
+    if (!inScope()) return
+    const version = ++readVersion.current
+    const current = () => inScope() && version === readVersion.current
+    if (!activityId || !activeSpaceId) {
       setRow(null)
       setLoading(false)
       return
     }
-    setLoading(true)
+    if (!afterConsolidate) setLoading(true)
     try {
-      setRow(await activityApi.get(activityId, { spaceId: activeSpaceId }))
+      const record = await activityApi.get(activityId, { spaceId: activeSpaceId })
+      if (current()) setRow(record)
     } catch (e) {
+      if (!current() || afterConsolidate) return
       if (!isNotFoundError(e)) toast.error(errMsg(e))
       setRow(null)
     } finally {
-      setLoading(false)
+      if (current()) setLoading(false)
     }
-  }, [activityId, activeSpaceId])
+  }, [activityId, activeSpaceId, inScope])
 
   useEffect(() => { void load() }, [load])
 
   async function doConsolidate() {
-    if (!activityId) return
+    if (!activityId || !inScope()) return
     setConsolidating(true)
     setGeneratedProposals(null)
     try {
       const proposals = await activityApi.consolidate(activityId)
+      if (!inScope()) return
       setGeneratedProposals(proposals)
       if (proposals.length > 0) {
         toast.success(t('activity_ui.detail.generated', { count: proposals.length }))
         // Refresh the record so its status updates to proposals_generated
-        const updated = await activityApi.get(activityId, { spaceId: activeSpaceId ?? undefined }).catch(() => null)
-        if (updated) setRow(updated)
+        await load(true)
       } else {
         toast.info(t('activity_ui.detail.none_generated_toast'))
       }
     } catch (e) {
-      toast.error(errMsg(e))
+      if (inScope()) toast.error(errMsg(e))
     } finally {
-      setConsolidating(false)
+      if (inScope()) setConsolidating(false)
     }
   }
 
-  const operationalAlert = row?.source_type === 'operational_alert' && row.target_path !== undefined
+  const pointers = row ? readActivityPointers(row) : null
+  const operationalAlert = row && hasOperationalAlertTarget(row)
+  const readOnlyPointer = row && (isActivityPointer(row) || operationalAlert)
+  const destination = row && pointers && readOnlyPointer ? activityDestination(row, pointers) : null
   return (
     <div className="p-6 space-y-6 max-w-3xl">
       <Button variant="ghost" size="sm" asChild>
@@ -93,7 +112,7 @@ export default function ActivityDetailPage() {
         />
       )}
 
-      {!loading && row && (
+      {!loading && row && pointers && (
         <>
         <Card className="p-5 space-y-4">
           <div className="flex flex-wrap justify-between gap-2">
@@ -105,8 +124,7 @@ export default function ActivityDetailPage() {
           </div>
           <p className="text-xs text-muted-foreground">{t('activity_ui.detail.viewing', { space: activeSpaceName ?? activeSpaceId ?? t('activity_ui.detail.no_space_selected') })}</p>
           <div className="flex flex-wrap gap-1.5 items-center">
-            <Badge variant="secondary">{t(`activity_ui.source_type.${row.source_type}`, { defaultValue: row.source_type })}</Badge>
-            <Badge variant="outline">{t(`activity_ui.status.${row.status}`, { defaultValue: row.status })}</Badge>
+            <ActivityRecordBadges record={row} pointers={pointers} />
             {row.source_run_id && (
               <Link to={`/runs/${row.source_run_id}`} className="text-xs text-accent-foreground hover:underline">
                 {t('activity_ui.detail.open_run')}
@@ -114,12 +132,12 @@ export default function ActivityDetailPage() {
             )}
           </div>
           <p className="text-sm whitespace-pre-wrap">{row.content}</p>
-          {operationalAlert && row.target_path && (
+          {destination && (
             <Button size="sm" variant="outline" asChild>
-              <Link to={row.target_path}>{t('activity_ui.queue.open_destination')}</Link>
+              <Link to={destination.path}>{t(destination.label)}</Link>
             </Button>
           )}
-          {!operationalAlert && row.metadata_json && Object.keys(row.metadata_json).length > 0 && (
+          {!operationalAlert && !destination && row.metadata_json && Object.keys(row.metadata_json).length > 0 && (
             <pre className="text-xs bg-muted/50 rounded-md p-3 overflow-auto max-h-64">
               {JSON.stringify(row.metadata_json, null, 2)}
             </pre>
@@ -139,11 +157,11 @@ export default function ActivityDetailPage() {
                 projectId={row.project_id ?? null}
                 open={relocating}
                 onOpenChange={setRelocating}
-                onRelocated={load}
+                onRelocated={() => load()}
               />
             </div>
           )}
-          {!operationalAlert && (row.status === 'raw' || row.status === 'processed') && (
+          {!readOnlyPointer && (row.status === 'raw' || row.status === 'processed') && (
             <div className="pt-2 border-t border-border">
               <Button
                 size="sm"

@@ -1,5 +1,6 @@
 import {releaseAskResult} from '../askSpace/requestResult.js';
-import {JobEffectLeaseLost,lockCurrentJobClaim} from '../jobs/effectAuthority.js';
+import {lockCurrentJobClaim} from '../jobs/effectAuthority.js';
+import {settleJobReceipt} from '../jobs/settleReceipt.js';
 import {authorizeContextReport,runContextReport,releaseContextReport,isContextReport} from './contextReports.js';
 import {CONTENT_RETRIEVAL_JOB,CONTENT_RETRIEVAL_OPERATION_SCHEMAS,type RegisteredSystemActionDefinition,type RetrievalObjectType} from '@rainver/protocol';
 import type {FastifyInstance} from 'fastify';
@@ -48,13 +49,11 @@ export function registerContentRetrievalJob(registry:JobHandlerRegistry,config:S
   if(operation!=='ask_space.think')return result;
   // External work is already fenced. Release, B11 evidence and the exact
   // terminal receipt share this short transaction; worker ack only confirms it.
-  return withQueryableTransaction(db,async tx=>{
+  return settleJobReceipt(db,job,async tx=>{
    const released=await releaseAskResult(tx,identity,(result as {value:unknown}).value);
    if(!released.result)throw hidden();
    await lockCurrentJobClaim(tx,job);
-   const receipt={value:released.result};
-   if(!await new PgJobQueueRepository(tx).completeJob(job.job_id,receipt,job.worker_id))throw new JobEffectLeaseLost();
-   return receipt;
+   return {value:released.result};
   });
  });
 }

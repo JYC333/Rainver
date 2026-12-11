@@ -1,12 +1,12 @@
+import { FOCUS_AREA_NAME_MAX_LENGTH, isFocusAreaNameTooLong } from '@rainver/protocol';
 import {lockActivePerson} from '../access/activePerson.js';
 import {lockSourceRetrievalRelease} from '../sources/retrievalReleaseLocks.js';
 import { randomUUID } from "node:crypto";
-import type { ServerConfig } from "../../config.js";
-import { contentReadSql } from "../access/contentAccessSql.js";
+import { contentReadSql, projectListAccessSql } from "../access/contentAccessSql.js";
 import { assertProjectWriter } from "../projects/access.js";
 import {
+  isUniqueViolation,
   withQueryableTransaction,
-  dbPool,
   HttpError,
   optionalString,
   requiredString,
@@ -15,10 +15,8 @@ import {
 } from "../routeUtils/common.js";
 
 /**
- * Focus areas classify; they never gate. Nothing here touches the content read
- * predicate — the aggregation below reads through `contentReadSql`, the same
- * gate every other reader uses, and the focus area only narrows what that gate
- * already permits. See ADR 0015.
+ * Focus areas classify existing rows. The contents page uses the Project list's
+ * metadata predicate and the object's own content predicate. See ADR 0015.
  */
 
 export interface FocusArea {
@@ -51,6 +49,19 @@ export const FOCUS_AREA_CONTENTS_MAX_PAGE_SIZE = 200;
 
 type ProjectCursor = { area: string; list: "projects"; name: string; id: string };
 type ObjectCursor = { area: string; list: "objects"; at: string; id: string };
+
+type FocusAreaObjectRow = FocusAreaContents["objects"][number] & { cursor_at: string };
+
+const FOCUS_AREA_MODEL_SCAN_BATCH = 50;
+const FOCUS_AREA_MODEL_SCAN_LIMIT = 4 * FOCUS_AREA_CONTENTS_MAX_PAGE_SIZE;
+
+function objectOut({ id, object_type, title }: FocusAreaObjectRow): FocusAreaContents["objects"][number] {
+  return { id, object_type, title };
+}
+
+function objectCursor(area: string, row: FocusAreaObjectRow): ObjectCursor {
+  return { area, list: "objects", at: row.cursor_at, id: row.id };
+}
 
 function encodeCursor(cursor: ProjectCursor | ObjectCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString("base64url");
@@ -121,11 +132,6 @@ export class FocusAreaArchivedError extends HttpError {}
 export class FocusAreaService {
   constructor(private readonly db: Queryable) {}
 
-  static fromConfig(config: ServerConfig): FocusAreaService {
-    if (!config.databaseUrl) throw new HttpError(502, "SERVER_DATABASE_URL is required");
-    return new FocusAreaService(dbPool(config));
-  }
-
   async list(identity: SpaceUserIdentity, includeArchived: boolean): Promise<FocusArea[]> {
     const rows = await this.db.query<FocusAreaRow>(
       `SELECT ${COLUMNS} FROM focus_areas
@@ -153,6 +159,9 @@ export class FocusAreaService {
   private async createIn(identity: SpaceUserIdentity, body: Record<string, unknown>): Promise<FocusArea> {
     await lockActivePerson(this.db,identity.spaceId,identity.userId);
     const name = requiredString(body.name, "name");
+    if (isFocusAreaNameTooLong(name)) {
+      throw new HttpError(422, `Name must be at most ${FOCUS_AREA_NAME_MAX_LENGTH} characters`);
+    }
     const now = new Date().toISOString();
     try {
       const rows = await this.db.query<FocusAreaRow>(
@@ -183,6 +192,9 @@ export class FocusAreaService {
       throw new HttpError(403, "Only the focus area's owner can change it");
     }
     const name = body.name === undefined ? current.name : requiredString(body.name, "name");
+    if (isFocusAreaNameTooLong(name)) {
+      throw new HttpError(422, `Name must be at most ${FOCUS_AREA_NAME_MAX_LENGTH} characters`);
+    }
     const description = body.description === undefined ? current.description : optionalString(body.description);
     try {
       const rows = await this.db.query<FocusAreaRow>(
@@ -225,19 +237,76 @@ export class FocusAreaService {
     }
     const projectsAfter = decodeCursor<ProjectCursor>(query.projectsCursor, id, "projects");
     const objectsAfter = decodeCursor<ObjectCursor>(query.objectsCursor, id, "objects");
-    // Project metadata is space-visible by design — `projects/access.ts` reserves
-    // the member ACL for project-scoped *content*. Filtering this list by that
-    // ACL would show fewer Projects here than `/projects` already shows.
     const projects = await this.db.query<{ id: string; name: string; status: string }>(
       `SELECT p.id, p.name, p.status
          FROM projects p
         WHERE p.space_id = $1 AND p.focus_area_id = $2 AND p.deleted_at IS NULL
-          AND ($3::text IS NULL OR (p.name::text, p.id::text) > ($3::text, $4::text))
+          AND ${projectListAccessSql("p.space_id", "p.id", "$3")}
+          AND ($4::text IS NULL OR (p.name::text, p.id::text) > ($4::text, $5::text))
         ORDER BY p.name::text ASC, p.id::text ASC
-        LIMIT $5::int`,
-      [identity.spaceId, id, projectsAfter?.name ?? null, projectsAfter?.id ?? null, limit + 1],
+        LIMIT $6::int`,
+      [identity.spaceId, id, identity.userId, projectsAfter?.name ?? null, projectsAfter?.id ?? null, limit + 1],
     );
-    const objects = await this.db.query<{ id: string; object_type: string; title: string | null; cursor_at: string }>(
+    const objects = await this.objectRows(identity, id, objectsAfter, limit + 1);
+    const projectPage = projects.rows.slice(0, limit);
+    const objectPage = objects.slice(0, limit);
+    const lastProject = projectPage.at(-1);
+    const lastObject = objectPage.at(-1);
+    return {
+      projects: projectPage,
+      objects: objectPage.map(objectOut),
+      projects_next_cursor: projects.rows.length > limit && lastProject
+        ? encodeCursor({ area: id, list: "projects", name: lastProject.name, id: lastProject.id })
+        : null,
+      objects_next_cursor: objects.length > limit && lastObject
+        ? encodeCursor(objectCursor(id, lastObject))
+        : null,
+    };
+  }
+  /**
+   * Model pagination uses the same object ACL and ordering as the browser.
+   * The release callback judges candidates in the launch's snapshot; judging
+   * delivers nothing, so a candidate it skips and the probe row read past the
+   * page (`limit + 1`) are not logged, attributed or recorded as a Source
+   * dependency of the model context — only the delivered page is, when the
+   * whole result is released. The cursor is the probe's only trace: it says
+   * that a releasable successor exists in this same Space (already consulted
+   * by the page), and is anchored at the last delivered object, so it never
+   * identifies a skipped or probed row.
+   */
+  async modelObjects(
+    identity: SpaceUserIdentity,
+    id: string,
+    query: FocusAreaContentsQuery,
+    canRelease: (rows: FocusAreaContents["objects"]) => Promise<readonly boolean[]>,
+  ): Promise<Pick<FocusAreaContents, "objects" | "objects_next_cursor">> {
+    const limit = query.limit ?? FOCUS_AREA_CONTENTS_PAGE_SIZE;
+    let after = decodeCursor<ObjectCursor>(query.objectsCursor, id, "objects");
+    const released: FocusAreaObjectRow[] = [];
+    for (let remaining = FOCUS_AREA_MODEL_SCAN_LIMIT; remaining > 0;) {
+      const batchSize = Math.min(FOCUS_AREA_MODEL_SCAN_BATCH, remaining);
+      const batch = await this.objectRows(identity, id, after, batchSize);
+      const last = batch.at(-1);
+      if (!last) break;
+      const allowed = await canRelease(batch.map(objectOut));
+      for (const [index, row] of batch.entries()) {
+        if (allowed[index]) released.push(row);
+        if (released.length > limit) {
+          return {
+            objects: released.slice(0, limit).map(objectOut),
+            objects_next_cursor: encodeCursor(objectCursor(id, released[limit - 1]!)),
+          };
+        }
+      }
+      if (batch.length < batchSize) break;
+      remaining -= batch.length;
+      after = objectCursor(id, last);
+    }
+    return { objects: released.map(objectOut), objects_next_cursor: null };
+  }
+
+  private async objectRows(identity: SpaceUserIdentity, id: string, objectsAfter: ObjectCursor | null, limit: number) {
+    const { rows } = await this.db.query<FocusAreaObjectRow>(
       // The cursor keeps the column's own precision; a JS Date would truncate
       // it to milliseconds and skip rows sharing that millisecond.
       `SELECT o.id, o.object_type, o.title, o.updated_at::text AS cursor_at
@@ -247,23 +316,11 @@ export class FocusAreaService {
           AND ($4::timestamptz IS NULL OR (o.updated_at, o.id::text) < ($4::timestamptz, $5::text))
         ORDER BY o.updated_at DESC, o.id::text DESC
         LIMIT $6::int`,
-      [identity.spaceId, id, identity.userId, objectsAfter?.at ?? null, objectsAfter?.id ?? null, limit + 1],
+      [identity.spaceId, id, identity.userId, objectsAfter?.at ?? null, objectsAfter?.id ?? null, limit],
     );
-    const projectPage = projects.rows.slice(0, limit);
-    const objectPage = objects.rows.slice(0, limit);
-    const lastProject = projectPage.at(-1);
-    const lastObject = objectPage.at(-1);
-    return {
-      projects: projectPage,
-      objects: objectPage.map((row) => ({ id: row.id, object_type: row.object_type, title: row.title })),
-      projects_next_cursor: projects.rows.length > limit && lastProject
-        ? encodeCursor({ area: id, list: "projects", name: lastProject.name, id: lastProject.id })
-        : null,
-      objects_next_cursor: objects.rows.length > limit && lastObject
-        ? encodeCursor({ area: id, list: "objects", at: lastObject.cursor_at, id: lastObject.id })
-        : null,
-    };
+    return rows;
   }
+
   /**
    * Classifying content is an owner's act. There is no general write guard for
    * `space_objects`, and inventing one for a classification would be inventing
@@ -313,8 +370,4 @@ export class FocusAreaService {
       [projectId, identity.spaceId, focusAreaId],
     );
   }
-}
-
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: string }).code === "23505";
 }

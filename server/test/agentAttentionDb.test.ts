@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentAttentionQuerySchema, AgentAttentionPageSchema, AgentAttentionViewResultSchema } from "@rainver/protocol";
+import { AgentAttentionQuerySchema, AgentAttentionPageSchema, AgentAttentionViewResultSchema, type WorkspaceIntegrationNotice } from "@rainver/protocol";
 import { useTestDatabase } from "./support/testDatabase.js";
 import { seedAttentionRun } from "./support/agentAttentionSeeds.js";
 import { seedSpaceOwnerProject, seedRun } from "./support/domainSeeds.js";
@@ -8,6 +8,9 @@ import { resetTables } from "./support/resetTables.js";
 import { AgentAttentionRepository } from "../src/modules/agentAttention/repository.js";
 import { loadWorks, changeReadState, recordViews } from "../src/modules/agentAttention/readStateService.js";
 import { boundWork } from "../src/modules/agentAttention/readModel.js";
+import { readAttentionSnapshot } from "../src/modules/agentAttention/snapshot.js";
+import { loadRunTurn } from "../src/modules/runs/turnReadModel.js";
+import { PgSessionRepository } from "../src/modules/sessions/repository.js";
 import { buildModuleServer } from "./support/moduleServer.js";
 import { agentAttentionModule } from "../src/modules/agentAttention/index.js";
 import { loadConfig } from "../src/config.js";
@@ -52,7 +55,7 @@ describe('Agent attention durable read model',()=>{
     const writes=await Promise.allSettled([changeReadState(db.pool,user,input),changeReadState(db.pool,user,input)]);
     expect(writes.filter(w=>w.status==='fulfilled')).toHaveLength(1);
     expect((writes.find(w=>w.status==='rejected') as PromiseRejectedResult).reason.statusCode).toBe(409);
-    expect((await page()).items[0]!.unread).toBe(false);
+    expect((await page({view:'history'})).items[0]!.unread).toBe(false);
   });
   it('preserves manual unread against an old effect until a new read decision',async()=>{
     const base=await request(); const read=await changeReadState(db.pool,user,base);
@@ -63,7 +66,7 @@ describe('Agent attention durable read model',()=>{
   });
   it('cannot consume a new attempt with an older callback or an older read',async()=>{
     const base=await request();
-    await changeReadState(db.pool,user,base);expect((await page()).items[0]!.unread).toBe(false);
+    await changeReadState(db.pool,user,base);expect((await page({view:'history'})).items[0]!.unread).toBe(false);
     base.state_version=1;
     await db.pool.query(`INSERT INTO run_attempts(id,space_id,run_id,attempt_number,status,ended_at,created_at,updated_at)
       VALUES($1,$2,$3,2,'succeeded',now(),now(),now())`,[randomUUID(),space,base.identity.source_id]);
@@ -171,7 +174,7 @@ describe('visibility, grouping and HTTP contracts',()=>{
     await run();const space2=randomUUID(),owner2=randomUUID(),project2=randomUUID();
     await seedSpaceOwnerProject(db.pool,{space:space2,owner:owner2,project:project2});
     const id=randomUUID();await seedRun(db.pool,{id,space:space2,owner:owner2,agent:randomUUID(),version:randomUUID()});
-    await db.pool.query(`UPDATE runs SET instructed_by_user_id=$2 WHERE id=$1`,[id,user]);
+    await db.pool.query(`UPDATE runs SET instructed_by_user_id=$2,status='running' WHERE id=$1`,[id,user]);
     expect((await page({scope:'all_visible'})).items).toHaveLength(1);
     await db.pool.query(`INSERT INTO space_memberships(id,space_id,user_id,role,status,created_at,updated_at)
       VALUES($1,$2,$3,'member','active',now(),now())`,[randomUUID(),space2,user]);
@@ -294,6 +297,48 @@ describe('read cursor across surfaces',()=>{
   const ownReply=(session:string,at:string,who=user)=>db.pool.query(`INSERT INTO messages(id,space_id,session_id,user_id,role,content,metadata_json,path_depth,branch_path,created_at)
     VALUES($1,$2,$3,$4,'user','Thanks','{}',$6,'/',$5)`,[randomUUID(),space,session,who,at,++depth]);
   const resultOf=(item:Awaited<ReturnType<typeof page>>['items'][number],id:string)=>item.read_states.find(r=>r.subject.kind==='run_result'&&r.subject.run_id===id)!;
+  async function postMergeNotice(session: string, runId: string, change: string, outcome: WorkspaceIntegrationNotice['outcome']) {
+    const details: WorkspaceIntegrationNotice = {
+      schema_version:'workspace_integration_notice.v1', run_id:runId, change_set_id:change,
+      integration_id:randomUUID(), attempt_id:randomUUID(), target_ref:'refs/heads/dev', outcome,
+      reason:null, repair_status:'not_needed', verification_status:outcome==='integrated'?'passed':'not_run',
+      checks_passed:0, checks_failed:0, candidate_ready:true, preserved:outcome!=='integrated',
+    };
+    const message = await new PgSessionRepository(db.pool).addExecutionSystemEvent(space,user,session,{
+      event:'workspace_integration', eventKey:randomUUID(), content:'Workspace integration update', details,
+    });
+    expect(message).not.toBeNull();
+    return message!.id;
+  }
+  it('reads a background merge through its displayed conversation notice and keeps silent attempts in history',async()=>{
+    const merged=await run(), failed=await run('failed'), session=await sessionWith(merged,failed), change=randomUUID();
+    await db.pool.query(`UPDATE runs SET trigger_origin='continuation',
+      contract_snapshot_json=jsonb_build_object('workspace_merge_change_set_id',$2::text) WHERE id=ANY($1::varchar[])`,[[merged,failed],change]);
+    await db.pool.query(`UPDATE run_attempts SET ended_at=$2 WHERE run_id=$1`,[failed,now]);
+    const progress=await postMergeNotice(session,merged,change,'repair_started');
+    const notice=await postMergeNotice(session,merged,change,'integrated');
+    const unrelated=await postMergeNotice(session,merged,randomUUID(),'failed');
+    const before=(await page()).items[0]!;
+    expect(before).toMatchObject({unread:true,group:'recently_finished',unread_session_ids:[session]});
+    expect(before.runs.map(member=>member.run_id)).toEqual(expect.arrayContaining([merged,failed]));
+    expect(before.read_states).toEqual([expect.objectContaining({subject:expect.objectContaining({kind:'message',message_id:notice}),unread:true})]);
+    expect([...(await readAttentionSnapshot(db.pool,user)).signals.values()].map(({notice})=>notice.kind)).toEqual(['finished']);
+    expect(await recordViews(db.pool,user,{space_id:space,session_id:session,message_ids:[progress,unrelated]})).toMatchObject({read_count:0});
+    expect((await page()).items[0]!.unread).toBe(true);
+    expect(await recordViews(db.pool,user,{space_id:space,session_id:session,message_ids:[notice]})).toMatchObject({read_count:1});
+    expect((await page()).items[0]).toMatchObject({unread:false,group:'idle',unread_session_ids:[]});
+  });
+  it('keeps an exact legacy merge result read when switching to the already posted conversation notice',async()=>{
+    const merged=await run(), session=await sessionWith(merged), change=randomUUID();
+    const notice=await postMergeNotice(session,merged,change,'integrated');
+    const before=(await page()).items[0]!;
+    await changeReadState(db.pool,user,{identity:before.identity,space_id:space,subject:resultOf(before,merged).subject,state_version:0,action:'read'});
+    await db.pool.query(`UPDATE runs SET trigger_origin='continuation',
+      contract_snapshot_json=jsonb_build_object('workspace_merge_change_set_id',$2::text) WHERE id=$1`,[merged,change]);
+    expect((await page()).items[0]).toMatchObject({unread:false,group:'idle',read_states:[{
+      subject:{kind:'message',message_id:notice},unread:false,state_version:0,
+    }]});
+  });
   it('the person’s own reply reads the results before it on any surface, not the ones after',async()=>{
     const earlier=new Date(Date.parse(now)-minute).toISOString(),later=new Date(Date.parse(now)+minute).toISOString(),latest=new Date(Date.parse(now)+2*minute).toISOString();
     const a=await run('succeeded',earlier),b=await run(),session=await sessionWith(a,b);
@@ -348,7 +393,32 @@ describe('read cursor across surfaces',()=>{
     expect(await unread()).toEqual([]);
     expect((await page()).items[0]!.unread_session_ids).toEqual([]);
   });
-  it.each([false,true])('view reports return only their committed versions for ordered manual unread, including Task-owned conversations (task=%s)',async taskOwned=>{
+  it('records the exact displayed fallback result and returns the older results read through it', async () => {
+    const earlier = new Date(Date.parse(now) - 60_000).toISOString();
+    const older = await run('failed', earlier);
+    const latest = await run('failed', now);
+    for (const [id, at] of [[older, earlier], [latest, now]]) {
+      await db.pool.query("UPDATE run_attempts SET ended_at=$2 WHERE run_id=$1", [id, at]);
+      await db.pool.query("UPDATE runs SET ended_at=$2 WHERE id=$1", [id, at]);
+    }
+    const session = await sessionWith(older, latest);
+    const version = (await loadRunTurn(db.pool, { spaceId: space, runId: latest, viewerUserId: user }))?.result_version;
+    expect(version).toBeDefined();
+    const report = { space_id: space, session_id: session, message_ids: [], run_results: [{ ...version!, run_id: latest }] };
+    expect(await recordViews(db.pool, user, {
+      ...report, run_results: [{ ...report.run_results[0]!, attempt_id: randomUUID() }],
+    })).toEqual({ read_count: 0, read_states: [] });
+    expect((await page()).items[0]!.unread_session_ids).toEqual([session]);
+    const receipt = await recordViews(db.pool, user, report);
+    expect(receipt.read_count).toBe(1);
+    expect(receipt.read_states).toEqual([
+      expect.objectContaining({ subject: expect.objectContaining({ run_id: latest }), unread: false, state_version: 1 }),
+      expect.objectContaining({ subject: expect.objectContaining({ run_id: older }), unread: false, state_version: 0 }),
+    ]);
+    expect(await recordViews(db.pool, user, report)).toEqual({ ...receipt, read_count: 0 });
+    expect((await loadWorks(db.pool, user))[0]).toMatchObject({ unread: false, unread_session_ids: [] });
+  });
+  it.each([false,true])('view reports return exact confirmed states for ordered manual unread, including Task-owned conversations (task=%s)',async taskOwned=>{
     const asking=await run(),session=await sessionWith(asking),message=randomUUID();
     const {agent_id}=(await db.pool.query(`SELECT agent_id FROM runs WHERE id=$1`,[asking])).rows[0]!;
     await db.pool.query(`UPDATE sessions SET agent_id=$2 WHERE id=$1`,[session,agent_id]);
@@ -371,7 +441,7 @@ describe('read cursor across surfaces',()=>{
       ...item.read_states[0]!,unread:false,state_version:1,read_at:expect.any(String)
     }]});
     item=(await page()).items[0]!;expect(item.unread).toBe(false);expect(item.read_states[0]).toMatchObject({unread:false,state_version:1});
-    expect(await recordViews(db.pool,user,{space_id:space,session_id:session,message_ids:[message]})).toEqual({read_count:0,read_states:[]});
+    expect(await recordViews(db.pool,user,{space_id:space,session_id:session,message_ids:[message]})).toEqual({read_count:0,read_states:viewed.read_states});
     const decision={identity:item.identity,space_id:space,subject:viewed.read_states[0]!.subject,state_version:viewed.read_states[0]!.state_version,action:'unread' as const};
     await changeReadState(db.pool,user,decision);
     expect((await page()).items[0]!.unread).toBe(true);
@@ -419,13 +489,17 @@ describe('retention boundaries and query plans',()=>{
   it('retains exactly 24h read results and uses the result date for old Runs with new results',async()=>{
     const boundary=new Date(Date.parse(now)-86400000).toISOString();const older=new Date(Date.parse(boundary)-1).toISOString();
     const a=await run('succeeded',boundary);const b=await run('succeeded',older);
+    const session=randomUUID();
+    await db.pool.query(`INSERT INTO sessions(id,space_id,user_id,status,created_at,updated_at)
+      VALUES($1,$2,$3,'active',now(),now())`,[session,space,user]);
+    await db.pool.query('UPDATE runs SET session_id=$2 WHERE id=$1',[a,session]);
     await db.pool.query(`INSERT INTO agent_attention_baselines(user_id,enabled_at) VALUES($1,$2)`,[user,now]);
-    expect((await page()).items.map(i=>i.identity.source_id)).toContain(a);
+    expect((await page()).items.map(i=>i.identity.source_id)).toContain(session);
     expect((await page()).items.map(i=>i.identity.source_id)).not.toContain(b);
     for(const item of (await page({view:'history'})).items) {
       await changeReadState(db.pool,user,{identity:item.identity,space_id:space,subject:item.read_states[0]!.subject,state_version:0,action:'read'});
     }
-    expect((await page()).items.map(i=>i.identity.source_id)).toEqual([a]);
+    expect((await page()).items.map(i=>i.identity.source_id)).toEqual([session]);
     await db.pool.query(`UPDATE run_attempts SET ended_at=$2 WHERE run_id=$1`,[b,now]);
     expect((await page()).items.find(i=>i.identity.source_id===b)!.unread).toBe(true);
   });
@@ -496,7 +570,7 @@ describe('bounded subjects and durable source revisions',()=>{
   it('heartbeat and output-token updates do not invent a new result or business activity',async()=>{
     const base=await request();const before=(await page()).items[0]!;await changeReadState(db.pool,user,base);
     await db.pool.query(`UPDATE runs SET output_json='{"heartbeat":true,"tokens":900}',updated_at=now()+interval '3 hours' WHERE id=$1`,[base.identity.source_id]);
-    const item=(await page()).items[0]!;expect(item.unread).toBe(false);expect(item.last_activity_at).toBe(before.last_activity_at);
+    const item=(await page({view:'history'})).items[0]!;expect(item.unread).toBe(false);expect(item.last_activity_at).toBe(before.last_activity_at);
     expect(item.read_states[0]!.subject).toEqual(base.subject);
   });
   it('pending proposals stay business-pending after their subject is read',async()=>{
